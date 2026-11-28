@@ -865,6 +865,20 @@ deleted on 2026-11-28. The exporters rebuild any of them.
 - The 4-step LoRA is trained for 768p; try it at 1344×768 (needs the
   activation budget at ~3× the rows).
 - The int4 coop8 B stage's remaining ~7 % against fp16 B (§6a).
+- Attention is already near the coop8 ceiling. 1080p is 35 TFLOP per layer
+  in 3.77 s, about 9.3 TFLOP/s. The bf16 range scaling costs ≤ 1.5–4 %, and
+  most of the rest of the gap to fp16 (3.22 s) is the bf16→fp16 staging
+  conversion. Larger flash tiles do not fit the 32 KB threadgroup memory.
+- VAE, one 320-px tile call (2805 tokens), 2.74 s GPU:
+  - MatMul 70 %, coop8 at ~7 TFLOP/s (K = 2048 is short);
+  - attention 16 %;
+  - Slice 6 %, FusedElemwise 3.5 %, Gemm-bias Add 2.4 % (0.86 ms each, a slow
+    broadcast path).
+
+  The FFN is the same gate|up GLU as the DiT's fc1. A SwiGLU fold needs the w1
+  bias handled (MatMul → Add → Slice), worth ~5 % of the VAE.
+- The 768p planned-vs-pooled step time (147 vs 133 s) was measured in a fixed
+  order on a busy machine. Alternating runs at 704×384 show no difference.
 - Audio VAE speed: ~60 % of its GPU time goes to the 127 alias-free
   activations (6 ops each). One fused `pad → up → snake → down` kernel would
   remove ~760 dispatches. The audio VAE is < 1 s of a multi-minute run, so
