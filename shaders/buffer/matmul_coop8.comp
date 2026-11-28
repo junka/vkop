@@ -453,6 +453,12 @@ void main() {
         sc_ce[i] = 0;
     }
     if (tid == 0u) sc_any = 0u;
+    // The zeroing above must land before pass 0's first CVT_STAGE, which runs
+    // before the K loop's first barrier: without this a lane's atomicMax /
+    // sc_any = 1 on a first-stage out-of-range value can be overwritten by
+    // another lane's (later-scheduled) zeroing of the same slot, so pass 1
+    // never runs or runs with e = 0 for that row/column (+-Inf outputs).
+    barrier();
     // ra/rb (bf16) -> ha/hb (half). Pass 0 converts unscaled and records the
     // out-of-range maxima: only a word whose bits exceed 65504 (Inf/NaN
     // included -- the screen is one vector max) takes the careful look that

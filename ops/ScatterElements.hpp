@@ -186,11 +186,21 @@ class ScatterElements : public BufferFactory {
                     out_buf->transferWriteBarrier(m_cmd_->get(), region.size);
                     vkCmdCopyBuffer(m_cmd_->get(), src_buf->getBuffer(),
                                     out_buf->getBuffer(), 1, &region);
-                    // Leave out_buf in SHADER_READ for the scatter dispatch
-                    // (read-modify-write: the shader reads then CAS-writes).
-                    // Restore src to SHADER_READ for any downstream consumer.
-                    out_buf->readBarrier(m_cmd_->get(), region.size);
-                    src_buf->readBarrier(m_cmd_->get(), region.size);
+                    // Copy -> scatter dispatch. The source stage must include
+                    // TRANSFER: readBarrier()/writeBarrier() use COMPUTE ->
+                    // COMPUTE stage masks, which do not order the copy before
+                    // the dispatch (MoltenVK then lets the scatter run before
+                    // or during the copy, and the copy overwrites scattered
+                    // elements with the data input). out_buf is read AND
+                    // written by the shader (read-modify-write CAS). src is
+                    // handed back to SHADER_READ for downstream consumers.
+                    out_buf->transferBarrier(
+                        m_cmd_->get(),
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        region.size);
+                    src_buf->transferBarrier(m_cmd_->get(),
+                                             VK_ACCESS_SHADER_READ_BIT,
+                                             region.size);
                 }
             }
             objs_.emplace_back(out_buf);
