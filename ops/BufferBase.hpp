@@ -303,8 +303,8 @@ struct alignas(16) MoePC {
     int inter;       // I
     int num_experts; // E
     int w_int8;      // 1: the pool is int8 codes with an fp32 scale per row
-    int _pad1;
-    int _pad2;
+    int mode;        // 0 GEMV, 1 route, 2 grouped GEMM, 3 combine (MoeDown)
+    int max_tiles;   // route table size (shaders/common/moe_common.comp)
 };
 static_assert(sizeof(MoePC) == 32, "MoePC layout drift");
 

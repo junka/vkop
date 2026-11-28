@@ -135,8 +135,17 @@ template <typename T> bool down_matches(const MoeShape &s, bool int8) {
 const std::vector<MoeShape> kShapes = {
     {1, 2, 6, 96, 40},   // decode, tail lanes (96 % 32 == 0 but 40 % 32 != 0)
     {5, 4, 6, 100, 42},  // tails in both H and I, top-4
-    {33, 1, 3, 64, 30},  // prefill, top-1, I not a multiple of the 4-row band
+    {33, 1, 3, 64, 30},  // top-1, I not a multiple of the 8-row band
+    {70, 4, 7, 72, 50},  // 280 rows: several full + partial 32-row tiles per
+                         // expert, and H / I tails inside a 32x32 tile
+    {3, 2, 40, 64, 32},  // more experts than rows: most experts get none
 };
+
+// Both execution paths for every shape: the decode GEMV (forced by a
+// threshold no shape reaches) and the routed grouped GEMM (forced by a
+// threshold of 1 token), so neither is only exercised by the shapes that
+// happen to cross the default.
+const char *const kPaths[] = {"100000", "1"};
 
 class MoeFfnTest : public ::testing::Test {
   protected:
@@ -145,36 +154,46 @@ class MoeFfnTest : public ::testing::Test {
         setenv("VKOP_BUFFER_BACKEND", "1", 1);
         torch::manual_seed(7);
     }
+    void TearDown() override { unsetenv("VKOP_MOE_GROUPED_MIN_T"); }
 };
 
+#define FOR_EACH_PATH_AND_SHAPE(body)                                      \
+    for (const char *path : kPaths) {                                      \
+        setenv("VKOP_MOE_GROUPED_MIN_T", path, 1);                         \
+        for (const auto &s : kShapes) {                                    \
+            SCOPED_TRACE(std::string("grouped_min_t=") + path +            \
+                         " T=" + std::to_string(s.tokens) +                \
+                         " K=" + std::to_string(s.top_k));                 \
+            body;                                                          \
+        }                                                                  \
+    }
+
 TEST_F(MoeFfnTest, GateUpFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<float>(s, false));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, false)));
 }
 TEST_F(MoeFfnTest, GateUpFp16) {
-    for (const auto &s : kShapes)
-        EXPECT_TRUE(gate_up_matches<uint16_t>(s, false));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, false)));
 }
 TEST_F(MoeFfnTest, DownFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<float>(s, false));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, false)));
 }
 TEST_F(MoeFfnTest, DownFp16) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<uint16_t>(s, false));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, false)));
 }
 // int8 pools (per-row codes + fp32 scales) against the DEQUANTIZED pool, so
 // the tolerance is the kernel's, not the quantizer's. The odd row widths put
 // rows at byte offsets that are not word aligned.
 TEST_F(MoeFfnTest, GateUpInt8PoolFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<float>(s, true));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, true)));
 }
 TEST_F(MoeFfnTest, GateUpInt8PoolFp16) {
-    for (const auto &s : kShapes)
-        EXPECT_TRUE(gate_up_matches<uint16_t>(s, true));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, true)));
 }
 TEST_F(MoeFfnTest, DownInt8PoolFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<float>(s, true));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, true)));
 }
 TEST_F(MoeFfnTest, DownInt8PoolFp16) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<uint16_t>(s, true));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, true)));
 }
 
 } // namespace

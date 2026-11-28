@@ -7,16 +7,26 @@
 //
 // W is the layer's expert pool [E, H, I], each row an (out, in) row of I
 // inputs (an int8 pool adds one fp32 scale per pool row, [E, H]).
-// Workgroup (t, band): ROWS output rows, LANES lanes per row striding
-// over I for every slot; the slot sum is linear, so each lane keeps one
-// weighted partial and one shared-memory reduction finishes the row. fp32
-// accumulation in both builds.
+//
+// Paths (modes, see ../common/moe_common.comp):
+//   mode 0, decode: workgroup (t, band of 8 outputs), 32 lanes per output
+//     striding over I for every slot; the slot sum is linear, so each lane
+//     keeps one weighted partial and one shared-memory reduction finishes
+//     the row.
+//   modes 1 + 2 + 3, prefill: route the T*K rows by expert; one workgroup per
+//     (tile of <= 32 rows of one expert, 32 outputs) writes the UNWEIGHTED
+//     per-slot product to the fp32 scratch ys [T*K, H]; mode 3 then folds the
+//     slots, y[t] = sum_s w[t,s] * ys[t*K + s]. A tile cannot sum a token's
+//     slots itself -- they sit in other experts' tiles -- and summing them in
+//     a fixed slot order keeps the result deterministic, which float atomics
+//     would not.
+// fp32 accumulation in both builds.
 
 #include "../common/buffer_common.comp"
 
 #define LANES 32
-#define ROWS 4
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#define BAND 8
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef FP16
 #define ELEM float16_t
@@ -30,6 +40,8 @@ layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
 layout(set = 0, binding = 3) readonly buffer RW { ELEM data[]; } uRW;
 layout(set = 0, binding = 4) readonly buffer W { uint data[]; } uW;
 layout(set = 0, binding = 5) readonly buffer Scale { float data[]; } uScale;
+layout(set = 0, binding = 6) buffer Route { int data[]; } uRoute;
+layout(set = 0, binding = 7) buffer Ys { float data[]; } uYs;
 
 layout(push_constant) uniform PC_uMoe {
     int tokens;
@@ -38,36 +50,21 @@ layout(push_constant) uniform PC_uMoe {
     int inter;
     int num_experts;
     int w_int8;     // 1: the pool is int8 codes with per-row scales
-    int _pad1;
-    int _pad2;
+    int mode;       // 0 GEMV, 1 route, 2 grouped, 3 combine
+    int max_tiles;  // modes 1/2: route table size, see moe_common.comp
 } uP;
 
-// The expert pool is bound as raw words and decoded per element, so one
-// pipeline serves all three pool formats (push constant w_int8):
-//   0: the activation width -- fp32 bits (base build) or two halves per word
-//      (-DFP16 build)
-//   1: int8 codes, four per word, times a per-row fp32 scale (Scale binding)
-float pool_at(uint i) {
-    if (uP.w_int8 != 0) {
-        const uint w = uW.data[i >> 2];
-        return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
-    }
-#ifdef FP16
-    const uint w = uW.data[i >> 1];
-    return unpackHalf2x16(w)[i & 1u];
-#else
-    return uintBitsToFloat(uW.data[i]);
-#endif
-}
+#include "../common/moe_common.comp"
 
-shared float red[ROWS * LANES];
+// ---------------------------------------------------------------- mode 0
+shared float red[BAND * LANES];
 
-void main() {
+void gemv() {
     const uint t = gl_WorkGroupID.x;
     const uint lid = gl_LocalInvocationID.x;
     const uint r = lid / LANES;
     const uint lane = lid % LANES;
-    const uint row = gl_WorkGroupID.y * ROWS + r;
+    const uint row = gl_WorkGroupID.y * BAND + r;
     const uint H = uint(uP.hidden);
     const uint I = uint(uP.inter);
     const uint K = uint(uP.top_k);
@@ -77,7 +74,7 @@ void main() {
     if (live) {
         for (uint s = 0u; s < K; ++s) {
             const uint ts = t * K + s;
-            const uint e = uint(clamp(uIds.data[ts], 0, uP.num_experts - 1));
+            const uint e = moe_expert_of(ts);
             const float wt = float(uRW.data[ts]);
             const uint wbase = (e * H + row) * I;
             const uint hbase = ts * I;
@@ -97,5 +94,81 @@ void main() {
     }
     if (lane == 0u && live) {
         uOut.data[t * H + row] = ELEM(red[lid]);
+    }
+}
+
+// ---------------------------------------------------------------- mode 2
+shared float hs[MOE_TM][MOE_TK + 1];
+shared float ws[MOE_TN][MOE_TK + 1];
+
+void grouped() {
+    const uint tile = gl_WorkGroupID.x;
+    const int ex = uRoute.data[tile];
+    if (ex < 0) return;                             // uniform per workgroup
+    const uint e = uint(ex);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint H = uint(uP.hidden);
+    const uint I = uint(uP.inter);
+    const uint mt = uint(uP.max_tiles);
+    const uint n_base = gl_WorkGroupID.y * MOE_TN;
+    const uint m = tid % MOE_TM;
+    const uint ng = tid / MOE_TM;                   // 0..7
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint kb = 0u; kb < I; kb += MOE_TK) {
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint idx = tid * 4u + q;
+            const uint a = idx / MOE_TK;
+            const uint kk = idx % MOE_TK;
+            const uint k = kb + kk;
+            const int rid = uRoute.data[mt + tile * MOE_TM + a];
+            hs[a][kk] = (rid >= 0 && k < I)
+                            ? float(uH.data[uint(rid) * I + k]) : 0.0;
+            const uint n = n_base + a;
+            ws[a][kk] = (n < H && k < I) ? pool_at((e * H + n) * I + k) : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < MOE_TK; ++kk) {
+            const float hv = hs[m][kk];
+            for (uint j = 0u; j < 4u; ++j) acc[j] += hv * ws[ng * 4u + j][kk];
+        }
+        barrier();
+    }
+    const int rid = uRoute.data[mt + tile * MOE_TM + m];
+    if (rid < 0) return;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint n = n_base + ng * 4u + j;
+        if (n >= H) continue;
+        float v = acc[j];
+        if (uP.w_int8 != 0) v *= uScale.data[e * H + n];
+        uYs.data[uint(rid) * H + n] = v;
+    }
+}
+
+// ---------------------------------------------------------------- mode 3
+void combine() {
+    const uint H = uint(uP.hidden);
+    const uint K = uint(uP.top_k);
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(uP.tokens) * H) return;
+    const uint t = i / H;
+    const uint m = i % H;
+    float y = 0.0;
+    for (uint s = 0u; s < K; ++s) {
+        const uint ts = t * K + s;
+        y += float(uRW.data[ts]) * uYs.data[ts * H + m];
+    }
+    uOut.data[i] = ELEM(y);
+}
+
+void main() {
+    if (uP.mode == 1) {
+        moe_route();
+    } else if (uP.mode == 2) {
+        grouped();
+    } else if (uP.mode == 3) {
+        combine();
+    } else {
+        gemv();
     }
 }

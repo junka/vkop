@@ -1,0 +1,83 @@
+// Shared by shaders/buffer/moe_gate_up.comp and moe_down.comp
+// (ops/MoeFFN.hpp). Included after the including shader has declared uP (the
+// MoePC push constants), uIds, uW, uScale and uRoute.
+//
+// Modes (uP.mode):
+//   0  GEMV: one workgroup per (token or token-slot, band of output rows),
+//      each reading its expert's rows directly. The decode path.
+//   1  ROUTE: one workgroup sorts the T*K (token, slot) rows by expert into
+//      uRoute (layout below). The prefill path's first pass.
+//   2  GROUPED: one workgroup per (32-row tile of ONE expert's rows, 32
+//      outputs); the expert's weight tile is staged in shared memory once and
+//      used by all 32 rows. The prefill path's GEMM.
+//   3  COMBINE (MoeDown only): y[t] = sum_s w[t,s] * ys[t*K + s].
+//
+// uRoute layout (int words), with TM = MOE_TM rows per tile and
+// max_tiles = ceil(T*K / TM) + E (a tile never straddles two experts, so
+// each expert's segment is padded up to a whole number of tiles):
+//   [0, max_tiles)                        tile -> expert, -1 for an unused tile
+//   [max_tiles, max_tiles * (1 + TM))     tile rows: row id t*K + s, -1 = pad
+// Within one expert the row order depends on atomics, but every row is
+// computed on its own with a fixed accumulation order, so results do not.
+
+#define MOE_TM 32
+#define MOE_TN 32
+#define MOE_TK 32
+#define MOE_MAX_E 256
+
+// The expert pool is bound as raw words and decoded per element, so one
+// pipeline serves all three pool formats (uP.w_int8):
+//   0: the activation width -- fp32 bits (base build) or two halves per word
+//      (-DFP16 build)
+//   1: int8 codes, four per word, times a per-row fp32 scale (uScale), which
+//      the caller applies once after the row's dot product
+float pool_at(uint i) {
+    if (uP.w_int8 != 0) {
+        const uint w = uW.data[i >> 2];
+        return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
+    }
+#ifdef FP16
+    const uint w = uW.data[i >> 1];
+    return unpackHalf2x16(w)[i & 1u];
+#else
+    return uintBitsToFloat(uW.data[i]);
+#endif
+}
+
+uint moe_expert_of(uint row) {
+    return uint(clamp(uIds.data[row], 0, uP.num_experts - 1));
+}
+
+shared uint moe_cnt[MOE_MAX_E];
+shared uint moe_cur[MOE_MAX_E];
+
+// Mode 1. Launched as ONE workgroup of gl_WorkGroupSize.x threads.
+void moe_route() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nthr = gl_WorkGroupSize.x;
+    const uint E = uint(uP.num_experts);
+    const uint rows = uint(uP.tokens * uP.top_k);
+    const uint max_tiles = uint(uP.max_tiles);
+    for (uint e = tid; e < E; e += nthr) moe_cnt[e] = 0u;
+    barrier();
+    for (uint i = tid; i < rows; i += nthr) atomicAdd(moe_cnt[moe_expert_of(i)], 1u);
+    for (uint p = tid; p < max_tiles * MOE_TM; p += nthr)
+        uRoute.data[max_tiles + p] = -1;
+    barrier();
+    if (tid == 0u) {
+        uint tile = 0u;
+        for (uint e = 0u; e < E; ++e) {
+            moe_cur[e] = tile * MOE_TM;
+            const uint n = (moe_cnt[e] + MOE_TM - 1u) / MOE_TM;
+            for (uint j = 0u; j < n; ++j) uRoute.data[tile + j] = int(e);
+            tile += n;
+        }
+        for (; tile < max_tiles; ++tile) uRoute.data[tile] = -1;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint i = tid; i < rows; i += nthr) {
+        const uint pos = atomicAdd(moe_cur[moe_expert_of(i)], 1u);
+        uRoute.data[max_tiles + pos] = int(i);
+    }
+}

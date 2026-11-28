@@ -11,20 +11,22 @@
 // (onnx2vkop --expert-quant int8) carries one fp32 scale per pool row,
 // [E, 2I]; the row's dot product is scaled once at the end.
 //
-// Geometry: workgroup (ts, band) with ts = t*K + s; ROWS output rows per
-// workgroup, LANES lanes per row striding over H, reduced in shared memory
-// (no subgroup-size assumption). Accumulation is fp32 in both builds; the
-// -DFP16 build only stores x/W/h as float16_t.
-//
-// This is the decode GEMV. A prefill runs the same kernel with T > 1: correct,
-// but every (token, slot) re-reads its expert's rows, where a grouped GEMM
-// would read each selected expert once.
+// Two paths (modes, see ../common/moe_common.comp):
+//   mode 0, decode: workgroup (t*K + s, band of 8 outputs), LANES lanes per
+//     output striding over H, reduced in shared memory. Every (token, slot)
+//     reads its expert's rows itself -- right for a handful of tokens.
+//   modes 1 + 2, prefill: route the T*K rows by expert, then one workgroup
+//     per (tile of <= 32 rows of one expert, 32 outputs) stages x and both
+//     weight halves in shared memory, so a weight tile is read once per 32
+//     rows instead of once per row.
+// Accumulation is fp32 in both builds; the -DFP16 build only stores x and h
+// as float16_t.
 
 #include "../common/buffer_common.comp"
 
 #define LANES 32
-#define ROWS 4
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#define BAND 8
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef FP16
 #define ELEM float16_t
@@ -37,6 +39,7 @@ layout(set = 0, binding = 1) readonly buffer X { ELEM data[]; } uX;
 layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
 layout(set = 0, binding = 3) readonly buffer W { uint data[]; } uW;
 layout(set = 0, binding = 4) readonly buffer Scale { float data[]; } uScale;
+layout(set = 0, binding = 5) buffer Route { int data[]; } uRoute;
 
 layout(push_constant) uniform PC_uMoe {
     int tokens;
@@ -45,43 +48,28 @@ layout(push_constant) uniform PC_uMoe {
     int inter;
     int num_experts;
     int w_int8;     // 1: the pool is int8 codes with per-row scales
-    int _pad1;
-    int _pad2;
+    int mode;       // 0 GEMV, 1 route, 2 grouped
+    int max_tiles;  // modes 1/2: route table size, see moe_common.comp
 } uP;
 
-// The expert pool is bound as raw words and decoded per element, so one
-// pipeline serves all three pool formats (push constant w_int8):
-//   0: the activation width -- fp32 bits (base build) or two halves per word
-//      (-DFP16 build)
-//   1: int8 codes, four per word, times a per-row fp32 scale (Scale binding)
-float pool_at(uint i) {
-    if (uP.w_int8 != 0) {
-        const uint w = uW.data[i >> 2];
-        return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
-    }
-#ifdef FP16
-    const uint w = uW.data[i >> 1];
-    return unpackHalf2x16(w)[i & 1u];
-#else
-    return uintBitsToFloat(uW.data[i]);
-#endif
-}
+#include "../common/moe_common.comp"
 
-shared float red_g[ROWS * LANES];
-shared float red_u[ROWS * LANES];
+float silu_mul(float g, float u) { return g / (1.0 + exp(-g)) * u; }
 
-void main() {
+// ---------------------------------------------------------------- mode 0
+shared float red_g[BAND * LANES];
+shared float red_u[BAND * LANES];
+
+void gemv() {
     const uint ts = gl_WorkGroupID.x;               // t * K + s
     const uint lid = gl_LocalInvocationID.x;
     const uint r = lid / LANES;
     const uint lane = lid % LANES;
-    const uint row = gl_WorkGroupID.y * ROWS + r;
+    const uint row = gl_WorkGroupID.y * BAND + r;
     const uint H = uint(uP.hidden);
     const uint I = uint(uP.inter);
     const uint t = ts / uint(uP.top_k);
-    // ids come from TopK over E logits, so they are in range; clamping only
-    // keeps a corrupted id from reading outside the pool.
-    const uint e = uint(clamp(uIds.data[ts], 0, uP.num_experts - 1));
+    const uint e = moe_expert_of(ts);
     const bool live = row < I;
 
     float g = 0.0;
@@ -113,6 +101,78 @@ void main() {
             gs *= uScale.data[e * 2u * I + row];
             us *= uScale.data[e * 2u * I + I + row];
         }
-        uOut.data[ts * I + row] = ELEM(gs / (1.0 + exp(-gs)) * us);
+        uOut.data[ts * I + row] = ELEM(silu_mul(gs, us));
+    }
+}
+
+// ---------------------------------------------------------------- mode 2
+shared float xs[MOE_TM][MOE_TK + 1];
+shared float wg[MOE_TN][MOE_TK + 1];
+shared float wu[MOE_TN][MOE_TK + 1];
+
+void grouped() {
+    const uint tile = gl_WorkGroupID.x;
+    const int ex = uRoute.data[tile];
+    if (ex < 0) return;                             // uniform per workgroup
+    const uint e = uint(ex);
+    const uint tid = gl_LocalInvocationID.x;
+    const uint H = uint(uP.hidden);
+    const uint I = uint(uP.inter);
+    const uint K = uint(uP.top_k);
+    const uint mt = uint(uP.max_tiles);
+    const uint n_base = gl_WorkGroupID.y * MOE_TN;
+    // This thread's outputs: row m of the tile, columns ng*4 .. ng*4+3.
+    const uint m = tid % MOE_TM;
+    const uint ng = tid / MOE_TM;                   // 0..7
+    float g[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float u[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint kb = 0u; kb < H; kb += MOE_TK) {
+        // 256 threads x 4 = one 32x32 tile each of x, W_gate, W_up.
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint idx = tid * 4u + q;
+            const uint a = idx / MOE_TK;            // tile row / output row
+            const uint kk = idx % MOE_TK;
+            const uint k = kb + kk;
+            const int rid = uRoute.data[mt + tile * MOE_TM + a];
+            xs[a][kk] = (rid >= 0 && k < H)
+                            ? float(uX.data[(uint(rid) / K) * H + k]) : 0.0;
+            const uint n = n_base + a;
+            const bool wl = n < I && k < H;
+            wg[a][kk] = wl ? pool_at((e * 2u * I + n) * H + k) : 0.0;
+            wu[a][kk] = wl ? pool_at((e * 2u * I + I + n) * H + k) : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < MOE_TK; ++kk) {
+            const float xv = xs[m][kk];
+            for (uint j = 0u; j < 4u; ++j) {
+                g[j] += xv * wg[ng * 4u + j][kk];
+                u[j] += xv * wu[ng * 4u + j][kk];
+            }
+        }
+        barrier();
+    }
+    const int rid = uRoute.data[mt + tile * MOE_TM + m];
+    if (rid < 0) return;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint n = n_base + ng * 4u + j;
+        if (n >= I) continue;
+        float gs = g[j];
+        float us = u[j];
+        if (uP.w_int8 != 0) {
+            gs *= uScale.data[e * 2u * I + n];
+            us *= uScale.data[e * 2u * I + I + n];
+        }
+        uOut.data[uint(rid) * I + n] = ELEM(silu_mul(gs, us));
+    }
+}
+
+void main() {
+    if (uP.mode == 1) {
+        moe_route();
+    } else if (uP.mode == 2) {
+        grouped();
+    } else {
+        gemv();
     }
 }

@@ -12,10 +12,15 @@
 // no host round trip and no copy. Weights are stored (out, in) -- HF's layout
 // -- so each output is a dot product over contiguous memory.
 //
-// The kernels are row-per-subgroup GEMVs: one workgroup per (token, slot) or
-// token and a band of output rows. That is the decode shape; a prefill reads
-// each selected expert once per token, which is correct but not the grouped
-// GEMM a long prefill wants (see shaders/buffer/moe_gate_up.comp).
+// Two paths, picked by the token count T (VKOP_MOE_GROUPED_MIN_T, default 8):
+//   decode (T small): row GEMVs, one workgroup per (token[, slot], band of 8
+//     outputs), each reading its expert's rows directly;
+//   prefill: a routing pass sorts the T*K rows by expert into op-owned
+//     scratch, then a grouped GEMM tiles each expert's rows 32 at a time so a
+//     weight tile is read once per 32 rows; MoeDown writes unweighted per-slot
+//     products to fp32 scratch and folds the slots in a fixed order (a third
+//     pass), which keeps the sum deterministic.
+// See shaders/common/moe_common.comp for the route table layout.
 //
 // Two builds each, chosen by the data dtype: fp32 and native fp16 (float16_t
 // storage, fp32 accumulation). x, h, y and w share that dtype; ids are int32
@@ -26,6 +31,8 @@
 #ifndef OPS_MOE_FFN_HPP_
 #define OPS_MOE_FFN_HPP_
 
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -40,8 +47,38 @@ namespace ops {
 
 namespace moe_detail {
 
-// Rows per workgroup; must match ROWS in the shaders (4 rows x 32 lanes).
-constexpr int kRows = 4;
+// GEMV: outputs per workgroup (BAND in the shaders: 8 rows x 32 lanes).
+constexpr int kBand = 8;
+// Grouped GEMM tile (MOE_TM x MOE_TN in moe_common.comp) and route limits.
+constexpr int kTileRows = 32;
+constexpr int kTileCols = 32;
+constexpr int kMaxExperts = 256;
+
+// Below this many tokens the GEMV path wins: each (token, slot) then reads
+// its expert's rows once anyway, and the route pass is pure overhead.
+// Read per execute, not cached: a test switches paths within one process.
+inline int grouped_min_tokens() {
+    const char *e = std::getenv("VKOP_MOE_GROUPED_MIN_T");
+    return e ? std::max(1, std::atoi(e)) : 8;
+}
+
+// Route table words for T*K rows over E experts (moe_common.comp layout).
+inline int max_tiles(int rows, int experts) {
+    return (rows + kTileRows - 1) / kTileRows + experts;
+}
+
+// Grow-only op scratch: shapes repeat across rounds, so reallocating per
+// execute would only churn.
+inline void ensure_scratch(std::shared_ptr<VulkanBuffer> &buf, size_t &have,
+                           size_t bytes,
+                           std::shared_ptr<VulkanDevice> &dev) {
+    bytes = std::max<size_t>(bytes, 16);
+    if (buf && have >= bytes) return;
+    buf = std::make_shared<VulkanBuffer>(
+        dev, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    have = bytes;
+}
 
 inline void require_float_like(const std::shared_ptr<core::ITensor> &t,
                                const std::type_info &want, const char *op,
@@ -141,6 +178,7 @@ class MoeGateUpBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // ids
                             DESCRIPTOR_TYPE_STORAGE, // W_gu
                             DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
+                            DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
                         },
                         sizeof(MoePC), fp16) {}
 
@@ -177,6 +215,18 @@ class MoeGateUpBuffer : public BufferFactory {
         moe_detail::require_float_like(outputs[0], want, kOp, "h");
         const auto scale = inputs.size() > 3 ? inputs[3] : nullptr;
 
+        if (experts > moe_detail::kMaxExperts) {
+            throw std::runtime_error("MoeGateUp: more than 256 experts");
+        }
+        const bool grouped = tokens >= moe_detail::grouped_min_tokens();
+        const int tiles = moe_detail::max_tiles(tokens * top_k, experts);
+        moe_detail::ensure_scratch(
+            route_, route_bytes_,
+            grouped ? sizeof(int) * static_cast<size_t>(tiles) *
+                          (1 + moe_detail::kTileRows)
+                    : 0,
+            m_dev_);
+
         int w_int8 = 0;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
@@ -190,6 +240,7 @@ class MoeGateUpBuffer : public BufferFactory {
                 [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
                 [&](const auto &t) { bind_ssbo<float>(t, false); });
         });
+        objs_.emplace_back(route_);
         MoePC pc{};
         pc.w_int8 = w_int8;
         pc.tokens = tokens;
@@ -197,9 +248,21 @@ class MoeGateUpBuffer : public BufferFactory {
         pc.hidden = hidden;
         pc.inter = inter;
         pc.num_experts = experts;
-        submit(&pc, tokens * top_k,
-               (inter + moe_detail::kRows - 1) / moe_detail::kRows, 1);
+        pc.max_tiles = tiles;
+        if (!grouped) {
+            pc.mode = 0;
+            submit(&pc, tokens * top_k, UP_DIV(inter, moe_detail::kBand), 1);
+            return;
+        }
+        pc.mode = 1;
+        submit(&pc, 1, 1, 1);
+        route_->shaderWriteBarrier(m_cmd_->get());
+        pc.mode = 2;
+        submit(&pc, tiles, UP_DIV(inter, moe_detail::kTileCols), 1);
     }
+
+    std::shared_ptr<VulkanBuffer> route_;
+    size_t route_bytes_ = 0;
 };
 
 class MoeDownBuffer : public BufferFactory {
@@ -213,6 +276,8 @@ class MoeDownBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // routing weights
                             DESCRIPTOR_TYPE_STORAGE, // W_d
                             DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
+                            DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
+                            DESCRIPTOR_TYPE_STORAGE, // per-slot ys (scratch)
                         },
                         sizeof(MoePC), fp16) {}
 
@@ -251,6 +316,24 @@ class MoeDownBuffer : public BufferFactory {
         moe_detail::require_float_like(outputs[0], want, kOp, "y");
         const auto scale = inputs.size() > 4 ? inputs[4] : nullptr;
 
+        if (experts > moe_detail::kMaxExperts) {
+            throw std::runtime_error("MoeDown: more than 256 experts");
+        }
+        const bool grouped = tokens >= moe_detail::grouped_min_tokens();
+        const int tiles = moe_detail::max_tiles(tokens * top_k, experts);
+        moe_detail::ensure_scratch(
+            route_, route_bytes_,
+            grouped ? sizeof(int) * static_cast<size_t>(tiles) *
+                          (1 + moe_detail::kTileRows)
+                    : 0,
+            m_dev_);
+        moe_detail::ensure_scratch(
+            ys_, ys_bytes_,
+            grouped ? sizeof(float) * static_cast<size_t>(tokens) * top_k *
+                          hidden
+                    : 0,
+            m_dev_);
+
         int w_int8 = 0;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
@@ -265,6 +348,8 @@ class MoeDownBuffer : public BufferFactory {
                 [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
                 [&](const auto &t) { bind_ssbo<float>(t, false); });
         });
+        objs_.emplace_back(route_);
+        objs_.emplace_back(ys_);
         MoePC pc{};
         pc.w_int8 = w_int8;
         pc.tokens = tokens;
@@ -272,9 +357,26 @@ class MoeDownBuffer : public BufferFactory {
         pc.hidden = hidden;
         pc.inter = inter;
         pc.num_experts = experts;
-        submit(&pc, tokens,
-               (hidden + moe_detail::kRows - 1) / moe_detail::kRows, 1);
+        pc.max_tiles = tiles;
+        if (!grouped) {
+            pc.mode = 0;
+            submit(&pc, tokens, UP_DIV(hidden, moe_detail::kBand), 1);
+            return;
+        }
+        pc.mode = 1;
+        submit(&pc, 1, 1, 1);
+        route_->shaderWriteBarrier(m_cmd_->get());
+        pc.mode = 2;
+        submit(&pc, tiles, UP_DIV(hidden, moe_detail::kTileCols), 1);
+        ys_->shaderWriteBarrier(m_cmd_->get());
+        pc.mode = 3;
+        submit(&pc, UP_DIV(tokens * hidden, 256), 1, 1);
     }
+
+    std::shared_ptr<VulkanBuffer> route_;
+    size_t route_bytes_ = 0;
+    std::shared_ptr<VulkanBuffer> ys_;
+    size_t ys_bytes_ = 0;
 };
 
 class MoeGateUp : public PimplFacade {
