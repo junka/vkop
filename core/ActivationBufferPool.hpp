@@ -65,22 +65,46 @@ class ActivationBufferPool {
         if (list != free_.end() && !list->second.empty()) {
             Entry *entry = list->second.back();
             list->second.pop_back();
-            entry->free = false;
-            entry->idle_rounds = 0;
-            if (entry->pending) {
-                entry->buffer->set_reuse_pending(true);
-                pending_out_.push_back(entry->buffer.get());
-            }
+            take(*entry, bytes);
             ++hits_;
             return entry->buffer;
+        }
+        // Best fit: the smallest free buffer of the same usage/memory that
+        // holds `bytes` and wastes at most fit_slack() x, handed out as an
+        // exact-length view so no consumer sees a larger buffer. The view
+        // keeps the root alive; the root is free again once the view dies.
+        if (best_fit_enabled()) {
+            Entry *best = nullptr;
+            std::vector<Entry *> *best_list = nullptr;
+            const double cap = static_cast<double>(bytes) * fit_slack();
+            for (auto &item : free_) {
+                const Key &k = item.first;
+                if (k.device != dev.get() || k.flags != flags ||
+                    k.properties != properties || k.bytes < bytes ||
+                    static_cast<double>(k.bytes) > cap || item.second.empty())
+                    continue;
+                if (!best || k.bytes < best->key.bytes) {
+                    best = item.second.back();
+                    best_list = &item.second;
+                }
+            }
+            if (best) {
+                best_list->pop_back();
+                take(*best, bytes);
+                ++fit_hits_;
+                return std::make_shared<VulkanBuffer>(best->buffer, 0, bytes);
+            }
         }
         auto buffer =
             std::make_shared<VulkanBuffer>(dev, bytes, flags, properties);
         auto entry = std::make_unique<Entry>();
         entry->buffer = buffer;
         entry->key = key;
+        Entry *e = entry.get();
         entries_.emplace(buffer.get(), std::move(entry));
         ++allocations_;
+        e->in_use_bytes = bytes;
+        note_in_use(static_cast<int64_t>(bytes));
         return buffer;
     }
 
@@ -223,6 +247,11 @@ class ActivationBufferPool {
                      entries_.size(), owned_bytes / 1048576.0,
                      free_bytes / 1048576.0, scratch_allocations_,
                      scratch_hits_, scratch_bytes / 1048576.0);
+        std::fprintf(stderr,
+                     "[activation-reuse] best-fit hits=%zu, live peak %.2f MiB "
+                     "(requested bytes in use at once) vs owned %.2f MiB\n",
+                     fit_hits_, in_use_peak_ / 1048576.0,
+                     owned_bytes / 1048576.0);
         // VKOP_ACTIVATION_REUSE_STATS=2: owned buffers by size (exact-size
         // keying means each size's own concurrent maximum is what stays).
         const char *lv = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
@@ -273,6 +302,8 @@ class ActivationBufferPool {
         // Waiting in held_ for its other owners to let go.
         bool held = false;
         uint32_t idle_rounds = 0;
+        // bytes the current holder asked for (<= key.bytes under best fit)
+        size_t in_use_bytes = 0;
     };
     struct Scratch {
         std::shared_ptr<VulkanBuffer> buffer;
@@ -280,8 +311,40 @@ class ActivationBufferPool {
         bool busy;
     };
 
+    static bool best_fit_enabled() {
+        static const bool on = [] {
+            const char *e = std::getenv("VKOP_REUSE_BESTFIT");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+    static double fit_slack() {
+        static const double v = [] {
+            const char *e = std::getenv("VKOP_REUSE_FIT_SLACK");
+            const double d = e ? std::atof(e) : 2.0;
+            return d >= 1.0 ? d : 2.0;
+        }();
+        return v;
+    }
+    void take(Entry &entry, size_t bytes) {
+        entry.free = false;
+        entry.idle_rounds = 0;
+        if (entry.pending) {
+            entry.buffer->set_reuse_pending(true);
+            pending_out_.push_back(entry.buffer.get());
+        }
+        entry.in_use_bytes = bytes;
+        note_in_use(static_cast<int64_t>(bytes));
+    }
+    void note_in_use(int64_t delta) {
+        in_use_ += delta;
+        if (in_use_ > in_use_peak_) in_use_peak_ = in_use_;
+    }
+
     bool try_free(Entry &entry, bool pending) {
         if (entry.buffer.use_count() != 1) return false;
+        note_in_use(-static_cast<int64_t>(entry.in_use_bytes));
+        entry.in_use_bytes = 0;
         entry.free = true;
         entry.pending = pending;
         entry.idle_rounds = 0;
@@ -303,6 +366,8 @@ class ActivationBufferPool {
     std::vector<Scratch> scratch_;
     std::function<void()> host_sync_;
     size_t allocations_ = 0, hits_ = 0, freed_ = 0, trimmed_ = 0;
+    size_t fit_hits_ = 0;
+    int64_t in_use_ = 0, in_use_peak_ = 0;
     size_t host_syncs_ = 0;
     size_t scratch_allocations_ = 0, scratch_hits_ = 0;
 };

@@ -5761,6 +5761,52 @@ double Runtime::Run() {
         activation_buffer_pool_->finish_round();
         if (std::getenv("VKOP_ACTIVATION_REUSE_STATS"))
             activation_buffer_pool_->report();
+        // STATS=2: node outputs whose memory the pool does not own, by why.
+        const char *st = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
+        if (st && st[0] == '2') {
+            std::unordered_set<const VulkanBuffer *> seen;
+            std::map<std::string, std::pair<size_t, size_t>> why; // n, bytes
+            std::vector<std::pair<size_t, std::string>> big;
+            for (size_t ni = 0; ni < node_output_tensors_.size(); ++ni) {
+                for (const auto &t : node_output_tensors_[ni]) {
+                    if (!t) continue;
+                    auto b = std::dynamic_pointer_cast<VulkanBuffer>(
+                        t->gpu_buffer());
+                    if (!b) continue;
+                    const VulkanBuffer *root =
+                        b->is_view_range() ? b->parent().get() : b.get();
+                    if (activation_buffer_pool_->owns(root) ||
+                        !seen.insert(root).second)
+                        continue;
+                    std::string r =
+                        t->get_prealloc_keep()        ? "prealloc_keep"
+                        : t->has_shape_ssbo()         ? "shape_ssbo"
+                        : t->get_host_authoritative() ? "host_authoritative"
+                        : t->get_host_copy_valid()    ? "host_copy_valid"
+                        : t->is_read_only_leaf()      ? "read_only_leaf"
+                        : (t->dtype() != typeid(float) &&
+                           t->dtype() != typeid(uint16_t))
+                            ? "non-float dtype"
+                            : "other (multi-producer / pre-reuse alloc)";
+                    auto &w = why[r];
+                    ++w.first;
+                    w.second += root->getSize();
+                    big.emplace_back(root->getSize(),
+                                     node_ops_[ni]->get_name() + " [" + r + "]");
+                }
+            }
+            for (const auto &w : why)
+                std::fprintf(stderr,
+                             "[activation-reuse] not pooled: %-42s %5zu "
+                             "buffers %9.1f MiB\n",
+                             w.first.c_str(), w.second.first,
+                             w.second.second / 1048576.0);
+            std::sort(big.begin(), big.end(),
+                      [](const auto &x, const auto &y) { return x.first > y.first; });
+            for (size_t i = 0; i < big.size() && i < 12; ++i)
+                std::fprintf(stderr, "[activation-reuse]   %9.1f MiB  %s\n",
+                             big[i].first / 1048576.0, big[i].second.c_str());
+        }
     }
 
     auto end = std::chrono::steady_clock::now();
