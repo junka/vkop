@@ -1,0 +1,93 @@
+#version 450 core
+
+// MoeGateUp (ops/MoeFFN.hpp): the gate/up projections of the expert each token
+// routed to, plus SwiGLU.
+//
+//   h[t,s,n] = silu(x[t] . W[e, n]) * (x[t] . W[e, I + n]),   e = ids[t*K + s]
+//
+// W is the layer's whole expert pool, [E, 2I, H] in HF's fused layout (gate
+// rows 0..I-1, up rows I..2I-1, each row an (out, in) row of H inputs), so the
+// expert is chosen here, on the GPU, from the router's ids.
+//
+// Geometry: workgroup (ts, band) with ts = t*K + s; ROWS output rows per
+// workgroup, LANES lanes per row striding over H, reduced in shared memory
+// (no subgroup-size assumption). Accumulation is fp32 in both builds; the
+// -DFP16 build only stores x/W/h as float16_t.
+//
+// This is the decode GEMV. A prefill runs the same kernel with T > 1: correct,
+// but every (token, slot) re-reads its expert's rows, where a grouped GEMM
+// would read each selected expert once.
+
+#include "../common/buffer_common.comp"
+
+#define LANES 32
+#define ROWS 4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef FP16
+#define ELEM float16_t
+#else
+#define ELEM float
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer Out { ELEM data[]; } uOut;
+layout(set = 0, binding = 1) readonly buffer X { ELEM data[]; } uX;
+layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
+layout(set = 0, binding = 3) readonly buffer W { ELEM data[]; } uW;
+
+layout(push_constant) uniform PC_uMoe {
+    int tokens;
+    int top_k;
+    int hidden;
+    int inter;
+    int num_experts;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+} uP;
+
+shared float red_g[ROWS * LANES];
+shared float red_u[ROWS * LANES];
+
+void main() {
+    const uint ts = gl_WorkGroupID.x;               // t * K + s
+    const uint lid = gl_LocalInvocationID.x;
+    const uint r = lid / LANES;
+    const uint lane = lid % LANES;
+    const uint row = gl_WorkGroupID.y * ROWS + r;
+    const uint H = uint(uP.hidden);
+    const uint I = uint(uP.inter);
+    const uint t = ts / uint(uP.top_k);
+    // ids come from TopK over E logits, so they are in range; clamping only
+    // keeps a corrupted id from reading outside the pool.
+    const uint e = uint(clamp(uIds.data[ts], 0, uP.num_experts - 1));
+    const bool live = row < I;
+
+    float g = 0.0;
+    float u = 0.0;
+    if (live) {
+        const uint gbase = (e * 2u * I + row) * H;
+        const uint ubase = gbase + I * H;
+        const uint xbase = t * H;
+        for (uint k = lane; k < H; k += LANES) {
+            const float xv = float(uX.data[xbase + k]);
+            g += xv * float(uW.data[gbase + k]);
+            u += xv * float(uW.data[ubase + k]);
+        }
+    }
+    red_g[lid] = g;
+    red_u[lid] = u;
+    barrier();
+    for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            red_g[lid] += red_g[lid + off];
+            red_u[lid] += red_u[lid + off];
+        }
+        barrier();
+    }
+    if (lane == 0u && live) {
+        const float gs = red_g[lid];
+        const float us = red_u[lid];
+        uOut.data[ts * I + row] = ELEM(gs / (1.0 + exp(-gs)) * us);
+    }
+}

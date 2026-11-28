@@ -175,6 +175,11 @@ inline std::string shader_key_for(vkop::ops::OpType type, bool backend_buffer,
             return {nullptr, "conv1d", false, true};
         case T::LINEAR_ATTENTION:
             return {nullptr, "linear_attention", false, true};
+        // Routed MoE experts: fp32 and native-fp16 builds.
+        case T::MOE_GATE_UP:
+            return {nullptr, "moe_gate_up", false, true};
+        case T::MOE_DOWN:
+            return {nullptr, "moe_down", false, true};
         case T::CAST:
             return {nullptr, "cast", false, false};
         case T::CLIP:

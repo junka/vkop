@@ -36,6 +36,7 @@ Fail-closed points:
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -228,6 +229,33 @@ def deferral_refusal(quant: Optional[str], unify: bool,
     return None
 
 
+#: A tensor whose payload is several source ranges concatenated (see
+#: hf_import.GraphSpec.stacks): external_data location STACK_LOCATION, the
+#: ranges as JSON [[location, offset, length], ...] under STACK_KEY. Mirrors
+#: hf_import's constants; kept here so the reader does not import the tracer.
+STACK_LOCATION = "vkop:stack"
+STACK_KEY = "vkop_stack"
+
+
+def stack_sources(tensor) -> Optional[List[Tuple[str, int, int]]]:
+    """The source ranges of a stacked tensor, or None for any other one."""
+    meta = {e.key: e.value for e in tensor.external_data}
+    if meta.get("location") != STACK_LOCATION:
+        return None
+    raw = meta.get(STACK_KEY)
+    if not raw:
+        raise DeferredWeightError(
+            f"initializer '{tensor.name}' is stacked but lists no sources")
+    srcs = [(str(loc), int(off), int(n)) for loc, off, n in json.loads(raw)]
+    total = sum(n for _, _, n in srcs)
+    want = payload_bytes(tensor)
+    if want >= 0 and total != want:
+        raise DeferredWeightError(
+            f"stacked initializer '{tensor.name}': its {len(srcs)} source(s) "
+            f"hold {total} bytes, dims x dtype is {want}")
+    return srcs
+
+
 def payload_bytes(tensor, dtype=None) -> int:
     """Bytes this initializer occupies, from dtype and dims only.
 
@@ -292,6 +320,11 @@ def _hydrate(tensor, base_dir: str) -> None:
     to honor it). The extent is derived instead, and the read is bounded, so a
     model whose side file is 3 GB cannot turn a 4 KB bias into a 3 GB read.
     """
+    if stack_sources(tensor) is not None:
+        raise DeferredWeightError(
+            f"initializer '{tensor.name}' is a stacked expert pool; it is only "
+            f"ever streamed into the trailer, never read into memory (a pass "
+            f"tried to read its values, or streaming was refused)")
     location, offset, length = _external_fields(tensor)
     path = location
     if not os.path.isabs(path):
@@ -619,6 +652,28 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
     for init in graph.initializer:
         if not uses_external_data(init):
             continue  # inline already: the bytes are in the proto
+        srcs = stack_sources(init)
+        if srcs is not None:
+            # A stacked pool (an MoE layer's experts) is streamed whatever the
+            # gates below would say: it cannot be hydrated (no single file
+            # holds it) and it is the bulk of the model. It stays a 16-bit
+            # pass-through under a byte format too -- the MoE kernels read
+            # half-precision experts.
+            if unify or rgba:
+                raise DeferredWeightError(
+                    f"'{init.name}' is a stacked weight; {refusal}")
+            if init.data_type not in (TensorProto.FLOAT16,
+                                      TensorProto.BFLOAT16):
+                raise DeferredWeightError(
+                    f"stacked '{init.name}' has dtype {init.data_type}; only "
+                    f"16-bit floats stream as a stack")
+            total = sum(n for _, _, n in srcs)
+            entry = _stream_entry(init, base_dir, STACK_LOCATION, 0, total,
+                                  sum(consumers.get(init.name,
+                                                    Counter()).values()))
+            entry["stack"] = srcs
+            deferred[init.name] = entry
+            continue
         location, offset, length = _external_fields(init)
         # Captured before `_stream_entry` runs: for a bfloat16 tensor that
         # helper flips `init.data_type` to FLOAT16 in place (so the tensor's
@@ -1193,6 +1248,16 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
         return _write_lane_major(entry, out_f, base_dir)
     if entry.get("interleave") is not None:
         return _write_interleave(entry, out_f, base_dir)
+    if entry.get("stack") is not None:
+        # Each range is a plain row of the same dtype; the conversion rules
+        # (bf16 -> fp16, or verbatim for a bf16 payload) are the entry's.
+        written = 0
+        for loc, off, n in entry["stack"]:
+            part = dict(entry)
+            part.pop("stack")
+            part.update(location=loc, offset=off, length=n)
+            written += write_payload(part, out_f, base_dir, dag_model)
+        return written
     path = source_read_path(entry, out_f, base_dir)
     remaining = entry["length"]
     # A row bf16_weights flipped (--keep-bf16: the weight lands in a slot the

@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """`--hf-checkpoint` for Qwen2-MoE (hf_builders/qwen2_moe.py).
 
-The builder's graph is the stage-1 expert-paging graph: slot s wired to expert
-s, weighted by the s-th top-k probability. So:
+The graph routes every token to the experts its router picked, through two
+custom ops (MoeGateUp / MoeDown, ops/MoeFFN.hpp) reading each layer's whole
+expert pool. So:
 
-  * with ONE expert (top-1) the routing is trivial and the graph must equal
-    HF's logits exactly (fp32, ORT), prefill and a decode step;
-  * with several experts it must equal the SAME wrapper run eagerly on the
-    real model (make_wrapper with the wired experts read from HF's fused
-    parameters) -- which proves the per-expert checkpoint aliasing
-    (`mlp.experts.s.*_proj.weight`) picks HF's expert s, gate/up in order;
-  * post_splice must declare the router TopK indices as int32 graph outputs
-    and set the causal-mask metadata the converter reads.
+  * the wrapper's eager forward (the ops' torch implementations) must equal
+    HF's own model with true routing, prefill and a decode step, for several
+    expert / top-k / norm_topk_prob settings -- this is what "the graph is
+    HF's MoE" rests on, since ORT cannot run the custom ops;
+  * post_splice must declare the router TopK indices int32 and feed them to
+    both ops directly (the exporter's Cast to int64 removed), and declare the
+    custom ops' outputs;
+  * each pool is the checkpoint's per-expert tensors concatenated, in the
+    order the kernels index (gate_e, up_e for e = 0..E-1; down_e), and the
+    converter must stream exactly those bytes (bf16 -> fp16) into the trailer.
 
-ORT's TopK emits int64, so the int32 declarations are stripped from the copy
-ORT runs (they are for the vkop converter). ORT also refuses external paths
-outside the model dir, so the ONNX goes inside the checkpoint.
+The GPU side of the same graph is checked against HF in MoeFfnTest (tests/)
+and by converting a tiny model end to end.
 """
+import copy
+import json
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -25,142 +31,178 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 onnx = pytest.importorskip("onnx")
-ort = pytest.importorskip("onnxruntime")
 
 from onnx2vkop import hf_import  # noqa: E402
 from onnx2vkop.hf_builders import qwen2_moe  # noqa: E402
 
+_PYPI = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-def _tiny(out, experts, top_k):
-    torch.manual_seed(0)
-    cfg = transformers.Qwen2MoeConfig(
-        vocab_size=256, hidden_size=64, intermediate_size=128,
-        moe_intermediate_size=32, shared_expert_intermediate_size=48,
-        num_experts=experts, num_experts_per_tok=top_k, num_hidden_layers=2,
+
+def _cfg(experts, top_k, norm=False, layers=2):
+    return transformers.Qwen2MoeConfig(
+        vocab_size=128, hidden_size=64, moe_intermediate_size=32,
+        shared_expert_intermediate_size=48, num_experts=experts,
+        num_experts_per_tok=top_k, num_hidden_layers=layers,
         num_attention_heads=4, num_key_value_heads=2,
         max_position_embeddings=128, tie_word_embeddings=False,
-        norm_topk_prob=False)
-    m = transformers.Qwen2MoeForCausalLM(cfg)
+        norm_topk_prob=norm)
+
+
+def _model(cfg):
+    torch.manual_seed(0)
+    m = transformers.Qwen2MoeForCausalLM(cfg).eval()
     with torch.no_grad():
         for n, p in m.named_parameters():
-            if "norm" in n:
-                p.add_(torch.randn_like(p) * 0.2)
-            if n.endswith(".bias"):
-                p.normal_(0, 0.02)
-    m.to(torch.float32).save_pretrained(out, safe_serialization=True,
-                                        max_shard_size="100KB")
+            if p.dim() >= 2:     # decisive routing, non-trivial activations
+                p.normal_(0, 1.0 / p.shape[-1] ** 0.5)
+    return m
+
+
+def _tiny(out, experts, top_k, dtype=torch.bfloat16):
+    _model(_cfg(experts, top_k)).to(dtype).save_pretrained(
+        out, safe_serialization=True, max_shard_size="60KB")
     return out
 
 
-def _export(ckpt):
-    path = os.path.join(ckpt, "graph.onnx")
-    hf_import.export_graph_onnx(ckpt, path, trace_dtype="fp32")
-    m = onnx.load(path, load_external_data=False)
-    topk = {n.output[1] for n in m.graph.node if n.op_type == "TopK"}
-    return path, m, topk
-
-
-def _ort_session(ckpt, m, topk):
-    keep = [o for o in m.graph.output if o.name not in topk]
-    del m.graph.output[:]
-    m.graph.output.extend(keep)
-    keep = [v for v in m.graph.value_info if v.name not in topk]
-    del m.graph.value_info[:]
-    m.graph.value_info.extend(keep)
-    path = os.path.join(ckpt, "ort.onnx")
-    with open(path, "wb") as f:
-        f.write(m.SerializeToString())
-    return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
-
-
-def _feeds(cfg, emb, S, past=None):
+def _wrapper_inputs(cfg, x, past=None):
+    S = x.shape[1]
     nkv = cfg.num_key_value_heads
     hd = cfg.hidden_size // cfg.num_attention_heads
-    f = {"inputs_embeds": emb.astype(np.float32)}
     if past is None:
-        f["position_ids"] = np.arange(S, dtype=np.int64)[None]
-        f["attention_bias"] = np.triu(np.full((S, S), np.finfo(np.float32).min,
-                                              np.float32), 1)[None, None]
-        for i in range(cfg.num_hidden_layers):
-            f[f"past_key_values_{i}"] = np.zeros((1, 2, nkv, 0, hd),
-                                                 np.float32)
+        pos = torch.arange(S)[None]
+        bias = torch.triu(torch.full((S, S), -1e9), 1)[None, None]
+        past = [torch.zeros(1, 2, nkv, 0, hd)
+                for _ in range(cfg.num_hidden_layers)]
     else:
-        f["position_ids"] = np.array([[S]], np.int64)
-        f["attention_bias"] = np.zeros((1, 1, 1, S + 1), np.float32)
-        for i in range(cfg.num_hidden_layers):
-            f[f"past_key_values_{i}"] = past[i]
-    return f
+        kv = past[0].shape[3]
+        pos = torch.arange(kv, kv + S)[None]
+        bias = torch.zeros(1, 1, S, kv + S)
+    return (x, pos, bias, *past)
 
 
-def test_one_expert_matches_hf(tmp_path):
-    ckpt = _tiny(str(tmp_path / "ckpt"), experts=1, top_k=1)
-    _path, m, topk = _export(ckpt)
-    # post_splice: router indices as int32 graph outputs + mask metadata
-    assert len(topk) == 2
-    outs = {o.name: o for o in m.graph.output}
-    for n in topk:
-        assert outs[n].type.tensor_type.elem_type == onnx.TensorProto.INT32
+@pytest.mark.parametrize("experts,top_k,norm", [
+    (8, 2, False), (8, 2, True), (6, 4, False), (1, 1, False)])
+def test_wrapper_is_hf_with_true_routing(experts, top_k, norm):
+    cfg = _cfg(experts, top_k, norm)
+    hf = _model(cfg)
+    w = qwen2_moe.make_wrapper(copy.deepcopy(hf))
+    S = 9
+    x = torch.randn(1, S + 1, cfg.hidden_size,
+                    generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        ref = hf(inputs_embeds=x).logits
+        pre = w(*_wrapper_inputs(cfg, x[:, :S]))
+        dec = w(*_wrapper_inputs(cfg, x[:, S:], past=list(pre[1:])))
+    torch.testing.assert_close(pre[0], ref[:, :S], atol=2e-5, rtol=0)
+    torch.testing.assert_close(dec[0], ref[:, S:], atol=2e-5, rtol=0)
+
+
+def _export(ckpt, dtype="fp16"):
+    path = os.path.join(ckpt, "graph.onnx")
+    hf_import.export_graph_onnx(ckpt, path, trace_dtype=dtype)
+    return path, onnx.load(path, load_external_data=False)
+
+
+def test_graph_routes_through_the_moe_ops(tmp_path):
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    _path, m = _export(ckpt)
+    g = m.graph
+    nodes = list(g.node)
+    gate_up = [n for n in nodes if n.op_type == "MoeGateUp"]
+    down = [n for n in nodes if n.op_type == "MoeDown"]
+    topk = [n for n in nodes if n.op_type == "TopK"]
+    assert len(gate_up) == len(down) == len(topk) == 2
+    outs = {o.name: o for o in g.output}
+    vi = {v.name: v for v in g.value_info}
+    for tk, gu, dn in zip(topk, gate_up, down):
+        ids = tk.output[1]
+        # int32 router ids, read directly by both ops (no Cast in between)
+        assert outs[ids].type.tensor_type.elem_type == onnx.TensorProto.INT32
+        assert gu.input[1] == ids and dn.input[1] == ids
+        # custom-op outputs declared: h [bs, K, I] and y [bs, H], fp16
+        hdims = [d.dim_value or d.dim_param
+                 for d in vi[gu.output[0]].type.tensor_type.shape.dim]
+        assert hdims == ["bs", 2, 32]
+        assert vi[dn.output[0]].type.tensor_type.elem_type == \
+            onnx.TensorProto.FLOAT16
+    assert not any(n.op_type == "Cast" and n.input[0] in
+                   {t.output[1] for t in topk} for n in nodes)
     assert ("vkop_causal_mask:attention_bias", "1") in [
         (p.key, p.value) for p in m.metadata_props]
-    # wired experts referenced in place in the per-expert shard tensors
-    ext = {i.name: {kv.key: kv.value for kv in i.external_data}
-           for i in m.graph.initializer
-           if i.data_location == onnx.TensorProto.EXTERNAL}
-    assert ext["layers.1.mlp.wired_down_0"]["location"].endswith(
-        ".safetensors")
 
-    sess = _ort_session(ckpt, m, topk)
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        ckpt, dtype=torch.float32, attn_implementation="eager").eval()
-    cfg = model.config
-    S = 5
-    ids = torch.randint(0, cfg.vocab_size, (1, S + 1),
-                        generator=torch.Generator().manual_seed(1))
-    with torch.no_grad():
-        ref = model(input_ids=ids, use_cache=False).logits.numpy()
-        emb = model.model.embed_tokens(ids).numpy()
-    o = sess.run(None, _feeds(cfg, emb[:, :S], S))
-    np.testing.assert_allclose(o[0], ref[:, :S], atol=1e-5, rtol=0)
-    o2 = sess.run(None, _feeds(cfg, emb[:, S:], S, past=o[1:]))
-    np.testing.assert_allclose(o2[0], ref[:, S:], atol=1e-5, rtol=0)
+    # Pools: the per-expert tensors, concatenated in kernel order.
+    from onnx2vkop.stream_export import SafetensorsIndex
+    index = SafetensorsIndex(ckpt)
+    inits = {i.name: i for i in g.initializer}
+    for L in range(2):
+        for name, dims, keys in (
+                (f"layers.{L}.mlp.experts.gate_up_proj", [4, 64, 64],
+                 [f"model.layers.{L}.mlp.experts.{e}.{p}.weight"
+                  for e in range(4) for p in ("gate_proj", "up_proj")]),
+                (f"layers.{L}.mlp.experts.down_proj", [4, 64, 32],
+                 [f"model.layers.{L}.mlp.experts.{e}.down_proj.weight"
+                  for e in range(4)])):
+            t = inits[name]
+            assert list(t.dims) == dims
+            assert t.data_type == onnx.TensorProto.BFLOAT16
+            kv = {e.key: e.value for e in t.external_data}
+            assert kv["location"] == hf_import.STACK_LOCATION
+            srcs = json.loads(kv[hf_import.STACK_KEY])
+            want = [(os.path.realpath(index.get(k)["shard"]),
+                     index.get(k)["offset"], index.get(k)["nbytes"])
+                    for k in keys]
+            got = [(os.path.realpath(os.path.join(ckpt, loc)), off, n)
+                   for loc, off, n in srcs]
+            assert got == want
 
 
-def test_wired_experts_match_eager_wrapper(tmp_path):
+def test_converter_streams_the_pools(tmp_path):
+    safetensors = pytest.importorskip("safetensors.torch")
     ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
-    _path, m, topk = _export(ckpt)
-    sess = _ort_session(ckpt, m, topk)
+    out = tmp_path / "m.vkopbin"
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
+         "-o", str(out), "-q", "fp16"],
+        cwd=_PYPI, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
 
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        ckpt, dtype=torch.float32, attn_implementation="eager").eval()
-    cfg = model.config
-    inter = cfg.moe_intermediate_size
-    fused = [(l.mlp.experts.gate_up_proj.detach().clone(),
-              l.mlp.experts.down_proj.detach().clone())
-             for l in model.model.layers]
+    from onnx2vkop.inspect import ModelView
+    view = ModelView(str(out))
+    assert view.external_blob_trailer is not None
+    rows = {r["name"]: r for r in view.initializers()}
+    ops = {n["op_type"] for n in view.nodes()}
+    assert {"MoeGateUp", "MoeDown"} <= ops
+    tensors = {}
+    for f in os.listdir(ckpt):
+        if f.endswith(".safetensors"):
+            tensors.update(safetensors.load_file(os.path.join(ckpt, f)))
+    data = out.read_bytes()
+    for L in range(2):
+        pre = f"model.layers.{L}.mlp.experts."
+        for name, parts in (
+                (f"layers.{L}.mlp.experts.gate_up_proj",
+                 [tensors[f"{pre}{e}.{p}.weight"]
+                  for e in range(4) for p in ("gate_proj", "up_proj")]),
+                (f"layers.{L}.mlp.experts.down_proj",
+                 [tensors[f"{pre}{e}.down_proj.weight"] for e in range(4)])):
+            r = rows[name]
+            assert r["dtype"] == "float16"
+            want = torch.cat([t.float().flatten() for t in parts]).half()
+            want = want.numpy().tobytes()
+            off = view.external_blob_trailer + r["offset"]
+            assert r["size"] == len(want)
+            assert data[off:off + len(want)] == want, name
 
-    def load_expert(layer, e):
-        gu, dp = fused[layer]
-        return gu[e, :inter], gu[e, inter:], dp[e]
 
-    with torch.no_grad():
-        S = 5
-        ids = torch.randint(0, cfg.vocab_size, (1, S),
-                            generator=torch.Generator().manual_seed(2))
-        emb = model.model.embed_tokens(ids)
-        w = qwen2_moe.make_wrapper(model, load_expert=load_expert)
-        f = _feeds(cfg, emb.numpy(), S)
-        args = [torch.from_numpy(f["inputs_embeds"]),
-                torch.from_numpy(f["position_ids"]),
-                torch.from_numpy(f["attention_bias"])]
-        args += [torch.from_numpy(f[f"past_key_values_{i}"])
-                 for i in range(cfg.num_hidden_layers)]
-        eager = w(*args)[0].numpy()
-    got = sess.run(None, f)[0]
-    np.testing.assert_allclose(got, eager, atol=1e-5, rtol=0)
+def test_fp32_checkpoint_refused(tmp_path):
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=2, top_k=1,
+                 dtype=torch.float32)
+    with pytest.raises(hf_import.HFImportError, match="16-bit"):
+        _export(ckpt, dtype="fp32")
 
 
 def test_fused_expert_checkpoint_refused(tmp_path):
-    """A checkpoint without per-expert tensors cannot be aliased slot-wise."""
+    """A checkpoint without per-expert tensors cannot be stacked."""
     ckpt = _tiny(str(tmp_path / "ckpt"), experts=2, top_k=1)
     from onnx2vkop.stream_export import SafetensorsIndex
     index = SafetensorsIndex(ckpt)

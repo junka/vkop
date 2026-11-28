@@ -122,6 +122,13 @@ class GraphSpec:
     # references of its own (the MoE expert catalog) spells them relative to
     # it, the same way splice_to_shards spells an initializer's location.
     onnx_dir: Optional[str] = None
+    # Maps a wrapper name to the checkpoint tensors it is the concatenation of,
+    # along dim 0, in order (an MoE layer's [E, 2I, H] expert pool from the
+    # checkpoint's per-expert gate/up tensors). The initializer is declared at
+    # STACK_LOCATION with every source range listed under `vkop_stack`;
+    # weight_stream writes the ranges back to back, so the pool never exists
+    # in RAM or as a second file.
+    stacks: Dict[str, List[str]] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +336,14 @@ def _external(init, location: str, offset: int, length: int) -> None:
         kv.value = v
 
 
+#: external_data `location` of a tensor whose payload is several checkpoint
+#: ranges concatenated (GraphSpec.stacks); the ranges are JSON under
+#: STACK_KEY as [[location, offset, length], ...]. Not a file: anything that
+#: tries to open it fails, which is the point -- only weight_stream may read it.
+STACK_LOCATION = "vkop:stack"
+STACK_KEY = "vkop_stack"
+
+
 def _location(path: str, onnx_dir: str) -> str:
     """Shard path as the ONNX file should spell it.
 
@@ -340,6 +355,56 @@ def _location(path: str, onnx_dir: str) -> str:
         return os.path.relpath(path, onnx_dir)
     except ValueError:
         return os.path.abspath(path)
+
+
+def _splice_stack(proto, name: str, shape, keys, index,
+                  onnx_dir: str) -> None:
+    """Declare `name` as checkpoint `keys` concatenated, row-major.
+
+    Every source must be one 16-bit float dtype with `shape`'s row width, and
+    together they must fill `shape` exactly -- a short or mixed stack would
+    shift every later expert by a row."""
+    import json
+    srcs = []
+    rows = 0
+    dtype = None
+    for k in keys:
+        if k not in index:
+            raise HFImportError(f"{name}: stack source {k} not in the "
+                                f"checkpoint")
+        e = index.get(k)
+        if e["dtype"] not in ("BF16", "F16"):
+            raise HFImportError(f"{name}: stack source {k} is {e['dtype']}; "
+                                f"stacked weights stream 16-bit floats only")
+        if dtype not in (None, e["dtype"]):
+            raise HFImportError(f"{name}: stack mixes {dtype} and "
+                                f"{e['dtype']}")
+        dtype = e["dtype"]
+        if not e["shape"] or int(e["shape"][-1]) != int(shape[-1]):
+            raise HFImportError(f"{name}: stack source {k} shape "
+                                f"{e['shape']} does not tile {list(shape)} "
+                                f"(row width differs)")
+        n = 1
+        for d in e["shape"]:
+            n *= int(d)
+        rows += n
+        srcs.append([_location(e["shard"], onnx_dir), int(e["offset"]),
+                     int(e["nbytes"])])
+    total = 1
+    for d in shape:
+        total *= int(d)
+    if rows != total:
+        raise HFImportError(f"{name}: {len(keys)} stack source(s) hold {rows} "
+                            f"element(s), the traced shape {list(shape)} "
+                            f"needs {total}")
+    init = proto.graph.initializer.add()
+    init.name = name
+    init.dims.extend(int(d) for d in shape)
+    init.data_type = _ST_TO_ONNX[dtype]
+    _external(init, STACK_LOCATION, 0, sum(s[2] for s in srcs))
+    kv = init.external_data.add()
+    kv.key = STACK_KEY
+    kv.value = json.dumps(srcs)
 
 
 def splice_to_shards(proto, shapes: Mapping[str, list],
@@ -366,6 +431,11 @@ def splice_to_shards(proto, shapes: Mapping[str, list],
                 keep.append(vi)          # a real graph input
                 continue
             traced = dtypes[name]
+            if name in spec.stacks:
+                _splice_stack(proto, name, shapes[name], spec.stacks[name],
+                              index, onnx_dir)
+                counts["shard"] += 1
+                continue
             if name in spec.constants:
                 arr = np.asarray(spec.constants[name])
                 want = list(shapes[name])

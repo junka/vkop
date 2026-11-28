@@ -313,6 +313,8 @@ set(DUAL_FP16_SHADERS
     buffer/cumsum
     buffer/conv1d
     buffer/linear_attention
+    buffer/moe_gate_up
+    buffer/moe_down
     buffer/gather
     buffer/sigmoid
     buffer/tanh

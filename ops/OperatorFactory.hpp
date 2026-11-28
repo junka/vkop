@@ -9,6 +9,7 @@
 #include "Floor.hpp"
 #include "LayerNorm.hpp"
 #include "LinearAttention.hpp"
+#include "MoeFFN.hpp"
 #include "Relu.hpp"
 #include "Sigmoid.hpp"
 #include "Softplus.hpp"
@@ -109,6 +110,10 @@ create_from_type(OpType type, int fp16 = 0, int use_tensorcore = 0,
         return std::make_unique<Cumsum>(fp16, backend_buffer);
     case OpType::LINEAR_ATTENTION:
         return std::make_unique<LinearAttention>(fp16, backend_buffer);
+    case OpType::MOE_GATE_UP:
+        return std::make_unique<MoeGateUp>(fp16, backend_buffer);
+    case OpType::MOE_DOWN:
+        return std::make_unique<MoeDown>(fp16, backend_buffer);
     case OpType::DIV:
         return std::make_unique<Div>(fp16, backend_buffer);
     case OpType::EMBEDDING_FORWARD:

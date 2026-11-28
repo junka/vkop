@@ -133,6 +133,8 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
     case ops::OpType::CUMSUM:
     case ops::OpType::CONV1D:
     case ops::OpType::LINEAR_ATTENTION:
+    case ops::OpType::MOE_GATE_UP:
+    case ops::OpType::MOE_DOWN:
     case ops::OpType::PAD:
     case ops::OpType::INSTANCENORM:
         // TopK's k-even padding, unpacking and value packing are keyed on true
@@ -2083,8 +2085,15 @@ void Runtime::LoadModel() {
                                             dev->is_support_nv_tensor_core(),
                                             backend_buffer_);
             if (!op) {
-                std::cout << "Fail to create operator" << std::endl;
-                return;
+                // Returning here used to leave a plan truncated at this node
+                // that Run() then executed without complaint: every later
+                // node silently never ran and the outputs kept their
+                // load-time placeholders (seen with an op type this build's
+                // factory did not know). Refuse to build a partial graph.
+                throw std::runtime_error(
+                    "vkop: no operator for node " + n.name + " (op_type " +
+                    n.op_type + "); this build's OperatorFactory does not "
+                    "know it");
             }
 
             op->set_name(n.name);

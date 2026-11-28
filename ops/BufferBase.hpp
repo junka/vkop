@@ -293,6 +293,21 @@ struct alignas(16) Conv1dPC {
 };
 static_assert(sizeof(Conv1dPC) == 32, "Conv1dPC layout drift");
 
+// MoE experts picked by the router (ops/MoeFFN.hpp). One layout for both ops:
+// MoeGateUp  h[t,s,:] = silu(x[t] W_gu[e,:I]^T) * (x[t] W_gu[e,I:]^T)
+// MoeDown    y[t,:]   = sum_s w[t,s] * h[t,s] W_d[e]^T,  e = ids[t,s]
+struct alignas(16) MoePC {
+    int tokens;      // T
+    int top_k;       // K
+    int hidden;      // H
+    int inter;       // I
+    int num_experts; // E
+    int _pad0;
+    int _pad1;
+    int _pad2;
+};
+static_assert(sizeof(MoePC) == 32, "MoePC layout drift");
+
 struct alignas(8) Conv1dBdaPC {
     int channels;
     int seq;

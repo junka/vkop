@@ -76,6 +76,8 @@ enum class OpType {
     CUMSUM,
     CONV1D,
     LINEAR_ATTENTION,
+    MOE_GATE_UP,
+    MOE_DOWN,
     TOTAL_NUM
 };
 
@@ -148,6 +150,8 @@ inline std::string convert_optype_to_string(const OpType &type) {
         "CumSum",            // CUMSUM = 64
         "Conv1d",            // CONV1D = 65
         "LinearAttention",   // LINEAR_ATTENTION = 66
+        "MoeGateUp",         // MOE_GATE_UP = 67
+        "MoeDown",           // MOE_DOWN = 68
         ""};                 // TOTAL_NUM (should not be accessed)
     if (type >= OpType::TOTAL_NUM)
         return names[0];
@@ -213,6 +217,10 @@ inline OpType convert_opstring_to_enum(const std::string &name) {    // Alphabet
         return vkop::ops::OpType::LINEAR_ATTENTION;
     if (name == "MatMul")
         return vkop::ops::OpType::MATMUL;
+    if (name == "MoeGateUp")
+        return vkop::ops::OpType::MOE_GATE_UP;
+    if (name == "MoeDown")
+        return vkop::ops::OpType::MOE_DOWN;
     if (name == "Max")
         return vkop::ops::OpType::MAX;
     if (name == "MaxPool2d" || name == "MaxPool")

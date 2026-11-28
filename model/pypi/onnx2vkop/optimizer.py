@@ -1178,7 +1178,7 @@ RUNTIME_OPS = frozenset({
     "Gather", "GatedDeltaNet", "Gemm", "GlobalAveragePool", "GridSample",
     "InstanceNorm", "InstanceNormalization", "LayerNorm", "LayerNormalization",
     "LinearAttention", "MatMul", "Max",
-    "MaxPool", "MaxPool2d", "Min", "Mod",
+    "MaxPool", "MaxPool2d", "Min", "Mod", "MoeDown", "MoeGateUp",
     "Mul", "Neg", "Nms", "NonZero", "Pad", "Pow", "PRelu", "QuantizeLinear",
     "RMSNorm", "Range", "Reduce", "ReduceMean", "Relu", "Reshape", "Resize",
     "RotaryEmbedding", "ScatterElements", "ScatterND", "Shape", "Sigmoid",

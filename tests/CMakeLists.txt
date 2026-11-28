@@ -96,6 +96,7 @@ set(TEST_SOURCES
     Bf16DataMoveTest.cpp
     WeightPagerBf16Test.cpp
     MoeExpertPagerTest.cpp
+    MoeFfnTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

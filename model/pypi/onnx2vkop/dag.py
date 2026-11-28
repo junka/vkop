@@ -741,7 +741,11 @@ class DAGBasedModel:
         # A paged MoE model's slots are streamed by construction (that is how
         # their provenance is checked, see moe_paging), so a small one -- the
         # tiny test models -- still needs the trailer layout.
-        if getattr(self, "moe_decl", None) is not None:
+        # A stacked expert pool cannot be read into memory at all (no single
+        # file holds it), so it forces the trailer the same way.
+        if getattr(self, "moe_decl", None) is not None or any(
+                e.get("stack") is not None
+                for e in (self.deferred_weights or {}).values()):
             external = True
 
         # A deferred weight has no bytes in this process to put in a FlatBuffer

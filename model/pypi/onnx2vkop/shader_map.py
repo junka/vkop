@@ -81,6 +81,10 @@ _PRIMARY: Dict[str, Dict[str, object]] = {
     "LinearAttention": (None, "linear_attention", False, True),
     "GatedDeltaNet": (None, "linear_attention", False, True),
     "MatMul": ("matmul", "matmul", False, True),
+    # MoE experts selected by the router's ids (ops/MoeFFN.hpp): fp32 and
+    # native-fp16 builds, chosen by the data dtype like LinearAttention.
+    "MoeGateUp": (None, "moe_gate_up", False, True),
+    "MoeDown": (None, "moe_down", False, True),
     "Max": (None, "max", False, True),
     "MaxPool": ("maxpool2d", "maxpool2d", True, True),
     "MaxPool2d": ("maxpool2d", "maxpool2d", True, True),
@@ -895,6 +899,8 @@ _FP16_DTYPE_DRIVEN: Set[str] = {
     # every 4 layers.
     "CumSum", "Cumsum", "Conv1d", "Conv1D", "LinearAttention",
     "GatedDeltaNet",
+    # MoE expert ops: x / h / y and the expert pools share one float width.
+    "MoeGateUp", "MoeDown",
 }
 
 

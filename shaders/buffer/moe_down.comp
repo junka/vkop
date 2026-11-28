@@ -1,0 +1,80 @@
+#version 450 core
+
+// MoeDown (ops/MoeFFN.hpp): each token's routed experts' down projections,
+// weighted by the router and summed.
+//
+//   y[t,m] = sum_s w[t*K + s] * (h[t,s] . W[e_s, m]),   e_s = ids[t*K + s]
+//
+// W is the layer's expert pool [E, H, I], each row an (out, in) row of I
+// inputs. Workgroup (t, band): ROWS output rows, LANES lanes per row striding
+// over I for every slot; the slot sum is linear, so each lane keeps one
+// weighted partial and one shared-memory reduction finishes the row. fp32
+// accumulation in both builds.
+
+#include "../common/buffer_common.comp"
+
+#define LANES 32
+#define ROWS 4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef FP16
+#define ELEM float16_t
+#else
+#define ELEM float
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer Out { ELEM data[]; } uOut;
+layout(set = 0, binding = 1) readonly buffer Hin { ELEM data[]; } uH;
+layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
+layout(set = 0, binding = 3) readonly buffer RW { ELEM data[]; } uRW;
+layout(set = 0, binding = 4) readonly buffer W { ELEM data[]; } uW;
+
+layout(push_constant) uniform PC_uMoe {
+    int tokens;
+    int top_k;
+    int hidden;
+    int inter;
+    int num_experts;
+    int _pad0;
+    int _pad1;
+    int _pad2;
+} uP;
+
+shared float red[ROWS * LANES];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint r = lid / LANES;
+    const uint lane = lid % LANES;
+    const uint row = gl_WorkGroupID.y * ROWS + r;
+    const uint H = uint(uP.hidden);
+    const uint I = uint(uP.inter);
+    const uint K = uint(uP.top_k);
+    const bool live = row < H;
+
+    float acc = 0.0;
+    if (live) {
+        for (uint s = 0u; s < K; ++s) {
+            const uint ts = t * K + s;
+            const uint e = uint(clamp(uIds.data[ts], 0, uP.num_experts - 1));
+            const float wt = float(uRW.data[ts]);
+            const uint wbase = (e * H + row) * I;
+            const uint hbase = ts * I;
+            float part = 0.0;
+            for (uint k = lane; k < I; k += LANES) {
+                part += float(uH.data[hbase + k]) * float(uW.data[wbase + k]);
+            }
+            acc += wt * part;
+        }
+    }
+    red[lid] = acc;
+    barrier();
+    for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
+        if (lane < off) red[lid] += red[lid + off];
+        barrier();
+    }
+    if (lane == 0u && live) {
+        uOut.data[t * H + row] = ELEM(red[lid]);
+    }
+}
