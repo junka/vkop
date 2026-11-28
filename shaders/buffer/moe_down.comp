@@ -6,7 +6,8 @@
 //   y[t,m] = sum_s w[t*K + s] * (h[t,s] . W[e_s, m]),   e_s = ids[t*K + s]
 //
 // W is the layer's expert pool [E, H, I], each row an (out, in) row of I
-// inputs. Workgroup (t, band): ROWS output rows, LANES lanes per row striding
+// inputs (an int8 pool adds one fp32 scale per pool row, [E, H]).
+// Workgroup (t, band): ROWS output rows, LANES lanes per row striding
 // over I for every slot; the slot sum is linear, so each lane keeps one
 // weighted partial and one shared-memory reduction finishes the row. fp32
 // accumulation in both builds.
@@ -27,7 +28,8 @@ layout(set = 0, binding = 0) writeonly buffer Out { ELEM data[]; } uOut;
 layout(set = 0, binding = 1) readonly buffer Hin { ELEM data[]; } uH;
 layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
 layout(set = 0, binding = 3) readonly buffer RW { ELEM data[]; } uRW;
-layout(set = 0, binding = 4) readonly buffer W { ELEM data[]; } uW;
+layout(set = 0, binding = 4) readonly buffer W { uint data[]; } uW;
+layout(set = 0, binding = 5) readonly buffer Scale { float data[]; } uScale;
 
 layout(push_constant) uniform PC_uMoe {
     int tokens;
@@ -35,10 +37,28 @@ layout(push_constant) uniform PC_uMoe {
     int hidden;
     int inter;
     int num_experts;
-    int _pad0;
+    int w_int8;     // 1: the pool is int8 codes with per-row scales
     int _pad1;
     int _pad2;
 } uP;
+
+// The expert pool is bound as raw words and decoded per element, so one
+// pipeline serves all three pool formats (push constant w_int8):
+//   0: the activation width -- fp32 bits (base build) or two halves per word
+//      (-DFP16 build)
+//   1: int8 codes, four per word, times a per-row fp32 scale (Scale binding)
+float pool_at(uint i) {
+    if (uP.w_int8 != 0) {
+        const uint w = uW.data[i >> 2];
+        return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
+    }
+#ifdef FP16
+    const uint w = uW.data[i >> 1];
+    return unpackHalf2x16(w)[i & 1u];
+#else
+    return uintBitsToFloat(uW.data[i]);
+#endif
+}
 
 shared float red[ROWS * LANES];
 
@@ -63,8 +83,9 @@ void main() {
             const uint hbase = ts * I;
             float part = 0.0;
             for (uint k = lane; k < I; k += LANES) {
-                part += float(uH.data[hbase + k]) * float(uW.data[wbase + k]);
+                part += float(uH.data[hbase + k]) * pool_at(wbase + k);
             }
+            if (uP.w_int8 != 0) part *= uScale.data[e * H + row];
             acc += wt * part;
         }
     }

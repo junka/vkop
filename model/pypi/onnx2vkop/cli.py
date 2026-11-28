@@ -357,6 +357,14 @@ Examples:
              "onnx2vkop/exclusion.py.",
     )
     parser.add_argument(
+        "--expert-quant", choices=("none", "int8"), default="none",
+        help="Weight format of routed MoE expert pools (MoeGateUp/MoeDown, "
+             "e.g. qwen2_moe via --hf-checkpoint), independent of -q: int8 is "
+             "symmetric per-row int8 with fp32 row scales, streamed from the "
+             "checkpoint. The pools dominate an MoE's size and its per-token "
+             "weight traffic, so int8 here halves both while the dense layers "
+             "keep -q's width.")
+    parser.add_argument(
         "--keep-bf16", action="store_true",
         help="Keep a bfloat16 source weight as bfloat16 instead of "
              "normalizing it to float16, where the runtime reads bf16: a "
@@ -724,7 +732,8 @@ def main():
             group_size=getattr(args, "group_size", 0),
             keep_bf16=args.keep_bf16, act=args.act,
             exclude=(args.exclude_nodes, args.exclude_scopes,
-                     args.exclude_downstream_of))
+                     args.exclude_downstream_of),
+            expert_quant=args.expert_quant)
 
         # Create a simple args object for apply_optimizations
         class Args:

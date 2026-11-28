@@ -18,11 +18,15 @@
 // GEMM a long prefill wants (see shaders/buffer/moe_gate_up.comp).
 //
 // Two builds each, chosen by the data dtype: fp32 and native fp16 (float16_t
-// storage, fp32 accumulation). x, h, y, w and the expert pools must share that
-// dtype; ids are int32 (vkop's TopK writes int32). bf16 is refused.
+// storage, fp32 accumulation). x, h, y and w share that dtype; ids are int32
+// (vkop's TopK writes int32); bf16 is refused. The expert pool is either the
+// same width, or int8 codes (onnx2vkop --expert-quant int8) with an fp32
+// scale per pool row as one more input: [E, 2I] for MoeGateUp, [E, H] for
+// MoeDown.
 #ifndef OPS_MOE_FFN_HPP_
 #define OPS_MOE_FFN_HPP_
 
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -90,6 +94,41 @@ void shape_output(const std::shared_ptr<core::ITensor> &out,
     }
 }
 
+// Bind the pool (raw words, decoded in the shader) and its scales; returns
+// whether the pool is int8. A same-width pool binds itself again in the scale
+// slot: the binding has to exist, and the shader never reads it then.
+inline int bind_pool(const std::shared_ptr<core::ITensor> &pool,
+                     const std::shared_ptr<core::ITensor> &scale,
+                     const std::type_info &act, int experts, int rows,
+                     const char *name,
+                     const std::function<void(const std::shared_ptr<core::ITensor> &,
+                                              bool)> &bind_as_act,
+                     const std::function<void(const std::shared_ptr<core::ITensor> &)>
+                         &bind_i8,
+                     const std::function<void(const std::shared_ptr<core::ITensor> &)>
+                         &bind_f32) {
+    if (pool->dtype() == typeid(int8_t)) {
+        if (!scale || scale->dtype() != typeid(float) ||
+            elements(scale) != experts * rows) {
+            throw std::runtime_error(
+                std::string(name) + ": an int8 expert pool needs an fp32 "
+                "scale per pool row (" + std::to_string(experts) + " x " +
+                std::to_string(rows) + ")");
+        }
+        bind_i8(pool);
+        bind_f32(scale);
+        return 1;
+    }
+    require_float_like(pool, act, name, "the expert pool");
+    if (scale) {
+        throw std::runtime_error(std::string(name) +
+                                 ": a scale input with a float expert pool");
+    }
+    bind_as_act(pool, false);
+    bind_as_act(pool, false); // scale slot, unread
+    return 0;
+}
+
 } // namespace moe_detail
 
 class MoeGateUpBuffer : public BufferFactory {
@@ -101,6 +140,7 @@ class MoeGateUpBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // x
                             DESCRIPTOR_TYPE_STORAGE, // ids
                             DESCRIPTOR_TYPE_STORAGE, // W_gu
+                            DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
                         },
                         sizeof(MoePC), fp16) {}
 
@@ -134,18 +174,24 @@ class MoeGateUpBuffer : public BufferFactory {
         moe_detail::require_ids(inputs[1], tokens, top_k, kOp);
         const auto &want = x->dtype();
         moe_detail::require_float_like(x, want, kOp, "x");
-        moe_detail::require_float_like(w, want, kOp, "W_gu");
         moe_detail::require_float_like(outputs[0], want, kOp, "h");
+        const auto scale = inputs.size() > 3 ? inputs[3] : nullptr;
 
+        int w_int8 = 0;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
             moe_detail::shape_output<T>(outputs[0], {tokens, top_k, inter});
             bind_ssbo<T>(outputs[0], /*is_output=*/true);
             bind_ssbo<T>(x, false);
             bind_ssbo<int>(inputs[1], false);
-            bind_ssbo<T>(w, false);
+            w_int8 = moe_detail::bind_pool(
+                w, scale, want, experts, 2 * inter, kOp,
+                [&](const auto &t, bool o) { bind_ssbo<T>(t, o); },
+                [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
+                [&](const auto &t) { bind_ssbo<float>(t, false); });
         });
         MoePC pc{};
+        pc.w_int8 = w_int8;
         pc.tokens = tokens;
         pc.top_k = top_k;
         pc.hidden = hidden;
@@ -166,6 +212,7 @@ class MoeDownBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // ids
                             DESCRIPTOR_TYPE_STORAGE, // routing weights
                             DESCRIPTOR_TYPE_STORAGE, // W_d
+                            DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
                         },
                         sizeof(MoePC), fp16) {}
 
@@ -201,9 +248,10 @@ class MoeDownBuffer : public BufferFactory {
         const auto &want = h->dtype();
         moe_detail::require_float_like(h, want, kOp, "h");
         moe_detail::require_float_like(rw, want, kOp, "routing weights");
-        moe_detail::require_float_like(w, want, kOp, "W_d");
         moe_detail::require_float_like(outputs[0], want, kOp, "y");
+        const auto scale = inputs.size() > 4 ? inputs[4] : nullptr;
 
+        int w_int8 = 0;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
             moe_detail::shape_output<T>(outputs[0], {tokens, hidden});
@@ -211,9 +259,14 @@ class MoeDownBuffer : public BufferFactory {
             bind_ssbo<T>(h, false);
             bind_ssbo<int>(inputs[1], false);
             bind_ssbo<T>(rw, false);
-            bind_ssbo<T>(w, false);
+            w_int8 = moe_detail::bind_pool(
+                w, scale, want, experts, hidden, kOp,
+                [&](const auto &t, bool o) { bind_ssbo<T>(t, o); },
+                [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
+                [&](const auto &t) { bind_ssbo<float>(t, false); });
         });
         MoePC pc{};
+        pc.w_int8 = w_int8;
         pc.tokens = tokens;
         pc.top_k = top_k;
         pc.hidden = hidden;

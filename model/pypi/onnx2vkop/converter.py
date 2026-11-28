@@ -25,6 +25,7 @@ try:
     from . import exclusion
     from . import quant_payload
     from . import bf16_weights
+    from . import moe_quant
     from .fp16_graph import GraphFp16
     from .optimizer import (
         FusionOptimizer,
@@ -54,6 +55,7 @@ except ImportError:
     import exclusion
     import quant_payload
     import bf16_weights
+    import moe_quant
     from fp16_graph import GraphFp16
     from optimizer import (
         FusionOptimizer,
@@ -549,7 +551,8 @@ class ModelConverter:
                          group_size: int = 0,
                          keep_bf16: bool = False,
                          act: str = "fp16",
-                         exclude=None) -> DAGBasedModel:
+                         exclude=None,
+                         expert_quant: str = "none") -> DAGBasedModel:
         """Parse and convert ONNX model to DAG format.
 
         `group_size` is the 4-bit K group (`-q int4`'s knob). It is needed
@@ -604,6 +607,13 @@ class ModelConverter:
         # in-memory weight. Runs on the proto because no DAG exists yet.
         if deferred_weights:
             quant_payload.finalize(model, deferred_weights)
+        # MoE expert pools narrowed independently of -q (moe_quant.py): after
+        # finalize, which must never see a pool as a 2-D MatMul weight.
+        if expert_quant == "int8":
+            moe_quant.quantize_pools(model, deferred_weights, base_dir)
+        elif expert_quant != "none":
+            raise ValueError(f"--expert-quant {expert_quant!r}: want none "
+                             f"or int8")
 
         # Normalize bf16 away before anything reads a dtype: the runtime has no
         # bf16 kernel and no bf16 storage type, so a model that spells it has to

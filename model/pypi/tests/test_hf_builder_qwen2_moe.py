@@ -194,6 +194,57 @@ def test_converter_streams_the_pools(tmp_path):
             assert data[off:off + len(want)] == want, name
 
 
+def test_converter_writes_int8_pools(tmp_path):
+    """--expert-quant int8: per-row codes + fp32 scales, exactly numpy's
+    quantization of the checkpoint values, and the ops get the scales."""
+    safetensors = pytest.importorskip("safetensors.torch")
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    out = tmp_path / "m.vkopbin"
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
+         "-o", str(out), "-q", "fp16", "--expert-quant", "int8"],
+        cwd=_PYPI, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+    assert "4 expert pool(s) -> per-row int8" in p.stdout
+
+    from onnx2vkop.inspect import ModelView
+    view = ModelView(str(out))
+    rows = {r["name"]: r for r in view.initializers()}
+    tensors = {}
+    for f in os.listdir(ckpt):
+        if f.endswith(".safetensors"):
+            tensors.update(safetensors.load_file(os.path.join(ckpt, f)))
+    data = out.read_bytes()
+
+    def payload(name, dtype):
+        r = rows[name]
+        off = view.external_blob_trailer + r["offset"]
+        return np.frombuffer(data[off:off + r["size"]], dtype=dtype)
+
+    for L in range(2):
+        pre = f"model.layers.{L}.mlp.experts."
+        for name, parts in (
+                (f"layers.{L}.mlp.experts.gate_up_proj",
+                 [tensors[f"{pre}{e}.{p}.weight"]
+                  for e in range(4) for p in ("gate_proj", "up_proj")]),
+                (f"layers.{L}.mlp.experts.down_proj",
+                 [tensors[f"{pre}{e}.down_proj.weight"] for e in range(4)])):
+            src = torch.cat([t.float().reshape(-1, t.shape[-1])
+                             for t in parts]).numpy()           # [E*R, C]
+            scale = (np.abs(src).max(axis=1) / 127.0).astype(np.float32)
+            codes = np.clip(np.rint(src / scale[:, None]), -127,
+                            127).astype(np.int8)
+            assert rows[name]["dtype"] == "int8"
+            assert rows[name + "_scale"]["dtype"] == "float32"
+            np.testing.assert_array_equal(payload(name, np.int8),
+                                          codes.reshape(-1))
+            np.testing.assert_array_equal(payload(name + "_scale",
+                                                  np.float32), scale)
+    ins = {n["name"]: [i["name"] for i in n["inputs"]]
+           for n in view.nodes() if n["op_type"] in ("MoeGateUp", "MoeDown")}
+    assert all(v[-1].endswith("_scale") for v in ins.values()) and len(ins) == 4
+
+
 def test_fp32_checkpoint_refused(tmp_path):
     ckpt = _tiny(str(tmp_path / "ckpt"), experts=2, top_k=1,
                  dtype=torch.float32)

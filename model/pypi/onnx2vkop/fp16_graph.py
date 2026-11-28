@@ -202,6 +202,11 @@ _STATE_SLOTS = {
     "Conv1D": ((2,), (1,)),
     "LinearAttention": ((5,), (1,)),
     "GatedDeltaNet": ((5,), (1,)),
+    # The per-row scales of an int8 MoE expert pool (onnx2vkop/moe_quant.py):
+    # the kernels read them as fp32 whatever the activation width, and a row
+    # whose absmax is under 0.0078 would put its scale in fp16's subnormals.
+    "MoeGateUp": ((3,), ()),
+    "MoeDown": ((4,), ()),
 }
 
 # Name prefixes of the state tensors those ops carry. Matching by NAME as well

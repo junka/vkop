@@ -7,7 +7,9 @@
 //
 // W is the layer's whole expert pool, [E, 2I, H] in HF's fused layout (gate
 // rows 0..I-1, up rows I..2I-1, each row an (out, in) row of H inputs), so the
-// expert is chosen here, on the GPU, from the router's ids.
+// expert is chosen here, on the GPU, from the router's ids. An int8 pool
+// (onnx2vkop --expert-quant int8) carries one fp32 scale per pool row,
+// [E, 2I]; the row's dot product is scaled once at the end.
 //
 // Geometry: workgroup (ts, band) with ts = t*K + s; ROWS output rows per
 // workgroup, LANES lanes per row striding over H, reduced in shared memory
@@ -33,7 +35,8 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) writeonly buffer Out { ELEM data[]; } uOut;
 layout(set = 0, binding = 1) readonly buffer X { ELEM data[]; } uX;
 layout(set = 0, binding = 2) readonly buffer Ids { int data[]; } uIds;
-layout(set = 0, binding = 3) readonly buffer W { ELEM data[]; } uW;
+layout(set = 0, binding = 3) readonly buffer W { uint data[]; } uW;
+layout(set = 0, binding = 4) readonly buffer Scale { float data[]; } uScale;
 
 layout(push_constant) uniform PC_uMoe {
     int tokens;
@@ -41,10 +44,28 @@ layout(push_constant) uniform PC_uMoe {
     int hidden;
     int inter;
     int num_experts;
-    int _pad0;
+    int w_int8;     // 1: the pool is int8 codes with per-row scales
     int _pad1;
     int _pad2;
 } uP;
+
+// The expert pool is bound as raw words and decoded per element, so one
+// pipeline serves all three pool formats (push constant w_int8):
+//   0: the activation width -- fp32 bits (base build) or two halves per word
+//      (-DFP16 build)
+//   1: int8 codes, four per word, times a per-row fp32 scale (Scale binding)
+float pool_at(uint i) {
+    if (uP.w_int8 != 0) {
+        const uint w = uW.data[i >> 2];
+        return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
+    }
+#ifdef FP16
+    const uint w = uW.data[i >> 1];
+    return unpackHalf2x16(w)[i & 1u];
+#else
+    return uintBitsToFloat(uW.data[i]);
+#endif
+}
 
 shared float red_g[ROWS * LANES];
 shared float red_u[ROWS * LANES];
@@ -71,8 +92,8 @@ void main() {
         const uint xbase = t * H;
         for (uint k = lane; k < H; k += LANES) {
             const float xv = float(uX.data[xbase + k]);
-            g += xv * float(uW.data[gbase + k]);
-            u += xv * float(uW.data[ubase + k]);
+            g += xv * pool_at(gbase + k);
+            u += xv * pool_at(ubase + k);
         }
     }
     red_g[lid] = g;
@@ -86,8 +107,12 @@ void main() {
         barrier();
     }
     if (lane == 0u && live) {
-        const float gs = red_g[lid];
-        const float us = red_u[lid];
+        float gs = red_g[lid];
+        float us = red_u[lid];
+        if (uP.w_int8 != 0) {
+            gs *= uScale.data[e * 2u * I + row];
+            us *= uScale.data[e * 2u * I + I + row];
+        }
         uOut.data[ts * I + row] = ELEM(gs / (1.0 + exp(-gs)) * us);
     }
 }

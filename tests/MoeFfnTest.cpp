@@ -6,7 +6,8 @@
 // picks distinct experts per token in arbitrary order, so a kernel that
 // ignored the ids, read slot s as expert s, or swapped the gate and up halves
 // of the fused [E, 2I, H] pool would be caught. Each op is checked on its own
-// (MoeDown is fed the reference h), fp32 and fp16.
+// (MoeDown is fed the reference h), fp32 and fp16, with a same-width pool and
+// with an int8 pool plus per-row scales.
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -49,6 +50,33 @@ template <typename T> class MoeFfnCase : public TestCase<T> {
         return out;
     }
 
+    // Per-row symmetric int8 (onnx2vkop moe_quant): codes and fp32 scales of
+    // a [E, R, C] pool, plus the dequantized pool the reference must use.
+    struct Int8Pool {
+        std::shared_ptr<Tensor<int8_t>> codes;
+        std::shared_ptr<Tensor<float>> scales;
+        torch::Tensor dequant;
+    };
+    static Int8Pool int8_pool(const torch::Tensor &w) {
+        auto scale = w.abs().amax(2) / 127.0;                    // [E, R]
+        auto q = torch::round(w / scale.unsqueeze(2)).clamp(-127, 127);
+        Int8Pool p;
+        p.dequant = q * scale.unsqueeze(2);
+        auto q8 = q.to(torch::kInt8).contiguous();
+        std::vector<int> shape(w.sizes().begin(), w.sizes().end());
+        p.codes = std::make_shared<Tensor<int8_t>>(shape);
+        std::vector<int8_t> cv(q8.data_ptr<int8_t>(),
+                               q8.data_ptr<int8_t>() + q8.numel());
+        p.codes->fillToCPU(cv);
+        auto sc = scale.to(torch::kFloat32).contiguous();
+        p.scales = std::make_shared<Tensor<float>>(
+            std::vector<int>{shape[0], shape[1]});
+        std::vector<float> sv(sc.data_ptr<float>(),
+                              sc.data_ptr<float>() + sc.numel());
+        p.scales->fillToCPU(sv);
+        return p;
+    }
+
     static std::shared_ptr<Tensor<int>> id_tensor(const torch::Tensor &ids) {
         std::vector<int> shape(ids.sizes().begin(), ids.sizes().end());
         auto out = std::make_shared<Tensor<int>>(shape);
@@ -59,33 +87,49 @@ template <typename T> class MoeFfnCase : public TestCase<T> {
     }
 };
 
-template <typename T> bool gate_up_matches(const MoeShape &s) {
+template <typename T> bool gate_up_matches(const MoeShape &s, bool int8) {
     MoeFfnCase<T> c("MoeGateUp");
     auto x = c.as_dev(torch::randn({s.tokens, s.hidden}));
     auto w = c.as_dev(torch::randn({s.experts, 2 * s.inter, s.hidden}) /
                       std::sqrt(static_cast<double>(s.hidden)));
     auto ids = routing(s);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> in{
+        c.dev_tensor(x), MoeFfnCase<T>::id_tensor(ids)};
+    if (int8) {
+        auto p = MoeFfnCase<T>::int8_pool(w);
+        w = p.dequant;
+        in.push_back(p.codes);
+        in.push_back(p.scales);
+    } else {
+        in.push_back(c.dev_tensor(w));
+    }
     auto sel = w.index({ids.to(torch::kLong)});            // [T,K,2I,H]
     auto gu = torch::einsum("th,tknh->tkn", {x, sel});
     auto h = torch::silu(gu.slice(2, 0, s.inter)) * gu.slice(2, s.inter);
-    return c.run_test({c.dev_tensor(x), MoeFfnCase<T>::id_tensor(ids),
-                       c.dev_tensor(w)},
-                      {c.dev_tensor(h)});
+    return c.run_test(in, {c.dev_tensor(h)});
 }
 
-template <typename T> bool down_matches(const MoeShape &s) {
+template <typename T> bool down_matches(const MoeShape &s, bool int8) {
     MoeFfnCase<T> c("MoeDown");
     auto h = c.as_dev(torch::randn({s.tokens, s.top_k, s.inter}));
     auto rw = c.as_dev(torch::softmax(torch::randn({s.tokens, s.top_k}), 1));
     auto w = c.as_dev(torch::randn({s.experts, s.hidden, s.inter}) /
                       std::sqrt(static_cast<double>(s.inter)));
     auto ids = routing(s);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> in{
+        c.dev_tensor(h), MoeFfnCase<T>::id_tensor(ids), c.dev_tensor(rw)};
+    if (int8) {
+        auto p = MoeFfnCase<T>::int8_pool(w);
+        w = p.dequant;
+        in.push_back(p.codes);
+        in.push_back(p.scales);
+    } else {
+        in.push_back(c.dev_tensor(w));
+    }
     auto sel = w.index({ids.to(torch::kLong)});            // [T,K,H,I]
     auto y = (torch::einsum("tki,tkhi->tkh", {h, sel}) * rw.unsqueeze(-1))
                  .sum(1);
-    return c.run_test({c.dev_tensor(h), MoeFfnCase<T>::id_tensor(ids),
-                       c.dev_tensor(rw), c.dev_tensor(w)},
-                      {c.dev_tensor(y)});
+    return c.run_test(in, {c.dev_tensor(y)});
 }
 
 const std::vector<MoeShape> kShapes = {
@@ -104,16 +148,33 @@ class MoeFfnTest : public ::testing::Test {
 };
 
 TEST_F(MoeFfnTest, GateUpFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<float>(s));
+    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<float>(s, false));
 }
 TEST_F(MoeFfnTest, GateUpFp16) {
-    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<uint16_t>(s));
+    for (const auto &s : kShapes)
+        EXPECT_TRUE(gate_up_matches<uint16_t>(s, false));
 }
 TEST_F(MoeFfnTest, DownFp32) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<float>(s));
+    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<float>(s, false));
 }
 TEST_F(MoeFfnTest, DownFp16) {
-    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<uint16_t>(s));
+    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<uint16_t>(s, false));
+}
+// int8 pools (per-row codes + fp32 scales) against the DEQUANTIZED pool, so
+// the tolerance is the kernel's, not the quantizer's. The odd row widths put
+// rows at byte offsets that are not word aligned.
+TEST_F(MoeFfnTest, GateUpInt8PoolFp32) {
+    for (const auto &s : kShapes) EXPECT_TRUE(gate_up_matches<float>(s, true));
+}
+TEST_F(MoeFfnTest, GateUpInt8PoolFp16) {
+    for (const auto &s : kShapes)
+        EXPECT_TRUE(gate_up_matches<uint16_t>(s, true));
+}
+TEST_F(MoeFfnTest, DownInt8PoolFp32) {
+    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<float>(s, true));
+}
+TEST_F(MoeFfnTest, DownInt8PoolFp16) {
+    for (const auto &s : kShapes) EXPECT_TRUE(down_matches<uint16_t>(s, true));
 }
 
 } // namespace

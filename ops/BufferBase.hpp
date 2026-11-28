@@ -302,7 +302,7 @@ struct alignas(16) MoePC {
     int hidden;      // H
     int inter;       // I
     int num_experts; // E
-    int _pad0;
+    int w_int8;      // 1: the pool is int8 codes with an fp32 scale per row
     int _pad1;
     int _pad2;
 };
