@@ -818,10 +818,23 @@ Peak is now ≈ 10.8 GB weights + ~0.14 MB per row (planned). Measured turbo
 | 512×288 | 2687 | 11.9 | 11.4 GB |
 | 704×384 | 4727 | 23.5 | 11.3 GB (planned) |
 | 1344×768 (768p) | 17375 | 123.5 | 13.0 GB (planned) |
-| 1920×1088 (1080p), estimated | 34919 | ~360 | ~15.5 GB |
+| 1920×1088 (1080p) | 34919 | 451.7 | 18.7 GB (pool; ~15.5 planned) |
 
-At 768p the VAE then takes 88.6 s (45 tile calls), and the whole process
-peaks at 16.1 GB, because the DiT weights stay resident during the decode.
+The driver releases the DiT before the decoders load. At 768p the VAE takes
+89 s (45 tile calls) at 4.4 GB; at 1080p it takes 228 s (96 calls) at 5.6 GB.
+The process peak is the DiT stage.
+
+**GPU watchdog.** 1080p first died at a random point of the step with
+`VK_ERROR_DEVICE_LOST`, which `MVK_CONFIG_LOG_LEVEL=1` shows as
+`kIOGPUCommandBufferCallbackErrorTimeout`. Each layer's attention ran 4.7–5.1 s
+in one Metal command buffer. On top of that, graph mode packs 64 levels per
+segment and 32 segments per submit, each segment waiting on the previous one
+(Metal counts that wait as execution). Fixed in f085d10:
+
+- Long attention is dispatched in chunks of ≤ `VKOP_ATTN_CHUNK_MS` (250), each
+  ending its command buffer.
+- `VKOP_GRAPH_MAX_INFLIGHT` caps the queue.
+- The driver uses 8-level segments with 2 in flight above 8000 rows.
 
 `VKOP_ACTIVATION_REUSE=1` is required. The DiT graph has dynamic shapes, so
 the load-time shape pool does not apply, and without reuse every intermediate
