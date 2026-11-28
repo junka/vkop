@@ -928,6 +928,8 @@ vkop_shader_variant(buffer_matmul_coop_fp16_8x8x16_bm64bn8_bda buffer/matmul_coo
 vkop_shader_variant(buffer_matmul_coop8_bf16 buffer/matmul_coop8 -DACT_BF16)
 # The MoE grouped-GEMM build (route-table rows, per-expert B, ops/MoeFFN.hpp).
 vkop_shader_variant(buffer_matmul_coop8_moe buffer/matmul_coop8 -DMOE_GROUPED)
+# ...with 32-row tiles (one subgroup row): less padding when experts get few rows.
+vkop_shader_variant(buffer_matmul_coop8_moe32 buffer/matmul_coop8 -DMOE_GROUPED -DSG_M=1)
 # bf16-activation build of the Apple coopmat flash attention (range-scaled
 # fp16 staging; see attention_flash_coop8.comp ACT_BF16).
 vkop_shader_variant(buffer_attention_flash_coop8_bf16 buffer/attention_flash_coop8 -DACT_BF16)

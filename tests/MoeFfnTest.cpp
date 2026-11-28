@@ -147,14 +147,19 @@ const std::vector<MoeShape> kShapes = {
 
 // Every execution path for every shape: the decode GEMV (forced by a
 // threshold no shape reaches), the SIMT grouped GEMM (threshold 1,
-// VKOP_MOE_COOP8=0) and the coop8 grouped GEMM (threshold 1; taken on Apple
-// for the eligible shapes, else the same SIMT kernel), so none is only
-// exercised by the shapes that happen to cross the defaults.
+// VKOP_MOE_COOP8=0) and the coop8 grouped GEMM with 64- and 32-row tiles
+// (threshold 1; taken on Apple for the eligible shapes, else the same SIMT
+// kernel), so none is only exercised by the shapes that happen to cross the
+// defaults.
 struct Path {
     const char *min_t;
     const char *coop8;
+    const char *rows;
 };
-const Path kPaths[] = {{"100000", "1"}, {"1", "0"}, {"1", "1"}};
+const Path kPaths[] = {{"100000", "1", "64"},
+                       {"1", "0", "64"},
+                       {"1", "1", "64"},
+                       {"1", "1", "32"}};
 
 class MoeFfnTest : public ::testing::Test {
   protected:
@@ -166,6 +171,7 @@ class MoeFfnTest : public ::testing::Test {
     void TearDown() override {
         unsetenv("VKOP_MOE_GROUPED_MIN_T");
         unsetenv("VKOP_MOE_COOP8");
+        unsetenv("VKOP_MOE_COOP8_ROWS");
     }
 };
 
@@ -173,9 +179,10 @@ class MoeFfnTest : public ::testing::Test {
     for (const Path &path : kPaths) {                                      \
         setenv("VKOP_MOE_GROUPED_MIN_T", path.min_t, 1);                   \
         setenv("VKOP_MOE_COOP8", path.coop8, 1);                           \
+        setenv("VKOP_MOE_COOP8_ROWS", path.rows, 1);                       \
         for (const auto &s : kShapes) {                                    \
             SCOPED_TRACE(std::string("grouped_min_t=") + path.min_t +      \
-                         " coop8=" + path.coop8 +                          \
+                         " coop8=" + path.coop8 + "/" + path.rows +        \
                          " T=" + std::to_string(s.tokens) +                \
                          " K=" + std::to_string(s.top_k));                 \
             body;                                                          \

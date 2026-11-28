@@ -58,8 +58,10 @@ constexpr int kBand = 8;
 // SIMT grouped tile (MOE_TM x MOE_TN in moe_common.comp).
 constexpr int kSimtRows = 32;
 constexpr int kSimtCols = 32;
-// coop8 grouped tile (BM x BN in matmul_coop8.comp) and its K step.
+// coop8 grouped tile (BM x BN in matmul_coop8.comp) and its K step. Two row
+// heights: buffer_matmul_coop8_moe (64) and ..._moe32 (-DSG_M=1, 32).
 constexpr int kCoop8Rows = 64;
+constexpr int kCoop8RowsSmall = 32;
 constexpr int kCoop8Cols = 64;
 constexpr int kCoop8K = 16;
 constexpr int kMaxExperts = 256;
@@ -76,6 +78,27 @@ inline int grouped_min_tokens() {
 inline bool coop8_allowed() {
     const char *e = std::getenv("VKOP_MOE_COOP8");
     return e == nullptr || std::atoi(e) != 0;
+}
+
+// Default tile height: 64, the one measured on an idle M5 Max (6.05 ms per
+// layer at 512 tokens, 15.2 at 2048, Qwen1.5-MoE shapes). 32-row tiles halve
+// the padding when experts get few rows (~34 rows each at 512 tokens over 60
+// experts) but read every weight tile twice as often; which wins where has
+// not been measured cleanly yet (the sweep so far ran beside another GPU
+// load and its timings were not usable), so they stay opt-in.
+inline int choose_coop8_rows(int rows, int experts) {
+    (void)rows;
+    (void)experts;
+    return kCoop8Rows;
+}
+
+// coop8 tile height for `rows` (token, slot) rows over `experts` experts.
+// VKOP_MOE_COOP8_ROWS=32|64 forces one (measurement, tests).
+inline int coop8_rows(int rows, int experts) {
+    if (const char *e = std::getenv("VKOP_MOE_COOP8_ROWS")) {
+        return std::atoi(e) == kCoop8RowsSmall ? kCoop8RowsSmall : kCoop8Rows;
+    }
+    return choose_coop8_rows(rows, experts);
 }
 
 // Route tiles for `rows` (token, slot) rows over E experts, `tr` rows a tile
@@ -194,13 +217,22 @@ class MoeBuffer : public BufferFactory {
     }
 
     // The coop8 grouped GEMM takes fp16 activations, transB pools with
-    // K % 16 == 0 and N % 64 == 0, on Apple only.
-    bool coop8_usable(const std::type_info &act, int n, int k) {
+    // K % 16 == 0 and N % 64 == 0, on Apple only. Returns its tile height
+    // (64 or 32), or 0 when it cannot run.
+    int coop8_usable(const std::type_info &act, int n, int k, int rows,
+                     int experts) {
         if (act != typeid(uint16_t) || n % moe_detail::kCoop8Cols != 0 ||
             k % moe_detail::kCoop8K != 0 || !moe_detail::coop8_allowed()) {
-            return false;
+            return 0;
         }
-        return coop8_pipeline() != nullptr;
+        int tr = moe_detail::coop8_rows(rows, experts);
+        if (coop8_pipeline(tr) == nullptr) {
+            // An artifact converted before the 32-row key existed: the
+            // 64-row one still runs.
+            tr = moe_detail::kCoop8Rows;
+            if (coop8_pipeline(tr) == nullptr) return 0;
+        }
+        return tr;
     }
 
     // One grouped GEMM over the route table: out[rid] = A[rid / a_div] .
@@ -212,7 +244,9 @@ class MoeBuffer : public BufferFactory {
                    const std::shared_ptr<VulkanBuffer> &pool,
                    const std::shared_ptr<VulkanBuffer> &scale,
                    const std::shared_ptr<VulkanBuffer> &route, int rows,
-                   int n, int k, int a_div, int tiles, int w_int8, int wide) {
+                   int n, int k, int a_div, int tiles, int w_int8, int wide,
+                   int tile_rows) {
+        Coop8 &c = c8_[tile_rows == moe_detail::kCoop8Rows ? 0 : 1];
         matmul::GpuMatMulParam p{};
         p.M = rows;
         p.N = n;
@@ -224,8 +258,8 @@ class MoeBuffer : public BufferFactory {
         p.weight_int8 = w_int8;
         p.wide = wide;
         p.rep = a_div;        // uPC.rep: A row = route row id / a_div
-        c8_pc_ = p;
-        VkDescriptorSet ds = c8_ds_[m_id_];
+        c.pc = p;
+        VkDescriptorSet ds = c.ds[m_id_];
         const std::shared_ptr<VulkanBuffer> res[6] = {out, a, pool,
                                                       a, scale, route};
         std::vector<VkWriteDescriptorSet> w(6);
@@ -239,52 +273,60 @@ class MoeBuffer : public BufferFactory {
             w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
                 res[i]->getDescriptorInfo());
         }
-        c8_->updateDescriptorSets(w);
-        m_cmd_->bind(*c8_, ds);
-        m_cmd_->push_constants(*c8_, sizeof(c8_pc_), &c8_pc_);
-        dispatch_and_record(n / moe_detail::kCoop8Cols, tiles, 1, &c8_pc_,
-                            sizeof(c8_pc_));
+        c.pipe->updateDescriptorSets(w);
+        m_cmd_->bind(*c.pipe, ds);
+        m_cmd_->push_constants(*c.pipe, sizeof(c.pc), &c.pc);
+        dispatch_and_record(n / moe_detail::kCoop8Cols, tiles, 1, &c.pc,
+                            sizeof(c.pc));
     }
 
     std::shared_ptr<VulkanBuffer> route_;
     size_t route_bytes_ = 0;
 
   private:
-    VulkanPipeline *coop8_pipeline() {
-        if (c8_state_ != 0) return c8_state_ > 0 ? c8_.get() : nullptr;
-        c8_state_ = -1;
+    // One pipeline per tile height, built on first use.
+    struct Coop8 {
+        std::unique_ptr<VulkanPipeline> pipe;
+        VkDescriptorSet ds[vkop::kInflight] = {nullptr};
+        int state = 0;
+        matmul::GpuMatMulParam pc{};
+    };
+
+    VulkanPipeline *coop8_pipeline(int tile_rows) {
+        Coop8 &c = c8_[tile_rows == moe_detail::kCoop8Rows ? 0 : 1];
+        if (c.state != 0) return c.state > 0 ? c.pipe.get() : nullptr;
+        c.state = -1;
         if (!core::device_supports_apple_coop8(m_dev_->device_traits())) {
             return nullptr;
         }
         std::pair<const uint32_t *, uint32_t> spv;
         try {
-            spv = resolve_spv("buffer_matmul_coop8_moe");
+            spv = resolve_spv(tile_rows == moe_detail::kCoop8Rows
+                                  ? "buffer_matmul_coop8_moe"
+                                  : "buffer_matmul_coop8_moe32");
         } catch (const std::exception &) {
             return nullptr; // an artifact converted before the key existed
         }
         try {
-            c8_ = std::make_unique<VulkanPipeline>(
+            c.pipe = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(),
                 std::vector<VkDescriptorType>(6, DESCRIPTOR_TYPE_STORAGE),
                 sizeof(matmul::GpuMatMulParam), spv.first,
                 static_cast<int>(spv.second), false, 0, nullptr);
-            for (auto &ds : c8_ds_) ds = c8_->allocDescriptorSets();
+            for (auto &ds : c.ds) ds = c.pipe->allocDescriptorSets();
         } catch (const std::exception &e) {
             std::fprintf(stderr,
                          "[vkop] MoE coop8 module rejected (%s); keeping the "
                          "SIMT grouped GEMM\n",
                          e.what());
-            c8_.reset();
+            c.pipe.reset();
             return nullptr;
         }
-        c8_state_ = 1;
-        return c8_.get();
+        c.state = 1;
+        return c.pipe.get();
     }
 
-    std::unique_ptr<VulkanPipeline> c8_;
-    VkDescriptorSet c8_ds_[vkop::kInflight] = {nullptr};
-    int c8_state_ = 0;
-    matmul::GpuMatMulParam c8_pc_{};
+    Coop8 c8_[2]; // [0]: 64-row tiles, [1]: 32-row tiles
 };
 
 class MoeGateUpBuffer : public MoeBuffer {
@@ -340,9 +382,11 @@ class MoeGateUpBuffer : public MoeBuffer {
                                                   2 * inter, kOp);
 
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
-        const bool coop8 = grouped && coop8_usable(want, 2 * inter, hidden);
-        const int tr = coop8 ? moe_detail::kCoop8Rows : moe_detail::kSimtRows;
         const int rows = tokens * top_k;
+        const int c8_rows =
+            grouped ? coop8_usable(want, 2 * inter, hidden, rows, experts) : 0;
+        const bool coop8 = c8_rows != 0;
+        const int tr = coop8 ? c8_rows : moe_detail::kSimtRows;
         const int tiles = moe_detail::max_tiles(rows, experts, tr);
         ensure_scratch(route_, route_bytes_,
                        grouped ? sizeof(int) * static_cast<size_t>(tiles) *
@@ -378,7 +422,7 @@ class MoeGateUpBuffer : public MoeBuffer {
         route_->shaderWriteBarrier(m_cmd_->get());
         if (coop8) {
             run_coop8(out_b, x_b, pool_b, scale_b, route_, rows, 2 * inter,
-                      hidden, /*a_div=*/top_k, tiles, w_int8, /*wide=*/2);
+                      hidden, /*a_div=*/top_k, tiles, w_int8, /*wide=*/2, tr);
             return;
         }
         pc.mode = 2;
@@ -443,9 +487,11 @@ class MoeDownBuffer : public MoeBuffer {
             moe_detail::check_pool(w, scale, want, experts, hidden, kOp);
 
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
-        const bool coop8 = grouped && coop8_usable(want, hidden, inter);
-        const int tr = coop8 ? moe_detail::kCoop8Rows : moe_detail::kSimtRows;
         const int rows = tokens * top_k;
+        const int c8_rows =
+            grouped ? coop8_usable(want, hidden, inter, rows, experts) : 0;
+        const bool coop8 = c8_rows != 0;
+        const int tr = coop8 ? c8_rows : moe_detail::kSimtRows;
         const int tiles = moe_detail::max_tiles(rows, experts, tr);
         const size_t act_bytes = want == typeid(uint16_t) ? 2 : 4;
         ensure_scratch(route_, route_bytes_,
@@ -488,7 +534,7 @@ class MoeDownBuffer : public MoeBuffer {
         route_->shaderWriteBarrier(m_cmd_->get());
         if (coop8) {
             run_coop8(ys_, h_b, pool_b, scale_b, route_, rows, hidden, inter,
-                      /*a_div=*/1, tiles, w_int8, /*wide=*/0);
+                      /*a_div=*/1, tiles, w_int8, /*wide=*/0, tr);
         } else {
             pc.mode = 2;
             submit(&pc, tiles, UP_DIV(hidden, moe_detail::kSimtCols), 1);
