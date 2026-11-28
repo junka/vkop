@@ -309,7 +309,7 @@ def _slot_ok(node, index: int, name: str) -> bool:
     return False
 
 
-def qualifying_initializers(dag_model, *, moe_names=()) -> Dict[str, list]:
+def qualifying_initializers(dag_model) -> Dict[str, list]:
     """name -> [(node, input_index)] for each initializer whose EVERY use is a
     qualifying slot (MatMul/Gemm input 1, Gather input 0).
 
@@ -318,8 +318,7 @@ def qualifying_initializers(dag_model, *, moe_names=()) -> Dict[str, list]:
     those two slots, and one initializer has one dtype. The weight also has to
     be a plain 2-D matrix (the layout both slots already read for fp16) and a
     FLOAT/FLOAT16 tensor (anything else was already quantized or is not a
-    float). MoE paging slots are excluded: the runtime pages them from the
-    checkpoint with their own source-dtype bookkeeping.
+    float).
     """
     uses = defaultdict(list)
     for node in dag_model.nodes.values():
@@ -327,11 +326,8 @@ def qualifying_initializers(dag_model, *, moe_names=()) -> Dict[str, list]:
             name = inp["name"] if isinstance(inp, dict) else inp
             if name:
                 uses[name].append((node, i))
-    moe = set(moe_names or ())
     out = {}
     for name, init in dag_model.initializers.items():
-        if name in moe:
-            continue
         if int(init.data_type) not in _FLOAT_KINDS:
             continue
         if len(init.dims) != 2:
@@ -344,10 +340,6 @@ def qualifying_initializers(dag_model, *, moe_names=()) -> Dict[str, list]:
     return out
 
 
-def _moe_names(dag_model):
-    return set(getattr(dag_model, "moe_keep_alive", ()) or ())
-
-
 def collect_names(dag_model, exclude=None) -> Set[str]:
     """Initializers `-q bf16` will replace -- the FP16 domain's skip set.
 
@@ -357,8 +349,7 @@ def collect_names(dag_model, exclude=None) -> Set[str]:
     """
     deferred = getattr(dag_model, "deferred_weights", {}) or {}
     names = set()
-    for name in qualifying_initializers(dag_model,
-                                        moe_names=_moe_names(dag_model)):
+    for name in qualifying_initializers(dag_model):
         if name in deferred:
             continue
         if exclude and name in exclude:
@@ -493,8 +484,7 @@ def apply(dag_model, *, keep: bool = False, quantize: bool = False,
         sources = getattr(dag_model, "bf16_sources", {}) or {}
     index = _SourceIndex(sources)
     deferred = getattr(dag_model, "deferred_weights", {}) or {}
-    quals = qualifying_initializers(dag_model,
-                                    moe_names=_moe_names(dag_model))
+    quals = qualifying_initializers(dag_model)
 
     for name, slots in sorted(quals.items()):
         init = dag_model.initializers[name]

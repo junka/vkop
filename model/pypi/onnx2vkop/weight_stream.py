@@ -582,45 +582,14 @@ def _int4_layout_ok(init, uses: Dict[str, list], group_size: int,
 
 def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             unify: bool = False, rgba: bool = False, group_size: int = 0,
-            keep_in_file=(), transcribe_slots: bool = False,
-            hold=(), force_stream=(), verbose: bool = True) -> Dict[str, dict]:
+            hold=(), verbose: bool = True) -> Dict[str, dict]:
     """Hydrate what the pipeline may read; return the deferred-weight table.
 
     Called right after `onnx.load(..., load_external_data=False)`: the whole
     model is value-free at that point, so every tensor this function decides to
     keep in memory is read from the external file individually and the rest
     never is.
-
-    `force_stream` names weights streamed whatever their size (the size cap
-    alone is waived; every other gate still applies). MoE expert slots use it:
-    a streamed weight keeps its name and its checkpoint layout through the
-    passes, which is what lets the runtime copy another expert's bytes into
-    it. A small slot read into memory would be constant-folded and fused
-    under a new name instead.
-
-    `keep_in_file` names tensors whose bytes must stay on disk even when the
-    gates below would hydrate them: the MoE paging slots. It has to be an input
-    rather than a post-hoc correction, because hydration is irreversible at this
-    scale -- a 4320-slot expert pool is 23 GiB, and reading it once is the OOM
-    this whole path exists to prevent. Slots fail the dtype gate for a reason
-    that says nothing about whether their bytes may be streamed (a producer may
-    leave the pool float32, and `moe_source_dtype` on the row records that the
-    source is bf16 while the buffer is fp16 -- the runtime notes it and converts
-    on the way in, and the slice's extent is taken from the source file rather
-    than derived), and they fail the consumer gate by design (an unwired slot is
-    read by nobody). See `restore_paging_slots` for the contract each named slot
-    is then held to.
-
-    A declared slot is *not* transcribed into the trailer by default: it gets no
-    deferred entry, so the writer lays no bytes down for it, and its extent is
-    recorded as 0. The runtime pages every expert -- resident ones included --
-    from the file the exporter named (`moe_source`/`moe_offset`/`moe_size`,
-    vkop_model.fbs InitializerEntry), so a second copy in the trailer would be
-    23 GiB of dead weight that also hid a missing source slice behind plausible
-    bytes. Pass `transcribe_slots=True` to get that second copy anyway, which is
-    what a model whose checkpoint has been deleted needs.
     """
-    declared = {name for name in keep_in_file}
     # `hold`: weights an --exclude-* flag keeps at source precision. The
     # trailer-time quantizer has no notion of an exclusion, so they are not
     # deferred: they hydrate like any small tensor and the in-memory quantizer
@@ -647,7 +616,7 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
     deferred: Dict[str, dict] = {}
     # The writer finds a payload by name, so a name repeated in the graph cannot
     # be tracked by `deferred` alone -- those tensors are hydrated instead of
-    # deferred, unless they are declared slots (see below).
+    # deferred.
     seen_names = Counter(init.name for init in graph.initializer)
     for init in graph.initializer:
         if not uses_external_data(init):
@@ -681,17 +650,9 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
         # bytes), and the file's own element type is what the payload reader
         # must seek by.
         src_dtype = init.data_type
-        is_slot = init.name in declared
-        if is_slot and not transcribe_slots:
-            # A slot is paged from the file the exporter named, never from the
-            # trailer, so it gets no bytes here. Recording it in `deferred`
-            # would make the writer copy 23 GiB into the vkopbin only for the
-            # runtime to read a different file anyway (see `_slot_entries`).
-            continue
         keep_in_file_gates = (refusal is None
                               and seen_names[init.name] == 1
-                              and (length >= cap
-                                   or init.name in force_stream)
+                              and length >= cap
                               and init.name not in hold)
         # A value-free format quantizes every float weight it can see, whatever
         # float the source file holds. The fp16 case used to fall through as a
@@ -714,7 +675,7 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                                         TensorProto.FLOAT16,
                                         TensorProto.BFLOAT16)
                      and not exports_weight_values(quant, unify, rgba))
-        if keep_in_file_gates and not is_slot:
+        if keep_in_file_gates:
             keep_in_file_gates = (
                 (init.data_type in _PASS_THROUGH_DATA_TYPES
                  or quantizes)
@@ -773,26 +734,10 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                                          else group_size)
             deferred[init.name] = entry
 
-    # A declared slot the gates above turned down anyway -- a name the graph
-    # repeats is the one case left -- must still not be hydrated: its bytes are
-    # the expert pool. It is streamed as a slot instead, and
-    # `restore_paging_slots` holds it to the slot contract. Walked in graph
-    # order, not sorted, so the order the slot entries come out in is the order
-    # the exporter declared them in.
-    if transcribe_slots:
-        for init in graph.initializer:
-            if init.name in deferred or init.name not in declared:
-                continue
-            if refusal is not None:
-                continue
-            location, offset, length = _external_fields(init)
-            deferred[init.name] = _stream_entry(
-                init, base_dir, location, offset, length, 1)
-
     # Everything else that points at an external file gets its bytes, with the
     # same state transition onnx's own whole-model loader applies, so no
     # downstream code can tell the two paths apart.
-    streams = set(deferred) | declared
+    streams = set(deferred)
     hydrated = 0
     for tensor in _all_tensors(model):
         if not uses_external_data(tensor) or tensor.name in streams:
@@ -807,8 +752,6 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
     # object identity does not survive from one scan to the next, while the
     # name set is exactly what the writer keys payloads on.
     still_external = {t.name for t in _all_tensors(model) if uses_external_data(t)}
-    # A declared slot is *meant* to stay external -- prepare skips it and
-    # restore_paging_slots clears its pointer later -- so it is not a leak.
     unexpected = sorted(still_external - streams)
     if unexpected:
         raise DeferredWeightError(
@@ -838,8 +781,7 @@ def _only_weight_consumers(ops: Optional[Counter]) -> bool:
 
     A tensor nobody consumes is a dead initializer; the writer's liveness prune
     drops it, so holding it in a file is as good as holding it in RAM -- but it
-    also gives nothing back, so it is not deferred. See prepare's `keep_in_file`
-    for the one case that overrides this.
+    also gives nothing back, so it is not deferred.
     """
     if not ops:
         return False
@@ -965,154 +907,6 @@ def _reachable_as_weight(uses: Dict[str, list], name) -> bool:
     weight position.
     """
     return view_chain_to_weight(uses, name) is not None
-
-
-def slot_sources(model, base_dir: str, slot_names) -> Dict[str, tuple]:
-    """Locate each paging slot's bytes in the file the exporter streamed it from.
-
-    Returns name -> (location, offset, length, data_type) where `location` is
-    the file relative to `base_dir` and data_type is the dtype *of the bytes
-    there* (bfloat16 stays bfloat16: the runtime converts a paged expert on the
-    way in, exactly as the loader converts any bf16 initializer).
-
-    The extent is taken from `external_data` rather than derived from dtype and
-    dims, which is why it is read here, before `restore_paging_slots` clears the
-    pointer. The two agree for every slot the exporter emits (checked, not
-    assumed) -- but only the file knows how many bytes the expert actually has,
-    and a mismatch is a runtime pread of the wrong length.
-
-    This is the addressing unit the runtime pages by anyway: a slot's
-    (location, offset, length) *is* its entry in the source file. vkopbin has no
-    way to keep it that way (the trailer is one file, the checkpoint's shards
-    are not), so the slice is recorded in the slot's InitializerEntry instead.
-    """
-    by_name = {t.name: t for t in _all_tensors(model)}
-    sources: Dict[str, tuple] = {}
-    for name in slot_names:
-        tensor = by_name.get(name)
-        if tensor is None:
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' is not a tensor of this graph; the "
-                f"exporter's slot declarations name something the model does "
-                f"not have (see make_moe_variant.py).")
-        if not uses_external_data(tensor):
-            # A slot whose declaration lost its external pointer is one
-            # `restore_paging_slots` already handled; its extent is known from
-            # the deferred entry it built, but the *location* is gone. Nothing
-            # can page from a file name that is no longer written down.
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' has no external_data: its source "
-                f"file is unknown, so the runtime has nothing to page from. "
-                f"slot_sources() must run before restore_paging_slots().")
-        location, offset, length = _external_fields(tensor)
-        sources[name] = (location, int(offset), int(length), tensor.data_type)
-    return sources
-
-
-def restore_paging_slots(model, base_dir: str, deferred: Dict[str, dict],
-                         slot_names) -> Tuple[int, int]:
-    """Re-defer, after the fact, the external tensors of declared paging slots.
-
-    `prepare` is told the slot names up front and skips them, so in the normal
-    case this function only has to validate what `prepare` recorded and clear
-    the `external_data` pointer that would otherwise make a later walk hydrate
-    the pool. It still builds an entry when one is missing, because `prepare`
-    can decline a name it was told to keep for reasons of its own -- a tensor
-    whose name appears twice in the graph cannot be tracked by name -- and a
-    declared slot must never be hydrated regardless.
-
-    The entries are built from the same helpers `prepare` uses. Every field is
-    by construction what `prepare` would have recorded; what is *checked* is
-    the contract rather than the convenience: the tensor is an initializer of
-    this graph, still external (a slot whose bytes were already read cannot be
-    re-deferred without losing the mutations the passes applied to the resident
-    copy), and has a dtype with a fixed element size whose derived payload
-    matches the declared extent -- the runtime computes an expert's stride from
-    dtype and dims, so a mismatch here would page the wrong bytes.
-
-    Every slot ends up carrying *no* external_data. That is not cosmetic: a
-    declared slot must never be hydrated again by a later walk
-    (`_downcast_bfloat16`, the optimizer's value-view, the writer's own scans),
-    and hydration is triggered by `uses_external_data`, so clearing the pointer
-    is what makes "the bytes stay on disk" a property of the model rather than
-    of which walks happen to run. The deferred table is now the only place the
-    payload's location lives.
-
-    Returns (entries added, pointers cleared).
-    """
-    by_name = {t.name: t for t in _all_tensors(model)}
-    still_external = {t.name for t in _all_tensors(model)
-                      if uses_external_data(t)}
-    added = 0
-    freed = 0
-    for name in slot_names:
-        tensor = by_name.get(name)
-        if tensor is None:
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' is not a tensor of this graph; the "
-                f"exporter's slot declarations name something the model does "
-                f"not have")
-        entry = deferred.get(name)
-        if entry is not None:
-            # prepare() already kept the bytes in the file, but the *views* of
-            # them are a different question: hydration is driven by residency
-            # (`uses_external_data`), and a tensor whose bytes were read into
-            # raw_data by some other walk -- or left external by a producer that
-            # never converted -- is not what the writer streams. Say so rather
-            # than letting the trailer be assembled from a stale entry.
-            if tensor.raw_data:
-                raise DeferredWeightError(
-                    f"MoE paging slot '{name}' is deferred but already has "
-                    f"{len(tensor.raw_data)} byte(s) of raw_data; the bytes are "
-                    f"resident and the passes' view of them is what the graph "
-                    f"was built from, so streaming the file's copy would "
-                    f"convert a different set of bytes than the model runs")
-            # An external slot carries the file's extent in `external_data`,
-            # which is 20 bytes per tensor of proto. Dropping it once the
-            # payload lives in the deferred table is what makes a 4320-slot
-            # model convertible at all; the writer finds the payload by name.
-            if uses_external_data(tensor):
-                del tensor.external_data[:]
-                tensor.data_location = TensorProto.DEFAULT
-                freed += 1
-            continue
-        if name not in still_external:
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' is not an external tensor, so its "
-                f"bytes are in the protobuf and cannot be streamed; the "
-                f"exporter must write slot payloads to an external file")
-        location, offset, length = _external_fields(tensor)
-        item = _PASS_THROUGH_ITEMSIZE.get(tensor.data_type)
-        if item is None:
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' has dtype {tensor.data_type}, which "
-                f"has no fixed element size; the streaming path carries slot "
-                f"payloads byte-for-byte and only fp16/bf16 qualify")
-        want = payload_bytes(tensor)
-        if length != want:
-            raise DeferredWeightError(
-                f"MoE paging slot '{name}' declares {length} byte(s) at offset "
-                f"{offset} but its dtype and dims describe {want}; the runtime "
-                f"which the runtime preads straight into the slot's buffer, so the "
-                f"slice would point past or short of the slot")
-        if tensor.data_type == TensorProto.BFLOAT16:
-            # Same state transition prepare() applies: the file keeps bf16 bytes
-            # and write_payload converts chunk-wise, so the recorded dtype has
-            # to flip now or _downcast_bfloat16 sees an empty raw_data.
-            entry = {"name": name, "location": location, "base_dir": base_dir,
-                     "offset": offset, "length": length,
-                     "data_type": TensorProto.FLOAT16,
-                     "src_dtype": TensorProto.BFLOAT16,
-                     "dims": tuple(int(d) for d in tensor.dims), "consumers": 1}
-            tensor.data_type = TensorProto.FLOAT16
-        else:
-            entry = {"name": name, "location": location, "base_dir": base_dir,
-                     "offset": offset, "length": length,
-                     "data_type": tensor.data_type,
-                     "dims": tuple(int(d) for d in tensor.dims), "consumers": 1}
-        deferred[name] = entry
-        added += 1
-    return added, freed
 
 
 class InPlaceSourceGuard:
@@ -1771,33 +1565,6 @@ def _pwrite_for(stream):
     return _seek_write
 
 
-def verify_not_sidebar_located(slots, trailer_path: str) -> List[str]:
-    """A slot's bytes must be in the output file, not left in a side file.
-
-    Left alone, a weight whose external `location` is not the trailer file is
-    still written to the right offset by write_payload -- but its bytes live in
-    the checkpoint. The runtime only knows the offset, so a paged model would
-    load, look correct, and pop every non-resident expert back to whatever the
-    (unrelated) trailer file holds at that offset: silent zeros.
-
-    The check is on *where the bytes are read from at write time*. A slot whose
-    `location` is the trailer is already in the file the loader pages, so its
-    copy is trivially the file's own bytes. A slot read from anywhere else --
-    the exporter records each of the 4320 slots' `location` as the safetensors
-    shard it streams from -- still lands in the trailer, because the writer
-    copies it through `write_payload`; what is unverified is that the
-    transcription matches the expert the slot names. A warning says the second
-    kind exists; the caller decides whether that is acceptable, since only it
-    knows if the checkpoint is still on disk to page from in the first place.
-    """
-    if not slots:
-        return []
-    trailer = os.path.realpath(trailer_path)
-    return [n for n, e in slots.items()
-            if os.path.realpath(os.path.join(e.get("base_dir", ""),
-                                             e["location"])) != trailer]
-
-
 def verify_deferred(deferred: Dict[str, dict], dag_model) -> None:
     """Every deferred tensor must still be the tensor we promised to stream.
 
@@ -1826,22 +1593,12 @@ def verify_deferred(deferred: Dict[str, dict], dag_model) -> None:
             else:
                 pruned += 1
             continue
-        # Two legal shapes of "still deferred": the tensor parses as deferred
-        # outright, or its external_data pointer was cleared on purpose by
-        # `restore_paging_slots`, which is what keeps later walks from
-        # hydrating it. A pass that ate the payload instead leaves the same
-        # visible state (no pointer, no bytes), so that case is only caught by
-        # the extent checks below -- which the cleared slots still pass.
         if not is_deferred(init):
-            cleared = (init.data_location == TensorProto.DEFAULT
-                       and not init.raw_data
-                       and not init.external_data)
-            if not cleared:
-                problems.append(
-                    f"'{name}' lost its external-data reference (raw_data is "
-                    f"{len(init.raw_data)} byte(s)); nothing was going to "
-                    f"stream it")
-                continue
+            problems.append(
+                f"'{name}' lost its external-data reference (raw_data is "
+                f"{len(init.raw_data)} byte(s)); nothing was going to "
+                f"stream it")
+            continue
         # `length` is the extent in the SOURCE file, in source bytes -- that is
         # what write_payload and WeightReader.bands seek and read by. A byte
         # format writes one byte per element out of a four-byte source, so its

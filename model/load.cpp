@@ -222,15 +222,6 @@ void VkModel::loadFromFlatbuffer(const uint8_t* buf, size_t size) {
             init.name = e->name() ? e->name()->str() : "";
             init.dtype = e->dtype() ? e->dtype()->str() : "";
             init.size = static_cast<size_t>(e->size());
-            // Absent in a pre-paging file; the accessors then return "" / -1,
-            // which is precisely the no-paging case.
-            init.moe_group = e->moe_group() ? e->moe_group()->str() : "";
-            init.moe_expert_id = e->moe_expert_id();
-            init.moe_source = e->moe_source() ? e->moe_source()->str() : "";
-            init.moe_source_offset = e->moe_offset();
-            init.moe_source_size = e->moe_size();
-            init.moe_source_dtype =
-                e->moe_source_dtype() ? e->moe_source_dtype()->str() : "";
             if (e->dims()) {
                 init.dims.reserve(e->dims()->size());
                 for (uint32_t d = 0; d < e->dims()->size(); ++d) {
@@ -284,42 +275,6 @@ void VkModel::loadFromFlatbuffer(const uint8_t* buf, size_t size) {
                 }
             }
             name_idx_offset += meta.name_len();
-        }
-    }
-
-    // MoE expert paging tables (absent in a dense / older file).
-    this->moe_top_k = model->moe_top_k();
-    this->moe_num_experts = model->moe_num_experts();
-    if (model->moe_router_outputs()) {
-        for (const auto* s : *model->moe_router_outputs()) {
-            this->moe_router_outputs.push_back(s ? s->str() : "");
-        }
-    }
-    if (model->moe_experts()) {
-        this->moe_experts.reserve(model->moe_experts()->size());
-        for (const auto* e : *model->moe_experts()) {
-            MoeExpertRow r;
-            r.layer = e->layer();
-            r.proj = e->proj() ? e->proj()->str() : "";
-            r.expert_id = e->expert_id();
-            r.source = e->source() ? e->source()->str() : "";
-            r.offset = e->offset();
-            r.size = e->size();
-            r.dtype = e->dtype() ? e->dtype()->str() : "";
-            if (e->dims()) r.dims.assign(e->dims()->begin(), e->dims()->end());
-            this->moe_experts.push_back(std::move(r));
-        }
-    }
-    if (model->moe_slots()) {
-        this->moe_slots.reserve(model->moe_slots()->size());
-        for (const auto* s : *model->moe_slots()) {
-            MoeSlotRow r;
-            r.name = s->name() ? s->name()->str() : "";
-            r.layer = s->layer();
-            r.slot = s->slot();
-            r.proj = s->proj() ? s->proj()->str() : "";
-            r.expert_id = s->expert_id();
-            this->moe_slots.push_back(std::move(r));
         }
     }
 

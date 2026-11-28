@@ -829,7 +829,6 @@ S_NAME, S_DIMS, S_DTYPE = 4, 6, 8
 A_KEY, A_TYPE, A_SVAL, A_IVAL, A_FVAL, A_INTS, A_FLOATS, A_BVAL = (
     4, 6, 8, 10, 12, 14, 16, 18)
 I_NAME, I_DTYPE, I_DIMS, I_OFFSET, I_SIZE = 4, 6, 8, 10, 12
-I_MOE_GROUP, I_MOE_EXPERT_ID = 14, 16
 P_OP_TYPE, P_IMAGE, P_IMAGE_FP16, P_BUFFER, P_BUFFER_FP16, P_VARIANTS = (
     4, 6, 8, 10, 12, 14)
 
@@ -865,7 +864,6 @@ class VkopModel:
                 "plan": t.i32(N_PLAN, -1),
             })
         self.initializers = {}
-        self.init_moe = {}
         for t in r.tables(M_INITIALIZERS):
             name = t.string(I_NAME)
             self.initializers[name] = {
@@ -873,8 +871,6 @@ class VkopModel:
                 "dims": t.uints(I_DIMS),
                 "size": t.u64(I_SIZE),
                 "offset": t.u64(I_OFFSET),
-                "moe_group": t.string(I_MOE_GROUP),
-                "moe_expert_id": t.i32(I_MOE_EXPERT_ID, -1),
             }
         self.plans = {}
         for t in r.tables(M_KERNEL_PLANS):

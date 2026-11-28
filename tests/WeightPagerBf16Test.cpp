@@ -1,15 +1,13 @@
 // Copyright 2026 @junka
-// WeightPager pages a MoE slot whose resident buffer and source bytes differ in
-// 16-bit float format.
+// WeightPager pages a weight whose resident buffer and source bytes differ in
+// 16-bit float format (PagedSource::src_dtype).
 //
-// A --act bf16 conversion declares a slot read by bf16 nodes as bfloat16
-// (onnx2vkop fp16_graph._apply_bf16_casts), while the checkpoint it pages from
-// keeps its own format, recorded in the row's moe_source_dtype. A bf16
-// checkpoint -- every MoE export -- is then a verbatim copy; an fp16 one has to
-// be rounded on the way in, with the converter's rounding (fp16 -> fp32 ->
-// bf16 RNE), or the slot would hold fp16 bits that every bf16 reader decodes as
-// a plausible wrong number. The pager used to copy every source verbatim
-// whatever its recorded format.
+// A --act bf16 conversion declares a weight read by bf16 nodes as bfloat16,
+// while the file it pages from may keep fp16 -- or the reverse. A matching
+// source is a verbatim copy; a differing one has to be rounded on the way in,
+// with the converter's rounding (fp16 -> fp32 -> bf16 RNE), or the buffer
+// would hold bits every reader decodes as a plausible wrong number. The pager
+// used to copy every source verbatim whatever its recorded format.
 //
 // Three halves: the rule table (what converts, what is refused), the host
 // conversion against the converter's own reference values, and a real

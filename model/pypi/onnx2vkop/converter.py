@@ -25,7 +25,6 @@ try:
     from . import exclusion
     from . import quant_payload
     from . import bf16_weights
-    from . import moe_paging
     from .fp16_graph import GraphFp16
     from .optimizer import (
         FusionOptimizer,
@@ -38,7 +37,6 @@ try:
         Unifier,
         W8A8ActivationFold,
         _disabled_passes,
-        _position_paging_slots,
     )
 except ImportError:
     from dag import (
@@ -56,7 +54,6 @@ except ImportError:
     import exclusion
     import quant_payload
     import bf16_weights
-    import moe_paging
     from fp16_graph import GraphFp16
     from optimizer import (
         FusionOptimizer,
@@ -69,7 +66,6 @@ except ImportError:
         Unifier,
         W8A8ActivationFold,
         _disabled_passes,
-        _position_paging_slots,
     )
 
 
@@ -444,7 +440,7 @@ def _bf16_storage_to_raw(model) -> int:
     return moved
 
 
-def _downcast_bfloat16(model, act: str = "fp16", slots=()) -> int:
+def _downcast_bfloat16(model, act: str = "fp16") -> int:
     """Rewrite every bfloat16 tensor in the model to float16, in place.
 
     Under `act == "bf16"` the target is float32 instead, for every tensor: the
@@ -467,17 +463,7 @@ def _downcast_bfloat16(model, act: str = "fp16", slots=()) -> int:
     them to fp16 produced an artifact that computed garbage -- the entire
     +96808-wide adaln bias read at half density, worth a 5144 absolute error on
     a table whose own magnitudes are ~50.
-
-    `slots` names MoE paging slots to leave alone (initializer and value_info).
-    Their bytes are not here -- `prepare` kept them in the checkpoint, so the
-    tensor is external with an empty raw_data -- and `restore_paging_slots`
-    performs the same bf16 transition `prepare` applies to a streamed weight:
-    FLOAT16 tensor, `src_dtype` BFLOAT16 on the row. Widening one to FLOAT here
-    (--act bf16 widens every tensor) made the slot's dtype describe 4-byte
-    elements of a 2-byte slice, which restore_paging_slots refuses, and made
-    slot_sources record FLOAT as the checkpoint's dtype.
     """
-    slots = set(slots)
     count = 0
     _bf16_storage_to_raw(model)
     init_names = {init.name for init in model.graph.initializer}
@@ -499,17 +485,6 @@ def _downcast_bfloat16(model, act: str = "fp16", slots=()) -> int:
     for init in model.graph.initializer:
         if init.data_type != _BFLOAT16:
             continue
-        if init.name in slots:
-            # A paging slot's bytes stay in the checkpoint (raw_data is
-            # empty) and keep their 2-byte width: widening one to FLOAT for
-            # an fp32 consumer would describe 4-byte elements of a 2-byte
-            # slice. Under --act fp16 it is declared FLOAT16 and the pager
-            # rounds bf16 -> fp16 on the way in (moe_source_dtype says
-            # bfloat16); under --act bf16 it stays bf16.
-            if not to_fp32:
-                init.data_type = _FLOAT16
-                count += 1
-            continue
         if to_fp32 or init.name in forced_fp32:
             init.raw_data = _bf16_bytes_to_fp32(init.raw_data)
             init.data_type = _FLOAT32
@@ -522,10 +497,8 @@ def _downcast_bfloat16(model, act: str = "fp16", slots=()) -> int:
     for vi in (list(model.graph.input) + list(model.graph.output)
                + list(model.graph.value_info)):
         if vi.type.tensor_type.elem_type == _BFLOAT16:
-            # A slot's declaration follows the FLOAT16 its tensor becomes in
-            # restore_paging_slots; the bf16 domain pass re-declares it.
             vi.type.tensor_type.elem_type = (
-                _FLOAT16 if vi.name in slots or not to_fp32 else _FLOAT32)
+                _FLOAT32 if to_fp32 else _FLOAT16)
             count += 1
     for node in model.graph.node:
         for attr in node.attribute:
@@ -602,38 +575,6 @@ class ModelConverter:
         # are streamed into the .vkopbin trailer at save time.
         base_dir = os.path.dirname(os.path.abspath(onnx_path))
         weight_stream.install_guard()
-        # Called on both sides of optimize_model, so bind it once here.
-        restore_paging_slots = weight_stream.restore_paging_slots
-
-        # MoE paging slots: vkop_moe_group / vkop_moe_expert_id on the
-        # graph.input / graph.value_info declarations of slot initializers
-        # (make_moe_variant.py). Both are scanned: a slot wired to a MatMul is
-        # a graph *input* (initializer twin), while an unwired slot is only a
-        # value_info declaration. Reading just graph.input converted a model
-        # whose slots all live in value_info into a slot-less dense one -- the
-        # 4320 expert matrices then load as ordinary weights, no error.
-        # Read BEFORE optimize_model — onnxoptimizer rebuilds the graph and
-        # drops ValueInfoProto metadata_props (the same reason the causal
-        # mask rides on model-level metadata), so this is the last point the
-        # declaration is readable. Also read before `prepare`, which has to be
-        # told which names not to read: the pool is 23 GiB and hydration is not
-        # undoable at that scale. The names feed the liveness prune's keep-alive
-        # set (a slot's bytes exist so the runtime can page any expert into it,
-        # not because a live node reads it); the (group, expert_id) mapping
-        # rides along for the runtime's slot table.
-        moe_slots = {}
-        for source in (list(model.graph.input) + list(model.graph.value_info)):
-            grp = eid = None
-            for e in source.metadata_props:
-                if e.key == "vkop_moe_group":
-                    grp = e.value
-                elif e.key == "vkop_moe_expert_id":
-                    eid = e.value
-            if grp is not None:
-                moe_slots[source.name] = (grp, eid)
-        if moe_slots:
-            print(f"[moe] {len(moe_slots)} paging slot(s) declared "
-                  f"({len({g for g, _ in moe_slots.values()})} group(s))")
 
         # --exclude-* (node_patterns, scopes, downstream_of): those weights
         # are read into memory so the quantizer can skip them by name.
@@ -652,23 +593,9 @@ class ModelConverter:
                 print("[exclude] patterns not resolvable on the raw graph "
                       "(unnamed nodes?): weights not streamed",
                       file=sys.stderr)
-        # MoE expert paging (hf_builders/qwen2_moe.declare_paging): the
-        # declaration rides on model-level metadata, which survives
-        # optimize_model. Its slot weights must be streamed whatever their size
-        # -- see weight_stream.prepare(force_stream=) -- and are checked
-        # against the final graph when the binary is written (dag.py).
-        moe_decl = moe_paging.read_declaration(model)
-        force_stream = set()
-        if moe_decl is not None:
-            force_stream = {row[0] for row in moe_decl["slots"]}
-            print(f"[moe] paging declared: {moe_decl['layers']} layer(s) x "
-                  f"{moe_decl['num_experts']} expert(s), top_k "
-                  f"{moe_decl['top_k']}; {len(force_stream)} slot weight(s), "
-                  f"{len(moe_decl['experts'])} catalog row(s)")
         deferred_weights = weight_stream.prepare(
             model, base_dir, quant=quant, unify=unify, rgba=rgba,
-            group_size=group_size, keep_in_file=moe_slots, hold=held,
-            force_stream=force_stream)
+            group_size=group_size, hold=held)
 
         # A float32 weight left in its file under a byte format is quantized on
         # the way into the trailer, so its scale has to exist in the graph: this
@@ -699,57 +626,12 @@ class ModelConverter:
         # `act` (--act) picks the normalization target: under --act bf16 a
         # bf16 source goes to float32, which the bf16 domain pass turns back
         # into bf16 exactly (see _downcast_bfloat16).
-        # Paging slots are never widened: under --act bf16 they stay bf16,
-        # under --act fp16 they are declared FLOAT16 (see _downcast_bfloat16).
-        # What each slot's checkpoint bytes really are, taken before the retag
-        # below: under --act fp16 a bf16 slot is declared FLOAT16, and if
-        # slot_sources read that, moe_source_dtype would say float16 and the
-        # pager would copy bf16 bits into the fp16 slot verbatim. Recorded as
-        # the checkpoint dtype, the pager rounds bf16 -> fp16 on the way in.
-        slot_file_dtypes = {}
-        if moe_slots:
-            slot_file_dtypes = {t.name: t.data_type
-                                for t in weight_stream._all_tensors(model)
-                                if t.name in moe_slots}
-        bf16_count = _downcast_bfloat16(model, act, slots=moe_slots)
+        bf16_count = _downcast_bfloat16(model, act)
         if bf16_count or _downcast_stats["widened"]:
             target = "float32" if act == "bf16" else "float16"
             print(f"[bf16] {bf16_count} bfloat16 tensor(s) -> {target}, "
                   f"{_downcast_stats['widened']} -> float32 (fp32 consumers)")
 
-        # Slots have to be declared in expert order *before* the passes run, and
-        # the passes are not order-preserving: onnxoptimizer's
-        # eliminate_unused_initializer rebuilds `graph.initializer`, and the
-        # order it keeps is that of the surviving graph inputs. Measured: the
-        # 4320 slots came out fully interleaved with the dense weights, so the
-        # row order stopped matching the exporter's and every diagnostic that
-        # compares "expert e of layer l" against a sorted list went wrong.
-        # Addressing no longer depends on it (each slot carries its own
-        # moe_source/moe_offset/moe_size), but sorted output is still what makes
-        # a dump readable.
-        if moe_slots:
-            moved = _position_paging_slots(model, moe_slots)
-            print(f"[moe] slot declaration order: {moved} initializer(s) "
-                  f"moved ahead of the dense weights")
-
-        # Where each slot's bytes are in the checkpoint. Read before the
-        # pointer is cleared, and kept because the writer records it: a paged
-        # expert is pread from this slice at run time, and the trailer does not
-        # hold a copy (weight_stream.prepare's `transcribe_slots`).
-        #
-        # `restore_paging_slots` then drops the external_data pointer so every
-        # later walk of the graph skips hydrating the pool (the bytes were kept
-        # out of RAM by `prepare`), and checks each slot's (dtype, dims, length)
-        # extent. With transcription off, a slot gets no deferred entry, so that
-        # extent check is the only signal left that a pass ate a payload -- the
-        # two states otherwise look identical (no pointer, no bytes).
-        moe_sources = {}
-        if moe_slots:
-            moe_sources = weight_stream.slot_sources(model, base_dir, moe_slots)
-            for n, (loc, off, length, dt) in list(moe_sources.items()):
-                moe_sources[n] = (loc, off, length,
-                                  slot_file_dtypes.get(n, dt))
-            restore_paging_slots(model, base_dir, deferred_weights, moe_slots)
         PreQuantizedWeights.strip_fp4_operand_casts(model)
         print("Optimizing ONNX model...")
         # The scale initializers quant_payload.finalize added for streamed
@@ -759,7 +641,6 @@ class ModelConverter:
         quant_scales = {n for e in (deferred_weights or {}).values()
                         for n in (e.get("scale"), e.get("scale_global")) if n}
         model = self.optimizer.optimize_model(model, batch_size,
-                                              keep_alive=moe_slots,
                                               pinned=quant_scales)
 
         # Do NOT onnx.save here — llm.onnx weights exceed protobuf's 2GB
@@ -771,31 +652,6 @@ class ModelConverter:
         dag_model.onnx_opset = next(
             (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")),
             None)
-        dag_model.moe_decl = moe_decl
-        dag_model.moe_decl_dir = base_dir
-        dag_model.moe_keep_alive = set(moe_slots)
-        dag_model.moe_slots = moe_slots
-        dag_model.moe_sources = moe_sources
-        # Slots dropped out of the model entirely while the passes ran (a
-        # keep-alive node the optimizer removed takes its slot with it). Caught
-        # here, while the declaration is still in hand; the write-time
-        # keep-alive check in dag.save_to_binary is the backstop.
-        if moe_slots:
-            added, cleared = restore_paging_slots(
-                model, base_dir, deferred_weights, moe_slots)
-            held = sum(e["length"] for n, e in deferred_weights.items()
-                       if n in moe_slots)
-            if held:
-                print(f"[moe] {len(moe_slots) - added} slot(s) streamed by "
-                      f"prepare, {added} built here, {cleared} external_data "
-                      f"pointer(s) cleared; {held >> 20} MiB of experts stays "
-                      f"on disk")
-            else:
-                # The normal case now: slots are not transcribed into the
-                # trailer, so the only copy of the pool is the checkpoint.
-                print(f"[moe] {len(moe_slots)} slot(s) declared, {cleared} "
-                      f"external_data pointer(s) cleared, 0 slot bytes in the "
-                      f"trailer; the pool stays in the checkpoint")
         # The streaming contract the parse step negotiated: names whose payload
         # never entered RAM, and where to read them from when the blob is
         # written. save_to_binary verifies it before writing anything.

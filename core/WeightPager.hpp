@@ -80,10 +80,9 @@ struct PagedSource {
     uint64_t size = 0;       // payload bytes; must equal the resident payload
     std::string group;       // band this weight belongs to ("3", "layer:7", ...)
     // Element format of the bytes at `path` when it differs from the resident
-    // tensor's (InitializerEntry.moe_source_dtype, an ONNX dtype name). Empty
-    // means "same as the buffer": the bytes are copied verbatim. A MoE slot
-    // pages from a bf16 checkpoint, so a bf16 slot (--act bf16) is copied
-    // verbatim and an fp16 one is rounded on the way in; see
+    // tensor's (an ONNX dtype name, e.g. "bfloat16"). Empty means "same as the
+    // buffer": the bytes are copied verbatim. A bf16 source into an fp16
+    // buffer is rounded on the way in, and the reverse; see
     // convert_half_payload().
     std::string src_dtype;
 };
@@ -109,8 +108,8 @@ class WeightPager {
     // every page-in rather than caching handles, so a tensor the runtime
     // replaces is picked up instead of paged into a dead buffer.
     //
-    // `pool` may be null: the declaration half (add / add_from_model / groups)
-    // reads only the model file and needs no device, which is what lets a
+    // `pool` may be null: the declaration half (add / add_bands_from_graph /
+    // groups) reads only the model file and needs no device, which is what lets a
     // caller inspect and validate a paging plan before opening a GPU. Every
     // page-in_* method requires a real pool and throws if it was not given one.
     WeightPager(std::shared_ptr<Runtime> &rt,
@@ -142,47 +141,6 @@ class WeightPager {
         }
         order_.emplace_back(key, src);
         by_name_.emplace(key, std::move(src));
-    }
-
-    // Declare every initializer of `model` that carries a moe_source (the
-    // converter's paging declaration: a weight whose bytes live in an external
-    // checkpoint rather than the trailer). Paths are resolved relative to the
-    // vkopbin's directory, matching how the loader records them.
-    //
-    // This is the bridge from what onnx2vkop already writes to what a pager
-    // needs: no schema change, no new converter field.
-    size_t add_from_model(const load::VkModel &model,
-                          const std::string &vkopbin_path) {
-        std::string dir;
-        const auto slash = vkopbin_path.find_last_of('/');
-        if (slash != std::string::npos) dir = vkopbin_path.substr(0, slash + 1);
-        // Sorted by name before declaring: `model.initializers` is an
-        // unordered_map, so iterating it put L0.up_proj ahead of L0.gate_proj
-        // and made the band order arbitrary. Declaration order becomes
-        // groups() order, which a schedule walks, so it has to be stable.
-        std::vector<std::string> names;
-        names.reserve(model.initializers.size());
-        for (const auto &kv : model.initializers) {
-            if (!kv.second.moe_source.empty()) names.push_back(kv.first);
-        }
-        std::sort(names.begin(), names.end());
-        size_t added = 0;
-        for (const auto &name : names) {
-            const auto &in = model.initializers.at(name);
-            PagedSource s;
-            s.name = in.name;
-            s.path = dir + in.moe_source;
-            s.offset = in.moe_source_offset;
-            s.size = in.moe_source_size;
-            // A slot's group is the place it lives, which is what a schedule
-            // orders by. Falling back to the name keeps a slot pageable even
-            // when the exporter left the group empty.
-            s.group = in.moe_group;
-            s.src_dtype = in.moe_source_dtype;
-            add(std::move(s));
-            ++added;
-        }
-        return added;
     }
 
     size_t size() const { return by_name_.size(); }
@@ -273,9 +231,6 @@ class WeightPager {
             if (kv.second.size() != 1) continue; // shared: keep resident
             const auto &init = model.initializers.at(kv.first);
             if (init.size < min_bytes) continue;
-            // A declared external source (MoE slot) already has a home; leave
-            // it to add_from_model so the two paths cannot disagree.
-            if (!init.moe_source.empty()) continue;
             PagedSource s;
             s.name = kv.first;
             s.path = vkopbin_path;
@@ -316,7 +271,7 @@ class WeightPager {
     //
     // This is the whole driver-side integration when bands came from
     // add_bands_from_graph(), which names them by level. Bands declared any
-    // other way (add_from_model's MoE groups, say) need a schedule that knows
+    // other way need a schedule that knows
     // which level reads them, so this helper refuses rather than guessing.
     //
     // `on_page` is optional and called with each page-in's stats, so a driver
@@ -450,17 +405,6 @@ class WeightPager {
                                      "' is not a declared paged weight");
         }
         return page_in_all({&it->second});
-    }
-
-    // Sources that were never declared: a caller that chooses the bytes per
-    // call (MoeExpertPager -- whichever expert the router picked, into a fixed
-    // slot) builds them on the fly. Same fail-closed resolve and conversion,
-    // one command buffer, one submit+wait.
-    PageStats page_in_sources(const std::vector<PagedSource> &sources) {
-        std::vector<const PagedSource *> picked;
-        picked.reserve(sources.size());
-        for (const auto &s : sources) picked.push_back(&s);
-        return page_in_all(picked);
     }
 
     // The whole set, in declaration order. This is what a "cold start" or a

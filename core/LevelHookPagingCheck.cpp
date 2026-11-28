@@ -102,9 +102,6 @@ int diff(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
 
 // Any initializer name, for the "bad band name" case.
 std::string wname_or_first(const vkop::load::VkModel &m) {
-    for (const auto &kv : m.initializers) {
-        if (!kv.second.moe_source.empty()) return kv.first;
-    }
     return m.initializers.begin()->first;
 }
 std::shared_ptr<Runtime> load(const std::shared_ptr<VulkanCommandPool> &pool,
@@ -154,12 +151,7 @@ int main(int argc, char **argv) {
         const auto slash = path_b.find_last_of('/');
         if (slash != std::string::npos) dir = path_b.substr(0, slash + 1);
     }
-    for (const auto &kv : mb.initializers) {
-        const auto &in = kv.second;
-        if (in.moe_source.empty()) continue;
-        (void)in;
-    }
-    // No moe_source on a plain chain: declare manually, one band per weight.
+    // Declare manually, one band per weight.
     for (const auto &kv : mb.initializers) {
         vkop::core::PagedSource s;
         s.name = kv.first;

@@ -1430,8 +1430,8 @@ add_subdirectory(tools/probes)
 # exits non-zero on a numerical disagreement; they are manual proofs, not ctest
 # cases, because each needs a GPU plus fixtures generated on the machine (see
 # the build recipe in each file's header).
-foreach(check ArenaSeamPagingCheck WeightPagerCheck WeightPagerModelCheck
-              LevelHookPagingCheck UnloadedInitializerCheck)
+foreach(check ArenaSeamPagingCheck WeightPagerCheck LevelHookPagingCheck
+              UnloadedInitializerCheck)
     add_executable(${check} core/${check}.cpp)
     target_link_libraries(${check} PRIVATE vkop vload)
 endforeach()

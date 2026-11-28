@@ -587,7 +587,7 @@ def _find_initializer(graph, name):
     return None
 
 
-def _demote_external_initializers(model, keep_alive=()):
+def _demote_external_initializers(model):
     """Move every initializer whose payload lives in an external file out of the graph.
 
     weight_stream leaves a large pass-through weight as an external reference,
@@ -599,12 +599,6 @@ def _demote_external_initializers(model, keep_alive=()):
     graph inputs for the duration of the passes they cannot be merged, and the
     dedup of the genuinely inline constants keeps working exactly as before --
     which is why this is a demotion and not a switch that turns the pass off.
-
-    `keep_alive` names tensors nothing reads that must come back regardless --
-    MoE paging slots, whose bytes exist for the runtime to page into rather than
-    for any node to consume. They are recorded even when they never became
-    inputs (see below), so the reattach can tell "a pass dropped it" from "this
-    walk was never its carrier"; the caller fails closed on the former only.
 
     Returns `([(name, data_type, dims, [(key, value)])], added_input_names)`,
     enough for `_reattach_external_initializers` to restore the reference
@@ -623,37 +617,10 @@ def _demote_external_initializers(model, keep_alive=()):
                          if uses_external_data(init)]):
         del graph.initializer[idx]
 
-    demoted_names = {name for name, _dt, _dims, _e in demoted}
-    for name in keep_alive:
-        if name in demoted_names:
-            continue
-        init = _find_initializer(graph, name)
-        if init is None:
-            # `eliminate_unused_initializer` and friends were enticed by a slot
-            # with no reader. The reattach then leaves it restored, so the
-            # caller's `restored < len(keep_alive)` check fails closed.
-            continue
-        if init.data_type == TensorProto.BFLOAT16:
-            # This payload will not be demoted out of the graph, so weight_stream
-            # never rewrites its dtype. The graph the passes see has to agree with
-            # the graph the writer finalizes (see `_downcast_bfloat16`), and the
-            # entry has to name the dtype the bytes on disk are in.
-            init.data_type = TensorProto.FLOAT16
-        if uses_external_data(init):
-            entries = [(e.key, e.value) for e in init.external_data]
-            del init.external_data[:]
-            init.data_location = TensorProto.DEFAULT
-        else:
-            entries = None
-        demoted.append((init.name, init.data_type, tuple(init.dims), entries))
-        demoted_names.add(name)
-
     existing = {inp.name for inp in graph.input}
     added = []
     for name, dtype, dims, entries in demoted:
-        if name in existing or (name in keep_alive and not entries):
-            # A keep-alive slot with no external reference has no bytes to page
-            # from, so it is not an input the passes could drop.
+        if name in existing:
             continue
         vi = graph.input.add()
         vi.name = name
@@ -664,77 +631,7 @@ def _demote_external_initializers(model, keep_alive=()):
     return demoted, added
 
 
-def _position_paging_slots(model, moe_metadata):
-    """Reorder `graph.initializer` so the MoE paging slots come first.
-
-    The runtime fills a slot by seeking to `slot_base + expert_id * expert_size`
-    and reading `expert_size` bytes, so a group's 60 experts have to sit
-    contiguously and in ascending expert id -- that is what `dag.save_to_binary`
-    asserts before writing. The bytes are deferred in that order by
-    `weight_stream.prepare` (it walks the initializers as they are declared),
-    but the *declaration* order also has to survive the onnxoptimizer passes,
-    and it does not: `eliminate_unused_initializer` rebuilds
-    `graph.initializer` in graph-input order, which interleaves the slots with
-    the dense weights (measured on llm_moe_paged.onnx: the writer saw offsets
-    off by 12 GiB). Reordering here, after the deferral and before the passes,
-    makes the write order ascending by construction.
-
-    `moe_metadata` maps slot name -> (group, expert_id). Groups are emitted in
-    the order the model already lists them, so this only ever *moves* slots; it
-    never decides which group comes first. Returns how many initializers moved.
-    """
-    initializers = list(model.graph.initializer)
-    groups: Dict[str, List[Tuple[int, str]]] = {}
-    for name, (grp, eid) in moe_metadata.items():
-        groups.setdefault(grp, []).append((int(eid), name))
-    for grp, members in groups.items():
-        members.sort()
-        eids = [e for e, _ in members]
-        if eids != list(range(len(members))):
-            raise ValueError(
-                f"MoE paging group {grp} declares expert ids {eids[:8]}..., "
-                f"expected 0..{len(members) - 1}; the runtime indexes a group "
-                f"by expert id, so a gap would shift every later expert")
-    order = [grp for grp in dict.fromkeys(g for g, _ in moe_metadata.values())]
-    slots = [name for grp in order for _eid, name in groups[grp]]
-    if not slots:
-        return 0
-    slot_set = set(slots)
-    by_name = {}
-    for init in initializers:
-        if init.name in slot_set and init.name not in by_name:
-            by_name[init.name] = init
-    missing = [name for name in slots if name not in by_name]
-    if missing:
-        raise ValueError(
-            f"MoE paging slot(s) {missing[:3]} are declared in the graph but "
-            f"are not initializers, so there are no bytes to page")
-    # A duplicated name would make the position below ambiguous rather than
-    # wrong, and `prepare` refuses such a slot for the same reason.
-    declared = sum(1 for init in initializers if init.name in slot_set)
-    if declared != len(slots):
-        raise ValueError(
-            f"MoE paging slot name(s) appear {declared} time(s) as "
-            f"initializers but {len(slots)} slot(s) are declared; the runtime "
-            f"identifies a slot by name and cannot tell the copies apart")
-
-    moved = 0
-    head = [by_name[name] for name in slots]
-    rest = []
-    for init in initializers:
-        if init.name in slot_set:
-            continue
-        rest.append(init)
-    if [init.name for init in initializers[:len(slots)]] != slots:
-        moved = sum(1 for init in initializers[:len(slots)]
-                    if init.name not in slot_set)
-    del model.graph.initializer[:]
-    model.graph.initializer.extend(head)
-    model.graph.initializer.extend(rest)
-    return moved
-
-
-def _reattach_external_initializers(model, demoted, added_inputs, keep_alive=()):
+def _reattach_external_initializers(model, demoted, added_inputs):
     """Undo _demote_external_initializers, with the payload still in its file.
 
     Which tensors come back follows `_reattach_initializers`: only what a
@@ -742,36 +639,12 @@ def _reattach_external_initializers(model, demoted, added_inputs, keep_alive=())
     here (a fusion that stopped needing a weight is a byte saving) -- the check
     that a *live* node still names a tensor the writer promised to stream is
     `weight_stream.verify_deferred`, which sees the finished DAG.
-
-    `keep_alive` names tensors nothing reads that must still come back: MoE
-    paging slots, whose bytes exist for the runtime to page into rather than for
-    any node to consume. They may or may not have been external (a slot whose
-    bytes were already resident is recorded with `entries is None` and stays in
-    the graph for the whole run). Returns how many of them were restored, so the
-    caller can fail closed if a pass dropped one.
     """
     graph = model.graph
-    keep_alive = {name for name in keep_alive}
     used = {inp for node in graph.node for inp in node.input}
     have = {init.name for init in graph.initializer}
-    restored_kept = 0
     for name, dtype, dims, entries in demoted:
-        held = name in keep_alive
-        if entries is None:
-            # Recorded keep-alive, never external: reattach only has to make sure
-            # a pass did not drop it.
-            if held and name in have:
-                restored_kept += 1
-                continue
-            if held:
-                init = graph.initializer.add()
-                init.name = name
-                init.data_type = dtype
-                for d in dims:
-                    init.dims.append(d)
-                restored_kept += 1
-            continue
-        if name in have or (name not in used and not held):
+        if name in have or name not in used:
             continue
         init = graph.initializer.add()
         init.name = name
@@ -782,14 +655,11 @@ def _reattach_external_initializers(model, demoted, added_inputs, keep_alive=())
             entry = init.external_data.add()
             entry.key, entry.value = key, value
         init.data_location = TensorProto.EXTERNAL
-        if held:
-            restored_kept += 1
 
     if added_inputs:
         keep = [inp for inp in graph.input if inp.name not in added_inputs]
         del graph.input[:]
         graph.input.extend(keep)
-    return restored_kept
 
 
 # onnxoptimizer pass list. A module constant so tools/ablate.py can enumerate
@@ -864,8 +734,7 @@ class ONNXOptimizer:
     """Class for optimizing ONNX models."""
 
     @staticmethod
-    def optimize_model(onnx_model, batch_size: int = 1, keep_alive=(),
-                       pinned=()):
+    def optimize_model(onnx_model, batch_size: int = 1, pinned=()):
         """Optimize the ONNX model using ONNX's built-in optimizer.
 
         `pinned`: inline initializers kept out of the passes (demoted to inputs
@@ -926,14 +795,7 @@ class ONNXOptimizer:
         # Tensors whose payload weight_stream left in the external data file have
         # no bytes here for any pass to compare, so they come out of the graph for
         # the duration of the passes and go back (still as references) at the end.
-        keep_alive = {name for name in keep_alive}
-        # Tensors that must come back even though no node reads them: MoE paging
-        # slots. An unwired slot is a legal graph state (its bytes exist so the
-        # runtime can page any expert into it), and `eliminate_unused_initializer`
-        # -- which runs because a slot that IS wired leaves a name no other node
-        # uses -- would drop it. The demoted names are the only ones that pass
-        # through the passes, so recording a slot there is what lets it come back.
-        ext_demoted, ext_added = _demote_external_initializers(onnx_model, keep_alive)
+        ext_demoted, ext_added = _demote_external_initializers(onnx_model)
         if ext_demoted:
             print(f"[optimize] external-payload view: {len(ext_demoted)} "
                   f"initializer(s) whose bytes are still in the data file "
@@ -1089,14 +951,8 @@ class ONNXOptimizer:
         # those never entered this process) is what makes the caller's graph
         # contract identical to the non-streamed one.
         if ext_demoted:
-            restored = _reattach_external_initializers(optimized_model, ext_demoted,
-                                                       ext_added, keep_alive)
-            if keep_alive and restored < len(keep_alive):
-                raise MoEKeepAliveError(
-                    f"{len(keep_alive) - restored} MoE paging slot(s) did not "
-                    f"survive the optimizer's passes; they name tensors the "
-                    f"optimized graph no longer initializes, so the runtime "
-                    f"would find no bytes to page into those slots")
+            _reattach_external_initializers(optimized_model, ext_demoted,
+                                            ext_added)
 
         return optimized_model
 
@@ -1185,17 +1041,6 @@ RUNTIME_OPS = frozenset({
     "Sin", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
     "Tanh", "TopK", "Transpose", "Unsqueeze", "Where",
 })
-
-
-class MoEKeepAliveError(RuntimeError):
-    """A MoE paging slot did not survive the optimization passes.
-
-    Fatal for the same reason UnknownFusedOpError is: the slot declarations are
-    the only record that a weight's bytes exist to be paged, so a model that
-    lost the slot is a model whose runtime slot table names nothing -- and the
-    failure would otherwise surface on the target box, as experts that read
-    zero bytes.
-    """
 
 
 class UnknownFusedOpError(RuntimeError):

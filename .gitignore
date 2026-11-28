@@ -1,14 +1,12 @@
 # Export artifacts: multi-GB weight blobs, graphs, and the scattered per-tensor
-# files torch.onnx.export leaves behind. The exporters themselves are tracked
-# (qwen2_moe_export_onnx.py, moe_ckpt.py, make_moe_variant.py); what they write
-# is not.
+# files torch.onnx.export leaves behind. The exporters themselves are tracked;
+# what they write is not.
 llm/exporter/export/*.onnx
 llm/exporter/export/*.bin
 llm/exporter/export/*.weight
 llm/exporter/export/*.bias
 llm/exporter/export/*.data
 llm/exporter/export/onnx__*
-llm/exporter/export/moe_ckpt
 __pycache__/
 
 # Model-scope exports written next to the exporters instead of under export/.

@@ -95,7 +95,6 @@ set(TEST_SOURCES
     Bf16ElementwiseTest.cpp
     Bf16DataMoveTest.cpp
     WeightPagerBf16Test.cpp
-    MoeExpertPagerTest.cpp
     MoeFfnTest.cpp
 )
 
@@ -515,33 +514,6 @@ target_link_libraries(KernelPlanTest PRIVATE vkop vload)
 add_dependencies(KernelPlanTest ModelTest shader_archive)
 add_test(NAME KernelPlanTest COMMAND KernelPlanTest ${MODEL_VKOPBIN})
 
-# MoE paging slot rows as the C++ loader reads them. Two fixtures are written by
-# the Python writer at configure/build time (the same code path the real
-# llm_moe_paged.vkopbin takes): one paged model, one pre-paging model. This is a
-# loader-level test, not a runtime one -- it needs no Vulkan device -- because
-# the failure it guards is a misread row, not a misread pixel: a slot declares
-# size=0 and pages its bytes from moe_source, and a load of a file written
-# before those fields existed must be indistinguishable from "no paging".
-set(MOE_SLOTS_PAGED ${CMAKE_CURRENT_BINARY_DIR}/model/moe_paged_slots.vkopbin)
-set(MOE_SLOTS_ABSENT ${CMAKE_CURRENT_BINARY_DIR}/model/moe_slots_absent.vkopbin)
-add_custom_command(
-    OUTPUT ${MOE_SLOTS_PAGED} ${MOE_SLOTS_ABSENT}
-    COMMAND ${Python3_EXECUTABLE} -X utf8
-            ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_slots_fixture.py
-            ${CMAKE_CURRENT_BINARY_DIR}/model
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_slots_fixture.py
-            ${ONNX2VKOP_PY}
-    COMMENT "Writing the MoE paging slot fixtures"
-    VERBATIM
-)
-add_executable(MoeSlotLoadTest MoeSlotLoadTest.cpp
-               ${MOE_SLOTS_PAGED} ${MOE_SLOTS_ABSENT})
-target_link_libraries(MoeSlotLoadTest PRIVATE vkop vload)
-target_compile_definitions(MoeSlotLoadTest PRIVATE
-    TEST_DATA_PATH="${CMAKE_CURRENT_BINARY_DIR}/model"
-)
-add_test(NAME MoeSlotLoadTest COMMAND MoeSlotLoadTest)
-
 # VKSP reader unit test (not a gtest: no torch, so it stays cheap to rebuild).
 # Covers the parse() validation branches -- bad magic/version/count, truncated
 # header, damaged or non-SPIR-V entries, and that open_from_memory owns its
@@ -635,27 +607,6 @@ add_custom_command(
 )
 target_sources(all_tests PRIVATE ${BF16_GATE_FIXTURES})
 target_compile_definitions(all_tests PRIVATE BF16_GATE_DATA="${BF16_GATE_DIR}")
-
-# MoeExpertPagerTest fixture: a gated expert MLP whose weights are MoE slots,
-# converted by the real converter (force_stream + moe_paging.check_slots),
-# plus the bf16 "checkpoint" the catalog points at.
-set(MOE_PAGER_DIR ${CMAKE_CURRENT_BINARY_DIR}/model/moe_pager)
-set(MOE_PAGER_FIXTURE ${MOE_PAGER_DIR}/moe_pager.vkopbin)
-add_custom_command(
-    OUTPUT ${MOE_PAGER_FIXTURE}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${MOE_PAGER_DIR}
-    COMMAND ${CMAKE_COMMAND} -E env
-            PYTHONPATH=${CMAKE_SOURCE_DIR}/model/pypi
-            ${Python3_EXECUTABLE} -X utf8
-            ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_pager_fixture.py
-            ${MOE_PAGER_DIR} ${VKOP_SHADER_ARCHIVE_FILE}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_pager_fixture.py
-            ${ONNX2VKOP_PY} ${VKOP_SHADER_ARCHIVE_FILE}
-    COMMENT "Writing the MoE expert pager fixture"
-    VERBATIM
-)
-target_sources(all_tests PRIVATE ${MOE_PAGER_FIXTURE})
-target_compile_definitions(all_tests PRIVATE MOE_PAGER_DATA="${MOE_PAGER_DIR}")
 
 # Runtime's per-op shader dtype decision (core::op_shader_fp16). Plain main: it
 # reads dtype() only, so it needs neither a Vulkan device nor a converted

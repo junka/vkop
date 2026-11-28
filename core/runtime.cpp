@@ -1793,8 +1793,8 @@ void Runtime::LoadModel() {
                         // generic branches below would hand the indices output
                         // the data dtype (fp16/fp32) and the op would throw at
                         // execute time. The graph's recorded dtype is the only
-                        // per-output channel (qwen2_moe_export_onnx.py declares
-                        // both TopK outputs in graph.output for exactly this).
+                        // per-output channel (hf_builders/qwen2_moe.py declares
+                        // the router TopK indices int32 for exactly this).
                         const std::string &rdt = out_shape.dtype;
                         if (rdt == "int32") {
                             dtype_marker = "_i32_";

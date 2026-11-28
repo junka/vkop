@@ -428,8 +428,7 @@ class DAGBasedModel:
         # initializer 名**不能**当种子：它是叶子，不生产节点。当种子会把
         # 「生产该 initializer 的节点」整条链拉活，而 Constant 节点的输出就叫
         # 它物化后的 initializer 名 —— 每个 Constant 都成了自己的种子，这一步
-        # 于是从不剪任何东西（实测 5898 节点只掉 1 个）。MoE 分页槽位的字节
-        # 靠写盘前的 terminal_liveness_prune 按 moe_keep_alive 保留，不靠这里。
+        # 于是从不剪任何东西（实测 5898 节点只掉 1 个）。
         seed = set()
         seed.update(o["name"] for o in self.outputs)
         live_tensors = set()  # tensor name
@@ -541,13 +540,6 @@ class DAGBasedModel:
 
         live = {o["name"] for o in self.outputs}
         live.update(i["name"] for i in self.inputs)
-        # MoE paging slots (vkop_moe_group on their graph.input declarations)
-        # are keep-alive by declaration: a slot's bytes exist so the runtime
-        # can page ANY expert into it, not because a live node reads it. The
-        # wiring points the 4 resident slots at real consumers; the other 56
-        # survive only through this set. See make_moe_variant.py's
-        # declare_slots and the vkop_moe_* contract.
-        live.update(getattr(self, "moe_keep_alive", ()))
         for m in self.unified_meta:
             live.add(m["_name"])
         for m in self.rgba_meta:
@@ -738,14 +730,11 @@ class DAGBasedModel:
                 external = True
         except Exception:
             external = False
-        # A paged MoE model's slots are streamed by construction (that is how
-        # their provenance is checked, see moe_paging), so a small one -- the
-        # tiny test models -- still needs the trailer layout.
-        # A stacked expert pool cannot be read into memory at all (no single
-        # file holds it), so it forces the trailer the same way.
-        if getattr(self, "moe_decl", None) is not None or any(
-                e.get("stack") is not None
-                for e in (self.deferred_weights or {}).values()):
+        # A stacked expert pool (weight_stream.stack_sources) cannot be read
+        # into memory at all -- no single file holds it -- so even a small
+        # model that has one needs the trailer layout.
+        if any(e.get("stack") is not None
+               for e in (self.deferred_weights or {}).values()):
             external = True
 
         # A deferred weight has no bytes in this process to put in a FlatBuffer
@@ -772,9 +761,7 @@ class DAGBasedModel:
         # external-only: ordered (name, arr) list to replay at write time.
         external_init_order = [] if external else None
 
-        def add_entry(name, arr, offset, size, moe_group=None, moe_expert_id=-1,
-                      moe_source=None, moe_source_offset=0, moe_source_size=0,
-                      moe_source_dtype=None, dtype=None, dims=None):
+        def add_entry(name, arr, offset, size, dtype=None, dims=None):
             """One InitializerEntry side-table row for `name` at blob `offset`.
 
             `dtype` overrides the element type the loader is told to expect
@@ -793,86 +780,19 @@ class DAGBasedModel:
                 builder.PrependUint32(int(d))
             dims_off = builder.EndVector()
 
-            # MoE fields are written only for a paging slot. Both sit at the end
-            # of the table, so an ordinary weight's row is what it was before
-            # the fields existed and an older reader sees "" / -1
-            # (vkop_model.fbs).
-            group_off = builder.CreateString(moe_group) if moe_group else 0
-            source_off = builder.CreateString(moe_source) if moe_group else 0
-            source_dtype_off = (builder.CreateString(moe_source_dtype)
-                                if moe_group and moe_source_dtype else 0)
-
             InitializerEntry.Start(builder)
             InitializerEntry.AddName(builder, name_off)
             InitializerEntry.AddDtype(builder, dtype_off)
             InitializerEntry.AddDims(builder, dims_off)
             InitializerEntry.AddOffset(builder, offset)
             InitializerEntry.AddSize(builder, size)
-            if group_off:
-                InitializerEntry.AddMoeGroup(builder, group_off)
-                InitializerEntry.AddMoeExpertId(builder, int(moe_expert_id))
-            if source_off:
-                # Where this expert's bytes are in the file being paged from.
-                # Not derivable from `offset`/`size`: the checkpoint's shards
-                # store each expert's projections in name order, so the byte
-                # stride between consecutive experts is not the tensor size.
-                InitializerEntry.AddMoeSource(builder, source_off)
-                InitializerEntry.AddMoeOffset(builder, int(moe_source_offset))
-                InitializerEntry.AddMoeSize(builder, int(moe_source_size))
-            if source_dtype_off:
-                # The bytes at moe_source are in this dtype (bfloat16 in the
-                # checkpoint), not necessarily in `dtype` above. The runtime
-                # converts on the way in; the loader refuses a slot whose
-                # declared dtype disagrees with this and this is empty.
-                InitializerEntry.AddMoeSourceDtype(builder, source_dtype_off)
             init_entries.append(InitializerEntry.End(builder))
 
-        # MoE paging slots. `self.initializers` is the *surviving* set after
-        # every prune pass, so this loop is where a slot is lost: a slot whose
-        # keep-alive node got deleted is gone from self.initializers entirely,
-        # and the model then loads "successfully" with a slot table pointing
-        # at nothing -- all-zero expert weights, wrong logits, no error.
-        # Two independent prunes can do it: _prune_dead_and_materialize_
-        # constants_impl (optimizer-pass time) and terminal_liveness_prune
-        # (write time; it honors moe_keep_alive for the initializer but the
-        # bytes only survive if weight_stream actually deferred them).
-        moe_keep_alive = set(getattr(self, "moe_keep_alive", ()))
-        # name -> (group, expert_id); ends up in the InitializerEntry row so the
-        # loader can build the slot table without parsing names.
-        deferred_weights = self.deferred_weights
-        moe_slots = getattr(self, "moe_slots", {})
-        init_names = set(self.initializers)
-
-        moe_sources = getattr(self, "moe_sources", {})
-
-        def slot_source(name):
-            """(location, offset, length, dtype) of a slot's bytes in the file
-            it pages from, or None when there is no such slice.
-
-            The exporter streams every expert from the checkpoint, so a slot
-            normally has one: that slice -- not the trailer copy, which is no
-            longer written -- is what the runtime preads. A slot with no source
-            is a dense expert whose bytes the runtime can read from the blob
-            like any other weight.
-            """
-            src = moe_sources.get(name)
-            if src is None:
-                return None
-            return (src[0], int(src[1]), int(src[2]), src[3])
-
         entries = set()
-        slot_rows = {}
 
         for name, arr in self.initializers.items():
             if name in unified_names:
                 continue
-            # A paging slot lays down no bytes: the runtime preads every expert
-            # -- the resident ones included -- from the file recorded in its
-            # moe_source slice. Zeroing the extent here rather than skipping the
-            # entry keeps the entry's job intact: it declares the dtype/dims
-            # this slot's buffer is allocated with, and it is what the
-            # keep-alive checks below count.
-            slot = name in moe_slots
             # A deferred weight under a byte format lands as a 1-byte payload,
             # so its blob extent is numel bytes, not the source's numel * 4.
             # A lane-major entry keeps its element count but pads each 8-column
@@ -886,8 +806,8 @@ class DAGBasedModel:
             _qdims = (_qe.get("dims")
                       if _qe and _qe.get("transpose_payload") else None)
             _lm = _qe.get("lane_major") if _qe else None
-            data_size = 0 if slot else _init_byte_len(arr, _qdtype)
-            if _lm is not None and not slot:
+            data_size = _init_byte_len(arr, _qdtype)
+            if _lm is not None:
                 _k, _n, _pad = _lm
                 data_size = int(_k) * int(_pad) * 2
             aligned_offset = (cur_blob_len + _BLOB_ALIGNMENT - 1) & ~(_BLOB_ALIGNMENT - 1)
@@ -900,22 +820,8 @@ class DAGBasedModel:
                 blob.extend(_init_bytes(arr))
             cur_blob_len = aligned_offset + data_size
             blob_offsets[name] = (aligned_offset, data_size)
-            if slot:
-                # No payload, so no offset: the entry's `offset` is meaningless
-                # for a slot and the loader must never read the blob for one.
-                aligned_offset = 0
-                grp, eid = moe_slots[name]
-                src = slot_source(name)
-                slot_rows[name] = (grp, eid)
-                add_entry(name, arr, aligned_offset, data_size,
-                          moe_group=grp, moe_expert_id=int(eid),
-                          moe_source=src[0] if src else None,
-                          moe_source_offset=src[1] if src else 0,
-                          moe_source_size=src[2] if src else 0,
-                          moe_source_dtype=_DATA_TYPE_MAP.get(src[3]) if src else None)
-            else:
-                add_entry(name, arr, aligned_offset, data_size, dtype=_qdtype,
-                          dims=_qdims)
+            add_entry(name, arr, aligned_offset, data_size, dtype=_qdtype,
+                      dims=_qdims)
             entries.add(name)
 
         # --- Append the unified sub-region (if any) and record its base. ---
@@ -949,100 +855,6 @@ class DAGBasedModel:
                 entries.add(name)
         else:
             self.unified_blob_offset = 0
-
-        # Fail closed on MoE paging slots. This runs AFTER the emission loop,
-        # so it sees the bytes that actually made it, not an empty map.
-        #
-        # The distinction matters: an entry row without bytes means the
-        # runtime's slot arithmetic (blob offset = base + expert_id * slot
-        # size) silently reads a neighbour expert, and a slot missing from
-        # self.initializers entirely means the runtime reads whatever the
-        # alignment padding happens to be. Both are "loads fine, wrong
-        # numbers". See make_moe_variant.py's keep-alive nodes.
-        if moe_keep_alive:
-            lost = moe_keep_alive - entries
-            if lost:
-                gone = moe_keep_alive - init_names
-                raise weight_stream.DeferredWeightError(
-                    f"{len(lost)} MoE paging slot(s) are declared but have no "
-                    f"InitializerEntry row (e.g. {sorted(lost)[:3]}). "
-                    f"{len(gone)} of them are absent from the model's "
-                    f"initializers altogether -- a prune deleted the bytes. "
-                    f"Check that _prune_dead_and_materialize_constants_impl and "
-                    f"terminal_liveness_prune both keep moe_keep_alive, and "
-                    f"that the exporter's keep-alive nodes survived.")
-            # A group's experts have to be *addressable*: the runtime looks each
-            # expert up by (group, expert_id), so a missing row means the swap
-            # lands nowhere and a non-uniform size means the buffer it swaps
-            # into is the wrong size for the slot. Both are "loads fine, wrong
-            # numbers".
-            #
-            # What is explicitly NOT required is a hole-free ascending byte run
-            # in the source file. It was, until the real checkpoint disproved
-            # it: safetensors shards store each expert's three projections in
-            # name order (down, gate, up), so within one projection the stride
-            # between experts is 5939680 bytes for a 5767168-byte tensor, with a
-            # break at every digit-width change. Every slot therefore carries its
-            # own (moe_source, moe_offset, moe_size).
-            # The blob offset a slot holds is always 0 (see the initializer
-            # loop), so what this checks is that a group's members agree on
-            # their shape: that is the buffer size the swap moves.
-            slots_by_group = {}
-            for name, (grp, eid) in slot_rows.items():
-                slots_by_group.setdefault(grp, []).append((int(eid), name))
-            lost_rows = moe_keep_alive - set(slot_rows)
-            if lost_rows:
-                raise weight_stream.DeferredWeightError(
-                    f"{len(lost_rows)} MoE slot(s) got an InitializerEntry row "
-                    f"without moe_group (e.g. {sorted(lost_rows)[:3]}); the "
-                    f"runtime would never find them in the slot table.")
-            moe_source_sizes = {}
-            for name in slot_rows:
-                src = slot_source(name)
-                if src is None:
-                    continue
-                moe_source_sizes[name] = src[2]
-                # The slice has to be exactly the slot's tensor, and the check
-                # reads the declaration rather than the blob extent because a
-                # slot now lays down no trailer bytes (extent 0).
-                declared = _init_byte_len(self.initializers[name])
-                if src[2] != declared:
-                    raise weight_stream.DeferredWeightError(
-                        f"MoE slot {name}: the source slice is {src[2]} byte(s) "
-                        f"but the tensor is {declared} byte(s); the "
-                        f"runtime preads `moe_size` bytes into the slot's buffer, "
-                        f"so a short slice reads whatever follows it in "
-                        f"{src[0]}.")
-            for grp, members in slots_by_group.items():
-                members.sort()
-                if [e for e, _ in members] != list(range(len(members))):
-                    raise weight_stream.DeferredWeightError(
-                        f"MoE group {grp} has expert ids "
-                        f"{[e for e, _ in members][:8]}..., expected 0.."
-                        f"{len(members) - 1}: the runtime indexes a group by "
-                        f"expert id, so a gap silently shifts every later "
-                        f"expert (see make_moe_variant.py).")
-                for i in range(1, len(members)):
-                    # Compared off the declarations, not the blob extents: a
-                    # slot lays down no trailer bytes, so every extent is 0 and
-                    # comparing those would pass unconditionally.
-                    prev_size = _init_byte_len(
-                        self.initializers[members[i - 1][1]])
-                    size = _init_byte_len(self.initializers[members[i][1]])
-                    if size != prev_size:
-                        raise weight_stream.DeferredWeightError(
-                            f"MoE slot {members[i][1]} (expert {members[i][0]}) "
-                            f"is {size} byte(s) but its predecessor "
-                            f"{members[i - 1][1]} is {prev_size}; a slot's "
-                            f"buffer and its swap size come from its own "
-                            f"declared dims, so a member that disagrees with "
-                            f"its group is a buffer of the wrong size and "
-                            f"the swap pages the wrong bytes")
-            if slots_by_group:
-                paged = sum(moe_source_sizes.values()) >> 20
-                print(f"[moe] {len(slot_rows)} slot row(s) in "
-                      f"{len(slots_by_group)} group(s), {paged} MiB paged "
-                      f"from the checkpoint, 0 in the trailer")
 
         Model.StartInitializersVector(builder, len(init_entries))
         for off in reversed(init_entries):
@@ -1374,15 +1186,6 @@ class DAGBasedModel:
             builder.PrependUOffsetTRelative(off)
         concurrent_vec = builder.EndVector()
 
-        # --- MoE expert paging tables (checked against the final graph) ---
-        moe_tables = None
-        if getattr(self, "moe_decl", None) is not None:
-            try:
-                from . import moe_paging
-            except ImportError:  # flat-module layout
-                import moe_paging
-            moe_tables = moe_paging.write_tables(builder, self, file_path)
-
         # --- root Model table ---
         Model.Start(builder)
         Model.AddMagic(builder, 0x504F4B56)
@@ -1408,8 +1211,6 @@ class DAGBasedModel:
             Model.AddShaderArchive(builder, shader_archive_vec)
         if kernel_plans_vec:
             Model.AddKernelPlans(builder, kernel_plans_vec)
-        if moe_tables is not None:
-            moe_paging.add_to_model(builder, moe_tables)
         root = Model.End(builder)
         builder.Finish(root, file_identifier=b"VKOP")
 
@@ -1437,14 +1238,7 @@ class DAGBasedModel:
                 blob_offset = f.tell()
                 for _name, arr, aligned_offset, data_size, ipad in external_init_order:
                     if not data_size and not ipad:
-                        # A zero-extent entry is a paging slot: it declares a
-                        # buffer, it does not carry bytes. Writing it here would
-                        # put the *declared* tensor in the trailer -- a stray
-                        # copy of the expert pool, and the very thing the slot
-                        # row's size=0/offset=0 promises is not there. `streamed`
-                        # rather than `written` because a skipped entry must not
-                        # move the cursor the blob offsets were computed against.
-                        continue
+                        continue  # an empty tensor: nothing to write
                     if ipad:
                         f.write(b"\x00" * ipad)
                     entry = self.deferred_weights.get(_name)
