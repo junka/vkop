@@ -285,6 +285,12 @@ class Runtime {
     // Resolve the unused-output declaration into live_levels_. Returns the
     // number of trailing nodes skipped. Declared here, defined in runtime.cpp.
     int compute_live_levels();
+    // Activation reuse: move every node to the latest level its consumers
+    // allow (ALAP) once, so an early-schedulable producer (MiniMax-H3's 300
+    // adaLN modulation gathers, which depend only on t_emb) does not hold its
+    // output from the first level to its block. VKOP_REUSE_ALAP=0 keeps ASAP.
+    void apply_alap_levels();
+    bool alap_applied_ = false;
     bool seg_replay_rounds_valid_ = false;
     // 本轮每 segment 是 hit (true) 还是 miss/重录 (false). Run() 开头填,
     // 末尾 reset 循环据此决定是保留 buffer 内容还是 reset.

@@ -2698,6 +2698,69 @@ size_t Runtime::live_level_prefix(const std::vector<std::vector<size_t>> &levels
 //      side effect beyond its output bytes, so it is never skipped. This is the
 //      same predicate segment replay uses, and it is what keeps in-place KV
 //      writes and host-readback shape chains running.
+void Runtime::apply_alap_levels() {
+    alap_applied_ = true;
+    if (const char *e = std::getenv("VKOP_REUSE_ALAP")) {
+        if (e[0] == '0') return;
+    }
+    const size_t n = node_ops_.size();
+    const size_t nl = level_node_indices_.size();
+    if (n == 0 || nl < 2) return;
+    std::vector<int> level(n, -1);
+    for (size_t li = 0; li < nl; ++li)
+        for (size_t ni : level_node_indices_[li])
+            if (ni < n) level[ni] = static_cast<int>(li);
+    // consumers: declared dependency edges plus tensor edges
+    std::unordered_map<const ITensor *, int> producer;
+    for (size_t i = 0; i < n; ++i)
+        for (const auto &t : node_output_tensors_[i])
+            if (t) producer[t.get()] = static_cast<int>(i);
+    std::vector<std::vector<int>> consumers(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (i < node_dependency_indices_.size())
+            for (int d : node_dependency_indices_[i])
+                if (d >= 0 && static_cast<size_t>(d) < n)
+                    consumers[d].push_back(static_cast<int>(i));
+        for (const auto &t : node_input_tensors_[i]) {
+            if (!t) continue;
+            auto it = producer.find(t.get());
+            if (it != producer.end() && it->second != static_cast<int>(i))
+                consumers[it->second].push_back(static_cast<int>(i));
+        }
+    }
+    std::vector<int> alap(level);
+    size_t moved = 0;
+    for (size_t li = nl; li-- > 0;) {
+        for (size_t ni : level_node_indices_[li]) {
+            if (ni >= n) continue;
+            int lim = -1;
+            for (int c : consumers[ni]) {
+                const int cl = alap[c] - 1;
+                lim = lim < 0 ? cl : std::min(lim, cl);
+            }
+            // a sink keeps its level; a node never moves earlier
+            if (lim > level[ni]) {
+                alap[ni] = lim;
+                ++moved;
+            }
+        }
+    }
+    if (moved == 0) return;
+    std::vector<std::vector<size_t>> out(nl);
+    for (size_t li = 0; li < nl; ++li)
+        for (size_t ni : level_node_indices_[li])
+            out[ni < n ? static_cast<size_t>(alap[ni]) : li].push_back(ni);
+    // a level emptied by the move is dropped (the scheduler walks levels in
+    // order; an empty one would only add a barrier)
+    std::vector<std::vector<size_t>> packed;
+    for (auto &l : out)
+        if (!l.empty()) packed.push_back(std::move(l));
+    level_node_indices_ = std::move(packed);
+    std::fprintf(stderr, "[activation-reuse] ALAP moved %zu of %zu nodes, "
+                         "%zu -> %zu levels\n",
+                 moved, n, nl, level_node_indices_.size());
+}
+
 int Runtime::compute_live_levels() {
     const size_t n = node_ops_.size();
     live_levels_ = level_node_indices_.size();
@@ -2845,6 +2908,7 @@ double Runtime::Run() {
     // that compilation has to stay separable from the load-phase one.
     pipeline_prof_set_phase("run");
     ds_prof_set_phase("run");
+    if (activation_reuse && !alap_applied_) apply_alap_levels();
     // Resolve this round's dead-output declaration into a level count. Done
     // first, before any scheduler state is touched, and the declaration is
     // consumed here so it applies to exactly one Run(). With no declaration

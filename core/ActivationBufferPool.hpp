@@ -2,7 +2,9 @@
 #ifndef CORE_ACTIVATION_BUFFER_POOL_HPP_
 #define CORE_ACTIVATION_BUFFER_POOL_HPP_
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -221,6 +223,25 @@ class ActivationBufferPool {
                      entries_.size(), owned_bytes / 1048576.0,
                      free_bytes / 1048576.0, scratch_allocations_,
                      scratch_hits_, scratch_bytes / 1048576.0);
+        // VKOP_ACTIVATION_REUSE_STATS=2: owned buffers by size (exact-size
+        // keying means each size's own concurrent maximum is what stays).
+        const char *lv = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
+        if (lv && lv[0] == '2') {
+            std::unordered_map<size_t, size_t> by_size;
+            for (const auto &item : entries_) ++by_size[item.second->key.bytes];
+            std::vector<std::pair<size_t, size_t>> v(by_size.begin(),
+                                                     by_size.end());
+            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
+                return a.first * a.second > b.first * b.second;
+            });
+            for (size_t i = 0; i < v.size() && i < 25; ++i)
+                std::fprintf(stderr,
+                             "[activation-reuse]   %10.2f MiB x %4zu = %8.1f MiB\n",
+                             v[i].first / 1048576.0, v[i].second,
+                             v[i].first * v[i].second / 1048576.0);
+            std::fprintf(stderr, "[activation-reuse]   %zu distinct sizes\n",
+                         v.size());
+        }
     }
 
   private:
