@@ -1045,6 +1045,7 @@ class AttentionBuffer : public BufferFactory {
                 // the SIMT tiled kernel.
             }
             if (c8.first != nullptr) try {
+                flash_wg_base_ = spv_names(c8, "wg_base");
                 flash_pipe_ = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                     c8.first, static_cast<int>(c8.second), use_uab, 0,
@@ -1072,6 +1073,7 @@ class AttentionBuffer : public BufferFactory {
             return nullptr;
         }
         try {
+            flash_wg_base_ = spv_names(spv, "wg_base");
             flash_pipe_ = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                 spv.first, static_cast<int>(spv.second), use_uab, 0,
@@ -1118,8 +1120,24 @@ class AttentionBuffer : public BufferFactory {
             const double est_ms = 4.0 * pc->batch * pc->heads *
                                   static_cast<double>(pc->seq) * pc->kv_len *
                                   pc->head_dim / 8.0e9;
-            const int chunks =
+            int chunks =
                 target_ms > 0 ? static_cast<int>(std::ceil(est_ms / target_ms)) : 1;
+            if (chunks > 1 && !flash_wg_base_) {
+                // A model whose embedded shader predates the wg_base field
+                // would run every chunk from workgroup 0 -- silently wrong.
+                // Dispatch it whole (correct; long rounds may hit the
+                // watchdog).
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    std::fprintf(stderr,
+                                 "[vkop] Attention: this model's flash shader has "
+                                 "no wg_base field, so long attention is not "
+                                 "chunked; update it with "
+                                 "tools/patch_model_shaders.py\n");
+                }
+                chunks = 1;
+            }
             if (chunks > 1) {
                 const int per = (grid + chunks - 1) / chunks;
                 for (int base = 0; base < grid; base += per) {
@@ -1363,6 +1381,17 @@ class AttentionBuffer : public BufferFactory {
     // Tiled route state (flash_route / flash_pipeline / submit_flash).
     bool flash_enabled_ = true;
     bool flash_coop8_ = true;
+    // The resolved flash module declares the wg_base PC field (chunkable).
+    bool flash_wg_base_ = false;
+    // Whether a SPIR-V module carries `name` (an OpName / OpMemberName
+    // string). The archive's modules keep their debug names.
+    static bool spv_names(std::pair<const uint32_t *, uint32_t> spv,
+                          const char *name) {
+        if (!spv.first || spv.second == 0) return false;
+        const char *b = reinterpret_cast<const char *>(spv.first);
+        const std::string_view hay(b, spv.second);
+        return hay.find(name) != std::string_view::npos;
+    }
     // Query rows from which the tiled kernel takes over, and the fewest
     // 64-row blocks worth a grid (both measured on the 32-core M5 Max, see
     // flash_route).
