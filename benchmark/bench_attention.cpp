@@ -124,6 +124,12 @@ int main(int argc, char **argv) {
         // no mask (BENCH_SHAPES=h3).
         {"h3_2687", "h3", 1, 56, 56, 2687, 2687, 128, false, false, false, 0,
          false},
+        // 768p / 1080p rows (BENCH_SHAPES=h3big): a single dispatch's time
+        // against the macOS GPU watchdog.
+        {"h3_17375", "h3big", 1, 56, 56, 17375, 17375, 128, false, false,
+         false, 0, false},
+        {"h3_34919", "h3big", 1, 56, 56, 34919, 34919, 128, false, false,
+         false, 0, false},
         // LLM prefill (GQA 16/8, D=128): causal attribute and causal mask.
         {"llm512c", "llm", 1, 16, 8, 512, 512, 128, true, false, false, 0,
          false},

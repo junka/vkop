@@ -62,6 +62,10 @@ class ActivationBufferPool {
         std::shared_ptr<VulkanDevice> &dev, size_t bytes,
         VkBufferUsageFlags flags, VkMemoryPropertyFlags properties,
         const void *owner = nullptr) {
+        if (pending_build_) {
+            pending_build_ = false;
+            build_plan(/*save=*/false);
+        }
         // Stable id of the requesting tensor (node output), -1 if unknown.
         int id = -1;
         if (owner) {
@@ -127,6 +131,7 @@ class ActivationBufferPool {
         std::fclose(f);
         if (recs.empty()) return;
         if (planned_) drop_plan(/*keep_arenas=*/true);
+        pending_build_ = false;
         recs_ = std::move(recs);
         recording_ = false;
         build_plan(/*save=*/false);
@@ -307,15 +312,19 @@ class ActivationBufferPool {
         level_ = 0;
         cursor_.clear();
         if (recording_) {
+            // Save now, build when the next round asks: a last round would
+            // otherwise allocate an arena nobody uses.
             recording_ = false;
-            build_plan(/*save=*/true);
+            save_plan();
+            pending_build_ = true;
         } else if (planned_ && plan_misses_ > 0) {
             // a planned tensor changed size: plan again from a pooled round
             drop_plan(/*keep_arenas=*/false);
             recording_ = true;
             recs_.clear();
         } else if (planned_ && grew_) {
-            build_plan(/*save=*/true);  // fold the new tensors in
+            save_plan();  // fold the new tensors in next round
+            pending_build_ = true;
         } else if (!planned_ && plan_enabled()) {
             recording_ = true;  // record the next round
             recs_.clear();
@@ -452,6 +461,17 @@ class ActivationBufferPool {
         }();
         return on;
     }
+    void save_plan() const {
+        if (plan_path_.empty() || recs_.empty()) return;
+        if (FILE *f = std::fopen(plan_path_.c_str(), "w")) {
+            for (const auto &r : recs_)
+                std::fprintf(f, "%zu %llx %llx %zu %zu %d\n", r.bytes,
+                             (unsigned long long)r.flags,
+                             (unsigned long long)r.properties,
+                             r.first_level, r.free_level, r.id);
+            std::fclose(f);
+        }
+    }
     // Drop the plan but keep the arenas: the next build_plan reuses them
     // when they fit (see there), and frees them otherwise.
     void drop_plan(bool keep_arenas) {
@@ -577,16 +597,7 @@ class ActivationBufferPool {
         plan_by_id_.clear();
         for (size_t i = 0; i < recs_.size(); ++i)
             plan_by_id_[recs_[i].id].push_back(i);
-        if (save && !plan_path_.empty()) {
-            if (FILE *f = std::fopen(plan_path_.c_str(), "w")) {
-                for (const auto &r : recs_)
-                    std::fprintf(f, "%zu %llx %llx %zu %zu %d\n", r.bytes,
-                                 (unsigned long long)r.flags,
-                                 (unsigned long long)r.properties,
-                                 r.first_level, r.free_level, r.id);
-                std::fclose(f);
-            }
-        }
+        if (save) save_plan();
         size_t total = 0;
         for (const auto &a : arenas_) total += a.bytes;
         plan_bytes_ = total;
@@ -664,6 +675,7 @@ class ActivationBufferPool {
     size_t level_ = 0, plan_hits_ = 0, plan_drops_ = 0, plan_bytes_ = 0,
            plan_misses_ = 0;
     bool grew_ = false;
+    bool pending_build_ = false;
     std::unordered_map<const void *, int> ids_;
     std::unordered_map<int, std::vector<size_t>> plan_by_id_;
     std::unordered_map<int, size_t> cursor_;
