@@ -55,6 +55,21 @@
 // has for small entries beside large ones. +-Inf and NaN pass through the
 // stage unchanged (no clamp) and so propagate like the fp32 reference.
 // The output (and the SwiGLU epilogue's) is bf16 in this build.
+//
+// MoE GROUPED build (-DMOE_GROUPED, archive key buffer_matmul_coop8_moe; the
+// MoeGateUp / MoeDown prefill path, ops/MoeFFN.hpp). Same tile, same MMA; only
+// the addressing changes. B is a whole expert pool [E, N, K] (transB), and
+// the row tiles come from the MoE route table (binding 5, written by the MoE
+// op's route pass, see shaders/common/moe_common.comp, with 64-row tiles):
+// workgroup y is a route tile, whose expert picks B's base, whose rows are
+// (token, slot) ids. Fields reinterpreted: uPC.batch = the route table's tile
+// count, uPC.rep = the A-row divisor (top_k when A is x [T, K_dim], one row
+// per token; 1 when A is h, one row per (token, slot)). A row rid gathers
+// A[rid / rep]; the output row is rid itself. With uPC.wide == 2 (MoeGateUp)
+// the pool is HF's fused [gate rows; up rows], so each staged group of eight
+// tile columns is four gate and four up rows of the same outputs -- exactly
+// the interleave the SwiGLU epilogue already expects -- and the output is
+// [rows, N / 2]. fp16 activations only.
 
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -119,6 +134,12 @@ layout(set = 0, binding = 4) readonly buffer Scale {
 layout(set = 0, binding = 2) readonly buffer InBW4 {
     uint data[];
 } uInputBW4;
+
+#ifdef MOE_GROUPED
+layout(set = 0, binding = 5) readonly buffer Route {
+    int data[];
+} uRoute;
+#endif
 
 layout(push_constant) uniform PC {
     int M;
@@ -315,7 +336,20 @@ void main() {
     const int n8 = N >> 3;
     const int a_off = (b * M) * k8;
     const bool tb = uPC.transB != 0;
+#ifdef MOE_GROUPED
+    // Route tile y: its expert (or nothing -- the table is sized for the
+    // worst case) and its row table, which follows the tile table.
+    const int g_tile = int(gl_WorkGroupID.y);
+    const int g_ex = uRoute.data[g_tile];
+    if (g_ex < 0) return; // uniform per workgroup
+    const int g_rows = uPC.batch + g_tile * BM;
+    const int b_off = g_ex * K * n8;
+    // wide == 2: tile column j stages pool row moe_brow(j) (see the header).
+    const int g_nbase = int(gl_WorkGroupID.x) * (BN / 2);
+    const int g_half = N >> 1;
+#else
     const int b_off = (bmap(b) * K) * n8; // same extent either way (K*N)
+#endif
 
     // A: BM rows x (BK/8) uvec4 per K step.
     int a_idx[A_V];
@@ -328,8 +362,14 @@ void main() {
         int e = int(tid) + i * NT;
         int r = e / (BK / 8);
         int c = e % (BK / 8);
+#ifdef MOE_GROUPED
+        const int rid = uRoute.data[g_rows + r];
+        a_ok[i] = rid >= 0;
+        a_idx[i] = (max(rid, 0) / uPC.rep) * k8 + c;
+#else
         a_ok[i] = row0 + r < M;
         a_idx[i] = a_off + (row0 + r) * k8 + c;
+#endif
         a_sh[i] = uint(r * LDA + c * 8);
 #ifdef ACT_BF16
         a_row[i] = r;
@@ -351,10 +391,20 @@ void main() {
             // BN rows of n x (BK/8) uvec4 of k per K step.
             int r = e / (BK / 8);
             int c = e % (BK / 8);
+#ifdef MOE_GROUPED
+            int brow = col0 + r;
+            if (uPC.wide == 2) {
+                const int w = r & 7;
+                brow = g_nbase + (r >> 3) * 4 + (w & 3) + (w >= 4 ? g_half : 0);
+            }
+            b_idx[i] = b_off + brow * k8 + c;
+            b_n[i] = brow;
+#else
             b_idx[i] = b_off + (col0 + r) * k8 + c;
+            b_n[i] = col0 + r;
+#endif
             b_sh[i] = uint(r * LDBT + c * 8);
             b_k[i] = c * 8;
-            b_n[i] = col0 + r;
 #ifdef ACT_BF16
             b_col[i] = r;
 #endif
@@ -682,12 +732,34 @@ void main() {
     // int8 B: this lane's eight output columns' fp32 scales (uniform branch).
     vec4 qs0 = vec4(1.0), qs1 = vec4(1.0);
     if (uPC.weight_int8 != 0) {
+#ifdef MOE_GROUPED
+        // The pool's per-row scales, [E, N]; under the SwiGLU interleave the
+        // eight columns are pool rows g*4 .. +3 and g_half + g*4 .. +3.
+        const int sb = g_ex * N;
+        int c0 = ocol8 * 8, c1 = c0 + 4;
+        if (uPC.wide == 2) {
+            c0 = g_nbase + (int(sgn) * (WN * 8) + int(lq) * 8) / 2;
+            c1 = c0 + g_half;
+        }
+        qs0 = vec4(uScale.data[sb + c0], uScale.data[sb + c0 + 1],
+                   uScale.data[sb + c0 + 2], uScale.data[sb + c0 + 3]);
+        qs1 = vec4(uScale.data[sb + c1], uScale.data[sb + c1 + 1],
+                   uScale.data[sb + c1 + 2], uScale.data[sb + c1 + 3]);
+#else
         const int c = ocol8 * 8;
         qs0 = vec4(uScale.data[c], uScale.data[c + 1], uScale.data[c + 2],
                    uScale.data[c + 3]);
         qs1 = vec4(uScale.data[c + 4], uScale.data[c + 5], uScale.data[c + 6],
                    uScale.data[c + 7]);
+#endif
     }
+    // Where a tile row's result goes: its batch row, or (MoE) its route
+    // row id; negative = no row (past M, or a route pad slot).
+#ifdef MOE_GROUPED
+#define OUT_ROW(grow) uRoute.data[g_rows + ((grow) - row0)]
+#else
+#define OUT_ROW(grow) (((grow) < M) ? (b * M + (grow)) : -1)
+#endif
 #ifdef ACT_BF16
     // Pass 1 ran: undo the row/column power-of-two scales here, in fp32,
     // before the encode. Exact (a power of two), and uniform.
@@ -715,16 +787,17 @@ void main() {
     { \
         int grow = row0 + int(sgm) * (WM * 8) + i * 8 + int(lr); \
         uint s = c_base + lr * LDC + lq * 8u; \
-        if (grow < M) { \
+        const int orow = OUT_ROW(grow); \
+        if (orow >= 0) { \
             vec4 f0 = uintBitsToFloat(shA[s / 4]) * qs0; \
             vec4 f1 = uintBitsToFloat(shA[s / 4 + 1]) * qs1; \
             SCALE_ROW(i) \
             if (uPC.wide == 2) { \
                 vec4 hv = f0 / (1.0 + exp(-f0)) * f1; \
-                int o = (b * M + grow) * (N >> 1) + ocol8 * 4; \
+                int o = orow * (N >> 1) + ocol8 * 4; \
                 uOut2.data[o >> 2] = uvec2(PACK2(hv.xy), PACK2(hv.zw)); \
             } else { \
-                uOutput.data[(b * M + grow) * n8 + ocol8] = \
+                uOutput.data[orow * n8 + ocol8] = \
                     uvec4(PACK2(f0.xy), PACK2(f0.zw), PACK2(f1.xy), PACK2(f1.zw)); \
             } \
         } \
@@ -742,13 +815,14 @@ void main() {
     { \
         int grow = row0 + int(sgm) * (WM * 8) + i * 8 + int(lr); \
         uint s = c_base + lr * LDC + lq * 8u; \
-        if (grow < M && uPC.wide == 2) { \
+        const int orow = OUT_ROW(grow); \
+        if (orow >= 0 && uPC.wide == 2) { \
             vec4 g = uintBitsToFloat(shA[s / 4]) * qs0; \
             vec4 u = uintBitsToFloat(shA[s / 4 + 1]) * qs1; \
             vec4 hv = g / (1.0 + exp(-g)) * u; \
-            int o = (b * M + grow) * (N >> 1) + ocol8 * 4; \
+            int o = orow * (N >> 1) + ocol8 * 4; \
             uOut2.data[o >> 2] = uvec2(packHalf2x16(hv.xy), packHalf2x16(hv.zw)); \
-        } else if (grow < M) { \
+        } else if (orow >= 0) { \
             uvec4 w; \
             vec4 f0 = uintBitsToFloat(shA[s / 4]) * qs0; \
             vec4 f1 = uintBitsToFloat(shA[s / 4 + 1]) * qs1; \
@@ -756,7 +830,7 @@ void main() {
             w.y = packHalf2x16(f0.zw); \
             w.z = packHalf2x16(f1.xy); \
             w.w = packHalf2x16(f1.zw); \
-            uOutput.data[(b * M + grow) * n8 + ocol8] = w; \
+            uOutput.data[orow * n8 + ocol8] = w; \
         } \
     } \
     subgroupMemoryBarrierShared(); \

@@ -50,6 +50,10 @@ layout(push_constant) uniform PC_uMoe {
     int w_int8;     // 1: the pool is int8 codes with per-row scales
     int mode;       // 0 GEMV, 1 route, 2 grouped
     int max_tiles;  // modes 1/2: route table size, see moe_common.comp
+    int tile_rows;  // rows per route tile (32 here; 64 for the coop8 GEMM)
+    int _pad0;
+    int _pad1;
+    int _pad2;
 } uP;
 
 #include "../common/moe_common.comp"

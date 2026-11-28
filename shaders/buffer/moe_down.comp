@@ -15,7 +15,8 @@
 //     the row.
 //   modes 1 + 2 + 3, prefill: route the T*K rows by expert; one workgroup per
 //     (tile of <= 32 rows of one expert, 32 outputs) writes the UNWEIGHTED
-//     per-slot product to the fp32 scratch ys [T*K, H]; mode 3 then folds the
+//     per-slot product to scratch ys [T*K, H] (activation width -- the coop8
+//     grouped GEMM writes the same buffer); mode 3 then folds the
 //     slots, y[t] = sum_s w[t,s] * ys[t*K + s]. A tile cannot sum a token's
 //     slots itself -- they sit in other experts' tiles -- and summing them in
 //     a fixed slot order keeps the result deterministic, which float atomics
@@ -41,7 +42,7 @@ layout(set = 0, binding = 3) readonly buffer RW { ELEM data[]; } uRW;
 layout(set = 0, binding = 4) readonly buffer W { uint data[]; } uW;
 layout(set = 0, binding = 5) readonly buffer Scale { float data[]; } uScale;
 layout(set = 0, binding = 6) buffer Route { int data[]; } uRoute;
-layout(set = 0, binding = 7) buffer Ys { float data[]; } uYs;
+layout(set = 0, binding = 7) buffer Ys { ELEM data[]; } uYs;
 
 layout(push_constant) uniform PC_uMoe {
     int tokens;
@@ -52,6 +53,10 @@ layout(push_constant) uniform PC_uMoe {
     int w_int8;     // 1: the pool is int8 codes with per-row scales
     int mode;       // 0 GEMV, 1 route, 2 grouped, 3 combine
     int max_tiles;  // modes 1/2: route table size, see moe_common.comp
+    int tile_rows;  // rows per route tile (32 here; 64 for the coop8 GEMM)
+    int _pad0;
+    int _pad1;
+    int _pad2;
 } uP;
 
 #include "../common/moe_common.comp"
@@ -141,7 +146,7 @@ void grouped() {
         if (n >= H) continue;
         float v = acc[j];
         if (uP.w_int8 != 0) v *= uScale.data[e * H + n];
-        uYs.data[uint(rid) * H + n] = v;
+        uYs.data[uint(rid) * H + n] = ELEM(v);
     }
 }
 
@@ -156,7 +161,7 @@ void combine() {
     float y = 0.0;
     for (uint s = 0u; s < K; ++s) {
         const uint ts = t * K + s;
-        y += float(uRW.data[ts]) * uYs.data[ts * H + m];
+        y += float(uRW.data[ts]) * float(uYs.data[ts * H + m]);
     }
     uOut.data[i] = ELEM(y);
 }

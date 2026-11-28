@@ -12,7 +12,8 @@
 //      used by all 32 rows. The prefill path's GEMM.
 //   3  COMBINE (MoeDown only): y[t] = sum_s w[t,s] * ys[t*K + s].
 //
-// uRoute layout (int words), with TM = MOE_TM rows per tile and
+// uRoute layout (int words), with TM = uP.tile_rows rows per tile (MOE_TM for
+// the SIMT grouped kernel, 64 for matmul_coop8's MOE_GROUPED build) and
 // max_tiles = ceil(T*K / TM) + E (a tile never straddles two experts, so
 // each expert's segment is padded up to a whole number of tiles):
 //   [0, max_tiles)                        tile -> expert, -1 for an unused tile
@@ -58,17 +59,18 @@ void moe_route() {
     const uint E = uint(uP.num_experts);
     const uint rows = uint(uP.tokens * uP.top_k);
     const uint max_tiles = uint(uP.max_tiles);
+    const uint TM = uint(uP.tile_rows);
     for (uint e = tid; e < E; e += nthr) moe_cnt[e] = 0u;
     barrier();
     for (uint i = tid; i < rows; i += nthr) atomicAdd(moe_cnt[moe_expert_of(i)], 1u);
-    for (uint p = tid; p < max_tiles * MOE_TM; p += nthr)
+    for (uint p = tid; p < max_tiles * TM; p += nthr)
         uRoute.data[max_tiles + p] = -1;
     barrier();
     if (tid == 0u) {
         uint tile = 0u;
         for (uint e = 0u; e < E; ++e) {
-            moe_cur[e] = tile * MOE_TM;
-            const uint n = (moe_cnt[e] + MOE_TM - 1u) / MOE_TM;
+            moe_cur[e] = tile * TM;
+            const uint n = (moe_cnt[e] + TM - 1u) / TM;
             for (uint j = 0u; j < n; ++j) uRoute.data[tile + j] = int(e);
             tile += n;
         }

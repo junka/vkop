@@ -12,14 +12,17 @@
 // no host round trip and no copy. Weights are stored (out, in) -- HF's layout
 // -- so each output is a dot product over contiguous memory.
 //
-// Two paths, picked by the token count T (VKOP_MOE_GROUPED_MIN_T, default 8):
+// Paths, picked by the token count T (VKOP_MOE_GROUPED_MIN_T, default 8):
 //   decode (T small): row GEMVs, one workgroup per (token[, slot], band of 8
 //     outputs), each reading its expert's rows directly;
 //   prefill: a routing pass sorts the T*K rows by expert into op-owned
-//     scratch, then a grouped GEMM tiles each expert's rows 32 at a time so a
-//     weight tile is read once per 32 rows; MoeDown writes unweighted per-slot
-//     products to fp32 scratch and folds the slots in a fixed order (a third
-//     pass), which keeps the sum deterministic.
+//     scratch, then a grouped GEMM reads each expert's weight tile once per
+//     row tile. On Apple (MoltenVK) the GEMM is the MatMul op's own coop8
+//     simdgroup-matrix kernel, built with -DMOE_GROUPED (route-table rows,
+//     per-expert B; matmul_coop8.comp's header), 64-row tiles; elsewhere, or
+//     with VKOP_MOE_COOP8=0, a SIMT 32x32 tile in the MoE shaders. MoeDown
+//     writes unweighted per-slot products to scratch and folds the slots in a
+//     fixed order (a third pass), which keeps the sum deterministic.
 // See shaders/common/moe_common.comp for the route table layout.
 //
 // Two builds each, chosen by the data dtype: fp32 and native fp16 (float16_t
@@ -34,12 +37,15 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
 
 #include "Operator.hpp"
+#include "core/KernelSelect.hpp"
 #include "ops/BufferBase.hpp"
+#include "ops/Matmul.hpp"
 #include "ops/PimplFacade.hpp"
 
 namespace vkop {
@@ -49,9 +55,13 @@ namespace moe_detail {
 
 // GEMV: outputs per workgroup (BAND in the shaders: 8 rows x 32 lanes).
 constexpr int kBand = 8;
-// Grouped GEMM tile (MOE_TM x MOE_TN in moe_common.comp) and route limits.
-constexpr int kTileRows = 32;
-constexpr int kTileCols = 32;
+// SIMT grouped tile (MOE_TM x MOE_TN in moe_common.comp).
+constexpr int kSimtRows = 32;
+constexpr int kSimtCols = 32;
+// coop8 grouped tile (BM x BN in matmul_coop8.comp) and its K step.
+constexpr int kCoop8Rows = 64;
+constexpr int kCoop8Cols = 64;
+constexpr int kCoop8K = 16;
 constexpr int kMaxExperts = 256;
 
 // Below this many tokens the GEMV path wins: each (token, slot) then reads
@@ -62,22 +72,22 @@ inline int grouped_min_tokens() {
     return e ? std::max(1, std::atoi(e)) : 8;
 }
 
-// Route table words for T*K rows over E experts (moe_common.comp layout).
-inline int max_tiles(int rows, int experts) {
-    return (rows + kTileRows - 1) / kTileRows + experts;
+// VKOP_MOE_COOP8=0 keeps the SIMT grouped GEMM on Apple (A/B, tests).
+inline bool coop8_allowed() {
+    const char *e = std::getenv("VKOP_MOE_COOP8");
+    return e == nullptr || std::atoi(e) != 0;
 }
 
-// Grow-only op scratch: shapes repeat across rounds, so reallocating per
-// execute would only churn.
-inline void ensure_scratch(std::shared_ptr<VulkanBuffer> &buf, size_t &have,
-                           size_t bytes,
-                           std::shared_ptr<VulkanDevice> &dev) {
-    bytes = std::max<size_t>(bytes, 16);
-    if (buf && have >= bytes) return;
-    buf = std::make_shared<VulkanBuffer>(
-        dev, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    have = bytes;
+// Route tiles for `rows` (token, slot) rows over E experts, `tr` rows a tile
+// (moe_common.comp layout: a tile never straddles two experts).
+inline int max_tiles(int rows, int experts, int tr) {
+    return (rows + tr - 1) / tr + experts;
+}
+
+inline int elements(const std::shared_ptr<core::ITensor> &t) {
+    int n = 1;
+    for (int d : t->getShape()) n *= d;
+    return n;
 }
 
 inline void require_float_like(const std::shared_ptr<core::ITensor> &t,
@@ -92,15 +102,8 @@ inline void require_float_like(const std::shared_ptr<core::ITensor> &t,
             (want == typeid(uint16_t) ? "float16" : "float32") +
             " like the activations (got " + t->dtype().name() +
             (t->elem_kind() == core::ElemKind::kBFloat16 ? ", bfloat16" : "") +
-            "); the expert pools, activations and routing weights share one "
-            "width");
+            "); the activations and routing weights share one width");
     }
-}
-
-inline int elements(const std::shared_ptr<core::ITensor> &t) {
-    int n = 1;
-    for (int d : t->getShape()) n *= d;
-    return n;
 }
 
 inline void require_ids(const std::shared_ptr<core::ITensor> &t, int tokens,
@@ -112,9 +115,9 @@ inline void require_ids(const std::shared_ptr<core::ITensor> &t, int tokens,
     }
     if (elements(t) != tokens * top_k) {
         throw std::runtime_error(
-            std::string(op) + ": ids hold " +
-            std::to_string(elements(t)) + " element(s), want T x K = " +
-            std::to_string(tokens) + " x " + std::to_string(top_k));
+            std::string(op) + ": ids hold " + std::to_string(elements(t)) +
+            " element(s), want T x K = " + std::to_string(tokens) + " x " +
+            std::to_string(top_k));
     }
 }
 
@@ -131,19 +134,12 @@ void shape_output(const std::shared_ptr<core::ITensor> &out,
     }
 }
 
-// Bind the pool (raw words, decoded in the shader) and its scales; returns
-// whether the pool is int8. A same-width pool binds itself again in the scale
-// slot: the binding has to exist, and the shader never reads it then.
-inline int bind_pool(const std::shared_ptr<core::ITensor> &pool,
-                     const std::shared_ptr<core::ITensor> &scale,
-                     const std::type_info &act, int experts, int rows,
-                     const char *name,
-                     const std::function<void(const std::shared_ptr<core::ITensor> &,
-                                              bool)> &bind_as_act,
-                     const std::function<void(const std::shared_ptr<core::ITensor> &)>
-                         &bind_i8,
-                     const std::function<void(const std::shared_ptr<core::ITensor> &)>
-                         &bind_f32) {
+// An int8 pool needs fp32 row scales [E, rows]; a same-width pool takes none.
+// Returns whether the pool is int8.
+inline int check_pool(const std::shared_ptr<core::ITensor> &pool,
+                      const std::shared_ptr<core::ITensor> &scale,
+                      const std::type_info &act, int experts, int rows,
+                      const char *name) {
     if (pool->dtype() == typeid(int8_t)) {
         if (!scale || scale->dtype() != typeid(float) ||
             elements(scale) != experts * rows) {
@@ -152,8 +148,6 @@ inline int bind_pool(const std::shared_ptr<core::ITensor> &pool,
                 "scale per pool row (" + std::to_string(experts) + " x " +
                 std::to_string(rows) + ")");
         }
-        bind_i8(pool);
-        bind_f32(scale);
         return 1;
     }
     require_float_like(pool, act, name, "the expert pool");
@@ -161,26 +155,151 @@ inline int bind_pool(const std::shared_ptr<core::ITensor> &pool,
         throw std::runtime_error(std::string(name) +
                                  ": a scale input with a float expert pool");
     }
-    bind_as_act(pool, false);
-    bind_as_act(pool, false); // scale slot, unread
     return 0;
 }
 
 } // namespace moe_detail
 
-class MoeGateUpBuffer : public BufferFactory {
+// What both MoE ops share: scratch, the pool binding, and the coop8 grouped
+// GEMM (a secondary pipeline over matmul_coop8.comp -DMOE_GROUPED).
+class MoeBuffer : public BufferFactory {
+  protected:
+    using BufferFactory::BufferFactory;
+
+    // Grow-only op scratch: shapes repeat across rounds, so reallocating per
+    // execute would only churn.
+    void ensure_scratch(std::shared_ptr<VulkanBuffer> &buf, size_t &have,
+                        size_t bytes) {
+        bytes = std::max<size_t>(bytes, 16);
+        if (buf && have >= bytes) return;
+        buf = std::make_shared<VulkanBuffer>(
+            m_dev_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        have = bytes;
+    }
+
+    // Bind the pool (raw words, decoded in the shader) and its scale slot; a
+    // same-width pool binds itself again there (the binding has to exist, the
+    // shader never reads it then). Returns {pool, scale-slot} buffers.
+    template <typename T>
+    std::pair<std::shared_ptr<VulkanBuffer>, std::shared_ptr<VulkanBuffer>>
+    bind_pool(const std::shared_ptr<core::ITensor> &pool,
+              const std::shared_ptr<core::ITensor> &scale, int w_int8) {
+        if (w_int8) {
+            auto p = bind_ssbo<int8_t>(pool, false);
+            return {p, bind_ssbo<float>(scale, false)};
+        }
+        auto p = bind_ssbo<T>(pool, false);
+        return {p, bind_ssbo<T>(pool, false)};
+    }
+
+    // The coop8 grouped GEMM takes fp16 activations, transB pools with
+    // K % 16 == 0 and N % 64 == 0, on Apple only.
+    bool coop8_usable(const std::type_info &act, int n, int k) {
+        if (act != typeid(uint16_t) || n % moe_detail::kCoop8Cols != 0 ||
+            k % moe_detail::kCoop8K != 0 || !moe_detail::coop8_allowed()) {
+            return false;
+        }
+        return coop8_pipeline() != nullptr;
+    }
+
+    // One grouped GEMM over the route table: out[rid] = A[rid / a_div] .
+    // pool[e]^T (wide == 2: the SwiGLU of its gate/up halves). Bindings
+    // follow matmul_coop8.comp: 0 out, 1 A, 2 pool, 3 unused, 4 scale,
+    // 5 route.
+    void run_coop8(const std::shared_ptr<VulkanBuffer> &out,
+                   const std::shared_ptr<VulkanBuffer> &a,
+                   const std::shared_ptr<VulkanBuffer> &pool,
+                   const std::shared_ptr<VulkanBuffer> &scale,
+                   const std::shared_ptr<VulkanBuffer> &route, int rows,
+                   int n, int k, int a_div, int tiles, int w_int8, int wide) {
+        matmul::GpuMatMulParam p{};
+        p.M = rows;
+        p.N = n;
+        p.K = k;
+        p.C = tiles;          // uPC.batch: the route table's tile count
+        p.fp32 = 0;
+        p.transB = 1;
+        p.tile = 2;
+        p.weight_int8 = w_int8;
+        p.wide = wide;
+        p.rep = a_div;        // uPC.rep: A row = route row id / a_div
+        c8_pc_ = p;
+        VkDescriptorSet ds = c8_ds_[m_id_];
+        const std::shared_ptr<VulkanBuffer> res[6] = {out, a, pool,
+                                                      a, scale, route};
+        std::vector<VkWriteDescriptorSet> w(6);
+        for (int i = 0; i < 6; ++i) {
+            w[i] = {};
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = ds;
+            w[i].dstBinding = static_cast<uint32_t>(i);
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = DESCRIPTOR_TYPE_STORAGE;
+            w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
+                res[i]->getDescriptorInfo());
+        }
+        c8_->updateDescriptorSets(w);
+        m_cmd_->bind(*c8_, ds);
+        m_cmd_->push_constants(*c8_, sizeof(c8_pc_), &c8_pc_);
+        dispatch_and_record(n / moe_detail::kCoop8Cols, tiles, 1, &c8_pc_,
+                            sizeof(c8_pc_));
+    }
+
+    std::shared_ptr<VulkanBuffer> route_;
+    size_t route_bytes_ = 0;
+
+  private:
+    VulkanPipeline *coop8_pipeline() {
+        if (c8_state_ != 0) return c8_state_ > 0 ? c8_.get() : nullptr;
+        c8_state_ = -1;
+        if (!core::device_supports_apple_coop8(m_dev_->device_traits())) {
+            return nullptr;
+        }
+        std::pair<const uint32_t *, uint32_t> spv;
+        try {
+            spv = resolve_spv("buffer_matmul_coop8_moe");
+        } catch (const std::exception &) {
+            return nullptr; // an artifact converted before the key existed
+        }
+        try {
+            c8_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(6, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), false, 0, nullptr);
+            for (auto &ds : c8_ds_) ds = c8_->allocDescriptorSets();
+        } catch (const std::exception &e) {
+            std::fprintf(stderr,
+                         "[vkop] MoE coop8 module rejected (%s); keeping the "
+                         "SIMT grouped GEMM\n",
+                         e.what());
+            c8_.reset();
+            return nullptr;
+        }
+        c8_state_ = 1;
+        return c8_.get();
+    }
+
+    std::unique_ptr<VulkanPipeline> c8_;
+    VkDescriptorSet c8_ds_[vkop::kInflight] = {nullptr};
+    int c8_state_ = 0;
+    matmul::GpuMatMulParam c8_pc_{};
+};
+
+class MoeGateUpBuffer : public MoeBuffer {
   public:
     explicit MoeGateUpBuffer(int fp16)
-        : BufferFactory(OpType::MOE_GATE_UP,
-                        std::vector<VkDescriptorType>{
-                            DESCRIPTOR_TYPE_STORAGE, // h (out)
-                            DESCRIPTOR_TYPE_STORAGE, // x
-                            DESCRIPTOR_TYPE_STORAGE, // ids
-                            DESCRIPTOR_TYPE_STORAGE, // W_gu
-                            DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
-                            DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
-                        },
-                        sizeof(MoePC), fp16) {}
+        : MoeBuffer(OpType::MOE_GATE_UP,
+                    std::vector<VkDescriptorType>{
+                        DESCRIPTOR_TYPE_STORAGE, // h (out)
+                        DESCRIPTOR_TYPE_STORAGE, // x
+                        DESCRIPTOR_TYPE_STORAGE, // ids
+                        DESCRIPTOR_TYPE_STORAGE, // W_gu
+                        DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
+                        DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
+                    },
+                    sizeof(MoePC), fp16) {}
 
   private:
     void execute(
@@ -209,36 +328,35 @@ class MoeGateUpBuffer : public BufferFactory {
                                      std::to_string(tokens) + ", K=" +
                                      std::to_string(top_k) + ")");
         }
+        if (experts > moe_detail::kMaxExperts) {
+            throw std::runtime_error("MoeGateUp: more than 256 experts");
+        }
         moe_detail::require_ids(inputs[1], tokens, top_k, kOp);
         const auto &want = x->dtype();
         moe_detail::require_float_like(x, want, kOp, "x");
         moe_detail::require_float_like(outputs[0], want, kOp, "h");
         const auto scale = inputs.size() > 3 ? inputs[3] : nullptr;
+        const int w_int8 = moe_detail::check_pool(w, scale, want, experts,
+                                                  2 * inter, kOp);
 
-        if (experts > moe_detail::kMaxExperts) {
-            throw std::runtime_error("MoeGateUp: more than 256 experts");
-        }
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
-        const int tiles = moe_detail::max_tiles(tokens * top_k, experts);
-        moe_detail::ensure_scratch(
-            route_, route_bytes_,
-            grouped ? sizeof(int) * static_cast<size_t>(tiles) *
-                          (1 + moe_detail::kTileRows)
-                    : 0,
-            m_dev_);
+        const bool coop8 = grouped && coop8_usable(want, 2 * inter, hidden);
+        const int tr = coop8 ? moe_detail::kCoop8Rows : moe_detail::kSimtRows;
+        const int rows = tokens * top_k;
+        const int tiles = moe_detail::max_tiles(rows, experts, tr);
+        ensure_scratch(route_, route_bytes_,
+                       grouped ? sizeof(int) * static_cast<size_t>(tiles) *
+                                     (1 + tr)
+                               : 0);
 
-        int w_int8 = 0;
+        std::shared_ptr<VulkanBuffer> out_b, x_b, pool_b, scale_b;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
             moe_detail::shape_output<T>(outputs[0], {tokens, top_k, inter});
-            bind_ssbo<T>(outputs[0], /*is_output=*/true);
-            bind_ssbo<T>(x, false);
+            out_b = bind_ssbo<T>(outputs[0], /*is_output=*/true);
+            x_b = bind_ssbo<T>(x, false);
             bind_ssbo<int>(inputs[1], false);
-            w_int8 = moe_detail::bind_pool(
-                w, scale, want, experts, 2 * inter, kOp,
-                [&](const auto &t, bool o) { bind_ssbo<T>(t, o); },
-                [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
-                [&](const auto &t) { bind_ssbo<float>(t, false); });
+            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, w_int8);
         });
         objs_.emplace_back(route_);
         MoePC pc{};
@@ -249,37 +367,40 @@ class MoeGateUpBuffer : public BufferFactory {
         pc.inter = inter;
         pc.num_experts = experts;
         pc.max_tiles = tiles;
+        pc.tile_rows = tr;
         if (!grouped) {
             pc.mode = 0;
-            submit(&pc, tokens * top_k, UP_DIV(inter, moe_detail::kBand), 1);
+            submit(&pc, rows, UP_DIV(inter, moe_detail::kBand), 1);
             return;
         }
         pc.mode = 1;
         submit(&pc, 1, 1, 1);
         route_->shaderWriteBarrier(m_cmd_->get());
+        if (coop8) {
+            run_coop8(out_b, x_b, pool_b, scale_b, route_, rows, 2 * inter,
+                      hidden, /*a_div=*/top_k, tiles, w_int8, /*wide=*/2);
+            return;
+        }
         pc.mode = 2;
-        submit(&pc, tiles, UP_DIV(inter, moe_detail::kTileCols), 1);
+        submit(&pc, tiles, UP_DIV(inter, moe_detail::kSimtCols), 1);
     }
-
-    std::shared_ptr<VulkanBuffer> route_;
-    size_t route_bytes_ = 0;
 };
 
-class MoeDownBuffer : public BufferFactory {
+class MoeDownBuffer : public MoeBuffer {
   public:
     explicit MoeDownBuffer(int fp16)
-        : BufferFactory(OpType::MOE_DOWN,
-                        std::vector<VkDescriptorType>{
-                            DESCRIPTOR_TYPE_STORAGE, // y (out)
-                            DESCRIPTOR_TYPE_STORAGE, // h
-                            DESCRIPTOR_TYPE_STORAGE, // ids
-                            DESCRIPTOR_TYPE_STORAGE, // routing weights
-                            DESCRIPTOR_TYPE_STORAGE, // W_d
-                            DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
-                            DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
-                            DESCRIPTOR_TYPE_STORAGE, // per-slot ys (scratch)
-                        },
-                        sizeof(MoePC), fp16) {}
+        : MoeBuffer(OpType::MOE_DOWN,
+                    std::vector<VkDescriptorType>{
+                        DESCRIPTOR_TYPE_STORAGE, // y (out)
+                        DESCRIPTOR_TYPE_STORAGE, // h
+                        DESCRIPTOR_TYPE_STORAGE, // ids
+                        DESCRIPTOR_TYPE_STORAGE, // routing weights
+                        DESCRIPTOR_TYPE_STORAGE, // W_d
+                        DESCRIPTOR_TYPE_STORAGE, // row scales (int8 pool)
+                        DESCRIPTOR_TYPE_STORAGE, // route table (scratch)
+                        DESCRIPTOR_TYPE_STORAGE, // per-slot ys (scratch)
+                    },
+                    sizeof(MoePC), fp16) {}
 
   private:
     void execute(
@@ -306,6 +427,9 @@ class MoeDownBuffer : public BufferFactory {
         if (tokens <= 0 || top_k <= 0 || top_k > experts) {
             throw std::runtime_error("MoeDown: empty or bad extent");
         }
+        if (experts > moe_detail::kMaxExperts) {
+            throw std::runtime_error("MoeDown: more than 256 experts");
+        }
         moe_detail::require_ids(inputs[1], tokens, top_k, kOp);
         if (moe_detail::elements(rw) != tokens * top_k) {
             throw std::runtime_error("MoeDown: routing weights are not T x K");
@@ -315,38 +439,33 @@ class MoeDownBuffer : public BufferFactory {
         moe_detail::require_float_like(rw, want, kOp, "routing weights");
         moe_detail::require_float_like(outputs[0], want, kOp, "y");
         const auto scale = inputs.size() > 4 ? inputs[4] : nullptr;
+        const int w_int8 =
+            moe_detail::check_pool(w, scale, want, experts, hidden, kOp);
 
-        if (experts > moe_detail::kMaxExperts) {
-            throw std::runtime_error("MoeDown: more than 256 experts");
-        }
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
-        const int tiles = moe_detail::max_tiles(tokens * top_k, experts);
-        moe_detail::ensure_scratch(
-            route_, route_bytes_,
-            grouped ? sizeof(int) * static_cast<size_t>(tiles) *
-                          (1 + moe_detail::kTileRows)
-                    : 0,
-            m_dev_);
-        moe_detail::ensure_scratch(
-            ys_, ys_bytes_,
-            grouped ? sizeof(float) * static_cast<size_t>(tokens) * top_k *
-                          hidden
-                    : 0,
-            m_dev_);
+        const bool coop8 = grouped && coop8_usable(want, hidden, inter);
+        const int tr = coop8 ? moe_detail::kCoop8Rows : moe_detail::kSimtRows;
+        const int rows = tokens * top_k;
+        const int tiles = moe_detail::max_tiles(rows, experts, tr);
+        const size_t act_bytes = want == typeid(uint16_t) ? 2 : 4;
+        ensure_scratch(route_, route_bytes_,
+                       grouped ? sizeof(int) * static_cast<size_t>(tiles) *
+                                     (1 + tr)
+                               : 0);
+        ensure_scratch(ys_, ys_bytes_,
+                       grouped ? act_bytes * static_cast<size_t>(rows) *
+                                     hidden
+                               : 0);
 
-        int w_int8 = 0;
+        std::shared_ptr<VulkanBuffer> h_b, pool_b, scale_b;
         dispatch_by_dtype(want, [&](auto tag) {
             using T = decltype(tag);
             moe_detail::shape_output<T>(outputs[0], {tokens, hidden});
             bind_ssbo<T>(outputs[0], /*is_output=*/true);
-            bind_ssbo<T>(h, false);
+            h_b = bind_ssbo<T>(h, false);
             bind_ssbo<int>(inputs[1], false);
             bind_ssbo<T>(rw, false);
-            w_int8 = moe_detail::bind_pool(
-                w, scale, want, experts, hidden, kOp,
-                [&](const auto &t, bool o) { bind_ssbo<T>(t, o); },
-                [&](const auto &t) { bind_ssbo<int8_t>(t, false); },
-                [&](const auto &t) { bind_ssbo<float>(t, false); });
+            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, w_int8);
         });
         objs_.emplace_back(route_);
         objs_.emplace_back(ys_);
@@ -358,6 +477,7 @@ class MoeDownBuffer : public BufferFactory {
         pc.inter = inter;
         pc.num_experts = experts;
         pc.max_tiles = tiles;
+        pc.tile_rows = tr;
         if (!grouped) {
             pc.mode = 0;
             submit(&pc, tokens, UP_DIV(hidden, moe_detail::kBand), 1);
@@ -366,15 +486,18 @@ class MoeDownBuffer : public BufferFactory {
         pc.mode = 1;
         submit(&pc, 1, 1, 1);
         route_->shaderWriteBarrier(m_cmd_->get());
-        pc.mode = 2;
-        submit(&pc, tiles, UP_DIV(hidden, moe_detail::kTileCols), 1);
+        if (coop8) {
+            run_coop8(ys_, h_b, pool_b, scale_b, route_, rows, hidden, inter,
+                      /*a_div=*/1, tiles, w_int8, /*wide=*/0);
+        } else {
+            pc.mode = 2;
+            submit(&pc, tiles, UP_DIV(hidden, moe_detail::kSimtCols), 1);
+        }
         ys_->shaderWriteBarrier(m_cmd_->get());
         pc.mode = 3;
         submit(&pc, UP_DIV(tokens * hidden, 256), 1, 1);
     }
 
-    std::shared_ptr<VulkanBuffer> route_;
-    size_t route_bytes_ = 0;
     std::shared_ptr<VulkanBuffer> ys_;
     size_t ys_bytes_ = 0;
 };

@@ -139,13 +139,22 @@ const std::vector<MoeShape> kShapes = {
     {70, 4, 7, 72, 50},  // 280 rows: several full + partial 32-row tiles per
                          // expert, and H / I tails inside a 32x32 tile
     {3, 2, 40, 64, 32},  // more experts than rows: most experts get none
+    // coop8-eligible (gate_up N = 2I % 64 and K = H % 16; down N = H % 64,
+    // K = I % 16), so the Apple grouped GEMM runs on these:
+    {40, 4, 9, 128, 64},   // 160 rows: partial 64-row tiles per expert
+    {130, 2, 5, 64, 96},   // H = one 64-column tile; I = 96 (3 x 32 pairs)
 };
 
-// Both execution paths for every shape: the decode GEMV (forced by a
-// threshold no shape reaches) and the routed grouped GEMM (forced by a
-// threshold of 1 token), so neither is only exercised by the shapes that
-// happen to cross the default.
-const char *const kPaths[] = {"100000", "1"};
+// Every execution path for every shape: the decode GEMV (forced by a
+// threshold no shape reaches), the SIMT grouped GEMM (threshold 1,
+// VKOP_MOE_COOP8=0) and the coop8 grouped GEMM (threshold 1; taken on Apple
+// for the eligible shapes, else the same SIMT kernel), so none is only
+// exercised by the shapes that happen to cross the defaults.
+struct Path {
+    const char *min_t;
+    const char *coop8;
+};
+const Path kPaths[] = {{"100000", "1"}, {"1", "0"}, {"1", "1"}};
 
 class MoeFfnTest : public ::testing::Test {
   protected:
@@ -154,14 +163,19 @@ class MoeFfnTest : public ::testing::Test {
         setenv("VKOP_BUFFER_BACKEND", "1", 1);
         torch::manual_seed(7);
     }
-    void TearDown() override { unsetenv("VKOP_MOE_GROUPED_MIN_T"); }
+    void TearDown() override {
+        unsetenv("VKOP_MOE_GROUPED_MIN_T");
+        unsetenv("VKOP_MOE_COOP8");
+    }
 };
 
 #define FOR_EACH_PATH_AND_SHAPE(body)                                      \
-    for (const char *path : kPaths) {                                      \
-        setenv("VKOP_MOE_GROUPED_MIN_T", path, 1);                         \
+    for (const Path &path : kPaths) {                                      \
+        setenv("VKOP_MOE_GROUPED_MIN_T", path.min_t, 1);                   \
+        setenv("VKOP_MOE_COOP8", path.coop8, 1);                           \
         for (const auto &s : kShapes) {                                    \
-            SCOPED_TRACE(std::string("grouped_min_t=") + path +            \
+            SCOPED_TRACE(std::string("grouped_min_t=") + path.min_t +      \
+                         " coop8=" + path.coop8 +                          \
                          " T=" + std::to_string(s.tokens) +                \
                          " K=" + std::to_string(s.top_k));                 \
             body;                                                          \
