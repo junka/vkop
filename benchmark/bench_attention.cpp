@@ -130,6 +130,9 @@ int main(int argc, char **argv) {
          false, 0, false},
         {"h3_34919", "h3big", 1, 56, 56, 34919, 34919, 128, false, false,
          false, 0, false},
+        // ~7.5 s single dispatch (BENCH_SHAPES=h3huge): watchdog threshold.
+        {"h3_49400", "h3huge", 1, 56, 56, 49400, 49400, 128, false, false,
+         false, 0, false},
         // LLM prefill (GQA 16/8, D=128): causal attribute and causal mask.
         {"llm512c", "llm", 1, 16, 8, 512, 512, 128, true, false, false, 0,
          false},
@@ -169,8 +172,13 @@ int main(int argc, char **argv) {
     printf("%-11s %5s %5s %4s | %9s %9s %7s | %10s %10s %10s\n", "case", "S",
            "kv", "D", "row ms", "tiled ms", "speedup", "max|d|o-n",
            "max|e|row", "max|e|tile");
-    for (const auto &c : cases) {
+    for (auto c : cases) {
         if (want.find(c.group) == std::string::npos) continue;
+        // BENCH_HEADS=n: override H (and Hkv) -- how a dispatch's length
+        // scales against the GPU watchdog.
+        if (const char *hh = std::getenv("BENCH_HEADS")) {
+            c.H = c.Hkv = std::atoi(hh);
+        }
         std::vector<float> hq, hk, hv, hm;
         std::vector<int> qs = c.seq_major
                                   ? std::vector<int>{c.B, c.S, c.H, c.D}
@@ -324,6 +332,15 @@ int main(int argc, char **argv) {
         double d_on = 0.0;
         for (size_t i = 0; i < yo.size(); ++i)
             d_on = std::max(d_on, static_cast<double>(std::fabs(yo[i] - yn[i])));
+        // BENCH_NO_REF=1: GPU times only (a 35k-row reference takes minutes).
+        if (std::getenv("BENCH_NO_REF")) {
+            printf("%-11s %5d %5d %4d H=%d | arm0 %9.3f ms  arm1 %9.3f ms (median, "
+                   "one dispatch per submit)\n",
+                   c.name, c.S, c.kv, c.D, c.H, median(arms[0].ms),
+                   median(arms[1].ms));
+            fflush(stdout);
+            continue;
+        }
         // fp32 CPU reference on heads 0 and H-1, every 4th row.
         auto qidx = [&](int h, int s, int d) {
             return c.seq_major ? ((static_cast<size_t>(s) * c.H + h) * c.D + d)

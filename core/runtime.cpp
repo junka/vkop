@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <deque>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -4372,9 +4373,37 @@ double Runtime::Run() {
         sec_pending.clear();
     };
     // Flush the accumulated batch: one vkQueueSubmit for all of it.
+    // VKOP_GRAPH_MAX_INFLIGHT=N: at most N submitted segments ahead of the
+    // GPU. Every segment waits on its predecessor's timeline signal; Metal
+    // counts that wait into the command buffer's execution time, so a deep
+    // queue of long segments trips the GPU watchdog
+    // (kIOGPUCommandBufferCallbackErrorTimeout -> VK_ERROR_DEVICE_LOST) even
+    // when each segment's own work is short (MiniMax-H3 at 1080p). 0: no cap.
+    const int max_inflight = [] {
+        const char *e = std::getenv("VKOP_GRAPH_MAX_INFLIGHT");
+        return e ? std::max(0, std::atoi(e)) : 0;
+    }();
+    std::deque<std::pair<VkSemaphore, uint64_t>> inflight;
+    // A batched vkQueueSubmit puts every segment of the batch in flight at
+    // once, so the cap has to bound the batch too.
+    if (max_inflight > 0 && seg_batch > max_inflight) seg_batch = max_inflight;
     auto flush_seg_batch = [&]() {
         if (seg_batch_sis.empty()) return;
+        if (max_inflight > 0) {
+            for (auto &c : seg_batch_cmds)
+                inflight.emplace_back(c->getSignalSemaphore(), c->getSignalValue());
+        }
         VulkanCommandBuffer::submit(queue0, seg_batch_sis);
+        while (max_inflight > 0 &&
+               static_cast<int>(inflight.size()) > max_inflight) {
+            VkSemaphoreWaitInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &inflight.front().first;
+            wi.pValues = &inflight.front().second;
+            vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+            inflight.pop_front();
+        }
         // Mirror what the per-segment submit() did after its call: the wait
         // lists are per-submission, so they must not leak into the next round.
         // Safe here because the batch is flushed before any of these buffers
@@ -4475,6 +4504,20 @@ double Runtime::Run() {
             (seg_batch_ops_cap > 0 && seg_batch_ops >= seg_batch_ops_cap)) {
             flush_seg_batch();
         }
+        if (seg_trace && std::getenv("VKOP_SEG_TRACE_OPS")) {
+            // which ops this submit carries, with a wall clock, to find the
+            // command buffer the GPU watchdog killed
+            std::string names;
+            for (size_t li = graph_seg_start;
+                 li <= graph_cur_level && li < level_node_indices_.size() &&
+                 names.size() < 240; ++li)
+                for (int oi : level_node_indices_[li])
+                    names += node_ops_[oi]->get_name() + " ";
+            std::fprintf(stderr, "[seg-ops] t=%lld ord=%zu %s\n",
+                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count(),
+                         ord, names.c_str());
+        }
         if (seg_trace)
             std::fprintf(stderr,
                          "[seg-sub] ord=%zu lvl=[%zu,%zu) skip_record=%d "
@@ -4531,6 +4574,16 @@ double Runtime::Run() {
             // Reopen at the CURRENT level, not at the split segment's start:
             // the remainder of this level's ops are recorded into the new
             // segment, so that is the level its recording begins at.
+            graph_open(graph_cur_level);
+            if (graph_op_idx >= 0)
+                node_ops_[graph_op_idx]->repoint_graph_cmd(graph_seg);
+        };
+        VulkanCommandBuffer::segment_break_hook = [&]() {
+            graph_submit();
+            if (sec_cmd)
+                commit_primaries();
+            else
+                flush_seg_batch();
             graph_open(graph_cur_level);
             if (graph_op_idx >= 0)
                 node_ops_[graph_op_idx]->repoint_graph_cmd(graph_seg);
@@ -5505,6 +5558,7 @@ double Runtime::Run() {
         else
             flush_seg_batch();
         VulkanCommandBuffer::pre_readback_hook = nullptr;
+        VulkanCommandBuffer::segment_break_hook = nullptr;
         if (sec_cmd) {
             if (!prims_this_round.empty())
                 last_commands[0] = prims_this_round.back();

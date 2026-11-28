@@ -117,6 +117,9 @@ layout(push_constant) uniform PC_ATTN {
     int v_base_extra;
     int v_step_extra;
     int dyn_ssbo;
+    int split_phase;
+    int kv_splits;
+    int wg_base;  // first workgroup of this (chunked) dispatch
 } uA;
 
 int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
@@ -246,7 +249,7 @@ void main() {
 
     const int ntr = (S + BR - 1) / BR;
     const int attn_wgs = uA.batch * H * ntr;
-    const int wg = int(gl_WorkGroupID.x);
+    const int wg = int(gl_WorkGroupID.x) + uA.wg_base;
     if (uA.has_cache != 0 && wg >= attn_wgs) {
         copy_cache(wg - attn_wgs);
         return;

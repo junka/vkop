@@ -58,6 +58,9 @@ struct alignas(16) AttentionPC {
     // from the parameter SSBO instead when dyn_ssbo is set).
     int split_phase;
     int kv_splits;
+    // Tiled kernels: first workgroup of this dispatch (a long attention is
+    // dispatched in chunks of workgroups, see submit_flash).
+    int wg_base;
 };
 static_assert(sizeof(AttentionPC) <= 128, "AttentionPC PC overflow");
 
@@ -937,9 +940,11 @@ class AttentionBuffer : public BufferFactory {
         }
 
         if (use_flash) {
-            submit_flash(&pc, dyn_this_round_, grid);
+            const bool chunked = submit_flash(&pc, dyn_this_round_, grid);
+            // A chunked dispatch bakes this round's grid (direct dispatches),
+            // so its recording is not round-invariant.
             if (dyn_this_round_) {
-                dyn_live_ = true;
+                dyn_live_ = !chunked;
             }
         } else if (use_split) {
             if (dyn_this_round_) {
@@ -1087,13 +1092,52 @@ class AttentionBuffer : public BufferFactory {
     // PC as the row kernel, so objs_ and the PC are reused as built; only the
     // pipeline and its descriptor set differ. Indirect (grid from the
     // parameter SSBO) when the round is on the dynamic form, direct otherwise.
-    void submit_flash(AttentionPC *pc, bool indirect, int grid) {
+    // Returns whether the dispatch was chunked (direct, this round's grid).
+    bool submit_flash(AttentionPC *pc, bool indirect, int grid) {
         VulkanPipeline *pipe = flash_pipe_.get();
         if (!flash_ds_[m_id_]) {
             flash_ds_[m_id_] = pipe->allocDescriptorSets();
         }
         fillWriteDescriptorSets(flash_ds_[m_id_]);
         pipe->updateDescriptorSets(writes_);
+        // A long attention (MiniMax-H3 at 1080p: ~3.8 s for one layer) is
+        // dispatched in chunks of workgroups, each ending its command buffer
+        // (segment_break_hook), so no Metal command buffer runs long enough to
+        // trip the GPU watchdog (kIOGPUCommandBufferCallbackErrorTimeout).
+        // Cost estimate 4*B*H*S*kv*D FLOP at ~8 TFLOP/s; chunk target
+        // VKOP_ATTN_CHUNK_MS (default 250, 0 = never chunk).
+        pc->wg_base = 0;
+        // The dynamic (indirect) form is chunked too, with direct dispatches
+        // of this round's grid: kv_len & co. still come from the parameter
+        // SSBO the round already wrote.
+        if (pc->has_cache == 0 && grid > 1) {
+            static const double target_ms = [] {
+                const char *e = std::getenv("VKOP_ATTN_CHUNK_MS");
+                return e ? std::atof(e) : 250.0;
+            }();
+            const double est_ms = 4.0 * pc->batch * pc->heads *
+                                  static_cast<double>(pc->seq) * pc->kv_len *
+                                  pc->head_dim / 8.0e9;
+            const int chunks =
+                target_ms > 0 ? static_cast<int>(std::ceil(est_ms / target_ms)) : 1;
+            if (chunks > 1) {
+                const int per = (grid + chunks - 1) / chunks;
+                for (int base = 0; base < grid; base += per) {
+                    static const bool nobreak =
+                        std::getenv("VKOP_ATTN_CHUNK_NOBREAK") != nullptr;
+                    if (base > 0 && !nobreak &&
+                        VulkanCommandBuffer::segment_break_hook)
+                        VulkanCommandBuffer::segment_break_hook();
+                    pc->wg_base = base;
+                    m_cmd_->bind(*pipe, flash_ds_[m_id_]);
+                    m_cmd_->push_constants(*pipe,
+                                           static_cast<uint32_t>(sizeof(*pc)), pc);
+                    dispatch_and_record(std::min(per, grid - base), 1, 1, pc);
+                }
+                pc->wg_base = 0;
+                return true;
+            }
+        }
         m_cmd_->bind(*pipe, flash_ds_[m_id_]);
         m_cmd_->push_constants(*pipe, static_cast<uint32_t>(sizeof(*pc)), pc);
         if (indirect) {
@@ -1104,6 +1148,7 @@ class AttentionBuffer : public BufferFactory {
         } else {
             dispatch_and_record(grid, 1, 1, pc);
         }
+        return false;
     }
 
     // ---- split-KV decode route (attention.comp -DKV_SPLIT) ----

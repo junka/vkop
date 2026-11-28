@@ -24,6 +24,7 @@ std::string vk_result_label(VkResult r) {
 }
 }  // namespace
 
+std::function<void()> VulkanCommandBuffer::segment_break_hook = nullptr;
 std::function<void(core::ITensor &)> VulkanCommandBuffer::pre_readback_hook =
     nullptr;
 

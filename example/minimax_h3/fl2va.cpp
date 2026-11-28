@@ -1454,6 +1454,18 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // Long rounds (768p and up): short command buffers and a shallow queue.
+    // Each graph segment waits on the previous one's signal and Metal counts
+    // that wait as execution time, so 64-level segments queued back to back
+    // hit the GPU watchdog at 1080p (kIOGPUCommandBufferCallbackErrorTimeout).
+    // An explicit environment setting wins.
+    if (l.seq > 8000) {
+        setenv("VKOP_GRAPH_SEGMENT", "8", 0);
+        setenv("VKOP_GRAPH_MAX_INFLIGHT", "2", 0);
+        std::printf("[fl2va] %d rows: VKOP_GRAPH_SEGMENT=%s VKOP_GRAPH_MAX_INFLIGHT=%s\n",
+                    l.seq, std::getenv("VKOP_GRAPH_SEGMENT"),
+                    std::getenv("VKOP_GRAPH_MAX_INFLIGHT"));
+    }
     auto t0 = std::chrono::steady_clock::now();
     auto rt = std::make_shared<Runtime>(pool, o.dit, /*precision=*/0);
     rt->set_backend_buffer(true);

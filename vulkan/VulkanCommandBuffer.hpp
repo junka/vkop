@@ -31,6 +31,11 @@ class VulkanCommandBuffer {
     // (the per-level path relies on the same single-queue FIFO ordering). Null
     // whenever graph mode is off, so the hook is a no-op cost elsewhere.
     static std::function<void(core::ITensor &)> pre_readback_hook;
+    // Graph mode: close and submit the open segment and continue the current
+    // op's recording in a fresh one (Operator::repoint_graph_cmd). A long op
+    // splits its dispatches across command buffers with it, so no single
+    // Metal command buffer runs long enough for the GPU watchdog.
+    static std::function<void()> segment_break_hook;
 
     VulkanCommandBuffer() = delete;
 
