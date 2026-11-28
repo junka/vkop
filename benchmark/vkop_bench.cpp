@@ -38,6 +38,7 @@
 // line it prints). Bench in the deployment's env, not this binary's default.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -54,7 +55,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/MoeExpertPager.hpp"
 #include "core/Tensor.hpp"
+#include "core/WeightPager.hpp"
 #include "core/runtime.hpp"
 #include "include/logger.hpp"
 #include "vulkan/VulkanDevice.hpp"
@@ -99,6 +102,10 @@ struct Options {
     // enumerates in that same order without loading any model.
     int device_index = 0;
     bool list_devices_only = false;
+    // --moe-page L:S:E (repeatable): after LoadModel, copy expert E into MoE
+    // slot S of layer L (core/MoeExpertPager.hpp), so a run computes with a
+    // routing the test chose rather than the experts loaded by default.
+    std::vector<std::array<int, 3>> moe_page;
 };
 
 void usage(const char *argv0) {
@@ -117,7 +124,9 @@ void usage(const char *argv0) {
                  "  --device N            pick physical device N (sorted discrete>iGPU>cpu; default 0)\n"
                  "  --list-devices        enumerate physical devices and exit\n"
                  "  --list-inputs         print each input's name/dtype/shape and exit\n"
-                 "  --time-load-only      measure LoadModel only, no Run()\n",
+                 "  --time-load-only      measure LoadModel only, no Run()\n"
+                 "  --moe-page L:S:E      page expert E into MoE slot S of layer L before\n"
+                 "                        the runs; may repeat (paged MoE models only)\n",
                  argv0);
 }
 
@@ -229,6 +238,17 @@ bool parse_args(int argc, char **argv, Options &o) {
             o.list_inputs_only = true;
         } else if (a == "--time-load-only") {
             o.time_load_only = true;
+        } else if (a == "--moe-page") {
+            std::string spec = need_next("--moe-page");
+            std::array<int, 3> v{};
+            char tail = 0;
+            if (std::sscanf(spec.c_str(), "%d:%d:%d%c", &v[0], &v[1], &v[2],
+                            &tail) != 3) {
+                std::fprintf(stderr, "--moe-page wants L:S:E, got %s\n",
+                             spec.c_str());
+                return false;
+            }
+            o.moe_page.push_back(v);
         } else if (a == "-h" || a == "--help") {
             usage(argv[0]);
             return false;
@@ -871,6 +891,25 @@ int main(int argc, char **argv) {
     }
     if (o.time_load_only) {
         return 0;
+    }
+
+    if (!o.moe_page.empty()) {
+        try {
+            vkop::load::VkModel artifact(o.model_path);
+            vkop::core::MoeExpertPager moe(artifact, o.model_path);
+            vkop::core::WeightPager pager(rt, cmdpool);
+            std::vector<vkop::core::MoeExpertPager::Assignment> todo;
+            for (const auto &v : o.moe_page) todo.push_back({v[0], v[1], v[2]});
+            auto st = moe.page(pager, todo);
+            std::printf("moe-page: %zu assignment(s), %zu weight(s), %zu "
+                        "bytes, host %.2f ms, device %.2f ms\n",
+                        todo.size(), st.weights, st.bytes, st.host_ms,
+                        st.device_ms);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "vkop-bench: --moe-page failed: %s\n",
+                         e.what());
+            return 2;
+        }
     }
 
     // Pre-fill every input once. ResizeInput recreates the SSBO/image

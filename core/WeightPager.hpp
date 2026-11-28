@@ -452,6 +452,17 @@ class WeightPager {
         return page_in_all({&it->second});
     }
 
+    // Sources that were never declared: a caller that chooses the bytes per
+    // call (MoeExpertPager -- whichever expert the router picked, into a fixed
+    // slot) builds them on the fly. Same fail-closed resolve and conversion,
+    // one command buffer, one submit+wait.
+    PageStats page_in_sources(const std::vector<PagedSource> &sources) {
+        std::vector<const PagedSource *> picked;
+        picked.reserve(sources.size());
+        for (const auto &s : sources) picked.push_back(&s);
+        return page_in_all(picked);
+    }
+
     // The whole set, in declaration order. This is what a "cold start" or a
     // model with no free VRAM above its working set uses.
     PageStats page_in_all() {

@@ -550,13 +550,20 @@ def _int4_layout_ok(init, uses: Dict[str, list], group_size: int,
 def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             unify: bool = False, rgba: bool = False, group_size: int = 0,
             keep_in_file=(), transcribe_slots: bool = False,
-            hold=(), verbose: bool = True) -> Dict[str, dict]:
+            hold=(), force_stream=(), verbose: bool = True) -> Dict[str, dict]:
     """Hydrate what the pipeline may read; return the deferred-weight table.
 
     Called right after `onnx.load(..., load_external_data=False)`: the whole
     model is value-free at that point, so every tensor this function decides to
     keep in memory is read from the external file individually and the rest
     never is.
+
+    `force_stream` names weights streamed whatever their size (the size cap
+    alone is waived; every other gate still applies). MoE expert slots use it:
+    a streamed weight keeps its name and its checkpoint layout through the
+    passes, which is what lets the runtime copy another expert's bytes into
+    it. A small slot read into memory would be constant-folded and fused
+    under a new name instead.
 
     `keep_in_file` names tensors whose bytes must stay on disk even when the
     gates below would hydrate them: the MoE paging slots. It has to be an input
@@ -628,7 +635,8 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             continue
         keep_in_file_gates = (refusal is None
                               and seen_names[init.name] == 1
-                              and length >= cap
+                              and (length >= cap
+                                   or init.name in force_stream)
                               and init.name not in hold)
         # A value-free format quantizes every float weight it can see, whatever
         # float the source file holds. The fp16 case used to fall through as a

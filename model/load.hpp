@@ -92,6 +92,29 @@ struct Initializer {
     std::string moe_source_dtype;
 };
 
+// MoE expert paging (vkop_model.fbs MoeExpert / MoeSlot). The catalog row
+// says where one expert projection's bytes live; a slot row names the
+// initializer the graph's expert MatMul reads, whose buffer the runtime fills
+// with whichever expert the router picked (core/MoeExpertPager.hpp).
+struct MoeExpertRow {
+    int layer = -1;
+    std::string proj;        // "gate_proj" | "up_proj" | "down_proj"
+    int expert_id = -1;
+    std::string source;      // relative to the .vkopbin's directory
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    std::string dtype;       // "bfloat16" | "float16"
+    std::vector<uint32_t> dims;  // stored (out, in)
+};
+
+struct MoeSlotRow {
+    std::string name;        // the initializer
+    int layer = -1;
+    int slot = -1;
+    std::string proj;
+    int expert_id = -1;      // resident at load
+};
+
 // RAII handle over a memory-mapped file. Owned by VkModel so that the
 // initializer blob view (initializer_memory) stays valid for the model's
 // lifetime. Zero-copy: the loader never memcpy's weight data out of the mmap.
@@ -288,6 +311,14 @@ public:
     // built-in table" behaviour. Copied (not a view) because the strings are
     // heap-allocated by FlatBuffers and Runtime outlives this VkModel.
     std::vector<vkop::core::KernelPlan> kernel_plans;
+
+    // MoE expert paging; all empty / 0 for a dense model. moe_router_outputs[l]
+    // is layer l's router TopK indices output.
+    int moe_top_k = 0;
+    int moe_num_experts = 0;
+    std::vector<std::string> moe_router_outputs;
+    std::vector<MoeExpertRow> moe_experts;
+    std::vector<MoeSlotRow> moe_slots;
 
     explicit VkModel(const std::string& filePath);
 

@@ -268,6 +268,68 @@ def annotate(proto, nlayers: int, top_k: int) -> list:
     return names
 
 
+#: Model-level metadata key carrying the paging declaration (JSON). Read by
+#: onnx2vkop/converter.py before optimize_model; the converter turns it into
+#: Model.moe_* rows (dag.py) after checking every slot survived as declared.
+MOE_META_KEY = "vkop_moe"
+
+_ST_DTYPE_NAME = {"BF16": "bfloat16", "F16": "float16"}
+
+
+def declare_paging(proto, index, prefix: str, nlayers: int, top_k: int,
+                   num_experts: int, router_outputs, onnx_dir) -> dict:
+    """Attach the expert-paging declaration to `proto` and return it
+    (None, with a warning, for a checkpoint whose experts are not 16-bit).
+
+    * slots: the wired initializers `layers.L.mlp.wired_{kind}_s`, which
+      the converter keeps as plain (out, in) weights so any expert's bytes
+      can be copied into them unchanged.
+    * experts: where EVERY expert projection lives in the shards (relative
+      to `onnx_dir`, like an initializer's external location). Only 16-bit
+      floats: the runtime pager converts fp16 <-> bf16 and nothing else.
+    * router: layer l's TopK indices output; column s picks slot s's expert.
+    """
+    from ..hf_import import _location
+    import json
+    if onnx_dir is None:
+        raise HFImportError("declare_paging needs the ONNX directory")
+    slots = []
+    for L in range(nlayers):
+        for s in range(top_k):
+            for kind in KINDS:
+                slots.append([f"layers.{L}.mlp.wired_{kind}_{s}", L, s,
+                              _CKPT_PROJ[kind], s])
+    experts = []
+    for L in range(nlayers):
+        for kind in KINDS:
+            proj = _CKPT_PROJ[kind]
+            for e in range(num_experts):
+                key = f"{prefix}layers.{L}.mlp.experts.{e}.{proj}.weight"
+                if key not in index.entries:
+                    raise HFImportError(f"expert catalog: {key} missing")
+                ent = index.get(key)
+                dt = _ST_DTYPE_NAME.get(ent["dtype"])
+                if dt is None:
+                    # The runtime pager converts fp16 <-> bf16 and nothing
+                    # else; an fp32 checkpoint still exports, as the
+                    # stage-1 (wired, unpaged) graph.
+                    common.warn(
+                        f"qwen2_moe: {key} is {ent['dtype']}; expert paging "
+                        f"needs a 16-bit checkpoint, so none is declared")
+                    return None
+                experts.append([L, proj, e, _location(ent["shard"], onnx_dir),
+                                int(ent["offset"]), int(ent["nbytes"]), dt,
+                                [int(d) for d in ent["shape"]]])
+    decl = {"version": 1, "top_k": top_k, "num_experts": num_experts,
+            "layers": nlayers, "router": list(router_outputs),
+            "slots": slots, "experts": experts}
+    for p in list(proto.metadata_props):
+        if p.key == MOE_META_KEY:
+            proto.metadata_props.remove(p)
+    proto.metadata_props.add(key=MOE_META_KEY, value=json.dumps(decl))
+    return decl
+
+
 def build(config, dtype, index) -> GraphSpec:
     from transformers import Qwen2MoeForCausalLM
     cfg = common.text_config(config)
@@ -291,6 +353,7 @@ def build(config, dtype, index) -> GraphSpec:
             f"fused-expert checkpoint layout is not supported")
 
     spec = None
+    num_experts = int(cfg.num_experts)
 
     def post_splice(proto):
         names = annotate(proto, nlayers, top_k)
@@ -298,6 +361,8 @@ def build(config, dtype, index) -> GraphSpec:
         # that runs right after this hook (it reads spec.dynamic_axes).
         for n in names:
             spec.dynamic_axes[n] = {0: "bs"}
+        declare_paging(proto, index, prefix, nlayers, top_k, num_experts,
+                       names, spec.onnx_dir)
 
     spec = common.llm_spec(
         w, index, nlayers=nlayers, hidden=int(cfg.hidden_size),

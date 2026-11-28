@@ -797,6 +797,32 @@ What is left per step at 512×288 is ~80 % int4 GEMM at the coop8 ceiling.
 The next large step would be the M5 GPU's neural accelerators, which only
 Metal 4's tensor API reaches, not MoltenVK.
 
+### 6b. Activation memory (and how large a video fits)
+
+Activation memory was 3.2 MB per sequence row: 9.2 GB of a 19.6 GB peak at
+512×288, so 704×384 was the limit on 36 GB. The runtime changes below fix
+that:
+
+| change | 512×288 activations | effect |
+|---|---|---|
+| ASAP levels (before) | 9.19 GB in 1100 buffers, 62 % hits | all 300 adaLN gathers (t_emb only) scheduled at the start |
+| ALAP levels under reuse (caf1c53) | 0.87 GB, 98 % hits | peak 19.6 → 11.5 GB, bit-identical |
+| best-fit pool (e53dd72) | 0.66 GB | exact-length views of larger free buffers |
+| offline plan (36e5cd3) | 0.38 GB = live peak | greedy-by-size arena from a recorded round; `VKOP_REUSE_PLAN_DIR` persists it |
+
+Peak is now ≈ 10.8 GB weights + ~0.14 MB per row (planned). Measured turbo
+4-step runs:
+
+| size × 56 f | rows | s/step | DiT peak |
+|---|---|---|---|
+| 512×288 | 2687 | 11.9 | 11.4 GB |
+| 704×384 | 4727 | 23.5 | 11.3 GB (planned) |
+| 1344×768 (768p) | 17375 | 123.5 | 13.0 GB (planned) |
+| 1920×1088 (1080p), estimated | 34919 | ~360 | ~15.5 GB |
+
+At 768p the VAE then takes 88.6 s (45 tile calls), and the whole process
+peaks at 16.1 GB, because the DiT weights stay resident during the decode.
+
 `VKOP_ACTIVATION_REUSE=1` is required. The DiT graph has dynamic shapes, so
 the load-time shape pool does not apply, and without reuse every intermediate
 keeps its own buffer, which fills memory on the first run. With reuse on, the

@@ -95,6 +95,7 @@ set(TEST_SOURCES
     Bf16ElementwiseTest.cpp
     Bf16DataMoveTest.cpp
     WeightPagerBf16Test.cpp
+    MoeExpertPagerTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every
@@ -633,6 +634,27 @@ add_custom_command(
 )
 target_sources(all_tests PRIVATE ${BF16_GATE_FIXTURES})
 target_compile_definitions(all_tests PRIVATE BF16_GATE_DATA="${BF16_GATE_DIR}")
+
+# MoeExpertPagerTest fixture: a gated expert MLP whose weights are MoE slots,
+# converted by the real converter (force_stream + moe_paging.check_slots),
+# plus the bf16 "checkpoint" the catalog points at.
+set(MOE_PAGER_DIR ${CMAKE_CURRENT_BINARY_DIR}/model/moe_pager)
+set(MOE_PAGER_FIXTURE ${MOE_PAGER_DIR}/moe_pager.vkopbin)
+add_custom_command(
+    OUTPUT ${MOE_PAGER_FIXTURE}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${MOE_PAGER_DIR}
+    COMMAND ${CMAKE_COMMAND} -E env
+            PYTHONPATH=${CMAKE_SOURCE_DIR}/model/pypi
+            ${Python3_EXECUTABLE} -X utf8
+            ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_pager_fixture.py
+            ${MOE_PAGER_DIR} ${VKOP_SHADER_ARCHIVE_FILE}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/make_moe_pager_fixture.py
+            ${ONNX2VKOP_PY} ${VKOP_SHADER_ARCHIVE_FILE}
+    COMMENT "Writing the MoE expert pager fixture"
+    VERBATIM
+)
+target_sources(all_tests PRIVATE ${MOE_PAGER_FIXTURE})
+target_compile_definitions(all_tests PRIVATE MOE_PAGER_DATA="${MOE_PAGER_DIR}")
 
 # Runtime's per-op shader dtype decision (core::op_shader_fp16). Plain main: it
 # reads dtype() only, so it needs neither a Vulkan device nor a converted

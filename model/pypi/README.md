@@ -81,7 +81,7 @@ the `.vkopbin` exactly as it would from an exporter's `llm.weights.bin`. Needs
   | `glm` | glm | same I/O | interleaved RoPE rewritten half-split, repeat_kv-free GQA, both self-checked |
   | `qwen3vl` | qwen3_vl | + MRoPE `position_ids (3,B,q)`, `deepstack_embeds_i`, `image_pad_mask` | language model only: visual.onnx still comes from the script |
   | `qwen3_5` | qwen3_5 | + conv/recurrent state I/O, Conv1d/LinearAttention | zero-centred norm fold as `addend`, custom-op shapes via `post_splice`; batch 1; always traced fp16 |
-  | `qwen2_moe` | qwen2_moe | stage-1 dense graph with wired expert slots | slot s = expert s until paging; the paged variant (`make_moe_variant.py`) still needs the script path |
+  | `qwen2_moe` | qwen2_moe | top_k wired expert slots per layer + router TopK ids as outputs | slot s holds expert s until paged; a 16-bit checkpoint also gets the paging tables (`Model.moe_*`, see `moe_paging.py`) and `core/MoeExpertPager.hpp` swaps experts into slots (`vkop-bench --moe-page L:S:E`). Routing each token's experts at run time is not wired yet, so outputs equal HF's only for one expert |
 
   The standard LLM I/O is `inputs_embeds`, `position_ids`, `attention_bias`,
   `past_key_values_i` -> `logits`, `present_key_values_i`, so results run in

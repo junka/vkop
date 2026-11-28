@@ -48,6 +48,14 @@ struct KernelPlan;
 struct KernelPlanBuilder;
 struct KernelPlanT;
 
+struct MoeExpert;
+struct MoeExpertBuilder;
+struct MoeExpertT;
+
+struct MoeSlot;
+struct MoeSlotBuilder;
+struct MoeSlotT;
+
 struct Model;
 struct ModelBuilder;
 struct ModelT;
@@ -69,6 +77,10 @@ inline const ::flatbuffers::TypeTable *NodeTypeTable();
 inline const ::flatbuffers::TypeTable *ConcurrentLevelTypeTable();
 
 inline const ::flatbuffers::TypeTable *KernelPlanTypeTable();
+
+inline const ::flatbuffers::TypeTable *MoeExpertTypeTable();
+
+inline const ::flatbuffers::TypeTable *MoeSlotTypeTable();
 
 inline const ::flatbuffers::TypeTable *ModelTypeTable();
 
@@ -1354,6 +1366,328 @@ inline ::flatbuffers::Offset<KernelPlan> CreateKernelPlanDirect(
 
 ::flatbuffers::Offset<KernelPlan> CreateKernelPlan(::flatbuffers::FlatBufferBuilder &_fbb, const KernelPlanT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
 
+struct MoeExpertT : public ::flatbuffers::NativeTable {
+  typedef MoeExpert TableType;
+  int32_t layer = 0;
+  std::string proj{};
+  int32_t expert_id = 0;
+  std::string source{};
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  std::string dtype{};
+  std::vector<uint32_t> dims{};
+};
+
+struct MoeExpert FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef MoeExpertT NativeTableType;
+  typedef MoeExpertBuilder Builder;
+  static const ::flatbuffers::TypeTable *MiniReflectTypeTable() {
+    return MoeExpertTypeTable();
+  }
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_LAYER = 4,
+    VT_PROJ = 6,
+    VT_EXPERT_ID = 8,
+    VT_SOURCE = 10,
+    VT_OFFSET = 12,
+    VT_SIZE = 14,
+    VT_DTYPE = 16,
+    VT_DIMS = 18
+  };
+  int32_t layer() const {
+    return GetField<int32_t>(VT_LAYER, 0);
+  }
+  bool mutate_layer(int32_t _layer = 0) {
+    return SetField<int32_t>(VT_LAYER, _layer, 0);
+  }
+  const ::flatbuffers::String *proj() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_PROJ);
+  }
+  ::flatbuffers::String *mutable_proj() {
+    return GetPointer<::flatbuffers::String *>(VT_PROJ);
+  }
+  int32_t expert_id() const {
+    return GetField<int32_t>(VT_EXPERT_ID, 0);
+  }
+  bool mutate_expert_id(int32_t _expert_id = 0) {
+    return SetField<int32_t>(VT_EXPERT_ID, _expert_id, 0);
+  }
+  const ::flatbuffers::String *source() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_SOURCE);
+  }
+  ::flatbuffers::String *mutable_source() {
+    return GetPointer<::flatbuffers::String *>(VT_SOURCE);
+  }
+  uint64_t offset() const {
+    return GetField<uint64_t>(VT_OFFSET, 0);
+  }
+  bool mutate_offset(uint64_t _offset = 0) {
+    return SetField<uint64_t>(VT_OFFSET, _offset, 0);
+  }
+  uint64_t size() const {
+    return GetField<uint64_t>(VT_SIZE, 0);
+  }
+  bool mutate_size(uint64_t _size = 0) {
+    return SetField<uint64_t>(VT_SIZE, _size, 0);
+  }
+  const ::flatbuffers::String *dtype() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_DTYPE);
+  }
+  ::flatbuffers::String *mutable_dtype() {
+    return GetPointer<::flatbuffers::String *>(VT_DTYPE);
+  }
+  const ::flatbuffers::Vector<uint32_t> *dims() const {
+    return GetPointer<const ::flatbuffers::Vector<uint32_t> *>(VT_DIMS);
+  }
+  ::flatbuffers::Vector<uint32_t> *mutable_dims() {
+    return GetPointer<::flatbuffers::Vector<uint32_t> *>(VT_DIMS);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<int32_t>(verifier, VT_LAYER, 4) &&
+           VerifyOffset(verifier, VT_PROJ) &&
+           verifier.VerifyString(proj()) &&
+           VerifyField<int32_t>(verifier, VT_EXPERT_ID, 4) &&
+           VerifyOffset(verifier, VT_SOURCE) &&
+           verifier.VerifyString(source()) &&
+           VerifyField<uint64_t>(verifier, VT_OFFSET, 8) &&
+           VerifyField<uint64_t>(verifier, VT_SIZE, 8) &&
+           VerifyOffset(verifier, VT_DTYPE) &&
+           verifier.VerifyString(dtype()) &&
+           VerifyOffset(verifier, VT_DIMS) &&
+           verifier.VerifyVector(dims()) &&
+           verifier.EndTable();
+  }
+  MoeExpertT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(MoeExpertT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<MoeExpert> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const MoeExpertT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct MoeExpertBuilder {
+  typedef MoeExpert Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_layer(int32_t layer) {
+    fbb_.AddElement<int32_t>(MoeExpert::VT_LAYER, layer, 0);
+  }
+  void add_proj(::flatbuffers::Offset<::flatbuffers::String> proj) {
+    fbb_.AddOffset(MoeExpert::VT_PROJ, proj);
+  }
+  void add_expert_id(int32_t expert_id) {
+    fbb_.AddElement<int32_t>(MoeExpert::VT_EXPERT_ID, expert_id, 0);
+  }
+  void add_source(::flatbuffers::Offset<::flatbuffers::String> source) {
+    fbb_.AddOffset(MoeExpert::VT_SOURCE, source);
+  }
+  void add_offset(uint64_t offset) {
+    fbb_.AddElement<uint64_t>(MoeExpert::VT_OFFSET, offset, 0);
+  }
+  void add_size(uint64_t size) {
+    fbb_.AddElement<uint64_t>(MoeExpert::VT_SIZE, size, 0);
+  }
+  void add_dtype(::flatbuffers::Offset<::flatbuffers::String> dtype) {
+    fbb_.AddOffset(MoeExpert::VT_DTYPE, dtype);
+  }
+  void add_dims(::flatbuffers::Offset<::flatbuffers::Vector<uint32_t>> dims) {
+    fbb_.AddOffset(MoeExpert::VT_DIMS, dims);
+  }
+  explicit MoeExpertBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<MoeExpert> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<MoeExpert>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<MoeExpert> CreateMoeExpert(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    int32_t layer = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> proj = 0,
+    int32_t expert_id = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> source = 0,
+    uint64_t offset = 0,
+    uint64_t size = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> dtype = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint32_t>> dims = 0) {
+  MoeExpertBuilder builder_(_fbb);
+  builder_.add_size(size);
+  builder_.add_offset(offset);
+  builder_.add_dims(dims);
+  builder_.add_dtype(dtype);
+  builder_.add_source(source);
+  builder_.add_expert_id(expert_id);
+  builder_.add_proj(proj);
+  builder_.add_layer(layer);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<MoeExpert> CreateMoeExpertDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    int32_t layer = 0,
+    const char *proj = nullptr,
+    int32_t expert_id = 0,
+    const char *source = nullptr,
+    uint64_t offset = 0,
+    uint64_t size = 0,
+    const char *dtype = nullptr,
+    const std::vector<uint32_t> *dims = nullptr) {
+  auto proj__ = proj ? _fbb.CreateString(proj) : 0;
+  auto source__ = source ? _fbb.CreateString(source) : 0;
+  auto dtype__ = dtype ? _fbb.CreateString(dtype) : 0;
+  auto dims__ = dims ? _fbb.CreateVector<uint32_t>(*dims) : 0;
+  return vkop::model::CreateMoeExpert(
+      _fbb,
+      layer,
+      proj__,
+      expert_id,
+      source__,
+      offset,
+      size,
+      dtype__,
+      dims__);
+}
+
+::flatbuffers::Offset<MoeExpert> CreateMoeExpert(::flatbuffers::FlatBufferBuilder &_fbb, const MoeExpertT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
+struct MoeSlotT : public ::flatbuffers::NativeTable {
+  typedef MoeSlot TableType;
+  std::string name{};
+  int32_t layer = 0;
+  int32_t slot = 0;
+  std::string proj{};
+  int32_t expert_id = 0;
+};
+
+struct MoeSlot FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef MoeSlotT NativeTableType;
+  typedef MoeSlotBuilder Builder;
+  static const ::flatbuffers::TypeTable *MiniReflectTypeTable() {
+    return MoeSlotTypeTable();
+  }
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_NAME = 4,
+    VT_LAYER = 6,
+    VT_SLOT = 8,
+    VT_PROJ = 10,
+    VT_EXPERT_ID = 12
+  };
+  const ::flatbuffers::String *name() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_NAME);
+  }
+  ::flatbuffers::String *mutable_name() {
+    return GetPointer<::flatbuffers::String *>(VT_NAME);
+  }
+  int32_t layer() const {
+    return GetField<int32_t>(VT_LAYER, 0);
+  }
+  bool mutate_layer(int32_t _layer = 0) {
+    return SetField<int32_t>(VT_LAYER, _layer, 0);
+  }
+  int32_t slot() const {
+    return GetField<int32_t>(VT_SLOT, 0);
+  }
+  bool mutate_slot(int32_t _slot = 0) {
+    return SetField<int32_t>(VT_SLOT, _slot, 0);
+  }
+  const ::flatbuffers::String *proj() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_PROJ);
+  }
+  ::flatbuffers::String *mutable_proj() {
+    return GetPointer<::flatbuffers::String *>(VT_PROJ);
+  }
+  int32_t expert_id() const {
+    return GetField<int32_t>(VT_EXPERT_ID, 0);
+  }
+  bool mutate_expert_id(int32_t _expert_id = 0) {
+    return SetField<int32_t>(VT_EXPERT_ID, _expert_id, 0);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyOffset(verifier, VT_NAME) &&
+           verifier.VerifyString(name()) &&
+           VerifyField<int32_t>(verifier, VT_LAYER, 4) &&
+           VerifyField<int32_t>(verifier, VT_SLOT, 4) &&
+           VerifyOffset(verifier, VT_PROJ) &&
+           verifier.VerifyString(proj()) &&
+           VerifyField<int32_t>(verifier, VT_EXPERT_ID, 4) &&
+           verifier.EndTable();
+  }
+  MoeSlotT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(MoeSlotT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<MoeSlot> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const MoeSlotT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct MoeSlotBuilder {
+  typedef MoeSlot Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_name(::flatbuffers::Offset<::flatbuffers::String> name) {
+    fbb_.AddOffset(MoeSlot::VT_NAME, name);
+  }
+  void add_layer(int32_t layer) {
+    fbb_.AddElement<int32_t>(MoeSlot::VT_LAYER, layer, 0);
+  }
+  void add_slot(int32_t slot) {
+    fbb_.AddElement<int32_t>(MoeSlot::VT_SLOT, slot, 0);
+  }
+  void add_proj(::flatbuffers::Offset<::flatbuffers::String> proj) {
+    fbb_.AddOffset(MoeSlot::VT_PROJ, proj);
+  }
+  void add_expert_id(int32_t expert_id) {
+    fbb_.AddElement<int32_t>(MoeSlot::VT_EXPERT_ID, expert_id, 0);
+  }
+  explicit MoeSlotBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<MoeSlot> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<MoeSlot>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<MoeSlot> CreateMoeSlot(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    ::flatbuffers::Offset<::flatbuffers::String> name = 0,
+    int32_t layer = 0,
+    int32_t slot = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> proj = 0,
+    int32_t expert_id = 0) {
+  MoeSlotBuilder builder_(_fbb);
+  builder_.add_expert_id(expert_id);
+  builder_.add_proj(proj);
+  builder_.add_slot(slot);
+  builder_.add_layer(layer);
+  builder_.add_name(name);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<MoeSlot> CreateMoeSlotDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    const char *name = nullptr,
+    int32_t layer = 0,
+    int32_t slot = 0,
+    const char *proj = nullptr,
+    int32_t expert_id = 0) {
+  auto name__ = name ? _fbb.CreateString(name) : 0;
+  auto proj__ = proj ? _fbb.CreateString(proj) : 0;
+  return vkop::model::CreateMoeSlot(
+      _fbb,
+      name__,
+      layer,
+      slot,
+      proj__,
+      expert_id);
+}
+
+::flatbuffers::Offset<MoeSlot> CreateMoeSlot(::flatbuffers::FlatBufferBuilder &_fbb, const MoeSlotT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
 struct ModelT : public ::flatbuffers::NativeTable {
   typedef Model TableType;
   uint32_t magic = 1347373910;
@@ -1373,6 +1707,11 @@ struct ModelT : public ::flatbuffers::NativeTable {
   std::vector<std::unique_ptr<vkop::model::ConcurrentLevelT>> concurrent_levels{};
   std::vector<uint8_t> shader_archive{};
   std::vector<std::unique_ptr<vkop::model::KernelPlanT>> kernel_plans{};
+  int32_t moe_top_k = 0;
+  int32_t moe_num_experts = 0;
+  std::vector<std::string> moe_router_outputs{};
+  std::vector<std::unique_ptr<vkop::model::MoeExpertT>> moe_experts{};
+  std::vector<std::unique_ptr<vkop::model::MoeSlotT>> moe_slots{};
   ModelT() = default;
   ModelT(const ModelT &o);
   ModelT(ModelT&&) FLATBUFFERS_NOEXCEPT = default;
@@ -1402,7 +1741,12 @@ struct Model FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_UNIFIED_BLOB_OFFSET = 30,
     VT_CONCURRENT_LEVELS = 32,
     VT_SHADER_ARCHIVE = 34,
-    VT_KERNEL_PLANS = 36
+    VT_KERNEL_PLANS = 36,
+    VT_MOE_TOP_K = 38,
+    VT_MOE_NUM_EXPERTS = 40,
+    VT_MOE_ROUTER_OUTPUTS = 42,
+    VT_MOE_EXPERTS = 44,
+    VT_MOE_SLOTS = 46
   };
   uint32_t magic() const {
     return GetField<uint32_t>(VT_MAGIC, 1347373910);
@@ -1506,6 +1850,36 @@ struct Model FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::KernelPlan>> *mutable_kernel_plans() {
     return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::KernelPlan>> *>(VT_KERNEL_PLANS);
   }
+  int32_t moe_top_k() const {
+    return GetField<int32_t>(VT_MOE_TOP_K, 0);
+  }
+  bool mutate_moe_top_k(int32_t _moe_top_k = 0) {
+    return SetField<int32_t>(VT_MOE_TOP_K, _moe_top_k, 0);
+  }
+  int32_t moe_num_experts() const {
+    return GetField<int32_t>(VT_MOE_NUM_EXPERTS, 0);
+  }
+  bool mutate_moe_num_experts(int32_t _moe_num_experts = 0) {
+    return SetField<int32_t>(VT_MOE_NUM_EXPERTS, _moe_num_experts, 0);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *moe_router_outputs() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *>(VT_MOE_ROUTER_OUTPUTS);
+  }
+  ::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *mutable_moe_router_outputs() {
+    return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>> *>(VT_MOE_ROUTER_OUTPUTS);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>> *moe_experts() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>> *>(VT_MOE_EXPERTS);
+  }
+  ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>> *mutable_moe_experts() {
+    return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>> *>(VT_MOE_EXPERTS);
+  }
+  const ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>> *moe_slots() const {
+    return GetPointer<const ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>> *>(VT_MOE_SLOTS);
+  }
+  ::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>> *mutable_moe_slots() {
+    return GetPointer<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>> *>(VT_MOE_SLOTS);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -1544,6 +1918,17 @@ struct Model FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyOffset(verifier, VT_KERNEL_PLANS) &&
            verifier.VerifyVector(kernel_plans()) &&
            verifier.VerifyVectorOfTables(kernel_plans()) &&
+           VerifyField<int32_t>(verifier, VT_MOE_TOP_K, 4) &&
+           VerifyField<int32_t>(verifier, VT_MOE_NUM_EXPERTS, 4) &&
+           VerifyOffset(verifier, VT_MOE_ROUTER_OUTPUTS) &&
+           verifier.VerifyVector(moe_router_outputs()) &&
+           verifier.VerifyVectorOfStrings(moe_router_outputs()) &&
+           VerifyOffset(verifier, VT_MOE_EXPERTS) &&
+           verifier.VerifyVector(moe_experts()) &&
+           verifier.VerifyVectorOfTables(moe_experts()) &&
+           VerifyOffset(verifier, VT_MOE_SLOTS) &&
+           verifier.VerifyVector(moe_slots()) &&
+           verifier.VerifyVectorOfTables(moe_slots()) &&
            verifier.EndTable();
   }
   ModelT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -1606,6 +1991,21 @@ struct ModelBuilder {
   void add_kernel_plans(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::KernelPlan>>> kernel_plans) {
     fbb_.AddOffset(Model::VT_KERNEL_PLANS, kernel_plans);
   }
+  void add_moe_top_k(int32_t moe_top_k) {
+    fbb_.AddElement<int32_t>(Model::VT_MOE_TOP_K, moe_top_k, 0);
+  }
+  void add_moe_num_experts(int32_t moe_num_experts) {
+    fbb_.AddElement<int32_t>(Model::VT_MOE_NUM_EXPERTS, moe_num_experts, 0);
+  }
+  void add_moe_router_outputs(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>>> moe_router_outputs) {
+    fbb_.AddOffset(Model::VT_MOE_ROUTER_OUTPUTS, moe_router_outputs);
+  }
+  void add_moe_experts(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>>> moe_experts) {
+    fbb_.AddOffset(Model::VT_MOE_EXPERTS, moe_experts);
+  }
+  void add_moe_slots(::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>>> moe_slots) {
+    fbb_.AddOffset(Model::VT_MOE_SLOTS, moe_slots);
+  }
   explicit ModelBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -1635,9 +2035,19 @@ inline ::flatbuffers::Offset<Model> CreateModel(
     uint64_t unified_blob_offset = 0,
     ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::ConcurrentLevel>>> concurrent_levels = 0,
     ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> shader_archive = 0,
-    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::KernelPlan>>> kernel_plans = 0) {
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::KernelPlan>>> kernel_plans = 0,
+    int32_t moe_top_k = 0,
+    int32_t moe_num_experts = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<::flatbuffers::String>>> moe_router_outputs = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeExpert>>> moe_experts = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<::flatbuffers::Offset<vkop::model::MoeSlot>>> moe_slots = 0) {
   ModelBuilder builder_(_fbb);
   builder_.add_unified_blob_offset(unified_blob_offset);
+  builder_.add_moe_slots(moe_slots);
+  builder_.add_moe_experts(moe_experts);
+  builder_.add_moe_router_outputs(moe_router_outputs);
+  builder_.add_moe_num_experts(moe_num_experts);
+  builder_.add_moe_top_k(moe_top_k);
   builder_.add_kernel_plans(kernel_plans);
   builder_.add_shader_archive(shader_archive);
   builder_.add_concurrent_levels(concurrent_levels);
@@ -1675,7 +2085,12 @@ inline ::flatbuffers::Offset<Model> CreateModelDirect(
     uint64_t unified_blob_offset = 0,
     const std::vector<::flatbuffers::Offset<vkop::model::ConcurrentLevel>> *concurrent_levels = nullptr,
     const std::vector<uint8_t> *shader_archive = nullptr,
-    const std::vector<::flatbuffers::Offset<vkop::model::KernelPlan>> *kernel_plans = nullptr) {
+    const std::vector<::flatbuffers::Offset<vkop::model::KernelPlan>> *kernel_plans = nullptr,
+    int32_t moe_top_k = 0,
+    int32_t moe_num_experts = 0,
+    const std::vector<::flatbuffers::Offset<::flatbuffers::String>> *moe_router_outputs = nullptr,
+    const std::vector<::flatbuffers::Offset<vkop::model::MoeExpert>> *moe_experts = nullptr,
+    const std::vector<::flatbuffers::Offset<vkop::model::MoeSlot>> *moe_slots = nullptr) {
   auto inputs__ = inputs ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::ShapeRef>>(*inputs) : 0;
   auto outputs__ = outputs ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::ShapeRef>>(*outputs) : 0;
   auto nodes__ = nodes ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::Node>>(*nodes) : 0;
@@ -1688,6 +2103,9 @@ inline ::flatbuffers::Offset<Model> CreateModelDirect(
   auto concurrent_levels__ = concurrent_levels ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::ConcurrentLevel>>(*concurrent_levels) : 0;
   auto shader_archive__ = shader_archive ? _fbb.CreateVector<uint8_t>(*shader_archive) : 0;
   auto kernel_plans__ = kernel_plans ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::KernelPlan>>(*kernel_plans) : 0;
+  auto moe_router_outputs__ = moe_router_outputs ? _fbb.CreateVector<::flatbuffers::Offset<::flatbuffers::String>>(*moe_router_outputs) : 0;
+  auto moe_experts__ = moe_experts ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::MoeExpert>>(*moe_experts) : 0;
+  auto moe_slots__ = moe_slots ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::MoeSlot>>(*moe_slots) : 0;
   return vkop::model::CreateModel(
       _fbb,
       magic,
@@ -1706,7 +2124,12 @@ inline ::flatbuffers::Offset<Model> CreateModelDirect(
       unified_blob_offset,
       concurrent_levels__,
       shader_archive__,
-      kernel_plans__);
+      kernel_plans__,
+      moe_top_k,
+      moe_num_experts,
+      moe_router_outputs__,
+      moe_experts__,
+      moe_slots__);
 }
 
 ::flatbuffers::Offset<Model> CreateModel(::flatbuffers::FlatBufferBuilder &_fbb, const ModelT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
@@ -2049,6 +2472,91 @@ inline ::flatbuffers::Offset<KernelPlan> KernelPlan::Pack(::flatbuffers::FlatBuf
       _variants);
 }
 
+inline MoeExpertT *MoeExpert::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<MoeExpertT>(new MoeExpertT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void MoeExpert::UnPackTo(MoeExpertT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = layer(); _o->layer = _e; }
+  { auto _e = proj(); if (_e) _o->proj = _e->str(); }
+  { auto _e = expert_id(); _o->expert_id = _e; }
+  { auto _e = source(); if (_e) _o->source = _e->str(); }
+  { auto _e = offset(); _o->offset = _e; }
+  { auto _e = size(); _o->size = _e; }
+  { auto _e = dtype(); if (_e) _o->dtype = _e->str(); }
+  { auto _e = dims(); if (_e) { _o->dims.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->dims[_i] = _e->Get(_i); } } else { _o->dims.resize(0); } }
+}
+
+inline ::flatbuffers::Offset<MoeExpert> CreateMoeExpert(::flatbuffers::FlatBufferBuilder &_fbb, const MoeExpertT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return MoeExpert::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<MoeExpert> MoeExpert::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const MoeExpertT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const MoeExpertT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _layer = _o->layer;
+  auto _proj = _o->proj.empty() ? 0 : _fbb.CreateString(_o->proj);
+  auto _expert_id = _o->expert_id;
+  auto _source = _o->source.empty() ? 0 : _fbb.CreateString(_o->source);
+  auto _offset = _o->offset;
+  auto _size = _o->size;
+  auto _dtype = _o->dtype.empty() ? 0 : _fbb.CreateString(_o->dtype);
+  auto _dims = _o->dims.size() ? _fbb.CreateVector(_o->dims) : 0;
+  return vkop::model::CreateMoeExpert(
+      _fbb,
+      _layer,
+      _proj,
+      _expert_id,
+      _source,
+      _offset,
+      _size,
+      _dtype,
+      _dims);
+}
+
+inline MoeSlotT *MoeSlot::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<MoeSlotT>(new MoeSlotT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void MoeSlot::UnPackTo(MoeSlotT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = name(); if (_e) _o->name = _e->str(); }
+  { auto _e = layer(); _o->layer = _e; }
+  { auto _e = slot(); _o->slot = _e; }
+  { auto _e = proj(); if (_e) _o->proj = _e->str(); }
+  { auto _e = expert_id(); _o->expert_id = _e; }
+}
+
+inline ::flatbuffers::Offset<MoeSlot> CreateMoeSlot(::flatbuffers::FlatBufferBuilder &_fbb, const MoeSlotT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return MoeSlot::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<MoeSlot> MoeSlot::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const MoeSlotT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const MoeSlotT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _name = _o->name.empty() ? 0 : _fbb.CreateString(_o->name);
+  auto _layer = _o->layer;
+  auto _slot = _o->slot;
+  auto _proj = _o->proj.empty() ? 0 : _fbb.CreateString(_o->proj);
+  auto _expert_id = _o->expert_id;
+  return vkop::model::CreateMoeSlot(
+      _fbb,
+      _name,
+      _layer,
+      _slot,
+      _proj,
+      _expert_id);
+}
+
 inline ModelT::ModelT(const ModelT &o)
       : magic(o.magic),
         version(o.version),
@@ -2060,7 +2568,10 @@ inline ModelT::ModelT(const ModelT &o)
         rgba_meta(o.rgba_meta),
         rgba_names(o.rgba_names),
         unified_blob_offset(o.unified_blob_offset),
-        shader_archive(o.shader_archive) {
+        shader_archive(o.shader_archive),
+        moe_top_k(o.moe_top_k),
+        moe_num_experts(o.moe_num_experts),
+        moe_router_outputs(o.moe_router_outputs) {
   inputs.reserve(o.inputs.size());
   for (const auto &inputs_ : o.inputs) { inputs.emplace_back((inputs_) ? new vkop::model::ShapeRefT(*inputs_) : nullptr); }
   outputs.reserve(o.outputs.size());
@@ -2073,6 +2584,10 @@ inline ModelT::ModelT(const ModelT &o)
   for (const auto &concurrent_levels_ : o.concurrent_levels) { concurrent_levels.emplace_back((concurrent_levels_) ? new vkop::model::ConcurrentLevelT(*concurrent_levels_) : nullptr); }
   kernel_plans.reserve(o.kernel_plans.size());
   for (const auto &kernel_plans_ : o.kernel_plans) { kernel_plans.emplace_back((kernel_plans_) ? new vkop::model::KernelPlanT(*kernel_plans_) : nullptr); }
+  moe_experts.reserve(o.moe_experts.size());
+  for (const auto &moe_experts_ : o.moe_experts) { moe_experts.emplace_back((moe_experts_) ? new vkop::model::MoeExpertT(*moe_experts_) : nullptr); }
+  moe_slots.reserve(o.moe_slots.size());
+  for (const auto &moe_slots_ : o.moe_slots) { moe_slots.emplace_back((moe_slots_) ? new vkop::model::MoeSlotT(*moe_slots_) : nullptr); }
 }
 
 inline ModelT &ModelT::operator=(ModelT o) FLATBUFFERS_NOEXCEPT {
@@ -2093,6 +2608,11 @@ inline ModelT &ModelT::operator=(ModelT o) FLATBUFFERS_NOEXCEPT {
   std::swap(concurrent_levels, o.concurrent_levels);
   std::swap(shader_archive, o.shader_archive);
   std::swap(kernel_plans, o.kernel_plans);
+  std::swap(moe_top_k, o.moe_top_k);
+  std::swap(moe_num_experts, o.moe_num_experts);
+  std::swap(moe_router_outputs, o.moe_router_outputs);
+  std::swap(moe_experts, o.moe_experts);
+  std::swap(moe_slots, o.moe_slots);
   return *this;
 }
 
@@ -2122,6 +2642,11 @@ inline void Model::UnPackTo(ModelT *_o, const ::flatbuffers::resolver_function_t
   { auto _e = concurrent_levels(); if (_e) { _o->concurrent_levels.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { if(_o->concurrent_levels[_i]) { _e->Get(_i)->UnPackTo(_o->concurrent_levels[_i].get(), _resolver); } else { _o->concurrent_levels[_i] = std::unique_ptr<vkop::model::ConcurrentLevelT>(_e->Get(_i)->UnPack(_resolver)); } } } else { _o->concurrent_levels.resize(0); } }
   { auto _e = shader_archive(); if (_e) { _o->shader_archive.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->shader_archive.begin()); } }
   { auto _e = kernel_plans(); if (_e) { _o->kernel_plans.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { if(_o->kernel_plans[_i]) { _e->Get(_i)->UnPackTo(_o->kernel_plans[_i].get(), _resolver); } else { _o->kernel_plans[_i] = std::unique_ptr<vkop::model::KernelPlanT>(_e->Get(_i)->UnPack(_resolver)); } } } else { _o->kernel_plans.resize(0); } }
+  { auto _e = moe_top_k(); _o->moe_top_k = _e; }
+  { auto _e = moe_num_experts(); _o->moe_num_experts = _e; }
+  { auto _e = moe_router_outputs(); if (_e) { _o->moe_router_outputs.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->moe_router_outputs[_i] = _e->Get(_i)->str(); } } else { _o->moe_router_outputs.resize(0); } }
+  { auto _e = moe_experts(); if (_e) { _o->moe_experts.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { if(_o->moe_experts[_i]) { _e->Get(_i)->UnPackTo(_o->moe_experts[_i].get(), _resolver); } else { _o->moe_experts[_i] = std::unique_ptr<vkop::model::MoeExpertT>(_e->Get(_i)->UnPack(_resolver)); } } } else { _o->moe_experts.resize(0); } }
+  { auto _e = moe_slots(); if (_e) { _o->moe_slots.resize(_e->size()); for (::flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { if(_o->moe_slots[_i]) { _e->Get(_i)->UnPackTo(_o->moe_slots[_i].get(), _resolver); } else { _o->moe_slots[_i] = std::unique_ptr<vkop::model::MoeSlotT>(_e->Get(_i)->UnPack(_resolver)); } } } else { _o->moe_slots.resize(0); } }
 }
 
 inline ::flatbuffers::Offset<Model> CreateModel(::flatbuffers::FlatBufferBuilder &_fbb, const ModelT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
@@ -2149,6 +2674,11 @@ inline ::flatbuffers::Offset<Model> Model::Pack(::flatbuffers::FlatBufferBuilder
   auto _concurrent_levels = _o->concurrent_levels.size() ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::ConcurrentLevel>> (_o->concurrent_levels.size(), [](size_t i, _VectorArgs *__va) { return CreateConcurrentLevel(*__va->__fbb, __va->__o->concurrent_levels[i].get(), __va->__rehasher); }, &_va ) : 0;
   auto _shader_archive = _o->shader_archive.size() ? _fbb.CreateVector(_o->shader_archive) : 0;
   auto _kernel_plans = _o->kernel_plans.size() ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::KernelPlan>> (_o->kernel_plans.size(), [](size_t i, _VectorArgs *__va) { return CreateKernelPlan(*__va->__fbb, __va->__o->kernel_plans[i].get(), __va->__rehasher); }, &_va ) : 0;
+  auto _moe_top_k = _o->moe_top_k;
+  auto _moe_num_experts = _o->moe_num_experts;
+  auto _moe_router_outputs = _o->moe_router_outputs.size() ? _fbb.CreateVectorOfStrings(_o->moe_router_outputs) : 0;
+  auto _moe_experts = _o->moe_experts.size() ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::MoeExpert>> (_o->moe_experts.size(), [](size_t i, _VectorArgs *__va) { return CreateMoeExpert(*__va->__fbb, __va->__o->moe_experts[i].get(), __va->__rehasher); }, &_va ) : 0;
+  auto _moe_slots = _o->moe_slots.size() ? _fbb.CreateVector<::flatbuffers::Offset<vkop::model::MoeSlot>> (_o->moe_slots.size(), [](size_t i, _VectorArgs *__va) { return CreateMoeSlot(*__va->__fbb, __va->__o->moe_slots[i].get(), __va->__rehasher); }, &_va ) : 0;
   return vkop::model::CreateModel(
       _fbb,
       _magic,
@@ -2167,7 +2697,12 @@ inline ::flatbuffers::Offset<Model> Model::Pack(::flatbuffers::FlatBufferBuilder
       _unified_blob_offset,
       _concurrent_levels,
       _shader_archive,
-      _kernel_plans);
+      _kernel_plans,
+      _moe_top_k,
+      _moe_num_experts,
+      _moe_router_outputs,
+      _moe_experts,
+      _moe_slots);
 }
 
 inline const ::flatbuffers::TypeTable *AttrTypeTypeTable() {
@@ -2413,6 +2948,54 @@ inline const ::flatbuffers::TypeTable *KernelPlanTypeTable() {
   return &tt;
 }
 
+inline const ::flatbuffers::TypeTable *MoeExpertTypeTable() {
+  static const ::flatbuffers::TypeCode type_codes[] = {
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_STRING, 0, -1 },
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_STRING, 0, -1 },
+    { ::flatbuffers::ET_ULONG, 0, -1 },
+    { ::flatbuffers::ET_ULONG, 0, -1 },
+    { ::flatbuffers::ET_STRING, 0, -1 },
+    { ::flatbuffers::ET_UINT, 1, -1 }
+  };
+  static const char * const names[] = {
+    "layer",
+    "proj",
+    "expert_id",
+    "source",
+    "offset",
+    "size",
+    "dtype",
+    "dims"
+  };
+  static const ::flatbuffers::TypeTable tt = {
+    ::flatbuffers::ST_TABLE, 8, type_codes, nullptr, nullptr, nullptr, names
+  };
+  return &tt;
+}
+
+inline const ::flatbuffers::TypeTable *MoeSlotTypeTable() {
+  static const ::flatbuffers::TypeCode type_codes[] = {
+    { ::flatbuffers::ET_STRING, 0, -1 },
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_STRING, 0, -1 },
+    { ::flatbuffers::ET_INT, 0, -1 }
+  };
+  static const char * const names[] = {
+    "name",
+    "layer",
+    "slot",
+    "proj",
+    "expert_id"
+  };
+  static const ::flatbuffers::TypeTable tt = {
+    ::flatbuffers::ST_TABLE, 5, type_codes, nullptr, nullptr, nullptr, names
+  };
+  return &tt;
+}
+
 inline const ::flatbuffers::TypeTable *ModelTypeTable() {
   static const ::flatbuffers::TypeCode type_codes[] = {
     { ::flatbuffers::ET_UINT, 0, -1 },
@@ -2431,7 +3014,12 @@ inline const ::flatbuffers::TypeTable *ModelTypeTable() {
     { ::flatbuffers::ET_ULONG, 0, -1 },
     { ::flatbuffers::ET_SEQUENCE, 1, 5 },
     { ::flatbuffers::ET_UCHAR, 1, -1 },
-    { ::flatbuffers::ET_SEQUENCE, 1, 6 }
+    { ::flatbuffers::ET_SEQUENCE, 1, 6 },
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_INT, 0, -1 },
+    { ::flatbuffers::ET_STRING, 1, -1 },
+    { ::flatbuffers::ET_SEQUENCE, 1, 7 },
+    { ::flatbuffers::ET_SEQUENCE, 1, 8 }
   };
   static const ::flatbuffers::TypeFunction type_refs[] = {
     vkop::model::ShapeRefTypeTable,
@@ -2440,7 +3028,9 @@ inline const ::flatbuffers::TypeTable *ModelTypeTable() {
     vkop::model::UnifiedMetaTypeTable,
     vkop::model::RGBAConversionMetaTypeTable,
     vkop::model::ConcurrentLevelTypeTable,
-    vkop::model::KernelPlanTypeTable
+    vkop::model::KernelPlanTypeTable,
+    vkop::model::MoeExpertTypeTable,
+    vkop::model::MoeSlotTypeTable
   };
   static const char * const names[] = {
     "magic",
@@ -2459,10 +3049,15 @@ inline const ::flatbuffers::TypeTable *ModelTypeTable() {
     "unified_blob_offset",
     "concurrent_levels",
     "shader_archive",
-    "kernel_plans"
+    "kernel_plans",
+    "moe_top_k",
+    "moe_num_experts",
+    "moe_router_outputs",
+    "moe_experts",
+    "moe_slots"
   };
   static const ::flatbuffers::TypeTable tt = {
-    ::flatbuffers::ST_TABLE, 17, type_codes, type_refs, nullptr, nullptr, names
+    ::flatbuffers::ST_TABLE, 22, type_codes, type_refs, nullptr, nullptr, names
   };
   return &tt;
 }

@@ -738,6 +738,11 @@ class DAGBasedModel:
                 external = True
         except Exception:
             external = False
+        # A paged MoE model's slots are streamed by construction (that is how
+        # their provenance is checked, see moe_paging), so a small one -- the
+        # tiny test models -- still needs the trailer layout.
+        if getattr(self, "moe_decl", None) is not None:
+            external = True
 
         # A deferred weight has no bytes in this process to put in a FlatBuffer
         # vector, so the inline layout cannot carry one. The threshold that
@@ -1365,6 +1370,15 @@ class DAGBasedModel:
             builder.PrependUOffsetTRelative(off)
         concurrent_vec = builder.EndVector()
 
+        # --- MoE expert paging tables (checked against the final graph) ---
+        moe_tables = None
+        if getattr(self, "moe_decl", None) is not None:
+            try:
+                from . import moe_paging
+            except ImportError:  # flat-module layout
+                import moe_paging
+            moe_tables = moe_paging.write_tables(builder, self, file_path)
+
         # --- root Model table ---
         Model.Start(builder)
         Model.AddMagic(builder, 0x504F4B56)
@@ -1390,6 +1404,8 @@ class DAGBasedModel:
             Model.AddShaderArchive(builder, shader_archive_vec)
         if kernel_plans_vec:
             Model.AddKernelPlans(builder, kernel_plans_vec)
+        if moe_tables is not None:
+            moe_paging.add_to_model(builder, moe_tables)
         root = Model.End(builder)
         builder.Finish(root, file_identifier=b"VKOP")
 

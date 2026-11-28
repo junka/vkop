@@ -25,6 +25,7 @@ try:
     from . import exclusion
     from . import quant_payload
     from . import bf16_weights
+    from . import moe_paging
     from .fp16_graph import GraphFp16
     from .optimizer import (
         FusionOptimizer,
@@ -55,6 +56,7 @@ except ImportError:
     import exclusion
     import quant_payload
     import bf16_weights
+    import moe_paging
     from fp16_graph import GraphFp16
     from optimizer import (
         FusionOptimizer,
@@ -650,9 +652,23 @@ class ModelConverter:
                 print("[exclude] patterns not resolvable on the raw graph "
                       "(unnamed nodes?): weights not streamed",
                       file=sys.stderr)
+        # MoE expert paging (hf_builders/qwen2_moe.declare_paging): the
+        # declaration rides on model-level metadata, which survives
+        # optimize_model. Its slot weights must be streamed whatever their size
+        # -- see weight_stream.prepare(force_stream=) -- and are checked
+        # against the final graph when the binary is written (dag.py).
+        moe_decl = moe_paging.read_declaration(model)
+        force_stream = set()
+        if moe_decl is not None:
+            force_stream = {row[0] for row in moe_decl["slots"]}
+            print(f"[moe] paging declared: {moe_decl['layers']} layer(s) x "
+                  f"{moe_decl['num_experts']} expert(s), top_k "
+                  f"{moe_decl['top_k']}; {len(force_stream)} slot weight(s), "
+                  f"{len(moe_decl['experts'])} catalog row(s)")
         deferred_weights = weight_stream.prepare(
             model, base_dir, quant=quant, unify=unify, rgba=rgba,
-            group_size=group_size, keep_in_file=moe_slots, hold=held)
+            group_size=group_size, keep_in_file=moe_slots, hold=held,
+            force_stream=force_stream)
 
         # A float32 weight left in its file under a byte format is quantized on
         # the way into the trailer, so its scale has to exist in the graph: this
@@ -755,6 +771,8 @@ class ModelConverter:
         dag_model.onnx_opset = next(
             (o.version for o in model.opset_import if o.domain in ("", "ai.onnx")),
             None)
+        dag_model.moe_decl = moe_decl
+        dag_model.moe_decl_dir = base_dir
         dag_model.moe_keep_alive = set(moe_slots)
         dag_model.moe_slots = moe_slots
         dag_model.moe_sources = moe_sources

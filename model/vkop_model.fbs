@@ -208,6 +208,34 @@ table KernelPlan {
   variants: [string];
 }
 
+// One routed expert projection's bytes, wherever the checkpoint keeps them.
+// The catalog lists EVERY expert of every MoE layer; none of them is an
+// initializer. The runtime copies one into a MoeSlot's buffer when the router
+// picks it (core/MoeExpertPager.hpp).
+table MoeExpert {
+  layer: int;
+  proj: string;        // "gate_proj" | "up_proj" | "down_proj"
+  expert_id: int;
+  source: string;      // file, relative to the .vkopbin's directory
+  offset: ulong;       // absolute byte offset into `source`
+  size: ulong;         // payload bytes
+  dtype: string;       // element format at `source` ("bfloat16", "float16")
+  dims: [uint];        // stored shape, (out, in)
+}
+
+// A buffer the graph's expert MatMul reads, whose contents the runtime swaps.
+// The initializer `name` is an ordinary weight with a real payload (expert
+// `expert_id` at load time) laid out exactly as MoeExpert.dims -- the
+// converter refuses to write the row otherwise -- so paging is a straight
+// copy plus the 16-bit float conversion, never a re-layout.
+table MoeSlot {
+  name: string;        // the initializer
+  layer: int;
+  slot: int;           // 0..top_k-1: which top-k position reads it
+  proj: string;
+  expert_id: int;      // resident at load
+}
+
 table Model {
   magic: uint = 0x504F4B56;
   version: ubyte = 3;
@@ -243,6 +271,17 @@ table Model {
   // every file written before it existed, which is exactly the "no plan, use
   // the built-in OpType table" behaviour.
   kernel_plans: [KernelPlan];
+
+  // MoE expert paging (appended last, see shader_archive). Empty in a dense
+  // model. `moe_router_outputs[l]` is layer l's router TopK INDICES graph
+  // output (int32 [tokens, top_k]); slot s of layer l computes with the expert
+  // in column s. The InitializerEntry.moe_* fields are the earlier,
+  // abandoned design (zero-byte slot rows) and are not read for this.
+  moe_top_k: int;
+  moe_num_experts: int;
+  moe_router_outputs: [string];
+  moe_experts: [MoeExpert];
+  moe_slots: [MoeSlot];
 }
 
 root_type Model;

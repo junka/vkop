@@ -329,8 +329,92 @@ class Model(object):
         o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(36))
         return o == 0
 
+    # Model
+    def MoeTopK(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(38))
+        if o != 0:
+            return self._tab.Get(flatbuffers.number_types.Int32Flags, o + self._tab.Pos)
+        return 0
+
+    # Model
+    def MoeNumExperts(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(40))
+        if o != 0:
+            return self._tab.Get(flatbuffers.number_types.Int32Flags, o + self._tab.Pos)
+        return 0
+
+    # Model
+    def MoeRouterOutputs(self, j):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(42))
+        if o != 0:
+            a = self._tab.Vector(o)
+            return self._tab.String(a + flatbuffers.number_types.UOffsetTFlags.py_type(j * 4))
+        return ""
+
+    # Model
+    def MoeRouterOutputsLength(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(42))
+        if o != 0:
+            return self._tab.VectorLen(o)
+        return 0
+
+    # Model
+    def MoeRouterOutputsIsNone(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(42))
+        return o == 0
+
+    # Model
+    def MoeExperts(self, j):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(44))
+        if o != 0:
+            x = self._tab.Vector(o)
+            x += flatbuffers.number_types.UOffsetTFlags.py_type(j) * 4
+            x = self._tab.Indirect(x)
+            from vkop.model.MoeExpert import MoeExpert
+            obj = MoeExpert()
+            obj.Init(self._tab.Bytes, x)
+            return obj
+        return None
+
+    # Model
+    def MoeExpertsLength(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(44))
+        if o != 0:
+            return self._tab.VectorLen(o)
+        return 0
+
+    # Model
+    def MoeExpertsIsNone(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(44))
+        return o == 0
+
+    # Model
+    def MoeSlots(self, j):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(46))
+        if o != 0:
+            x = self._tab.Vector(o)
+            x += flatbuffers.number_types.UOffsetTFlags.py_type(j) * 4
+            x = self._tab.Indirect(x)
+            from vkop.model.MoeSlot import MoeSlot
+            obj = MoeSlot()
+            obj.Init(self._tab.Bytes, x)
+            return obj
+        return None
+
+    # Model
+    def MoeSlotsLength(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(46))
+        if o != 0:
+            return self._tab.VectorLen(o)
+        return 0
+
+    # Model
+    def MoeSlotsIsNone(self):
+        o = flatbuffers.number_types.UOffsetTFlags.py_type(self._tab.Offset(46))
+        return o == 0
+
 def ModelStart(builder):
-    builder.StartObject(17)
+    builder.StartObject(22)
 
 def Start(builder):
     ModelStart(builder)
@@ -496,6 +580,54 @@ def ModelStartKernelPlansVector(builder, numElems):
 
 def StartKernelPlansVector(builder, numElems):
     return ModelStartKernelPlansVector(builder, numElems)
+
+def ModelAddMoeTopK(builder, moeTopK):
+    builder.PrependInt32Slot(17, moeTopK, 0)
+
+def AddMoeTopK(builder, moeTopK):
+    ModelAddMoeTopK(builder, moeTopK)
+
+def ModelAddMoeNumExperts(builder, moeNumExperts):
+    builder.PrependInt32Slot(18, moeNumExperts, 0)
+
+def AddMoeNumExperts(builder, moeNumExperts):
+    ModelAddMoeNumExperts(builder, moeNumExperts)
+
+def ModelAddMoeRouterOutputs(builder, moeRouterOutputs):
+    builder.PrependUOffsetTRelativeSlot(19, flatbuffers.number_types.UOffsetTFlags.py_type(moeRouterOutputs), 0)
+
+def AddMoeRouterOutputs(builder, moeRouterOutputs):
+    ModelAddMoeRouterOutputs(builder, moeRouterOutputs)
+
+def ModelStartMoeRouterOutputsVector(builder, numElems):
+    return builder.StartVector(4, numElems, 4)
+
+def StartMoeRouterOutputsVector(builder, numElems):
+    return ModelStartMoeRouterOutputsVector(builder, numElems)
+
+def ModelAddMoeExperts(builder, moeExperts):
+    builder.PrependUOffsetTRelativeSlot(20, flatbuffers.number_types.UOffsetTFlags.py_type(moeExperts), 0)
+
+def AddMoeExperts(builder, moeExperts):
+    ModelAddMoeExperts(builder, moeExperts)
+
+def ModelStartMoeExpertsVector(builder, numElems):
+    return builder.StartVector(4, numElems, 4)
+
+def StartMoeExpertsVector(builder, numElems):
+    return ModelStartMoeExpertsVector(builder, numElems)
+
+def ModelAddMoeSlots(builder, moeSlots):
+    builder.PrependUOffsetTRelativeSlot(21, flatbuffers.number_types.UOffsetTFlags.py_type(moeSlots), 0)
+
+def AddMoeSlots(builder, moeSlots):
+    ModelAddMoeSlots(builder, moeSlots)
+
+def ModelStartMoeSlotsVector(builder, numElems):
+    return builder.StartVector(4, numElems, 4)
+
+def StartMoeSlotsVector(builder, numElems):
+    return ModelStartMoeSlotsVector(builder, numElems)
 
 def ModelEnd(builder):
     return builder.EndObject()

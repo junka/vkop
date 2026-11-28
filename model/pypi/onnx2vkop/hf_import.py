@@ -117,6 +117,11 @@ class GraphSpec:
     post_splice: Optional[Callable] = None
     # Free-form facts the caller prints (layers, heads, ...).
     summary: Dict[str, object] = dataclasses.field(default_factory=dict)
+    # Directory of the graph-only ONNX being written, set by
+    # export_graph_onnx before post_splice runs: a builder that records file
+    # references of its own (the MoE expert catalog) spells them relative to
+    # it, the same way splice_to_shards spells an initializer's location.
+    onnx_dir: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +515,7 @@ def export_graph_onnx(ckpt_dir: str, onnx_path: str, *,
           f"computed constant(s)", flush=True)
 
     if spec.post_splice is not None:
+        spec.onnx_dir = onnx_dir
         spec.post_splice(proto)
     # Last: the dims recovered here may sit behind outputs post_splice
     # declared (see stream_export.resolve_shape_dims).
