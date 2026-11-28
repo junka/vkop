@@ -1852,7 +1852,8 @@ template <typename T> class Tensor : public ITensor {
             !host_authoritative_ &&
             (std::is_same<T, float>::value ||
              std::is_same<T, uint16_t>::value)) {
-            vkobj_ = pool->acquire(vd, aligned, flags, props);
+            vkobj_ = pool->acquire(vd, aligned, flags, props,
+                                   static_cast<const ITensor *>(this));
         } else {
             vkobj_ = std::make_shared<VulkanBuffer>(vd, aligned, flags, props);
         }

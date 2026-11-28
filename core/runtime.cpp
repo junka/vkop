@@ -2698,6 +2698,11 @@ size_t Runtime::live_level_prefix(const std::vector<std::vector<size_t>> &levels
 //      side effect beyond its output bytes, so it is never skipped. This is the
 //      same predicate segment replay uses, and it is what keeps in-place KV
 //      writes and host-readback shape chains running.
+static bool st2_env_is_2() {
+    const char *e = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
+    return e && e[0] == '2';
+}
+
 void Runtime::apply_alap_levels() {
     alap_applied_ = true;
     if (const char *e = std::getenv("VKOP_REUSE_ALAP")) {
@@ -2903,6 +2908,43 @@ double Runtime::Run() {
     }
     ActivationBufferPool::Scope reuse_scope(
         activation_reuse ? activation_buffer_pool_.get() : nullptr);
+    if (activation_reuse) {
+        activation_buffer_pool_->set_device(m_cmdpool_->getVulkanDevice());
+        {
+            // Graph inputs/outputs stay out of the plan: an output is read by
+            // the host after the round, and a view of it would keep the
+            // arena alive into the next plan's allocation.
+            std::unordered_set<const ITensor *> io;
+            for (const auto &e : inputs_) io.insert(e.second.get());
+            for (const auto &e : outputs_) io.insert(e.second.get());
+            for (const auto &e : real_outputs_) io.insert(e.second.get());
+            std::unordered_map<const void *, int> ids;
+            for (size_t ni = 0; ni < node_output_tensors_.size(); ++ni)
+                for (size_t k = 0; k < node_output_tensors_[ni].size(); ++k) {
+                    const ITensor *t = node_output_tensors_[ni][k].get();
+                    if (t && !io.count(t))
+                        ids.emplace(t, static_cast<int>(ni * 16 + k));
+                }
+            activation_buffer_pool_->set_ids(std::move(ids));
+        }
+        // A recorded plan is reused across processes when VKOP_REUSE_PLAN_DIR
+        // names a directory: keyed by the graph size and the input shapes,
+        // and checked acquire by acquire anyway (a mismatch drops it).
+        if (const char *dir = std::getenv("VKOP_REUSE_PLAN_DIR")) {
+            std::string sig = std::to_string(node_ops_.size());
+            std::vector<std::string> names;
+            for (const auto &in : inputs_) names.push_back(in.first);
+            std::sort(names.begin(), names.end());
+            for (const auto &nm : names) {
+                sig += "|" + nm;
+                for (int d : inputs_.at(nm)->getShape()) sig += "," + std::to_string(d);
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%016zx", std::hash<std::string>()(sig));
+            activation_buffer_pool_->set_plan_path(std::string(dir) + "/reuse_plan_" +
+                                                   buf + ".txt");
+        }
+    }
     // Ops build some pipelines lazily on the first dispatch of a shape (the
     // decode-shape re-create after a prefill, Matmul's coop/pack variants), so
     // that compilation has to stay separable from the load-phase one.
@@ -4686,6 +4728,13 @@ double Runtime::Run() {
             // parent's VkBuffer; dropping the view object frees nothing.
             const VulkanBuffer *root =
                 buffer->is_view_range() ? buffer->parent().get() : buffer.get();
+            // A planned arena slot: the arena stays, the tensor lets go of
+            // its view so it acquires (in the same order) next round.
+            if (pool->is_arena(root)) {
+                buffer.reset();
+                tensor->retire_activation_buffer();
+                continue;
+            }
             // Memory the pool did not allocate (host import, a buffer from
             // before reuse was enabled) stays with its tensor.
             if (!pool->owns(root)) continue;
@@ -4721,6 +4770,7 @@ double Runtime::Run() {
     for (size_t level_idx = 0; level_idx < n_levels;
          level_idx++) {
         graph_cur_level = level_idx;
+        if (activation_reuse) activation_buffer_pool_->set_level(level_idx);
         // --- weight-paging seam ---
         //
         // Runs BEFORE this level records anything, so a pager can move the
@@ -5758,9 +5808,50 @@ double Runtime::Run() {
     if (activation_reuse) {
         // The round's final wait above has drained every recorded command.
         reuse_keep_alive.clear();
+        // Every intermediate whose bytes live in a planned arena lets go of
+        // its view now (a zero-copy Slice of a planned tensor is not retired
+        // by its level): the values are recomputed next round, and a view
+        // left over would keep the arena alive into the next plan's
+        // allocation. Graph inputs/outputs are not planned.
+        {
+            std::unordered_set<const ITensor *> io;
+            for (const auto &e : inputs_) io.insert(e.second.get());
+            for (const auto &e : outputs_) io.insert(e.second.get());
+            for (const auto &e : real_outputs_) io.insert(e.second.get());
+            for (auto &outs : node_output_tensors_)
+                for (auto &t : outs) {
+                    if (!t || io.count(t.get())) continue;
+                    auto b = std::dynamic_pointer_cast<VulkanBuffer>(t->gpu_buffer());
+                    if (!b || !b->is_view_range()) continue;
+                    const VulkanBuffer *r = b.get();
+                    while (r->is_view_range()) r = r->parent().get();
+                    if (!activation_buffer_pool_->is_arena(r)) continue;
+                    b.reset();
+                    t->retire_activation_buffer();
+                }
+        }
         activation_buffer_pool_->finish_round();
         if (std::getenv("VKOP_ACTIVATION_REUSE_STATS"))
             activation_buffer_pool_->report();
+        if (st2_env_is_2()) {
+            for (size_t ni = 0; ni < node_output_tensors_.size(); ++ni)
+                for (const auto &t : node_output_tensors_[ni]) {
+                    if (!t) continue;
+                    auto b = std::dynamic_pointer_cast<VulkanBuffer>(t->gpu_buffer());
+                    if (!b || !b->is_view_range()) continue;
+                    const VulkanBuffer *r = b.get();
+                    while (r->is_view_range()) r = r->parent().get();
+                    if (activation_buffer_pool_->is_arena(r))
+                        std::fprintf(stderr,
+                                     "[activation-reuse] arena view held after round: %s "
+                                     "(shape_ssbo %d host_auth %d host_copy %d keep %d)\n",
+                                     node_ops_[ni]->get_name().c_str(),
+                                     (int)t->has_shape_ssbo(),
+                                     (int)t->get_host_authoritative(),
+                                     (int)t->get_host_copy_valid(),
+                                     (int)t->get_prealloc_keep());
+                }
+        }
         // STATS=2: node outputs whose memory the pool does not own, by why.
         const char *st = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
         if (st && st[0] == '2') {

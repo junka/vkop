@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <functional>
+#include <string>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -59,6 +60,86 @@ class ActivationBufferPool {
 
     std::shared_ptr<VulkanBuffer> acquire(
         std::shared_ptr<VulkanDevice> &dev, size_t bytes,
+        VkBufferUsageFlags flags, VkMemoryPropertyFlags properties,
+        const void *owner = nullptr) {
+        // Stable id of the requesting tensor (node output), -1 if unknown.
+        int id = -1;
+        if (owner) {
+            auto it = ids_.find(owner);
+            if (it != ids_.end()) id = it->second;
+        }
+        bool grow = false;
+        if (planned_ && id >= 0) {
+            auto it = plan_by_id_.find(id);
+            if (it == plan_by_id_.end()) {
+                grow = true;  // never recorded: pool now, add to the plan
+            } else {
+                size_t &cur = cursor_[id];
+                if (cur < it->second.size()) {
+                    const Slot &sl = plan_[it->second[cur]];
+                    if (sl.bytes == bytes && sl.flags == flags &&
+                        sl.properties == properties &&
+                        sl.device == dev.get()) {
+                        ++cur;
+                        ++plan_hits_;
+                        return std::make_shared<VulkanBuffer>(
+                            arenas_[sl.arena].buffer, sl.offset, bytes);
+                    }
+                }
+                ++plan_misses_;  // a planned tensor changed: re-record
+            }
+        }
+        auto buf = acquire_pooled(dev, bytes, flags, properties);
+        if (grow) grew_ = true;
+        if ((recording_ || grow) && id >= 0) {
+            Entry &e = *entries_.at(buf->is_view_range() ? buf->parent().get()
+                                                          : buf.get());
+            e.rec = static_cast<int>(recs_.size());
+            recs_.push_back({bytes, flags, properties, level_,
+                             static_cast<size_t>(-1), id});
+        }
+        return buf;
+    }
+    // Runtime: tensor -> stable id (node index * 16 + output index).
+    void set_ids(std::unordered_map<const void *, int> ids) { ids_ = std::move(ids); }
+
+    // Runtime: the level now being recorded (lifetimes for the plan).
+    void set_level(size_t level) { level_ = level; }
+    // Runtime: the device arenas are created on, and where a plan is kept
+    // between processes (empty: plan in-process only, from round 1 on).
+    void set_device(const std::shared_ptr<VulkanDevice> &dev) { plan_dev_ = dev; }
+    void set_plan_path(const std::string &path) {
+        if (path == plan_path_) return;
+        plan_path_ = path;
+        if (!plan_enabled() || path.empty()) return;
+        // A plan saved for this input signature replaces the current one
+        // (e.g. a sampler's first step has fewer distinct timesteps, so its
+        // tensors differ from the later steps').
+        FILE *f = std::fopen(path.c_str(), "r");
+        if (!f) return;
+        std::vector<Rec> recs;
+        unsigned long long b = 0, fl = 0, pr = 0, lo = 0, hi = 0;
+        int id = 0;
+        while (std::fscanf(f, "%llu %llx %llx %llu %llu %d", &b, &fl, &pr, &lo,
+                           &hi, &id) == 6)
+            recs.push_back({size_t(b), VkBufferUsageFlags(fl),
+                            VkMemoryPropertyFlags(pr), size_t(lo), size_t(hi), id});
+        std::fclose(f);
+        if (recs.empty()) return;
+        if (planned_) drop_plan(/*keep_arenas=*/true);
+        recs_ = std::move(recs);
+        recording_ = false;
+        build_plan(/*save=*/false);
+    }
+    bool is_arena(const VulkanBuffer *b) const {
+        for (const auto &a : arenas_)
+            if (a.buffer.get() == b) return true;
+        return false;
+    }
+
+  private:
+    std::shared_ptr<VulkanBuffer> acquire_pooled(
+        std::shared_ptr<VulkanDevice> &dev, size_t bytes,
         VkBufferUsageFlags flags, VkMemoryPropertyFlags properties) {
         const Key key{dev.get(), bytes, flags, properties};
         auto list = free_.find(key);
@@ -108,6 +189,7 @@ class ActivationBufferPool {
         return buffer;
     }
 
+  public:
     bool owns(const VulkanBuffer *buffer) const {
         return buffer && entries_.count(buffer) != 0;
     }
@@ -196,6 +278,9 @@ class ActivationBufferPool {
     // destroy the ones that stayed free for kTrimRounds rounds (shapes that
     // stopped occurring) so the cache cannot grow without bound.
     void finish_round() {
+        // still held at round end: lives to the last level
+        for (auto &r : recs_)
+            if (r.free_level == static_cast<size_t>(-1)) r.free_level = level_ + 1;
         mark_device_idle();
         for (Entry *entry : held_) entry->held = false;
         held_.clear();
@@ -219,6 +304,24 @@ class ActivationBufferPool {
             }
             ++it;
         }
+        level_ = 0;
+        cursor_.clear();
+        if (recording_) {
+            recording_ = false;
+            build_plan(/*save=*/true);
+        } else if (planned_ && plan_misses_ > 0) {
+            // a planned tensor changed size: plan again from a pooled round
+            drop_plan(/*keep_arenas=*/false);
+            recording_ = true;
+            recs_.clear();
+        } else if (planned_ && grew_) {
+            build_plan(/*save=*/true);  // fold the new tensors in
+        } else if (!planned_ && plan_enabled()) {
+            recording_ = true;  // record the next round
+            recs_.clear();
+        }
+        grew_ = false;
+        plan_misses_ = 0;
     }
 
     size_t available_count() const {
@@ -249,9 +352,16 @@ class ActivationBufferPool {
                      scratch_hits_, scratch_bytes / 1048576.0);
         std::fprintf(stderr,
                      "[activation-reuse] best-fit hits=%zu, live peak %.2f MiB "
-                     "(requested bytes in use at once) vs owned %.2f MiB\n",
+                     "(requested bytes in use at once) vs owned %.2f MiB; "
+                     "plan %s hits=%zu misses=%zu drops=%zu arenas %.2f MiB\n",
                      fit_hits_, in_use_peak_ / 1048576.0,
-                     owned_bytes / 1048576.0);
+                     owned_bytes / 1048576.0, planned_ ? "on" : "off",
+                     plan_hits_, plan_misses_, plan_drops_,
+                     plan_bytes_ / 1048576.0);
+        for (size_t i = 0; i < arenas_.size(); ++i)
+            std::fprintf(stderr, "[activation-reuse]   arena %zu: %.2f MiB, %ld view(s) outstanding\n",
+                         i, arenas_[i].bytes / 1048576.0,
+                         static_cast<long>(arenas_[i].buffer.use_count()) - 1);
         // VKOP_ACTIVATION_REUSE_STATS=2: owned buffers by size (exact-size
         // keying means each size's own concurrent maximum is what stays).
         const char *lv = std::getenv("VKOP_ACTIVATION_REUSE_STATS");
@@ -304,6 +414,8 @@ class ActivationBufferPool {
         uint32_t idle_rounds = 0;
         // bytes the current holder asked for (<= key.bytes under best fit)
         size_t in_use_bytes = 0;
+        // index into recs_ of the acquire this entry currently serves
+        int rec = -1;
     };
     struct Scratch {
         std::shared_ptr<VulkanBuffer> buffer;
@@ -311,6 +423,181 @@ class ActivationBufferPool {
         bool busy;
     };
 
+    struct Rec {
+        size_t bytes;
+        VkBufferUsageFlags flags;
+        VkMemoryPropertyFlags properties;
+        size_t first_level;
+        size_t free_level;  // freed at the END of this level (exclusive after)
+        int id;             // requesting tensor's stable id
+    };
+    struct Slot {
+        const VulkanDevice *device;
+        size_t bytes;
+        VkBufferUsageFlags flags;
+        VkMemoryPropertyFlags properties;
+        size_t arena;
+        VkDeviceSize offset;
+    };
+    struct Arena {
+        std::shared_ptr<VulkanBuffer> buffer;
+        size_t bytes;
+        VkBufferUsageFlags flags = 0;
+        VkMemoryPropertyFlags props = 0;
+    };
+    static bool plan_enabled() {
+        static const bool on = [] {
+            const char *e = std::getenv("VKOP_REUSE_PLAN");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+    // Drop the plan but keep the arenas: the next build_plan reuses them
+    // when they fit (see there), and frees them otherwise.
+    void drop_plan(bool keep_arenas) {
+        planned_ = false;
+        plan_.clear();
+        plan_by_id_.clear();
+        if (!keep_arenas) arenas_.clear();
+        ++plan_drops_;
+    }
+    // Offline placement of the recorded round (greedy by size): each
+    // acquire gets an offset in an arena of its usage/memory class such that
+    // no two acquires whose level intervals overlap share bytes. A buffer
+    // freed at level f is free from level f+1 on -- the same rule (and the
+    // same level barrier) the pool relies on.
+    void build_plan(bool save) {
+        if (recs_.empty() || !plan_dev_) return;
+        const VulkanDevice *dv = plan_dev_.get();
+        constexpr VkDeviceSize kAlign = 256;
+        constexpr VkDeviceSize kArenaCap = VkDeviceSize(2) << 30;
+        struct Placed { size_t lo, hi; VkDeviceSize off, end; };
+        std::vector<size_t> order(recs_.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return recs_[a].bytes != recs_[b].bytes ? recs_[a].bytes > recs_[b].bytes
+                                                    : a < b;
+        });
+        struct Class {
+            const VulkanDevice *device; VkBufferUsageFlags flags;
+            VkMemoryPropertyFlags props; std::vector<std::vector<Placed>> arenas;
+            std::vector<VkDeviceSize> sizes; std::vector<size_t> global;
+        };
+        std::vector<Class> classes;
+        std::vector<Slot> plan(recs_.size());
+        for (size_t idx : order) {
+            const Rec &r = recs_[idx];
+            Class *c = nullptr;
+            for (auto &k : classes)
+                if (k.flags == r.flags && k.props == r.properties) c = &k;
+            if (!c) {
+                classes.push_back({dv, r.flags, r.properties, {}, {}, {}});
+                c = &classes.back();
+            }
+            const VkDeviceSize need = (r.bytes + kAlign - 1) / kAlign * kAlign;
+            size_t ai = 0;
+            VkDeviceSize off = 0;
+            for (;; ++ai) {
+                if (ai == c->arenas.size()) {
+                    c->arenas.emplace_back();
+                    c->sizes.push_back(0);
+                }
+                // lowest gap among live-overlapping placements
+                std::vector<std::pair<VkDeviceSize, VkDeviceSize>> busy;
+                for (const auto &p : c->arenas[ai])
+                    if (p.lo <= r.free_level && r.first_level <= p.hi)
+                        busy.emplace_back(p.off, p.end);
+                std::sort(busy.begin(), busy.end());
+                off = 0;
+                for (const auto &b : busy) {
+                    if (off + need <= b.first) break;
+                    off = std::max(off, b.second);
+                }
+                if (off + need <= kArenaCap || c->arenas[ai].empty()) break;
+            }
+            c->arenas[ai].push_back({r.first_level, r.free_level, off, off + need});
+            c->sizes[ai] = std::max(c->sizes[ai], off + need);
+            plan[idx] = {dv, r.bytes, r.flags, r.properties, 0, off};
+            plan[idx].arena = ai;  // class-local for now
+            c->global.resize(c->arenas.size());
+        }
+        // release the pool's idle buffers (and the old arenas) BEFORE the new
+        // arenas exist, so the two never coexist at the peak
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (it->second->free && it->second->buffer.use_count() == 1) {
+                auto &list = free_[it->second->key];
+                list.erase(std::remove(list.begin(), list.end(), it->second.get()),
+                           list.end());
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // materialize arenas, one VkBuffer each, sizes rounded up to 64 MiB
+        // so the next plan (another input signature, a grown plan) usually
+        // fits the arena it replaces and reuses its memory instead of
+        // allocating a second one: a stale binding may still reference the
+        // old arena, which would otherwise double the arena footprint.
+        constexpr VkDeviceSize kGran = VkDeviceSize(64) << 20;
+        std::vector<Arena> old = std::move(arenas_);
+        arenas_.clear();
+        std::vector<bool> taken(old.size(), false);
+        std::vector<Arena> arenas;
+        for (auto &c : classes) {
+            for (size_t ai = 0; ai < c.arenas.size(); ++ai) {
+                c.global[ai] = arenas.size();
+                const VkDeviceSize want = (c.sizes[ai] + kGran - 1) / kGran * kGran;
+                int reuse = -1;
+                for (size_t oi = 0; oi < old.size(); ++oi)
+                    if (!taken[oi] && old[oi].flags == c.flags &&
+                        old[oi].props == c.props && old[oi].bytes >= c.sizes[ai] &&
+                        (reuse < 0 || old[oi].bytes < old[reuse].bytes))
+                        reuse = static_cast<int>(oi);
+                if (reuse >= 0) {
+                    taken[reuse] = true;
+                    arenas.push_back(old[reuse]);
+                } else {
+                    arenas.push_back({std::make_shared<VulkanBuffer>(
+                                          plan_dev_, want, c.flags, c.props),
+                                      static_cast<size_t>(want), c.flags, c.props});
+                }
+            }
+        }
+        old.clear();
+        for (size_t i = 0; i < plan.size(); ++i) {
+            for (auto &c : classes)
+                if (c.flags == plan[i].flags && c.props == plan[i].properties) {
+                    plan[i].arena = c.global[plan[i].arena];
+                    break;
+                }
+        }
+        plan_ = std::move(plan);
+        arenas_ = std::move(arenas);
+        planned_ = true;
+        plan_by_id_.clear();
+        for (size_t i = 0; i < recs_.size(); ++i)
+            plan_by_id_[recs_[i].id].push_back(i);
+        if (save && !plan_path_.empty()) {
+            if (FILE *f = std::fopen(plan_path_.c_str(), "w")) {
+                for (const auto &r : recs_)
+                    std::fprintf(f, "%zu %llx %llx %zu %zu %d\n", r.bytes,
+                                 (unsigned long long)r.flags,
+                                 (unsigned long long)r.properties,
+                                 r.first_level, r.free_level, r.id);
+                std::fclose(f);
+            }
+        }
+        size_t total = 0;
+        for (const auto &a : arenas_) total += a.bytes;
+        plan_bytes_ = total;
+        if (std::getenv("VKOP_ACTIVATION_REUSE_STATS"))
+            std::fprintf(stderr,
+                         "[activation-reuse] plan: %zu acquires -> %zu arena(s), "
+                         "%.2f MiB\n",
+                         plan_.size(), arenas_.size(), total / 1048576.0);
+    }
+
+  private:
     static bool best_fit_enabled() {
         static const bool on = [] {
             const char *e = std::getenv("VKOP_REUSE_BESTFIT");
@@ -345,6 +632,10 @@ class ActivationBufferPool {
         if (entry.buffer.use_count() != 1) return false;
         note_in_use(-static_cast<int64_t>(entry.in_use_bytes));
         entry.in_use_bytes = 0;
+        if (entry.rec >= 0) {
+            recs_[entry.rec].free_level = level_;
+            entry.rec = -1;
+        }
         entry.free = true;
         entry.pending = pending;
         entry.idle_rounds = 0;
@@ -367,6 +658,20 @@ class ActivationBufferPool {
     std::function<void()> host_sync_;
     size_t allocations_ = 0, hits_ = 0, freed_ = 0, trimmed_ = 0;
     size_t fit_hits_ = 0;
+    // offline plan (see build_plan)
+    // record the first round unless VKOP_REUSE_PLAN=0
+    bool recording_ = plan_enabled(), planned_ = false;
+    size_t level_ = 0, plan_hits_ = 0, plan_drops_ = 0, plan_bytes_ = 0,
+           plan_misses_ = 0;
+    bool grew_ = false;
+    std::unordered_map<const void *, int> ids_;
+    std::unordered_map<int, std::vector<size_t>> plan_by_id_;
+    std::unordered_map<int, size_t> cursor_;
+    std::vector<Rec> recs_;
+    std::vector<Slot> plan_;
+    std::vector<Arena> arenas_;
+    std::shared_ptr<VulkanDevice> plan_dev_;
+    std::string plan_path_;
     int64_t in_use_ = 0, in_use_peak_ = 0;
     size_t host_syncs_ = 0;
     size_t scratch_allocations_ = 0, scratch_hits_ = 0;
