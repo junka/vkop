@@ -175,12 +175,30 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_matmul_lowbit_coop16_kq3", "buffer_matmul_lowbit_coop16_kq3_bf16",
         "buffer_matmul_lowbit_coop8_kq4", "buffer_matmul_lowbit_coop8_kq4_bf16",
         "buffer_matmul_lowbit_coop16_kq4", "buffer_matmul_lowbit_coop16_kq4_bf16",
+        # ... their split-K builds (_ks: 64 x 64, _m32: 32 x 64 tile for
+        # <= 32 rows; the unsuffixed keys keep the original push constants).
+        "buffer_matmul_lowbit_coop8_kq2_ks", "buffer_matmul_lowbit_coop8_kq2_bf16_ks",
+        "buffer_matmul_lowbit_coop16_kq2_ks", "buffer_matmul_lowbit_coop16_kq2_bf16_ks",
+        "buffer_matmul_lowbit_coop8_kq3_ks", "buffer_matmul_lowbit_coop8_kq3_bf16_ks",
+        "buffer_matmul_lowbit_coop16_kq3_ks", "buffer_matmul_lowbit_coop16_kq3_bf16_ks",
+        "buffer_matmul_lowbit_coop8_kq4_ks", "buffer_matmul_lowbit_coop8_kq4_bf16_ks",
+        "buffer_matmul_lowbit_coop16_kq4_ks", "buffer_matmul_lowbit_coop16_kq4_bf16_ks",
+        "buffer_matmul_lowbit_coop8_kq2_m32", "buffer_matmul_lowbit_coop8_kq2_bf16_m32",
+        "buffer_matmul_lowbit_coop16_kq2_m32", "buffer_matmul_lowbit_coop16_kq2_bf16_m32",
+        "buffer_matmul_lowbit_coop8_kq3_m32", "buffer_matmul_lowbit_coop8_kq3_bf16_m32",
+        "buffer_matmul_lowbit_coop16_kq3_m32", "buffer_matmul_lowbit_coop16_kq3_bf16_m32",
+        "buffer_matmul_lowbit_coop8_kq4_m32", "buffer_matmul_lowbit_coop8_kq4_bf16_m32",
+        "buffer_matmul_lowbit_coop16_kq4_m32", "buffer_matmul_lowbit_coop16_kq4_bf16_m32",
         # Their portable SIMT tiled GEMM (matmul_lowbit_tile.comp): a 64x64
         # tile and a 32x64 two-K-slice tile per code width
         # (MatMulBuffer::try_lowbit_tiled, any device).
         "buffer_matmul_lowbit_tile_kq2", "buffer_matmul_lowbit_tile_kq2_m32s",
         "buffer_matmul_lowbit_tile_kq3", "buffer_matmul_lowbit_tile_kq3_m32s",
         "buffer_matmul_lowbit_tile_kq4", "buffer_matmul_lowbit_tile_kq4_m32s",
+        # ... and their split-K builds (_ks).
+        "buffer_matmul_lowbit_tile_kq2_ks", "buffer_matmul_lowbit_tile_kq2_m32s_ks",
+        "buffer_matmul_lowbit_tile_kq3_ks", "buffer_matmul_lowbit_tile_kq3_m32s_ks",
+        "buffer_matmul_lowbit_tile_kq4_ks", "buffer_matmul_lowbit_tile_kq4_m32s_ks",
         "buffer_matmul_coop16",
         # Larger 16x16x16 workgroups of the same coop16 source (-DACC_M/-DACC_N):
         # 64x64 and 64x128 output footprints. Which one a MatMul dispatches is a

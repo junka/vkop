@@ -53,7 +53,32 @@
 // atomicMax); only a workgroup that saw one reruns the K loop as pass 1. B
 // is the fp16 dequantized weight and needs no scale.
 //
-// Grid: x = ceil(N / BN), y = ceil(rows / BM).
+// Grid: x = ceil(N / BN), y = ceil(rows / BM), z = 1 (pc.mode 0).
+//
+// SPLIT-K (pc.mode 1 / 2), for row counts that leave the grid short of
+// workgroups (rows <= BM on an N = 2560 projection is ceil(2560 / 64) = 40
+// workgroups, one per core on a 40-core GPU):
+//   mode 1: grid z = S slices; slice z runs K steps [z kspan, (z + 1) kspan)
+//           (the host makes every slice non-empty) and its epilogue stores
+//           the raw fp32 tile (bf16 row scale already undone) to the scratch
+//           bound at binding 0, laid out [S][rows][N];
+//   mode 2: the reduce, a separate dispatch of THIS pipeline (no coopmat
+//           op runs in it): binding 0 = C, binding 1 = the scratch; one
+//           thread per (row, 8-column octet) sums the S partials in slice
+//           order and runs the same store as mode 0 (swiglu, fp16 / bf16).
+//           Grid x = ceil(N / 8 / NT), y = rows.
+// Two dispatches rather than an in-kernel last-arriver reduce: that needs a
+// device-scope release / acquire between workgroups of one dispatch plus an
+// atomic ticket reset per launch, which the SPIR-V -> MSL path does not
+// promise (MatMulBuffer's tiled split-K saw a cross-workgroup barrier()
+// scheme go 1-in-8 wrong on MoltenVK), and a fixed slice order keeps the
+// sum deterministic. The reduce reads S * rows * N * 4 bytes (2.6 MB at
+// S 4, 64 rows, N 2560: a few microseconds of bandwidth).
+// -DPC_V1 builds the original 24-byte push-constant block (mode fixed at 0)
+// for the engine's unsuffixed keys; the split-capable builds are separate
+// keys (_ks for 64 x 64, _m32 for the 32 x 64 tile, SG_M = 1), so a host
+// and a shader archive from either side of this change cannot disagree
+// about the block: a missing key falls back to the direct dispatch.
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_memory_scope_semantics : enable
@@ -91,6 +116,7 @@ layout(local_size_x = NT, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) writeonly buffer Out4 { uvec4 o4[]; };
 layout(set = 0, binding = 0) writeonly buffer Out2 { uvec2 o2[]; };
 layout(set = 0, binding = 1) readonly buffer Act { uvec4 a4[]; };
+layout(set = 0, binding = 1) readonly buffer Part { vec4 p4[]; }; // mode 2
 layout(set = 0, binding = 2) readonly buffer Wts { uint w[]; };
 layout(set = 0, binding = 3) readonly buffer Scl { uint sm[]; };
 
@@ -101,7 +127,21 @@ layout(push_constant) uniform PC {
     int group;  // K values per (scale, zero) pair; a multiple of 32
     int act;    // A and C element format: 1 fp16, 2 bf16 (fp32 not taken)
     int swiglu; // 1: N columns are octets g0..g3 u0..u3; write silu(g) * u
+#ifndef PC_V1
+    int mode;   // 0 direct, 1 split-K partials, 2 split-K reduce (header)
+    int kspan;  // mode 1: K steps (BK each) per slice
+    int nsplit; // mode 2: slices S to sum
+    int pad0;
 } pc;
+#define PC_MODE pc.mode
+#define PC_KSPAN pc.kspan
+#define PC_NSPLIT pc.nsplit
+#else
+} pc; // the original 24-byte LowbitPC: direct dispatch only
+#define PC_MODE 0
+#define PC_KSPAN 0
+#define PC_NSPLIT 1
+#endif
 
 #include "../common/bf16.comp"
 
@@ -231,7 +271,27 @@ float round_act(float f) {
 
 int g_row0, g_col0;
 
-// One spilled TILE x 32 strip (this subgroup's shC slot at c_base) -> C.
+// Eight consecutive fp32 results (row, col .. col + 7) -> C: fp16 / bf16, or
+// under pc.swiglu the gate/up octet's four silu(g) * u.
+void store8(int row, int col, vec4 f0, vec4 f1) {
+    if (pc.swiglu != 0) {
+        vec4 g, u;
+        [[unroll]] for (int e = 0; e < 4; ++e) {
+            g[e] = round_act(f0[e]);
+            u[e] = round_act(f1[e]);
+        }
+        const vec4 hv = g / (1.0 + exp(-g)) * u;
+        const uint o = (uint(row) * uint(pc.N >> 1) + uint(col >> 1)) >> 2;
+        o2[o] = uvec2(pack_act(hv.xy), pack_act(hv.zw));
+    } else {
+        const uint o = (uint(row) * uint(pc.N) + uint(col)) >> 3;
+        o4[o] = uvec4(pack_act(f0.xy), pack_act(f0.zw), pack_act(f1.xy),
+                      pack_act(f1.zw));
+    }
+}
+
+// One spilled TILE x 32 strip (this subgroup's shC slot at c_base) -> C, or
+// under mode 1 -> slice gl_WorkGroupID.z of the fp32 scratch.
 // lrow0 / lcol0: the strip's first tile row / column within the workgroup.
 void epi_strip(uint c_base, int lrow0, int lcol0) {
     const uint lanes = gl_SubgroupSize;
@@ -248,24 +308,38 @@ void epi_strip(uint c_base, int lrow0, int lcol0) {
         f0 *= re;
         f1 *= re;
 #endif
-        if (pc.swiglu != 0) {
-            vec4 g, u;
-            [[unroll]] for (int e = 0; e < 4; ++e) {
-                g[e] = round_act(f0[e]);
-                u[e] = round_act(f1[e]);
-            }
-            const vec4 hv = g / (1.0 + exp(-g)) * u;
-            const uint o = (uint(row) * uint(pc.N >> 1) + uint(col >> 1)) >> 2;
-            o2[o] = uvec2(pack_act(hv.xy), pack_act(hv.zw));
+        if (PC_MODE == 1) {
+            const uint o = ((gl_WorkGroupID.z * uint(pc.rows) + uint(row)) *
+                                uint(pc.N) + uint(col)) >> 2;
+            o4[o] = floatBitsToUint(f0);
+            o4[o + 1u] = floatBitsToUint(f1);
         } else {
-            const uint o = (uint(row) * uint(pc.N) + uint(col)) >> 3;
-            o4[o] = uvec4(pack_act(f0.xy), pack_act(f0.zw), pack_act(f1.xy),
-                          pack_act(f1.zw));
+            store8(row, col, f0, f1);
         }
     }
 }
 
+// Mode 2: sum the S slices of one (row, octet) in slice order, then store.
+void reduce_main() {
+    const int row = int(gl_WorkGroupID.y);
+    const int col = int(gl_WorkGroupID.x * uint(NT) + gl_LocalInvocationIndex) * 8;
+    if (row >= pc.rows || col >= pc.N) return;
+    const uint plane = uint(pc.rows) * uint(pc.N) / 4u; // vec4 per slice
+    uint i = (uint(row) * uint(pc.N) + uint(col)) >> 2;
+    vec4 f0 = p4[i], f1 = p4[i + 1u];
+    for (int z = 1; z < PC_NSPLIT; ++z) {
+        i += plane;
+        f0 += p4[i];
+        f1 += p4[i + 1u];
+    }
+    store8(row, col, f0, f1);
+}
+
 void main() {
+    if (PC_MODE == 2) {
+        reduce_main();
+        return;
+    }
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const int sgm = int(sg) / SG_N, sgn = int(sg) % SG_N;
@@ -318,7 +392,12 @@ void main() {
 
     const uint a_base = uint(sgm) * 32u * LDA;
     const uint b_base = uint(sgn) * 32u;
-    const int nk = int(K) / BK;
+    // K steps of this workgroup: all of them, or slice z's span (mode 1).
+    int t0 = 0, nk = int(K) / BK;
+    if (PC_MODE == 1) {
+        t0 = int(gl_WorkGroupID.z) * PC_KSPAN;
+        nk = min(nk, t0 + PC_KSPAN);
+    }
 
 #define LOAD_RAW(t)                                                         \
     [[unroll]] for (int i = 0; i < A_V; ++i)                                \
@@ -388,9 +467,9 @@ void main() {
 #endif
         }
 #endif
-        LOAD_RAW(0)
+        LOAD_RAW(t0)
         CVT(pass)
-        for (int t = 0; t < nk; ++t) {
+        for (int t = t0; t < nk; ++t) {
             barrier();
             [[unroll]] for (int i = 0; i < A_V; ++i) shA[a_sh[i]] = ha[i];
             [[unroll]] for (int i = 0; i < B_V; ++i) {

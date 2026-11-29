@@ -37,6 +37,19 @@
 //     ROWFAST stays as a knob for 32-bank devices this box cannot measure.
 // Grid: x = ceil(N / BN), y = ceil(rows / BM). N % 8 == 0 and K % 32 == 0
 // (host-checked; the payload guarantees them), rows and N ragged at the edge.
+//
+// Grid split-K (pc.mode 1 / 2, on top of the in-workgroup KSPLIT), the same
+// contract as matmul_lowbit_coop.comp's: mode 1 runs grid z = S slices of
+// pc.kspan 32-k blocks each and stores raw fp32 tiles to the scratch bound
+// at binding 0 ([S][rows][N]); mode 2 (a second dispatch of this pipeline,
+// binding 0 = C, binding 1 = the scratch, grid x = ceil(N / 8 / threads),
+// y = rows) sums the S planes in slice order and runs the usual store.
+// -DPC_V1 builds the original 24-byte push-constant block (mode fixed at 0):
+// the engine's unsuffixed keys, so a host and a shader archive from either
+// side of the split-K change never disagree about the block (a host that
+// pushes 24 bytes to the 40-byte block leaves mode undefined; one that
+// pushes mode 1 to the old shader gets C written to the scratch). The split
+// builds live under their own keys (_ks).
 #extension GL_EXT_control_flow_attributes : enable
 
 #ifndef BITS
@@ -90,6 +103,7 @@ layout(local_size_x = NT * KSPLIT) in;
 
 layout(set = 0, binding = 0) writeonly buffer Out { uint o[]; };
 layout(set = 0, binding = 1) readonly buffer Act { uvec4 a4[]; };
+layout(set = 0, binding = 1) readonly buffer Part { vec4 p4[]; }; // mode 2
 layout(set = 0, binding = 2) readonly buffer Wts { uint w[]; };
 layout(set = 0, binding = 3) readonly buffer Scl { uint sm[]; };
 
@@ -100,7 +114,21 @@ layout(push_constant) uniform PC {
     int group;  // K values per (scale, zero) pair; a multiple of 32
     int act;    // A and C element format: 0 fp32, 1 fp16, 2 bf16
     int swiglu; // 1: N columns are octets g0..g3 u0..u3; write silu(g) * u
+#ifndef PC_V1
+    int mode;   // 0 direct, 1 split-K partials, 2 split-K reduce (header)
+    int kspan;  // mode 1: 32-k blocks per slice
+    int nsplit; // mode 2: slices S to sum
+    int pad0;
 } pc;
+#define PC_MODE pc.mode
+#define PC_KSPAN pc.kspan
+#define PC_NSPLIT pc.nsplit
+#else
+} pc; // the original 24-byte LowbitPC: direct dispatch only
+#define PC_MODE 0
+#define PC_KSPAN 0
+#define PC_NSPLIT 1
+#endif
 
 #include "../common/bf16.comp"
 
@@ -196,7 +224,55 @@ uint pack2(float a, float b) {
     return pc.act == 1 ? packHalf2x16(vec2(a, b)) : packBF16x2(vec2(a, b));
 }
 
+// Eight fp32 results (row, n0 .. n0 + 7) -> C: fp32 / fp16 / bf16, or under
+// pc.swiglu the gate/up octet's four silu(g) * u.
+void store8(int row, uint n0, vec4 x, vec4 y) {
+    const uint nout = pc.swiglu != 0 ? uint(pc.N) >> 1 : uint(pc.N);
+    if (pc.swiglu != 0) {
+        vec4 g = x, u = y;
+        g = vec4(round_act(g.x), round_act(g.y), round_act(g.z), round_act(g.w));
+        u = vec4(round_act(u.x), round_act(u.y), round_act(u.z), round_act(u.w));
+        const vec4 v = g / (1.0 + exp(-g)) * u;
+        const uint ob = uint(row) * nout + (n0 >> 1);
+        if (pc.act == 0) {
+            [[unroll]] for (int e = 0; e < 4; ++e) o[ob + uint(e)] = floatBitsToUint(v[e]);
+        } else {
+            o[(ob >> 1)] = pack2(v.x, v.y);
+            o[(ob >> 1) + 1u] = pack2(v.z, v.w);
+        }
+    } else {
+        const uint ob = uint(row) * nout + n0;
+        if (pc.act == 0) {
+            [[unroll]] for (int e = 0; e < 4; ++e) {
+                o[ob + uint(e)] = floatBitsToUint(x[e]);
+                o[ob + 4u + uint(e)] = floatBitsToUint(y[e]);
+            }
+        } else {
+            o[(ob >> 1)] = pack2(x.x, x.y);
+            o[(ob >> 1) + 1u] = pack2(x.z, x.w);
+            o[(ob >> 1) + 2u] = pack2(y.x, y.y);
+            o[(ob >> 1) + 3u] = pack2(y.z, y.w);
+        }
+    }
+}
+
 void main() {
+    if (PC_MODE == 2) {
+        // Split-K reduce: one thread per (row, 8-column octet).
+        const int row = int(gl_WorkGroupID.y);
+        const uint n0 = (gl_WorkGroupID.x * uint(NT * KSPLIT) + gl_LocalInvocationID.x) * 8u;
+        if (row >= pc.rows || n0 >= uint(pc.N)) return;
+        const uint plane = uint(pc.rows) * uint(pc.N) / 4u;
+        uint i = (uint(row) * uint(pc.N) + n0) >> 2;
+        vec4 x = p4[i], y = p4[i + 1u];
+        for (int z = 1; z < PC_NSPLIT; ++z) {
+            i += plane;
+            x += p4[i];
+            y += p4[i + 1u];
+        }
+        store8(row, n0, x, y);
+        return;
+    }
     const uint lane = gl_LocalInvocationID.x;
     const uint sl = lane / uint(NT), lt = lane % uint(NT);
     const uint tx = lt % uint(TX), ty = lt / uint(TX);
@@ -213,9 +289,15 @@ void main() {
 
     const uint abase = sl * uint(SL), bbase = abase + uint(32 * AS);
     const uint bo = uint(BN / 2 + 4);
-    for (uint kb0 = 0u; kb0 < nb; kb0 += uint(KSPLIT)) {
+    // 32-k blocks of this workgroup: all, or slice z's span (mode 1).
+    uint kbeg = 0u, kend = nb;
+    if (PC_MODE == 1) {
+        kbeg = gl_WorkGroupID.z * uint(PC_KSPAN);
+        kend = min(nb, kbeg + uint(PC_KSPAN));
+    }
+    for (uint kb0 = kbeg; kb0 < kend; kb0 += uint(KSPLIT)) {
         const uint kb = kb0 + sl;
-        const bool live = kb < nb;
+        const bool live = kb < kend;
         if (live) stage(kb, sl, lt, row0, col0, nb, ngr, gpb);
         barrier();
         if (live) {
@@ -252,36 +334,17 @@ void main() {
     // Epilogue: thread columns col0 + 8 tx .. + 7 (one gate/up octet).
     const uint n0 = col0 + tx * 8u;
     if (n0 >= uint(pc.N)) return;
-    const uint nout = pc.swiglu != 0 ? uint(pc.N) >> 1 : uint(pc.N);
     [[unroll]] for (int i = 0; i < TM; ++i) {
         const int row = row0 + int(ty) * 4 + i;
         if (row >= pc.rows) continue;
-        if (pc.swiglu != 0) {
-            vec4 g = acc[i][0], u = acc[i][1];
-            g = vec4(round_act(g.x), round_act(g.y), round_act(g.z), round_act(g.w));
-            u = vec4(round_act(u.x), round_act(u.y), round_act(u.z), round_act(u.w));
-            const vec4 v = g / (1.0 + exp(-g)) * u;
-            const uint ob = uint(row) * nout + (n0 >> 1);
-            if (pc.act == 0) {
-                [[unroll]] for (int e = 0; e < 4; ++e) o[ob + uint(e)] = floatBitsToUint(v[e]);
-            } else {
-                o[(ob >> 1)] = pack2(v.x, v.y);
-                o[(ob >> 1) + 1u] = pack2(v.z, v.w);
+        if (PC_MODE == 1) {
+            const uint ob = (gl_WorkGroupID.z * uint(pc.rows) + uint(row)) * uint(pc.N) + n0;
+            [[unroll]] for (int e = 0; e < 4; ++e) {
+                o[ob + uint(e)] = floatBitsToUint(acc[i][0][e]);
+                o[ob + 4u + uint(e)] = floatBitsToUint(acc[i][1][e]);
             }
         } else {
-            const vec4 x = acc[i][0], y = acc[i][1];
-            const uint ob = uint(row) * nout + n0;
-            if (pc.act == 0) {
-                [[unroll]] for (int e = 0; e < 4; ++e) {
-                    o[ob + uint(e)] = floatBitsToUint(x[e]);
-                    o[ob + 4u + uint(e)] = floatBitsToUint(y[e]);
-                }
-            } else {
-                o[(ob >> 1)] = pack2(x.x, x.y);
-                o[(ob >> 1) + 1u] = pack2(x.z, x.w);
-                o[(ob >> 1) + 2u] = pack2(y.x, y.y);
-                o[(ob >> 1) + 3u] = pack2(y.z, y.w);
-            }
+            store8(row, n0, acc[i][0], acc[i][1]);
         }
     }
 }

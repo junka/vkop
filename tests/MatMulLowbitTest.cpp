@@ -2,7 +2,9 @@
 // shaders/buffer/matmul_lowbit.comp) against a double-precision reference of
 // the same codes: [A, W_kq, scale_zero fp16 [N, K/group, 2]], w = s * (q - z).
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <random>
 #include <tuple>
 #include <unordered_map>
@@ -64,18 +66,22 @@ class MatMulLowbitTest : public TestCase<T> {
     // 8 columns, the converter's fold layout) and the output is
     // silu(g) * u, [.., n / 2], with g and u rounded to the activation type
     // first as the unfused graph would.
+    // neg_scales: about half the (scale, zero) groups get a negative scale.
     MatMulLowbitTest(int bits, int m, int k, int n, int group,
-                     bool swiglu = false)
+                     bool swiglu = false, bool neg_scales = false)
         : TestCase<T>("MatMul"), bits_(bits), m_(m), k_(k), n_(n),
-          group_(group), swiglu_(swiglu) {
+          group_(group), swiglu_(swiglu), neg_(neg_scales) {
         if (swiglu_) attr["swiglu"] = "1";
         init();
     }
 
-    bool verify_output(const std::unique_ptr<vkop::ops::Operator> &, int,
+    std::string route; // the op's route tag, set by verify_output
+
+    bool verify_output(const std::unique_ptr<vkop::ops::Operator> &op, int,
                        const std::shared_ptr<vkop::core::ITensor> &output,
                        const std::shared_ptr<vkop::core::ITensor> &expect)
         override {
+        route = op ? op->route_tag() : std::string();
         auto out = vkop::core::as_tensor<T>(output);
         auto exp = vkop::core::as_tensor<T>(expect);
         for (int i = 0; i < out->num_elements(); i++) {
@@ -83,8 +89,8 @@ class MatMulLowbitTest : public TestCase<T> {
             const float ev = to_float((*exp)[i]);
             const float thr = std::max(0.02F, std::abs(ev) * 0.01F);
             if (!(std::abs(ov - ev) <= thr)) {
-                LOG_ERROR("kq%d MatMul m%d k%d n%d g%d fail at %d: %f vs %f",
-                          bits_, m_, k_, n_, group_, i, ov, ev);
+                LOG_ERROR("kq%d MatMul m%d k%d n%d g%d (%s) fail at %d: %f vs %f",
+                          bits_, m_, k_, n_, group_, route.c_str(), i, ov, ev);
                 return false;
             }
         }
@@ -94,6 +100,7 @@ class MatMulLowbitTest : public TestCase<T> {
   private:
     int bits_, m_, k_, n_, group_;
     bool swiglu_ = false;
+    bool neg_ = false;
 
     static float to_float(T v) {
         if constexpr (std::is_same_v<T, uint16_t>) {
@@ -131,7 +138,8 @@ class MatMulLowbitTest : public TestCase<T> {
         std::vector<uint16_t> sm(static_cast<size_t>(n_) * ng * 2);
         std::vector<float> sf(sm.size());
         for (size_t i = 0; i < sm.size(); ++i) {
-            const float v = (i % 2 == 0) ? sd(rng) : md(rng);
+            float v = (i % 2 == 0) ? sd(rng) : md(rng);
+            if (neg_ && i % 2 == 0 && (rng() & 1u)) v = -v;
             sm[i] = vkop::core::ITensor::fp32_to_fp16(v);
             sf[i] = half_round(v);
         }
@@ -274,6 +282,117 @@ TEST(MatMulLowbitTest, TiledRowsSwiglu) {
                     op->setAttribute(t.attr);
                 }))
                 << "tiled swiglu kq" << bits << " m" << m << " k" << k << " n" << n;
+        }
+    }
+}
+
+// Split-K (grid K slices + reduce pass) of the coop and tile GEMMs at small
+// row counts, M = 2..63: K block counts 11 / 17 / 33 / 65 (not divisible by
+// the forced S = 3 or the automatic S), N not a multiple of 64, negative
+// scales, swiglu, fp32 activations on the tile. The env knobs are read per
+// record, so each case pins its route; Metal 4 may still take a case on M5
+// (VKOP_METAL4_KQ_MIN_ROWS=100000 keeps it off), any route must be correct.
+namespace lowbit_test {
+struct EnvScope {
+    std::vector<std::pair<std::string, std::string>> saved;
+    void set(const char *k, const char *v) {
+        const char *o = std::getenv(k);
+        saved.emplace_back(k, o ? o : "\x01");
+        setenv(k, v, 1);
+    }
+    ~EnvScope() {
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            if (it->second == "\x01") {
+                unsetenv(it->first.c_str());
+            } else {
+                setenv(it->first.c_str(), it->second.c_str(), 1);
+            }
+        }
+    }
+};
+const std::vector<std::tuple<int, int, int, int>> kSplitCases = {
+    {2, 352, 200, 32},  {5, 1056, 72, 96},   {12, 2080, 136, 32},
+    {17, 544, 264, 32}, {31, 2080, 200, 160}, {33, 1056, 72, 32},
+    {47, 352, 136, 32}, {63, 2080, 328, 160},
+};
+// K <= 1056 here: the reference uses exact weights, the coop route fp16-
+// rounded ones, and silu(g) * u with |u| ~ sqrt(K) turns that rounding into
+// > 1% at kq4 K = 2080 on EVERY coop route, split or not.
+const std::vector<std::tuple<int, int, int, int>> kSplitSwigluCases = {
+    {3, 352, 136, 32}, {20, 1056, 64, 96}, {40, 544, 200, 32}, {63, 1056, 72, 32},
+};
+// route: "coop" (64- or 32-row tile by M), "coop64" (VKOP_LOWBIT_COOP_M32=0)
+// or "tile" (VKOP_LOWBIT_COOP=0); ksplit "3" or "0" (= the host's pick).
+template <typename T>
+void run_split(const char *route, const char *ksplit, bool swiglu) {
+    EnvScope env;
+    env.set("VKOP_LOWBIT_COOP_MIN_ROWS", "1");
+    env.set("VKOP_LOWBIT_TILED_MIN_ROWS", "1");
+    env.set("VKOP_LOWBIT_COOP_KSPLIT", ksplit);
+    env.set("VKOP_LOWBIT_TILED_KSPLIT", ksplit);
+    if (std::string(route) == "coop64") env.set("VKOP_LOWBIT_COOP_M32", "0");
+    if (std::string(route) == "tile") env.set("VKOP_LOWBIT_COOP", "0");
+    for (int bits : {2, 3, 4}) {
+        for (const auto &[m, k, n, group] : swiglu ? kSplitSwigluCases : kSplitCases) {
+            MatMulLowbitTest<T> t(bits, m, k, n, group, swiglu, /*neg=*/true);
+            EXPECT_TRUE(t.run_test(
+                {t.inputa, t.weight, t.scale_min}, {t.output},
+                [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                    op->setAttribute(t.attr);
+                }))
+                << route << " ksplit " << ksplit << (swiglu ? " swiglu" : "")
+                << " kq" << bits << " m" << m << " k" << k << " n" << n
+                << " g" << group << " route " << t.route;
+        }
+    }
+}
+} // namespace lowbit_test
+TEST(MatMulLowbitTest, SplitKCoopFp16) {
+    for (const char *ks : {"3", "0"}) {
+        lowbit_test::run_split<uint16_t>("coop", ks, false);
+        lowbit_test::run_split<uint16_t>("coop64", ks, false);
+    }
+}
+TEST(MatMulLowbitTest, SplitKCoopSwiglu) {
+    for (const char *ks : {"3", "0"}) {
+        lowbit_test::run_split<uint16_t>("coop", ks, true);
+        lowbit_test::run_split<uint16_t>("coop64", ks, true);
+    }
+}
+TEST(MatMulLowbitTest, SplitKTiledFp16) {
+    for (const char *ks : {"3", "0"}) lowbit_test::run_split<uint16_t>("tile", ks, false);
+    lowbit_test::run_split<uint16_t>("tile", "3", true);
+}
+TEST(MatMulLowbitTest, SplitKTiledFp32) {
+    for (const char *ks : {"3", "0"}) lowbit_test::run_split<float>("tile", ks, false);
+}
+// A model converted before the split-K keys (_ks / _m32) carries only the
+// unsuffixed ones, built with the original 24-byte push constants: the host
+// must fall back to the direct dispatch even when it wants a split (sending
+// mode 1 there made the shader write C into the scratch -> garbage).
+// VKOP_LOWBIT_SPLIT_KEYS=0 hides those keys.
+TEST(MatMulLowbitTest, SplitKeysMissingFallsBackToDirect) {
+    for (const char *route : {"coop", "tile"}) {
+        lowbit_test::EnvScope env;
+        env.set("VKOP_LOWBIT_SPLIT_KEYS", "0");
+        env.set("VKOP_LOWBIT_COOP_MIN_ROWS", "1");
+        env.set("VKOP_LOWBIT_TILED_MIN_ROWS", "1");
+        env.set("VKOP_LOWBIT_COOP_KSPLIT", "4");
+        env.set("VKOP_LOWBIT_TILED_KSPLIT", "4");
+        if (std::string(route) == "tile") env.set("VKOP_LOWBIT_COOP", "0");
+        for (const auto &[m, k, n, group] :
+             std::vector<std::tuple<int, int, int, int>>{
+                 {20, 1056, 200, 32}, {48, 2080, 72, 160}}) {
+            for (bool sw : {false, true}) {
+                lowbit_test::MatMulLowbitTest<uint16_t> t(3, m, k, n, group, sw, true);
+                EXPECT_TRUE(t.run_test(
+                    {t.inputa, t.weight, t.scale_min}, {t.output},
+                    [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                        op->setAttribute(t.attr);
+                    }))
+                    << route << " m" << m << " route " << t.route;
+                EXPECT_EQ(t.route.find("_ks"), std::string::npos) << t.route;
+            }
         }
     }
 }

@@ -1,14 +1,23 @@
 // Correctness + timing probe for shaders/buffer/matmul_lowbit_tile.comp (the
 // SIMT tiled kq GEMM) and the matmul_lowbit.comp GEMV it replaces at
-// prefill row counts. Raw Vulkan, no engine: the same bindings / push
-// constants the engine uses ([C, A, W, scale_zero], LowbitPC).
+// prefill row counts, and the cooperative-matrix GEMM
+// (shaders/buffer/matmul_lowbit_coop.comp) with its split-K pair. Raw
+// Vulkan, no engine: the same bindings / push constants the engine uses
+// ([C, A, W, scale_zero], LowbitPC / LowbitCoopPC).
 //   ./build.sh                       (compiles the variants + this host)
-//   ./probe M K N BITS GROUP ACT SW spv:t:BM:BN | spv:g:RM ...
+//   ./probe M K N BITS GROUP ACT SW spv:t:BM:BN[:S] | spv:g:RM | spv:c:S:BM:BN ...
+// t: tile build (128 threads), optional grid split-K S as for c.
+// c: coop build with BM x BN tile (BM BN / 32 threads), S split-K slices
+// (1 = direct; else the engine's partial pass + reduce pass, S rounded to
+// non-empty slices like MatMulBuffer::lowbit_coop_ksplit). ACT 1 / 2 only.
 // ACT 0 fp32 / 1 fp16 / 2 bf16; SW 1 = swiglu epilogue. Table entries are
 // fp16 (scale, zero), w = scale * (q - zero). The reference is a double
 // accumulation over up to 24 sampled rows (all rows when M <= 24), rounded
 // like the kernel's store. Env: ITERS (dispatches per timed submit,
-// default 20), ROUNDS (default 7), NOTIME=1 skips timing.
+// default 20), ROUNDS (default 7), NOTIME=1 skips timing, NEG=1 draws
+// negative scales for half the groups. FLUSH=<MB>: fill a buffer that size
+// before every dispatch (evicts the weight from the SLC as a real layer
+// sequence does) and report times minus a fill-only run.
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -52,7 +61,7 @@ static Buf make_buf(size_t size) {
     b.size = size;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     CK(vkCreateBuffer(dev, &bi, nullptr, &b.b));
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(dev, b.b, &mr);
@@ -133,7 +142,16 @@ int main(int argc, char **argv) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
     const char *dexts[] = {"VK_KHR_portability_subset"};
+    // Everything the device has (the coop build needs fp16 arithmetic,
+    // 16-bit storage and the Vulkan memory model).
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    f11.pNext = &f12;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f11;
+    vkGetPhysicalDeviceFeatures2(phys, &f2);
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = 1;
@@ -149,7 +167,7 @@ int main(int argc, char **argv) {
     dli.pBindings = binds;
     VkDescriptorSetLayout dsl;
     CK(vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl));
-    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &dsl;
@@ -157,9 +175,9 @@ int main(int argc, char **argv) {
     pli.pPushConstantRanges = &pcr;
     VkPipelineLayout pl;
     CK(vkCreatePipelineLayout(dev, &pli, nullptr, &pl));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 1;
+    dpi.maxSets = 3;
     dpi.poolSizeCount = 1;
     dpi.pPoolSizes = &ps;
     VkDescriptorPool dp;
@@ -206,7 +224,8 @@ int main(int argc, char **argv) {
     pack_kq(BITS, codes, K, N, (uint32_t *)W.p);
     std::vector<float> sf(size_t(N) * ng), zf(size_t(N) * ng);
     for (size_t i = 0; i < sf.size(); ++i) {
-        const uint16_t s = f2h(sd(rng)), z = f2h(zd(rng));
+        const bool neg = getenv("NEG") && (rng() & 1u);
+        const uint16_t s = f2h(neg ? -sd(rng) : sd(rng)), z = f2h(zd(rng));
         ((uint32_t *)S.p)[i] = uint32_t(s) | (uint32_t(z) << 16);
         sf[i] = h2f(s);
         zf[i] = h2f(z);
@@ -215,20 +234,30 @@ int main(int argc, char **argv) {
     dai.descriptorPool = dp;
     dai.descriptorSetCount = 1;
     dai.pSetLayouts = &dsl;
-    VkDescriptorSet set;
+    // set: [C, A, W, S]; split pass: [P, A, W, S]; reduce: [C, P, W, S].
+    // P: the split-K fp32 partials, sized for 8 slices.
+    Buf P = make_buf(size_t(8) * M * N * 4);
+    VkDescriptorSet set, set_split, set_red;
     CK(vkAllocateDescriptorSets(dev, &dai, &set));
-    VkDescriptorBufferInfo bis[4] = {{O.b, 0, VK_WHOLE_SIZE}, {A.b, 0, VK_WHOLE_SIZE},
-                                     {W.b, 0, VK_WHOLE_SIZE}, {S.b, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet wds[4];
-    for (int i = 0; i < 4; ++i) {
-        wds[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wds[i].dstSet = set;
-        wds[i].dstBinding = i;
-        wds[i].descriptorCount = 1;
-        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        wds[i].pBufferInfo = &bis[i];
-    }
-    vkUpdateDescriptorSets(dev, 4, wds, 0, nullptr);
+    CK(vkAllocateDescriptorSets(dev, &dai, &set_split));
+    CK(vkAllocateDescriptorSets(dev, &dai, &set_red));
+    auto write_set = [&](VkDescriptorSet ds, VkBuffer b0, VkBuffer b1) {
+        VkDescriptorBufferInfo bis[4] = {{b0, 0, VK_WHOLE_SIZE}, {b1, 0, VK_WHOLE_SIZE},
+                                         {W.b, 0, VK_WHOLE_SIZE}, {S.b, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet wds[4];
+        for (int i = 0; i < 4; ++i) {
+            wds[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wds[i].dstSet = ds;
+            wds[i].dstBinding = i;
+            wds[i].descriptorCount = 1;
+            wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wds[i].pBufferInfo = &bis[i];
+        }
+        vkUpdateDescriptorSets(dev, 4, wds, 0, nullptr);
+    };
+    write_set(set, O.b, A.b);
+    write_set(set_split, P.b, A.b);
+    write_set(set_red, O.b, P.b);
 
     // Reference rows.
     std::vector<int> rows;
@@ -263,11 +292,21 @@ int main(int argc, char **argv) {
     struct V {
         std::string arg;
         bool tile;
-        int bm, bn, rm;
+        bool coop;
+        int bm, bn, rm, s;
         VkPipeline pipe;
         std::vector<double> t;
     };
     std::vector<V> vs;
+    const size_t flush_mb = getenv("FLUSH") ? size_t(atoi(getenv("FLUSH"))) : 0;
+    Buf F{};
+    if (flush_mb) {
+        F = make_buf(flush_mb << 20);
+        V v{};
+        v.arg = "(flush only)";
+        v.pipe = VK_NULL_HANDLE;
+        vs.push_back(v);
+    }
     for (int ai = 8; ai < argc; ++ai) {
         std::string arg = argv[ai];
         size_t c1 = arg.find(':');
@@ -275,8 +314,12 @@ int main(int argc, char **argv) {
         v.arg = arg;
         std::string rest = arg.substr(c1 + 1);
         v.tile = rest[0] == 't';
-        if (v.tile) {
-            sscanf(rest.c_str(), "t:%d:%d", &v.bm, &v.bn);
+        v.coop = rest[0] == 'c';
+        if (v.coop) {
+            sscanf(rest.c_str(), "c:%d:%d:%d", &v.s, &v.bm, &v.bn);
+        } else if (v.tile) {
+            v.s = 1;
+            sscanf(rest.c_str(), "t:%d:%d:%d", &v.bm, &v.bn, &v.s);
         } else {
             sscanf(rest.c_str(), "g:%d", &v.rm);
         }
@@ -294,25 +337,56 @@ int main(int argc, char **argv) {
         vs.push_back(v);
     }
     auto run = [&](V &v, int n) {
-        int32_t pc[8] = {M, N, K, G, ACT, SW, 0, 0};
+        int32_t pc[12] = {M, N, K, G, ACT, SW, 0, 0, 1, 0, 0, 0};
         CK(vkResetCommandBuffer(cb, 0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         CK(vkBeginCommandBuffer(cb, &bi));
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v.pipe);
-        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pc);
+        if (v.pipe) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, v.pipe);
+        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, pc);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, nullptr);
-        for (int i = 0; i < n; ++i) {
-            if (v.tile)
-                vkCmdDispatch(cb, (N + v.bn - 1) / v.bn, (M + v.bm - 1) / v.bm, 1);
-            else
-                vkCmdDispatch(cb, (N + 31) / 32, (M + v.rm - 1) / v.rm, 1);
+        auto bar = [&] {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                                  nullptr);
+        };
+        const int nk = K / 32;
+        const bool split = v.coop || v.tile;
+        const int kspan = split ? (nk + v.s - 1) / v.s : 0;
+        const int ns = split ? (nk + kspan - 1) / kspan : 1;
+        for (int i = 0; i < n; ++i) {
+            if (flush_mb) {
+                vkCmdFillBuffer(cb, F.b, 0, F.size, uint32_t(i));
+                VkMemoryBarrier fb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                fb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                fb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &fb, 0, nullptr,
+                                     0, nullptr);
+                if (v.pipe == VK_NULL_HANDLE) continue;
+            }
+            if (split && ns > 1) {
+                int32_t p1[12] = {M, N, K, G, ACT, SW, 1, kspan, ns, 0, 0, 0};
+                int32_t p2[12] = {M, N, K, G, ACT, SW, 2, kspan, ns, 0, 0, 0};
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set_split,
+                                        0, nullptr);
+                vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, p1);
+                vkCmdDispatch(cb, (N + v.bn - 1) / v.bn, (M + v.bm - 1) / v.bm, ns);
+                bar();
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set_red, 0,
+                                        nullptr);
+                vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, p2);
+                const int nt = v.tile ? 128 : v.bm * v.bn / 32;
+                vkCmdDispatch(cb, (N / 8 + nt - 1) / nt, M, 1);
+            } else if (v.tile || v.coop) {
+                vkCmdDispatch(cb, (N + v.bn - 1) / v.bn, (M + v.bm - 1) / v.bm, 1);
+            } else {
+                vkCmdDispatch(cb, (N + 31) / 32, (M + v.rm - 1) / v.rm, 1);
+            }
+            bar();
         }
         CK(vkEndCommandBuffer(cb));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -329,6 +403,7 @@ int main(int argc, char **argv) {
     int fails = 0;
     std::vector<double> errs;
     for (V &v : vs) {
+        if (v.pipe == VK_NULL_HANDLE) continue;
         memset(O.p, 0xFF, O.size);
         run(v, 1);
         double maxe = 0;
@@ -376,9 +451,16 @@ int main(int argc, char **argv) {
     for (V &v : vs) run(v, 3);
     for (int r = 0; r < rounds; ++r)
         for (V &v : vs) v.t.push_back(run(v, iters) / iters);
+    double base = 0;
     for (V &v : vs) {
         std::sort(v.t.begin(), v.t.end());
-        const double med = v.t[v.t.size() / 2];
+        double med = v.t[v.t.size() / 2];
+        if (v.pipe == VK_NULL_HANDLE) {
+            base = med;
+            printf("  %-44s med %8.1f us\n", v.arg.c_str(), med);
+            continue;
+        }
+        med -= base;
         printf("  %-44s med %8.1f us  %6.2f TFLOP/s\n", v.arg.c_str(), med,
                2.0 * M * N * K / med / 1e6);
     }

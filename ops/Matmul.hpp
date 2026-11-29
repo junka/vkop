@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -4416,8 +4417,23 @@ class MatMulBuffer : public BufferFactory {
         }
 
         // One row per workgroup for decode (and short verify batches: the
-        // weight then comes from cache), four for anything longer.
-        const int rm = rows <= 4 ? 1 : 4;
+        // weight then comes from cache), four for anything longer -- except
+        // on Apple GPUs through MoltenVK, where the RM = 4 build runs ~2x
+        // slower than RM = 1 at EVERY row count, weight streamed or cached
+        // (Qwen3-4B kq3 shapes, benchmark/lowbit_tile_probe incl. FLUSH;
+        // e2e prefill with Metal 4 / coop / tile off: 12 rows 41 vs 73 ms,
+        // 31 rows 90 vs 165, 68 rows 172 vs 332). Other devices keep the
+        // unmeasured 5-row switch. VKOP_LOWBIT_GEMV_R4_MIN_ROWS overrides.
+        static const int env_r4 = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_GEMV_R4_MIN_ROWS");
+            return (e != nullptr && *e) ? std::atoi(e) : 0;
+        }();
+        const int r4_min_rows =
+            env_r4 > 0 ? env_r4
+                       : (core::device_supports_apple_coop8(m_dev_->device_traits())
+                              ? INT32_MAX
+                              : 5);
+        const int rm = rows < r4_min_rows ? 1 : 4;
         VulkanPipeline *pipe = lowbit_pipeline(bits, rm);
         lowbit_pc_ = {rows, n, k, group, act, kernel_swiglu ? 1 : 0};
         set_route(rm == 1 ? (kernel_swiglu ? "lowbit_swiglu" : "lowbit")
@@ -4467,16 +4483,53 @@ class MatMulBuffer : public BufferFactory {
         return lowbit_coop_flavor_;
     }
 
+    // Split-K slice count S for the kq GEMMs (matmul_lowbit_coop.comp /
+    // matmul_lowbit_tile.comp headers, pc.mode 1 / 2): S = target / grid
+    // (grid = the BM x 64 tiles of the output) rounded DOWN, clamped to
+    // [1, 8] and to >= 8 K blocks (256 k) per slice, then rounded so every
+    // slice is non-empty. `target` is the workgroup count the route wants
+    // in flight (measured per tile on M5 Max, see the callers); Vulkan has
+    // no portable core count, so other devices take it unmeasured.
+    // env_s > 0 pins S (VKOP_LOWBIT_*_KSPLIT). Returns S; *kspan = 32-k
+    // blocks per slice.
+    static int lowbit_ksplit(int rows, int n, int k, int bm, int target,
+                             int env_s, int *kspan) {
+        const int nk = k / 32;
+        const int grid = UP_DIV(n, 64) * UP_DIV(rows, bm);
+        int s = env_s > 0 ? env_s : std::min({target / grid, 8, nk / 8});
+        s = std::max(1, std::min(s, nk));
+        *kspan = UP_DIV(nk, s);
+        return UP_DIV(nk, *kspan);
+    }
+
+    // Policy (M5 Max / MoltenVK, coop8, Qwen3-4B kq3 shapes K x N = 2560 x
+    // 6144, 2560 x 19456 swiglu, 4096 x 2560, 9728 x 2560;
+    // benchmark/lowbit_tile_probe, us per GEMM at M = 8 / 32 / 64 / 128):
+    //   - rows <= 32: the 32 x 64 tile (_m32 build, SG_M = 1), target 1024
+    //     workgroups: S = 8 / 8 / 3 / 8 / 8 by shape. 32 rows: 126 / 358 /
+    //     89 / 184 us vs the 64 x 64 unsplit 229 / 651 / 271 / 629 (1.8-3.4x);
+    //   - rows > 32: 64 x 64, target 320: S = 8 for N = 2560 (64 rows:
+    //     148 / 327 vs 274 / 634 unsplit), 3 for N = 6144, 1 from N =
+    //     19456 or 128 rows on (within 3% of the best S there);
+    //   - row floor 12 (VKOP_LOWBIT_COOP_MIN_ROWS): flat ~90-330 us per GEMM
+    //     below 32 rows, the RM = 1 GEMV is linear in rows and crosses it
+    //     between 10 and 13 rows on all four shapes (8 rows: GEMV 65-284 us
+    //     vs 89-321; 16 rows: 109-554 vs 89-327).
+    // VKOP_LOWBIT_COOP_KSPLIT=S pins S (1 = never split),
+    // VKOP_LOWBIT_COOP_M32=0 keeps the 64-row tile.
+    // A kq GEMM knob, read on every record (not latched in a static): the
+    // tests flip them per case, and this runs at record time only.
+    static int lowbit_env(const char *name, int def) {
+        const char *e = std::getenv(name);
+        return (e != nullptr && *e) ? std::atoi(e) : def;
+    }
+
     bool try_lowbit_coop(int bits, int rows, int n, int k, int group, int act,
                          bool swiglu) {
-        static const bool env_on = [] {
-            const char *e = std::getenv("VKOP_LOWBIT_COOP");
-            return e == nullptr || std::atoi(e) != 0;
-        }();
-        static const int min_rows = [] {
-            const char *e = std::getenv("VKOP_LOWBIT_COOP_MIN_ROWS");
-            return (e != nullptr && *e) ? std::atoi(e) : 16;
-        }();
+        const bool env_on = lowbit_env("VKOP_LOWBIT_COOP", 1) != 0;
+        const int min_rows = lowbit_env("VKOP_LOWBIT_COOP_MIN_ROWS", 12);
+        const int env_s = lowbit_env("VKOP_LOWBIT_COOP_KSPLIT", 0);
+        const bool env_m32 = lowbit_env("VKOP_LOWBIT_COOP_M32", 1) != 0;
         if (!env_on || rows < min_rows || (act != 1 && act != 2) ||
             k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
             return false;
@@ -4484,50 +4537,163 @@ class MatMulBuffer : public BufferFactory {
         const int flavor = lowbit_coop_flavor();
         if (flavor == 0) return false;
         const int bf = act == 2 ? 1 : 0;
-        int &state = lowbit_coop_state_[bits - 2][bf];
-        if (state < 0) return false;
-        auto &pipe = lowbit_coop_pipe_[bits - 2][bf];
-        if (!pipe) {
-            const std::string key = std::string("buffer_matmul_lowbit_coop") +
-                                    (flavor == 16 ? "16" : "8") + "_kq" +
-                                    std::to_string(bits) + (bf ? "_bf16" : "");
-            try {
-                auto spv = resolve_spv(key.c_str());
-                const bool use_uab =
-                    update_after_bind_ &&
-                    m_dev_->is_support_descriptor_update_after_bind();
-                pipe = std::make_unique<VulkanPipeline>(
-                    m_dev_->getLogicalDevice(),
-                    std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
-                    sizeof(LowbitPC), spv.first, static_cast<int>(spv.second),
-                    use_uab, lowbit_coop_sgsize_, nullptr);
-                for (auto &ds : lowbit_coop_ds_[bits - 2][bf]) {
-                    ds = pipe->allocDescriptorSets();
-                }
-            } catch (const std::exception &e) {
-                std::fprintf(stderr,
-                             "[vkop] %s rejected (%s); keeping the kq GEMV\n",
-                             key.c_str(), e.what());
-                pipe.reset();
-                state = -1;
-                return false;
-            }
-            state = 1;
+        // Build variants: 0 = the unsuffixed key (original 24-byte push
+        // constants, direct dispatch only), 1 = _ks (64 x 64, split-K
+        // ABI), 2 = _m32 (32 x 64, split-K ABI). A model converted before
+        // the split keys lacks 1 / 2: fall back to 0 with S = 1, so the
+        // host never sends mode 1 / 2 to a shader that cannot read it.
+        const std::string base = std::string("buffer_matmul_lowbit_coop") +
+                                 (flavor == 16 ? "16" : "8") + "_kq" +
+                                 std::to_string(bits) + (bf ? "_bf16" : "");
+        static const char *const kSuffix[3] = {"", "_ks", "_m32"};
+        VulkanPipeline *pipe = nullptr;
+        int var = env_m32 && rows <= 32 ? 2 : 1;
+        for (; var >= 0 && pipe == nullptr; --var) {
+            if (var == 2 && !(env_m32 && rows <= 32)) continue;
+            pipe = lowbit_variant_pipeline(
+                lowbit_coop_pipe_[bits - 2][bf][var],
+                lowbit_coop_state_[bits - 2][bf][var],
+                lowbit_coop_ds_[bits - 2][bf][var],
+                lowbit_coop_red_ds_[bits - 2][bf][var], base + kSuffix[var],
+                lowbit_coop_sgsize_, var == 0);
+            if (pipe != nullptr) break;
         }
-        lowbit_coop_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0};
-        const char *tag = flavor == 16 ? (swiglu ? "lowbit_coop16_swiglu"
-                                                 : "lowbit_coop16")
-                                       : (swiglu ? "lowbit_coop8_swiglu"
-                                                 : "lowbit_coop8");
-        set_route(tag, 1, rows, n, k, 1);
-        VkDescriptorSet ds = lowbit_coop_ds_[bits - 2][bf][m_id_];
-        fillDescriptorWrites(ds);
-        pipe->updateDescriptorSets(ds_writes_);
-        m_cmd_->bind(*pipe, ds);
-        m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_coop_pc_);
-        dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, 64), 1,
-                            &lowbit_coop_pc_, sizeof(LowbitPC));
+        if (pipe == nullptr) return false;
+        const int m32 = var == 2 ? 1 : 0;
+        const int bm = m32 ? 32 : 64;
+        const int nt = m32 ? 64 : 128; // SG_M x SG_N subgroups of 32
+        int kspan = 0;
+        const int nsplit =
+            var == 0 ? 1
+                     : lowbit_ksplit(rows, n, k, bm, m32 ? 1024 : 320, env_s,
+                                     &kspan);
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), "lowbit_coop%d%s%s%s", flavor,
+                      m32 ? "_m32" : "", nsplit > 1 ? "_ks" : "",
+                      swiglu ? "_swiglu" : "");
+        set_route(tag, 1, rows, n, k, nsplit);
+        VkDescriptorSet ds = lowbit_coop_ds_[bits - 2][bf][var][m_id_];
+        if (nsplit == 1) {
+            lowbit_coop_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0, 0, 0, 1, 0};
+            fillDescriptorWrites(ds);
+            pipe->updateDescriptorSets(ds_writes_);
+            m_cmd_->bind(*pipe, ds);
+            m_cmd_->push_constants(*pipe, sizeof(LowbitSplitPC), &lowbit_coop_pc_);
+            dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, bm), 1,
+                                &lowbit_coop_pc_, sizeof(LowbitSplitPC));
+            return true;
+        }
+        lowbit_coop_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0, 1, kspan,
+                           nsplit, 0};
+        lowbit_coop_red_pc_ = lowbit_coop_pc_;
+        lowbit_coop_red_pc_.mode = 2;
+        record_lowbit_split(
+            *pipe, ds, lowbit_coop_red_ds_[bits - 2][bf][var][m_id_],
+            &lowbit_coop_pc_, &lowbit_coop_red_pc_, sizeof(LowbitSplitPC),
+            UP_DIV(n, 64), UP_DIV(rows, bm), nsplit, UP_DIV(n / 8, nt), rows);
         return true;
+    }
+
+    // Build (once) the pipeline of one kq GEMM key: nullptr when the key is
+    // missing from the archive or the driver rejects it (state -1, not
+    // retried). `loud`: say so on stderr (the last-resort build of a route).
+    VulkanPipeline *lowbit_variant_pipeline(
+        std::unique_ptr<VulkanPipeline> &pipe, int &state,
+        VkDescriptorSet (&ds)[vkop::kInflight],
+        VkDescriptorSet (&rds)[vkop::kInflight], const std::string &key,
+        uint32_t sgsize, bool loud) {
+        if (state < 0) return nullptr;
+        if (pipe) return pipe.get();
+        try {
+            // VKOP_LOWBIT_SPLIT_KEYS=0 makes the split-K keys look absent
+            // (read per build, so a test can flip it): the path a model
+            // converted before them takes.
+            const char *sk = std::getenv("VKOP_LOWBIT_SPLIT_KEYS");
+            const bool split_key = key.size() > 3 &&
+                                   (key.compare(key.size() - 3, 3, "_ks") == 0 ||
+                                    key.compare(key.size() - 4, 4, "_m32") == 0);
+            if (split_key && sk != nullptr && std::atoi(sk) == 0) {
+                throw std::runtime_error("hidden by VKOP_LOWBIT_SPLIT_KEYS=0");
+            }
+            auto spv = resolve_spv(key.c_str());
+            const bool use_uab =
+                update_after_bind_ &&
+                m_dev_->is_support_descriptor_update_after_bind();
+            pipe = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(LowbitSplitPC), spv.first, static_cast<int>(spv.second),
+                use_uab, sgsize, nullptr);
+            for (auto &d : ds) d = pipe->allocDescriptorSets();
+            for (auto &d : rds) d = pipe->allocDescriptorSets();
+        } catch (const std::exception &e) {
+            if (loud) {
+                std::fprintf(stderr,
+                             "[vkop] %s unavailable (%s); keeping the kq GEMV\n",
+                             key.c_str(), e.what());
+            }
+            pipe.reset();
+            state = -1;
+            return nullptr;
+        }
+        state = 1;
+        return pipe.get();
+    }
+
+    // Split-K pair of the kq GEMMs: pass 1 (pc1, descriptor set `ds`) writes
+    // S fp32 [rows, N] planes to the shared scratch, bound at binding 0
+    // instead of C; pass 2 (the same pipeline, pc2 = mode 2, set `rds`:
+    // binding 0 = C, binding 1 = the scratch) sums them in slice order and
+    // stores. objs_ = [C, A, W, scale] on entry and on return.
+    void record_lowbit_split(VulkanPipeline &pipe, VkDescriptorSet ds,
+                             VkDescriptorSet rds, const void *pc1,
+                             const void *pc2, size_t pc_bytes, int gx, int gy,
+                             int nsplit, int rgx, int rows) {
+        const int n = static_cast<const int *>(pc1)[1];
+        const VkDeviceSize part_bytes = static_cast<VkDeviceSize>(nsplit) *
+                                        static_cast<VkDeviceSize>(rows) *
+                                        static_cast<VkDeviceSize>(n) * sizeof(float);
+        lowbit_part_ = lowbit_split_scratch(m_dev_, part_bytes);
+        const std::shared_ptr<VulkanResource> c_obj = objs_[0];
+        const std::shared_ptr<VulkanResource> a_obj = objs_[1];
+        // The scratch is shared by every kq MatMul on the device, and ops of
+        // one graph level run without barriers between them: order this
+        // split pass after everything recorded before it (the previous
+        // user's reduce reads included).
+        lowbit_part_->shaderWriteBarrier(m_cmd_->get());
+        objs_[0] = lowbit_part_;
+        fillDescriptorWrites(ds);
+        pipe.updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(pipe, ds);
+        m_cmd_->push_constants(pipe, pc_bytes, pc1);
+        dispatch_and_record(gx, gy, nsplit, pc1, pc_bytes);
+        lowbit_part_->shaderWriteBarrier(m_cmd_->get());
+        objs_[0] = c_obj;
+        objs_[1] = lowbit_part_;
+        fillDescriptorWrites(rds);
+        pipe.updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(pipe, rds);
+        m_cmd_->push_constants(pipe, pc_bytes, pc2);
+        dispatch_and_record(rgx, rows, 1, pc2, pc_bytes);
+        objs_[1] = a_obj;
+    }
+
+    // One grow-only fp32 split-K scratch per device, shared by every kq
+    // MatMul (try_lowbit_coop orders its use with a barrier). An op keeps
+    // the buffer it recorded against alive (lowbit_part_), so growing
+    // never frees a buffer a recorded command still names.
+    static std::shared_ptr<VulkanBuffer> lowbit_split_scratch(
+        std::shared_ptr<VulkanDevice> &dev, VkDeviceSize bytes) {
+        static std::mutex mu;
+        static std::unordered_map<VulkanDevice *, std::shared_ptr<VulkanBuffer>> bufs;
+        std::lock_guard<std::mutex> lock(mu);
+        auto &b = bufs[dev.get()];
+        if (!b || b->getSize() < bytes) {
+            b = std::make_shared<VulkanBuffer>(
+                dev, std::max<VkDeviceSize>(bytes, 1u << 20), STORAGE,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+        return b;
     }
 
     // Portable SIMT tiled kq GEMM (shaders/buffer/matmul_lowbit_tile.comp):
@@ -4535,92 +4701,91 @@ class MatMulBuffer : public BufferFactory {
     // device, any activation (fp32 / fp16 / bf16), the swiglu epilogue in
     // registers. Two builds per code width:
     //   _kq<b>      64x64 tile, 128 threads;
-    //   _kq<b>_m32s 32x64 tile, two K slices (128 threads, 64 per slice),
-    //               for row counts / narrow N that leave the 64x64 grid
-    //               short of workgroups.
+    //   _kq<b>_m32s 32x64 tile, two K slices (128 threads, 64 per slice);
+    // both take the grid split-K pair (lowbit_ksplit, target 640
+    // workgroups; record_lowbit_split).
     // Policy, measured on M5 Max / MoltenVK with Metal 4 and coopmat off
-    // (benchmark/lowbit_tile_probe, Qwen3-4B kq3 shapes; the RM=4 GEMV
-    // fallback runs at ~1.5 TFLOP/s at every row count, this kernel 3-7):
-    //   - rows >= 12 for N >= 4096 (the gate/up / qkv projections: 1.5x
-    //     the GEMV at 12 rows), rows >= 20 for narrower N (the o / down
-    //     projections; at 16 rows the GEMV still ties or wins);
-    //   - 64x64 when rows > 32 and its grid has >= 96 workgroups, else the
-    //     32x64 two-slice tile (M = 64 x N = 2560: 4.0-4.5 vs 3.1-3.2
-    //     TFLOP/s; M >= 128 or N >= 6144: 64x64 by 5-15%).
+    // (benchmark/lowbit_tile_probe, Qwen3-4B kq3 shapes K x N = 2560 x 6144,
+    // 2560 x 19456 swiglu, 4096 x 2560, 9728 x 2560):
+    //   - rows <= 32: 32x64 two-slice tile; rows > 32: 64x64 (with split-K
+    //     the 64x64 wins from 48 rows on every shape: 64 rows N = 2560
+    //     235 / 539 us vs 279 / 622 for the 32x64);
+    //   - split-K pays on N = 2560 (S = 8): 32 rows 155 / 308 us vs 246 /
+    //     582 unsplit, 64 rows 235 / 539 vs 326 / 780 (the old 32x64
+    //     pick); N >= 6144 stays within +-5% (S 1-6);
+    //   - row floor 20 (both widths): the RM = 1 GEMV ties or wins up to
+    //     16 rows on every shape (16 rows: 189 / 584 / 121 / 250 us vs
+    //     198 / 584 / 151 / 298), the tile wins from 24 rows.
     // Other devices (NVIDIA / AMD / Intel natively, Apple without Metal 4)
     // take the same thresholds UNMEASURED: the kernel is portable, but the
-    // 96-workgroup cutoff is ~2.4x the 40 cores of this box and a 100+ SM
-    // dGPU would want the 32x64 tile longer; VKOP_LOWBIT_TILED_MIN_ROWS
-    // overrides the row floor (both widths), VKOP_LOWBIT_TILED=0 disables
-    // the route, VKOP_LOWBIT_TILED_CFG=64|32 pins the tile.
+    // 640-workgroup split target is ~16 per core of this 40-core GPU and a
+    // device with more / wider cores may want another
+    // (VKOP_LOWBIT_TILED_WG); VKOP_LOWBIT_TILED_MIN_ROWS overrides the row
+    // floor, VKOP_LOWBIT_TILED=0 disables the route,
+    // VKOP_LOWBIT_TILED_CFG=64|32 pins the tile, VKOP_LOWBIT_TILED_KSPLIT=S
+    // pins the split (1 = never).
     bool try_lowbit_tiled(int bits, int rows, int n, int k, int group, int act,
                           bool swiglu) {
-        static const bool env_on = [] {
-            const char *e = std::getenv("VKOP_LOWBIT_TILED");
-            return e == nullptr || std::atoi(e) != 0;
-        }();
-        static const int env_min_rows = [] {
-            const char *e = std::getenv("VKOP_LOWBIT_TILED_MIN_ROWS");
-            return (e != nullptr && *e) ? std::atoi(e) : 0;
-        }();
-        static const int env_cfg = [] {
-            const char *e = std::getenv("VKOP_LOWBIT_TILED_CFG");
-            return (e != nullptr && *e) ? std::atoi(e) : 0;
-        }();
-        const int min_rows =
-            env_min_rows > 0 ? env_min_rows : (n >= 4096 ? 12 : 20);
+        const bool env_on = lowbit_env("VKOP_LOWBIT_TILED", 1) != 0;
+        const int env_min_rows = lowbit_env("VKOP_LOWBIT_TILED_MIN_ROWS", 0);
+        const int env_cfg = lowbit_env("VKOP_LOWBIT_TILED_CFG", 0);
+        const int env_s = lowbit_env("VKOP_LOWBIT_TILED_KSPLIT", 0);
+        const int target = std::max(1, lowbit_env("VKOP_LOWBIT_TILED_WG", 640));
+        const int min_rows = env_min_rows > 0 ? env_min_rows : 20;
         if (!env_on || rows < min_rows || act < 0 || act > 2 ||
             k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
             return false;
         }
-        const int grid64 = UP_DIV(n, 64) * UP_DIV(rows, 64);
-        int cfg = (rows > 32 && grid64 >= 96) ? 0 : 1;  // 0: 64x64, 1: m32s
+        int cfg = rows > 32 ? 0 : 1;  // 0: 64x64, 1: m32s
         if (env_cfg == 64) cfg = 0;
         if (env_cfg == 32) cfg = 1;
-        int &state = lowbit_tile_state_[bits - 2][cfg];
-        if (state < 0) return false;
-        auto &pipe = lowbit_tile_pipe_[bits - 2][cfg];
-        if (!pipe) {
-            const std::string key = "buffer_matmul_lowbit_tile_kq" +
-                                    std::to_string(bits) +
-                                    (cfg == 0 ? "" : "_m32s");
-            try {
-                auto spv = resolve_spv(key.c_str());
-                const bool use_uab =
-                    update_after_bind_ &&
-                    m_dev_->is_support_descriptor_update_after_bind();
-                pipe = std::make_unique<VulkanPipeline>(
-                    m_dev_->getLogicalDevice(),
-                    std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
-                    sizeof(LowbitPC), spv.first, static_cast<int>(spv.second),
-                    use_uab, 0, nullptr);
-                for (auto &ds : lowbit_tile_ds_[bits - 2][cfg]) {
-                    ds = pipe->allocDescriptorSets();
-                }
-            } catch (const std::exception &e) {
-                // A model converted before these keys existed (or a driver
-                // that refuses the module): keep the GEMV.
-                std::fprintf(stderr,
-                             "[vkop] %s unavailable (%s); keeping the kq GEMV\n",
-                             key.c_str(), e.what());
-                pipe.reset();
-                state = -1;
-                return false;
-            }
-            state = 1;
+        // ABI 1 = the _ks key (split-K push constants), 0 = the unsuffixed
+        // key (original 24-byte block, direct dispatch only): a model
+        // converted before the _ks keys falls back to 0 with S = 1.
+        const std::string base = "buffer_matmul_lowbit_tile_kq" +
+                                 std::to_string(bits) +
+                                 (cfg == 0 ? "" : "_m32s");
+        VulkanPipeline *pipe = nullptr;
+        int abi = 1;
+        for (; abi >= 0; --abi) {
+            pipe = lowbit_variant_pipeline(
+                lowbit_tile_pipe_[bits - 2][cfg][abi],
+                lowbit_tile_state_[bits - 2][cfg][abi],
+                lowbit_tile_ds_[bits - 2][cfg][abi],
+                lowbit_tile_red_ds_[bits - 2][cfg][abi],
+                base + (abi ? "_ks" : ""), 0, abi == 0);
+            if (pipe != nullptr) break;
         }
-        lowbit_tile_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0};
-        const char *tag = cfg == 0 ? (swiglu ? "lowbit_tile_swiglu" : "lowbit_tile")
-                                   : (swiglu ? "lowbit_tile_m32s_swiglu"
-                                             : "lowbit_tile_m32s");
-        set_route(tag, 1, rows, n, k, 1);
-        VkDescriptorSet ds = lowbit_tile_ds_[bits - 2][cfg][m_id_];
-        fillDescriptorWrites(ds);
-        pipe->updateDescriptorSets(ds_writes_);
-        m_cmd_->bind(*pipe, ds);
-        m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_tile_pc_);
-        dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, cfg == 0 ? 64 : 32), 1,
-                            &lowbit_tile_pc_, sizeof(LowbitPC));
+        if (pipe == nullptr) return false;
+        const int bm = cfg == 0 ? 64 : 32;
+        int kspan = 0;
+        const int nsplit =
+            abi == 0 ? 1 : lowbit_ksplit(rows, n, k, bm, target, env_s, &kspan);
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), "lowbit_tile%s%s%s",
+                      cfg == 0 ? "" : "_m32s", nsplit > 1 ? "_ks" : "",
+                      swiglu ? "_swiglu" : "");
+        set_route(tag, 1, rows, n, k, nsplit);
+        VkDescriptorSet ds = lowbit_tile_ds_[bits - 2][cfg][abi][m_id_];
+        if (nsplit == 1) {
+            lowbit_tile_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0, 0, 0, 1, 0};
+            fillDescriptorWrites(ds);
+            pipe->updateDescriptorSets(ds_writes_);
+            m_cmd_->bind(*pipe, ds);
+            m_cmd_->push_constants(*pipe, sizeof(LowbitSplitPC), &lowbit_tile_pc_);
+            dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, bm), 1,
+                                &lowbit_tile_pc_, sizeof(LowbitSplitPC));
+            return true;
+        }
+        lowbit_tile_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0, 1, kspan,
+                           nsplit, 0};
+        lowbit_tile_red_pc_ = lowbit_tile_pc_;
+        lowbit_tile_red_pc_.mode = 2;
+        // Both builds are 128 threads: one per 8-column octet in the reduce.
+        record_lowbit_split(
+            *pipe, ds, lowbit_tile_red_ds_[bits - 2][cfg][abi][m_id_],
+            &lowbit_tile_pc_, &lowbit_tile_red_pc_, sizeof(LowbitSplitPC),
+            UP_DIV(n, 64), UP_DIV(rows, bm), nsplit, UP_DIV(n / 8, 128), rows);
         return true;
     }
 
@@ -4649,18 +4814,20 @@ class MatMulBuffer : public BufferFactory {
     // the weight's K-major blocks are dequantized into the threadgroup B tile
     // (core/MetalBridge.mm, WMODE 3), SwiGLU and the column bias in its
     // epilogue, so no scratch + pack pass. objs_ = [C, A, W, scale_min] here.
-    // Row floor VKOP_METAL4_KQ_MIN_ROWS (default 24): the tensor-op GEMM's
-    // cost is flat below ~64 rows (benchmark/metal4_kq_probe.cpp) but each
-    // one splits the Vulkan submit; the 4-row Vulkan kernel grows ~2 ms per
-    // prefill token on Qwen3-4B kq3, crossing the Metal route's ~95 ms near
-    // 24 rows (measured 11-142 rows, llm_chat second turns).
+    // Row floor VKOP_METAL4_KQ_MIN_ROWS (default 48): with split-K / short
+    // tiles the tensor-op GEMM costs ~0.3 ms per Qwen3-4B kq3 layer up to 16
+    // rows (benchmark/metal4_kq_probe.cpp), but each call splits the Vulkan
+    // submit (~0.3 ms per hop, ~45 ms per prefill), so below ~48 rows the
+    // split-K coop8 route wins on M5 Max (Qwen3-4B kq3 turns, Metal 4 vs
+    // coop8: 12 rows 57 vs 40 ms, 31 rows 63 vs 46, 48 rows 62 vs 62,
+    // 68 rows 76-90 vs 103). Every Metal 4 device is Apple, where coop8 runs.
     bool try_metal4_lowbit(
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs, int bits,
         int rows, int n, int k, int group) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_METAL4_KQ_MIN_ROWS");
-            return e ? std::atoi(e) : 24;
+            return e ? std::atoi(e) : 48;
         }();
         const core::ElemKind ak = outputs[0]->elem_kind();
         const bool half16 = ak == core::ElemKind::kFloat16;
@@ -4903,18 +5070,36 @@ class MatMulBuffer : public BufferFactory {
     // Cooperative-matrix kq GEMM (try_lowbit_coop): [bits - 2][bf16 act].
     // state 0 = not built yet, 1 = ready, -1 = rejected. flavor -1 = not
     // probed, 0 = none, 8 = Apple 8x8x8, 16 = KHR 16x16x16.
-    std::unique_ptr<VulkanPipeline> lowbit_coop_pipe_[3][2];
-    VkDescriptorSet lowbit_coop_ds_[3][2][vkop::kInflight] = {};
-    int lowbit_coop_state_[3][2] = {};
+    // [bits - 2][bf16 act][variant: 0 base (24-byte PC), 1 _ks, 2 _m32].
+    std::unique_ptr<VulkanPipeline> lowbit_coop_pipe_[3][2][3];
+    VkDescriptorSet lowbit_coop_ds_[3][2][3][vkop::kInflight] = {};
+    int lowbit_coop_state_[3][2][3] = {};
     int lowbit_coop_flavor_ = -1;
     uint32_t lowbit_coop_sgsize_ = 0;
-    LowbitPC lowbit_coop_pc_{};
+    // LowbitPC + the split-K fields (matmul_lowbit_coop.comp's and
+    // matmul_lowbit_tile.comp's pc; kspan counts 32-k blocks, which is the
+    // coop build's K step while it is built with KB = 1).
+    struct alignas(16) LowbitSplitPC {
+        int rows, N, K, group, act, swiglu;
+        int mode;   // 0 direct, 1 split-K partials, 2 split-K reduce
+        int kspan;  // mode 1: K steps per slice
+        int nsplit; // mode 2: slices to sum
+        int pad0;
+    };
+    LowbitSplitPC lowbit_coop_pc_{};
+    LowbitSplitPC lowbit_coop_red_pc_{};
+    VkDescriptorSet lowbit_coop_red_ds_[3][2][3][vkop::kInflight] = {};
+    // The split-K scratch this op last recorded against (kept alive).
+    std::shared_ptr<VulkanBuffer> lowbit_part_;
     // SIMT tiled kq GEMM (try_lowbit_tiled): [bits - 2][0 = 64x64, 1 = m32s];
     // state 0 = not built yet, 1 = ready, -1 = unavailable.
-    std::unique_ptr<VulkanPipeline> lowbit_tile_pipe_[3][2];
-    VkDescriptorSet lowbit_tile_ds_[3][2][vkop::kInflight] = {};
-    int lowbit_tile_state_[3][2] = {};
-    LowbitPC lowbit_tile_pc_{};
+    // [bits - 2][cfg][abi: 0 base (24-byte PC), 1 _ks].
+    std::unique_ptr<VulkanPipeline> lowbit_tile_pipe_[3][2][2];
+    VkDescriptorSet lowbit_tile_ds_[3][2][2][vkop::kInflight] = {};
+    int lowbit_tile_state_[3][2][2] = {};
+    LowbitSplitPC lowbit_tile_pc_{};
+    LowbitSplitPC lowbit_tile_red_pc_{};
+    VkDescriptorSet lowbit_tile_red_ds_[3][2][2][vkop::kInflight] = {};
     int hadamard_ = 0;
     bool hadamard_unavailable_ = false;
     std::unique_ptr<VulkanPipeline> hadamard_pipe_;
