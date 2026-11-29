@@ -1381,6 +1381,17 @@ class FusionOptimizer:
                 priority=98,
             )
         )
+        # The MoE router's island: Cast(f16->f32) -> Softmax -> TopK, values
+        # -> Cast(f32->f16) (HF's softmax(router_logits, dtype=float)). Same
+        # priority and reasoning as the plain island below.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_fp32_router_island",
+                FusionOptimizer.match_fp32_router_island,
+                FusionOptimizer.fold_fp32_router_island,
+                priority=97,
+            )
+        )
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "fold_fp32_softmax_island",
@@ -2369,6 +2380,72 @@ class FusionOptimizer:
         del dag_model.nodes[up.name]
         del dag_model.nodes[down.name]
         dag_model.nodes[sm.name] = fused
+        return True
+
+    # ---- fp32 router island (MoE) ----
+    # HF routers compute softmax(router_logits, dtype=float) and cast the
+    # top-k weights back to the model dtype:
+    #     Cast(f16->f32) -> Softmax -> TopK -> values: Cast(f32->f16)
+    #                                       -> indices (the expert ids)
+    # Two of the layer's dispatches do nothing the kernels do not already do:
+    # the fp16 Softmax reduces and exponentiates in fp32 registers and rounds
+    # once to fp16, which is exactly the fp32 softmax followed by the
+    # down-cast, so the routing weights come out bit-identical. What changes
+    # is only that TopK ranks the fp16-ROUNDED probabilities: two experts
+    # whose fp32 probabilities round to the same half tie, and TopK keeps the
+    # lower index. Such a pair carries the same weight to fp16 precision.
+    @staticmethod
+    def match_fp32_router_island(dag_model):
+        F16, F32 = 10, 1
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        matches = []
+        for tk in dag_model.nodes.values():
+            if tk.op_type != "TopK" or len(tk.outputs) != 2:
+                continue
+            sm = producer.get(tk.inputs[0]["name"])
+            if (sm is None or sm.op_type != "Softmax" or len(sm.inputs) != 1
+                    or len(sm.outputs) != 1):
+                continue
+            sm_cons = consumers.get(sm.outputs[0]["name"], [])
+            if len(sm_cons) != 1 or sm_cons[0][0].name != tk.name:
+                continue
+            up = producer.get(sm.inputs[0]["name"])
+            if up is None or up.op_type != "Cast" or up.attributes.get("to") != F32:
+                continue
+            if FusionOptimizer._tensor_dtype(dag_model, up.inputs[0]["name"]) != F16:
+                continue
+            up_cons = consumers.get(up.outputs[0]["name"], [])
+            if len(up_cons) != 1 or up_cons[0][0].name != sm.name:
+                continue
+            v_cons = consumers.get(tk.outputs[0]["name"], [])
+            if len(v_cons) != 1:
+                continue
+            down = v_cons[0][0]
+            if down.op_type != "Cast" or down.attributes.get("to") != F16:
+                continue
+            if tk.outputs[0]["name"] in {o["name"] for o in dag_model.outputs}:
+                continue
+            matches.append({"up": up, "softmax": sm, "topk": tk, "down": down})
+        print(f"Found {len(matches)} fp32 router islands for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_fp32_router_island(dag_model, match) -> bool:
+        up, sm, tk, down = (match["up"], match["softmax"], match["topk"],
+                            match["down"])
+        for n in (up, sm, tk, down):
+            if n.name not in dag_model.nodes:
+                return False
+        probs = dict(sm.outputs[0], dtype=10)
+        dag_model.nodes[sm.name] = Node(
+            op_type="Softmax", name=sm.name, attributes=dict(sm.attributes),
+            inputs=[up.inputs[0]], outputs=[probs])
+        dag_model.nodes[tk.name] = Node(
+            op_type="TopK", name=tk.name, attributes=dict(tk.attributes),
+            inputs=[dict(probs)] + tk.inputs[1:],
+            outputs=[down.outputs[0], tk.outputs[1]])
+        del dag_model.nodes[up.name]
+        del dag_model.nodes[down.name]
         return True
 
     @staticmethod
