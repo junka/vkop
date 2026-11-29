@@ -566,7 +566,12 @@ _SECONDARY: Dict[tuple, List[str]] = {
     ],
     ("ScatterND", "buffer"): ["buffer_scatternd_bda"],
     ("Slice", "buffer"): ["buffer_slice_bda", "buffer_slice_bda_fp16"],
-    ("Split", "buffer"): ["buffer_split_bda", "buffer_split_bda_fp16"],
+    ("Split", "buffer"): [
+        "buffer_split_bda",
+        "buffer_split_bda_fp16",
+        # one-dispatch multi-output split; optional at run time
+        "buffer_split_multi",
+    ],
     # Both spellings: the descriptor form is what a non-BDA device resolves,
     # and the runtime's post-process TopK registers through the same key
     # lookup. Listing only _bda left a model converted with this table with no

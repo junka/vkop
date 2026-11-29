@@ -209,3 +209,45 @@ TEST(SplitTest, SplitOuterAxisContiguousBuffer) {
     };
     EXPECT_TRUE(fp16.run_test({fp16.input, fp16.split_}, out16, attrs16));
 }
+// One-dispatch multi-output path (buffer/split_multi.comp). An inner-axis split
+// with an outer dim > 1 cannot be a zero-copy view, so SplitBuffer writes every
+// piece (up to four) in one dispatch. Covers the Qwen3.5 in_proj shape at q=2
+// (four uneven pieces), odd piece totals (an fp16 word straddles two outer
+// rows), a middle-axis split, and > 4 pieces, which falls back to the
+// per-output passes.
+TEST(SplitTest, SplitMultiOutputBuffer) {
+    vkop::tests::ScopedBufferBackend buffer;
+    const std::vector<std::tuple<std::vector<int>, int, std::vector<int64_t>>>
+        cases = {
+            {{1, 2, 8224}, 2, {6144, 2048, 16, 16}},
+            {{1, 3, 10}, 2, {3, 4, 3}},
+            {{2, 5, 7}, 1, {1, 2, 2}},
+            {{3, 9}, 1, {9}},
+            {{1, 4, 12}, 2, {2, 2, 2, 2, 2, 2}},
+        };
+    for (const auto &c : cases) {
+        auto [shape, axis, splits] = c;
+        LOG_INFO("Testing Split multi-output: rank %zu axis %d, %zu pieces",
+                 shape.size(), axis, splits.size());
+        SplitTest<float> fp32(shape, axis, splits);
+        std::vector<std::shared_ptr<vkop::core::ITensor>> out32(
+            fp32.outputs.begin(), fp32.outputs.end());
+        EXPECT_TRUE(fp32.run_test(
+            {fp32.input, fp32.split_}, out32,
+            [&fp32](std::unique_ptr<vkop::ops::Operator> &op) {
+                auto *s = dynamic_cast<Split *>(op.get());
+                ASSERT_NE(s, nullptr);
+                s->setAttribute(fp32.attributes);
+            }));
+        SplitTest<uint16_t> fp16(shape, axis, splits);
+        std::vector<std::shared_ptr<vkop::core::ITensor>> out16(
+            fp16.outputs.begin(), fp16.outputs.end());
+        EXPECT_TRUE(fp16.run_test(
+            {fp16.input, fp16.split_}, out16,
+            [&fp16](std::unique_ptr<vkop::ops::Operator> &op) {
+                auto *s = dynamic_cast<Split *>(op.get());
+                ASSERT_NE(s, nullptr);
+                s->setAttribute(fp16.attributes);
+            }));
+    }
+}

@@ -2,6 +2,10 @@
 #ifndef OPS_SPLIT_HPP_
 #define OPS_SPLIT_HPP_
 
+#include <array>
+#include <cstdlib>
+#include <cstring>
+
 #include "ops/BufferBase.hpp"
 #include "ops/Operator.hpp"
 #include "ops/PimplFacade.hpp"
@@ -307,6 +311,28 @@ class SplitBuffer : public BufferFactory {
         });
         auto in_buf = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
 
+        // Bind every output up front; both paths below address them by index.
+        std::vector<std::shared_ptr<VulkanResource>> out_bufs;
+        out_bufs.reserve(num_outputs_);
+        for (int i = 0; i < num_outputs_; ++i) {
+            auto out_shape = in_shape;
+            out_shape[axis_] = static_cast<int>(split_vec[i]);
+            dispatch_by_dtype(outputs[i]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                auto output = core::as_tensor<T>(outputs[i]);
+                if (output->num_elements() != total_elems(out_shape)) {
+                    output->resize(out_shape);
+                }
+                bind_ssbo<T>(outputs[i], /*is_output=*/true);
+            });
+            out_bufs.push_back(objs_.back());
+        }
+
+        if (try_multi_dispatch(inputs[0], in_buf, out_bufs, in_shape,
+                               split_vec)) {
+            return;
+        }
+
         std::vector<VkDescriptorSet> pass_ds(num_outputs_);
         for (int i = 0; i < num_outputs_; ++i) {
             pass_ds[i] = allocPassDescriptorSet();
@@ -317,21 +343,12 @@ class SplitBuffer : public BufferFactory {
             auto out_shape = in_shape;
             out_shape[axis_] = static_cast<int>(split_vec[i]);
             int out_total = total_elems(out_shape);
-
-            dispatch_by_dtype(outputs[i]->dtype(), [&](auto dummy) {
-                using T = decltype(dummy);
-                auto output = core::as_tensor<T>(outputs[i]);
-                if (output->num_elements() != total_elems(out_shape)) {
-                    output->resize(out_shape);
-                }
-                bind_ssbo<T>(outputs[i], /*is_output=*/true);
-            });
             // layout [output, input] — matches split.comp (binding 0 =
             // uOutput writeonly, binding 1 = uInput readonly). The previous
             // {input, output} order bound the input as the write target,
             // clobbering the producer's output (e.g. the qkv Transpose).
             std::vector<std::shared_ptr<VulkanResource>> ordered = {
-                objs_.back(), in_buf};
+                out_bufs[i], in_buf};
             objs_ = ordered;
 
             SplitPC pc{};
@@ -350,12 +367,113 @@ class SplitBuffer : public BufferFactory {
         }
     }
 
+    // One dispatch for up to four pieces (buffer/split_multi.comp). Returns
+    // false -- and records nothing -- when the module is absent from the
+    // model's archive (an older .vkopbin), VKOP_SPLIT_MULTI=0, the split has
+    // > 4 pieces, or the element is not 2 or 4 bytes; the caller then runs the
+    // per-output passes.
+    struct SplitMultiPC {
+        int outer, axis_len, inner, nout, half_, pad0, pad1, pad2;
+        int offs[8];
+    };
+    bool try_multi_dispatch(
+        const std::shared_ptr<core::ITensor> &input,
+        const std::shared_ptr<VulkanResource> &in_buf,
+        const std::vector<std::shared_ptr<VulkanResource>> &out_bufs,
+        const std::vector<int> &in_shape,
+        const std::vector<int64_t> &split_vec) {
+        const int n = static_cast<int>(out_bufs.size());
+        if (n < 1 || n > 4) return false;
+        if (!multi_tried_) {
+            multi_tried_ = true;
+            const char *e = std::getenv("VKOP_SPLIT_MULTI");
+            if (!(e && std::strcmp(e, "0") == 0)) {
+                try {
+                    auto spv = resolve_spv("buffer_split_multi");
+                    const bool uab =
+                        update_after_bind_ &&
+                        m_dev_->is_support_descriptor_update_after_bind();
+                    multi_pipeline_ = std::make_unique<VulkanPipeline>(
+                        m_dev_->getLogicalDevice(),
+                        std::vector<VkDescriptorType>(
+                            5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+                        sizeof(SplitMultiPC), spv.first, spv.second, uab,
+                        required_subgroup_size_, pipeline_cache_);
+                } catch (const std::exception &) {
+                    multi_pipeline_.reset();  // older archive: per-output path
+                }
+            }
+        }
+        if (!multi_pipeline_) return false;
+        size_t esz = 0;
+        if (input->dtype() == typeid(uint16_t)) esz = 2;
+        else if (input->dtype() == typeid(float) ||
+                 input->dtype() == typeid(int)) esz = 4;
+        if (esz == 0) return false;
+        for (const auto &b : out_bufs)
+            if (!b || b->getResourceType() != ResourceType::VK_BUFFER)
+                return false;
+        if (!in_buf || in_buf->getResourceType() != ResourceType::VK_BUFFER)
+            return false;
+
+        SplitMultiPC pc{};
+        pc.outer = 1;
+        for (int d = 0; d < axis_; ++d) pc.outer *= in_shape[d];
+        pc.axis_len = in_shape[axis_];
+        pc.inner = 1;
+        for (size_t d = axis_ + 1; d < in_shape.size(); ++d)
+            pc.inner *= in_shape[d];
+        pc.nout = n;
+        pc.half_ = esz == 2 ? 1 : 0;
+        int64_t words = 0;
+        int off = 0;
+        for (int i = 0; i < n; ++i) {
+            pc.offs[i] = off;
+            off += static_cast<int>(split_vec[i]);
+            const int64_t total = static_cast<int64_t>(pc.outer) *
+                                  split_vec[i] * pc.inner;
+            words += esz == 2 ? (total + 1) / 2 : total;
+        }
+        pc.offs[n] = off;
+        if (words == 0) return false;
+
+        // Binding order matches split_multi.comp; unused slots repeat out0.
+        objs_ = {out_bufs[0], in_buf, n > 1 ? out_bufs[1] : out_bufs[0],
+                 n > 2 ? out_bufs[2] : out_bufs[0],
+                 n > 3 ? out_bufs[3] : out_bufs[0]};
+        if (!multi_ds_[m_id_])
+            multi_ds_[m_id_] = multi_pipeline_->allocDescriptorSets();
+        std::vector<VkWriteDescriptorSet> writes(objs_.size());
+        for (size_t i = 0; i < objs_.size(); ++i) {
+            writes[i] = {};
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = multi_ds_[m_id_];
+            writes[i].dstBinding = static_cast<uint32_t>(i);
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
+                objs_[i]->getDescriptorInfo());
+        }
+        multi_pipeline_->updateDescriptorSets(writes);
+        m_cmd_->bind(*multi_pipeline_, multi_ds_[m_id_]);
+        m_cmd_->push_constants(*multi_pipeline_,
+                               static_cast<uint32_t>(sizeof(pc)), &pc);
+        // objs_ above is also what the replay fingerprint hashes.
+        dispatch_and_record(
+            static_cast<int>(UP_DIV(words, static_cast<int64_t>(256))), 1, 1,
+            &pc, sizeof(pc));
+        return true;
+    }
+
     int axis_ = 1;
     int num_outputs_ = 0;
     // The ONNX `split` attribute, empty when the graph passes the extents as a
     // second input instead. Checked before the even-division fallback, which is
     // only correct for an equal split.
     std::vector<int> split_attr_;
+    std::unique_ptr<VulkanPipeline> multi_pipeline_;
+    std::array<VkDescriptorSet, vkop::kInflight> multi_ds_{};
+    bool multi_tried_ = false;
 };
 
 // PIMPL façade: buffer SSBO impl when backend_buffer is set, else image.

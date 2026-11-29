@@ -1,0 +1,91 @@
+#version 450 core
+
+// Split, every output in ONE dispatch (key buffer_split_multi).
+//
+// The per-output split.comp costs one dispatch (plus its barrier) per piece. A
+// fused in_proj split into four pieces at q > 1 (the zero-copy view only
+// applies when nothing before the axis is > 1) then spends ~0.04 ms on a few
+// KB of data, x42 per Qwen3.5 forward. Here one thread owns one output WORD of
+// whichever piece its index falls in; the piece is picked by walking the
+// (<= 4) cumulative word counts.
+//
+// The copy is bit-exact: 16-bit elements are moved as raw halves (fp16, bf16
+// or int16 alike), 32-bit elements as raw words -- no float round trip.
+//
+// Bindings: 0 = out0, 1 = input, 2..4 = out1..out3 (unused ones repeat out0
+// and are never written).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Out0 { uint data[]; } uOut0;
+layout(set = 0, binding = 1) readonly buffer In { uint data[]; } uIn;
+layout(set = 0, binding = 2) buffer Out1 { uint data[]; } uOut1;
+layout(set = 0, binding = 3) buffer Out2 { uint data[]; } uOut2;
+layout(set = 0, binding = 4) buffer Out3 { uint data[]; } uOut3;
+
+layout(push_constant) uniform PC_uSplitMulti {
+    int outer;     // product of the dims before the axis
+    int axis_len;  // input extent along the axis
+    int inner;     // product of the dims after the axis
+    int nout;      // 1..4
+    int half_;     // 1: 16-bit elements (two per word), 0: 32-bit
+    int _pad0;
+    int _pad1;
+    int _pad2;
+    int offs[8];   // offs[i] = start of piece i along the axis, offs[nout] = axis_len
+} uPC;
+
+uint load_elem(int idx) {
+    if (uPC.half_ != 0) {
+        uint w = uIn.data[idx >> 1];
+        return (idx & 1) != 0 ? (w >> 16) : (w & 0xFFFFu);
+    }
+    return uIn.data[idx];
+}
+
+void store_word(int piece, int word, uint v) {
+    if (piece == 0) uOut0.data[word] = v;
+    else if (piece == 1) uOut1.data[word] = v;
+    else if (piece == 2) uOut2.data[word] = v;
+    else uOut3.data[word] = v;
+}
+
+void main() {
+    int gid = int(gl_GlobalInvocationID.x);
+    int piece = -1;
+    int word = gid;
+    int len = 0;
+    int total = 0;
+    for (int i = 0; i < uPC.nout; ++i) {
+        len = uPC.offs[i + 1] - uPC.offs[i];
+        total = uPC.outer * len * uPC.inner;
+        int words = uPC.half_ != 0 ? (total + 1) / 2 : total;
+        if (word < words) {
+            piece = i;
+            break;
+        }
+        word -= words;
+    }
+    if (piece < 0) return;
+
+
+    int row = len * uPC.inner;                 // piece elements per outer step
+    int in_row = uPC.axis_len * uPC.inner;     // input elements per outer step
+    int base = uPC.offs[piece] * uPC.inner;
+
+    if (uPC.half_ != 0) {
+        int e0 = 2 * word;
+        int o0 = e0 / row;
+        uint lo = load_elem(o0 * in_row + base + (e0 - o0 * row));
+        uint hi = 0u;
+        int e1 = e0 + 1;
+        if (e1 < total) {
+            int o1 = e1 / row;
+            hi = load_elem(o1 * in_row + base + (e1 - o1 * row));
+        }
+        store_word(piece, word, lo | (hi << 16));
+    } else {
+        int o = word / row;
+        store_word(piece, word, load_elem(o * in_row + base + (word - o * row)));
+    }
+}
