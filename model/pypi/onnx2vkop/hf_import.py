@@ -380,7 +380,11 @@ def _splice_stack(proto, name: str, shape, keys, index,
             raise HFImportError(f"{name}: stack mixes {dtype} and "
                                 f"{e['dtype']}")
         dtype = e["dtype"]
-        if not e["shape"] or int(e["shape"][-1]) != int(shape[-1]):
+        # A 1-D stack (a fused projection's bias) concatenates vectors; a
+        # 2-D+ one stacks rows, which must all be the traced row width.
+        if not e["shape"] or (len(shape) > 1 and len(e["shape"]) > 1 and
+                              int(e["shape"][-1]) != int(shape[-1])) or \
+                (len(shape) > 1) != (len(e["shape"]) > 1):
             raise HFImportError(f"{name}: stack source {k} shape "
                                 f"{e['shape']} does not tile {list(shape)} "
                                 f"(row width differs)")

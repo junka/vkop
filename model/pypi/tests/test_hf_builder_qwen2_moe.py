@@ -283,3 +283,47 @@ def test_residual_add_follows_the_moe_sum_directly(tmp_path):
         assert moe_sum.op_type == "Add"
         (res_add,) = readers[moe_sum.output[0]]
         assert res_add.op_type == "Add"
+
+
+def test_qkv_is_one_projection_streamed_from_the_checkpoint(tmp_path):
+    """q/k/v_proj run as ONE MatMul + bias Add + Split; the fused weight and
+    bias are the checkpoint's q, k, v tensors back to back (a stack, never
+    concatenated in RAM), converted bf16 -> fp16."""
+    safetensors = pytest.importorskip("safetensors.torch")
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    _path, m = _export(ckpt)
+    nodes = list(m.graph.node)
+    assert sum(n.op_type == "Split" for n in nodes) == 2
+    for n in nodes:
+        assert not any(p in i for i in n.input
+                       for p in ("q_proj", "k_proj", "v_proj")), n.name
+
+    out = tmp_path / "m.vkopbin"
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
+         "-o", str(out), "-q", "fp16"],
+        cwd=_PYPI, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+    from onnx2vkop.inspect import ModelView
+    view = ModelView(str(out))
+    rows = {r["name"]: r for r in view.initializers()}
+    tensors = {}
+    for f in os.listdir(ckpt):
+        if f.endswith(".safetensors"):
+            tensors.update(safetensors.load_file(os.path.join(ckpt, f)))
+    data = out.read_bytes()
+    for L in range(2):
+        at = f"model.layers.{L}.self_attn."
+        for name, kind in ((f"layers.{L}.self_attn.qkv_weight", "weight"),
+                           (f"layers.{L}.self_attn.qkv_bias", "bias")):
+            r = rows[name]
+            want = torch.cat([tensors[f"{at}{q}.{kind}"].float().flatten()
+                              for q in ("q_proj", "k_proj", "v_proj")])
+            want = want.half().numpy().tobytes()
+            assert r["size"] == len(want), name
+            if view.external_blob_trailer is not None and \
+                    r.get("offset") is not None and r["size"] >= 4096:
+                off = view.external_blob_trailer + r["offset"]
+                assert data[off:off + len(want)] == want, name
+            else:
+                assert want in data, name
