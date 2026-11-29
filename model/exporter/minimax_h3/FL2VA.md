@@ -865,6 +865,21 @@ deleted on 2026-11-28. The exporters rebuild any of them.
 - The 4-step LoRA is trained for 768p; try it at 1344×768 (needs the
   activation budget at ~3× the rows).
 - The int4 coop8 B stage's remaining ~7 % against fp16 B (§6a).
+- Metal 4 GEMM route (972a834). The DiT's int4 GEMMs run on the M5 GPU's
+  neural accelerators through Metal 4 tensor ops (core/MetalBridge.mm,
+  VK_EXT_metal_objects), between two Vulkan submits in graph mode.
+  `VKOP_METAL4=0` turns it off.
+  - Probes: tensor-op fp16/bf16 GEMM ~50 TFLOP/s, int8 x int8 ~97 TOPS,
+    bf16 x int4 g128 ~40 (`benchmark/metal4_gemm_*probe.mm`); the bridge
+    kernel reaches 30-38 at the DiT shapes; the coop8 kernel gets ~10.
+  - One block: 276 → 130 ms at 512×288, 7.0 → 5.5 s at 1080p, outputs within
+    bf16 rounding.
+  - Turbo 4-step at 512×288: 12.1 → 5.7 s/step. After 4 steps the latents
+    differ from the coop8 run by 16 % rel rms (cos 0.987), as any
+    accumulation-order change does over a trajectory; the frames look the
+    same.
+  - Attention (~3.4 s of the 5.5 s block at 1080p) is now the large part; a
+    tensor-op flash attention is the next step.
 - Attention. The bf16 coop8 flash kernel stages every K/V tile once per
   64-row Q block, and each staging decoded bf16, scanned the tile max (a
   workgroup reduction) and range-scaled into fp16. The op now converts K and
