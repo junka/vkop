@@ -817,7 +817,7 @@ Peak is now ≈ 10.8 GB weights + ~0.14 MB per row (planned). Measured turbo
 |---|---|---|---|
 | 512×288 | 2687 | 11.9 | 11.4 GB |
 | 704×384 | 4727 | 23.5 | 11.3 GB (planned) |
-| 1344×768 (768p) | 17375 | 123.5 | 13.0 GB (planned) |
+| 1344×768 (768p) | 17375 | 123.5 (74.0 with Metal 4 GEMM) | 13.0 GB (planned) |
 | 1920×1088 (1080p) | 34919 | 451.7 | 18.7 GB (pool; ~15.5 planned) |
 
 The driver releases the DiT before the decoders load. At 768p the VAE takes
@@ -878,6 +878,10 @@ deleted on 2026-11-28. The exporters rebuild any of them.
     differ from the coop8 run by 16 % rel rms (cos 0.987), as any
     accumulation-order change does over a trajectory; the frames look the
     same.
+  - Turbo 4-step at 1344×768: 123.5 → 74.0 s/step (−40 %, kv16 included;
+    71.5/72.4/75.5/76.4 s as the GPU warms), peak 17.0 GB, VAE unchanged
+    (86.7 s). Latents vs the old run: 18 % rel rms (cos 0.983); frames look
+    the same.
   - Attention (~3.4 s of the 5.5 s block at 1080p) is now the large part; a
     tensor-op flash attention is the next step.
 - Attention. The bf16 coop8 flash kernel stages every K/V tile once per
