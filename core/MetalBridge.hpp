@@ -38,7 +38,10 @@ namespace metal4 {
 //   w8 = true:  B one byte per value [K, N] row-major with fp32 column scales
 //               [N]; fmt 0 int8, 1 fp8 e4m3fn, 2 fp8 e5m2;
 //   dense:      B the activation's own type [K, N] row-major, no scale (s
-//               may be null).
+//               may be null);
+//   kq = 2/3/4: B the K-major affine low-bit payload of core::ElemKind::kKq2
+//               (shaders/buffer/matmul_lowbit.comp has the layout), s the fp16
+//               (scale, min) table [N, K / group, 2]; w = code * scale + min.
 // half: fp16 activations / output (else bf16).
 // bias (optional): fp32 [N], added to the scaled product (MatMul col_bias=1).
 // swiglu: B's columns are interleaved gate/up four at a time and C is
@@ -47,6 +50,7 @@ struct GemmW4 {
     std::shared_ptr<VulkanBuffer> a, b, s, c, bias, gscale;
     int M = 0, N = 0, K = 0, group = 0;
     int fmt = 0;
+    int kq = 0;  // 2 / 3 / 4: K-major affine low-bit weight (w8 / dense false)
     bool swiglu = false;
     bool w8 = false;
     bool dense = false;
@@ -93,6 +97,8 @@ bool gemm_w4_eligible(int M, int N, int K, int group);
 bool gemm_w8_eligible(int M, int N, int K);
 // The dense fp16/bf16 form: N % 64, K % 64.
 bool gemm_dense_eligible(int M, int N, int K);
+// The kq form: N % 64, K % 64, group % 32 == 0 dividing K.
+bool gemm_kq_eligible(int M, int N, int K, int group);
 // Encodes and commits the GEMM on the bridge's Metal queue, ordered after
 // `after_sem` reaching `after_val` (VK_NULL_HANDLE: no wait). Returns the
 // timeline semaphore / value its completion signals, for the next Vulkan
@@ -104,6 +110,7 @@ inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_w4_eligible(int, int, int, int) { return false; }
 inline bool gemm_w8_eligible(int, int, int) { return false; }
 inline bool gemm_dense_eligible(int, int, int) { return false; }
+inline bool gemm_kq_eligible(int, int, int, int) { return false; }
 inline void gemm_w4(VulkanDevice *, const GemmW4 &, VkSemaphore, uint64_t,
                     VkSemaphore *, uint64_t *) {}
 inline bool attention_supported(VulkanDevice *) { return false; }

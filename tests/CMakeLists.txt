@@ -58,6 +58,7 @@ set(TEST_SOURCES
     SigmoidTest.cpp
     SoftplusTest.cpp
     MatMulTest.cpp
+    MatMulLowbitTest.cpp
     GemmTest.cpp
     ReduceTest.cpp
     ReshapeTest.cpp

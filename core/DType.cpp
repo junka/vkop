@@ -32,6 +32,10 @@ constexpr NameEntry kNames[] = {
     // Not an ONNX name (see the ElemKind comment): vkop's converter writes it,
     // and only the buffer MatMul kernel reads it.
     {"nf4", ElemKind::kNF4},
+    // vkop's K-major affine low-bit weights (see ElemKind::kKq2).
+    {"kq2", ElemKind::kKq2},
+    {"kq3", ElemKind::kKq3},
+    {"kq4", ElemKind::kKq4},
 };
 
 const char *kind_label(ElemKind kind) {
@@ -96,6 +100,9 @@ bool storage_matches_kind(const std::type_info &storage, ElemKind kind) {
     case ElemKind::kInt4:
     case ElemKind::kUint4:
     case ElemKind::kNF4:
+    case ElemKind::kKq2:
+    case ElemKind::kKq3:
+    case ElemKind::kKq4:
         return false;
     }
     return false;

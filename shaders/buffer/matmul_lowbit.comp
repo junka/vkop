@@ -1,0 +1,299 @@
+#version 450
+// K-major affine low-bit weight-only MatMul (kq2 / kq3 / kq4):
+//
+//     C[rows, N] = A[rows, K] x W[K, N],   W[k, n] = q[k, n] * scale[n, g] + min[n, g]
+//
+// with q an unsigned BITS-bit code and g = k / group. Built per BITS (2, 3, 4)
+// and per RM, the activation rows one workgroup carries (1 for decode, 4 for
+// the multi-row fallback); see CMakeLists.txt for the keys.
+//
+// Layout (core::ElemKind::kKq2 has the contract; the converter writes it):
+//   B (binding 2): every output column n is one contiguous run of K / 32
+//     blocks, block kb holding k = 32 kb .. 32 kb + 31 in BITS uint32 words,
+//     packed so one unpackUnorm4x8 decodes four CONSECUTIVE k:
+//       BITS 4: word j (k 8j..8j+7):   byte b, nibble p   -> k = 8j + 4p + b
+//       BITS 2: word j (k 16j..16j+15): byte b, bit pair p -> k = 16j + 4p + b
+//       BITS 3: words 0, 1 = the low two bits exactly as BITS 2; word 2 the
+//               high bit: byte b, bit p -> k = 4p + b
+//   scale (binding 3): fp16 [N, K / group, 2] = (scale, min) per (column,
+//     group), one uint32 word each.
+//
+// Geometry: 256 lanes = 8 teams of 32. A team owns R = 4 consecutive output
+// columns and RM rows; its 32 lanes walk the K blocks 32 apart (lane l takes
+// blocks l, l + 32, ...), so the team's weight read is 32 consecutive blocks
+// of one column -- coalesced at any N, which is what the [K, N] row-major
+// nibble layout of matmul.comp is not on a narrow-N projection (measured,
+// benchmark/lowbit_gemv_probe). Each lane reuses one block's activations and
+// their sum across its R columns: the min term needs no per-column work,
+//   sum_k a_k (s q_k + m) = s * sum_k a_k q_k + m * sum_k a_k.
+// The workgroup's 32 column sums meet in shared memory and one lane stores
+// each output word -- applying silu(g) * u there under swiglu (the gate/up
+// fold's octets g0..g3 u0..u3 never straddle a workgroup), so the fold needs
+// no pack pass.
+// Grid: x = ceil(N / 32), y = ceil(rows / RM).
+//
+// Tuning (benchmark/lowbit_gemv_probe/bench_real.cpp, M5 Max, Qwen3-4B
+// shapes, kq3): this geometry sits at ~330-400 GB/s of weight traffic once
+// the ~8 us per-dispatch floor is taken out. Measured and rejected: R = 1/2/8,
+// splitting a column's K blocks over 2 or 4 teams (more workgroups for
+// N = 2560), 16 or 8 lanes per column (balances K = 2560's 80 blocks), and two
+// blocks in flight per lane -- all equal or 3-30% slower. What did pay: the
+// spirv-opt'd module (CMakeLists.txt builds these keys with -O) -- 8-10% on
+// the N >= 6144 GEMVs, ~3% per token on Qwen3-4B kq3 decode.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#ifndef BITS
+#define BITS 3
+#endif
+#ifndef RM
+#define RM 1
+#endif
+// Tuning knobs (defaults measured best, see the header): R output columns per
+// team; KS teams splitting one column group's K blocks; S lanes per column
+// (32: the whole team walks one column); UN blocks per lane per loop trip.
+#ifndef R
+#define R 4
+#endif
+#ifndef KS
+#define KS 1
+#endif
+#ifndef S
+#define S 32
+#endif
+#ifndef UN
+#define UN 1
+#endif
+#define SLOTS (32 / S)       // column slots per team
+#define RL (R / SLOTS)       // columns one lane carries
+#define CG (8 / KS)          // column groups per workgroup
+#define WGC (CG * R)         // output columns per workgroup
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out { uint o[]; };
+layout(set = 0, binding = 1) readonly buffer Act { uvec4 a4[]; };
+layout(set = 0, binding = 2) readonly buffer Wts { uint w[]; };
+layout(set = 0, binding = 3) readonly buffer Scl { uint sm[]; };
+
+layout(push_constant) uniform PC {
+    int rows;   // flattened batch * M
+    int N;      // product columns (2 * N_up under swiglu)
+    int K;
+    int group;  // K values per (scale, min) pair; a multiple of 32
+    int act;    // A and C element format: 0 fp32, 1 fp16, 2 bf16
+    int swiglu; // 1: N columns are octets g0..g3 u0..u3; write silu(g) * u
+} pc;
+
+#include "../common/bf16.comp"
+
+shared float red[256 * R * RM];
+shared float res[KS][RM][WGC];
+
+// The 32 activations of block kb of row `row` as 8 vec4 (k ascending).
+void load_act(int row, uint kb, out vec4 av[8]) {
+    if (pc.act == 0) {
+        const uint base = (uint(row) * uint(pc.K) + kb * 32u) >> 2;
+        [[unroll]] for (int j = 0; j < 8; ++j) av[j] = uintBitsToFloat(a4[base + j]);
+    } else {
+        const uint base = (uint(row) * uint(pc.K) + kb * 32u) >> 3;
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+            const uvec4 h = a4[base + j];
+            if (pc.act == 1) {
+                av[2 * j] = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+                av[2 * j + 1] = vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w));
+            } else {
+                av[2 * j] = vec4(unpackBF16x2(h.x), unpackBF16x2(h.y));
+                av[2 * j + 1] = vec4(unpackBF16x2(h.z), unpackBF16x2(h.w));
+            }
+        }
+    }
+}
+
+// dot(32 activations, 32 codes of block kb of column n decoded as unorm,
+// i.e. code / 255).
+float dot_codes(uint n, uint kb, uint nb, vec4 av[8]) {
+    const uint wb = (n * nb + kb) * BITS;
+#if BITS == 4
+    float d = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const uint x = w[wb + j];
+        d += dot(av[2 * j], unpackUnorm4x8(x & 0x0F0F0F0Fu)) +
+             dot(av[2 * j + 1], unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu));
+    }
+    return d;
+#elif BITS == 2
+    float d = 0.0;
+    [[unroll]] for (int j = 0; j < 2; ++j) {
+        const uint x = w[wb + j];
+        [[unroll]] for (int p = 0; p < 4; ++p)
+            d += dot(av[4 * j + p], unpackUnorm4x8((x >> (2 * p)) & 0x03030303u));
+    }
+    return d;
+#else
+    const uint x0 = w[wb], x1 = w[wb + 1], h = w[wb + 2];
+    float d = 0.0;
+    [[unroll]] for (int t = 0; t < 8; ++t) {
+        const uint lo = ((t < 4 ? x0 : x1) >> (2 * (t & 3))) & 0x03030303u;
+        const uint hi = ((h >> t) & 0x01010101u) << 2;
+        d += dot(av[t], unpackUnorm4x8(lo | hi));
+    }
+    return d;
+#endif
+}
+
+float sum32(vec4 av[8]) {
+    const vec4 s = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] + av[7];
+    return s.x + s.y + s.z + s.w;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint team = lane >> 5, tl = lane & 31u;
+    const uint cg = team / KS, ks = team % KS;
+    const uint n0 = gl_WorkGroupID.x * WGC + cg * R;
+    const int row0 = int(gl_WorkGroupID.y) * RM;
+    const uint N = uint(pc.N), nb = uint(pc.K) >> 5;
+    const uint gpb = uint(pc.group) >> 5, ngr = uint(pc.K / pc.group);
+    // N % R == 0 (host-checked), so a team is wholly in or out of range.
+    const bool in_range = n0 < N;
+
+    const uint slot = tl / S, sl = tl % S;
+    float acc[RM][RL];
+    [[unroll]] for (int r = 0; r < RM; ++r)
+        [[unroll]] for (int j = 0; j < RL; ++j) acc[r][j] = 0.0;
+
+    if (in_range) {
+        // NOTE: keep this two-level loop shape even at UN = 1: the flat
+        // `for (kb = tl; kb < nb; kb += 32)` form of the same arithmetic
+        // measured 10-25% slower through MoltenVK (codegen, not arithmetic).
+        const uint stride = uint(S * KS);
+        for (uint kb0 = ks * S + sl; kb0 < nb; kb0 += stride * UN) {
+            [[unroll]] for (int u = 0; u < UN; ++u) {
+                const uint kb = kb0 + uint(u) * stride;
+                if (UN > 1 && kb >= nb) break;
+                const uint g = kb / gpb;
+#if RM == 1
+                vec4 av[8];
+                load_act(row0, kb, av);
+                const float asum = sum32(av);
+                [[unroll]] for (int j = 0; j < RL; ++j) {
+                    const uint n = n0 + slot + uint(j * SLOTS);
+                    const float d = dot_codes(n, kb, nb, av);
+                    const vec2 s = unpackHalf2x16(sm[n * ngr + g]);
+                    acc[0][j] += d * (s.x * 255.0) + asum * s.y;
+                }
+#else
+                // Several rows: decode each column's block per row and reread
+                // the rows' activations (an L1 hit after the first column)
+                // rather than holding RM * 32 activations live.
+                float asum[RM];
+                [[unroll]] for (int r = 0; r < RM; ++r) {
+                    asum[r] = 0.0;
+                    if (row0 + r < pc.rows) {
+                        vec4 av[8];
+                        load_act(row0 + r, kb, av);
+                        asum[r] = sum32(av);
+                    }
+                }
+                [[unroll]] for (int j = 0; j < RL; ++j) {
+                    const uint n = n0 + slot + uint(j * SLOTS);
+                    const vec2 s = unpackHalf2x16(sm[n * ngr + g]);
+                    [[unroll]] for (int r = 0; r < RM; ++r) {
+                        if (row0 + r < pc.rows) {
+                            vec4 av[8];
+                            load_act(row0 + r, kb, av);
+                            acc[r][j] += dot_codes(n, kb, nb, av) * (s.x * 255.0) +
+                                         asum[r] * s.y;
+                        }
+                    }
+                }
+#endif
+            }
+        }
+    }
+
+    // This lane's share of each of the team's R columns (0 for the columns
+    // another slot walks).
+    float colv[RM][R];
+    [[unroll]] for (int r = 0; r < RM; ++r)
+        [[unroll]] for (int c = 0; c < R; ++c)
+            colv[r][c] = slot == uint(c % SLOTS) ? acc[r][c / SLOTS] : 0.0;
+
+    // Reduce each team's 32 lanes. subgroupAdd when a subgroup IS a team
+    // (Apple, NVIDIA); the shared-memory sum otherwise (wave64 / SIMD16).
+    if (gl_SubgroupSize == 32u) {
+        [[unroll]] for (int r = 0; r < RM; ++r)
+            [[unroll]] for (int c = 0; c < R; ++c) colv[r][c] = subgroupAdd(colv[r][c]);
+    } else {
+        [[unroll]] for (int r = 0; r < RM; ++r)
+            [[unroll]] for (int c = 0; c < R; ++c)
+                red[((team * RM + r) * R + c) * 32u + tl] = colv[r][c];
+        barrier();
+        if (tl < uint(RM * R)) {
+            float v = 0.0;
+            for (uint i = 0; i < 32u; ++i) v += red[(team * RM * R + tl) * 32u + i];
+            red[(team * RM * R + tl) * 32u] = v;
+        }
+        barrier();
+        [[unroll]] for (int r = 0; r < RM; ++r)
+            [[unroll]] for (int c = 0; c < R; ++c)
+                colv[r][c] = red[((team * RM + r) * R + c) * 32u];
+    }
+    // Gather the workgroup's WGC columns so one lane per output word stores,
+    // with silu(g) * u applied under swiglu.
+    if (tl == 0u) {
+        [[unroll]] for (int r = 0; r < RM; ++r)
+            [[unroll]] for (int c = 0; c < R; ++c) res[ks][r][cg * R + c] = colv[r][c];
+    }
+    barrier();
+
+    const uint c0 = gl_WorkGroupID.x * WGC;
+    const uint nout = pc.swiglu != 0 ? N >> 1 : N;
+    const uint wgout = pc.swiglu != 0 ? WGC / 2 : WGC;
+    // One lane per output pair (16-bit) or single (fp32).
+    const uint per = pc.act == 0 ? 1u : 2u;
+    const uint slots = wgout / per;
+    if (lane >= uint(RM) * slots) return;
+    const int r = int(lane / slots);
+    const int row = row0 + r;
+    const uint j0 = (lane % slots) * per;  // first local output column
+    const uint ocol = (pc.swiglu != 0 ? c0 >> 1 : c0) + j0;
+    if (row >= pc.rows || ocol >= nout) return;
+    float v[2];
+    v[1] = 0.0;
+    [[unroll]] for (int e = 0; e < 2; ++e) {
+        if (uint(e) >= per) break;
+        const uint j = j0 + uint(e);
+        if (pc.swiglu != 0) {
+            const uint gi = (j >> 2) * 8u + (j & 3u);
+            float gv = 0.0, uv = 0.0;
+            [[unroll]] for (int q = 0; q < KS; ++q) {
+                gv += res[q][r][gi];
+                uv += res[q][r][gi + 4u];
+            }
+            // round like the 16-bit product the unfused graph stores
+            if (pc.act == 1) {
+                gv = unpackHalf2x16(packHalf2x16(vec2(gv, 0.0))).x;
+                uv = unpackHalf2x16(packHalf2x16(vec2(uv, 0.0))).x;
+            } else if (pc.act == 2) {
+                gv = unpackBF16x2(packBF16x2(vec2(gv, 0.0))).x;
+                uv = unpackBF16x2(packBF16x2(vec2(uv, 0.0))).x;
+            }
+            v[e] = gv / (1.0 + exp(-gv)) * uv;
+        } else {
+            float t = 0.0;
+            [[unroll]] for (int q = 0; q < KS; ++q) t += res[q][r][j];
+            v[e] = t;
+        }
+    }
+    const uint ob = uint(row) * nout + ocol;
+    if (pc.act == 0) {
+        o[ob] = floatBitsToUint(v[0]);
+    } else if (pc.act == 1) {
+        o[ob >> 1] = packHalf2x16(vec2(v[0], v[1]));
+    } else {
+        o[ob >> 1] = packBF16x2(vec2(v[0], v[1]));
+    }
+}

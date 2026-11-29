@@ -1,0 +1,181 @@
+#version 450
+// Low-bit decode GEMV probe: y[N] = a[K] (fp16) x dequant(W)[K, N], M = 1.
+// Same block shape as matmul.comp's split-K WIDE GEMV (256 lanes, a lane owns
+// COLS contiguous columns, lane = slice * q + oct, K split across slices,
+// per-group partial sums flushed at group boundaries), varied only in how the
+// weight is packed and decoded:
+//
+//   LUT4      vkop today: signed int4, column e at nibble e, shared 16-entry
+//             table, fp32 scale per (group, column). COLS 8, 1 word / k.
+//   BITS 4    affine uint4, column c at byte c%4 nibble c/4, so one
+//             (w >> 4t) & 0x0F0F0F0F + unpackUnorm4x8 decodes columns
+//             4t..4t+3. half2 (scale, min) per (group, column). COLS 8.
+//   BITS 2    affine uint2, column c at byte c%4 bit pair c/4. COLS 16, 1 word.
+//   BITS 3    affine uint3 as two planes: a 2-bit plane (2 words / k, 16 cols
+//             each, BITS 2's packing) + a 1-bit plane (1 word / k, column c at
+//             byte c%4 bit c/4). COLS 32, 3 words / k.
+//
+// Affine dequant w = s * q + m. The min term needs no per-column work inside
+// the K loop: sum_k a_k (s q_k + m) = s * sum_k a_k q_k + m * sum_k a_k, and
+// sum_k a_k is shared by every column the lane owns.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Act { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer Wts { uint w[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC {
+    uint K, N, group, q, base;
+} pc;
+
+#if defined(LUT4)
+#define BITS 4
+#define COLS 8
+#define P0 4
+#elif BITS == 4
+#define COLS 8
+#define P0 4
+#elif BITS == 2
+#define COLS 16
+#define P0 2
+#elif defined(B3N)
+#define COLS 16
+#define P0 2
+#else
+#define COLS 32
+#define P0 2
+#endif
+#define NV (COLS / 4)
+#define W0 (COLS * P0 / 32)  // plane-0 words per lane per k
+#define UNR 8
+
+shared vec4 red[256];
+#ifdef LUT4
+shared float lut[16];
+#endif
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint q = pc.q, nslice = 256u / q;
+    const uint oct = lane % q, slice = lane / q;
+    const uint ja = (gl_WorkGroupID.x * q + oct) * COLS;
+#ifdef LUT4
+    if (lane < 16u) lut[lane] = float(int(lane << 28) >> 28);
+    barrier();
+#endif
+    const uint K = pc.K, N = pc.N, G = pc.group;
+    const uint wpr0 = N * P0 / 32u;
+    const uint p0 = pc.base + ja * P0 / 32u;
+#if BITS == 3 && defined(B3N)
+    const uint wpr1 = N / 16u;
+    const uint p1 = pc.base + K * wpr0 + ja / 16u;
+    const uint sbase = pc.base + K * wpr0 + (K / 2u) * wpr1;
+#elif BITS == 3
+    const uint wpr1 = N / 32u;
+    const uint p1 = pc.base + K * wpr0 + ja / 32u;
+    const uint sbase = pc.base + K * wpr0 + K * wpr1;
+#else
+    const uint sbase = pc.base + K * wpr0;
+#endif
+    vec4 tot[NV];
+    [[unroll]] for (int t = 0; t < NV; ++t) tot[t] = vec4(0.0);
+
+    const uint chunk = ((K + nslice - 1u) / nslice + (UNR - 1u)) & ~(UNR - 1u);
+    const uint k0 = slice * chunk, kend = min(k0 + chunk, K);
+    if (ja < N && k0 < kend) {
+        for (uint g = k0 / G; g * G < kend; ++g) {
+            const uint gk0 = max(k0, g * G), gk1 = min(kend, (g + 1u) * G);
+            vec4 acc[NV];
+            [[unroll]] for (int t = 0; t < NV; ++t) acc[t] = vec4(0.0);
+            float asum = 0.0;
+            for (uint k = gk0; k < gk1; k += UNR) {
+                uint wl[UNR][W0];
+#if BITS == 3
+                uint wh[UNR];
+#endif
+                [[unroll]] for (int u = 0; u < UNR; ++u) {
+                    [[unroll]] for (int j = 0; j < W0; ++j)
+                        wl[u][j] = w[p0 + (k + u) * wpr0 + j];
+#if BITS == 3 && defined(B3N)
+                    if ((u & 1) == 0) wh[u] = w[p1 + ((k + u) >> 1) * wpr1];
+                    else wh[u] = wh[u - 1] >> 4;
+#elif BITS == 3
+                    wh[u] = w[p1 + (k + u) * wpr1];
+#endif
+                }
+                float av[UNR];
+                [[unroll]] for (int u = 0; u < UNR; u += 2) {
+                    vec2 h = unpackHalf2x16(a[(k + u) >> 1]);
+                    av[u] = h.x;
+                    av[u + 1] = h.y;
+                }
+                [[unroll]] for (int u = 0; u < UNR; ++u) {
+                    const float x = av[u];
+                    asum += x;
+#if defined(LUT4)
+                    const uint d = wl[u][0];
+                    acc[0] += x * vec4(lut[d & 15u], lut[(d >> 4) & 15u],
+                                       lut[(d >> 8) & 15u], lut[(d >> 12) & 15u]);
+                    acc[1] += x * vec4(lut[(d >> 16) & 15u], lut[(d >> 20) & 15u],
+                                       lut[(d >> 24) & 15u], lut[d >> 28]);
+#elif BITS == 4
+                    const uint d = wl[u][0];
+                    acc[0] += x * unpackUnorm4x8(d & 0x0F0F0F0Fu);
+                    acc[1] += x * unpackUnorm4x8((d >> 4) & 0x0F0F0F0Fu);
+#elif BITS == 2
+                    const uint d = wl[u][0];
+                    [[unroll]] for (int t = 0; t < 4; ++t)
+                        acc[t] += x * unpackUnorm4x8((d >> (2 * t)) & 0x03030303u);
+#elif defined(B3N)
+                    const uint d = wl[u][0], h = wh[u];
+                    [[unroll]] for (int t = 0; t < 4; ++t)
+                        acc[t] += x * unpackUnorm4x8(((d >> (2 * t)) & 0x03030303u) |
+                                                     (((h >> t) & 0x01010101u) << 2));
+#else
+                    const uint h = wh[u];
+                    [[unroll]] for (int t = 0; t < 8; ++t) {
+                        const uint lo = (wl[u][t >> 2] >> (2 * (t & 3))) & 0x03030303u;
+                        const uint hi = ((h >> t) & 0x01010101u) << 2;
+                        acc[t] += x * unpackUnorm4x8(lo | hi);
+                    }
+#endif
+                }
+            }
+            const uint srow = sbase + g * N + ja;
+            [[unroll]] for (int t = 0; t < NV; ++t) {
+#ifdef LUT4
+                vec4 sc = vec4(uintBitsToFloat(w[srow + 4 * t]),
+                               uintBitsToFloat(w[srow + 4 * t + 1]),
+                               uintBitsToFloat(w[srow + 4 * t + 2]),
+                               uintBitsToFloat(w[srow + 4 * t + 3]));
+                tot[t] += acc[t] * sc;
+#else
+                vec2 s0 = unpackHalf2x16(w[srow + 4 * t]);
+                vec2 s1 = unpackHalf2x16(w[srow + 4 * t + 1]);
+                vec2 s2 = unpackHalf2x16(w[srow + 4 * t + 2]);
+                vec2 s3 = unpackHalf2x16(w[srow + 4 * t + 3]);
+                tot[t] += acc[t] * (vec4(s0.x, s1.x, s2.x, s3.x) * 255.0) +
+                          asum * vec4(s0.y, s1.y, s2.y, s3.y);
+#endif
+            }
+        }
+    }
+    // Reduce over slices: shuffle-xor inside the 32-wide simdgroup (lanes
+    // oct, oct+q, ... share columns), then the 8 simdgroups through shared.
+    const uint sg = lane >> 5, sl = lane & 31u;
+    [[unroll]] for (int t = 0; t < NV; ++t) {
+        vec4 v = tot[t];
+        for (uint m = q; m < 32u; m <<= 1) v += subgroupShuffleXor(v, m);
+        if (sl < q) red[sg * q + sl] = v;
+        barrier();
+        if (lane < q && ja < N) {
+            vec4 r = vec4(0.0);
+            for (uint j = 0; j < 8u; ++j) r += red[j * q + lane];
+            o[ja + 4 * t] = r.x;
+            o[ja + 4 * t + 1] = r.y;
+            o[ja + 4 * t + 2] = r.z;
+            o[ja + 4 * t + 3] = r.w;
+        }
+        barrier();
+    }
+}

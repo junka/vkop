@@ -76,6 +76,20 @@ enum class ElemKind : uint8_t {
     // it.
     kUint4,
 
+    // K-major affine low-bit weights (kq2 / kq3 / kq4): unsigned codes in
+    // [0, 2^bits), dequantized as code * scale + min with one fp16 (scale,
+    // min) pair per (output column, K group). Unlike every format above the
+    // payload is NOT [K, N] row-major: each output column is one contiguous
+    // run of 32-k blocks of `bits` uint32 words, so a decode GEMV's simdgroup
+    // reads consecutive blocks of one column (shaders/buffer/
+    // matmul_lowbit.comp has the in-block packing). The logical dims stay
+    // [K, N]; elem_bytes() is exact because K % 32 == 0 (host-checked).
+    // Written by vkop's converter (-q kq2/kq3/kq4, and GPTQ/AutoRound
+    // checkpoint import), read only by the buffer MatMul's lowbit route.
+    kKq2,
+    kKq3,
+    kKq4,
+
     // An unsigned byte, riding int8_t storage (see elem_kind_supported).
     kUint8,
     // bfloat16: the top 16 bits of an fp32 (same sign and 8-bit exponent, 7
@@ -182,7 +196,12 @@ constexpr int elem_bits(ElemKind kind) {
     case ElemKind::kInt4:
     case ElemKind::kUint4:
     case ElemKind::kNF4:
+    case ElemKind::kKq4:
         return 4;
+    case ElemKind::kKq3:
+        return 3;
+    case ElemKind::kKq2:
+        return 2;
     case ElemKind::kInt64:
         return 64;
     case ElemKind::kInvalid:
@@ -198,6 +217,12 @@ constexpr size_t elem_bytes(ElemKind kind, size_t n_elements) {
         return 0;
     }
     return (n_elements * static_cast<size_t>(bits) + 7) / 8;
+}
+
+// The K-major low-bit kinds (see kKq2).
+constexpr bool elem_kind_kmajor(ElemKind kind) {
+    return kind == ElemKind::kKq2 || kind == ElemKind::kKq3 ||
+           kind == ElemKind::kKq4;
 }
 
 // True for the formats that pack several elements into one byte, so that a
@@ -245,6 +270,11 @@ constexpr bool elem_kind_supported(ElemKind kind) {
     // group-scale table, a different nibble meaning (the shader's unpack takes
     // the unsigned branch), so it rides the same buffer MatMul kernels.
     case ElemKind::kUint4:
+    // The K-major low-bit formats: only the buffer MatMul's lowbit route reads
+    // them (ops/Matmul.hpp refuses them anywhere else).
+    case ElemKind::kKq2:
+    case ElemKind::kKq3:
+    case ElemKind::kKq4:
     case ElemKind::kBool:
     case ElemKind::kInt32:
     case ElemKind::kInt64:

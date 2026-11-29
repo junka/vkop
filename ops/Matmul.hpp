@@ -803,6 +803,13 @@ class MatMulBuffer : public BufferFactory {
             bind_prof_hook_({nullptr, nullptr, inputs[1]->gpu_buffer()});
         }
 
+        // K-major affine low-bit weights (kq2/kq3/kq4) have their own layout,
+        // scale table and kernels; none of the gates below apply to them.
+        if (inputs.size() > 1 && inputs[1] &&
+            core::elem_kind_kmajor(inputs[1]->elem_kind())) {
+            execute_lowbit(inputs, outputs);
+            return;
+        }
         const core::ElemKind bkind = inputs.size() > 1
                                          ? inputs[1]->elem_kind()
                                          : core::ElemKind::kInvalid;
@@ -4254,6 +4261,244 @@ class MatMulBuffer : public BufferFactory {
         return true;
     }
 
+    // ---- K-major affine low-bit weights (kq2 / kq3 / kq4) ----------------
+    // Inputs [A, W, scale_min] or, under col_bias, [A, W, bias, scale_min]:
+    // W the K-major payload (logical dims [K, N], see core::ElemKind::kKq2),
+    // scale_min fp16 [N, K / group, 2]. shaders/buffer/matmul_lowbit.comp is
+    // the kernel; the Metal 4 tensor-op GEMM takes prefill-sized row counts.
+    // SwiGLU is the kernel's own epilogue (silu(g) * u over the fold's
+    // g0..g3 u0..u3 octets); the column bias (and swiglu under it) runs
+    // through the shared scratch + pack pass.
+    struct alignas(16) LowbitPC {
+        int rows;
+        int N;
+        int K;
+        int group;
+        int act;    // 0 fp32, 1 fp16, 2 bf16 (A and C)
+        int swiglu; // 1: write silu(g) * u, [rows, N / 2]
+    };
+
+    void execute_lowbit(
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+        const std::vector<std::shared_ptr<core::ITensor>> &outputs) {
+        const core::ElemKind bk = inputs[1]->elem_kind();
+        const int bits = bk == core::ElemKind::kKq2   ? 2
+                         : bk == core::ElemKind::kKq3 ? 3
+                                                      : 4;
+        const std::string what =
+            "vkop: MatMul " + name_ + " (kq" + std::to_string(bits) + " weight)";
+        const size_t scale_index = col_bias_ ? 3u : 2u;
+        if (inputs.size() != scale_index + 1 || !inputs[scale_index]) {
+            throw std::runtime_error(what + ": expected [A, W, " +
+                                     (col_bias_ ? "bias, " : "") +
+                                     "scale_min] inputs, got " +
+                                     std::to_string(inputs.size()));
+        }
+        if (transB_ || down_act_ || epi_bias_ || attn_softmax_ ||
+            hadamard_ != 0) {
+            throw std::runtime_error(
+                what + ": transB / down_act / epi_bias / attn_softmax / "
+                       "hadamard are not supported on this format");
+        }
+        const core::ElemKind ak = inputs[0]->elem_kind();
+        const int act = ak == core::ElemKind::kFloat32    ? 0
+                        : ak == core::ElemKind::kFloat16  ? 1
+                        : ak == core::ElemKind::kBFloat16 ? 2
+                                                          : -1;
+        if (act < 0 || outputs[0]->elem_kind() != ak) {
+            throw std::runtime_error(what + ": A and the output must share one "
+                                            "of fp32 / fp16 / bf16");
+        }
+        if ((swiglu_ || col_bias_) && act == 0) {
+            throw std::runtime_error(what + ": swiglu / col_bias need a 16-bit "
+                                            "activation");
+        }
+        const auto shape_a = inputs[0]->getShape();
+        const auto shape_b = inputs[1]->getShape();
+        if (shape_b.size() != 2 || shape_a.empty()) {
+            throw std::runtime_error(what + ": W must be a 2-D [K, N] weight");
+        }
+        const int k = static_cast<int>(shape_b[0]);
+        const int n = static_cast<int>(shape_b[1]);
+        if (static_cast<int>(shape_a.back()) != k) {
+            throw std::runtime_error(what + ": A's last dim " +
+                                     std::to_string(shape_a.back()) +
+                                     " is not K = " + std::to_string(k));
+        }
+        if (k % 32 != 0 || n % 8 != 0) {
+            throw std::runtime_error(what + ": needs K % 32 == 0 and N % 8 == 0, "
+                                            "got K=" + std::to_string(k) +
+                                     " N=" + std::to_string(n));
+        }
+        int rows = 1;
+        for (size_t i = 0; i + 1 < shape_a.size(); ++i) {
+            rows *= static_cast<int>(shape_a[i]);
+        }
+        const size_t entries =
+            inputs[scale_index]->size() / (2 * sizeof(uint16_t));
+        if (inputs[scale_index]->elem_kind() != core::ElemKind::kFloat16 ||
+            entries == 0 || entries % static_cast<size_t>(n) != 0) {
+            throw std::runtime_error(what + ": scale_min must be fp16 [N, K/group, 2]");
+        }
+        const int n_groups = static_cast<int>(entries / n);
+        if (k % n_groups != 0 || (k / n_groups) % 32 != 0) {
+            throw std::runtime_error(what + ": group " +
+                                     std::to_string(k / std::max(n_groups, 1)) +
+                                     " must divide K and be a multiple of 32");
+        }
+        const int group = k / n_groups;
+
+        std::vector<int> out_shape(shape_a.begin(), shape_a.end());
+        out_shape.back() = swiglu_ ? n / 2 : n;
+        size_t total = 1;
+        for (int d : out_shape) total *= static_cast<size_t>(d);
+        dispatch_by_dtype(outputs[0]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            auto output = core::as_tensor<T>(outputs[0]);
+            if (output->size() == 0) {
+                output->resize(out_shape);
+            } else if (static_cast<size_t>(output->num_elements()) == total) {
+                output->reshape_view(out_shape);
+            } else {
+                output->resize(out_shape);
+            }
+            bind_ssbo<T>(outputs[0], /*is_output=*/true);
+        });
+        dispatch_by_dtype(inputs[0]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            bind_ssbo<T>(inputs[0], /*is_output=*/false);
+        });
+        dispatch_by_dtype(inputs[1]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            bind_ssbo<T>(inputs[1], /*is_output=*/false);
+        });
+        dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
+        });
+
+        if (try_metal4_lowbit(inputs, outputs, bits, rows, n, k, group)) {
+            return;
+        }
+
+        swiglu_pack_ = false;
+        swiglu_bias_ = nullptr;
+        // SwiGLU alone is applied in the kernel's store; only a column bias
+        // (which must be added before the activation) takes the pack pass.
+        const bool kernel_swiglu = swiglu_ && !col_bias_;
+        if (col_bias_) {
+            const VkDeviceSize bytes =
+                static_cast<VkDeviceSize>(rows) * n * sizeof(uint16_t);
+            if (!swiglu_scratch_ || swiglu_scratch_bytes_ < bytes) {
+                swiglu_scratch_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, bytes, STORAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                swiglu_scratch_bytes_ = bytes;
+            }
+            swiglu_out_ = objs_[0];
+            objs_[0] = swiglu_scratch_;
+            swiglu_pack_ = true;
+            swiglu_rows_ = rows;
+            swiglu_nup_ = swiglu_ ? n / 2 : n;
+            if (col_bias_) {
+                swiglu_bias_ = core::as_tensor<float>(inputs[2])
+                                   ->as_storage_buffer(m_dev_, nullptr);
+            }
+        }
+
+        // One row per workgroup for decode (and short verify batches: the
+        // weight then comes from cache), four for anything longer.
+        const int rm = rows <= 4 ? 1 : 4;
+        VulkanPipeline *pipe = lowbit_pipeline(bits, rm);
+        lowbit_pc_ = {rows, n, k, group, act, kernel_swiglu ? 1 : 0};
+        set_route(rm == 1 ? (kernel_swiglu ? "lowbit_swiglu" : "lowbit")
+                          : (kernel_swiglu ? "lowbit_r4_swiglu" : "lowbit_r4"),
+                  1, rows, n, k, 1);
+        VkDescriptorSet ds = lowbit_ds_[bits - 2][rm == 1 ? 0 : 1][m_id_];
+        fillDescriptorWrites(ds);
+        pipe->updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(*pipe, ds);
+        m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_pc_);
+        dispatch_and_record(UP_DIV(n, 32), UP_DIV(rows, rm), 1, &lowbit_pc_,
+                            sizeof(LowbitPC));
+    }
+
+    VulkanPipeline *lowbit_pipeline(int bits, int rm) {
+        auto &pipe = lowbit_pipe_[bits - 2][rm == 1 ? 0 : 1];
+        if (!pipe) {
+            const std::string key = "buffer_matmul_lowbit_kq" +
+                                    std::to_string(bits) +
+                                    (rm == 1 ? "" : "_r4");
+            auto spv = resolve_spv(key.c_str());
+            const bool use_uab = update_after_bind_ &&
+                                 m_dev_->is_support_descriptor_update_after_bind();
+            pipe = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(LowbitPC), spv.first, static_cast<int>(spv.second),
+                use_uab, 0, nullptr);
+            for (auto &ds : lowbit_ds_[bits - 2][rm == 1 ? 0 : 1]) {
+                ds = pipe->allocDescriptorSets();
+            }
+        }
+        return pipe.get();
+    }
+
+    // Metal 4 tensor-op GEMM for a prefill-sized kq MatMul (see try_metal4):
+    // the weight's K-major blocks are dequantized into the threadgroup B tile
+    // (core/MetalBridge.mm, WMODE 3), SwiGLU and the column bias in its
+    // epilogue, so no scratch + pack pass. objs_ = [C, A, W, scale_min] here.
+    // Row floor VKOP_METAL4_KQ_MIN_ROWS (default 24): the tensor-op GEMM's
+    // cost is flat below ~64 rows (benchmark/metal4_kq_probe.cpp) but each
+    // one splits the Vulkan submit; the 4-row Vulkan kernel grows ~2 ms per
+    // prefill token on Qwen3-4B kq3, crossing the Metal route's ~95 ms near
+    // 24 rows (measured 11-142 rows, llm_chat second turns).
+    bool try_metal4_lowbit(
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+        const std::vector<std::shared_ptr<core::ITensor>> &outputs, int bits,
+        int rows, int n, int k, int group) {
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_METAL4_KQ_MIN_ROWS");
+            return e ? std::atoi(e) : 24;
+        }();
+        const core::ElemKind ak = outputs[0]->elem_kind();
+        const bool half16 = ak == core::ElemKind::kFloat16;
+        if (!(half16 || ak == core::ElemKind::kBFloat16) ||
+            inputs[0]->elem_kind() != ak || rows < min_rows ||
+            !VulkanCommandBuffer::foreign_queue_hook || objs_.size() != 4 ||
+            !metal4::gemm_kq_eligible(rows, n, k, group) ||
+            !metal4::supported(m_dev_.get())) {
+            return false;
+        }
+        metal4::GemmW4 g;
+        g.M = rows;
+        g.N = n;
+        g.K = k;
+        g.group = group;
+        g.kq = bits;
+        g.swiglu = swiglu_;
+        g.half = half16;
+        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
+        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
+        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
+        if (!g.a || !g.b || !g.c || !g.s) return false;
+        if (col_bias_) {
+            g.bias = core::as_tensor<float>(inputs[2])->as_storage_buffer(
+                m_dev_, nullptr);
+            if (!g.bias) return false;
+        }
+        VulkanDevice *dev = m_dev_.get();
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                uint64_t *done_val) {
+                metal4::gemm_w4(dev, g, after, after_val, done, done_val);
+            });
+        // Encoded on the host every round (see try_metal4).
+        set_did_host_work_last_round(true);
+        set_route("metal4_kq", 1, rows, n, k, 1);
+        return true;
+    }
+
     void submit_swiglu_pack() {
         if (!swiglu_pack_pipe_) {
             auto spv = resolve_spv("buffer_matmul_swiglu_pack");
@@ -4449,6 +4694,10 @@ class MatMulBuffer : public BufferFactory {
     VkDeviceSize swiglu_scratch_bytes_ = 0;
     std::shared_ptr<VulkanResource> swiglu_out_;
     std::unique_ptr<VulkanPipeline> swiglu_pack_pipe_;
+    // K-major low-bit route: [bits - 2][rm == 1 ? 0 : 1].
+    std::unique_ptr<VulkanPipeline> lowbit_pipe_[3][2];
+    VkDescriptorSet lowbit_ds_[3][2][vkop::kInflight] = {};
+    LowbitPC lowbit_pc_{};
     int hadamard_ = 0;
     bool hadamard_unavailable_ = false;
     std::unique_ptr<VulkanPipeline> hadamard_pipe_;

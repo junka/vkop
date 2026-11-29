@@ -1,0 +1,80 @@
+#version 450
+// K-major low-bit decode GEMV: each output column's weights are one contiguous
+// stream of 32-k blocks (BITS words per block), so a simdgroup's 32 lanes read
+// 32 consecutive blocks of one column -- fully coalesced at any N. A lane
+// takes block kb of R columns at once and reuses its 32 activations (and their
+// sum, for the affine min) across them; the 32 lanes then subgroupAdd.
+//
+// Block packing (32 k of one column), chosen so one unpackUnorm4x8 decodes
+// four CONSECUTIVE k (a vec4 dot with four activations):
+//   BITS 4: word j (k 8j..8j+7): byte b nibble p -> k = 8j + 4p + b
+//   BITS 2: word j (k 16j..16j+15): byte b bit pair p -> k = 16j + 4p + b
+//   BITS 3: words 0,1 = the 2-bit plane as BITS 2; word 2 the high bit:
+//           byte b bit p -> k = 4p + b
+// Group table [N][K / group] half2 (scale, min); w = scale * q + min.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Act { uvec4 a4[]; };
+layout(set = 0, binding = 1) readonly buffer Wts { uint w[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC {
+    uint K, N, group, q, base;  // q unused (R is compile-time)
+} pc;
+#ifndef R
+#define R 4
+#endif
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint sg = lane >> 5, sl = lane & 31u;
+    const uint n0 = (gl_WorkGroupID.x * 8u + sg) * R;
+    if (n0 >= pc.N) return;  // whole simdgroups only: N % R == 0
+    const uint K = pc.K, nb = K / 32u, gpb = pc.group / 32u, ngr = K / pc.group;
+    const uint sbase = pc.base + pc.N * nb * BITS;
+    float acc[R];
+    [[unroll]] for (int r = 0; r < R; ++r) acc[r] = 0.0;
+    for (uint kb = sl; kb < nb; kb += 32u) {
+        // 32 fp16 activations = 4 uvec4.
+        vec4 av[8];
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+            uvec4 h = a4[kb * 4u + j];
+            av[2 * j] = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+            av[2 * j + 1] = vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w));
+        }
+        vec4 s4 = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] + av[7];
+        const float asum = s4.x + s4.y + s4.z + s4.w;
+        const uint g = kb / gpb;
+        [[unroll]] for (int r = 0; r < R; ++r) {
+            const uint n = n0 + r;
+            const uint wb = pc.base + (n * nb + kb) * BITS;
+            float d = 0.0;
+#if BITS == 4
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const uint x = w[wb + j];
+                d += dot(av[2 * j], unpackUnorm4x8(x & 0x0F0F0F0Fu)) +
+                     dot(av[2 * j + 1], unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu));
+            }
+#elif BITS == 2
+            [[unroll]] for (int j = 0; j < 2; ++j) {
+                const uint x = w[wb + j];
+                [[unroll]] for (int p = 0; p < 4; ++p)
+                    d += dot(av[4 * j + p], unpackUnorm4x8((x >> (2 * p)) & 0x03030303u));
+            }
+#else
+            const uint x0 = w[wb], x1 = w[wb + 1], h = w[wb + 2];
+            [[unroll]] for (int t = 0; t < 8; ++t) {
+                const uint lo = ((t < 4 ? x0 : x1) >> (2 * (t & 3))) & 0x03030303u;
+                const uint hi = ((h >> t) & 0x01010101u) << 2;
+                d += dot(av[t], unpackUnorm4x8(lo | hi));
+            }
+#endif
+            const vec2 sm = unpackHalf2x16(w[sbase + n * ngr + g]);
+            acc[r] += d * (sm.x * 255.0) + asum * sm.y;
+        }
+    }
+    [[unroll]] for (int r = 0; r < R; ++r) {
+        const float v = subgroupAdd(acc[r]);
+        if (sl == 0u) o[n0 + r] = v;
+    }
+}

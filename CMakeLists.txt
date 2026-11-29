@@ -229,6 +229,9 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/common/")
 # prefix); leaving it in the generic loop would register a second, unused
 # module under the same key.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_down_act\\.comp$")
+# matmul_lowbit.comp has no meaningful default build: every key is a BITS/RM
+# variant (vkop_shader_variant below).
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -933,6 +936,15 @@ vkop_shader_variant(buffer_matmul_coop8_moe32 buffer/matmul_coop8 -DMOE_GROUPED 
 # bf16-activation build of the Apple coopmat flash attention (range-scaled
 # fp16 staging; see attention_flash_coop8.comp ACT_BF16).
 vkop_shader_variant(buffer_attention_flash_coop8_bf16 buffer/attention_flash_coop8 -DACT_BF16)
+# K-major affine low-bit weight-only MatMul (core::ElemKind::kKq2/3/4): one
+# module per code width, each with a single-row (decode) and a 4-row build.
+# Built with spirv-opt (-O; it needs the matching vulkan1.1 env for spv1.3):
+# the unoptimized module runs the gate/up-sized GEMVs ~8-10% slower through
+# MoltenVK (benchmark/lowbit_gemv_probe/bench_real.cpp).
+foreach(_kq_bits 2 3 4)
+    vkop_shader_variant(buffer_matmul_lowbit_kq${_kq_bits} buffer/matmul_lowbit -DBITS=${_kq_bits} -DRM=1 -O --target-env=vulkan1.1)
+    vkop_shader_variant(buffer_matmul_lowbit_kq${_kq_bits}_r4 buffer/matmul_lowbit -DBITS=${_kq_bits} -DRM=4 -O --target-env=vulkan1.1)
+endforeach()
 
 # Narrower-row builds of the Apple coopmat 3x3 conv (conv_coop8.comp, default
 # 256 output pixels per workgroup): 128 and 64 pixels for 128/64-wide maps.

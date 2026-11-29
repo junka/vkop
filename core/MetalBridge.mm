@@ -26,6 +26,8 @@ namespace {
 // live at different times): max(KC*TN*2, TM*TN*4) bytes.
 // VKOP_METAL4_TILE=TM,TN,KC overrides (experiments).
 int kTM = 64, kTN = 64, kKC = 64;
+// kq weights: stage B transposed (KQT, see kGemmW4Src). VKOP_METAL4_KQT=0/1.
+int kKqT = 0;
 
 const char *kGemmW4Src = R"(
 #include <metal_stdlib>
@@ -45,6 +47,14 @@ struct P { int M, N, K, group; };
 //          the accumulator in the epilogue. FMT 0 int8, 1 e4m3fn, 2 e5m2 --
 //          all exact in bf16 and fp16.
 // WMODE 2: b is a dense AT [K, N], read in place (no staging, no scale).
+// WMODE 3: b is the K-major affine low-bit payload (core::ElemKind::kKq2;
+//          shaders/buffer/matmul_lowbit.comp has the layout), FMT = BITS
+//          (2, 3, 4): column n is a run of K / 32 blocks of BITS words. s is
+//          the fp16 (scale, min) table [N, K / group, 2]; w = code * scale +
+//          min, applied while B is staged. One thread decodes one whole
+//          32-k block of one column per step. KQT 1 stages B transposed
+//          ([TN][KC + 8], transpose_right) so a thread's 32 values are
+//          contiguous; KQT 0 stages [KC][TN] like the other modes.
 // BIAS:    bias fp32 [N] added after the scale (before SwiGLU).
 
 // fp8 e4m3fn: its bits moved into an IEEE half's (sign to bit 15, the rest
@@ -100,6 +110,9 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     const int row0 = int(tg.y) * TM, col0 = int(tg.x) * TN;
 #if WMODE == 2
     constexpr int SH = TM * TN;
+#elif WMODE == 3 && KQT
+    constexpr int KST = KC + 8;
+    constexpr int SH = (TN * KST * 2 > TM * TN * 4 ? TN * KST * 2 : TM * TN * 4) / 4;
 #else
     constexpr int SH = (KC * TN * 2 > TM * TN * 4 ? KC * TN * 2 : TM * TN * 4) / 4;
 #endif
@@ -107,8 +120,13 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     threadgroup float *sc = shm;
     auto A = tensor<device AT, dextents<int32_t, 2>, tensor_inline>(
         (device AT *)a, dextents<int32_t, 2>(K, M));
+#if WMODE == 3 && KQT
+    constexpr auto desc = matmul2d_descriptor(TM, TN, KC, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+#else
     constexpr auto desc = matmul2d_descriptor(TM, TN, KC, false, false, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
+#endif
     matmul2d<desc, execution_simdgroups<4>> op;
     // M edge: m stays dynamic, so the op bounds-checks the last row block.
     auto mA0 = A.slice<KC, dynamic_extent>(0, row0);
@@ -127,8 +145,13 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     }
 #else
     threadgroup AT *sb = (threadgroup AT *)shm;
+#if WMODE == 3 && KQT
+    auto tB = tensor<threadgroup AT, dextents<int32_t, 2>, tensor_inline>(
+        sb, dextents<int32_t, 2>(KC, TN), array<int32_t, 2>{1, KST});
+#else
     auto tB = tensor<threadgroup AT, dextents<int32_t, 2>, tensor_inline>(
         sb, dextents<int32_t, 2>(TN, KC));
+#endif
     auto acc = op.get_destination_cooperative_tensor<decltype(mA0), decltype(tB), float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
@@ -136,6 +159,9 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     const int wpr = N >> 3;  // words (eight codes) per B row
 #if WMODE == 1
     device const uint2 *b8 = (device const uint2 *)b;
+#elif WMODE == 3
+    device const half2 *sm2 = (device const half2 *)s;
+    const int nb = K >> 5, ngr = K / p.group;
 #endif
     for (int k0 = 0; k0 < K; k0 += KC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -149,6 +175,41 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
                 dst[j] = AT(dec8((w.x >> (8 * j)) & 0xFFu));
                 dst[4 + j] = AT(dec8((w.y >> (8 * j)) & 0xFFu));
             }
+        }
+#elif WMODE == 3
+        for (int e = int(lid); e < (KC / 32) * TN; e += 128) {
+            const int cl = e % TN, blk = e / TN;
+            const int n = col0 + cl, kb = (k0 >> 5) + blk;
+            const float2 sv = float2(sm2[n * ngr + (kb << 5) / p.group]);
+            device const uint *wp = b + (size_t(n) * nb + kb) * FMT;
+#if FMT == 4
+            const uint4 wv = *(device const uint4 *)wp;
+#elif FMT == 2
+            const uint2 wv = *(device const uint2 *)wp;
+#else
+            const uint2 wv = uint2(wp[0], wp[1]);  // 3-word blocks: 4-byte aligned only
+            const uint wh = wp[2];
+#endif
+#if KQT
+            threadgroup AT *dst = sb + cl * KST + blk * 32;
+#define KQ_DST(i) dst[i]
+#else
+            threadgroup AT *dst = sb + blk * 32 * TN + cl;
+#define KQ_DST(i) dst[(i) * TN]
+#endif
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+#if FMT == 4
+                const uint q = (wv[i >> 3] >> (8 * (i & 3) + 4 * ((i >> 2) & 1))) & 15u;
+#elif FMT == 2
+                const uint q = (wv[i >> 4] >> (8 * (i & 3) + 2 * ((i >> 2) & 3))) & 3u;
+#else
+                const uint q = ((wv[i >> 4] >> (8 * (i & 3) + 2 * ((i >> 2) & 3))) & 3u) |
+                               (((wh >> (8 * (i & 3) + (i >> 2))) & 1u) << 2);
+#endif
+                KQ_DST(i) = AT(fma(float(q), sv.x, sv.y));
+            }
+#undef KQ_DST
         }
 #else
 #if FMT == 3
@@ -461,13 +522,14 @@ id<MTLComputePipelineState> compile(id<MTLDevice> dev, const char *defs, const c
     return ps;
 }
 
-// Pipeline key: bias | swiglu << 1 | half << 2 | wmode << 3 | fmt << 5;
-// wmode 0 4-bit, 1 byte, 2 dense; half: fp16 activations (else bf16). Caller
-// holds br.mu (or is init).
+// Pipeline key: bias | swiglu << 1 | half << 2 | wmode << 3 | fmt << 5 |
+// kqt << 8; wmode 0 4-bit, 1 byte, 2 dense, 3 kq (fmt = its bits); half: fp16
+// activations (else bf16). Caller holds br.mu (or is init).
 int gemm_variant(const GemmW4 &g) {
-    const int wmode = g.dense ? 2 : (g.w8 ? 1 : 0);
+    const int wmode = g.kq ? 3 : g.dense ? 2 : (g.w8 ? 1 : 0);
+    const int fmt = g.kq ? g.kq : g.dense ? 0 : g.fmt;
     return (g.bias ? 1 : 0) | (g.swiglu ? 2 : 0) | (g.half ? 4 : 0) | (wmode << 3) |
-           ((g.dense ? 0 : g.fmt) << 5);
+           (fmt << 5) | ((g.kq && kKqT) ? 256 : 0);
 }
 
 id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
@@ -476,9 +538,9 @@ id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
         char defs[256];
         snprintf(defs, sizeof defs,
                  "#define TM %d\n#define TN %d\n#define KC %d\n#define WMODE %d\n#define AT %s\n"
-                 "#define SWIGLU %d\n#define BIAS %d\n#define FMT %d\n",
+                 "#define SWIGLU %d\n#define BIAS %d\n#define FMT %d\n#define KQT %d\n",
                  kTM, kTN, kKC, (variant >> 3) & 3, (variant & 4) ? "half" : "bfloat",
-                 (variant >> 1) & 1, variant & 1, variant >> 5);
+                 (variant >> 1) & 1, variant & 1, (variant >> 5) & 7, (variant >> 8) & 1);
         ps = compile(br.dev, defs, kGemmW4Src, "gemm_w4", "tensor-op GEMM");
     }
     return ps;
@@ -521,6 +583,7 @@ Bridge *bridge_for(VulkanDevice *vdev) {
     if (!vdev->is_support_timeline_semaphore()) return slot.get();
     if (const char *t = std::getenv("VKOP_METAL4_TILE"))
         std::sscanf(t, "%d,%d,%d", &kTM, &kTN, &kKC);
+    if (const char *t = std::getenv("VKOP_METAL4_KQT")) kKqT = std::atoi(t) != 0;
     br.export_fn = reinterpret_cast<PFN_vkExportMetalObjectsEXT>(
         vkGetDeviceProcAddr(vk, "vkExportMetalObjectsEXT"));
     if (!br.export_fn) return slot.get();
@@ -572,6 +635,11 @@ bool gemm_dense_eligible(int M, int N, int K) {
     return M >= 1 && N % kTN == 0 && K % kKC == 0;
 }
 
+bool gemm_kq_eligible(int M, int N, int K, int group) {
+    return M >= 1 && N % kTN == 0 && K % kKC == 0 && kKC % 32 == 0 && group > 0 &&
+           group % 32 == 0 && K % group == 0;
+}
+
 void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
              uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val) {
     Bridge &br = *bridge_for(vdev);
@@ -607,7 +675,7 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
         } else {
             [e setBuffer:ms offset:so atIndex:6];  // unread
         }
-        const int p[4] = {g.M, g.N, g.K, (g.w8 || g.dense) ? 0 : g.group};
+        const int p[4] = {g.M, g.N, g.K, (g.w8 || g.dense) && !g.kq ? 0 : g.group};
         [e setBytes:p length:sizeof p atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(g.N / kTN, (g.M + kTM - 1) / kTM, 1)
             threadsPerThreadgroup:MTLSizeMake(ps.threadExecutionWidth * 4, 1, 1)];
