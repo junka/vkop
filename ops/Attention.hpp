@@ -4,6 +4,7 @@
 
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
+#include "core/MetalBridge.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -952,6 +953,14 @@ class AttentionBuffer : public BufferFactory {
             objs_.emplace_back(dummy_buffer_);
         }
 
+        // Metal 4 tensor-op flash attention (core/MetalBridge.mm): the plain
+        // self-attention form only, encoded on the bridge's Metal queue
+        // between two Vulkan submits.
+        if (try_metal4(outputs, rank3, seq_major, has_cache, has_mask,
+                       v_comp_count, batch, heads, kv_heads, seq, kv_len,
+                       head_dim)) {
+            return;
+        }
         if (use_flash) {
             const bool kv16 =
                 !has_cache && prepare_kv16(&pc, inputs[1], inputs[2], seq);
@@ -1184,6 +1193,47 @@ class AttentionBuffer : public BufferFactory {
             dispatch_and_record(grid, 1, 1, pc);
         }
         return false;
+    }
+
+    bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                    bool rank3, bool seq_major, bool has_cache, bool has_mask,
+                    int v_comp_count, int batch, int heads, int kv_heads,
+                    int seq, int kv_len, int head_dim) {
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_METAL4_ATTN_MIN_ROWS");
+            return e ? std::atoi(e) : 256;
+        }();
+        if (!VulkanCommandBuffer::foreign_queue_hook || fp16_ != 2 || rank3 ||
+            seq_major || has_cache || has_mask || causal_ != 0 ||
+            v_comp_count != 0 || kv_heads != heads || kv_len != seq ||
+            seq < min_rows ||
+            outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
+            !metal4::attention_eligible(batch * heads, seq, head_dim) ||
+            !metal4::attention_supported(m_dev_.get())) {
+            return false;
+        }
+        // objs_[0..3] = Y, Q, K, V (bound above), each a dense [B,H,S,D].
+        metal4::AttnBF16 a;
+        a.y = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
+        a.q = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
+        a.k = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+        a.v = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
+        if (!a.q || !a.k || !a.v || !a.y) return false;
+        a.heads = batch * heads;
+        a.S = seq;
+        a.D = head_dim;
+        a.scale = scale_;
+        VulkanDevice *dev = m_dev_.get();
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                uint64_t *done_val) {
+                metal4::attention(dev, a, after, after_val, done, done_val);
+            });
+        // Encoded on the host every round: never replay a segment that
+        // assumes it is in the Vulkan recording.
+        set_did_host_work_last_round(true);
+        route_tag_ = "metal4";
+        return true;
     }
 
     // ---- kv16: K/V converted to fp16 once, before the bf16 flash kernel ----

@@ -5,7 +5,8 @@
 // out at ~10-11 TFLOP/s on the M5 Max. The M5 GPU's neural accelerators are
 // reached only through Metal 4 tensor ops (MetalPerformancePrimitives
 // matmul2d): ~50 TFLOP/s fp16/bf16, ~40 for bf16 x int4 with group scales
-// (benchmark/metal4_gemm_*probe.mm). This bridge runs such a kernel between
+// (benchmark/metal4_gemm_*probe.mm); flash attention ~20 against coop8's ~10
+// (benchmark/metal4_attention_probe.mm). This bridge runs such a kernel between
 // two Vulkan submits on the same memory (VK_EXT_metal_objects):
 //   - vkop buffers are exported as MTLBuffers (VulkanBuffer::memory_range);
 //   - the Metal command buffer waits on the timeline value of the last Vulkan
@@ -38,10 +39,24 @@ struct GemmW4 {
     bool swiglu = false;
 };
 
+// Y = softmax(Q·Kᵀ * scale)·V per head, no mask, not causal: bf16 Q/K/V/Y
+// [heads, S, D] contiguous (a [B,H,S,D] tensor is B*H heads), D = 128.
+struct AttnBF16 {
+    std::shared_ptr<VulkanBuffer> q, k, v, y;
+    int heads = 0, S = 0, D = 0;
+    float scale = 1.0f;
+};
+
 #ifdef __APPLE__
 // The bridge for this device is usable (Apple GPU, VK_EXT_metal_objects,
 // Metal 4 tensor ops compiled). VKOP_METAL4=0 forces false.
 bool supported(VulkanDevice *dev);
+// The attention kernel compiled too (VKOP_METAL4_ATTN=0 forces false).
+bool attention_supported(VulkanDevice *dev);
+bool attention_eligible(int heads, int S, int D);
+// Same contract as gemm_w4.
+void attention(VulkanDevice *dev, const AttnBF16 &a, VkSemaphore after_sem,
+               uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val);
 // Shapes the GEMM kernel takes (N % 64, K % 64, group % 64, M >= 1).
 bool gemm_w4_eligible(int M, int N, int K, int group);
 // Encodes and commits the GEMM on the bridge's Metal queue, ordered after
@@ -55,6 +70,10 @@ inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_w4_eligible(int, int, int, int) { return false; }
 inline void gemm_w4(VulkanDevice *, const GemmW4 &, VkSemaphore, uint64_t,
                     VkSemaphore *, uint64_t *) {}
+inline bool attention_supported(VulkanDevice *) { return false; }
+inline bool attention_eligible(int, int, int) { return false; }
+inline void attention(VulkanDevice *, const AttnBF16 &, VkSemaphore, uint64_t,
+                      VkSemaphore *, uint64_t *) {}
 #endif
 
 } // namespace metal4
