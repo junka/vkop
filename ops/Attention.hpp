@@ -5,6 +5,7 @@
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
 #include "core/MetalBridge.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -908,7 +909,10 @@ class AttentionBuffer : public BufferFactory {
                 // 4 for the fp8 one, 1 for fp32). Dividing by elem_bytes here
                 // instead would under-dispatch fp32 fourfold and leave
                 // `present` half-written — and over-dispatch fp8 just as badly.
-                const int elems_per_word = 4 / elem_bytes;
+                // max(1, ...): clang folds 4 / sizeof(int64_t) to 0 in that
+                // (unreachable, thrown above) instantiation and -Werror
+                // rejects the division below.
+                const int elems_per_word = std::max(1, 4 / elem_bytes);
                 // Under the ring the history is already in place and only the
                 // fresh rows are written — the same rows the kernel's copy
                 // covers — so the dispatch is sized to them rather than to the
