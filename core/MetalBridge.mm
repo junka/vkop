@@ -37,18 +37,63 @@ using namespace mpp::tensor_ops;
 struct P { int M, N, K, group; };
 
 // AT: the activation / output element type (bfloat or half).
-// WMODE 0: b is plain signed int4 [K, N] (eight nibbles per uint), s fp32
-//          [K / group, N], applied while B is staged.
-// WMODE 1: b is signed int8 [K, N] (row-major bytes), s fp32 [N], applied to
-//          the accumulator in the epilogue (int8 codes are exact in AT).
+// WMODE 0: b is a 4-bit payload [K, N] (eight nibbles per uint), scaled per
+//          (K group, column) while B is staged. FMT 0 signed int4, 1 uint4,
+//          2 NF4 (s fp32 [K / group, N]), 3 NVFP4 E2M1 (s one e4m3 byte per
+//          (16-row block, column), times gs[0]).
+// WMODE 1: b is one byte per value [K, N] (row-major), s fp32 [N], applied to
+//          the accumulator in the epilogue. FMT 0 int8, 1 e4m3fn, 2 e5m2 --
+//          all exact in bf16 and fp16.
 // WMODE 2: b is a dense AT [K, N], read in place (no staging, no scale).
 // BIAS:    bias fp32 [N] added after the scale (before SwiGLU).
+
+// fp8 e4m3fn: its bits moved into an IEEE half's (sign to bit 15, the rest
+// shifted up 7) are the value times 2^-8, subnormals included (NaN codes
+// ignored). e4m3_raw leaves that 2^-8 out for the caller to fold.
+inline float e4m3_raw(uint b) {
+    return float(as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7))));
+}
+inline float e4m3_val(uint b) { return e4m3_raw(b) * 256.0f; }
+// fp8 e5m2 is the high byte of an IEEE half.
+inline float e5m2_val(uint b) { return float(as_type<half>(ushort(b << 8))); }
+
+constant float kNF4[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f,
+    0.33791524171829224f, 0.44070982933044434f, 0.5626170039176941f,
+    0.7229568362236023f, 1.0f};
+
+// FMT 3 (E2M1, sign/2 exponent/1 mantissa): the same half-bit move (to bits
+// 15 and 11..9) gives the value times 2^-14; the staging folds 2^14 (and
+// e4m3_raw's 2^8) into the scale.
+inline float dec4(uint q) {
+#if FMT == 0
+    return float(int(q << 28) >> 28);
+#elif FMT == 1
+    return float(q);
+#elif FMT == 2
+    return kNF4[q];
+#else
+    return float(as_type<half>(ushort(((q & 8u) << 12) | ((q & 7u) << 9))));
+#endif
+}
+inline float dec8(uint b) {
+#if FMT == 0
+    return float(int(b << 24) >> 24);
+#elif FMT == 1
+    return e4m3_val(b);
+#else
+    return e5m2_val(b);
+#endif
+}
 kernel void gemm_w4(device const AT *a [[buffer(0)]],
                     device const uint *b [[buffer(1)]],
                     device const float *s [[buffer(2)]],
                     device AT *c [[buffer(3)]],
                     constant P &p [[buffer(4)]],
                     device const float *bias [[buffer(5)]],
+                    device const float *gs [[buffer(6)]],
                     uint2 tg [[threadgroup_position_in_grid]],
                     uint lid [[thread_index_in_threadgroup]]) {
     const int M = p.M, N = p.N, K = p.K;
@@ -101,21 +146,28 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
             threadgroup AT *dst = sb + r * TN + cw * 8;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                dst[j] = AT(float(int(w.x << (24 - 8 * j)) >> 24));
-                dst[4 + j] = AT(float(int(w.y << (24 - 8 * j)) >> 24));
+                dst[j] = AT(dec8((w.x >> (8 * j)) & 0xFFu));
+                dst[4 + j] = AT(dec8((w.y >> (8 * j)) & 0xFFu));
             }
         }
 #else
-        const int g = k0 / p.group;  // KC divides group: one scale row
+#if FMT == 3
+        const float gsc = gs[0] * 4194304.0f;  // 2^22: e4m3_raw and E2M1 bits
+        device const uchar *s8 = (device const uchar *)s;
+#endif
         for (int e = int(lid); e < KC * (TN / 8); e += 128) {
             const int r = e / (TN / 8), cw = e - r * (TN / 8);
             const uint w = b[(k0 + r) * wpr + (col0 >> 3) + cw];
-            device const float *sp = s + g * N + col0 + cw * 8;
+            const int si = ((k0 + r) / p.group) * N + col0 + cw * 8;
             threadgroup AT *dst = sb + r * TN + cw * 8;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int q = int((w >> (4 * j)) & 0xFu);
-                dst[j] = AT(float(q >= 8 ? q - 16 : q) * sp[j]);
+#if FMT == 3
+                const float sj = e4m3_raw(uint(s8[si + j])) * gsc;
+#else
+                const float sj = s[si + j];
+#endif
+                dst[j] = AT(dec4((w >> (4 * j)) & 0xFu) * sj);
             }
         }
 #endif
@@ -286,7 +338,7 @@ struct Bridge {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     // GEMM variants by gemm_variant(), compiled on first use.
-    id<MTLComputePipelineState> gemm[24] = {};
+    std::unordered_map<int, id<MTLComputePipelineState>> gemm;
     // Attention by head dim (index 0: D = 64, 1: D = 128); nil: unavailable.
     id<MTLComputePipelineState> attn[2] = {nil, nil};
     std::unique_ptr<VulkanSemaphore> done_sem;           // Metal -> Vulkan
@@ -342,26 +394,27 @@ id<MTLComputePipelineState> compile(id<MTLDevice> dev, const char *defs, const c
     return ps;
 }
 
-// variant = (wmode * 2 + half) * 4 + swiglu * 2 + bias; wmode 0 int4, 1
-// int8, 2 dense; half: fp16 activations (else bf16). Caller holds br.mu (or
-// is init).
+// Pipeline key: bias | swiglu << 1 | half << 2 | wmode << 3 | fmt << 5;
+// wmode 0 4-bit, 1 byte, 2 dense; half: fp16 activations (else bf16). Caller
+// holds br.mu (or is init).
 int gemm_variant(const GemmW4 &g) {
     const int wmode = g.dense ? 2 : (g.w8 ? 1 : 0);
-    return ((wmode * 2 + (g.half ? 1 : 0)) * 4) | (g.swiglu ? 2 : 0) | (g.bias ? 1 : 0);
+    return (g.bias ? 1 : 0) | (g.swiglu ? 2 : 0) | (g.half ? 4 : 0) | (wmode << 3) |
+           ((g.dense ? 0 : g.fmt) << 5);
 }
 
 id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
-    if (!br.gemm[variant]) {
-        char defs[224];
-        const int wh = variant >> 2;
+    auto &ps = br.gemm[variant];
+    if (!ps) {
+        char defs[256];
         snprintf(defs, sizeof defs,
                  "#define TM %d\n#define TN %d\n#define KC %d\n#define WMODE %d\n#define AT %s\n"
-                 "#define SWIGLU %d\n#define BIAS %d\n",
-                 kTM, kTN, kKC, wh >> 1, (wh & 1) ? "half" : "bfloat", (variant >> 1) & 1,
-                 variant & 1);
-        br.gemm[variant] = compile(br.dev, defs, kGemmW4Src, "gemm_w4", "tensor-op GEMM");
+                 "#define SWIGLU %d\n#define BIAS %d\n#define FMT %d\n",
+                 kTM, kTN, kKC, (variant >> 3) & 3, (variant & 4) ? "half" : "bfloat",
+                 (variant >> 1) & 1, variant & 1, variant >> 5);
+        ps = compile(br.dev, defs, kGemmW4Src, "gemm_w4", "tensor-op GEMM");
     }
-    return br.gemm[variant];
+    return ps;
 }
 
 Bridge *bridge_for(VulkanDevice *vdev) {
@@ -427,7 +480,7 @@ Bridge *bridge_for(VulkanDevice *vdev) {
 bool supported(VulkanDevice *dev) { return dev && bridge_for(dev)->ok; }
 
 bool gemm_w4_eligible(int M, int N, int K, int group) {
-    return M >= 1 && N % kTN == 0 && K % kKC == 0 && group > 0 && group % kKC == 0 &&
+    return M >= 1 && N % kTN == 0 && K % kKC == 0 && group > 0 && group % 2 == 0 &&
            K % group == 0;
 }
 
@@ -464,6 +517,13 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
             [e setBuffer:mbias offset:bo2 atIndex:5];
         } else {
             [e setBuffer:ms offset:so atIndex:5];  // unread
+        }
+        if (g.gscale) {
+            VkDeviceSize go = 0;
+            id<MTLBuffer> mg = br.buffer(*g.gscale, &go);
+            [e setBuffer:mg offset:go atIndex:6];
+        } else {
+            [e setBuffer:ms offset:so atIndex:6];  // unread
         }
         const int p[4] = {g.M, g.N, g.K, (g.w8 || g.dense) ? 0 : g.group};
         [e setBytes:p length:sizeof p atIndex:4];

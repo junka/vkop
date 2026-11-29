@@ -1325,9 +1325,10 @@ class MatMulBuffer : public BufferFactory {
             bind_ssbo<T>(inputs[1], /*is_output=*/false);
         });
 
-        // Metal 4 tensor-op route (core/MetalBridge): a bf16 activation times
-        // a plain int4 [K, N] weight with group scales, on the M5 GPU's neural
-        // accelerators (~30-38 TFLOP/s against ~10 for coop8), run between two
+        // Metal 4 tensor-op route (core/MetalBridge): a bf16 or fp16
+        // activation times a 4-bit (int4/uint4/nf4/nvfp4), byte (int8/fp8) or
+        // dense 16-bit [K, N] weight, on the M5 GPU's neural
+        // accelerators (~30-50 TFLOP/s against ~10 for coop8), run between two
         // Vulkan submits through the runtime's foreign_queue_hook (graph mode
         // only). Prefill-sized M only; VKOP_METAL4=0 turns it off and
         // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
@@ -4155,7 +4156,7 @@ class MatMulBuffer : public BufferFactory {
 
     bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
                     const std::vector<std::shared_ptr<core::ITensor>> &outputs,
-                    bool weight_int4, bool weight_int8, size_t scale_index,
+                    bool /*weight_int4*/, bool /*weight_int8*/, size_t scale_index,
                     int rank_b, int rep, int batch, int m, int n, int k,
                     int group_size) {
         static const int min_rows = [] {
@@ -4163,79 +4164,83 @@ class MatMulBuffer : public BufferFactory {
             return e ? std::atoi(e) : 256;
         }();
         const int rows = batch * m;
-        const size_t want_scale = col_bias_ ? 3u : 2u;
-        // Dense form: B is a plain [K, N] of the activation's own 16-bit
-        // type (fp16 x fp16, e.g. the Qwen-Image DiT, or bf16 x bf16).
+        // Activation / output: bf16 (fp16_ 2) or fp16 (fp16_ 1), A and C the
+        // same 16-bit type.
         const core::ElemKind out_kind = outputs[0]->elem_kind();
         const bool half16 = out_kind == core::ElemKind::kFloat16;
-        const bool dense =
-            !weight_int4 && !weight_int8 && !col_bias_ && inputs.size() == 2 &&
-            (half16 || out_kind == core::ElemKind::kBFloat16) &&
-            inputs[0]->elem_kind() == out_kind &&
-            inputs[1]->elem_kind() == out_kind;
-        if (!VulkanCommandBuffer::foreign_queue_hook ||
-            !(weight_int4 || weight_int8 || dense) || transB_ ||
-            rank_b != 2 || rep != 1 || epi_bias_ || down_act_ ||
+        if (!(half16 || out_kind == core::ElemKind::kBFloat16) ||
+            fp16_ != (half16 ? 1 : 2) || inputs[0]->elem_kind() != out_kind) {
+            return false;
+        }
+        // Weight formats: 4-bit (int4 / uint4 / nf4 / nvfp4) with a group
+        // table, one byte (int8 / fp8) with a column scale, or a dense [K, N]
+        // of the activation's own type.
+        const core::ElemKind bk = inputs[1]->elem_kind();
+        int fmt = -1;
+        bool w4 = false, w8 = false;
+        switch (bk) {
+        case core::ElemKind::kInt4: w4 = true; fmt = 0; break;
+        case core::ElemKind::kUint4: w4 = true; fmt = 1; break;
+        case core::ElemKind::kNF4: w4 = true; fmt = 2; break;
+        case core::ElemKind::kFloat4E2M1: w4 = true; fmt = 3; break;
+        case core::ElemKind::kInt8: w8 = true; fmt = 0; break;
+        case core::ElemKind::kFloat8E4M3FN: w8 = true; fmt = 1; break;
+        case core::ElemKind::kFloat8E5M2: w8 = true; fmt = 2; break;
+        default: break;
+        }
+        const bool nvfp4 = w4 && fmt == 3;
+        const size_t want_scale = col_bias_ ? 3u : 2u;
+        const size_t want_inputs = nvfp4 ? 4u : want_scale + 1;
+        const bool dense = !w4 && !w8 && !col_bias_ && inputs.size() == 2 &&
+                           bk == out_kind;
+        if (!VulkanCommandBuffer::foreign_queue_hook || !(w4 || w8 || dense) ||
+            transB_ || rank_b != 2 || rep != 1 || epi_bias_ || down_act_ ||
             attn_softmax_ || rows < min_rows ||
-            (!dense && (fp16_ != 2 || scale_index != want_scale ||
-                        inputs.size() != want_scale + 1 ||
-                        out_kind != core::ElemKind::kBFloat16)) ||
-            (weight_int4 && !metal4::gemm_w4_eligible(rows, n, k, group_size)) ||
-            (weight_int8 && !metal4::gemm_w8_eligible(rows, n, k)) ||
+            (!dense && (scale_index != want_scale ||
+                        inputs.size() != want_inputs ||
+                        (nvfp4 && col_bias_))) ||
+            (w4 && !metal4::gemm_w4_eligible(rows, n, k, group_size)) ||
+            (w8 && !metal4::gemm_w8_eligible(rows, n, k)) ||
             (dense && !metal4::gemm_dense_eligible(rows, n, k)) ||
             !metal4::supported(m_dev_.get())) {
             return false;
         }
-        if (dense) {
-            metal4::GemmW4 g;
-            g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
-            g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-            g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
-            if (!g.a || !g.b || !g.c) return false;
-            g.M = rows;
-            g.N = n;
-            g.K = k;
-            g.swiglu = swiglu_;
-            g.dense = true;
-            g.half = half16;
-            VulkanDevice *dev = m_dev_.get();
-            VulkanCommandBuffer::foreign_queue_hook(
-                [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
-                    uint64_t *done_val) {
-                    metal4::gemm_w4(dev, g, after, after_val, done, done_val);
-                });
-            set_did_host_work_last_round(true);
-            set_route("metal4", batch, m, n, k, 1);
-            return true;
-        }
-        // objs_[0..2] = output, A, B (bound above); then the scale (and the
-        // column bias).
-        dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
-            using T = decltype(dummy);
-            bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
-        });
-        std::shared_ptr<VulkanBuffer> bias_buf;
-        if (col_bias_) {
-            dispatch_by_dtype(inputs[2]->dtype(), [&](auto dummy) {
-                using T = decltype(dummy);
-                bind_ssbo<T>(inputs[2], /*is_output=*/false);
-            });
-            bias_buf = std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
-            if (!bias_buf) return false;
-        }
         metal4::GemmW4 g;
-        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
-        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
-        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
-        g.bias = bias_buf;
-        g.w8 = weight_int8;
-        if (!g.a || !g.b || !g.c || !g.s) return false;
         g.M = rows;
         g.N = n;
         g.K = k;
-        g.group = group_size;
         g.swiglu = swiglu_;
+        g.half = half16;
+        if (dense) {
+            g.dense = true;
+        } else {
+            // objs_[0..2] = output, A, B (bound above); then the scale, the
+            // column bias, NVFP4's global factor.
+            const auto bind = [&](size_t i) {
+                dispatch_by_dtype(inputs[i]->dtype(), [&](auto dummy) {
+                    using T = decltype(dummy);
+                    bind_ssbo<T>(inputs[i], /*is_output=*/false);
+                });
+                return std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
+            };
+            g.s = bind(scale_index);
+            if (col_bias_) {
+                g.bias = bind(2);
+                if (!g.bias) return false;
+            }
+            if (nvfp4) {
+                g.gscale = bind(3);
+                if (!g.gscale) return false;
+            }
+            if (!g.s) return false;
+            g.w8 = w8;
+            g.fmt = fmt;
+            g.group = group_size;
+        }
+        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
+        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
+        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+        if (!g.a || !g.b || !g.c) return false;
         VulkanDevice *dev = m_dev_.get();
         VulkanCommandBuffer::foreign_queue_hook(
             [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,

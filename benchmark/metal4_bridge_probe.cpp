@@ -82,7 +82,7 @@ int main() {
         for (size_t i = 0; i < sv.size(); ++i) spp[i] = sv[i] = std::ldexp(1.0f, int(rng() % 5) - 4);
         memset(C->getMappedMemory(), 0xFF, size_t(M) * No * 2);
 
-        metal4::GemmW4 g{A, B, S, C, nullptr, M, N, K, G, cs.swiglu};
+        metal4::GemmW4 g{A, B, S, C, nullptr, nullptr, M, N, K, G, 0, cs.swiglu};
         auto run = [&](int reps) {
             VkSemaphore sem = VK_NULL_HANDLE;
             uint64_t val = 0;

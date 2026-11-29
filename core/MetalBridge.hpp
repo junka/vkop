@@ -29,10 +29,14 @@ class VulkanBuffer;
 
 namespace metal4 {
 
-// C[M, N'] = epilogue(A[M, K] (bf16) x dequant(B)); C bf16.
-//   w8 = false: B plain signed int4 [K, N] (eight nibbles per uint, element 0
-//               low) with fp32 scales [K / group, N];
-//   w8 = true:  B signed int8 [K, N] row-major with fp32 column scales [N].
+// C[M, N'] = epilogue(A[M, K] (bf16 or fp16) x dequant(B)); C the same type.
+//   w8 = false: B a 4-bit payload [K, N] (eight nibbles per uint, element 0
+//               low) with a per-(K group, column) scale table [K / group, N];
+//               fmt 0 signed int4, 1 unsigned uint4, 2 NF4 codebook index
+//               (scales fp32), 3 NVFP4 E2M1 code (scales one e4m3 byte each,
+//               times the single fp32 in gscale; group 16);
+//   w8 = true:  B one byte per value [K, N] row-major with fp32 column scales
+//               [N]; fmt 0 int8, 1 fp8 e4m3fn, 2 fp8 e5m2;
 //   dense:      B the activation's own type [K, N] row-major, no scale (s
 //               may be null).
 // half: fp16 activations / output (else bf16).
@@ -40,8 +44,9 @@ namespace metal4 {
 // swiglu: B's columns are interleaved gate/up four at a time and C is
 // silu(g) * u, N' = N / 2 (MatMul swiglu=1); else N' = N.
 struct GemmW4 {
-    std::shared_ptr<VulkanBuffer> a, b, s, c, bias;
+    std::shared_ptr<VulkanBuffer> a, b, s, c, bias, gscale;
     int M = 0, N = 0, K = 0, group = 0;
+    int fmt = 0;
     bool swiglu = false;
     bool w8 = false;
     bool dense = false;
@@ -68,7 +73,7 @@ bool attention_eligible(VulkanDevice *dev, int heads, int S, int D);
 // Same contract as gemm_w4.
 void attention(VulkanDevice *dev, const AttnBF16 &a, VkSemaphore after_sem,
                uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val);
-// Shapes the GEMM kernel takes (N % 64, K % 64, group % 64, M >= 1).
+// Shapes the 4-bit GEMM takes (N % 64, K % 64, K % group == 0, even group).
 bool gemm_w4_eligible(int M, int N, int K, int group);
 // The int8 form: N % 64, K % 64.
 bool gemm_w8_eligible(int M, int N, int K);
