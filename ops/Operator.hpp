@@ -442,6 +442,31 @@ class Operator {
     // could differ. Default no-op; only shape-consuming ops (Reshape) override.
     virtual void invalidate_shape_cache() {}
 
+    // Per-position state history, for speculative decoding on models with a
+    // carried state (Qwen3.5's LinearAttention / Conv1d). While enabled, a
+    // stateful op also keeps the state after each of the first seq-1 tokens
+    // of its last round (the state after all seq tokens is its state_out as
+    // before), so a verify round whose later tokens are rejected can resume
+    // from the state after the accepted prefix. Default: unsupported.
+    virtual void set_state_history(bool on) { (void)on; }
+    // Longest round that records a history (a verify round, never a prefill).
+    static constexpr int kMaxHistSeq = 64;
+    // When (state_buf, state_off) -- a root VkBuffer and byte offset -- is
+    // where this op wrote its state output, and 1 <= keep < seq of the last
+    // round: the window holding the state after `keep` tokens. False otherwise
+    // (not this op, history off, or an older shader without it). Matched by
+    // storage, not tensor identity: the graph output can be a zero-copy view
+    // (Reshape/Unsqueeze) of the op's own output tensor.
+    virtual bool state_history_window(VkBuffer state_buf, VkDeviceSize state_off,
+                                      int keep,
+                                      std::shared_ptr<VulkanBuffer> &buf,
+                                      VkDeviceSize &offset,
+                                      VkDeviceSize &bytes) const {
+        (void)state_buf; (void)state_off; (void)keep; (void)buf; (void)offset;
+        (void)bytes;
+        return false;
+    }
+
     // GPU submit-side profiling (VKOP_SUBMIT_PROF). The Runtime assigns each
     // op a pair of timestamp-query indices (base, base+1) in a shared pool;
     // onExecute writes a TOP_OF_PIPE timestamp right after begin() and a

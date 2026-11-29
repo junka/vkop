@@ -130,6 +130,13 @@ layout(set = 0, binding = 6) readonly buffer StateIn {
 layout(set = 0, binding = 7) writeonly buffer StateOut {
     uint data[];
 } uStateOut;
+// Per-position state history (speculative decoding): with uLinAttn.hist set,
+// the state after token t (t < seq-1) lands at [t, H, Dk, Dv] fp32. The block
+// name uStateHist is the marker the host looks for (ops/LinearAttention.hpp):
+// an older module has no such binding, so the host never enables it there.
+layout(set = 0, binding = 8) writeonly buffer StateHist {
+    uint data[];
+} uStateHist;
 #endif
 
 layout(push_constant) uniform PC_uLinAttn {
@@ -140,7 +147,7 @@ layout(push_constant) uniform PC_uLinAttn {
     int dv;       // value head dim
     int eps_bits; // l2norm epsilon, as float bits
     int seq_major; // 1 = q/k/v are [S,H,D] in memory (the exporter's [B=1,S,H,D])
-    int _pad1;
+    int hist;      // 1 = write the per-position state history (non-BDA only)
 #ifdef BDA
     DataBuf uOutBda;
     DataBuf uQBda;
@@ -287,6 +294,19 @@ void main() {
                 acc += s_col[i] * s_qn[i];
             }
             s_out[col] = acc;
+#ifndef BDA
+            // The state after this token, for a verify round that keeps only
+            // the first t+1 tokens. The last token's state is state_out.
+            if (uLinAttn.hist != 0 && t < seq - 1) {
+                const uint hbase =
+                    (uint(t) * uint(uLinAttn.heads) + uint(h)) * uint(dk) *
+                    uint(dv);
+                for (int i = 0; i < dk; i++) {
+                    uStateHist.data[hbase + uint(i) * uint(dv) + uint(col)] =
+                        floatBitsToUint(s_col[i]);
+                }
+            }
+#endif
         }
         barrier();
 

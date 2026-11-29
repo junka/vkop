@@ -5,7 +5,9 @@
 #include "Operator.hpp"
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 
 namespace vkop {
 namespace ops {
@@ -44,8 +46,25 @@ class Conv1dBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // weight
                             DESCRIPTOR_TYPE_STORAGE, // state in
                             DESCRIPTOR_TYPE_STORAGE, // state out
+                            DESCRIPTOR_TYPE_STORAGE, // state history
                         },
                         sizeof(Conv1dPC), fp16) {}
+
+    void set_state_history(bool on) override { hist_on_ = on; }
+    bool state_history_window(VkBuffer state_buf, VkDeviceSize state_off,
+                              int keep, std::shared_ptr<VulkanBuffer> &buf,
+                              VkDeviceSize &offset,
+                              VkDeviceSize &bytes) const override {
+        if (!hist_written_ || state_buf != hist_out_buf_ ||
+            state_off != hist_out_off_ || keep < 1 ||
+            keep >= hist_seq_) {
+            return false;
+        }
+        buf = hist_buf_;
+        offset = static_cast<VkDeviceSize>(keep - 1) * hist_state_bytes_;
+        bytes = hist_state_bytes_;
+        return true;
+    }
 
     void setAttribute(const std::unordered_map<std::string, std::string>
                           &attributes) override {
@@ -147,17 +166,52 @@ class Conv1dBuffer : public BufferFactory {
                 state_out_buf = bind_ssbo<float>(outputs[1], /*is_output=*/true);
             } else {
                 state_out_buf = state_in_buf;
+                objs_.emplace_back(state_in_buf);  // keep binding 5 at index 5
             }
         } else {
             objs_.emplace_back(dummy_buffer_); // state in
             objs_.emplace_back(dummy_buffer_); // state out
         }
 
+        // Per-position history (binding 5), as in LinearAttention: only when
+        // enabled, seq > 1, and the embedded module declares the binding.
+        if (hist_spv_ != static_cast<const void *>(spv_)) {
+            hist_spv_ = spv_;
+            const std::string_view hay(reinterpret_cast<const char *>(spv_),
+                                       spv_ ? spv_len_ : 0);
+            hist_supported_ = hay.find("uStateHist") != std::string_view::npos;
+        }
+        const bool want_hist = hist_on_ && hist_supported_ && has_state &&
+                               seq > 1 && seq <= kMaxHistSeq;
+        hist_state_bytes_ = static_cast<VkDeviceSize>(channels) *
+                            std::max(state_len, 0) * sizeof(float);
+        if (want_hist) {
+            const VkDeviceSize need =
+                static_cast<VkDeviceSize>(seq - 1) * hist_state_bytes_;
+            if (!hist_buf_ || hist_cap_ < need) {
+                hist_buf_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, need,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                hist_cap_ = need;
+            }
+            objs_.emplace_back(hist_buf_);
+        } else {
+            objs_.emplace_back(dummy_buffer_);
+        }
+        hist_written_ = want_hist;
+        hist_seq_ = seq;
+        hist_out_buf_ = state_out_buf ? state_out_buf->getBuffer()
+                                      : VK_NULL_HANDLE;
+        hist_out_off_ = state_out_buf ? state_out_buf->abs_offset() : 0;
+
         Conv1dPC pc{};
         pc.channels = channels;
         pc.seq = seq;
         pc.kernel = kernel;
         pc.state_len = state_len;
+        pc.hist = want_hist ? 1 : 0;
 
         // Dispatch 1: the convolution over every (channel, position). The
         // packed fp16 build handles two elements per thread, so its thread
@@ -196,7 +250,8 @@ class Conv1dBuffer : public BufferFactory {
         // BDA variant: five addresses follow the 32-byte scalar prefix. Taken
         // per dispatch, so a buffer without a device address (host import)
         // keeps the descriptor path.
-        if (bda_ready() && y_buf && x_buf && w_buf && state_in_buf &&
+        if (pc.hist == 0 && bda_ready() && y_buf && x_buf && w_buf &&
+            state_in_buf &&
             state_out_buf && y_buf->hasDeviceAddress() &&
             x_buf->hasDeviceAddress() && w_buf->hasDeviceAddress() &&
             state_in_buf->hasDeviceAddress() &&
@@ -215,6 +270,16 @@ class Conv1dBuffer : public BufferFactory {
     }
 
     int kernel_ = 0;
+    bool hist_on_ = false;
+    bool hist_supported_ = false;
+    const void *hist_spv_ = nullptr;
+    std::shared_ptr<VulkanBuffer> hist_buf_;
+    VkDeviceSize hist_cap_ = 0;
+    VkDeviceSize hist_state_bytes_ = 0;
+    int hist_seq_ = 0;
+    bool hist_written_ = false;
+    VkBuffer hist_out_buf_ = VK_NULL_HANDLE;  // where state_out was written
+    VkDeviceSize hist_out_off_ = 0;
 };
 
 // PIMPL façade: buffer-only, so both branches build the buffer leaf.

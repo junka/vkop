@@ -6,6 +6,7 @@
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
 #include <cstring>
+#include <string_view>
 
 namespace vkop {
 namespace ops {
@@ -55,8 +56,25 @@ class LinearAttentionBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // beta
                             DESCRIPTOR_TYPE_STORAGE, // state in
                             DESCRIPTOR_TYPE_STORAGE, // state out
+                            DESCRIPTOR_TYPE_STORAGE, // state history
                         },
                         sizeof(LinearAttentionPC), fp16) {}
+
+    void set_state_history(bool on) override { hist_on_ = on; }
+    bool state_history_window(VkBuffer state_buf, VkDeviceSize state_off,
+                              int keep, std::shared_ptr<VulkanBuffer> &buf,
+                              VkDeviceSize &offset,
+                              VkDeviceSize &bytes) const override {
+        if (!hist_written_ || state_buf != hist_out_buf_ ||
+            state_off != hist_out_off_ || keep < 1 ||
+            keep >= hist_seq_) {
+            return false;
+        }
+        buf = hist_buf_;
+        offset = static_cast<VkDeviceSize>(keep - 1) * hist_state_bytes_;
+        bytes = hist_state_bytes_;
+        return true;
+    }
 
   private:
     bool supports_bda_variant() const override { return true; }
@@ -200,7 +218,44 @@ class LinearAttentionBuffer : public BufferFactory {
             state_out_buf = bind_ssbo<float>(outputs[1], /*is_output=*/true);
         } else {
             state_out_buf = state_in_buf;
+            objs_.emplace_back(state_in_buf);  // keep binding 8 at index 8
         }
+
+        // Per-position history (binding 8): only when enabled, the round has
+        // more than one token, and this op's module declares the binding (an
+        // older embedded shader would silently write nothing).
+        if (hist_spv_ != static_cast<const void *>(spv_)) {
+            hist_spv_ = spv_;
+            const std::string_view hay(reinterpret_cast<const char *>(spv_),
+                                       spv_ ? spv_len_ : 0);
+            hist_supported_ = hay.find("uStateHist") != std::string_view::npos;
+        }
+        // Capped at a verify-sized round: a prefill with history left on
+        // would otherwise allocate (seq-1) states -- ~1 MB each per layer.
+        const bool want_hist =
+            hist_on_ && hist_supported_ && seq > 1 && seq <= kMaxHistSeq;
+        hist_state_bytes_ = static_cast<VkDeviceSize>(heads) * dk * dv *
+                            sizeof(float);
+        if (want_hist) {
+            const VkDeviceSize need =
+                static_cast<VkDeviceSize>(seq - 1) * hist_state_bytes_;
+            if (!hist_buf_ || hist_cap_ < need) {
+                hist_buf_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, need,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                hist_cap_ = need;
+            }
+            objs_.emplace_back(hist_buf_);
+        } else {
+            objs_.emplace_back(dummy_buffer_);
+        }
+        hist_written_ = want_hist;
+        hist_seq_ = seq;
+        hist_out_buf_ = state_out_buf ? state_out_buf->getBuffer()
+                                      : VK_NULL_HANDLE;
+        hist_out_off_ = state_out_buf ? state_out_buf->abs_offset() : 0;
 
         LinearAttentionPC pc{};
         pc.heads = heads;
@@ -212,10 +267,12 @@ class LinearAttentionBuffer : public BufferFactory {
         // Rank 4 is the exporter's [1, S, H, D]: a token's heads are adjacent
         // in memory. Rank 3 is the hand-built [H, S, D] the tests use.
         pc.seq_major = rank4 ? 1 : 0;
+        pc.hist = want_hist ? 1 : 0;
 
         // One workgroup per head; the lanes are its value columns.
         const int groups = heads;
-        if (bda_ready() && out_buf && q_buf && k_buf && v_buf && g_buf &&
+        if (!want_hist && bda_ready() && out_buf && q_buf && k_buf &&
+            v_buf && g_buf &&
             b_buf && state_in_buf && state_out_buf &&
             out_buf->hasDeviceAddress() && q_buf->hasDeviceAddress() &&
             k_buf->hasDeviceAddress() && v_buf->hasDeviceAddress() &&
@@ -237,6 +294,17 @@ class LinearAttentionBuffer : public BufferFactory {
         }
         submit(&pc, groups, 1, 1);
     }
+
+    bool hist_on_ = false;
+    bool hist_supported_ = false;
+    const void *hist_spv_ = nullptr;
+    std::shared_ptr<VulkanBuffer> hist_buf_;
+    VkDeviceSize hist_cap_ = 0;
+    VkDeviceSize hist_state_bytes_ = 0;
+    int hist_seq_ = 0;
+    bool hist_written_ = false;
+    VkBuffer hist_out_buf_ = VK_NULL_HANDLE;  // where state_out was written
+    VkDeviceSize hist_out_off_ = 0;
 
     // l2norm epsilon, the value HF's `l2norm(x, eps=1e-6)` uses, carried as
     // float bits so the push constant stays all-int.

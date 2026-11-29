@@ -406,9 +406,18 @@ public:
     // must not depend on. Before: any prior write/read -> transfer. After:
     // transfer -> any later shader access (the next round reads `in` and
     // overwrites `out`).
-    void advance() {
+    //
+    // keep > 0 (speculative verify): the last Run() fed `seq` tokens and only
+    // the first `keep` were accepted. For keep < seq each pair copies from the
+    // producing op's per-position history instead (Runtime::set_state_history
+    // must have been on for that Run), i.e. the state after `keep` tokens;
+    // keep == seq or 0 is the ordinary full advance. Throws if a history
+    // window is missing -- resuming from the full state would silently fold
+    // the rejected tokens into every later step.
+    void advance(int keep = 0, int seq = 0) {
         if (pairs_.empty()) return;
         auto dev = cmdpool_->getVulkanDevice();
+        const bool partial = keep > 0 && keep < seq;
         std::vector<CopyWindow> windows;
         windows.reserve(pairs_.size());
         for (auto &p : pairs_) {
@@ -418,6 +427,21 @@ public:
             auto [dst, dst_off] = resolve_buffer_(to, "advance dst");
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(
                 from->num_elements()) * sizeof(float);
+            if (partial) {
+                std::shared_ptr<VulkanBuffer> hb;
+                VkDeviceSize hoff = 0, hbytes = 0;
+                if (!rt_->state_history_window(p.out_name, keep, hb, hoff,
+                                               hbytes) ||
+                    !hb || hbytes != bytes) {
+                    throw std::runtime_error(
+                        "LinearState::advance: no " + std::to_string(keep) +
+                        "-token history for " + p.out_name +
+                        " (state history off, or the model's shaders "
+                        "predate it)");
+                }
+                src = hb;
+                src_off = hb->abs_offset() + hoff;
+            }
             if (bytes == 0) {
                 throw std::runtime_error(
                     "LinearState::advance: zero-element state tensor");
@@ -551,6 +575,7 @@ private:
     struct Pair {
         std::shared_ptr<core::ITensor> in;   // graph input:  the state the graph reads
         std::shared_ptr<core::ITensor> out;  // graph output: the state it produced
+        std::string out_name;                // its graph output name
     };
 
     void add_pair_(const char *in_prefix, const char *out_prefix, int layer,
@@ -582,6 +607,7 @@ private:
         Pair p;
         p.in = tin;
         p.out = tout;
+        p.out_name = out_name;
         pairs_.push_back(std::move(p));
     }
 

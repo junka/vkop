@@ -80,6 +80,14 @@ class PimplFacade : public Operator {
     bool replay_cached() const override { return impl_->replay_cached(); }
     void force_replay_refresh() override { impl_->force_replay_refresh(); }
     void invalidate_shape_cache() override { impl_->invalidate_shape_cache(); }
+    void set_state_history(bool on) override { impl_->set_state_history(on); }
+    bool state_history_window(VkBuffer state_buf, VkDeviceSize state_off,
+                              int keep, std::shared_ptr<VulkanBuffer> &buf,
+                              VkDeviceSize &offset,
+                              VkDeviceSize &bytes) const override {
+        return impl_->state_history_window(state_buf, state_off, keep, buf,
+                                           offset, bytes);
+    }
     void set_input_value_dynamic(const std::vector<bool> &vd) override {
         impl_->set_input_value_dynamic(vd);
     }

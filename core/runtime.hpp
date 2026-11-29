@@ -435,6 +435,41 @@ class Runtime {
     void set_graph_segment(int levels) { graph_segment_hint_ = levels; }
     int graph_segment() const { return graph_segment_hint_; }
 
+    // Per-position state history for speculative decoding (see
+    // Operator::set_state_history): while on, LinearAttention / Conv1d keep the
+    // state after each of the first seq-1 tokens of the last Run().
+    void set_state_history(bool on) {
+        for (auto &op : node_ops_)
+            if (op) op->set_state_history(on);
+    }
+    // The window holding graph output `state_out_name`'s state after `keep`
+    // tokens of the last Run() (1 <= keep < seq). False when no op keeps that
+    // history -- including a model whose embedded shaders predate it -- in
+    // which case the caller must not resume from a partial verify.
+    bool state_history_window(const std::string &state_out_name, int keep,
+                              std::shared_ptr<VulkanBuffer> &buf,
+                              VkDeviceSize &offset, VkDeviceSize &bytes) const {
+        auto t = GetOutput(state_out_name);
+        if (!t) return false;
+        auto res = t->gpu_buffer();
+        VkBuffer root = VK_NULL_HANDLE;
+        VkDeviceSize off = 0;
+        if (auto b = std::dynamic_pointer_cast<VulkanBuffer>(res)) {
+            root = b->getBuffer();
+            off = b->abs_offset();
+        } else if (auto v = std::dynamic_pointer_cast<VulkanBufferView>(res)) {
+            root = v->getBuffer()->getBuffer();
+            off = v->getBuffer()->abs_offset() + v->getOffset();
+        } else {
+            return false;
+        }
+        for (const auto &op : node_ops_)
+            if (op && op->state_history_window(root, off, keep, buf, offset,
+                                               bytes))
+                return true;
+        return false;
+    }
+
     // Drop every op's cached recording (back to FRESH) so the next Run()
     // re-records all. Call across a phase boundary where shapes change en masse
     // (e.g. prefill q_len=L → decode q_len=1): partial replay across such a

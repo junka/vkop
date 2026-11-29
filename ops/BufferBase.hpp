@@ -288,7 +288,7 @@ struct alignas(16) Conv1dPC {
     int state_len; // K-1
     int total;     // C*S for mode 0, C for mode 1
     int mode;      // 0 = convolution, 1 = state update
-    int _pad0;
+    int hist;      // 1 = mode 1 also writes the per-position history
     int _pad1;
 };
 static_assert(sizeof(Conv1dPC) == 32, "Conv1dPC layout drift");
@@ -344,7 +344,7 @@ struct alignas(16) LinearAttentionPC {
     int dv;       // value head dim
     int eps_bits;  // l2norm epsilon as float bits
     int seq_major; // 1 = data is [S,H,D] in memory (exporter's [1,S,H,D])
-    int _pad1;
+    int hist;      // 1 = write the per-position state history (binding 8)
 };
 static_assert(sizeof(LinearAttentionPC) == 32, "LinearAttentionPC drift");
 
