@@ -304,6 +304,10 @@ class Runtime {
     int segment_replay_last_readbacks_ = -1;
     // 上一轮 Run() 的 segment 总数. 用来判断本轮 segment 数量是否一致.
     size_t segment_replay_last_segment_count_ = 0;
+    // Last "[graph] N segments" line printed, so the per-round log fires only
+    // when the segment count or readback count changes.
+    size_t graph_log_last_segments_ = SIZE_MAX;
+    int graph_log_last_readbacks_ = -1;
     // 持久化的 graph segment command buffers. 从 Run() 局部变量提升为成员:
     // segment replay 开启时跨轮复用 (Run 结束后不析构, 保持 Executable 状态),
     // replay 关闭或 segment 数变化时 clear 重建.

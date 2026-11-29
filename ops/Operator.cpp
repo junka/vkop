@@ -437,7 +437,7 @@ void Operator::onExecute(
     // node; this one covers an op driven directly (tests, example drivers)
     // and a tensor whose kind changed after load.
     {
-        const std::string op_name = convert_optype_to_string(type_);
+        const std::string &op_name = optype_name(type_);
         if (core::check_bf16_activation(type_, op_name, name_, inputs, outputs,
                                         uses_buffer_backend()) &&
             !core::bf16_build_matches(type_, fp16_, outputs)) {

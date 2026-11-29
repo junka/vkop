@@ -83,8 +83,10 @@ enum class OpType {
     TOTAL_NUM
 };
 
-inline std::string convert_optype_to_string(const OpType &type) {
-    std::vector<std::string> names = {
+// Built once: this used to construct ~90 std::strings on every call, and
+// Operator::onExecute calls it once per op per round.
+inline const std::string &optype_name(const OpType &type) {
+    static const std::vector<std::string> names = {
         "Unknown",           // UNKNOWN = 0
         "Add",               // ADD = 1
         "Atan",              // ATAN = 2
@@ -160,6 +162,10 @@ inline std::string convert_optype_to_string(const OpType &type) {
     if (type >= OpType::TOTAL_NUM)
         return names[0];
     return names[static_cast<int>(type)];
+}
+
+inline std::string convert_optype_to_string(const OpType &type) {
+    return optype_name(type);
 }
 
 inline OpType convert_opstring_to_enum(const std::string &name) {    // Alphabetical order for better readability and maintenance

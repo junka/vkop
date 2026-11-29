@@ -66,7 +66,7 @@ class PimplFacade : public Operator {
         return impl_->uses_buffer_backend();
     }
     void set_name(const std::string &name) override { impl_->set_name(name); }
-    std::string get_name() const override { return impl_->get_name(); }
+    const std::string &get_name() const override { return impl_->get_name(); }
     void enable_trace() override { impl_->enable_trace(); }
     void disable_trace() override { impl_->disable_trace(); }
     void release_recorded_bindings(

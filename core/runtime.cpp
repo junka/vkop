@@ -4157,13 +4157,15 @@ double Runtime::Run() {
     // onExecute state machine is the only remaining fingerprint consumer.
 
     // graph_cmds_ 是 Runtime 成员变量 (runtime.hpp), 跨轮持久化.
-    // Run() 开头根据 replay 开关决定是否 clear:
-    //   - replay 关闭: clear (保持旧的局部变量语义, 每轮重建)
+    //   - replay 关闭: 保留 VkCommandBuffer + timeline semaphore 对象, 每轮
+    //     graph_open 里 reset + begin 重新录制. 以前这里每轮 clear(), 每个
+    //     segment 都要 vkAllocateCommandBuffers + vkCreateSemaphore (MoltenVK
+    //     上是 MTLSharedEvent) 再在下一轮销毁. 上一轮的 tail wait 已经等完
+    //     所有用过的 segment, 所以复用时它们都不在 pending 状态.
     //   - replay 开启 & 稳定: 保留, 跨轮复用 buffer 内容
     //   - replay 开启 & 不稳定/miss: 预判分支里 clear (见 segment 预判)
-    if (!seg_replay) {
-        graph_cmds_.clear();
-    }
+    // graph_cmds_ 可能比本轮用到的多 (prefill/decode 段数不同), 本轮实际
+    // 用到的是前 graph_next_seg 个, tail wait 和统计只看这一段.
     std::shared_ptr<VulkanCommandBuffer> graph_seg; // the open segment, or null
     size_t graph_next_seg = 0;  // next free slot in graph_cmds_
     size_t graph_seg_start = 0; // level_idx the open segment started at
@@ -5584,8 +5586,8 @@ double Runtime::Run() {
         if (sec_cmd) {
             if (!prims_this_round.empty())
                 last_commands[0] = prims_this_round.back();
-        } else if (!graph_cmds_.empty())
-            last_commands[0] = graph_cmds_.back();
+        } else if (graph_next_seg > 0)
+            last_commands[0] = graph_cmds_[graph_next_seg - 1];
     } else {
         // Flush the tail: any remaining levels that didn't trigger a forced
         // flush above (the last batch, or the tail of a non-readback run).
@@ -5597,7 +5599,8 @@ double Runtime::Run() {
         auto dev = m_cmdpool_->getVulkanDevice();
         for (int poll = 0; poll < 10; ++poll) {
             std::string line = "[frontier] poll" + std::to_string(poll) + ":";
-            for (auto &c : graph_cmds_) {
+            for (size_t si = 0; si < graph_next_seg; ++si) {
+                auto &c = graph_cmds_[si];
                 uint64_t cv = 0;
                 VkSemaphore s = c->getSignalSemaphore();
                 if (s) {
@@ -5631,9 +5634,9 @@ double Runtime::Run() {
                 p->clearWaits();
             }
         } else {
-            for (auto &c : graph_cmds_) {
-                c->wait();
-                c->clearWaits();
+            for (size_t si = 0; si < graph_next_seg; ++si) {
+                graph_cmds_[si]->wait();
+                graph_cmds_[si]->clearWaits();
             }
         }
     }
@@ -5688,9 +5691,16 @@ double Runtime::Run() {
                 n_readback_levels, n_total_levels);
     }
     if (graph_mode) {
-        fprintf(stderr, "[graph] %zu segments, %d readback boundaries%s\n",
-                graph_cmds_.size(), graph_readbacks,
-                sec_cmd ? " [secondary cmds]" : "");
+        // Only when the shape of the round changes: an unconditional line
+        // here was one unbuffered stderr write per decoded token.
+        if (graph_next_seg != graph_log_last_segments_ ||
+            graph_readbacks != graph_log_last_readbacks_) {
+            fprintf(stderr, "[graph] %zu segments, %d readback boundaries%s\n",
+                    graph_next_seg, graph_readbacks,
+                    sec_cmd ? " [secondary cmds]" : "");
+            graph_log_last_segments_ = graph_next_seg;
+            graph_log_last_readbacks_ = graph_readbacks;
+        }
         if (segment_replay_enabled_) {
             int hits = 0, miss = 0;
             for (auto b : segment_replay_hit_this_round_)
@@ -5701,7 +5711,7 @@ double Runtime::Run() {
                     hits, hits + miss, miss, segment_replay_warmup_,
                     segment_replay_round_, graph_readbacks);
             segment_replay_last_readbacks_ = graph_readbacks;
-            segment_replay_last_segment_count_ = graph_cmds_.size();
+            segment_replay_last_segment_count_ = graph_next_seg;
         }
     }
 

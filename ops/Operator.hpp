@@ -557,7 +557,7 @@ class Operator {
     }
 
     virtual void set_name(const std::string &name) { name_ = name; }
-    virtual std::string get_name() const { return name_; }
+    virtual const std::string &get_name() const { return name_; }
 
     // Per-input "value_dynamic" annotation (converter-side: whether this
     // input's ELEMENT VALUES vary across decode rounds — e.g. a shape tensor

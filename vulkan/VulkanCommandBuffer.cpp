@@ -96,10 +96,10 @@ void VulkanCommandBuffer::bind(VulkanPipeline &pipeline,
     // Split-timed per command: under VK_KHR_push_descriptor
     // vkCmdBindDescriptorSets goes away (the bindings are pushed instead) while
     // vkCmdBindPipeline stays, so only the "bind_ds" column is in play.
-    const uint64_t t_prof0 = ds_prof_now();
-    vkCmdBindPipeline(m_commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      pipeline.getPipeline());
-    const uint64_t t_prof1 = ds_prof_now();
+    const bool prof = ds_prof_enabled();
+    const uint64_t t_prof0 = prof ? ds_prof_now() : 0;
+    bind_compute_pipeline(pipeline.getPipeline());
+    const uint64_t t_prof1 = prof ? ds_prof_now() : 0;
     if (pipeline.usesDescriptorBuffer()) {
         // The descriptor bytes live in the pipeline's own buffer; only the
         // buffer binding is stateful. Re-bind it when switching pipelines and
@@ -115,15 +115,28 @@ void VulkanCommandBuffer::bind(VulkanPipeline &pipeline,
             m_commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
             pipeline.getPipelineLayout(), 0, 1, &descriptor_set, 0, nullptr);
     }
-    ds_prof_record("bind_pipeline", t_prof1 - t_prof0, 1);
-    ds_prof_record("bind_ds", ds_prof_now() - t_prof1, 1);
+    if (prof) {
+        ds_prof_record("bind_pipeline", t_prof1 - t_prof0, 1);
+        ds_prof_record("bind_ds", ds_prof_now() - t_prof1, 1);
+    }
 }
 
 void VulkanCommandBuffer::bind_pipeline(VulkanPipeline &pipeline) {
+    if (!ds_prof_enabled()) {
+        bind_compute_pipeline(pipeline.getPipeline());
+        return;
+    }
     const uint64_t t_prof0 = ds_prof_now();
-    vkCmdBindPipeline(m_commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      pipeline.getPipeline());
+    bind_compute_pipeline(pipeline.getPipeline());
     ds_prof_record("bind_pipeline", ds_prof_now() - t_prof0, 1);
+}
+
+void VulkanCommandBuffer::bind_compute_pipeline(VkPipeline pipeline) {
+    if (pipeline == m_bound_pipeline_)
+        return;
+    vkCmdBindPipeline(m_commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      pipeline);
+    m_bound_pipeline_ = pipeline;
 }
 
 void VulkanCommandBuffer::bindGraphics(VulkanGraphicsPipeline &pipeline,
@@ -200,6 +213,7 @@ void VulkanCommandBuffer::begin() {
     // begin() always starts a fresh recording (non-replayable buffers were
     // reset externally); descriptor-buffer binding is recording state.
     m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
+    m_bound_pipeline_ = VK_NULL_HANDLE;
 
     // Defensive: a NULL handle means the buffer was never allocated (or was
     // lost); re-allocate rather than crashing inside vkBeginCommandBuffer.
@@ -340,6 +354,7 @@ void VulkanCommandBuffer::reset() {
         throw std::runtime_error("Failed to reset command buffer!");
     }
     m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
+    m_bound_pipeline_ = VK_NULL_HANDLE;
 }
 
 void VulkanCommandBuffer::push_constants(VulkanPipeline &pipeline,

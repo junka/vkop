@@ -61,6 +61,8 @@ class VulkanCommandBuffer {
     // address kernels, whose pipeline layout declares zero descriptor sets
     // and whose data addresses travel in the push constants.
     void bind_pipeline(VulkanPipeline &pipeline);
+    // vkCmdBindPipeline unless this recording already has it bound.
+    void bind_compute_pipeline(VkPipeline pipeline);
 
     void bindGraphics(VulkanGraphicsPipeline &pipeline,
                       VkDescriptorSet descriptor_set, VkBuffer vertex_buffer,
@@ -220,6 +222,11 @@ class VulkanCommandBuffer {
     // switches; VK_NULL_HANDLE means nothing is bound yet. Reset with the
     // command buffer (begin/reset), since both return state to initial.
     VkBuffer m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
+    // Last compute pipeline bound in this recording. Consecutive dispatches of
+    // one kernel (multi-pass ops, runs of the same op type) skip the redundant
+    // vkCmdBindPipeline, which MoltenVK turns into a full re-apply of the
+    // Metal pipeline state. Reset with the recording, like the field above.
+    VkPipeline m_bound_pipeline_ = VK_NULL_HANDLE;
 
     // Allocate command buffers
     void allocate();
