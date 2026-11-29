@@ -226,9 +226,15 @@ def _fusions_the_target_cannot_run(args) -> dict:
                 "--act bf16: the down-projection fold kernel reads fp16 "
                 "only (the gate/up fold still runs)"}
     else:
-        return {}
+        # fuse_col_bias pays only where the Metal 4 route adds the bias in
+        # its epilogue (bf16 activations); elsewhere its pack pass costs what
+        # the Add did, so fp16 graphs keep their Add.
+        return {"fuse_col_bias": "only --act bf16 graphs fold a column bias",
+                "fuse_col_scale": "only --act bf16 graphs fold a column scale"}
     return {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
-            "fuse_swiglu_interleaved": why}
+            "fuse_swiglu_interleaved": why,
+            "fuse_col_bias": "only --act bf16 graphs fold a column bias",
+            "fuse_col_scale": "only --act bf16 graphs fold a column scale"}
 
 class UnsupportedOpError(RuntimeError):
     """A graph contains an op_type the runtime cannot execute.

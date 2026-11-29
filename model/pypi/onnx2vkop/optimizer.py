@@ -1914,6 +1914,35 @@ class FusionOptimizer:
             )
         )
 
+        # Column bias into a quantized MatMul: MatMul(A, W int8/int4 streamed)
+        # -> Add(bias[N]) becomes MatMul col_bias=1 [A, W, bias, scale] (the
+        # MiniMax-H3 VAE's qkv projection). Runs after the SwiGLU folds, which
+        # take their own biased form, and before the elemwise chain grabs the
+        # Add. converter._fusions_the_target_cannot_run limits it to --act
+        # bf16, where the Metal 4 epilogue adds the bias for free.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_col_bias",
+                FusionOptimizer.match_col_bias,
+                FusionOptimizer.fold_col_bias,
+                priority=63,
+            )
+        )
+
+        # Per-column constant scale into a quantized MatMul's column scale:
+        # MatMul(A, W int8/int4 streamed, ..., scale) -> Mul(s[N]) is the same
+        # codes with scale * s (and col_bias * s) -- exact, so the Mul pass
+        # goes (the H3 VAE's layer scales scale1/scale2). After
+        # fuse_col_bias, which takes the bias Add between the two.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_col_scale",
+                FusionOptimizer.match_col_scale,
+                FusionOptimizer.fold_col_scale,
+                priority=62,
+            )
+        )
+
         # Elemwise chain fusion (kernel-fusion engine): collapse single-
         # consumer pointwise chains (Add/Sub/Mul/Div/Pow/Sqrt/Sigmoid/Neg/
         # Exp/Tanh) into one FusedElemwise dispatch. Runs late (after all
@@ -6972,6 +7001,144 @@ class FusionOptimizer:
                             "sig": sig, "m1": m1, "m2": m2, "r2": r2,
                             "bias_add": bias_add, "bias_arr": bias_arr})
         return matches
+
+    @staticmethod
+    def match_col_bias(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        deferred = getattr(dag_model, "deferred_weights", {}) or {}
+        matches = []
+        for mm in dag_model.nodes.values():
+            if mm.op_type != "MatMul" or len(mm.inputs) not in (2, 3):
+                continue
+            if any(k != "transB" for k in mm.attributes):
+                continue
+            od = list(mm.outputs[0].get("shape") or [])
+            if not od or not isinstance(od[-1], int) or od[-1] <= 0:
+                continue
+            n = int(od[-1])
+            cs = consumers.get(mm.outputs[0]["name"], [])
+            if len(cs) != 1 or cs[0][0].op_type != "Add":
+                continue
+            add = cs[0][0]
+            if len(add.inputs) != 2:
+                continue
+            other = [i for i in add.inputs if i["name"] != mm.outputs[0]["name"]]
+            if len(other) != 1:
+                continue
+            arr = FusionOptimizer._swiglu_bias_array(dag_model, other[0]["name"])
+            if arr is None or arr.shape != (n,):
+                continue
+            wname = mm.inputs[1]["name"]
+            wp = producer.get(wname)
+            if wp is not None and wp.op_type == "Transpose":
+                wname = wp.inputs[0]["name"]
+            e = deferred.get(wname)
+            if e is None or e.get("quant") not in ("int8", "int4"):
+                continue
+            matches.append({"mm": mm, "add": add, "bias_arr": arr})
+        if matches:
+            print(f"[fuse_col_bias] {len(matches)} MatMul + column bias")
+        return matches
+
+    @staticmethod
+    def fold_col_bias(dag_model, match) -> bool:
+        mm, add = match["mm"], match["add"]
+        if mm.name not in dag_model.nodes or add.name not in dag_model.nodes:
+            return False
+        bname = mm.name + "_col_bias"
+        dag_model.initializers[bname] = numpy_helper.from_array(
+            np.ascontiguousarray(match["bias_arr"], dtype=np.float32), bname)
+        n = int(match["bias_arr"].shape[0])
+        fused = Node(
+            op_type="MatMul", name=mm.name + "_cb",
+            attributes=dict(mm.attributes, col_bias=[1]),
+            inputs=mm.inputs[:2] + [{"name": bname, "shape": [n],
+                                     "dtype": TensorProto.FLOAT}]
+            + mm.inputs[2:],
+            outputs=add.outputs[:])
+        del dag_model.nodes[mm.name]
+        del dag_model.nodes[add.name]
+        dag_model.nodes[fused.name] = fused
+        return True
+
+    @staticmethod
+    def match_col_scale(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        deferred = getattr(dag_model, "deferred_weights", {}) or {}
+        matches = []
+        for mm in dag_model.nodes.values():
+            if mm.op_type != "MatMul":
+                continue
+            if any(k not in ("transB", "col_bias") for k in mm.attributes):
+                continue
+            cb = mm.attributes.get("col_bias")
+            cb = int((cb[0] if isinstance(cb, list) and cb else cb) or 0)
+            sidx = 3 if cb else 2
+            if len(mm.inputs) != sidx + 1:
+                continue
+            od = list(mm.outputs[0].get("shape") or [])
+            if not od or not isinstance(od[-1], int) or od[-1] <= 0:
+                continue
+            n = int(od[-1])
+            cs = consumers.get(mm.outputs[0]["name"], [])
+            if len(cs) != 1 or cs[0][0].op_type != "Mul" or \
+                    len(cs[0][0].inputs) != 2:
+                continue
+            mul = cs[0][0]
+            other = [i for i in mul.inputs if i["name"] != mm.outputs[0]["name"]]
+            if len(other) != 1:
+                continue
+            arr = FusionOptimizer._swiglu_bias_array(dag_model, other[0]["name"])
+            if arr is None or arr.shape != (n,):
+                continue
+            wname = mm.inputs[1]["name"]
+            wp = producer.get(wname)
+            if wp is not None and wp.op_type == "Transpose":
+                wname = wp.inputs[0]["name"]
+            e = deferred.get(wname)
+            if (e is None or e.get("quant") not in ("int8", "int4")
+                    or e.get("scale") != mm.inputs[sidx]["name"]
+                    or e.get("scale") not in dag_model.initializers):
+                continue
+            matches.append({"mm": mm, "mul": mul, "s": arr, "entry": e,
+                            "sidx": sidx, "cb": cb})
+        if matches:
+            print(f"[fuse_col_scale] {len(matches)} MatMul * column scale")
+        return matches
+
+    @staticmethod
+    def fold_col_scale(dag_model, match) -> bool:
+        mm, mul, s_, e = match["mm"], match["mul"], match["s"], match["entry"]
+        if mm.name not in dag_model.nodes or mul.name not in dag_model.nodes:
+            return False
+        sname = e["scale"]
+        orig = np.asarray(numpy_helper.to_array(dag_model.initializers[sname]),
+                          dtype=np.float32)
+        # The payload writer quantizes with the ORIGINAL table (codes stay
+        # what they were); the graph's table becomes scale * s.
+        if e.get("scale_values") is None:
+            e["scale_values"] = orig.copy()
+        new_s = numpy_helper.from_array(
+            np.ascontiguousarray(orig * s_[None, :] if orig.ndim == 2
+                                 else orig * s_, dtype=np.float32), sname + "_cs")
+        dag_model.initializers[sname + "_cs"] = new_s
+        inputs = mm.inputs[:]
+        inputs[match["sidx"]] = dict(inputs[match["sidx"]], name=sname + "_cs")
+        if match["cb"]:
+            bname = inputs[2]["name"]
+            b = np.asarray(numpy_helper.to_array(dag_model.initializers[bname]),
+                           dtype=np.float32)
+            dag_model.initializers[bname] = numpy_helper.from_array(
+                np.ascontiguousarray(b * s_, dtype=np.float32), bname)
+        fused = Node(op_type="MatMul", name=mm.name + "_cs",
+                     attributes=dict(mm.attributes), inputs=inputs,
+                     outputs=mul.outputs[:])
+        del dag_model.nodes[mm.name]
+        del dag_model.nodes[mul.name]
+        dag_model.nodes[fused.name] = fused
+        return True
 
     @staticmethod
     def _swiglu_bias_array(dag_model, name):

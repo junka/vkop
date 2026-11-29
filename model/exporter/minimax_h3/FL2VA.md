@@ -978,6 +978,25 @@ deleted on 2026-11-28. The exporters rebuild any of them.
   - The production DiTs (turbo4v2 etc.) keep their graphs: re-exporting
     needs a 37 GB `dit.weights.bin` intermediate, which does not fit on disk
     now. The runtime-side gains (Metal 4 int8/D=64) need no reconversion.
+- RMSNorm on short rows and VAE bias/scale folds (2026-11-29, later).
+  - `rmsnorm.comp`: rows of ≤ 256 elements (the 64/128-wide q/k norms) run
+    8 per workgroup, 32 lanes each, instead of one 256-lane workgroup per
+    row. The host takes that path only if the model's embedded module
+    carries the marker `s_sumsq_rows8`, so unpatched models stay correct.
+    Per-op: VAE tile 34.3 → 10.3 ms, 1080p DiT block 26.5 → 12.9 ms. The VAE
+    is bit-identical; the DiT's video output is 0.045 % off after one block.
+    VAE tile in graph mode: −3–5 %. Patched into turbo4v2/turbo8v2/cr_v2,
+    both Ref2VA DiTs, `h3_fl2va_vae/vae.vkopbin` and `vae3`.
+  - `fuse_col_bias`: MatMul (streamed int8/int4) → Add(bias[N]) becomes
+    `col_bias=1` (qkv, to_out, w2, proj_out: 109 in the VAE).
+    `fuse_col_scale`: a following Mul by a constant [N] (the layer scales
+    scale1/scale2) goes into the column scale and the bias. That is exact:
+    the payload is quantized with the original table (`entry["scale_values"]`)
+    and the graph carries scale·s. Both run only with `--act bf16`.
+  - `vae3.vkopbin` is now this graph: 598 nodes (707 before), tile −2.7 %
+    (552 vs 567 ms), 1080p decode 65.1 → 63.2 s (68.0 before the RMSNorm
+    patch), frames 57.2 dB from the previous vae3. At 2 layers against fp32
+    torch: 1.007 % Vulkan / 0.982 % Metal 4 (1.010 % before).
 - VAE (before Metal 4). A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
   mode on a cool GPU. Inside the 1080p run it averaged 2.33 s, and 1.92 s at
   768p: the GPU is hot after the DiT. (`VKOP_GRAPH_SEGMENT=8` /
