@@ -111,15 +111,28 @@ class WeightReader:
         """
         if block is None:
             block = default_block(self.n)
-        path = (self._path_for(self.entry) if self._path_for is not None
-                else self.entry["location"])
-        if not os.path.isabs(path):
-            path = os.path.join(self.entry["base_dir"], path)
+        try:
+            from .weight_stream import source_segments
+        except ImportError:  # flat-module layout (cli run from the dir)
+            from weight_stream import source_segments
         row_bytes = self.n * self.dtype.itemsize
+        offset = 0
+        # A stacked row (a fused projection) is several ranges holding whole
+        # rows each; walking them in order is reading the fused tensor.
+        for path, seg_off, seg_len in source_segments(self.entry,
+                                                      self._path_for):
+            if seg_len % row_bytes:
+                raise ValueError(
+                    f"'{self.name}': a {seg_len}-byte source range is not a "
+                    f"whole number of {self.n}-column rows")
+            yield from self._bands_of(path, seg_off, seg_len, offset, block,
+                                      row_bytes)
+            offset += seg_len // row_bytes
+
+    def _bands_of(self, path, seg_off, seg_len, offset, block, row_bytes):
         with open(path, "rb") as f:
-            f.seek(int(self.entry["offset"]))
-            remaining = int(self.entry["length"])
-            offset = 0
+            f.seek(seg_off)
+            remaining = seg_len
             while remaining:
                 want = min(row_bytes * block, remaining)
                 raw = f.read(want)

@@ -605,6 +605,20 @@ def _scan_deferred(entry: dict, stats=None) -> TileScan:
     """TileScan of what a deferred bf16 row will write. With `stats` (a
     numeric_audit.RoundTrip), an fp16 source's fp16 -> bf16 rounding is
     accumulated into it from the same bands."""
+    if entry.get("stack") is not None:
+        # A fused projection: scan each source range into one TileScan.
+        # Every range is whole rows (an even byte count), so no fp16/bf16
+        # pair straddles two of them and the counts simply add.
+        scan = TileScan()
+        for loc, off, n in entry["stack"]:
+            part = dict(entry)
+            part.pop("stack")
+            part.update(location=loc, offset=off, length=n)
+            sub = _scan_deferred(part, stats)
+            scan.elements += sub.elements
+            scan.overflow += sub.overflow
+            scan.subnormal += sub.subnormal
+        return scan
     path = entry["location"]
     if not os.path.isabs(path):
         path = os.path.join(entry.get("base_dir") or "", path)

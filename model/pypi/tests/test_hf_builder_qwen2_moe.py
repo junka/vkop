@@ -55,6 +55,8 @@ def _model(cfg):
         for n, p in m.named_parameters():
             if p.dim() >= 2:     # decisive routing, non-trivial activations
                 p.normal_(0, 1.0 / p.shape[-1] ** 0.5)
+            elif n.endswith(".bias"):  # distinct per layer and projection
+                p.normal_(0, 0.1)
     return m
 
 
@@ -285,10 +287,56 @@ def test_residual_add_follows_the_moe_sum_directly(tmp_path):
         assert res_add.op_type == "Add"
 
 
+def _convert(ckpt, out, quant, env=None):
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
+         "-o", str(out), "-q", quant],
+        cwd=_PYPI, capture_output=True, text=True,
+        env={**os.environ, **(env or {})})
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+
+
+def _qkv_tensors(path):
+    """Per layer, (weight, scale, bias) of the fused projection, found through
+    the graph (MatMul -> Add -> Split) since an in-memory weight is renamed.
+    Each is (dtype, dims, bytes), or None for a missing scale."""
+    from onnx2vkop.inspect import ModelView
+    view = ModelView(str(path))
+    data = open(path, "rb").read()
+    blob = None if view.external_blob_trailer is not None else \
+        view.root.InitializerBlobAsNumpy().tobytes()
+    rows = {r["name"]: r for r in view.initializers()}
+
+    def get(name):
+        r = rows[name]
+        if blob is None:
+            off = view.external_blob_trailer + r["offset"]
+            raw = data[off:off + r["size"]]
+        else:
+            raw = blob[r["offset"]:r["offset"] + r["size"]]
+        return r["dtype"], r["dims"], raw
+
+    nodes = {n["name"]: n for n in view.nodes()}
+    out = []
+    for n in view.nodes():
+        if n["op_type"] != "Split":
+            continue
+        (add,) = [nodes[d] for d in n["dependencies"]]
+        assert add["op_type"] == "Add"
+        (mm,) = [nodes[d] for d in add["dependencies"]]
+        assert mm["op_type"] == "MatMul"
+        mm_out = mm["outputs"][0]["name"]
+        bias = [i["name"] for i in add["inputs"] if i["name"] != mm_out]
+        w = mm["inputs"][1]["name"]
+        scale = mm["inputs"][2]["name"] if len(mm["inputs"]) > 2 else None
+        out.append((get(w), get(scale) if scale else None, get(bias[0])))
+    return out
+
+
 def test_qkv_is_one_projection_streamed_from_the_checkpoint(tmp_path):
     """q/k/v_proj run as ONE MatMul + bias Add + Split; the fused weight and
     bias are the checkpoint's q, k, v tensors back to back (a stack, never
-    concatenated in RAM), converted bf16 -> fp16."""
+    concatenated in RAM when it streams), converted bf16 -> fp16."""
     safetensors = pytest.importorskip("safetensors.torch")
     ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
     _path, m = _export(ckpt)
@@ -298,32 +346,46 @@ def test_qkv_is_one_projection_streamed_from_the_checkpoint(tmp_path):
         assert not any(p in i for i in n.input
                        for p in ("q_proj", "k_proj", "v_proj")), n.name
 
-    out = tmp_path / "m.vkopbin"
-    p = subprocess.run(
-        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
-         "-o", str(out), "-q", "fp16"],
-        cwd=_PYPI, capture_output=True, text=True)
-    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
-    from onnx2vkop.inspect import ModelView
-    view = ModelView(str(out))
-    rows = {r["name"]: r for r in view.initializers()}
     tensors = {}
     for f in os.listdir(ckpt):
         if f.endswith(".safetensors"):
             tensors.update(safetensors.load_file(os.path.join(ckpt, f)))
-    data = out.read_bytes()
-    for L in range(2):
-        at = f"model.layers.{L}.self_attn."
-        for name, kind in ((f"layers.{L}.self_attn.qkv_weight", "weight"),
-                           (f"layers.{L}.self_attn.qkv_bias", "bias")):
-            r = rows[name]
-            want = torch.cat([tensors[f"{at}{q}.{kind}"].float().flatten()
-                              for q in ("q_proj", "k_proj", "v_proj")])
-            want = want.half().numpy().tobytes()
-            assert r["size"] == len(want), name
-            if view.external_blob_trailer is not None and \
-                    r.get("offset") is not None and r["size"] >= 4096:
-                off = view.external_blob_trailer + r["offset"]
-                assert data[off:off + len(want)] == want, name
-            else:
-                assert want in data, name
+    # Streamed (cap 0) and hydrated (default 1 MiB cap: these are KiB).
+    for env in ({"VKOP_STREAM_MIN_MIB": "0"}, {}):
+        out = tmp_path / "m.vkopbin"
+        _convert(ckpt, out, "fp16", env)
+        got = _qkv_tensors(out)
+        assert len(got) == 2
+        for L, (w, scale, b) in enumerate(got):
+            at = f"model.layers.{L}.self_attn."
+            assert scale is None
+            want_b = torch.cat([tensors[f"{at}{q}.bias"].float()
+                                for q in ("q_proj", "k_proj", "v_proj")])
+            assert b[2] == want_b.half().numpy().tobytes(), (env, L)
+            want_w = torch.cat([tensors[f"{at}{q}.weight"].float()
+                                for q in ("q_proj", "k_proj", "v_proj")])
+            if list(w[1]) != list(want_w.shape):   # stored [K, N]
+                want_w = want_w.T.contiguous()
+            assert w[2] == want_w.half().numpy().tobytes(), (env, L)
+
+
+@pytest.mark.parametrize("quant", ["int8", "int4"])
+def test_stacked_qkv_quantizes_like_an_in_memory_weight(tmp_path, quant):
+    """-q int8/int4: the fused q/k/v weight (a stack of three checkpoint
+    tensors) is quantized on the way into the trailer, reading the ranges in
+    order, and comes out byte-identical -- payload and scale -- to the
+    in-memory quantizer run on the hydrated concatenation
+    (VKOP_STREAM_WEIGHTS=0)."""
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    got = {}
+    for mode, env in (("stream", {"VKOP_STREAM_MIN_MIB": "0"}),
+                      ("memory", {"VKOP_STREAM_WEIGHTS": "0"})):
+        out = tmp_path / f"{mode}.vkopbin"
+        _convert(ckpt, out, quant, env)
+        got[mode] = _qkv_tensors(out)
+    assert len(got["stream"]) == len(got["memory"]) == 2
+    for (ws, ss, bs), (wm, sm, bm) in zip(got["stream"], got["memory"]):
+        assert ws[0] not in ("float16", "bfloat16"), ws[0]   # quantized
+        assert ws == wm
+        assert ss is not None and ss == sm
+        assert bs == bm

@@ -256,6 +256,38 @@ def stack_sources(tensor) -> Optional[List[Tuple[str, int, int]]]:
     return srcs
 
 
+def source_segments(entry: dict, path_for=None,
+                    base_dir: str = "") -> List[Tuple[str, int, int]]:
+    """[(path, offset, length)] of a deferred row's source bytes, in order.
+
+    One segment for a plain row; one per source range for a stacked one (a
+    fused projection: the checkpoint's q, k and v tensors back to back). Each
+    range holds whole rows, so a reader that walks the segments in order sees
+    exactly the concatenated tensor. `path_for(entry)` resolves a location
+    (weight_stream.source_read_path, so an in-place reconversion reads the
+    guard's copy); without it the location is joined to the row's base_dir.
+    """
+    parts = []
+    if entry.get("stack") is not None:
+        for loc, off, n in entry["stack"]:
+            part = dict(entry)
+            part.pop("stack")
+            part.update(location=loc, offset=int(off), length=int(n))
+            parts.append(part)
+    else:
+        parts.append(entry)
+    out = []
+    for part in parts:
+        if path_for is not None:
+            path = path_for(part)
+        else:
+            path = part["location"]
+            if not os.path.isabs(path):
+                path = os.path.join(part.get("base_dir") or base_dir, path)
+        out.append((path, int(part["offset"]), int(part["length"])))
+    return out
+
+
 def payload_bytes(tensor, dtype=None) -> int:
     """Bytes this initializer occupies, from dtype and dims only.
 
@@ -320,11 +352,30 @@ def _hydrate(tensor, base_dir: str) -> None:
     to honor it). The extent is derived instead, and the read is bounded, so a
     model whose side file is 3 GB cannot turn a 4 KB bias into a 3 GB read.
     """
-    if stack_sources(tensor) is not None:
-        raise DeferredWeightError(
-            f"initializer '{tensor.name}' is a stacked expert pool; it is only "
-            f"ever streamed into the trailer, never read into memory (a pass "
-            f"tried to read its values, or streaming was refused)")
+    srcs = stack_sources(tensor)
+    if srcs is not None:
+        if len(tensor.dims) > 2:
+            raise DeferredWeightError(
+                f"initializer '{tensor.name}' is a stacked expert pool; it is "
+                f"only ever streamed into the trailer, never read into memory "
+                f"(a pass tried to read its values, or streaming was refused)")
+        # A fused projection (or its bias): small enough to concatenate here,
+        # which is what lets every in-memory pass treat it as one tensor.
+        chunks = []
+        for loc, off, n in srcs:
+            path = loc if os.path.isabs(loc) else os.path.join(base_dir, loc)
+            with open(path, "rb") as f:
+                f.seek(off)
+                data = f.read(n)
+            if len(data) != n:
+                raise DeferredWeightError(
+                    f"stacked initializer '{tensor.name}' wants {n} byte(s) "
+                    f"at offset {off} of {path}, which holds only {len(data)}")
+            chunks.append(data)
+        tensor.raw_data = b"".join(chunks)
+        tensor.data_location = TensorProto.DEFAULT
+        del tensor.external_data[:]
+        return
     location, offset, length = _external_fields(tensor)
     path = location
     if not os.path.isabs(path):
@@ -622,7 +673,14 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
         if not uses_external_data(init):
             continue  # inline already: the bytes are in the proto
         srcs = stack_sources(init)
-        if srcs is not None:
+        if srcs is not None and len(init.dims) <= 2:
+            # A fused projection's weight (2-D) or bias (1-D), declared as its
+            # checkpoint tensors back to back. The weight takes the same gates
+            # as any other weight below -- so -q int8/int4 quantizes it,
+            # reading the ranges in order (quant_payload.WeightReader) -- and
+            # whatever does not defer is hydrated by concatenation.
+            pass
+        elif srcs is not None:
             # A stacked pool (an MoE layer's experts) is streamed whatever the
             # gates below would say: it cannot be hydrated (no single file
             # holds it) and it is the bulk of the model. It stays a 16-bit
@@ -643,7 +701,11 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             entry["stack"] = srcs
             deferred[init.name] = entry
             continue
-        location, offset, length = _external_fields(init)
+        if srcs is not None:
+            location, offset = STACK_LOCATION, 0
+            length = sum(n for _, _, n in srcs)
+        else:
+            location, offset, length = _external_fields(init)
         # Captured before `_stream_entry` runs: for a bfloat16 tensor that
         # helper flips `init.data_type` to FLOAT16 in place (so the tensor's
         # empty raw_data is not handed to `_downcast_bfloat16` as if it held
@@ -700,10 +762,14 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                     init, uses,
                     _NVFP4_BLOCK if quant == "nvfp4" else group_size,
                     matmul_only=quant == "nvfp4")
+        if keep_in_file_gates and srcs is not None and len(init.dims) != 2:
+            keep_in_file_gates = False   # a stacked bias: hydrate it
         if keep_in_file_gates:
             entry = _stream_entry(
                 init, base_dir, location, offset, length,
                 sum(consumers.get(init.name, Counter()).values()))
+            if srcs is not None:
+                entry["stack"] = srcs
             if quantizes:
                 # A value-free format quantizes this weight's bytes on the way
                 # into the trailer, so the row says both what the file holds
@@ -821,10 +887,15 @@ def view_chain_to_weight(uses: Dict[str, list], name):
         # A view with several outputs (Split) would not be a view of the same
         # tensor; `_VIEW_OPS` holds none, but the check keeps that honest if
         # the set grows.
-        if len(node.output) != 1:
+        # Called on ONNX protos (prepare, finalize) and on DAG nodes
+        # (KnWeightLayout), which spell their outputs differently.
+        outs = getattr(node, "output", None)
+        if outs is None:
+            outs = [o["name"] for o in node.outputs]
+        if len(outs) != 1:
             return None
         chain.append((node, operand))
-        cur = node.output[0]
+        cur = outs[0]
     return None
 
 
