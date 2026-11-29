@@ -56,6 +56,7 @@ layout(push_constant) uniform PC_uMoe {
     int _pad2;
 } uP;
 
+#define MOE_ACT(i) float(uX.data[i])
 #include "../common/moe_common.comp"
 
 float silu_mul(float g, float u) { return g / (1.0 + exp(-g)) * u; }
@@ -82,11 +83,8 @@ void gemv() {
         const uint gbase = (e * 2u * I + row) * H;
         const uint ubase = gbase + I * H;
         const uint xbase = t * H;
-        for (uint k = lane; k < H; k += LANES) {
-            const float xv = float(uX.data[xbase + k]);
-            g += xv * pool_at(gbase + k);
-            u += xv * pool_at(ubase + k);
-        }
+        g = moe_row_dot(xbase, gbase, H, lane);
+        u = moe_row_dot(xbase, ubase, H, lane);
     }
     red_g[lid] = g;
     red_u[lid] = u;

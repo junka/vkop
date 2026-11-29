@@ -59,6 +59,7 @@ layout(push_constant) uniform PC_uMoe {
     int _pad2;
 } uP;
 
+#define MOE_ACT(i) float(uH.data[i])
 #include "../common/moe_common.comp"
 
 // ---------------------------------------------------------------- mode 0
@@ -83,10 +84,7 @@ void gemv() {
             const float wt = float(uRW.data[ts]);
             const uint wbase = (e * H + row) * I;
             const uint hbase = ts * I;
-            float part = 0.0;
-            for (uint k = lane; k < I; k += LANES) {
-                part += float(uH.data[hbase + k]) * pool_at(wbase + k);
-            }
+            float part = moe_row_dot(hbase, wbase, I, lane);
             if (uP.w_int8 != 0) part *= uScale.data[e * H + row];
             acc += wt * part;
         }

@@ -139,6 +139,8 @@ const std::vector<MoeShape> kShapes = {
     {70, 4, 7, 72, 50},  // 280 rows: several full + partial 32-row tiles per
                          // expert, and H / I tails inside a 32x32 tile
     {3, 2, 40, 64, 32},  // more experts than rows: most experts get none
+    {2, 2, 4, 67, 33},   // odd H and I: the decode GEMV's per-element walk
+                         // (rows not word-aligned for any pool format)
     // coop8-eligible (gate_up N = 2I % 64 and K = H % 16; down N = H % 64,
     // K = I % 16), so the Apple grouped GEMM runs on these:
     {40, 4, 9, 128, 64},   // 160 rows: partial 64-row tiles per expert

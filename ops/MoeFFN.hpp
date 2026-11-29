@@ -80,16 +80,19 @@ inline bool coop8_allowed() {
     return e == nullptr || std::atoi(e) != 0;
 }
 
-// Default tile height: 64, the one measured on an idle M5 Max (6.05 ms per
-// layer at 512 tokens, 15.2 at 2048, Qwen1.5-MoE shapes). 32-row tiles halve
-// the padding when experts get few rows (~34 rows each at 512 tokens over 60
-// experts) but read every weight tile twice as often; which wins where has
-// not been measured cleanly yet (the sweep so far ran beside another GPU
-// load and its timings were not usable), so they stay opt-in.
+// Default tile height: 32. 32-row tiles halve the padding when experts get
+// few rows but read every weight tile twice as often; on an idle M5 Max
+// (Qwen1.5-MoE shapes: 60 experts, top-4, H 2048, I 1408; MoeGateUp +
+// MoeDown, min of 3) the padding dominates at every length measured:
+//   tokens   64     128    256    512    1024   2048
+//   32/64    0.56   0.56   0.59   0.75   0.84   0.88   (fp16 pools)
+//            0.52   0.51   0.56   0.74   0.82   0.88   (int8 pools)
+// The ratio climbs with tokens, so far past 2048 (or with few experts, i.e.
+// many rows per expert) 64 may win again; not measured, so no crossover rule.
 inline int choose_coop8_rows(int rows, int experts) {
     (void)rows;
     (void)experts;
-    return kCoop8Rows;
+    return kCoop8RowsSmall;
 }
 
 // coop8 tile height for `rows` (token, slot) rows over `experts` experts.

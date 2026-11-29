@@ -45,6 +45,49 @@ float pool_at(uint i) {
 #endif
 }
 
+// Mode 0's row dot product: sum over k < n of act[xb + k] * pool[wb + k],
+// unscaled (an int8 caller applies the row scale). LANES lanes share the row.
+// MOE_ACT(i) is the including shader's activation read (x or h).
+//
+// Lanes stride over whole pool WORDS -- four int8 codes or two halves -- so a
+// 32-lane warp reads 128 contiguous bytes per issue. The per-element walk at
+// the bottom (one byte per lane, the word re-read by four lanes) moved a
+// quarter of that and ran the decode GEMV near 165-230 GB/s; it stays as the
+// fallback when the row is not word-aligned.
+float moe_row_dot(uint xb, uint wb, uint n, uint lane) {
+    float s = 0.0;
+    if (uP.w_int8 != 0) {
+        if (((wb | n) & 3u) == 0u) {
+            const uint w0 = wb >> 2;
+            const uint nw = n >> 2;
+            for (uint w = lane; w < nw; w += LANES) {
+                const int c = int(uW.data[w0 + w]);
+                const uint k = xb + 4u * w;
+                s += MOE_ACT(k) * float(bitfieldExtract(c, 0, 8)) +
+                     MOE_ACT(k + 1u) * float(bitfieldExtract(c, 8, 8)) +
+                     MOE_ACT(k + 2u) * float(bitfieldExtract(c, 16, 8)) +
+                     MOE_ACT(k + 3u) * float(bitfieldExtract(c, 24, 8));
+            }
+            return s;
+        }
+#ifdef FP16
+    } else if (((wb | n) & 1u) == 0u) {
+        const uint w0 = wb >> 1;
+        const uint nw = n >> 1;
+        for (uint w = lane; w < nw; w += LANES) {
+            const vec2 v = unpackHalf2x16(uW.data[w0 + w]);
+            const uint k = xb + 2u * w;
+            s += MOE_ACT(k) * v.x + MOE_ACT(k + 1u) * v.y;
+        }
+        return s;
+#endif
+    }
+    for (uint k = lane; k < n; k += LANES) {
+        s += MOE_ACT(xb + k) * pool_at(wb + k);
+    }
+    return s;
+}
+
 uint moe_expert_of(uint row) {
     return uint(clamp(uIds.data[row], 0, uP.num_experts - 1));
 }
