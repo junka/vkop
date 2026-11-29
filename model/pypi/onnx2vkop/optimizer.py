@@ -1039,7 +1039,7 @@ RUNTIME_OPS = frozenset({
     "RMSNorm", "Range", "Reduce", "ReduceMean", "Relu", "Reshape", "Resize",
     "RotaryEmbedding", "ScatterElements", "ScatterND", "Shape", "Sigmoid",
     "Sin", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
-    "Tanh", "TopK", "Transpose", "Unsqueeze", "Where",
+    "Tanh", "TopK", "Transpose", "Unsqueeze", "Where", "KVCompact",
 })
 
 

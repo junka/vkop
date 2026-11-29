@@ -1,0 +1,37 @@
+#version 450 core
+
+// KVCompact: copy the live window of a fused-attention KV cache out to a
+// contiguous tensor.
+//
+//     out[s, h, l, d] = cache[s, h, l, d]   for s < 2, h < Hkv, l < L, d < D
+//
+// The cache-form Attention (ops/Attention.hpp) keeps `present` as one
+// preallocated [1, 2, Hkv, cap, D] buffer and only publishes the logical shape
+// [1, 2, Hkv, L, D]: every (s, h) block is `cap` rows apart. A generic op
+// reading that tensor assumes `L` and gets every block but the first wrong.
+// This kernel reads at the real pitch, so an extra consumer of `present` (the
+// Qwen3.5 MTP head's chained second draft) sees the cache as it is.
+//
+// 16-bit elements, D even: one invocation per output uint word (two halves).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out { uint data[]; } uOut;
+layout(set = 0, binding = 1) readonly buffer Cache { uint data[]; } uCache;
+
+layout(push_constant) uniform PC_uKVCompact {
+    int words;   // total output words: 2 * Hkv * L * D / 2
+    int len;     // L: live rows per block
+    int cap;     // row pitch of the cache (>= L)
+    int dw;      // D / 2: words per row
+} uPC;
+
+void main() {
+    const int w = int(gl_GlobalInvocationID.x);
+    if (w >= uPC.words) return;
+    const int d = w % uPC.dw;
+    const int row = w / uPC.dw;            // (block, l) flattened, block-major
+    const int l = row % uPC.len;
+    const int blk = row / uPC.len;         // s * Hkv + h
+    uOut.data[w] = uCache.data[(blk * uPC.cap + l) * uPC.dw + d];
+}

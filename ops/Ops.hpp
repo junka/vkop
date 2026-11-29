@@ -79,6 +79,7 @@ enum class OpType {
     MOE_GATE_UP,
     MOE_DOWN,
     ARGMAX_EMBED,
+    KV_COMPACT,
     TOTAL_NUM
 };
 
@@ -154,6 +155,7 @@ inline std::string convert_optype_to_string(const OpType &type) {
         "MoeGateUp",         // MOE_GATE_UP = 67
         "MoeDown",           // MOE_DOWN = 68
         "ArgmaxEmbed",       // ARGMAX_EMBED = 69
+        "KVCompact",         // KV_COMPACT = 70
         ""};                 // TOTAL_NUM (should not be accessed)
     if (type >= OpType::TOTAL_NUM)
         return names[0];
@@ -219,6 +221,8 @@ inline OpType convert_opstring_to_enum(const std::string &name) {    // Alphabet
         return vkop::ops::OpType::LINEAR_ATTENTION;
     if (name == "ArgmaxEmbed")
         return vkop::ops::OpType::ARGMAX_EMBED;
+    if (name == "KVCompact")
+        return vkop::ops::OpType::KV_COMPACT;
     if (name == "MatMul")
         return vkop::ops::OpType::MATMUL;
     if (name == "MoeGateUp")

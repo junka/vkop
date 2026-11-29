@@ -189,15 +189,22 @@ class StaticInterleavedMrope(nn.Module):
         self.register_buffer("M", M.to(device) if device else M)
         self.attention_scaling = rotary.attention_scaling
 
-    def forward(self, x, position_ids):
+    def forward(self, x, position_ids, also_next: bool = False):
+        """(cos, sin); with `also_next` also the pair one position later
+        (every MRoPE component + 1, i.e. the next text token) -- the shift is
+        fp32 arithmetic after the one int64 cast."""
         assert position_ids.ndim == 3 and position_ids.shape[0] == 3
         pos_t = position_ids.to(torch.float32).permute(1, 2, 0)
-        freqs = torch.matmul(pos_t, self.M)          # (B,q,ROTARY_DIM/2)
-        emb = torch.cat((freqs, freqs), dim=-1)      # (B,q,ROTARY_DIM)
-        # HF casts back to the activation dtype; without this the fp32 cos/sin
-        # promote q/k and the attention math silently runs at 2x width.
-        return ((emb.cos() * self.attention_scaling).to(x.dtype),
-                (emb.sin() * self.attention_scaling).to(x.dtype))
+        out = []
+        for p in ((pos_t, pos_t + 1.0) if also_next else (pos_t,)):
+            freqs = torch.matmul(p, self.M)          # (B,q,ROTARY_DIM/2)
+            emb = torch.cat((freqs, freqs), dim=-1)  # (B,q,ROTARY_DIM)
+            # HF casts back to the activation dtype; without this the fp32
+            # cos/sin promote q/k and the attention math silently runs at 2x
+            # width.
+            out += [(emb.cos() * self.attention_scaling).to(x.dtype),
+                    (emb.sin() * self.attention_scaling).to(x.dtype)]
+        return tuple(out)
 
 
 def apply_partial_rope(q, k, cos, sin, rotary_dim):
@@ -327,6 +334,23 @@ class ArgmaxEmbed(torch.autograd.Function):
         return graph.op("ArgmaxEmbed", logits, ids, table)
 
 
+class KVCompact(torch.autograd.Function):
+    """Identity on `present` [1,2,Hkv,L,D] -- but one custom node
+    (ops/KVCompact.hpp) that reads the fused cache at its real row pitch.
+    The cache-form Attention stores `present` in the preallocated
+    [1,2,Hkv,max_kv,D] buffer and publishes only the logical shape, so any
+    generic op slicing it would read every block after the first at the wrong
+    offset."""
+
+    @staticmethod
+    def forward(ctx, present):
+        return present.clone()
+
+    @staticmethod
+    def symbolic(graph, present):
+        return graph.op("KVCompact", present)
+
+
 def _rmsnorm_gated(x, gate, weight, eps):
     """HF `Qwen3_5RMSNormGated`: `weight * norm(x)` then `* silu(gate)`.
 
@@ -425,6 +449,52 @@ def full_attention_forward(layer, x, cos, sin, attention_bias, past_kv,
     return attn.o_proj(out), torch.stack([k_new, v_new], dim=1)
 
 
+def mtp_next_attention(layer, x, cos, sin, attention_bias, present, d: Dims,
+                       repeat_kv):
+    """The MTP layer's attention for a SECOND, chained draft (VKOP_MTP_DEPTH=2).
+
+    Row r sits one position after the verify row r: it sees the MTP cache as
+    the first pass left it up to row r (`present` [B,2,kv,past+q,D] under
+    `attention_bias` row r) plus its own key. Its K/V are never stored -- the
+    next verify round recomputes that position for real. The own-key term is
+    a separate score column instead of a [q, past+2q] mask, so the graph needs
+    no shape-dependent constant."""
+    attn = layer.self_attn
+    B, S, _ = x.shape
+    qg, k, v = common.fused_linear(attn, "qkv", x)
+    qg = qg.reshape(B, S, d.num_heads, d.head_dim * 2)
+    q, gate = torch.chunk(qg, 2, dim=-1)
+    gate = gate.reshape(B, S, d.num_heads * d.head_dim)
+    q = attn.q_norm(q).transpose(1, 2)
+    kv_shape = (B, S, d.num_kv, d.head_dim)
+    k = attn.k_norm(k.reshape(kv_shape)).transpose(1, 2)
+    v = v.reshape(kv_shape).transpose(1, 2)
+    q, k = apply_partial_rope(q, k, cos, sin, d.rotary_dim)
+
+    # GQA by grouping the G query heads of each KV head (head h reads KV head
+    # h // G) instead of HF's repeat_kv: that one is a Shape/Where/Expand
+    # chain on the cache length, which the converter can only fold when it
+    # knows the shape -- not after a custom op.
+    G = d.groups
+    kv = KVCompact.apply(present)                     # [B,2,Hkv,L,D]
+    k_c, v_c = kv[:, 0], kv[:, 1]                     # [B,Hkv,L,D]
+    qg5 = q.reshape(B, d.num_kv, G, S, d.head_dim)     # [B,Hkv,G,S,D]
+    w_c = torch.matmul(qg5.reshape(B, d.num_kv, G * S, d.head_dim),
+                       k_c.transpose(2, 3))           # [B,Hkv,G*S,L]
+    w_c = (w_c.reshape(B, d.num_kv, G, S, -1) * d.scaling
+           + attention_bias.unsqueeze(2))             # bias [B,1,1,S,L]
+    w_s = (qg5 * k.unsqueeze(2)).sum(-1, keepdim=True) * d.scaling
+    w = F.softmax(torch.cat([w_c, w_s], dim=-1), dim=-1,
+                  dtype=torch.float32).to(q.dtype)   # [B,Hkv,G,S,L+1]
+    out = torch.matmul(w[..., :-1].reshape(B, d.num_kv, G * S, -1), v_c)
+    out = (out.reshape(B, d.num_kv, G, S, d.head_dim)
+           + w[..., -1:] * v.unsqueeze(2))
+    out = out.reshape(B, d.num_heads, S, d.head_dim)
+    out = out.transpose(1, 2).reshape(B, S, d.num_heads * d.head_dim)
+    out = out * torch.sigmoid(gate)
+    return attn.o_proj(out)
+
+
 class Qwen3_5LM(nn.Module):
     """HF layer weights, hand-written layer loop; every state is explicit I/O."""
 
@@ -510,12 +580,24 @@ class Qwen3_5LM(nn.Module):
             self.mtp_head_weight = nn.Parameter(torch.empty(
                 len(ids), H, dtype=ref.dtype, device=ref.device),
                 requires_grad=False)
+        # VKOP_MTP_DEPTH=2: run the head a second time on its own output (the
+        # vLLM recursive-MTP recipe: hidden = mtp.norm(x), token = its argmax,
+        # position + 1) and also emit `mtp2_next(_sub)`, the draft after the
+        # draft -- two drafts per verify round from the one trained layer.
+        self.mtp_depth = int(os.environ.get("VKOP_MTP_DEPTH", "1"))
+        if self.mtp_depth not in (1, 2):
+            raise HFImportError("VKOP_MTP_DEPTH must be 1 or 2")
         self.mtp_hidden_pre = os.environ.get("VKOP_MTP_HIDDEN", "post") == "pre"
         self.mtp_cat_he = os.environ.get("VKOP_MTP_CAT", "eh") == "he"
 
     def forward(self, inputs_embeds, position_ids, attention_bias, *states):
         d = self.d
-        cos, sin = self.mrope(inputs_embeds, position_ids)
+        depth2 = self.mtp is not None and self.mtp_depth == 2
+        if depth2:
+            cos, sin, cos2, sin2 = self.mrope(inputs_embeds, position_ids,
+                                              also_next=True)
+        else:
+            cos, sin = self.mrope(inputs_embeds, position_ids)
         nf, nl = len(d.full_layers), len(d.lin_layers)
         past_kvs = states[:nf]
         conv_states = states[nf:nf + nl]
@@ -571,13 +653,39 @@ class Qwen3_5LM(nn.Module):
         mlp = layer.mlp
         x = mlp.down_proj(mlp.act_fn(mlp.gate_proj(x)) * mlp.up_proj(x))
         x = residual + x
-        if self.mtp_vocab is not None:
-            mtp_logits = F.linear(m.norm(x), self.mtp_head_weight)
-        else:
-            mtp_logits = self.lm_head(m.norm(x))
+
+        def head(xn):
+            if self.mtp_vocab is not None:
+                return F.linear(xn, self.mtp_head_weight)
+            return self.lm_head(xn)
+
+        xn = m.norm(x)
+        mtp_logits = head(xn)
         _, mtp_next = torch.topk(mtp_logits, 1, dim=-1)
+        if not depth2:
+            return (logits, *presents, *conv_outs, *rec_outs, mtp_present,
+                    mtp_next)
+
+        # Second pass: the token is the first pass's own argmax (an index into
+        # the subset when there is one; the subset rows ARE its embeddings,
+        # the head being tied).
+        table = (self.mtp_head_weight if self.mtp_vocab is not None
+                 else self.embed_tokens.weight)
+        e2 = m.pre_fc_norm_embedding(ArgmaxEmbed.apply(mtp_logits, mtp_ids,
+                                                       table))
+        x2 = m.fc(torch.cat([e2, m.pre_fc_norm_hidden(xn)], dim=-1))
+        residual = x2
+        x2 = layer.input_layernorm(x2)
+        x2 = residual + mtp_next_attention(layer, x2, cos2, sin2,
+                                           attention_bias, mtp_present, d,
+                                           self._repeat_kv)
+        residual = x2
+        x2 = layer.post_attention_layernorm(x2)
+        x2 = residual + mlp.down_proj(mlp.act_fn(mlp.gate_proj(x2)) *
+                                      mlp.up_proj(x2))
+        _, mtp2_next = torch.topk(head(m.norm(x2)), 1, dim=-1)
         return (logits, *presents, *conv_outs, *rec_outs, mtp_present,
-                mtp_next)
+                mtp_next, mtp2_next)
 
 
 QKV = ("q_proj", "k_proj", "v_proj")
@@ -605,7 +713,7 @@ def make_wrapper(model, mtp: bool = False) -> Qwen3_5LM:
 # ---------------------------------------------------------------------------
 
 def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
-           mtp: bool = False, mtp_sub: bool = False):
+           mtp: bool = False, mtp_sub: bool = False, mtp_depth: int = 1):
     """(inputs, input_names, output_names, dynamic_axes).
 
     Every dummy goes on the model's own device: under meta a single CPU tensor
@@ -648,8 +756,10 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
     if mtp:
         k = d.mtp_kv_layer
         input_names += [f"past_key_values_{k}", "mtp_ids"]
-        output_names += [f"present_key_values_{k}",
-                         "mtp_next_sub" if mtp_sub else "mtp_next"]
+        sfx = "_sub" if mtp_sub else ""
+        output_names += [f"present_key_values_{k}", "mtp_next" + sfx]
+        if mtp_depth == 2:
+            output_names.append("mtp2_next" + sfx)
     dynamic_axes = {
         "inputs_embeds": {0: "batch", 1: "seq"},
         "position_ids": {1: "batch", 2: "seq"},
@@ -661,8 +771,8 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
         dynamic_axes[f"present_key_values_{i}"] = {0: "batch", 3: "kv_len"}
     if mtp:
         dynamic_axes["mtp_ids"] = {0: "batch", 1: "seq"}
-        dynamic_axes["mtp_next_sub" if mtp_sub else "mtp_next"] = {
-            0: "batch", 1: "seq"}
+        for n in output_names[-(mtp_depth):]:
+            dynamic_axes[n] = {0: "batch", 1: "seq"}
     return inputs, input_names, output_names, dynamic_axes
 
 
@@ -818,7 +928,8 @@ def build(config, dtype, index) -> GraphSpec:
     prefix = common.text_prefix(index)
     mtp_sub = mtp and w.mtp_vocab is not None
     inputs, ins, outs, dyn = llm_io(d, dtype, device="meta", mtp=mtp,
-                                    mtp_sub=mtp_sub)
+                                    mtp_sub=mtp_sub,
+                                    mtp_depth=w.mtp_depth if mtp else 1)
     constants = {"mrope.M": w.mrope.M_value.numpy()}
     if mtp_sub:
         constants["mtp_head_weight"] = _gather_head_rows(
@@ -843,4 +954,5 @@ def build(config, dtype, index) -> GraphSpec:
                  "head_dim": d.head_dim, "rotary_dim": d.rotary_dim,
                  "ckpt_prefix": prefix, "norm_addends": len(w.folded),
                  "mtp": mtp,
-                 "mtp_vocab": len(w.mtp_vocab) if mtp_sub else 0})
+                 "mtp_vocab": len(w.mtp_vocab) if mtp_sub else 0,
+                 "mtp_depth": w.mtp_depth if mtp else 0})

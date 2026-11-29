@@ -178,6 +178,9 @@ inline std::string shader_key_for(vkop::ops::OpType type, bool backend_buffer,
         // MTP token pick + embedding row copy: 16-bit data only, one build.
         case T::ARGMAX_EMBED:
             return {nullptr, "argmax_embed", false, false};
+        // Strided KV cache window -> contiguous copy: 16-bit, one build.
+        case T::KV_COMPACT:
+            return {nullptr, "kv_compact", false, false};
         // Routed MoE experts: fp32 and native-fp16 builds.
         case T::MOE_GATE_UP:
             return {nullptr, "moe_gate_up", false, true};
