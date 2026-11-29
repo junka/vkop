@@ -1027,7 +1027,7 @@ class ONNXOptimizer:
 # tests/test_fusion_op_types.py re-derives this set from ops/Ops.hpp, so it
 # cannot rot silently.
 RUNTIME_OPS = frozenset({
-    "Add", "Atan", "Attention", "AveragePool", "BatchNorm", "BatchNormalization", "Cast",
+    "Add", "ArgmaxEmbed", "Atan", "Attention", "AveragePool", "BatchNorm", "BatchNormalization", "Cast",
     "Clip", "Concat", "Conv", "Conv1D", "Conv1d", "Conv2d", "ConvTranspose",
     "Cos", "CumSum", "Cumsum", "DequantizeLinear", "Div",
     "EmbeddingForward", "Equal", "Erf", "Expand", "Floor", "FusedElemwise",
@@ -6252,21 +6252,26 @@ class FusionOptimizer:
             perm_attr = t_node.attributes.get("perm")
             if not isinstance(perm_attr, list) or not _is_last_two_swap(perm_attr):
                 continue
-            cs = consumers.get(t_node.outputs[0]["name"], [])
-            if len(cs) != 1 or cs[0].op_type != "MatMul":
-                continue
-            mm = cs[0]
-            # Only fold when the Transpose feeds MatMul's B (input[1]); folding
-            # into A (input[0]) would need a transA flag the shader doesn't have.
-            if mm.inputs[1]["name"] != t_node.outputs[0]["name"]:
+            # Every consumer must be a MatMul reading it as B (input[1]);
+            # folding into A would need a transA flag the shader doesn't have.
+            # Several MatMuls may share one transposed weight -- a tied
+            # lm_head read by both the tower and a Qwen3.5 MTP head -- and each
+            # gets its own transB fold. Left unfolded, the Transpose re-copies
+            # the 508 MB table every round (44 ms of a 10 ms decode step).
+            out_name = t_node.outputs[0]["name"]
+            cs = consumers.get(out_name, [])
+            if not cs or any(c.op_type != "MatMul" or
+                             c.inputs[1]["name"] != out_name or
+                             c.inputs[0]["name"] == out_name for c in cs):
                 continue
             # Transpose's input becomes MatMul's B; mark MatMul transB=1.
             new_b = t_node.inputs[0]
-            matches.append({
-                "matmul_node": mm,
-                "transpose_node": t_node,
-                "new_b_input": new_b,
-            })
+            for mm in cs:
+                matches.append({
+                    "matmul_node": mm,
+                    "transpose_node": t_node,
+                    "new_b_input": new_b,
+                })
         print(f"Found {len(matches)} Transpose->MatMul(transB) patterns for potential fusion")
         return matches
 
@@ -6295,10 +6300,17 @@ class FusionOptimizer:
             outputs=mm.outputs[:],
         )
         fused.attributes["transB"] = 1
+        if mm.name not in dag_model.nodes:
+            return False
         del dag_model.nodes[mm.name]
-        if t.name in dag_model.nodes:
-            del dag_model.nodes[t.name]
         dag_model.nodes[fused.name] = fused
+        # Drop the Transpose once nothing reads it any more (a shared weight's
+        # other MatMuls are folded by their own matches).
+        t_out = t.outputs[0]["name"]
+        if t.name in dag_model.nodes and not any(
+                i["name"] == t_out for n in dag_model.nodes.values()
+                for i in n.inputs):
+            del dag_model.nodes[t.name]
         return True
 
     # ---- SwiGLU down-projection fold (MatMul(Mul(Mul(g,S),u), Wd)) ----

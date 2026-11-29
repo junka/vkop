@@ -67,6 +67,7 @@ class Dims:
     value_dim: int
     conv_dim: int
     rotary_dim: int
+    mtp_layers: int = 0
 
     @classmethod
     def from_config(cls, tcfg) -> "Dims":
@@ -93,7 +94,14 @@ class Dims:
             conv_k=tcfg.linear_conv_kernel_dim, key_dim=kd, value_dim=vd,
             conv_dim=kd * 2 + vd,
             rotary_dim=int(hd * tcfg.rope_parameters.get(
-                "partial_rotary_factor", 1.0)))
+                "partial_rotary_factor", 1.0)),
+            mtp_layers=int(getattr(tcfg, "mtp_num_hidden_layers", 0) or 0))
+
+    @property
+    def mtp_kv_layer(self) -> int:
+        """KV slot of the MTP head's attention layer: after the tower's own
+        layers, so the driver's past_key_values_* discovery picks it up."""
+        return self.nlayers
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +307,25 @@ def make_custom_ops(d: Dims):
     return _LinearAttention, _Conv1d
 
 
+class ArgmaxEmbed(torch.autograd.Function):
+    """tok[r] = ids[r] if ids[r] >= 0 else argmax(logits[r]); out = table[tok].
+
+    One custom node (ops/ArgmaxEmbed.hpp): the MTP head needs the token after
+    each row, which in a verify round is the row's own top-1 -- picking it on
+    the GPU avoids a readback, and vkop has no int64 GPU arithmetic for a
+    Where/argmax spelling."""
+
+    @staticmethod
+    def forward(ctx, logits, ids, table):
+        top = logits.argmax(dim=-1)
+        tok = torch.where(ids >= 0, ids, top)
+        return F.embedding(tok, table)
+
+    @staticmethod
+    def symbolic(graph, logits, ids, table):
+        return graph.op("ArgmaxEmbed", logits, ids, table)
+
+
 def _rmsnorm_gated(x, gate, weight, eps):
     """HF `Qwen3_5RMSNormGated`: `weight * norm(x)` then `* silu(gate)`.
 
@@ -400,7 +427,7 @@ def full_attention_forward(layer, x, cos, sin, attention_bias, past_kv,
 class Qwen3_5LM(nn.Module):
     """HF layer weights, hand-written layer loop; every state is explicit I/O."""
 
-    def __init__(self, model):
+    def __init__(self, model, mtp: bool = False):
         super().__init__()
         from transformers.models.qwen3_5.modeling_qwen3_5 import repeat_kv
         self._repeat_kv = repeat_kv
@@ -423,6 +450,47 @@ class Qwen3_5LM(nn.Module):
         self.mrope = StaticInterleavedMrope(
             lm.rotary_emb, device="meta" if common.is_meta(model) else None)
         self._la, self._conv = make_custom_ops(self.d)
+        self.mtp = None
+        if mtp:
+            self._build_mtp(tcfg, lm)
+
+    def _build_mtp(self, tcfg, lm):
+        """The checkpoint's `mtp.*` head (vLLM qwen3_next_mtp): from the
+        tower's final hidden h_t and the embedding of token t+1,
+            x = fc(cat(pre_fc_norm_embedding(e), pre_fc_norm_hidden(h)))
+            x = one full-attention decoder layer (own KV cache)
+            logits = lm_head(norm(x))           -> predicts token t+2.
+        Its module names match the checkpoint (`mtp.fc`, `mtp.layers.0`,
+        `mtp.norm`, ...), so the splice resolves them exactly; its RMSNorms are
+        zero-centred like the tower's (checkpoint weights ~0, not ~1) and are
+        folded the same way. VKOP_MTP_HIDDEN=pre feeds h before the final norm,
+        VKOP_MTP_CAT=he swaps the concat order -- both only for checking which
+        wiring the checkpoint was trained with (acceptance rate)."""
+        import os
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5DecoderLayer, Qwen3_5RMSNorm)
+        d = self.d
+        if d.mtp_layers != 1:
+            raise HFImportError(f"qwen3_5 MTP: {d.mtp_layers} layer(s); only 1 "
+                                f"is supported")
+        ref = next(lm.parameters())
+        H = d.hidden
+        with torch.device(ref.device):
+            m = nn.Module()
+            m.fc = nn.Linear(2 * H, H, bias=False)
+            m.layers = nn.ModuleList(
+                [Qwen3_5DecoderLayer(tcfg, d.full_layers[0])])
+            m.norm = Qwen3_5RMSNorm(H, eps=d.eps)
+            m.pre_fc_norm_embedding = Qwen3_5RMSNorm(H, eps=d.eps)
+            m.pre_fc_norm_hidden = Qwen3_5RMSNorm(H, eps=d.eps)
+        m.to(ref.dtype)
+        common.fuse_linears(m.layers[0].self_attn, QKV, "qkv")
+        self.folded.update({f"mtp.{k}": v
+                            for k, v in fold_zero_centered_norms(m).items()})
+        self.mtp = m
+        self.embed_tokens = lm.embed_tokens
+        self.mtp_hidden_pre = os.environ.get("VKOP_MTP_HIDDEN", "post") == "pre"
+        self.mtp_cat_he = os.environ.get("VKOP_MTP_CAT", "eh") == "he"
 
     def forward(self, inputs_embeds, position_ids, attention_bias, *states):
         d = self.d
@@ -430,7 +498,9 @@ class Qwen3_5LM(nn.Module):
         nf, nl = len(d.full_layers), len(d.lin_layers)
         past_kvs = states[:nf]
         conv_states = states[nf:nf + nl]
-        rec_states = states[nf + nl:]
+        rec_states = states[nf + nl:nf + 2 * nl]
+        if self.mtp is not None:
+            mtp_past, mtp_ids = states[nf + 2 * nl:nf + 2 * nl + 2]
 
         h = inputs_embeds
         presents, conv_outs, rec_outs = [], [], []
@@ -459,8 +529,31 @@ class Qwen3_5LM(nn.Module):
             h = mlp.down_proj(mlp.act_fn(mlp.gate_proj(h)) * mlp.up_proj(h))
             h = residual + h
 
-        logits = self.lm_head(self.norm(h))
-        return (logits, *presents, *conv_outs, *rec_outs)
+        hn = self.norm(h)
+        logits = self.lm_head(hn)
+        if self.mtp is None:
+            return (logits, *presents, *conv_outs, *rec_outs)
+
+        m = self.mtp
+        e = ArgmaxEmbed.apply(logits, mtp_ids, self.embed_tokens.weight)
+        e = m.pre_fc_norm_embedding(e)
+        hh = m.pre_fc_norm_hidden(h if self.mtp_hidden_pre else hn)
+        x = m.fc(torch.cat([hh, e] if self.mtp_cat_he else [e, hh], dim=-1))
+        layer = m.layers[0]
+        residual = x
+        x = layer.input_layernorm(x)
+        a, mtp_present = full_attention_forward(
+            layer, x, cos, sin, attention_bias, mtp_past, d, self._repeat_kv)
+        x = residual + a
+        residual = x
+        x = layer.post_attention_layernorm(x)
+        mlp = layer.mlp
+        x = mlp.down_proj(mlp.act_fn(mlp.gate_proj(x)) * mlp.up_proj(x))
+        x = residual + x
+        mtp_logits = self.lm_head(m.norm(x))
+        _, mtp_next = torch.topk(mtp_logits, 1, dim=-1)
+        return (logits, *presents, *conv_outs, *rec_outs, mtp_present,
+                mtp_next)
 
 
 QKV = ("q_proj", "k_proj", "v_proj")
@@ -479,15 +572,16 @@ def fused_stacks(d, prefix: str) -> dict:
     return out
 
 
-def make_wrapper(model) -> Qwen3_5LM:
-    return Qwen3_5LM(model).eval()
+def make_wrapper(model, mtp: bool = False) -> Qwen3_5LM:
+    return Qwen3_5LM(model, mtp=mtp).eval()
 
 
 # ---------------------------------------------------------------------------
 # I/O
 # ---------------------------------------------------------------------------
 
-def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu"):
+def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
+           mtp: bool = False):
     """(inputs, input_names, output_names, dynamic_axes).
 
     Every dummy goes on the model's own device: under meta a single CPU tensor
@@ -514,6 +608,11 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu"):
                        for _ in d.lin_layers)
     inputs = (inputs_embeds, pos, attention_bias,
               *past_kvs, *conv_states, *rec_states)
+    if mtp:
+        mtp_past = torch.zeros(B, 2, d.num_kv, 0, d.head_dim, dtype=dtype,
+                               device=dev)
+        mtp_ids = torch.full((B, S), -1, dtype=torch.long, device=dev)
+        inputs = inputs + (mtp_past, mtp_ids)
     input_names = (["inputs_embeds", "position_ids", "attention_bias"]
                    + [f"past_key_values_{i}" for i in d.full_layers]
                    + [f"conv_state_{i}" for i in d.lin_layers]
@@ -522,15 +621,22 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu"):
                     + [f"present_key_values_{i}" for i in d.full_layers]
                     + [f"conv_state_out_{i}" for i in d.lin_layers]
                     + [f"recurrent_state_out_{i}" for i in d.lin_layers])
+    if mtp:
+        k = d.mtp_kv_layer
+        input_names += [f"past_key_values_{k}", "mtp_ids"]
+        output_names += [f"present_key_values_{k}", "mtp_next"]
     dynamic_axes = {
         "inputs_embeds": {0: "batch", 1: "seq"},
         "position_ids": {1: "batch", 2: "seq"},
         "attention_bias": {0: "batch", 2: "q_len", 3: "kv_len"},
         "logits": {0: "batch", 1: "seq"},
     }
-    for i in d.full_layers:
+    for i in d.full_layers + ((d.mtp_kv_layer,) if mtp else ()):
         dynamic_axes[f"past_key_values_{i}"] = {0: "batch", 3: "kv_len"}
         dynamic_axes[f"present_key_values_{i}"] = {0: "batch", 3: "kv_len"}
+    if mtp:
+        dynamic_axes["mtp_ids"] = {0: "batch", 1: "seq"}
+        dynamic_axes["mtp_next"] = {0: "batch", 1: "seq"}
     return inputs, input_names, output_names, dynamic_axes
 
 
@@ -579,6 +685,20 @@ def annotate_custom_ops(m, d: Dims) -> int:
                 g.value_info.append(_vi(n.output[1], TensorProto.FLOAT,
                                         [c if c else "C", d.conv_k - 1]))
                 added += 1
+        elif n.op_type == "ArgmaxEmbed":
+            # out [B, q, H] fp16, the embedding table's dtype.
+            if n.output[0] not in have:
+                g.value_info.append(_vi(n.output[0], TensorProto.FLOAT16,
+                                        ["batch", "seq", d.hidden]))
+                added += 1
+        elif n.op_type == "TopK" and any(o.name == n.output[1]
+                                         for o in g.output):
+            # The MTP head's top-1: vkop's TopK writes int32 indices only
+            # (ops/Topk.hpp); the graph output must say so or the loader
+            # pre-binds int64 (hf_builders/qwen2_moe.py does the same).
+            for o in g.output:
+                if o.name == n.output[1]:
+                    o.type.tensor_type.elem_type = TensorProto.INT32
         elif n.op_type == "LinearAttention":
             # out [Hv, S, Dv] and state_out [Hv, Dk, Dv]
             for out, dims in ((n.output[0], [d.lin_heads_v, "seq", d.lin_dv]),
@@ -633,23 +753,33 @@ def build(config, dtype, index) -> GraphSpec:
         except TypeError:
             model = AutoModelForCausalLM.from_config(config, torch_dtype=dtype)
     model.eval()
-    w = make_wrapper(model)
+    import os
+    mtp = os.environ.get("VKOP_MTP", "0") == "1"
+    w = make_wrapper(model, mtp=mtp)
     d = w.d
     converted = buffers_to_params(w)
     if converted != ["mrope.M"]:
         raise HFImportError(f"unexpected buffers {converted}; only mrope.M "
                             f"has a known value")
     prefix = common.text_prefix(index)
-    inputs, ins, outs, dyn = llm_io(d, dtype, device="meta")
+    inputs, ins, outs, dyn = llm_io(d, dtype, device="meta", mtp=mtp)
+    stacks = fused_stacks(d, prefix or "")
+    if mtp:
+        # The head lives at the checkpoint's top level (`mtp.*`), outside the
+        # text prefix.
+        stacks.update(common.fused_stacks(
+            "mtp.layers.0.self_attn", "mtp.layers.0.self_attn", QKV, "qkv",
+            False))
     return GraphSpec(
         wrapper=w, dummies=inputs, input_names=ins, output_names=outs,
         dynamic_axes=dyn, constants={"mrope.M": w.mrope.M_value.numpy()},
         aliases=common.tied_head_alias(index, prefix), ckpt_prefix=prefix,
-        stacks=fused_stacks(d, prefix or ""),
+        stacks=stacks,
         addend=dict(w.folded),
         post_splice=lambda proto: annotate_custom_ops(proto, d),
         summary={"builder": "qwen3_5", "layers": d.nlayers,
                  "full": len(d.full_layers), "linear": len(d.lin_layers),
                  "heads": d.num_heads, "kv_heads": d.num_kv,
                  "head_dim": d.head_dim, "rotary_dim": d.rotary_dim,
-                 "ckpt_prefix": prefix, "norm_addends": len(w.folded)})
+                 "ckpt_prefix": prefix, "norm_addends": len(w.folded),
+                 "mtp": mtp})

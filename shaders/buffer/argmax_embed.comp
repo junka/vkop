@@ -1,0 +1,87 @@
+#version 450 core
+
+// ArgmaxEmbed: per row r, pick a token and copy its embedding row.
+//
+//     tok[r] = ids[r] >= 0 ? ids[r] : argmax(logits[r, :])
+//     out[r, :] = table[tok[r], :]
+//
+// It feeds a Qwen3.5 MTP head inside the main graph: the head at row r needs
+// the token that FOLLOWS row r. In a speculative verify round that is the
+// target's own top-1 at row r (accepted rows: the next draft; the first
+// rejected row: the bonus token), so the host passes -1 and the argmax is
+// taken here, on the GPU, with no readback. In a prefill the next token is
+// the prompt's own, so the host passes it.
+//
+// 16-bit data only (fp16 or bf16 logits/table/out): two halves per uint word.
+// The argmax compares as fp16; a bf16 graph would need BF16 decoding, which
+// the host refuses. ids are int64 (read as ivec2, low word).
+//
+// One workgroup per row, 256 lanes: each lane scans a strided slice of the
+// logits row, then a shared-memory reduction keeps the max (lowest index on a
+// tie), then the lanes copy the embedding row word by word.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out { uint data[]; } uOut;
+layout(set = 0, binding = 1) readonly buffer Logits { uint data[]; } uLogits;
+layout(set = 0, binding = 2) readonly buffer Ids { ivec2 data[]; } uIds;
+layout(set = 0, binding = 3) readonly buffer Table { uint data[]; } uTable;
+
+layout(push_constant) uniform PC_uArgmaxEmbed {
+    int rows;    // q
+    int vocab;   // V: logits row length and table rows
+    int hidden;  // H: table row length (even)
+    int _pad0;
+} uPC;
+
+shared float s_val[256];
+shared int s_idx[256];
+
+float logit_at(uint e) {
+    const vec2 p = unpackHalf2x16(uLogits.data[e >> 1]);
+    return (e & 1u) != 0u ? p.y : p.x;
+}
+
+void main() {
+    const int r = int(gl_WorkGroupID.x);
+    const int lane = int(gl_LocalInvocationID.x);
+    if (r >= uPC.rows) return;
+
+    int tok = uIds.data[r].x;
+    if (tok < 0) {
+        const uint base = uint(r) * uint(uPC.vocab);
+        float best = -1.0 / 0.0;
+        int bi = 0x7fffffff;
+        for (int v = lane; v < uPC.vocab; v += 256) {
+            const float x = logit_at(base + uint(v));
+            if (x > best) {   // strided ascending: first max per lane kept
+                best = x;
+                bi = v;
+            }
+        }
+        s_val[lane] = best;
+        s_idx[lane] = bi;
+        barrier();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (lane < s) {
+                const float ov = s_val[lane + s];
+                const int oi = s_idx[lane + s];
+                if (ov > s_val[lane] ||
+                    (ov == s_val[lane] && oi < s_idx[lane])) {
+                    s_val[lane] = ov;
+                    s_idx[lane] = oi;
+                }
+            }
+            barrier();
+        }
+        tok = s_idx[0];
+    }
+    tok = clamp(tok, 0, uPC.vocab - 1);
+
+    const int words = uPC.hidden / 2;
+    const uint src = uint(tok) * uint(words);
+    const uint dst = uint(r) * uint(words);
+    for (int w = lane; w < words; w += 256) {
+        uOut.data[dst + uint(w)] = uTable.data[src + uint(w)];
+    }
+}

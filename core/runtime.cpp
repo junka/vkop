@@ -134,6 +134,7 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
     case ops::OpType::CUMSUM:
     case ops::OpType::CONV1D:
     case ops::OpType::LINEAR_ATTENTION:
+    case ops::OpType::ARGMAX_EMBED:
     case ops::OpType::MOE_GATE_UP:
     case ops::OpType::MOE_DOWN:
     case ops::OpType::PAD:

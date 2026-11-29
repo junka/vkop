@@ -175,6 +175,9 @@ inline std::string shader_key_for(vkop::ops::OpType type, bool backend_buffer,
             return {nullptr, "conv1d", false, true};
         case T::LINEAR_ATTENTION:
             return {nullptr, "linear_attention", false, true};
+        // MTP token pick + embedding row copy: 16-bit data only, one build.
+        case T::ARGMAX_EMBED:
+            return {nullptr, "argmax_embed", false, false};
         // Routed MoE experts: fp32 and native-fp16 builds.
         case T::MOE_GATE_UP:
             return {nullptr, "moe_gate_up", false, true};

@@ -79,6 +79,8 @@ _PRIMARY: Dict[str, Dict[str, object]] = {
     "LayerNorm": ("layernorm", "layernorm", False, True),
     "LayerNormalization": ("layernorm", "layernorm", False, True),
     "LinearAttention": (None, "linear_attention", False, True),
+    # MTP head token pick + embedding row (ops/ArgmaxEmbed.hpp), fp16 only.
+    "ArgmaxEmbed": (None, "argmax_embed", False, False),
     "GatedDeltaNet": (None, "linear_attention", False, True),
     "MatMul": ("matmul", "matmul", False, True),
     # MoE experts selected by the router's ids (ops/MoeFFN.hpp): fp32 and
@@ -910,7 +912,7 @@ _FP16_DTYPE_DRIVEN: Set[str] = {
     # back to FP32 around every one of them, which on a hybrid model is 3 of
     # every 4 layers.
     "CumSum", "Cumsum", "Conv1d", "Conv1D", "LinearAttention",
-    "GatedDeltaNet",
+    "GatedDeltaNet", "ArgmaxEmbed",
     # MoE expert ops: x / h / y and the expert pools share one float width.
     "MoeGateUp", "MoeDown",
 }
