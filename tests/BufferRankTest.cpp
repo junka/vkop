@@ -1207,6 +1207,59 @@ TEST(BufferRankTest, RMSNormFp32AndFp16) {
     EXPECT_TRUE(brt_rmsnorm_case<uint16_t>({1, 4, 5, 256}, true, 1e-6f));
 }
 
+// RMSNorm residual=1 (converter pass fuse_residual_rmsnorm): inputs
+// [x, w, r], outputs [y, s] with s = x + r in the activation dtype and
+// y = RMSNorm(s). s must equal the separate Add's result exactly (it is the
+// next residual), y the plain RMSNorm of that s.
+template <typename T>
+bool brt_rmsnorm_residual_case(const std::vector<int> &xshape, bool fp16,
+                               float eps) {
+    Dev d;
+    std::vector<int64_t> shp(xshape.begin(), xshape.end());
+    auto torch_x = torch::randn(shp, brt_torch_opt<T>());
+    auto torch_r = torch::randn(shp, brt_torch_opt<T>()) * 4;
+    int head_dim = xshape.back();
+    auto torch_w = torch::randn({head_dim}, brt_torch_opt<T>());
+    auto torch_s = torch_x + torch_r;            // rounded in T, like Add
+    auto sf = torch_s.to(torch::kFloat32);
+    auto inv_rms = torch::rsqrt(sf.pow(2).mean(-1, true) + eps);
+    auto torch_y = (sf * inv_rms * torch_w.to(torch::kFloat32))
+                       .to(torch_s.scalar_type());
+
+    auto x = std::make_shared<Tensor<T>>(xshape);
+    brt_fill(x, torch_x);
+    brt_upload(x, d);
+    auto r = std::make_shared<Tensor<T>>(xshape);
+    brt_fill(r, torch_r);
+    brt_upload(r, d);
+    auto w = std::make_shared<Tensor<T>>(std::vector<int>{head_dim});
+    brt_fill(w, torch_w);
+    brt_upload(w, d);
+    auto y = brt_make_out<T>(xshape, d);
+    auto sum = brt_make_out<T>(xshape, d);
+    auto op = brt_make_op(vkop::ops::OpType::RMSNORM, fp16,
+                          {{"eps", std::to_string(eps)},
+                           {"axis", "-1"},
+                           {"residual", "1"}},
+                          d);
+    if (!op)
+        return false;
+    op->onExecute({x, w, r}, {y, sum}, 0);
+    brt_run_op(op.get(), d);
+    y->copyToCPU(d.cmdpool);
+    sum->copyToCPU(d.cmdpool);
+    float tol = fp16 ? 0.03f : 0.001f;
+    return brt_close_to_torch(sum, torch_s, 0.0f, 0.0f) &&
+           brt_close_to_torch(y, torch_y, tol, tol);
+}
+
+TEST(BufferRankTest, RMSNormResidual) {
+    EXPECT_TRUE(brt_rmsnorm_residual_case<uint16_t>({1, 1, 2048}, true, 1e-6f));
+    EXPECT_TRUE(brt_rmsnorm_residual_case<float>({1, 1, 2048}, false, 1e-6f));
+    EXPECT_TRUE(brt_rmsnorm_residual_case<uint16_t>({1, 7, 896}, true, 1e-6f));
+    EXPECT_TRUE(brt_rmsnorm_residual_case<float>({2, 3, 64}, false, 1e-5f));
+}
+
 // =========================================================================
 // MatMul transB — fold Transpose(last-2-swap) into MatMul's B input. The
 // shader reads B[j*K+k] instead of B[k*N+j]. Verified by: MatMul(A, B^T) with

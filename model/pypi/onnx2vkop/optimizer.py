@@ -1694,6 +1694,17 @@ class FusionOptimizer:
                 priority=82,
             )
         )
+        # After fuse_rms_norm (needs its RMSNorm nodes), before
+        # fuse_elemwise_chain (which would otherwise take the Add as the tail
+        # of a chain and leave RMSNorm reading the chain's output).
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_residual_rmsnorm",
+                FusionOptimizer.match_residual_rmsnorm,
+                FusionOptimizer.fold_residual_rmsnorm,
+                priority=81,
+            )
+        )
 
         # Transpose-into-MatMul (transB): fold Transpose(last-2-swap) -> MatMul(B)
         # into a MatMul with transB=1 (28 instances in Qwen3-VL attention).
@@ -5672,6 +5683,69 @@ class FusionOptimizer:
             if n and n.name in dag_model.nodes:
                 del dag_model.nodes[n.name]
         dag_model.nodes[fused.name] = fused
+        return True
+
+    # ---- Residual add into RMSNorm ----
+    # A pre-norm decoder writes, twice per layer,
+    #     h = residual + sublayer_out ;  n = RMSNorm(h)
+    # and h is read again by the next residual add. RMSNorm(residual=1)
+    # (ops/RMSNorm.hpp) takes both addends, writes n AND h, so the Add -- its
+    # own dispatch and graph level -- disappears. h keeps its tensor name
+    # (RMSNorm's second output), so every other reader is untouched.
+    @staticmethod
+    def match_residual_rmsnorm(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        matches = []
+        for rn in list(dag_model.nodes.values()):
+            if rn.op_type != "RMSNorm" or len(rn.inputs) != 2 or \
+                    len(rn.outputs) != 1 or rn.attributes.get("residual"):
+                continue
+            add = producer.get(rn.inputs[0]["name"])
+            if add is None or add.op_type != "Add" or \
+                    len(add.inputs) != 2 or len(add.outputs) != 1:
+                continue
+            out = add.outputs[0]
+            # Two activations of the sum's exact shape and dtype: the kernel
+            # adds word for word, with no broadcast and no constant operand.
+            ok = True
+            for t in add.inputs:
+                if t["name"] in dag_model.initializers or \
+                        producer.get(t["name"]) is None and \
+                        t["name"] not in {i["name"] for i in dag_model.inputs}:
+                    ok = False
+                    break
+                if t.get("shape") is None or out.get("shape") is None or \
+                        list(t["shape"]) != list(out["shape"]):
+                    ok = False
+                    break
+                if t.get("dtype") is not None and out.get("dtype") is not None \
+                        and t["dtype"] != out["dtype"]:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            matches.append({"rmsnorm": rn, "add": add})
+        if matches:
+            print(f"[fuse_residual_rmsnorm] {len(matches)} residual Add -> "
+                  f"RMSNorm pair(s)")
+        return matches
+
+    @staticmethod
+    def fold_residual_rmsnorm(dag_model, match) -> bool:
+        rn, add = match["rmsnorm"], match["add"]
+        if rn.name not in dag_model.nodes or add.name not in dag_model.nodes:
+            return False
+        fused = Node(
+            op_type="RMSNorm",
+            name=rn.name,
+            attributes={**rn.attributes, "residual": 1},
+            inputs=[dict(add.inputs[0]), dict(rn.inputs[1]),
+                    dict(add.inputs[1])],
+            outputs=[rn.outputs[0], add.outputs[0]],
+        )
+        del dag_model.nodes[add.name]
+        dag_model.nodes[rn.name] = fused
         return True
 
     # ---- SkipLayerNormalization fusion ----

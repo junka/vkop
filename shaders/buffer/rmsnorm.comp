@@ -16,6 +16,11 @@
 //
 //   rms = mean(x^2);  inv_rms = rsqrt(rms + eps);  out = x * inv_rms * weight
 //
+// residual != 0 (fused residual add, ops/RMSNorm.hpp): x is replaced by
+// s = x + r, rounded to the storage dtype first (what a separate Add would
+// have stored), and s is also written to binding 4. Both passes recompute s
+// from x and r with the same rounding, so pass 2 never reads binding 4 back.
+//
 // fp32 build: data words are float bits in uint slots. fp16 build (-DFP16):
 // data words are packed half2 (two fp16 per uint); each thread unpacks to
 // fp32 for the reduce and the normalize pass, repacking on store. One writer
@@ -39,19 +44,27 @@ layout(set = 0, binding = 1) readonly buffer Input {
 layout(set = 0, binding = 2) readonly buffer Weight {
     uint data[];
 } uWeight;
+layout(set = 0, binding = 3) readonly buffer Residual {
+    uint data[];
+} uResidual;
+layout(set = 0, binding = 4) buffer Sum {
+    uint data[];
+} uSum;
 #endif
 
 layout(push_constant) uniform PC_RMSN {
     float eps;
     int inner_size;   // elements normalized together (head_dim)
     int outer_size;   // independent normalization slices
-    int _pad;
+    int residual;     // 1: normalize x + r and store it to uSum
 #ifdef BDA
-    // Matches ops::RMSNormBdaPC: 16-byte scalar prefix, then the three
-    // 64-bit addresses (out, x, weight).
+    // Matches ops::RMSNormBdaPC: 16-byte scalar prefix, then the five
+    // 64-bit addresses (out, x, weight, residual, sum).
     DataBuf uOutput;
     DataBuf uInput;
     DataBuf uWeight;
+    DataBuf uResidual;
+    DataBuf uSum;
 #endif
 } uRMSN;
 
@@ -61,6 +74,8 @@ layout(push_constant) uniform PC_RMSN {
 #define uOutput uRMSN.uOutput
 #define uInput uRMSN.uInput
 #define uWeight uRMSN.uWeight
+#define uResidual uRMSN.uResidual
+#define uSum uRMSN.uSum
 #endif
 
 shared float s_sumsq[256];
@@ -92,6 +107,20 @@ uint pack2(float lo, float hi) {
 }
 #endif
 
+// Word i of the normalized input: x, or s = x + r rounded to the storage
+// type (the fused residual). Identical in both passes, so pass 2 recomputes
+// rather than reading back what pass 1 stored.
+uint in_word(int i) {
+    uint w = uInput.data[i];
+    if (uRMSN.residual == 0) return w;
+    uint r = uResidual.data[i];
+#ifdef FP16
+    return pack2(unpack_lo(w) + unpack_lo(r), unpack_hi(w) + unpack_hi(r));
+#else
+    return floatBitsToUint(uintBitsToFloat(w) + uintBitsToFloat(r));
+#endif
+}
+
 void main() {
     uint wg = gl_WorkGroupID.x;          // slice index
     uint lid = gl_LocalInvocationID.x;
@@ -109,7 +138,8 @@ void main() {
     int nwords = (uRMSN.inner_size + 1) / 2;
     int slice_end = int(wg) * uRMSN.inner_size + uRMSN.inner_size;
     for (int w = int(lid); w < nwords; w += int(gl_WorkGroupSize.x)) {
-        uint word = uInput.data[base/2 + w];
+        uint word = in_word(base/2 + w);
+        if (uRMSN.residual != 0) uSum.data[base/2 + w] = word;
         float a = unpack_lo(word);
         float b = unpack_hi(word);
         lsq += a * a;
@@ -121,7 +151,9 @@ void main() {
     }
 #else
     for (int i = int(lid); i < uRMSN.inner_size; i += int(gl_WorkGroupSize.x)) {
-        float x = uintBitsToFloat(uInput.data[base + i]);
+        uint word = in_word(base + i);
+        if (uRMSN.residual != 0) uSum.data[base + i] = word;
+        float x = uintBitsToFloat(word);
         lsq += x * x;
     }
 #endif
@@ -144,7 +176,7 @@ void main() {
     // ---- pass 2: out = x * inv_rms * weight ----
 #ifdef FP16
     for (int w = int(lid); w < nwords; w += int(gl_WorkGroupSize.x)) {
-        uint xword = uInput.data[base/2 + w];
+        uint xword = in_word(base/2 + w);
         float xa = unpack_lo(xword);
         float xb = unpack_hi(xword);
         // Weight is also packed half2 (1-D over inner_size, word-indexed).
@@ -161,7 +193,7 @@ void main() {
     }
 #else
     for (int i = int(lid); i < uRMSN.inner_size; i += int(gl_WorkGroupSize.x)) {
-        float x = uintBitsToFloat(uInput.data[base + i]);
+        float x = uintBitsToFloat(in_word(base + i));
         float wt = uintBitsToFloat(uWeight.data[i]);
         uOutput.data[base + i] = floatBitsToUint(x * inv_rms * wt);
     }

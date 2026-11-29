@@ -14,23 +14,29 @@ struct alignas(16) RMSNormPC {
     float eps;
     int inner_size; // elements normalized together (head_dim, trailing dims)
     int outer_size; // independent normalization slices = total / inner_size
-    int _pad;
+    // 1 = fused residual: normalize s = x + r and also store s (see the
+    // class comment). 0 = plain RMSNorm; bindings 3/4 then hold stand-ins.
+    int residual;
 };
 static_assert(sizeof(RMSNormPC) <= 128, "RMSNormPC PC overflow");
 
 // Device-address variant (buffer/rmsnorm.comp built with -DBDA). Same scalar
-// prefix, then out/x/weight addresses. The GLSL block is 40 bytes; this
-// struct is 48 because alignas(16) pads the tail, which is legal as a push
-// constant range as long as the shader's block is fully covered.
+// prefix, then out/x/weight/residual/sum addresses. The GLSL block is 56
+// bytes; this struct is 64 because alignas(16) pads the tail, which is legal
+// as a push constant range as long as the shader's block is fully covered.
 struct alignas(16) RMSNormBdaPC {
     RMSNormPC base;
     VkDeviceAddress out_addr;
     VkDeviceAddress in_addr;
     VkDeviceAddress weight_addr;
+    VkDeviceAddress res_addr;
+    VkDeviceAddress sum_addr;
 };
 static_assert(offsetof(RMSNormBdaPC, out_addr) == 16, "RMSNormBdaPC drift");
 static_assert(offsetof(RMSNormBdaPC, in_addr) == 24, "RMSNormBdaPC drift");
 static_assert(offsetof(RMSNormBdaPC, weight_addr) == 32, "RMSNormBdaPC drift");
+static_assert(offsetof(RMSNormBdaPC, res_addr) == 40, "RMSNormBdaPC drift");
+static_assert(offsetof(RMSNormBdaPC, sum_addr) == 48, "RMSNormBdaPC drift");
 static_assert(sizeof(RMSNormBdaPC) <= 128, "RMSNormBdaPC PC overflow");
 
 // Buffer-backend (SSBO) RMSNorm. Replaces the 9-op ONNX decomposition
@@ -44,13 +50,23 @@ static_assert(sizeof(RMSNormBdaPC) <= 128, "RMSNormBdaPC PC overflow");
 // old LayerNorm fp16 path did copyToCPU every call, which would reintroduce
 // the readback bottleneck RMSNorm runs 113×/decode round).
 //
-// Bindings: 0=out, 1=in(x), 2=weight. x and weight share the same dtype
-// (fp16 for the LLM decode path; fp32 for tests).
+// Bindings: 0=out, 1=in(x), 2=weight, 3=residual r, 4=sum s. x and weight
+// share the same dtype (fp16 for the LLM decode path; fp32 for tests).
+//
+// Fused residual (attribute residual=1, converter pass fuse_residual_rmsnorm):
+// inputs [x, weight, r], outputs [y, s] with s = x + r and y = RMSNorm(s).
+// It replaces a decoder's `h = residual + sublayer_out; n = RMSNorm(h)` pair
+// (the Add was its own dispatch and graph level, twice per layer), and s is
+// still written because the NEXT residual add reads it. s is rounded to the
+// activation dtype before the reduce, exactly as the separate Add stored it,
+// so y and s are bit-identical to the unfused pair.
 class RMSNormBuffer : public BufferFactory {
   public:
     explicit RMSNormBuffer(int fp16)
         : BufferFactory(OpType::RMSNORM,
                         std::vector<VkDescriptorType>{DESCRIPTOR_TYPE_STORAGE,
+                                                      DESCRIPTOR_TYPE_STORAGE,
+                                                      DESCRIPTOR_TYPE_STORAGE,
                                                       DESCRIPTOR_TYPE_STORAGE,
                                                       DESCRIPTOR_TYPE_STORAGE},
                         sizeof(RMSNormPC), fp16),
@@ -65,6 +81,9 @@ class RMSNormBuffer : public BufferFactory {
         }
         if (attributes.find("axis") != attributes.end()) {
             axis_ = std::stol(attributes.at("axis"));
+        }
+        if (attributes.find("residual") != attributes.end()) {
+            residual_ = std::stol(attributes.at("residual")) != 0;
         }
     }
 
@@ -113,6 +132,23 @@ class RMSNormBuffer : public BufferFactory {
                 "RMSNorm fp16: odd inner_size straddles packed half2 words");
         }
         int outer_size = total / inner_size;
+        if (residual_) {
+            // Fail closed: a missing operand or output would bind a stand-in
+            // and silently normalize x alone.
+            if (inputs.size() < 3 || !inputs[2] || outputs.size() < 2 ||
+                !outputs[1]) {
+                throw std::runtime_error(
+                    "RMSNorm residual=1 needs inputs [x, weight, r] and "
+                    "outputs [y, x + r]");
+            }
+            if (inputs[2]->dtype() != inputs[0]->dtype() ||
+                outputs[1]->dtype() != inputs[0]->dtype() ||
+                total_elems(inputs[2]->getShape()) != total) {
+                throw std::runtime_error(
+                    "RMSNorm residual=1: r and x + r must have x's shape and "
+                    "element type (no broadcast)");
+            }
+        }
 
         // Output has the same shape as x; resize if the runtime created it
         // with a placeholder (dynamic -1 -> 1 at load).
@@ -137,26 +173,53 @@ class RMSNormBuffer : public BufferFactory {
             using T = decltype(type_tag);
             weight_buf = bind_ssbo<T>(inputs[1], /*is_output=*/false);
         });
+        // residual r and sum s; without residual=1 the shader never touches
+        // bindings 3/4, which then repeat x and y to keep the set complete.
+        std::shared_ptr<VulkanBuffer> res_buf = in_buf;
+        std::shared_ptr<VulkanBuffer> sum_buf = out_buf;
+        if (residual_) {
+            dispatch_by_dtype(inputs[2]->dtype(), [&](auto type_tag) {
+                using T = decltype(type_tag);
+                res_buf = bind_ssbo<T>(inputs[2], /*is_output=*/false);
+            });
+            dispatch_by_dtype(outputs[1]->dtype(), [&](auto type_tag) {
+                using T = decltype(type_tag);
+                auto sum = core::as_tensor<T>(outputs[1]);
+                if (sum->num_elements() != total) {
+                    sum->resize(shape);
+                }
+                sum_buf = bind_ssbo<T>(outputs[1], /*is_output=*/true);
+            });
+        } else {
+            objs_.emplace_back(in_buf);
+            objs_.emplace_back(out_buf);
+        }
 
         RMSNormPC pc{};
         pc.eps = eps_;
         pc.inner_size = inner_size;
         pc.outer_size = outer_size;
-        pc._pad = 0;
+        pc.residual = residual_ ? 1 : 0;
         // One workgroup per outer slice (the reduce is intra-slice shared mem).
-        if (bda_ready() && out_buf && in_buf && weight_buf &&
-            out_buf->hasDeviceAddress() && in_buf->hasDeviceAddress() &&
-            weight_buf->hasDeviceAddress()) {
+        if (bda_ready() && out_buf && in_buf && weight_buf && res_buf &&
+            sum_buf && out_buf->hasDeviceAddress() &&
+            in_buf->hasDeviceAddress() && weight_buf->hasDeviceAddress() &&
+            res_buf->hasDeviceAddress() && sum_buf->hasDeviceAddress()) {
             const VkDeviceAddress out_addr = out_buf->getDeviceAddress();
             const VkDeviceAddress in_addr = in_buf->getDeviceAddress();
             const VkDeviceAddress weight_addr = weight_buf->getDeviceAddress();
+            const VkDeviceAddress res_addr = res_buf->getDeviceAddress();
+            const VkDeviceAddress sum_addr = sum_buf->getDeviceAddress();
             if ((out_addr % 4) == 0 && (in_addr % 4) == 0 &&
-                (weight_addr % 4) == 0) {
+                (weight_addr % 4) == 0 && (res_addr % 4) == 0 &&
+                (sum_addr % 4) == 0) {
                 RMSNormBdaPC bpc{};
                 bpc.base = pc;
                 bpc.out_addr = out_addr;
                 bpc.in_addr = in_addr;
                 bpc.weight_addr = weight_addr;
+                bpc.res_addr = res_addr;
+                bpc.sum_addr = sum_addr;
                 submit_bda(&bpc, sizeof(bpc), outer_size, 1, 1);
                 return;
             }
@@ -167,6 +230,7 @@ class RMSNormBuffer : public BufferFactory {
     int fp16_;
     float eps_ = 1e-6f;
     long axis_ = -1;
+    bool residual_ = false;
 };
 
 // PIMPL façade. Buffer-only (per the runtime-op authorization); the image
