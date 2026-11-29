@@ -272,7 +272,7 @@ class SoftmaxBuffer : public BufferFactory {
         if (fp16_ != 0 && !fp16_rows) {
             // fp16 2-pass: use separate descriptor sets to avoid Intel ANV's
             // immediate-descriptor-update interference between passes.
-            VkDescriptorSet reduce_ds = allocPassDescriptorSet();
+            VkDescriptorSet reduce_ds = passDescriptorSet(0);
             submit_per_ds(reduce_ds, &pc, outer_size, 1, 1);
 
             // Barrier: flush reduce's scratch writes for pack's reads.
@@ -285,10 +285,8 @@ class SoftmaxBuffer : public BufferFactory {
             pack_pc.axis_size = 0;
             pack_pc.outer_size = total;
             pack_pc.inner_size = 0;
-            VkDescriptorSet pack_ds = allocPassDescriptorSet();
+            VkDescriptorSet pack_ds = passDescriptorSet(1);
             submit_per_ds(pack_ds, &pack_pc, UP_DIV(total, 512), 1, 1);
-            freePassDescriptorSet(reduce_ds);
-            freePassDescriptorSet(pack_ds);
         } else {
             submit(&pc, outer_size, 1, 1);
         }

@@ -25,11 +25,12 @@ std::string vk_result_label(VkResult r) {
 }
 }  // namespace
 
-std::function<void()> VulkanCommandBuffer::segment_break_hook = nullptr;
-std::function<void(const VulkanCommandBuffer::ForeignEncode &)>
-    VulkanCommandBuffer::foreign_queue_hook = nullptr;
-std::function<void(core::ITensor &)> VulkanCommandBuffer::pre_readback_hook =
+thread_local std::function<void()> VulkanCommandBuffer::segment_break_hook =
     nullptr;
+thread_local std::function<void(const VulkanCommandBuffer::ForeignEncode &)>
+    VulkanCommandBuffer::foreign_queue_hook = nullptr;
+thread_local std::function<void(core::ITensor &)>
+    VulkanCommandBuffer::pre_readback_hook = nullptr;
 
 void VulkanCommandBuffer::pipelineBarrier(bool order_transfer_writes) {
     // Narrow barrier: the graph segment only ever issues compute shader

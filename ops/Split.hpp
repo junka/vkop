@@ -124,7 +124,7 @@ class SplitImage : public Operator {
         // binding interference on drivers like Intel ANV.
         std::vector<VkDescriptorSet> pass_ds(num_outputs_);
         for (int i = 0; i < num_outputs_; i++) {
-            pass_ds[i] = allocPassDescriptorSet();
+            pass_ds[i] = passDescriptorSet(i);
         }
         para_.split = 0;
         for (int i = 0; i < num_outputs_; i++) {
@@ -136,9 +136,6 @@ class SplitImage : public Operator {
             submit_per_ds(pass_ds[i], &para_, UP_DIV(gpushape[0], 16),
                           UP_DIV(gpushape[1], 16), gpushape[2]);
             para_.split += outputs[i]->getShape()[para_.axis - 4 + rank];
-        }
-        for (int i = 0; i < num_outputs_; i++) {
-            freePassDescriptorSet(pass_ds[i]);
         }
     }
 
@@ -335,7 +332,7 @@ class SplitBuffer : public BufferFactory {
 
         std::vector<VkDescriptorSet> pass_ds(num_outputs_);
         for (int i = 0; i < num_outputs_; ++i) {
-            pass_ds[i] = allocPassDescriptorSet();
+            pass_ds[i] = passDescriptorSet(i);
         }
 
         int split_offset = 0;
@@ -361,9 +358,6 @@ class SplitBuffer : public BufferFactory {
             int nthreads = (fp16_ != 0) ? (out_total + 1) / 2 : out_total;
             submit_per_ds(pass_ds[i], &pc, UP_DIV(nthreads, 256), 1, 1);
             split_offset += static_cast<int>(split_vec[i]);
-        }
-        for (int i = 0; i < num_outputs_; ++i) {
-            freePassDescriptorSet(pass_ds[i]);
         }
     }
 

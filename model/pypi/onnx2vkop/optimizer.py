@@ -8897,6 +8897,7 @@ class InitializerMerger:
 
         # Keep track of which initializers have been merged
         merged_initializers = set()
+        merged_count = 0
 
         for node_name, node in bn_nodes:
             # BatchNormalization typically has 5 inputs:
@@ -8914,12 +8915,16 @@ class InitializerMerger:
             mean_name = node.inputs[3]["name"]  # mean
             var_name = node.inputs[4]["name"]  # variance
 
-            # Check if all required parameters exist
-            required_params = [mean_name, var_name]
-            for param_name in required_params:
-                if param_name not in dag_model.initializers:
+            # Mean and variance are required. (This used to `continue` from
+            # the inner loop over the two names, which skipped nothing: the
+            # missing name then raised KeyError below and was reported as a
+            # generic processing error.)
+            missing = [p for p in (mean_name, var_name)
+                       if p not in dag_model.initializers]
+            if missing:
+                for param_name in missing:
                     print(f"Error: Required parameter {param_name} not found in initializers")
-                    continue
+                continue
 
             # Get the parameter arrays
             try:
@@ -8947,41 +8952,22 @@ class InitializerMerger:
                 # where N is the number of elements in each parameter
                 N = mean_array.size
                 padded_N = ((N + 3) // 4) * 4
-                merged_data = np.zeros((4 * padded_N), dtype=mean_array.dtype)
 
-                # Reshape all arrays to 1D for consistent indexing
-                scale_flat = scale_array.flatten()
-                bias_flat = bias_array.flatten()
-                mean_flat = mean_array.flatten()
-                var_flat = var_array.flatten()
-                if scale_flat.size < padded_N:
-                    scale_flat = np.pad(
-                        scale_flat, (0, padded_N - scale_flat.size), constant_values=1.0
-                    )
-                    bias_flat = np.pad(
-                        bias_flat, (0, padded_N - bias_flat.size), constant_values=0.0
-                    )
-                    mean_flat = np.pad(
-                        mean_flat, (0, padded_N - mean_flat.size), constant_values=0.0
-                    )
-                    var_flat = np.pad(var_flat, (0, padded_N - var_flat.size), constant_values=1.0)
+                def padded(a, fill):
+                    flat = np.asarray(a, dtype=mean_array.dtype).reshape(-1)[:N]
+                    return np.pad(flat, (0, padded_N - flat.size),
+                                  constant_values=fill)
 
-                # Fill the merged tensor
-                for i in range(padded_N // 4):
-                    base_idx = i * 4
-                    # Reorganize data to match C++ implementation (interleaved format)
-                    # Each group of 16 elements contains 4 vec4: scale, bias, mean, variance
-                    for j in range(4):
-                        if base_idx + j < N:
-                            merged_data[i * 16 + j] = scale_flat[base_idx + j]  # scale
-                            merged_data[i * 16 + 4 + j] = bias_flat[base_idx + j]  # bias
-                            merged_data[i * 16 + 8 + j] = mean_flat[base_idx + j]  # mean
-                            merged_data[i * 16 + 12 + j] = var_flat[base_idx + j]  # variance
-                        else:
-                            merged_data[i * 16 + j] = 1.0  # scale default
-                            merged_data[i * 16 + 4 + j] = 0.0  # bias default
-                            merged_data[i * 16 + 8 + j] = 0.0  # mean default
-                            merged_data[i * 16 + 12 + j] = 1.0  # variance default
+                # Interleaved layout the C++ kernel reads: per group of 4
+                # channels, 4 vec4s = scale, bias, mean, variance; channels
+                # past N take the identity defaults (1, 0, 0, 1).
+                rows = np.stack([padded(scale_array, 1.0),
+                                 padded(bias_array, 0.0),
+                                 padded(mean_array, 0.0),
+                                 padded(var_array, 1.0)])
+                merged_data = np.ascontiguousarray(
+                    rows.reshape(4, padded_N // 4, 4).transpose(1, 0, 2)
+                ).reshape(-1)
                 # Create a new initializer name
                 merged_name = f"{node.name}_bn_params"
 
@@ -9000,8 +8986,9 @@ class InitializerMerger:
 
                 node.inputs = new_inputs
 
-                # Mark original initializers for removal
+                # Candidates for removal (dropped below only if unused)
                 merged_initializers.update([scale_name, bias_name, mean_name, var_name])
+                merged_count += 1
 
                 print(
                     f"Merged batchnorm for {node.name}: "
@@ -9013,13 +9000,24 @@ class InitializerMerger:
                 print(f"Error processing BatchNormalization node {node.name}: {e}")
                 continue
 
-        # Remove the original individual initializers
-        for initializer_name in merged_initializers:
+        # Remove the original individual initializers, but only those no
+        # remaining node still reads (two BN nodes, or a BN and another op,
+        # can share a parameter tensor).
+        still_read = set()
+        for other in dag_model.nodes.values():
+            for inp in other.inputs:
+                name = inp.get("name") if isinstance(inp, dict) else inp
+                if name in merged_initializers:
+                    still_read.add(name)
+        removed = 0
+        for initializer_name in merged_initializers - still_read:
             if initializer_name in dag_model.initializers:
                 del dag_model.initializers[initializer_name]
+                removed += 1
 
         print(
-            f"Merged {len(bn_nodes)} BatchNormalization nodes, removed {len(merged_initializers)} initializers"
+            f"Merged {merged_count} of {len(bn_nodes)} BatchNormalization nodes, "
+            f"removed {removed} initializers"
         )
 
     @staticmethod

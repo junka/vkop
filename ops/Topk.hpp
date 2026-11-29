@@ -301,7 +301,7 @@ class Topk : public Operator {
         }
         std::vector<VkDescriptorSet> pass_ds(round);
         for (int i = 0; i < round; i++) {
-            pass_ds[i] = allocPassDescriptorSet();
+            pass_ds[i] = passDescriptorSet(i);
         }
 
         for (int i = 0; i < round; i++) {
@@ -339,14 +339,15 @@ class Topk : public Operator {
                 width = para_.k * dispatch_width;
                 auto o1 = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
                 auto o2 = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-                o1->readBarrier(m_cmd_->get());
-                o2->readBarrier(m_cmd_->get());
+                // The next pass reads what this one just wrote. readBarrier's
+                // source access is the tracked m_access_ (usually SHADER_READ,
+                // since shader writes are not tracked), which gives the pass
+                // no write visibility on a strict driver.
+                o1->shaderWriteBarrier(m_cmd_->get());
+                o2->shaderWriteBarrier(m_cmd_->get());
             }
         }
 
-        for (int i = 0; i < round; i++) {
-            freePassDescriptorSet(pass_ds[i]);
-        }
 
         if (row_pad > 0 && axis == 1) {
             // The kernel wrote rows of para_.k (k rounded up to even) so the

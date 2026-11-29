@@ -80,7 +80,7 @@ class ConcatImage : public Operator {
         std::vector<VkDescriptorSet> pass_ds(submit_count > 0 ? submit_count
                                                               : 1);
         for (int i = 0; i < static_cast<int>(pass_ds.size()); i++) {
-            pass_ds[i] = allocPassDescriptorSet();
+            pass_ds[i] = passDescriptorSet(i);
         }
         offset = 0;
         int ds_idx = 0;
@@ -147,9 +147,6 @@ class ConcatImage : public Operator {
                                   UP_DIV(in_gpu_shape[1], 16), in_gpu_shape[2]);
                 }
             });
-        }
-        for (int i = 0; i < static_cast<int>(pass_ds.size()); i++) {
-            freePassDescriptorSet(pass_ds[i]);
         }
     }
 
@@ -436,7 +433,7 @@ class ConcatBuffer : public BufferFactory {
         int n_inputs = static_cast<int>(inputs.size());
         std::vector<VkDescriptorSet> pass_ds(n_inputs);
         for (int i = 0; i < n_inputs; ++i) {
-            pass_ds[i] = allocPassDescriptorSet();
+            pass_ds[i] = passDescriptorSet(i);
         }
 
         int offset = 0;
@@ -470,9 +467,6 @@ class ConcatBuffer : public BufferFactory {
             int nthreads = (fp16_ != 0) ? (in_total + 1) / 2 : in_total;
             submit_per_ds(pass_ds[i], &pc, UP_DIV(nthreads, 256), 1, 1);
             offset += static_cast<int>(inputs[i]->getShape()[axis_]);
-        }
-        for (int i = 0; i < n_inputs; ++i) {
-            freePassDescriptorSet(pass_ds[i]);
         }
     }
 

@@ -4631,6 +4631,16 @@ double Runtime::Run() {
                     .count();
         }
     };
+    // The hooks below capture this frame by reference. Clear them on every
+    // way out of Run(), including an op throwing mid-round; otherwise the
+    // next copyToCPU on this thread calls into a dead stack frame.
+    struct GraphHookGuard {
+        ~GraphHookGuard() {
+            VulkanCommandBuffer::pre_readback_hook = nullptr;
+            VulkanCommandBuffer::segment_break_hook = nullptr;
+            VulkanCommandBuffer::foreign_queue_hook = nullptr;
+        }
+    } graph_hook_guard;
     if (graph_mode) {
         VulkanCommandBuffer::pre_readback_hook = [&](core::ITensor &rb_t) {
             graph_readbacks++;

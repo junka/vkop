@@ -133,7 +133,7 @@ class ScatterND : public BufferFactory {
 
         // Pass 0: copy data -> output.
         pc.mode = 0;
-        VkDescriptorSet ds0 = allocPassDescriptorSet();
+        VkDescriptorSet ds0 = passDescriptorSet(0);
         submit_per_ds(ds0, &pc, UP_DIV(data_total, 256), 1, 1);
         // Barrier: flush pass 0's shader writes so pass 1's read-modify-write
         // of the same output buffer sees them (same-command-buffer compute
@@ -142,10 +142,8 @@ class ScatterND : public BufferFactory {
         out_buf->shaderWriteBarrier(m_cmd_->get());
         // Pass 1: scatter updates into output.
         pc.mode = 1;
-        VkDescriptorSet ds1 = allocPassDescriptorSet();
+        VkDescriptorSet ds1 = passDescriptorSet(1);
         submit_per_ds(ds1, &pc, UP_DIV(updates_total, 256), 1, 1);
-        freePassDescriptorSet(ds0);
-        freePassDescriptorSet(ds1);
     }
 };
 

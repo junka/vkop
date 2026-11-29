@@ -30,12 +30,18 @@ class VulkanCommandBuffer {
     // submission must observe its producers already submitted on the queue
     // (the per-level path relies on the same single-queue FIFO ordering). Null
     // whenever graph mode is off, so the hook is a no-op cost elsewhere.
-    static std::function<void(core::ITensor &)> pre_readback_hook;
+    //
+    // All three hooks are thread_local: they capture the recording Run()'s
+    // stack frame, so they belong to the thread running that Run() (a second
+    // Runtime on another thread, e.g. a vision tower next to the LLM, gets
+    // its own), and Runtime clears them with a scope guard so an op that
+    // throws mid-round cannot leave them pointing into a dead frame.
+    static thread_local std::function<void(core::ITensor &)> pre_readback_hook;
     // Graph mode: close and submit the open segment and continue the current
     // op's recording in a fresh one (Operator::repoint_graph_cmd). A long op
     // splits its dispatches across command buffers with it, so no single
     // Metal command buffer runs long enough for the GPU watchdog.
-    static std::function<void()> segment_break_hook;
+    static thread_local std::function<void()> segment_break_hook;
     // Graph mode: run work on ANOTHER queue (a Metal 4 kernel, core/
     // MetalBridge) between two Vulkan submits. The hook closes and submits the
     // open segment, calls `encode(after_sem, after_val, &done_sem, &done_val)`
@@ -45,7 +51,8 @@ class VulkanCommandBuffer {
     // (callers then keep their Vulkan kernel).
     using ForeignEncode = std::function<void(VkSemaphore, uint64_t,
                                              VkSemaphore *, uint64_t *)>;
-    static std::function<void(const ForeignEncode &)> foreign_queue_hook;
+    static thread_local std::function<void(const ForeignEncode &)>
+        foreign_queue_hook;
 
     VulkanCommandBuffer() = delete;
 

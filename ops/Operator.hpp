@@ -608,6 +608,9 @@ class Operator {
 
     static std::shared_ptr<VulkanBuffer> dummy_buffer_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    // passDescriptorSet() cache and the pipeline whose pool it came from.
+    std::vector<VkDescriptorSet> pass_ds_cache_;
+    const VulkanPipeline *pass_ds_owner_ = nullptr;
     static std::shared_ptr<VulkanBufferView> dummy_bufferview_;
     static std::atomic<int> instance_count_;
     static std::atomic<long>
@@ -1093,14 +1096,25 @@ class Operator {
         dispatch_and_record(width, height, layers, ptr);
     }
 
-    // Allocate a fresh descriptor set from the pipeline's pool.
-    VkDescriptorSet allocPassDescriptorSet() {
-        return pipeline_->allocDescriptorSets();
-    }
-
-    // Return a per-pass descriptor set to the pool.
-    void freePassDescriptorSet(VkDescriptorSet ds) {
-        pipeline_->freeDescriptorSets(ds);
+    // Descriptor set for pass `i` of a multi-pass op, allocated from the op's
+    // own pipeline pool on first use and kept for the op's lifetime.
+    //
+    // The sets used to be allocated before recording and freed right after,
+    // i.e. before the command buffer that names them was even submitted. The
+    // spec makes a command buffer invalid once a set it binds is freed (it
+    // only worked because MoltenVK encodes bindings at bind time), and in
+    // descriptor-buffer mode the freed slot went straight to the next op of
+    // the same segment, which rewrote its bytes before the GPU read them.
+    // Rewriting a kept set next round is safe: Run() waits for the round.
+    // The cache follows pipeline_: a rebuilt pipeline comes with a new pool.
+    VkDescriptorSet passDescriptorSet(size_t i) {
+        if (pass_ds_owner_ != pipeline_.get()) {
+            pass_ds_cache_.clear(); // the old pool went with the old pipeline
+            pass_ds_owner_ = pipeline_.get();
+        }
+        while (pass_ds_cache_.size() <= i)
+            pass_ds_cache_.push_back(pipeline_->allocDescriptorSets());
+        return pass_ds_cache_[i];
     }
 
   protected:
