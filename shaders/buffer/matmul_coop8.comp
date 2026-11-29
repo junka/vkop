@@ -60,7 +60,8 @@
 // MoeGateUp / MoeDown prefill path, ops/MoeFFN.hpp). Same tile, same MMA; only
 // the addressing changes. B is a whole expert pool [E, N, K] (transB), and
 // the row tiles come from the MoE route table (binding 5, written by the MoE
-// op's route pass, see shaders/common/moe_common.comp, with 64-row tiles):
+// op's route pass, see shaders/common/moe_common.comp, with BM-row tiles:
+// 64, or 32 / 16 / 8 in the _moe32 / _moe16 / _moe8 builds):
 // workgroup y is a route tile, whose expert picks B's base, whose rows are
 // (token, slot) ids. Fields reinterpreted: uPC.batch = the route table's tile
 // count, uPC.rep = the A-row divisor (top_k when A is x [T, K_dim], one row
@@ -83,8 +84,26 @@
 #ifndef SG_N
 #define SG_N 2
 #endif
-// Accumulator grid per subgroup (8x8 tiles). Fixed at 4x4 by the macros.
+// Accumulator grid per subgroup (8x8 tiles): WN is fixed at 4 by the
+// macros; WM (accumulator rows) is 4, or 2 / 1 in the short-tile MoE builds
+// (buffer_matmul_coop8_moe16 / _moe8: 16- and 8-row tiles, for experts that
+// get only a few rows each -- the MMA otherwise runs mostly on padding).
+#ifndef WM
 #define WM 4
+#endif
+#if WM != 4 && WM != 2 && WM != 1
+#error "WM must be 4, 2 or 1"
+#endif
+#if WM >= 2
+#define IF_WM2(x) x
+#else
+#define IF_WM2(x)
+#endif
+#if WM >= 4
+#define IF_WM4(x) x
+#else
+#define IF_WM4(x)
+#endif
 #define WN 4
 #define BM (SG_M * WM * 8)
 #define BN (SG_N * WN * 8)
@@ -207,7 +226,16 @@ int bmap(int n) {
 // per subgroup), which at BK = 16 is more than the A stage itself needs.
 #define SHA_STAGE (BM * LDA / 8)
 #define SHA_EPI (SG_M * SG_N * 8 * WN * 8 / 4)
-#define SHA_SZ (SHA_STAGE > SHA_EPI ? SHA_STAGE : SHA_EPI)
+#define SHA_SZ0 (SHA_STAGE > SHA_EPI ? SHA_STAGE : SHA_EPI)
+// A short tile has fewer A words per K step than threads (A_WORDS < NT): the
+// idle lanes store their (zero) word to one spare slot past the stage.
+#define A_WORDS (BM * BK / 8)
+#if A_WORDS < NT
+#define A_SPARE SHA_STAGE
+#define SHA_SZ (SHA_SZ0 > SHA_STAGE ? SHA_SZ0 : SHA_STAGE + 1)
+#else
+#define SHA_SZ SHA_SZ0
+#endif
 shared uvec4 shA[SHA_SZ];
 // transB (B is [N, K]): the B stage is [BN rows of n][BK + 8 halves of k]
 // and its fragments are read column-major (column = n, contiguous k).
@@ -273,7 +301,11 @@ uint bf16_over(uint w) {
 #endif // ACT_BF16
 
 // uvec4 = 8 halves. Per K step each thread moves A_V / B_V of them.
-#define A_V (BM * BK / 8 / NT)
+#if A_WORDS < NT
+#define A_V 1
+#else
+#define A_V (A_WORDS / NT)
+#endif
 #define B_V (BK * BN / 8 / NT)
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
@@ -303,39 +335,60 @@ uvec4 i8x8_half8(uvec2 w) {
 // pool is [E * N rows, K] with each row a run of K / 32 blocks of BITS words
 // (shaders/buffer/matmul_lowbit.comp has the in-block packing) and an fp16
 // (scale, zero) pair per (row, group) at binding 4, w = scale * (q - zero).
-// Staged word idx (eight k of one transB row: row = idx / (K / 8)) is decoded
-// and dequantized here, so the stage stores it like an fp16 word.
-uvec4 kq_load8(int idx) {
-    const uint k8 = uint(uPC.K) >> 3;
-    const uint row = uint(idx) / k8;
-    const uint k = (uint(idx) % k8) * 8u;
+//
+// Split like the int8 stage: kq_load8 (the prefetch, issued before this K
+// step's MMAs) only issues the loads and returns the RAW words -- .x the code
+// word holding k .. k+7, .y the kq3 high-bit word, .z the (scale, zero) word
+// -- and kq_dequant8 (at the next step's store) decodes them. Decoding in the
+// prefetch made every lane wait for its global load before the MMAs it was
+// meant to overlap (Qwen1.5-MoE kq4, 44-token prefill, 32-row tiles:
+// MoeGateUp 2.37 -> 2.20 ms/layer, MoeDown 1.25 -> 1.16). The pool row is
+// the expert's base row plus the tile column's row, both known per lane up
+// front, so no integer division by K / 8 per word either.
+int g_kq_row0;      // g_ex * N: the expert's first pool row
+int g_kq_gshift;    // log2(group) when a power of two, else -1
+
+uvec4 kq_load8(int k, int n, bool with_scale) {
+    const uint row = uint(g_kq_row0 + n);
     const uint bits = uint(uPC.a_dim);
-    const uint wb = (row * (uint(uPC.K) >> 5) + (k >> 5)) * bits;
-    const uint kk = k & 31u;                 // 0, 8, 16 or 24
+    const uint wb = (row * (uint(uPC.K) >> 5) + (uint(k) >> 5)) * bits;
+    const uint kk = uint(k) & 31u;           // 0, 8, 16 or 24
+    const uint ngr = uint(uPC.K / uPC.group);
+    const uint gi = g_kq_gshift >= 0 ? (uint(k) >> uint(g_kq_gshift))
+                                     : uint(k) / uint(uPC.group);
+    uvec4 r;
+    r.x = uInputBW4.data[wb + (bits == 4u ? (kk >> 3) : (kk >> 4))];
+    r.y = bits == 3u ? uInputBW4.data[wb + 2u] : 0u;
+    r.z = with_scale ? floatBitsToUint(uScale.data[row * ngr + gi]) : 0u;
+    r.w = 0u;
+    return r;
+}
+
+// The eight halves of the staged word kq_load8 fetched for k (kk = k & 31).
+uvec4 kq_dequant8(uvec4 r, uint kk) {
+    const uint bits = uint(uPC.a_dim);
     vec4 lo, hi;
     if (bits == 4u) {
-        const uint x = uInputBW4.data[wb + (kk >> 3)];
-        lo = unpackUnorm4x8(x & 0x0F0F0F0Fu) * 255.0;
-        hi = unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu) * 255.0;
+        lo = unpackUnorm4x8(r.x & 0x0F0F0F0Fu);
+        hi = unpackUnorm4x8((r.x >> 4) & 0x0F0F0F0Fu);
     } else {
-        const uint x = uInputBW4.data[wb + (kk >> 4)];
         const uint t = kk >> 2;              // k / 4 of the first value
         const uint p = t & 3u;               // its bit pair in word kk / 16
-        uint l0 = (x >> (2u * p)) & 0x03030303u;
-        uint l1 = (x >> (2u * p + 2u)) & 0x03030303u;
+        uint l0 = (r.x >> (2u * p)) & 0x03030303u;
+        uint l1 = (r.x >> (2u * p + 2u)) & 0x03030303u;
         if (bits == 3u) {
-            const uint h = uInputBW4.data[wb + 2u];
-            l0 |= ((h >> t) & 0x01010101u) << 2;
-            l1 |= ((h >> (t + 1u)) & 0x01010101u) << 2;
+            l0 |= ((r.y >> t) & 0x01010101u) << 2;
+            l1 |= ((r.y >> (t + 1u)) & 0x01010101u) << 2;
         }
-        lo = unpackUnorm4x8(l0) * 255.0;
-        hi = unpackUnorm4x8(l1) * 255.0;
+        lo = unpackUnorm4x8(l0);
+        hi = unpackUnorm4x8(l1);
     }
-    const uint ngr = uint(uPC.K / uPC.group);
-    const vec2 sz = unpackHalf2x16(
-        floatBitsToUint(uScale.data[row * ngr + k / uint(uPC.group)]));
-    lo = sz.x * (lo - sz.y);
-    hi = sz.x * (hi - sz.y);
+    // unorm u = q / 255: w = s (q - z) = u (255 s) - s z, one fma per value.
+    const vec2 sz = unpackHalf2x16(r.z);
+    const vec4 m = vec4(sz.x * 255.0);
+    const vec4 c = vec4(-sz.x * sz.y);
+    lo = fma(lo, m, c);
+    hi = fma(hi, m, c);
     return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw),
                  packHalf2x16(hi.xy), packHalf2x16(hi.zw));
 }
@@ -343,7 +396,7 @@ uvec4 kq_load8(int idx) {
 
 uvec4 load_b(int idx, int k, int n) {
 #ifdef MOE_GROUPED
-    if (uPC.a_dim != 0) return kq_load8(idx);
+    if (uPC.a_dim != 0) return kq_load8(k, n, true);
 #endif
     if (uPC.w4 != 0) {
         const uint w = uInputBW4.data[idx];
@@ -395,6 +448,8 @@ void main() {
     // wide == 2: tile column j stages pool row moe_brow(j) (see the header).
     const int g_nbase = int(gl_WorkGroupID.x) * (BN / 2);
     const int g_half = N >> 1;
+    g_kq_row0 = g_ex * N;
+    g_kq_gshift = bitCount(uPC.group) == 1 ? findMSB(uPC.group) : -1;
 #else
     const int b_off = (bmap(b) * K) * n8; // same extent either way (K*N)
 #endif
@@ -419,6 +474,12 @@ void main() {
         a_idx[i] = a_off + (row0 + r) * k8 + c;
 #endif
         a_sh[i] = uint(r * LDA + c * 8);
+#ifdef A_SPARE
+        if (e >= A_WORDS) {
+            a_ok[i] = false;
+            a_sh[i] = uint(A_SPARE * 8);
+        }
+#endif
 #ifdef ACT_BF16
         a_row[i] = r;
 #endif
@@ -476,9 +537,9 @@ void main() {
 #define DECL_ROW(i) ACC c##i##0 = ACC(0.0); ACC c##i##1 = ACC(0.0); \
                     ACC c##i##2 = ACC(0.0); ACC c##i##3 = ACC(0.0);
     DECL_ROW(0)
-    DECL_ROW(1)
-    DECL_ROW(2)
-    DECL_ROW(3)
+    IF_WM2(DECL_ROW(1))
+    IF_WM4(DECL_ROW(2))
+    IF_WM4(DECL_ROW(3))
 
     const uint a_base = sgm * (WM * 8) * LDA;
     const uint b_base = sgn * (WN * 8);
@@ -493,12 +554,12 @@ void main() {
         FRB b0; FRB b1; FRB b2; FRB b3;                                        \
         coopMatLoad(a0, shA, (a_base + 0 * 8 * LDA + kk) / 8, LDA / 8,         \
                     gl_CooperativeMatrixLayoutRowMajor);                       \
-        coopMatLoad(a1, shA, (a_base + 1 * 8 * LDA + kk) / 8, LDA / 8,         \
-                    gl_CooperativeMatrixLayoutRowMajor);                       \
-        coopMatLoad(a2, shA, (a_base + 2 * 8 * LDA + kk) / 8, LDA / 8,         \
-                    gl_CooperativeMatrixLayoutRowMajor);                       \
-        coopMatLoad(a3, shA, (a_base + 3 * 8 * LDA + kk) / 8, LDA / 8,         \
-                    gl_CooperativeMatrixLayoutRowMajor);                       \
+        IF_WM2(coopMatLoad(a1, shA, (a_base + 1 * 8 * LDA + kk) / 8, LDA / 8, \
+                    gl_CooperativeMatrixLayoutRowMajor));                      \
+        IF_WM4(coopMatLoad(a2, shA, (a_base + 2 * 8 * LDA + kk) / 8, LDA / 8, \
+                    gl_CooperativeMatrixLayoutRowMajor));                      \
+        IF_WM4(coopMatLoad(a3, shA, (a_base + 3 * 8 * LDA + kk) / 8, LDA / 8, \
+                    gl_CooperativeMatrixLayoutRowMajor));                      \
         if (tb) {                                                              \
             coopMatLoad(b0, shB, ((b_base + 0) * LDBT + kk) / 8, LDBT / 8,     \
                         gl_CooperativeMatrixLayoutColumnMajor);                \
@@ -519,9 +580,9 @@ void main() {
                         gl_CooperativeMatrixLayoutRowMajor);                   \
         }                                                                      \
         MMA_ROW(0)                                                             \
-        MMA_ROW(1)                                                             \
-        MMA_ROW(2)                                                             \
-        MMA_ROW(3)                                                             \
+        IF_WM2(MMA_ROW(1))                                                     \
+        IF_WM4(MMA_ROW(2))                                                     \
+        IF_WM4(MMA_ROW(3))                                                     \
     }
 #define MMA_ROW(i) c##i##0 = coopMatMulAdd(a##i, b0, c##i##0); \
                    c##i##1 = coopMatMulAdd(a##i, b1, c##i##1); \
@@ -685,9 +746,9 @@ void main() {
 #define DECL_ROW(i) ACC c##i##0 = ACC(0.0); ACC c##i##1 = ACC(0.0); \
                     ACC c##i##2 = ACC(0.0); ACC c##i##3 = ACC(0.0);
     DECL_ROW(0)
-    DECL_ROW(1)
-    DECL_ROW(2)
-    DECL_ROW(3)
+    IF_WM2(DECL_ROW(1))
+    IF_WM4(DECL_ROW(2))
+    IF_WM4(DECL_ROW(3))
 
     const uint a_base = sgm * (WM * 8) * LDA;
     const uint b_base = sgn * (WN * 8);
@@ -702,6 +763,11 @@ void main() {
         // activation, which runs the -DACT_BF16 module, never this one).
         if (uPC.weight_int8 != 0) {
             for (int i = 0; i < B_V; ++i) store8b(b_sh[i], i8x8_half8(rb[i].xy));
+#ifdef MOE_GROUPED
+        } else if (uPC.a_dim != 0) {
+            for (int i = 0; i < B_V; ++i)
+                store8b(b_sh[i], kq_dequant8(rb[i], uint(t * BK + b_k[i]) & 31u));
+#endif
         } else if (uPC.w4 != 0) {
             for (int i = 0; i < B_V; ++i) store8b(b_sh[i], rb[i]);
         } else if ((uPC.bf16 & 1) != 0) {
@@ -715,6 +781,20 @@ void main() {
                 ra[i] = a_ok[i] ? uInputA.data[a_idx[i] + (t + 1) * astep]
                                 : uvec4(0u);
             }
+#ifdef MOE_GROUPED
+            if (uPC.a_dim != 0) {
+                // kq: a K step never straddles a group (group % 32 == 0,
+                // BK <= 32), so the (scale, zero) word changes only when the
+                // step starts a new group -- uniform; keep it otherwise.
+                const int k1 = (t + 1) * BK;
+                const bool fresh = (k1 % uPC.group) == 0;
+                for (int i = 0; i < B_V; ++i) {
+                    const uint z = rb[i].z;
+                    rb[i] = kq_load8(k1 + b_k[i], b_n[i], fresh);
+                    if (!fresh) rb[i].z = z;
+                }
+            } else
+#endif
             for (int i = 0; i < B_V; ++i) {
                 rb[i] = load_b(b_idx[i] + (t + 1) * bstep, (t + 1) * BK + b_k[i],
                                b_n[i]);
@@ -725,12 +805,12 @@ void main() {
             FRB b0; FRB b1; FRB b2; FRB b3;
             coopMatLoad(a0, shA, (a_base + 0 * 8 * LDA + kk) / 8, LDA / 8,
                         gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, shA, (a_base + 1 * 8 * LDA + kk) / 8, LDA / 8,
-                        gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a2, shA, (a_base + 2 * 8 * LDA + kk) / 8, LDA / 8,
-                        gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a3, shA, (a_base + 3 * 8 * LDA + kk) / 8, LDA / 8,
-                        gl_CooperativeMatrixLayoutRowMajor);
+            IF_WM2(coopMatLoad(a1, shA, (a_base + 1 * 8 * LDA + kk) / 8, LDA / 8,
+                        gl_CooperativeMatrixLayoutRowMajor));
+            IF_WM4(coopMatLoad(a2, shA, (a_base + 2 * 8 * LDA + kk) / 8, LDA / 8,
+                        gl_CooperativeMatrixLayoutRowMajor));
+            IF_WM4(coopMatLoad(a3, shA, (a_base + 3 * 8 * LDA + kk) / 8, LDA / 8,
+                        gl_CooperativeMatrixLayoutRowMajor));
             if (tb) {
                 coopMatLoad(b0, shB, ((b_base + 0) * LDBT + kk) / 8, LDBT / 8,
                             gl_CooperativeMatrixLayoutColumnMajor);
@@ -755,9 +835,9 @@ void main() {
                    c##i##2 = coopMatMulAdd(a##i, b2, c##i##2); \
                    c##i##3 = coopMatMulAdd(a##i, b3, c##i##3);
             MMA_ROW(0)
-            MMA_ROW(1)
-            MMA_ROW(2)
-            MMA_ROW(3)
+            IF_WM2(MMA_ROW(1))
+            IF_WM4(MMA_ROW(2))
+            IF_WM4(MMA_ROW(3))
         }
     }
 
@@ -885,7 +965,7 @@ void main() {
     subgroupBarrier();
 #endif
     ST_ROW(0)
-    ST_ROW(1)
-    ST_ROW(2)
-    ST_ROW(3)
+    IF_WM2(ST_ROW(1))
+    IF_WM4(ST_ROW(2))
+    IF_WM4(ST_ROW(3))
 }

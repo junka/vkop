@@ -92,7 +92,20 @@ void gemv() {
     const bool live = row < H;
 
     float acc = 0.0;
-    if (live) {
+    if (live && uP.w_fmt >= MOE_FMT_KQ) {
+        // kq: the lanes stride over all (slot, block) pairs of the row at
+        // once. Per slot, I / 32 blocks spread unevenly over 32 lanes
+        // (Qwen1.5-MoE: I = 1408 -> 44 blocks = two rounds with 12 of 32 lanes
+        // busy in the second); flattened, top_k * 44 = 176 -> 5.5 rounds.
+        const uint nb = I >> 5;
+        for (uint j = lane; j < K * nb; j += LANES) {
+            const uint s = j / nb;
+            const uint ts = t * K + s;
+            const uint e = moe_expert_of(ts);
+            acc += float(uRW.data[ts]) *
+                   moe_kq_block(ts * I, e * H + row, I, j - s * nb);
+        }
+    } else if (live) {
         for (uint s = 0u; s < K; ++s) {
             const uint ts = t * K + s;
             const uint e = moe_expert_of(ts);

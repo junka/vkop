@@ -937,6 +937,10 @@ vkop_shader_variant(buffer_matmul_coop8_bf16 buffer/matmul_coop8 -DACT_BF16)
 vkop_shader_variant(buffer_matmul_coop8_moe buffer/matmul_coop8 -DMOE_GROUPED)
 # ...with 32-row tiles (one subgroup row): less padding when experts get few rows.
 vkop_shader_variant(buffer_matmul_coop8_moe32 buffer/matmul_coop8 -DMOE_GROUPED -DSG_M=1)
+# ...and 16- / 8-row tiles (WM 2 / 1 accumulator rows) for short prefills,
+# where most experts get only a few rows (ops/MoeFFN.hpp choose_coop8_rows).
+vkop_shader_variant(buffer_matmul_coop8_moe16 buffer/matmul_coop8 -DMOE_GROUPED -DSG_M=1 -DWM=2 -DBK=32)
+vkop_shader_variant(buffer_matmul_coop8_moe8 buffer/matmul_coop8 -DMOE_GROUPED -DSG_M=1 -DWM=1 -DBK=32)
 # bf16-activation build of the Apple coopmat flash attention (range-scaled
 # fp16 staging; see attention_flash_coop8.comp ACT_BF16).
 vkop_shader_variant(buffer_attention_flash_coop8_bf16 buffer/attention_flash_coop8 -DACT_BF16)

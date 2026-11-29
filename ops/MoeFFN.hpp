@@ -64,12 +64,33 @@ constexpr int kBand = 8;
 // SIMT grouped tile (MOE_TM x MOE_TN in moe_common.comp).
 constexpr int kSimtRows = 32;
 constexpr int kSimtCols = 32;
-// coop8 grouped tile (BM x BN in matmul_coop8.comp) and its K step. Two row
-// heights: buffer_matmul_coop8_moe (64) and ..._moe32 (-DSG_M=1, 32).
+// coop8 grouped tile (BM x BN in matmul_coop8.comp) and its K step. Four row
+// heights: buffer_matmul_coop8_moe (64), ..._moe32 (-DSG_M=1, 32), ..._moe16
+// (-DSG_M=1 -DWM=2, 16) and ..._moe8 (-DSG_M=1 -DWM=1, 8).
 constexpr int kCoop8Rows = 64;
 constexpr int kCoop8RowsSmall = 32;
+constexpr int kCoop8Heights[4] = {64, 32, 16, 8};
+inline int coop8_slot(int tile_rows) {
+    for (int i = 0; i < 4; ++i)
+        if (kCoop8Heights[i] == tile_rows) return i;
+    return 0;
+}
+inline const char *coop8_key(int tile_rows) {
+    switch (tile_rows) {
+    case 32: return "buffer_matmul_coop8_moe32";
+    case 16: return "buffer_matmul_coop8_moe16";
+    case 8: return "buffer_matmul_coop8_moe8";
+    default: return "buffer_matmul_coop8_moe";
+    }
+}
 constexpr int kCoop8Cols = 64;
 constexpr int kCoop8K = 16;
+// K step of the 16- and 8-row builds (-DBK=32): a short tile's MMA is too
+// small to hide a 16-deep step's global-load round trip (8-row tiles, real
+// Qwen1.5-MoE T=44 prefill, MoeGateUp: BK 16 -> 32 = 2.04 -> 1.05 ms/layer
+// int8, 1.36 -> 1.14 kq4; BK 64 no better). The 32- and 64-row builds stay
+// at 16 (MMA-bound; 32 measured slightly slower there).
+constexpr int kCoop8KShort = 32;
 constexpr int kMaxExperts = 256;
 
 // Below this many tokens the GEMV path wins: each (token, slot) then reads
@@ -86,26 +107,35 @@ inline bool coop8_allowed() {
     return e == nullptr || std::atoi(e) != 0;
 }
 
-// Default tile height: 32. 32-row tiles halve the padding when experts get
-// few rows but read every weight tile twice as often; on an idle M5 Max
-// (Qwen1.5-MoE shapes: 60 experts, top-4, H 2048, I 1408; MoeGateUp +
-// MoeDown, min of 3) the padding dominates at every length measured:
+// Tile height by the mean rows per expert. A route tile never straddles two
+// experts, so an expert with r rows runs ceil(r / tr) tiles of tr rows and
+// the MMA work is ~ experts * tr while r < tr: short prefills spend almost
+// all of it on padding rows, and the shorter tiles (16 / 8 rows, BK 32)
+// cut that. Taller tiles read each expert's weights fewer times once r
+// grows. Earlier idle sweep, 32 vs 64 rows (60 experts, top-4, H 2048,
+// I 1408; MoeGateUp + MoeDown, min of 3):
 //   tokens   64     128    256    512    1024   2048
 //   32/64    0.56   0.56   0.59   0.75   0.84   0.88   (fp16 pools)
 //            0.52   0.51   0.56   0.74   0.82   0.88   (int8 pools)
-// The ratio climbs with tokens, so far past 2048 (or with few experts, i.e.
-// many rows per expert) 64 may win again; not measured, so no crossover rule.
+// Qwen1.5-MoE-A2.7B-Chat, warm second-turn prefill wall ms, tile 32/16/8:
+//   new tokens (rows/expert)  44 (2.9)       84 (5.6)       224 (15)       524 (35)
+//   int8 pools                118/95/89      125/103/98     167/153/161    298/296/331
+//   kq4 pools (GPTQ)          130/103/98-112 136/113/106    161/149/160    244/255/300
+// so 8 rows up to a mean of 8 per expert, 16 up to 24, then 32 (64 never
+// won).
 inline int choose_coop8_rows(int rows, int experts) {
-    (void)rows;
-    (void)experts;
+    const int per = rows / std::max(1, experts);
+    if (per <= 8) return 8;
+    if (per <= 24) return 16;
     return kCoop8RowsSmall;
 }
 
 // coop8 tile height for `rows` (token, slot) rows over `experts` experts.
-// VKOP_MOE_COOP8_ROWS=32|64 forces one (measurement, tests).
+// VKOP_MOE_COOP8_ROWS=8|16|32|64 forces one (measurement, tests).
 inline int coop8_rows(int rows, int experts) {
     if (const char *e = std::getenv("VKOP_MOE_COOP8_ROWS")) {
-        return std::atoi(e) == kCoop8RowsSmall ? kCoop8RowsSmall : kCoop8Rows;
+        const int v = std::atoi(e);
+        return v == 8 || v == 16 || v == 32 ? v : kCoop8Rows;
     }
     return choose_coop8_rows(rows, experts);
 }
@@ -268,22 +298,28 @@ class MoeBuffer : public BufferFactory {
     }
 
     // The coop8 grouped GEMM takes fp16 activations, transB pools with
-    // K % 16 == 0 and N % 64 == 0, on Apple only. Returns its tile height
-    // (64 or 32), or 0 when it cannot run.
+    // K % 16 == 0 (32 for the 16- and 8-row tiles) and N % 64 == 0, on
+    // Apple only. Returns its tile height (64, 32, 16 or 8), or 0 when it
+    // cannot run.
     int coop8_usable(const std::type_info &act, int n, int k, int rows,
                      int experts) {
         if (act != typeid(uint16_t) || n % moe_detail::kCoop8Cols != 0 ||
             k % moe_detail::kCoop8K != 0 || !moe_detail::coop8_allowed()) {
             return 0;
         }
-        int tr = moe_detail::coop8_rows(rows, experts);
-        if (coop8_pipeline(tr) == nullptr) {
-            // An artifact converted before the 32-row key existed: the
-            // 64-row one still runs.
-            tr = moe_detail::kCoop8Rows;
-            if (coop8_pipeline(tr) == nullptr) return 0;
+        int want = moe_detail::coop8_rows(rows, experts);
+        // The short tiles step K by 32 (kCoop8KShort).
+        if (want < moe_detail::kCoop8RowsSmall &&
+            k % moe_detail::kCoop8KShort != 0) {
+            want = moe_detail::kCoop8RowsSmall;
         }
-        return tr;
+        if (coop8_pipeline(want) != nullptr) return want;
+        // An artifact converted before the shorter keys existed: the next
+        // taller tile that it carries.
+        for (int tr : moe_detail::kCoop8Heights) {
+            if (tr > want && coop8_pipeline(tr) != nullptr) return tr;
+        }
+        return 0;
     }
 
     // One grouped GEMM over the route table: out[rid] = A[rid / a_div] .
@@ -298,7 +334,7 @@ class MoeBuffer : public BufferFactory {
                    const std::shared_ptr<VulkanBuffer> &route, int rows,
                    int n, int k, int a_div, int tiles,
                    const moe_detail::PoolFmt &fmt, int wide, int tile_rows) {
-        Coop8 &c = c8_[tile_rows == moe_detail::kCoop8Rows ? 0 : 1];
+        Coop8 &c = c8_[moe_detail::coop8_slot(tile_rows)];
         matmul::GpuMatMulParam p{};
         p.M = rows;
         p.N = n;
@@ -347,7 +383,7 @@ class MoeBuffer : public BufferFactory {
     };
 
     VulkanPipeline *coop8_pipeline(int tile_rows) {
-        Coop8 &c = c8_[tile_rows == moe_detail::kCoop8Rows ? 0 : 1];
+        Coop8 &c = c8_[moe_detail::coop8_slot(tile_rows)];
         if (c.state != 0) return c.state > 0 ? c.pipe.get() : nullptr;
         c.state = -1;
         if (!core::device_supports_apple_coop8(m_dev_->device_traits())) {
@@ -355,9 +391,7 @@ class MoeBuffer : public BufferFactory {
         }
         std::pair<const uint32_t *, uint32_t> spv;
         try {
-            spv = resolve_spv(tile_rows == moe_detail::kCoop8Rows
-                                  ? "buffer_matmul_coop8_moe"
-                                  : "buffer_matmul_coop8_moe32");
+            spv = resolve_spv(moe_detail::coop8_key(tile_rows));
         } catch (const std::exception &) {
             return nullptr; // an artifact converted before the key existed
         }
@@ -380,7 +414,7 @@ class MoeBuffer : public BufferFactory {
         return c.pipe.get();
     }
 
-    Coop8 c8_[2]; // [0]: 64-row tiles, [1]: 32-row tiles
+    Coop8 c8_[4]; // by moe_detail::coop8_slot: 64-, 32-, 16-, 8-row tiles
 };
 
 class MoeGateUpBuffer : public MoeBuffer {

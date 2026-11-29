@@ -144,9 +144,13 @@ _SECONDARY: Dict[tuple, List[str]] = {
     # so listing them under the wrong backend just ships dead bytes.
     # MoE prefill on Apple: the coop8 GEMM's grouped build (MoeFFN.hpp).
     ("MoeGateUp", "buffer"): ["buffer_matmul_coop8_moe",
-                              "buffer_matmul_coop8_moe32"],
+                              "buffer_matmul_coop8_moe32",
+                              "buffer_matmul_coop8_moe16",
+                              "buffer_matmul_coop8_moe8"],
     ("MoeDown", "buffer"): ["buffer_matmul_coop8_moe",
-                            "buffer_matmul_coop8_moe32"],
+                            "buffer_matmul_coop8_moe32",
+                            "buffer_matmul_coop8_moe16",
+                            "buffer_matmul_coop8_moe8"],
     ("MatMul", "buffer"): [
         # MatMul hadamard=256 (tag_hadamard_matmul): the fast transform that
         # replaces a GEMM against the normalized regular Hadamard of order 256.

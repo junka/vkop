@@ -230,11 +230,15 @@ const std::vector<MoeShape> kShapes = {
     // K = I % 16), so the Apple grouped GEMM runs on these:
     {40, 4, 9, 128, 64},   // 160 rows: partial 64-row tiles per expert
     {130, 2, 5, 64, 96},   // H = one 64-column tile; I = 96 (3 x 32 pairs)
+    {24, 2, 3, 48, 64},    // gate_up K = H = 48: coop8-eligible (% 16) but
+                           // not for the 16- / 8-row tiles' 32-deep K step,
+                           // which must fall back to the 32-row build
 };
 
 // Every execution path for every shape: the decode GEMV (forced by a
 // threshold no shape reaches), the SIMT grouped GEMM (threshold 1,
-// VKOP_MOE_COOP8=0) and the coop8 grouped GEMM with 64- and 32-row tiles
+// VKOP_MOE_COOP8=0) and the coop8 grouped GEMM with 64-, 32-, 16- and 8-row
+// tiles
 // (threshold 1; taken on Apple for the eligible shapes, else the same SIMT
 // kernel), so none is only exercised by the shapes that happen to cross the
 // defaults.
@@ -246,7 +250,9 @@ struct Path {
 const Path kPaths[] = {{"100000", "1", "64"},
                        {"1", "0", "64"},
                        {"1", "1", "64"},
-                       {"1", "1", "32"}};
+                       {"1", "1", "32"},
+                       {"1", "1", "16"},
+                       {"1", "1", "8"}};
 
 class MoeFfnTest : public ::testing::Test {
   protected:

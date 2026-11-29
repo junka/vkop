@@ -104,27 +104,30 @@ float kq_block_dot(uint wb, vec4 av[8]) {
     return d;
 }
 
+// One 32-k block kb of kq pool row `row` (C inputs) against the activations
+// from xb, dequantized. The zero term rides on the block's activation sum:
+// sum a s (q - z) = s (sum a q - z sum a).
+float moe_kq_block(uint xb, uint row, uint C, uint kb) {
+    const uint nb = C >> 5;
+    const uint ngr = C / uint(uP.group);
+    vec4 av[8];
+    moe_act_block(xb + kb * 32u, av);
+    const vec4 a4 = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] +
+                    av[7];
+    const float asum = a4.x + a4.y + a4.z + a4.w;
+    const float d = kq_block_dot((row * nb + kb) * uint(uP.w_fmt), av);
+    const vec2 sz = unpackHalf2x16(floatBitsToUint(
+        uScale.data[row * ngr + kb / (uint(uP.group) >> 5)]));
+    return sz.x * (d * 255.0 - sz.y * asum);
+}
+
 // Mode 0's row dot product for a kq pool, dequantized: lane l takes the
 // row's 32-k blocks l, l + LANES, ..., so a warp reads LANES consecutive
-// blocks of one row (coalesced). The zero term rides on the block's
-// activation sum: sum a s (q - z) = s (sum a q - z sum a).
+// blocks of one row (coalesced).
 float moe_kq_dot(uint xb, uint row, uint C, uint lane) {
     const uint nb = C >> 5;
-    const uint bits = uint(uP.w_fmt);
-    const uint ngr = C / uint(uP.group);
-    const uint gpb = uint(uP.group) >> 5;
     float s = 0.0;
-    for (uint kb = lane; kb < nb; kb += LANES) {
-        vec4 av[8];
-        moe_act_block(xb + kb * 32u, av);
-        const vec4 a4 = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] +
-                        av[7];
-        const float asum = a4.x + a4.y + a4.z + a4.w;
-        const float d = kq_block_dot((row * nb + kb) * bits, av);
-        const vec2 sz = unpackHalf2x16(
-            floatBitsToUint(uScale.data[row * ngr + kb / gpb]));
-        s += sz.x * (d * 255.0 - sz.y * asum);
-    }
+    for (uint kb = lane; kb < nb; kb += LANES) s += moe_kq_block(xb, row, C, kb);
     return s;
 }
 
