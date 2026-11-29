@@ -5,6 +5,11 @@
 // the interleaved [K, 2*N_up] weight, so every 8 halves of a row are four gate
 // columns then the same four up columns. One lane turns one such octet into
 // four silu(g) * u halves of the [rows, N_up] output.
+//
+// A col_bias MatMul (inputs [A, B, bias, scale]) always lands here: flags bit
+// 0 adds the fp32 column bias to the product first (rounded like a separate
+// Add would), and bit 1 means there is no SwiGLU -- one lane then copies four
+// columns of the [rows, n_up] product plus their bias.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -14,6 +19,12 @@ layout(set = 0, binding = 0) writeonly buffer Out {
 layout(set = 0, binding = 1) readonly buffer In {
     uvec4 data[];
 } uInput;
+layout(set = 0, binding = 1) readonly buffer In2 {
+    uvec2 data[];
+} uInput2;
+layout(set = 0, binding = 2) readonly buffer Bias {
+    float data[];
+} uBias;
 
 layout(push_constant) uniform PC {
     int rows;
@@ -21,24 +32,43 @@ layout(push_constant) uniform PC {
     // 1 = the product and the output are bf16 (a bf16 ACTIVATION MatMul: the
     // routes ahead of this pass wrote bf16 words), 0 = fp16.
     int bf16;
-    int pad1;
+    int flags;
 } uPC;
 
 #include "../common/bf16.comp"
 
+vec4 unpack4(uvec2 w) {
+    if (uPC.bf16 != 0) return vec4(unpackBF16x2(w.x), unpackBF16x2(w.y));
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+uvec2 pack4(vec4 h) {
+    if (uPC.bf16 != 0) return uvec2(packBF16x2(h.xy), packBF16x2(h.zw));
+    return uvec2(packHalf2x16(h.xy), packHalf2x16(h.zw));
+}
+vec4 bias4(int c) {
+    return vec4(uBias.data[c], uBias.data[c + 1], uBias.data[c + 2],
+                uBias.data[c + 3]);
+}
+
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
-    if (gid >= uPC.rows * (uPC.n_up >> 2)) return;
-    uvec4 w = uInput.data[gid];
-    if (uPC.bf16 != 0) {
-        vec4 g = vec4(unpackBF16x2(w.x), unpackBF16x2(w.y));
-        vec4 u = vec4(unpackBF16x2(w.z), unpackBF16x2(w.w));
-        vec4 h = g / (1.0 + exp(-g)) * u;
-        uOutput.data[gid] = uvec2(packBF16x2(h.xy), packBF16x2(h.zw));
+    int per_row = uPC.n_up >> 2;
+    if (gid >= uPC.rows * per_row) return;
+    int o = gid - (gid / per_row) * per_row;
+    if ((uPC.flags & 2) != 0) {
+        vec4 v = unpack4(uInput2.data[gid]);
+        if ((uPC.flags & 1) != 0) v += bias4(o * 4);
+        uOutput.data[gid] = pack4(v);
         return;
     }
-    vec4 g = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
-    vec4 u = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+    uvec4 w = uInput.data[gid];
+    vec4 g = unpack4(w.xy);
+    vec4 u = unpack4(w.zw);
+    if ((uPC.flags & 1) != 0) {
+        // the product + bias rounded to the activation type, as an Add would
+        g = unpack4(pack4(g + bias4(o * 8)));
+        u = unpack4(pack4(u + bias4(o * 8 + 4)));
+    }
     vec4 h = g / (1.0 + exp(-g)) * u;
-    uOutput.data[gid] = uvec2(packHalf2x16(h.xy), packHalf2x16(h.zw));
+    uOutput.data[gid] = pack4(h);
 }

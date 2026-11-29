@@ -679,6 +679,15 @@ class MatMulBuffer : public BufferFactory {
         if (attributes.find("attn_softmax") != attributes.end()) {
             attn_softmax_ = std::stol(attributes.at("attn_softmax")) != 0;
         }
+        // Per-output-column bias of a quantized weight (the converter's
+        // MatMul -> Add(bias[N]) fold): inputs are [A, B, bias, scale], the
+        // Gemm convention, so the scale sits at index 3. Added to the scaled
+        // product before a SwiGLU epilogue. Not the attention epi_bias above.
+        auto cb = attributes.find("col_bias");
+        if (cb != attributes.end() && !cb->second.empty()) {
+            auto list = parse_attr_list<int>(cb->second);
+            col_bias_ = !list.empty() ? list[0] != 0 : std::stol(cb->second) != 0;
+        }
         auto da = attributes.find("down_act");
         if (da != attributes.end() && !da->second.empty()) {
             // The converter writes this attribute as a bare integer rather
@@ -918,8 +927,16 @@ class MatMulBuffer : public BufferFactory {
         // plain quantized gate below (exactly [A, B, scale]) stays strict; the
         // table's LENGTH is checked in the fold block, where n / n_up are known.
         const bool down_act_byte = down_act_ && weight_byte && inputs.size() == 5;
+        if (col_bias_ && (!(weight_byte || weight_int4) || down_act_ ||
+                          inputs.size() != 4 || epi_bias_)) {
+            throw std::runtime_error(
+                "vkop: MatMul col_bias needs an int8/fp8/int4 weight as "
+                "[A, B, bias, scale], got " +
+                std::to_string(inputs.size()) + " inputs");
+        }
         if (weight_byte || weight_4bit) {
-            const size_t want = weight_nvfp4 ? 4 : 3;
+            const size_t want = (weight_nvfp4 ? 4 : 3) + (col_bias_ ? 1 : 0);
+            const size_t sidx = col_bias_ ? 3 : 2;
             if (down_act_byte) {
                 if (inputs[4]->elem_kind() != core::ElemKind::kFloat32) {
                     throw std::runtime_error(
@@ -963,14 +980,20 @@ class MatMulBuffer : public BufferFactory {
                         " bytes, not the single fp32 the format defines");
                 }
                 global_index = 3;
-            } else if (inputs[2]->elem_kind() != core::ElemKind::kFloat32) {
+            } else if (inputs[sidx]->elem_kind() != core::ElemKind::kFloat32) {
                 throw std::runtime_error(
                     std::string("vkop: MatMul ") + weight_label +
                     " dequant scale must be float32, got " +
-                    core::elem_name(inputs[2]->elem_kind()));
+                    core::elem_name(inputs[sidx]->elem_kind()));
             }
             if (!down_act_byte) {
-                scale_index = 2;
+                scale_index = sidx;
+            }
+            if (col_bias_ &&
+                inputs[2]->elem_kind() != core::ElemKind::kFloat32) {
+                throw std::runtime_error(
+                    std::string("vkop: MatMul col_bias must be float32, got ") +
+                    core::elem_name(inputs[2]->elem_kind()));
             }
         }
         auto shape_a = inputs[a_index]->getShape();
@@ -1128,9 +1151,10 @@ class MatMulBuffer : public BufferFactory {
              (act_bf16 &&
               inputs[1]->elem_kind() == core::ElemKind::kBFloat16)) &&
             inputs.size() == 2;
+        const size_t nbias = col_bias_ ? 1u : 0u;
         const bool swiglu_4bit =
-            weight_4bit && inputs.size() == (weight_nvfp4 ? 4u : 3u);
-        const bool swiglu_int8 = weight_int8 && inputs.size() == 3u;
+            weight_4bit && inputs.size() == (weight_nvfp4 ? 4u : 3u) + nbias;
+        const bool swiglu_int8 = weight_int8 && inputs.size() == 3u + nbias;
         // transB: a float [2*N_up, K] B whose ROWS interleave four at a time
         // (the converter's fold of an --hf-checkpoint [out, in] pair) -- the
         // same output columns, so every epilogue below applies unchanged; the
@@ -1307,8 +1331,8 @@ class MatMulBuffer : public BufferFactory {
         // Vulkan submits through the runtime's foreign_queue_hook (graph mode
         // only). Prefill-sized M only; VKOP_METAL4=0 turns it off and
         // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
-        if (try_metal4(inputs, outputs, weight_int4, scale_index, rank_b, rep,
-                       batch, m, n, k, group_size)) {
+        if (try_metal4(inputs, outputs, weight_int4, weight_int8, scale_index,
+                       rank_b, rep, batch, m, n, k, group_size)) {
             return;
         }
 
@@ -1925,7 +1949,32 @@ class MatMulBuffer : public BufferFactory {
         swiglu_pack_ = false;
         swiglu_coop8_ = false;
         swiglu_in_pack_ = false;
-        if (swiglu_) {
+        swiglu_bias_ = nullptr;
+        if (col_bias_) {
+            // No Vulkan kernel adds a column bias: every route writes the
+            // plain (scaled) [rows, N] product to the scratch and the pack
+            // pass adds the bias (then silu(g) * u under swiglu).
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(batch) * m *
+                                       n * sizeof(uint16_t);
+            if (!swiglu_scratch_ || swiglu_scratch_bytes_ < bytes) {
+                swiglu_scratch_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, bytes, STORAGE,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                swiglu_scratch_bytes_ = bytes;
+            }
+            if ((n % 8) != 0) {
+                throw std::runtime_error(
+                    "vkop: MatMul col_bias needs N % 8 == 0, got " +
+                    std::to_string(n));
+            }
+            swiglu_out_ = objs_[0];
+            objs_[0] = swiglu_scratch_;
+            swiglu_pack_ = true;
+            swiglu_rows_ = batch * m;
+            swiglu_nup_ = swiglu_ ? n / 2 : n;
+            swiglu_bias_ = core::as_tensor<float>(inputs[2])->as_storage_buffer(
+                m_dev_, nullptr);
+        } else if (swiglu_) {
             // The 4-bit WIDE GEMV stores through ks_store_wide -- the same
             // epilogue the fp16 WIDE route uses -- so it takes uPC.wide == 2
             // exactly like kKsplitWide. Without it here the 4-bit route would
@@ -4106,32 +4155,48 @@ class MatMulBuffer : public BufferFactory {
 
     bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
                     const std::vector<std::shared_ptr<core::ITensor>> &outputs,
-                    bool weight_int4, size_t scale_index, int rank_b, int rep,
-                    int batch, int m, int n, int k, int group_size) {
+                    bool weight_int4, bool weight_int8, size_t scale_index,
+                    int rank_b, int rep, int batch, int m, int n, int k,
+                    int group_size) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_METAL4_MIN_ROWS");
             return e ? std::atoi(e) : 256;
         }();
         const int rows = batch * m;
-        if (!VulkanCommandBuffer::foreign_queue_hook || !weight_int4 ||
-            fp16_ != 2 || transB_ || rank_b != 2 || rep != 1 || epi_bias_ ||
-            down_act_ || attn_softmax_ || scale_index != 2 ||
-            inputs.size() != 3 || rows < min_rows ||
+        const size_t want_scale = col_bias_ ? 3u : 2u;
+        if (!VulkanCommandBuffer::foreign_queue_hook ||
+            !(weight_int4 || weight_int8) || fp16_ != 2 || transB_ ||
+            rank_b != 2 || rep != 1 || epi_bias_ || down_act_ ||
+            attn_softmax_ || scale_index != want_scale ||
+            inputs.size() != want_scale + 1 || rows < min_rows ||
             outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
-            !metal4::gemm_w4_eligible(rows, n, k, group_size) ||
+            (weight_int4 && !metal4::gemm_w4_eligible(rows, n, k, group_size)) ||
+            (weight_int8 && !metal4::gemm_w8_eligible(rows, n, k)) ||
             !metal4::supported(m_dev_.get())) {
             return false;
         }
-        // objs_[0..2] = output, A, B (bound above); the scale is the fourth.
-        dispatch_by_dtype(inputs[2]->dtype(), [&](auto dummy) {
+        // objs_[0..2] = output, A, B (bound above); then the scale (and the
+        // column bias).
+        dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
             using T = decltype(dummy);
-            bind_ssbo<T>(inputs[2], /*is_output=*/false);
+            bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
         });
+        std::shared_ptr<VulkanBuffer> bias_buf;
+        if (col_bias_) {
+            dispatch_by_dtype(inputs[2]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                bind_ssbo<T>(inputs[2], /*is_output=*/false);
+            });
+            bias_buf = std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
+            if (!bias_buf) return false;
+        }
         metal4::GemmW4 g;
         g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
         g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
         g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
-        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
+        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
+        g.bias = bias_buf;
+        g.w8 = weight_int8;
         if (!g.a || !g.b || !g.c || !g.s) return false;
         g.M = rows;
         g.N = n;
@@ -4157,6 +4222,7 @@ class MatMulBuffer : public BufferFactory {
             swiglu_pack_pipe_ = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(),
                 std::vector<VkDescriptorType>{DESCRIPTOR_TYPE_STORAGE,
+                                              DESCRIPTOR_TYPE_STORAGE,
                                               DESCRIPTOR_TYPE_STORAGE},
                 sizeof(SwigluPackPC), spv.first,
                 static_cast<int>(spv.second), false, 0, nullptr);
@@ -4166,10 +4232,14 @@ class MatMulBuffer : public BufferFactory {
         }
         swiglu_scratch_->shaderWriteBarrier(m_cmd_->get());
         VkDescriptorSet ds = swiglu_pack_ds_[m_id_];
-        std::vector<VkWriteDescriptorSet> w(2);
-        const std::shared_ptr<VulkanResource> res[2] = {swiglu_out_,
-                                                         swiglu_scratch_};
-        for (int i = 0; i < 2; ++i) {
+        std::vector<VkWriteDescriptorSet> w(3);
+        // binding 2: the column bias, or the scratch again (unread).
+        const std::shared_ptr<VulkanResource> res[3] = {
+            swiglu_out_, swiglu_scratch_,
+            swiglu_bias_ ? std::static_pointer_cast<VulkanResource>(swiglu_bias_)
+                         : std::static_pointer_cast<VulkanResource>(
+                               swiglu_scratch_)};
+        for (int i = 0; i < 3; ++i) {
             w[i] = {};
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = ds;
@@ -4183,7 +4253,9 @@ class MatMulBuffer : public BufferFactory {
         m_cmd_->bind(*swiglu_pack_pipe_, ds);
         // pad0 is the shader's bf16 flag: a bf16 activation's product (and
         // so the folded output) is bf16.
-        swiglu_pc_ = {swiglu_rows_, swiglu_nup_, fp16_ == 2 ? 1 : 0, 0};
+        // pad1: bit 0 = add the column bias, bit 1 = no SwiGLU (bias only).
+        swiglu_pc_ = {swiglu_rows_, swiglu_nup_, fp16_ == 2 ? 1 : 0,
+                      (swiglu_bias_ ? 1 : 0) | (swiglu_ ? 0 : 2)};
         m_cmd_->push_constants(*swiglu_pack_pipe_, sizeof(SwigluPackPC),
                                &swiglu_pc_);
         const int groups = swiglu_rows_ * (swiglu_nup_ / 4);
@@ -4324,6 +4396,7 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> coop8_pipeline_;
     // SwiGLU gate/up fold state (see the swiglu attribute and execute()).
     bool swiglu_ = false;
+    bool col_bias_ = false;
     bool swiglu_pack_ = false;
     bool swiglu_coop8_ = false;
     // The generic coopmat route applies silu(g)*u inside its own fp32->half2
@@ -4333,6 +4406,8 @@ class MatMulBuffer : public BufferFactory {
     int swiglu_rows_ = 0;
     int swiglu_nup_ = 0;
     std::shared_ptr<VulkanBuffer> swiglu_scratch_;
+    // col_bias: the fp32 [N] bias the pack pass adds (null: none).
+    std::shared_ptr<VulkanBuffer> swiglu_bias_;
     VkDeviceSize swiglu_scratch_bytes_ = 0;
     std::shared_ptr<VulkanResource> swiglu_out_;
     std::unique_ptr<VulkanPipeline> swiglu_pack_pipe_;

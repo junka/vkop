@@ -1208,7 +1208,7 @@ class AttentionBuffer : public BufferFactory {
             v_comp_count != 0 || kv_heads != heads || kv_len != seq ||
             seq < min_rows ||
             outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
-            !metal4::attention_eligible(batch * heads, seq, head_dim) ||
+            !metal4::attention_eligible(m_dev_.get(), batch * heads, seq, head_dim) ||
             !metal4::attention_supported(m_dev_.get())) {
             return false;
         }

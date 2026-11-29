@@ -36,11 +36,17 @@ using namespace mpp::tensor_ops;
 
 struct P { int M, N, K, group; };
 
+// W8 = 0: b is plain signed int4 [K, N] (eight nibbles per uint), s fp32
+//         [K / group, N], applied while B is staged.
+// W8 = 1: b is signed int8 [K, N] (row-major bytes), s fp32 [N], applied to
+//         the accumulator in the epilogue (int8 codes are exact in bf16).
+// BIAS:   bias fp32 [N] added after the scale (before SwiGLU).
 kernel void gemm_w4(device const bfloat *a [[buffer(0)]],
                     device const uint *b [[buffer(1)]],
                     device const float *s [[buffer(2)]],
                     device bfloat *c [[buffer(3)]],
                     constant P &p [[buffer(4)]],
+                    device const float *bias [[buffer(5)]],
                     uint2 tg [[threadgroup_position_in_grid]],
                     uint lid [[thread_index_in_threadgroup]]) {
     const int M = p.M, N = p.N, K = p.K;
@@ -62,9 +68,26 @@ kernel void gemm_w4(device const bfloat *a [[buffer(0)]],
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
+#if W8
+    device const uint2 *b8 = (device const uint2 *)b;
+    const int wpr = N >> 3;  // uint2 words (eight codes) per B row
+#else
     const int wpr = N >> 3;  // uints per B row
+#endif
     for (int k0 = 0; k0 < K; k0 += KC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if W8
+        for (int e = int(lid); e < KC * (TN / 8); e += 128) {
+            const int r = e / (TN / 8), cw = e - r * (TN / 8);
+            const uint2 w = b8[(k0 + r) * wpr + (col0 >> 3) + cw];
+            threadgroup bfloat *dst = sb + r * TN + cw * 8;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dst[j] = bfloat(float(int(w.x << (24 - 8 * j)) >> 24));
+                dst[4 + j] = bfloat(float(int(w.y << (24 - 8 * j)) >> 24));
+            }
+        }
+#else
         const int g = k0 / p.group;  // KC divides group: one scale row
         for (int e = int(lid); e < KC * (TN / 8); e += 128) {
             const int r = e / (TN / 8), cw = e - r * (TN / 8);
@@ -77,6 +100,7 @@ kernel void gemm_w4(device const bfloat *a [[buffer(0)]],
                 dst[j] = bfloat(float(q >= 8 ? q - 16 : q) * sp[j]);
             }
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mA = A.slice<KC, dynamic_extent>(k0, row0);
         op.run(mA, tB, acc);
@@ -87,17 +111,29 @@ kernel void gemm_w4(device const bfloat *a [[buffer(0)]],
     acc.store(tC);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int rows = min(TM, M - row0);
+    // The product as the Vulkan routes produce it: scaled, rounded to bf16,
+    // then (BIAS) plus the column bias and rounded again.
+    auto val = [&](threadgroup const float *t, int j, int col) {
+        float v = t[j];
+#if W8
+        v *= s[col];
+#endif
+#if BIAS
+        v = float(bfloat(v)) + bias[col];
+#endif
+        return float(bfloat(v));
+    };
 #if SWIGLU
     // every 8 columns: 4 gate then the same 4 up -> 4 outputs, row N / 2
     const int no = N >> 1;
     for (int e = int(lid); e < rows * (TN / 8); e += 128) {
         const int r = e / (TN / 8), o = e - r * (TN / 8);
         threadgroup const float *t = sc + r * TN + o * 8;
+        const int cb = col0 + o * 8;
         device bfloat *dst = c + size_t(row0 + r) * no + (col0 >> 1) + o * 4;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            // the product is rounded to bf16 first, as the Vulkan routes do
-            const float gt = float(bfloat(t[j])), up = float(bfloat(t[4 + j]));
+            const float gt = val(t, j, cb + j), up = val(t, 4 + j, cb + 4 + j);
             dst[j] = bfloat(gt / (1.0f + exp(-gt)) * up);
         }
     }
@@ -105,9 +141,10 @@ kernel void gemm_w4(device const bfloat *a [[buffer(0)]],
     for (int e = int(lid); e < rows * (TN / 8); e += 128) {
         const int r = e / (TN / 8), o = e - r * (TN / 8);
         threadgroup const float *t = sc + r * TN + o * 8;
-        device bfloat *dst = c + size_t(row0 + r) * N + col0 + o * 8;
+        const int cb = col0 + o * 8;
+        device bfloat *dst = c + size_t(row0 + r) * N + cb;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) dst[j] = bfloat(t[j]);
+        for (int j = 0; j < 8; ++j) dst[j] = bfloat(val(t, j, cb + j));
     }
 #endif
 }
@@ -129,7 +166,6 @@ const char *kAttnSrc = R"(
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-#define D 128
 #define NT (NSG * 32)
 #define TPR (NT / BQ)
 #define SST (BC + 4)
@@ -227,8 +263,10 @@ struct Bridge {
     PFN_vkExportMetalObjectsEXT export_fn = nullptr;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLComputePipelineState> gemm[2] = {nil, nil};  // [swiglu]
-    id<MTLComputePipelineState> attn = nil;             // nil: unavailable
+    // GEMM variants by (w8, swiglu, bias), compiled on first use.
+    id<MTLComputePipelineState> gemm[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    // Attention by head dim (index 0: D = 64, 1: D = 128); nil: unavailable.
+    id<MTLComputePipelineState> attn[2] = {nil, nil};
     std::unique_ptr<VulkanSemaphore> done_sem;           // Metal -> Vulkan
     id<MTLSharedEvent> done_event = nil;
     uint64_t done_val = 0;
@@ -262,6 +300,39 @@ struct Bridge {
     }
 };
 
+id<MTLComputePipelineState> compile(id<MTLDevice> dev, const char *defs, const char *src,
+                                    const char *fn, const char *what) {
+    MTLCompileOptions *opt = [MTLCompileOptions new];
+    if (@available(macOS 26.0, *)) {
+        opt.languageVersion = MTLLanguageVersion4_0;
+    } else {
+        return nil;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithFormat:@"%s%s", defs, src]
+                                           options:opt
+                                             error:&err];
+    id<MTLComputePipelineState> ps = nil;
+    if (lib) ps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(fn)] error:&err];
+    if (!ps)
+        std::fprintf(stderr, "[metal4] %s unavailable (%s): %s\n", what, defs,
+                     err.localizedDescription.UTF8String);
+    return ps;
+}
+
+// variant = w8 * 4 + swiglu * 2 + bias. Caller holds br.mu (or is init).
+id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
+    if (!br.gemm[variant]) {
+        char defs[192];
+        snprintf(defs, sizeof defs,
+                 "#define TM %d\n#define TN %d\n#define KC %d\n#define W8 %d\n#define SWIGLU %d\n"
+                 "#define BIAS %d\n",
+                 kTM, kTN, kKC, (variant >> 2) & 1, (variant >> 1) & 1, variant & 1);
+        br.gemm[variant] = compile(br.dev, defs, kGemmW4Src, "gemm_w4", "tensor-op GEMM");
+    }
+    return br.gemm[variant];
+}
+
 Bridge *bridge_for(VulkanDevice *vdev) {
     static std::mutex mu;
     // Never destroyed: a bridge owns a VkSemaphore, and static destruction
@@ -291,50 +362,21 @@ Bridge *bridge_for(VulkanDevice *vdev) {
         br.export_fn(vk, &oi);
         br.dev = di.mtlDevice;
         if (!br.dev) return slot.get();
-        for (int sw = 0; sw < 2; ++sw) {
-            char defs[160];
-            snprintf(defs, sizeof defs, "#define TM %d\n#define TN %d\n#define KC %d\n#define SWIGLU %d\n",
-                     kTM, kTN, kKC, sw);
-            NSString *src = [NSString stringWithFormat:@"%s%s", defs, kGemmW4Src];
-            MTLCompileOptions *opt = [MTLCompileOptions new];
-            if (@available(macOS 26.0, *)) {
-                opt.languageVersion = MTLLanguageVersion4_0;
-            } else {
-                return slot.get();
-            }
-            NSError *err = nil;
-            id<MTLLibrary> lib = [br.dev newLibraryWithSource:src options:opt error:&err];
-            if (!lib) {
-                std::fprintf(stderr, "[metal4] tensor-op GEMM unavailable: %s\n",
-                             err.localizedDescription.UTF8String);
-                return slot.get();
-            }
-            br.gemm[sw] = [br.dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gemm_w4"]
-                                                                error:&err];
-            if (!br.gemm[sw]) {
-                std::fprintf(stderr, "[metal4] pipeline failed: %s\n",
-                             err.localizedDescription.UTF8String);
-                return slot.get();
-            }
+        if (@available(macOS 26.0, *)) {
+        } else {
+            return slot.get();
         }
+        // Compile the int4 plain variant now: it proves the tensor-op
+        // toolchain works on this OS (the others compile on first use).
+        if (!gemm_pipeline(br, 0)) return slot.get();
         const char *aenv = std::getenv("VKOP_METAL4_ATTN");
         if (!(aenv && aenv[0] == '0')) {
-            char defs[96];
-            snprintf(defs, sizeof defs, "#define BQ %d\n#define BC %d\n#define NSG %d\n", kBQ, kBC,
-                     kANSG);
-            MTLCompileOptions *opt = [MTLCompileOptions new];
-            opt.languageVersion = MTLLanguageVersion4_0;
-            NSError *err = nil;
-            id<MTLLibrary> lib =
-                [br.dev newLibraryWithSource:[NSString stringWithFormat:@"%s%s", defs, kAttnSrc]
-                                     options:opt
-                                       error:&err];
-            if (lib)
-                br.attn = [br.dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"attn"]
-                                                                error:&err];
-            if (!br.attn)  // the GEMM stays usable
-                std::fprintf(stderr, "[metal4] tensor-op attention unavailable: %s\n",
-                             err.localizedDescription.UTF8String);
+            for (int di = 0; di < 2; ++di) {
+                char defs[128];
+                snprintf(defs, sizeof defs, "#define BQ %d\n#define BC %d\n#define NSG %d\n#define D %d\n",
+                         kBQ, kBC, kANSG, di ? 128 : 64);
+                br.attn[di] = compile(br.dev, defs, kAttnSrc, "attn", "tensor-op attention");
+            }
         }
         br.queue = [br.dev newCommandQueue];
         br.done_sem = std::make_unique<VulkanSemaphore>(vk, true, 0);
@@ -358,6 +400,8 @@ bool gemm_w4_eligible(int M, int N, int K, int group) {
            K % group == 0;
 }
 
+bool gemm_w8_eligible(int M, int N, int K) { return M >= 1 && N % kTN == 0 && K % kKC == 0; }
+
 void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
              uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val) {
     Bridge &br = *bridge_for(vdev);
@@ -369,13 +413,22 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
         id<MTLCommandBuffer> cb = [br.queue commandBufferWithUnretainedReferences];
         if (after_sem != VK_NULL_HANDLE) [cb encodeWaitForEvent:br.event(after_sem) value:after_val];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        id<MTLComputePipelineState> ps = br.gemm[g.swiglu ? 1 : 0];
+        id<MTLComputePipelineState> ps =
+            gemm_pipeline(br, (g.w8 ? 4 : 0) | (g.swiglu ? 2 : 0) | (g.bias ? 1 : 0));
+        if (!ps) throw std::runtime_error("metal4: GEMM variant failed to compile");
         [e setComputePipelineState:ps];
         [e setBuffer:ma offset:ao atIndex:0];
         [e setBuffer:mb offset:bo atIndex:1];
         [e setBuffer:ms offset:so atIndex:2];
         [e setBuffer:mc offset:co atIndex:3];
-        const int p[4] = {g.M, g.N, g.K, g.group};
+        if (g.bias) {
+            VkDeviceSize bo2 = 0;
+            id<MTLBuffer> mbias = br.buffer(*g.bias, &bo2);
+            [e setBuffer:mbias offset:bo2 atIndex:5];
+        } else {
+            [e setBuffer:ms offset:so atIndex:5];  // unread
+        }
+        const int p[4] = {g.M, g.N, g.K, g.w8 ? 0 : g.group};
         [e setBytes:p length:sizeof p atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(g.N / kTN, (g.M + kTM - 1) / kTM, 1)
             threadsPerThreadgroup:MTLSizeMake(ps.threadExecutionWidth * 4, 1, 1)];
@@ -390,10 +443,14 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
 bool attention_supported(VulkanDevice *dev) {
     if (!dev) return false;
     Bridge *br = bridge_for(dev);
-    return br->ok && br->attn;
+    return br->ok && (br->attn[0] || br->attn[1]);
 }
 
-bool attention_eligible(int heads, int S, int D) { return heads >= 1 && S >= 1 && D == 128; }
+bool attention_eligible(VulkanDevice *dev, int heads, int S, int D) {
+    if (heads < 1 || S < 1 || (D != 64 && D != 128) || !dev) return false;
+    Bridge *br = bridge_for(dev);
+    return br->ok && br->attn[D == 128 ? 1 : 0];
+}
 
 void attention(VulkanDevice *vdev, const AttnBF16 &a, VkSemaphore after_sem,
                uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val) {
@@ -414,7 +471,7 @@ void attention(VulkanDevice *vdev, const AttnBF16 &a, VkSemaphore after_sem,
             if (h0 == 0 && after_sem != VK_NULL_HANDLE)
                 [cb encodeWaitForEvent:br.event(after_sem) value:after_val];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-            [e setComputePipelineState:br.attn];
+            [e setComputePipelineState:br.attn[a.D == 128 ? 1 : 0]];
             [e setBuffer:mq offset:qo atIndex:0];
             [e setBuffer:mk offset:ko atIndex:1];
             [e setBuffer:mv offset:vo atIndex:2];

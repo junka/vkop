@@ -171,7 +171,17 @@ bool bf16_int8_weight_slot(ops::OpType type,
         return index == 3 && inputs[3] &&
                inputs[3]->elem_kind() == ElemKind::kFloat32;
     }
-    if (inputs.size() != 3 || (w != ElemKind::kInt8 && w != ElemKind::kInt4)) {
+    if (w != ElemKind::kInt8 && w != ElemKind::kInt4) {
+        return false;
+    }
+    // [A, W, bias fp32, scale fp32]: MatMul col_bias=1 (ops/Matmul.hpp), the
+    // bias added in fp32 by the Metal 4 epilogue or the swiglu pack pass.
+    if (inputs.size() == 4) {
+        if (index == 1) return true;
+        return (index == 2 || index == 3) && inputs[index] &&
+               inputs[index]->elem_kind() == ElemKind::kFloat32;
+    }
+    if (inputs.size() != 3) {
         return false;
     }
     if (index == 1) {
