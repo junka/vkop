@@ -247,6 +247,80 @@ inline void fill_mtp_ids(const std::shared_ptr<Runtime> &rt,
     upload_input(cmdpool, rt->GetInput("mtp_ids"));
 }
 
+// Small int32 graph outputs read back with ONE submit + wait. Each
+// Tensor::copyToCPU is its own submit + drain + wait (~0.3 ms on MoltenVK);
+// a speculative step reads two (the verify top-1 and the MTP draft). Call
+// after Run() (which has drained the queue). Returns each tensor's elements in
+// order. Rows the device wrote with padding (TopK with odd k keeps an even
+// row stride) are compacted; a tensor without a buffer takes copyToCPU.
+inline std::vector<std::vector<int>> read_int_outputs(
+    const std::shared_ptr<VulkanCommandPool> &cp,
+    const std::vector<std::shared_ptr<ITensor>> &ts) {
+    std::vector<std::vector<int>> out(ts.size());
+    auto dev = cp->getVulkanDevice();
+    auto stpool = cp->getStagingBufferPool();
+    VulkanCommandBuffer cmd(cp);
+    struct Pend {
+        size_t i;
+        StagingAllocation b;
+        size_t cols, stride;
+    };
+    std::vector<Pend> pend;
+    bool begun = false;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        auto t = as_tensor<int>(ts[i]);
+        const size_t n = t->num_elements();
+        auto res = t->gpu_buffer();
+        std::shared_ptr<VulkanBuffer> buf;
+        size_t off = 0;
+        if (res && res->getResourceType() == ResourceType::VK_BUFFER) {
+            buf = std::dynamic_pointer_cast<VulkanBuffer>(res);
+        } else if (auto v = std::dynamic_pointer_cast<VulkanBufferView>(res)) {
+            buf = v->getBuffer();
+            off = v->getOffset();
+        }
+        const auto shape = t->getShape();
+        const size_t cols =
+            shape.empty() ? 1 : static_cast<size_t>(shape.back());
+        if (!buf || n == 0 || cols == 0 || n % cols != 0) {
+            t->copyToCPU(cp);
+            out[i].resize(t->num_elements());
+            for (size_t k = 0; k < out[i].size(); ++k) out[i][k] = t->at(k);
+            continue;
+        }
+        const size_t stride = cols + static_cast<size_t>(t->get_gpu_row_pad());
+        const size_t bytes = n / cols * stride * sizeof(int);
+        auto b = stpool->allocate(bytes);
+        if (!b) throw std::runtime_error("read_int_outputs: staging alloc");
+        if (!begun) {
+            cmd.begin();
+            begun = true;
+        }
+        buf->copyBufferToStageBuffer(cmd.get(), b->buffer, b->offset, bytes,
+                                     off);
+        out[i].resize(n);
+        pend.push_back({i, *b, cols, stride});
+    }
+    if (begun) {
+        cmd.end();
+        cmd.submit(dev->getComputeQueue());
+        // Same fence as copyBufferToCPU: the semaphore alone does not bound
+        // the host read (see the comment there).
+        dev->wait_all_done();
+        cmd.wait();
+        for (auto &p : pend) {
+            stpool->invalidate(p.b);
+            const int *src = static_cast<const int *>(p.b.ptr);
+            const size_t rows = out[p.i].size() / p.cols;
+            for (size_t r = 0; r < rows; ++r)
+                std::memcpy(out[p.i].data() + r * p.cols, src + r * p.stride,
+                            p.cols * sizeof(int));
+        }
+        stpool->reset();
+    }
+    return out;
+}
+
 // (1,1,q,kv) causal bias: query i sees keys [0, i + (kv - q)].
 inline std::vector<uint16_t> causal_bias(int q, int kv) {
     std::vector<uint16_t> m(static_cast<size_t>(q) * kv, 0);

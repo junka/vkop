@@ -414,7 +414,15 @@ public:
     // keep == seq or 0 is the ordinary full advance. Throws if a history
     // window is missing -- resuming from the full state would silently fold
     // the rejected tokens into every later step.
-    void advance(int keep = 0, int seq = 0) {
+    //
+    // A verify loop alternates keep < seq (history copy) and keep == seq
+    // (full copy), so each distinct window set keeps its own recording
+    // (a few at most) instead of re-recording on every flip.
+    //
+    // wait=false returns right after the submit; the caller must call
+    // wait_pending() (or drain the queue) before the next Run(). A
+    // speculative loop folds that wait into its next input upload's.
+    void advance(int keep = 0, int seq = 0, bool wait = true) {
         if (pairs_.empty()) return;
         auto dev = cmdpool_->getVulkanDevice();
         const bool partial = keep > 0 && keep < seq;
@@ -458,8 +466,15 @@ public:
                 std::to_string(windows.size()) + " of " +
                 std::to_string(pairs_.size()) + " state copies");
         }
-        if (!adv_cmd_ || windows != adv_windows_) {
-            if (!adv_cmd_) adv_cmd_ = std::make_unique<VulkanCommandBuffer>(cmdpool_);
+        AdvRec *rec = nullptr;
+        for (auto &r : adv_recs_)
+            if (r.windows == windows) rec = &r;
+        if (!rec) {
+            if (adv_recs_.size() >= 4) adv_recs_.erase(adv_recs_.begin());
+            adv_recs_.push_back(
+                {std::make_unique<VulkanCommandBuffer>(cmdpool_), {}});
+            rec = &adv_recs_.back();
+            auto &adv_cmd_ = rec->cmd;
             adv_cmd_->set_replayable(true);  // begin() resets; SIMULTANEOUS_USE
             adv_cmd_->begin();
             VkMemoryBarrier pre{};
@@ -494,16 +509,25 @@ public:
                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
                                  &post, 0, nullptr, 0, nullptr);
             adv_cmd_->end();
-            adv_windows_ = std::move(windows);
+            rec->windows = std::move(windows);
         }
-        adv_cmd_->submit(dev->getComputeQueue());
-        adv_cmd_->wait();
+        rec->cmd->submit(dev->getComputeQueue());
+        pending_ = rec->cmd.get();
+        if (wait) wait_pending();
         // The graph's output tensors were never host-resident on this path, so
         // they stay on-GPU. The inputs stay on-GPU too -- copyToGPU's staging
         // path is not used here at all.
         for (auto &p : pairs_) {
             core::as_tensor<float>(p.in)->toGPU();
             core::as_tensor<float>(p.out)->toGPU();
+        }
+    }
+
+    // Waits for the copies of an advance(..., wait=false); no-op otherwise.
+    void wait_pending() {
+        if (pending_) {
+            pending_->wait();
+            pending_ = nullptr;
         }
     }
 
@@ -645,8 +669,12 @@ private:
     std::shared_ptr<VulkanCommandPool> cmdpool_;
     std::vector<int> layers_;
     std::vector<Pair> pairs_;
-    std::unique_ptr<VulkanCommandBuffer> adv_cmd_;
-    std::vector<CopyWindow> adv_windows_;
+    struct AdvRec {
+        std::unique_ptr<VulkanCommandBuffer> cmd;
+        std::vector<CopyWindow> windows;
+    };
+    std::vector<AdvRec> adv_recs_;
+    VulkanCommandBuffer *pending_ = nullptr;
 };
 
 } // namespace export_
