@@ -1193,6 +1193,83 @@ int main(int argc, char** argv) {
         }
         int dec_base = kv_base;   // 本轮 decode 期间逻辑行 0 的绝对位置
 
+        // VKOP_VERIFY_BENCH=1,2,4,8: time a speculative-verify step -- q rows on
+        // top of the prompt's KV, all-rows top-1 read back -- at each listed q,
+        // then exit. past_len stays fixed so every step replays the same
+        // shapes; the linear state is advanced anyway (timing only, the tokens
+        // are meaningless). Needs a graph converted with --all-logits-rows.
+        if (const char *vb = std::getenv("VKOP_VERIFY_BENCH"); vb && !ring) {
+            std::vector<int> qs;
+            for (const char *p = vb; *p;) {
+                qs.push_back(std::atoi(p));
+                while (*p && *p != ',') ++p;
+                if (*p == ',') ++p;
+            }
+            const int reps = [] {
+                const char *e = std::getenv("VKOP_VERIFY_REPS");
+                return e ? std::atoi(e) : 20;
+            }();
+            for (int q : qs) {
+                if (q <= 0) continue;
+                rt->invalidate_replay();
+                std::vector<uint32_t> qids(static_cast<size_t>(q),
+                                           static_cast<uint32_t>(next_id));
+                auto emb = embed_lookup(embed_table, qids, vocab, arch.hidden);
+                const bool three = arch.position_ids_dims == 3;
+                std::vector<int64_t> pos(static_cast<size_t>(q) * (three ? 3 : 1));
+                for (size_t i = 0; i < pos.size(); ++i)
+                    pos[i] = past_len + rope_delta + static_cast<int64_t>(i % q);
+                const std::vector<uint32_t> pos_shape =
+                    three ? std::vector<uint32_t>{3u, 1u, static_cast<uint32_t>(q)}
+                          : std::vector<uint32_t>{1u, static_cast<uint32_t>(q)};
+                auto ab = causal_bias(q, past_len + q);
+                std::vector<double> run_v, wall_v;
+                for (int r = 0; r < reps + 3; ++r) {
+                    auto tw = std::chrono::steady_clock::now();
+                    fill_fp16_input(rt, "inputs_embeds",
+                                    {1u, static_cast<uint32_t>(q),
+                                     static_cast<uint32_t>(arch.hidden)},
+                                    emb.data());
+                    fill_i64_input(rt, "position_ids", pos_shape, pos.data());
+                    fill_fp16_input(rt, "attention_bias",
+                                    {1u, 1u, static_cast<uint32_t>(q),
+                                     static_cast<uint32_t>(past_len + q)},
+                                    ab.data());
+                    kv.resume_from(past_len);
+                    upload_input(cmdpool, rt->GetInput("inputs_embeds"));
+                    upload_input(cmdpool, rt->GetInput("position_ids"));
+                    upload_input(cmdpool, rt->GetInput("attention_bias"));
+                    auto t0 = std::chrono::steady_clock::now();
+                    rt->Run();
+                    int nidx = 0;
+                    if (auto io = rt->GetOutput("post_TopK1")) {
+                        auto ti = as_tensor<int>(io);
+                        ti->copyToCPU(cmdpool);
+                        nidx = static_cast<int>(ti->num_elements());
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    if (lin.present()) lin.advance();
+                    if (r == 0 && nidx != q)
+                        std::printf("[vbench] WARN q=%d but %d top-1 rows "
+                                    "(graph not --all-logits-rows?)\n", q, nidx);
+                    if (r < 3) continue;   // record + warm-up
+                    run_v.push_back(std::chrono::duration<double, std::milli>(
+                        t1 - t0).count());
+                    wall_v.push_back(std::chrono::duration<double, std::milli>(
+                        t1 - tw).count());
+                }
+                std::sort(run_v.begin(), run_v.end());
+                std::sort(wall_v.begin(), wall_v.end());
+                std::printf("[vbench] past=%d q=%d  run median %.2f ms (min "
+                            "%.2f)  wall median %.2f ms  -> %.2f ms/row\n",
+                            past_len, q, run_v[run_v.size() / 2], run_v[0],
+                            wall_v[wall_v.size() / 2],
+                            run_v[run_v.size() / 2] / q);
+                std::fflush(stdout);
+            }
+            std::exit(0);
+        }
+
         // ---- install host-imported decode inputs for this round ----
         // (each round reinstalls; the next prefill's larger shapes drop the
         // imports and revert to the batched-upload path automatically)
