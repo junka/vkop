@@ -5,6 +5,7 @@
 #include "Operator.hpp"
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
+#include "core/MetalBridge.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -1295,6 +1296,17 @@ class MatMulBuffer : public BufferFactory {
             using T = decltype(dummy);
             bind_ssbo<T>(inputs[1], /*is_output=*/false);
         });
+
+        // Metal 4 tensor-op route (core/MetalBridge): a bf16 activation times
+        // a plain int4 [K, N] weight with group scales, on the M5 GPU's neural
+        // accelerators (~30-38 TFLOP/s against ~10 for coop8), run between two
+        // Vulkan submits through the runtime's foreign_queue_hook (graph mode
+        // only). Prefill-sized M only; VKOP_METAL4=0 turns it off and
+        // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
+        if (try_metal4(inputs, outputs, weight_int4, scale_index, rank_b, rep,
+                       batch, m, n, k, group_size)) {
+            return;
+        }
 
         // fp16 needs a scratch fp32 buffer (binding 3) only for the odd-N
         // reduce->pack fallback; even N packs in the reduce shader itself.
@@ -4082,6 +4094,53 @@ class MatMulBuffer : public BufferFactory {
         dispatch_and_record(UP_DIV(hadamard_pc_.rows, 4), 1, 1, &hadamard_pc_,
                             sizeof(HadamardPC));
         route_tag_ = "hadamard";
+        return true;
+    }
+
+    bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+                    const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                    bool weight_int4, size_t scale_index, int rank_b, int rep,
+                    int batch, int m, int n, int k, int group_size) {
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_METAL4_MIN_ROWS");
+            return e ? std::atoi(e) : 256;
+        }();
+        const int rows = batch * m;
+        if (!VulkanCommandBuffer::foreign_queue_hook || !weight_int4 ||
+            fp16_ != 2 || transB_ || rank_b != 2 || rep != 1 || epi_bias_ ||
+            down_act_ || attn_softmax_ || scale_index != 2 ||
+            inputs.size() != 3 || rows < min_rows ||
+            outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
+            !metal4::gemm_w4_eligible(rows, n, k, group_size) ||
+            !metal4::supported(m_dev_.get())) {
+            return false;
+        }
+        // objs_[0..2] = output, A, B (bound above); the scale is the fourth.
+        dispatch_by_dtype(inputs[2]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            bind_ssbo<T>(inputs[2], /*is_output=*/false);
+        });
+        metal4::GemmW4 g;
+        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
+        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
+        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
+        if (!g.a || !g.b || !g.c || !g.s) return false;
+        g.M = rows;
+        g.N = n;
+        g.K = k;
+        g.group = group_size;
+        g.swiglu = swiglu_;
+        VulkanDevice *dev = m_dev_.get();
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                uint64_t *done_val) {
+                metal4::gemm_w4(dev, g, after, after_val, done, done_val);
+            });
+        // The GEMM is encoded on the host every round: never replay a segment
+        // that assumes it is in the Vulkan recording.
+        set_did_host_work_last_round(true);
+        set_route("metal4", batch, m, n, k, 1);
         return true;
     }
 

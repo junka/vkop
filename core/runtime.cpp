@@ -4588,6 +4588,25 @@ double Runtime::Run() {
             if (graph_op_idx >= 0)
                 node_ops_[graph_op_idx]->repoint_graph_cmd(graph_seg);
         };
+        // Work on another queue between two segments (MetalBridge): the
+        // segments are chained through graph_prev_sem/val, so the foreign
+        // work waits on the last submitted segment and the next one waits on
+        // it. Not under secondary command buffers, which chain differently.
+        if (!sec_cmd) {
+            VulkanCommandBuffer::foreign_queue_hook =
+                [&](const VulkanCommandBuffer::ForeignEncode &encode) {
+                    graph_submit();
+                    flush_seg_batch();
+                    VkSemaphore done_sem = VK_NULL_HANDLE;
+                    uint64_t done_val = 0;
+                    encode(graph_prev_sem, graph_prev_val, &done_sem, &done_val);
+                    graph_prev_sem = done_sem;
+                    graph_prev_val = done_val;
+                    graph_open(graph_cur_level);
+                    if (graph_op_idx >= 0)
+                        node_ops_[graph_op_idx]->repoint_graph_cmd(graph_seg);
+                };
+        }
     }
     int graph_readbacks_lvl = 0; // readback count at the current level's start
 
@@ -5559,6 +5578,7 @@ double Runtime::Run() {
             flush_seg_batch();
         VulkanCommandBuffer::pre_readback_hook = nullptr;
         VulkanCommandBuffer::segment_break_hook = nullptr;
+        VulkanCommandBuffer::foreign_queue_hook = nullptr;
         if (sec_cmd) {
             if (!prims_this_round.empty())
                 last_commands[0] = prims_this_round.back();

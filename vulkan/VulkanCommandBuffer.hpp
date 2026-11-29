@@ -36,6 +36,16 @@ class VulkanCommandBuffer {
     // splits its dispatches across command buffers with it, so no single
     // Metal command buffer runs long enough for the GPU watchdog.
     static std::function<void()> segment_break_hook;
+    // Graph mode: run work on ANOTHER queue (a Metal 4 kernel, core/
+    // MetalBridge) between two Vulkan submits. The hook closes and submits the
+    // open segment, calls `encode(after_sem, after_val, &done_sem, &done_val)`
+    // with the timeline value that segment signals (VK_NULL_HANDLE: nothing
+    // submitted yet), makes the next segment wait on the returned value, and
+    // repoints the current op at that fresh segment. Null outside graph mode
+    // (callers then keep their Vulkan kernel).
+    using ForeignEncode = std::function<void(VkSemaphore, uint64_t,
+                                             VkSemaphore *, uint64_t *)>;
+    static std::function<void(const ForeignEncode &)> foreign_queue_hook;
 
     VulkanCommandBuffer() = delete;
 
