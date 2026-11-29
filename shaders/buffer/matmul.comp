@@ -996,6 +996,24 @@ void ks_store_flat_at(vec4 s, int row, int ja, int quad, int slice) {
     for (int t = 1; t < n_slice; ++t) v += ks_flat[t * q + quad];
     int cja = (int(gl_WorkGroupID.x) * q + quad) * 4;
     if (cja >= uPC.N) return;
+    if (uPC.wide == 2) {
+        // SwiGLU gate/up fold on the 4-column GEMV (the fp16 [N, K] form,
+        // matmul16_ksplit_transb; the WIDE kernels never take a transB B).
+        // B interleaves Wg and Wu four columns at a time, so quad 2p is gate
+        // columns 4p..4p+3 and quad 2p+1 the same up columns. q is even and a
+        // block starts on quad gx*q, so both halves of a pair are in this
+        // block; the even quad's folding lane sums the odd one's slices too
+        // (they are all in ks_flat after the barrier) and writes
+        // silu(g) * u to output columns cja/2 .. cja/2+3 of [rows, N/2].
+        if ((quad & 1) != 0) return;
+        vec4 u = ks_flat[quad + 1];
+        for (int t = 1; t < n_slice; ++t) u += ks_flat[t * q + quad + 1];
+        vec4 h = v / (1.0 + exp(-v)) * u;
+        int o = row * (uPC.N >> 1) + (cja >> 1);
+        uOutput.data[o >> 1] = ENC2(h.xy);
+        uOutput.data[(o >> 1) + 1] = ENC2(h.zw);
+        return;
+    }
     int out_idx = row * uPC.N + cja;
     if (uPC.weight_int8 != 0) {
         v *= vec4(uintBitsToFloat(uScale.data[cja]),
@@ -3453,9 +3471,10 @@ void main() {
     if (uPC.ksplit == 0 || uPC.w4 != 0) return;
     if (uPC.weight_int8 != 0) {
         matmul16_w8_ksplit();
-    } else if (uPC.wide != 0) {
+    } else if (uPC.wide != 0 && uPC.transB == 0) {
         matmul16_ksplit_wide();
     } else {
+        // transB: wide == 2 is the swiglu arm of ks_store_flat_at
         matmul16_ksplit();
     }
 }
@@ -3497,9 +3516,11 @@ void main() {
             // wide when it has the separate pipeline to dispatch it on.
             // matmul16_w8_ksplit ignores wide, so this stays correct either way.
             matmul16_w8_ksplit();
-        } else if (uPC.wide != 0) {
+        } else if (uPC.wide != 0 && uPC.transB == 0) {
             matmul16_ksplit_wide();
         } else {
+            // A transB B never takes the WIDE kernel ([K, N] only); there
+            // wide == 2 is the swiglu arm of ks_store_flat_at.
             matmul16_ksplit();
         }
         return;

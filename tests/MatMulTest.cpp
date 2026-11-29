@@ -305,9 +305,14 @@ class MatMulSwigluTest : public TestCase<T> {
 public:
     std::shared_ptr<Tensor<T>> inputa, inputb, output;
 
-    MatMulSwigluTest(int batch, int m, int k, int n_up) : TestCase<T>("MatMul") {
+    // trans_b: B stored [2*N_up, K] (the converter's fold of an
+    // --hf-checkpoint [out, in] pair: ROWS interleaved four at a time).
+    MatMulSwigluTest(int batch, int m, int k, int n_up, bool trans_b = false)
+        : TestCase<T>("MatMul") {
         inputa = std::make_shared<Tensor<T>>(std::vector<int>{batch, m, k});
-        inputb = std::make_shared<Tensor<T>>(std::vector<int>{k, 2 * n_up});
+        inputb = std::make_shared<Tensor<T>>(
+            trans_b ? std::vector<int>{2 * n_up, k}
+                    : std::vector<int>{k, 2 * n_up});
         output = std::make_shared<Tensor<T>>(std::vector<int>{batch, m, n_up});
         auto x = torch::randn({batch, m, k}, this->getTorchConf()) * 0.5;
         auto wg = torch::randn({k, n_up}, this->getTorchConf()) * 0.1;
@@ -319,7 +324,8 @@ public:
                               wu.reshape({k, n_up / 4, 4})}, 2)
                       .reshape({k, 2 * n_up}).contiguous();
         this->fillTensorFromTorch(inputa, x);
-        this->fillTensorFromTorch(inputb, gu);
+        this->fillTensorFromTorch(
+            inputb, trans_b ? gu.transpose(0, 1).contiguous() : gu);
         this->fillTensorFromTorch(output, ref);
     }
 };
@@ -341,6 +347,33 @@ TEST(MatMulTest, MatMulSwigluGateUp) {
         EXPECT_TRUE(t.run_test({t.inputa, t.inputb}, {t.output},
             [](std::unique_ptr<vkop::ops::Operator> &op) {
                 op->setAttribute({{"swiglu", "1"}});
+            }))
+            << "batch=" << c.batch << " m=" << c.m << " k=" << c.k
+            << " n_up=" << c.n_up;
+    }
+}
+
+// The same fold on a transB B ([2*N_up, K], rows interleaved four at a time):
+// decode rows take the 4-column split-K GEMV, whose store applies the
+// activation (ks_store_flat_at, wide == 2); the rest the tile / coopmat
+// routes as above.
+TEST(MatMulTest, MatMulSwigluGateUpTransB) {
+    vkop::tests::ScopedBufferBackend buffer;
+    struct Case {
+        int batch, m, k, n_up;
+    };
+    const std::vector<Case> cases = {
+        {1, 1, 2048, 5632}, // Qwen1.5-MoE shared expert, decode
+        {2, 3, 512, 68},    // several rows; N/4 not a multiple of a block
+        {1, 1, 256, 4},     // one gate/up quad pair
+        {1, 20, 128, 96},   // tile route
+        {1, 130, 128, 128}, // M >= 64: coopmat
+    };
+    for (const auto &c : cases) {
+        MatMulSwigluTest<uint16_t> t(c.batch, c.m, c.k, c.n_up, true);
+        EXPECT_TRUE(t.run_test({t.inputa, t.inputb}, {t.output},
+            [](std::unique_ptr<vkop::ops::Operator> &op) {
+                op->setAttribute({{"swiglu", "1"}, {"transB", "1"}});
             }))
             << "batch=" << c.batch << " m=" << c.m << " k=" << c.k
             << " n_up=" << c.n_up;

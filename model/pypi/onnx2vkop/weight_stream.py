@@ -1155,6 +1155,27 @@ def _write_interleave(entry: dict, out_f, base_dir: str) -> int:
     sources, so neither is ever held whole."""
     spec = entry["interleave"]
     k_dim, n_dim = int(spec["k"]), int(spec["n"])
+    out_bf16 = bool(entry.get("out_bf16"))
+    if spec.get("rows"):
+        # The transB form: Wg and Wu are the checkpoint's [N, K] rows, and the
+        # fold's B is [2N, K] with ROWS interleaved four at a time (g0..g3
+        # u0..u3 g4 ..) -- the same output columns, read with transB=1. A band
+        # is a multiple of four rows so a group never straddles two bands.
+        band = max(4, (_CHUNK_BYTES // max(1, k_dim * 2)) // 4 * 4)
+        written = 0
+        row = 0
+        while row < n_dim:
+            take = min(band, n_dim - row)
+            g = _read_rows(spec["g"], base_dir, row, take, k_dim, out_f,
+                           out_bf16)
+            u = _read_rows(spec["u"], base_dir, row, take, k_dim, out_f,
+                           out_bf16)
+            gu = np.concatenate([g.reshape(take // 4, 4, k_dim),
+                                 u.reshape(take // 4, 4, k_dim)], axis=1)
+            out_f.write(np.ascontiguousarray(gu).tobytes())
+            written += 2 * take * k_dim * 2
+            row += take
+        return written
     band = max(1, _CHUNK_BYTES // max(1, n_dim * 2))
     written = 0
     row = 0

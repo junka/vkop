@@ -1127,12 +1127,17 @@ class MatMulBuffer : public BufferFactory {
             inputs.size() == 2;
         const bool swiglu_4bit =
             weight_4bit && inputs.size() == (weight_nvfp4 ? 4u : 3u);
-        if (swiglu_ && (fp16_ == 0 || transB_ || rank_b < 2 || (n % 8) != 0 ||
+        // transB: a float [2*N_up, K] B whose ROWS interleave four at a time
+        // (the converter's fold of an --hf-checkpoint [out, in] pair) -- the
+        // same output columns, so every epilogue below applies unchanged; the
+        // 4-bit payloads are [K, N] only.
+        if (swiglu_ && (fp16_ == 0 || (transB_ && !swiglu_float) ||
+                        rank_b < 2 || (n % 8) != 0 ||
                         !(swiglu_float || swiglu_4bit))) {
             throw std::runtime_error(
                 "vkop: MatMul swiglu needs fp16, a plain [K, 2*N_up] B "
-                "(float, or a 4-bit payload with its group scale) with "
-                "N_up % 4 == 0 and no transB (got N = " +
+                "(float, or a 4-bit payload with its group scale; transB only "
+                "for float) with N_up % 4 == 0 (got N = " +
                 std::to_string(n) + ")");
         }
         // Both SwiGLU folds read their float weights as 16-bit words (fp16, or
@@ -1914,7 +1919,14 @@ class MatMulBuffer : public BufferFactory {
             const bool gemv = plan.route == core::MatmulRoute::kKsplitWide ||
                               plan.route == core::MatmulRoute::kKsplitWide512 ||
                               plan.route == core::MatmulRoute::kKsplitW4Wide;
-            if (gemv) {
+            // The 4-column split-K GEMV on a transB B (matmul16_ksplit_transb)
+            // applies it in ks_store_flat_at, flagged by the same wide == 2:
+            // a transB B never reaches the WIDE kernel the flag selects
+            // otherwise (the shader keys that choice on transB too).
+            const bool gemv_transb =
+                transB_ && (plan.route == core::MatmulRoute::kKsplit ||
+                            plan.route == core::MatmulRoute::kKsplit512);
+            if (gemv || gemv_transb) {
                 para_.wide = 2;
             } else if (plan.route == core::MatmulRoute::kTiled &&
                        coop8_eligible(m, n, k) && coop8_pipeline() != nullptr) {

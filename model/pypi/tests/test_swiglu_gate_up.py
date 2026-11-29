@@ -273,3 +273,118 @@ def test_a_byte_quantized_folded_weight_is_refused_by_the_validator():
 
     with pytest.raises(ValueError, match="swiglu"):
         Quantizer._validate_folded_weights(m)
+
+
+# ---- transB: an --hf-checkpoint pair ([N, K] rows read with transB=1) ----
+# The fold's B is [2N, K] with ROWS interleaved four at a time -- the
+# transpose of the column interleave, so the runtime's epilogue sees the same
+# g0..g3 u0..u3 output columns and the node keeps transB=1.
+
+def build_tb(gate_tb=1, up_tb=1):
+    m, wg, wu = build()
+    for nid, w, tb in (("gate", "Wg", gate_tb), ("up", "Wu", up_tb)):
+        node = m.nodes[nid]
+        arr = numpy_helper.to_array(m.initializers[w])
+        if tb:
+            m.initializers[w] = numpy_helper.from_array(
+                np.ascontiguousarray(arr.T), w)
+            node.attributes["transB"] = 1
+            node.inputs[1] = tdict(w, [N_UP, K])
+    return m, wg, wu
+
+
+def row_interleave(wg_t, wu_t):
+    n, k = wg_t.shape
+    return np.concatenate([wg_t.reshape(n // 4, 4, k),
+                           wu_t.reshape(n // 4, 4, k)],
+                          axis=1).reshape(2 * n, k)
+
+
+def test_fold_transb_in_memory():
+    m, wg, wu = build_tb()
+    assert fold_all(m) == 1
+    fused = [n for n in m.nodes.values() if n.attributes.get("swiglu")][0]
+    assert fused.attributes.get("transB") == 1
+    gu = numpy_helper.to_array(m.initializers[fused.inputs[1]["name"]])
+    assert gu.shape == (2 * N_UP, K)
+    np.testing.assert_array_equal(gu, row_interleave(wg.T, wu.T))
+    # Read with transB it is exactly the [K, 2N] column interleave.
+    np.testing.assert_array_equal(gu.T, interleave(wg, wu))
+
+
+def test_no_fold_when_only_one_side_is_transb():
+    m, _, _ = build_tb(gate_tb=1, up_tb=0)
+    assert fold_all(m) == 0
+
+
+def _streamed_tb(src_dtype):
+    m, wg, wu = build_tb()
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "w.bin")
+    srcs = {}
+    with open(path, "wb") as f:
+        f.write(b"\0" * 64)
+        for name, arr in (("Wg", wg.T), ("Wu", wu.T)):
+            arr = np.ascontiguousarray(arr)
+            if src_dtype == TensorProto.BFLOAT16:
+                raw = (arr.astype(np.float32).view(np.uint32) >> 16).astype(
+                    np.uint16)
+            else:
+                raw = arr
+            srcs[name] = (f.tell(), raw.nbytes)
+            f.write(raw.tobytes())
+    deferred = {}
+    for name, (off, nbytes) in srcs.items():
+        t = TensorProto()
+        t.name = name
+        t.data_type = FLOAT16
+        t.dims.extend([N_UP, K])
+        t.data_location = TensorProto.EXTERNAL
+        for key, val in (("location", "w.bin"), ("offset", str(off)),
+                         ("length", str(nbytes))):
+            kv = t.external_data.add()
+            kv.key, kv.value = key, val
+        m.initializers[name] = t
+        deferred[name] = {"name": name, "location": "w.bin", "base_dir": d,
+                          "offset": off, "length": nbytes,
+                          "data_type": FLOAT16, "src_dtype": src_dtype,
+                          "dims": (N_UP, K), "consumers": 1,
+                          "transposed": True}
+    m.deferred_weights = deferred
+    return m, wg, wu, d
+
+
+def test_fold_transb_streamed_fp16():
+    m, wg, wu, d = _streamed_tb(FLOAT16)
+    assert fold_all(m) == 1
+    fused = [n for n in m.nodes.values() if n.attributes.get("swiglu")][0]
+    assert fused.attributes.get("transB") == 1
+    name = fused.inputs[1]["name"]
+    deferred = m.deferred_weights
+    assert set(deferred) == {name}
+    assert list(m.initializers[name].dims) == [2 * N_UP, K]
+    weight_stream.verify_deferred(deferred, m)
+    out = io.BytesIO()
+    assert weight_stream.write_payload(deferred[name], out, d, m) == \
+        2 * wg.nbytes
+    got = np.frombuffer(out.getvalue(), np.float16).reshape(2 * N_UP, K)
+    np.testing.assert_array_equal(got, row_interleave(wg.T, wu.T))
+
+
+def test_fold_transb_streamed_bf16_source():
+    # A bf16 checkpoint: each band is rounded bf16 -> fp16 on the way out,
+    # exactly as the unfolded rows would have been.
+    m, wg, wu, d = _streamed_tb(TensorProto.BFLOAT16)
+    assert fold_all(m) == 1
+    name = [n for n in m.nodes.values()
+            if n.attributes.get("swiglu")][0].inputs[1]["name"]
+    out = io.BytesIO()
+    weight_stream.write_payload(m.deferred_weights[name], out, d, m)
+    got = np.frombuffer(out.getvalue(), np.float16).reshape(2 * N_UP, K)
+
+    def via_bf16(a):
+        bits = (a.astype(np.float32).view(np.uint32) >> 16) << 16
+        return bits.astype(np.uint32).view(np.float32).astype(np.float16)
+
+    np.testing.assert_array_equal(
+        got, row_interleave(via_bf16(wg.T), via_bf16(wu.T)))

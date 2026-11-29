@@ -6317,7 +6317,13 @@ class FusionOptimizer:
                     dag_model, gate, up)
                 if quant_pair is None:
                     continue
-            if gate.attributes.get("transB", 0) or up.attributes.get("transB", 0):
+            # transB: both weights the checkpoint's [N, K] rows (an
+            # --hf-checkpoint graph references them in place). Float only --
+            # the fold's B is then [2N, K] with ROWS interleaved four at a
+            # time, which no quantized payload has a layout for.
+            tb_g = int(gate.attributes.get("transB", 0) or 0)
+            tb_u = int(up.attributes.get("transB", 0) or 0)
+            if tb_g != tb_u or (tb_g and quant_pair is not None):
                 continue
             if any(k != "transB" for k in list(gate.attributes) + list(up.attributes)):
                 continue
@@ -6333,9 +6339,23 @@ class FusionOptimizer:
             tg, tu = inits[wg["name"]], inits[wu["name"]]
             if list(tg.dims) != list(tu.dims) or tg.data_type != tu.data_type:
                 continue
-            k_dim, n_dim = int(tg.dims[0]), int(tg.dims[1])
+            if tb_g:
+                n_dim, k_dim = int(tg.dims[0]), int(tg.dims[1])
+            else:
+                k_dim, n_dim = int(tg.dims[0]), int(tg.dims[1])
             if n_dim % 4 != 0:
                 continue
+            if tb_g and wg["name"] in deferred:
+                eg_, eu_ = deferred[wg["name"]], deferred[wu["name"]]
+                # The row writer reads both sources band by band from their
+                # files: same 16-bit source type, one row = K elements each.
+                if (eg_.get("stack") is not None or eu_.get("stack") is not None
+                        or eg_.get("src_dtype", eg_.get("data_type"))
+                        != eu_.get("src_dtype", eu_.get("data_type"))
+                        or bool(eg_.get("out_bf16")) != bool(eu_.get("out_bf16"))
+                        or int(eg_["length"]) != k_dim * n_dim * 2
+                        or int(eu_["length"]) != k_dim * n_dim * 2):
+                    continue
             if quant_pair is not None:
                 # Each scale table is [K/group, N] for its own weight; the
                 # interleave needs the two to line up row for row.
@@ -6367,7 +6387,8 @@ class FusionOptimizer:
             matches.append({"gate": gate, "up": up, "sigmoid": sig, "m1": m1,
                             "m2": m2, "x": x, "wg": wg["name"],
                             "wu": wu["name"], "k": k_dim, "n": n_dim,
-                            "quant": quant_pair is not None})
+                            "quant": quant_pair is not None,
+                            "trans_b": bool(tb_g)})
         return matches
 
     _HADAMARD256 = None
@@ -6537,17 +6558,21 @@ class FusionOptimizer:
             t.CopyFrom(tg)
             t.name = name
             del t.dims[:]
-            t.dims.extend([k_dim, 2 * n_dim])
+            t.dims.extend([2 * n_dim, k_dim] if match.get("trans_b")
+                          else [k_dim, 2 * n_dim])
             for kv in t.external_data:
                 if kv.key == "length":
                     kv.value = str(2 * int(eg["length"]))
             entry = dict(eg)
             entry["name"] = name
             entry["length"] = 2 * int(eg["length"])
-            entry["dims"] = (k_dim, 2 * n_dim)
+            entry["dims"] = ((2 * n_dim, k_dim) if match.get("trans_b")
+                             else (k_dim, 2 * n_dim))
             entry["consumers"] = 1
             entry["interleave"] = {"g": dict(eg), "u": dict(eu),
                                    "k": k_dim, "n": n_dim}
+            if match.get("trans_b"):
+                entry["interleave"]["rows"] = True
             if match.get("quant") and eg.get("quant") == "nvfp4":
                 # One [K, 2N] nvfp4 payload, like the in-memory pass encodes
                 # the fp16 fold -- but its scales cannot be interleaved from
@@ -6615,6 +6640,15 @@ class FusionOptimizer:
             deferred[name] = entry
             deferred.pop(wg, None)
             deferred.pop(wu, None)
+        elif match.get("trans_b"):
+            # [N, K] each -> [2N, K], rows interleaved four at a time: the
+            # transpose of the [K, 2N] column interleave below.
+            g = numpy_helper.to_array(tg)
+            u = numpy_helper.to_array(inits[wu])
+            gu = np.concatenate([g.reshape(n_dim // 4, 4, k_dim),
+                                 u.reshape(n_dim // 4, 4, k_dim)], axis=1)
+            t = numpy_helper.from_array(
+                np.ascontiguousarray(gu.reshape(2 * n_dim, k_dim)), name)
         else:
             g = numpy_helper.to_array(tg)
             u = numpy_helper.to_array(inits[wu])
@@ -6636,7 +6670,8 @@ class FusionOptimizer:
         fused = Node(
             op_type="MatMul",
             name=match["gate"].name + "_swiglu",
-            attributes={"swiglu": [1]},
+            attributes=({"swiglu": [1], "transB": 1} if match.get("trans_b")
+                        else {"swiglu": [1]}),
             inputs=inputs,
             outputs=match["m2"].outputs[:],
         )

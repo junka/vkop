@@ -453,6 +453,11 @@ class InterleavedReader:
 
     def __init__(self, entry, name, path_for=None):
         spec = entry["interleave"]
+        if spec.get("rows"):
+            # The transB form ([2N, K], rows interleaved) is an fp16
+            # pass-through only; nothing encodes it.
+            raise ValueError(f"'{name}': a row-interleaved SwiGLU weight "
+                             "has no quantizing reader")
         self.name = name
         self.g = WeightReader(spec["g"], name + " (gate)", path_for=path_for)
         self.u = WeightReader(spec["u"], name + " (up)", path_for=path_for)
