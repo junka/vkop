@@ -1080,6 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
     image_model = None      # the image backend's name, or None
     image_name = None       # its public model id
     image_steps = 40
+    video = None            # video_backend.VideoService, or None
     default_model = "vkop-qwen3-vl-2b"
     max_output = 1024
 
@@ -1176,12 +1177,27 @@ class Handler(BaseHTTPRequestHandler):
             if self.image_model:
                 data.append({"id": self.image_name, "type": "model",
                              "capabilities": ["images.generations"]})
+            if self.video is not None:
+                data.append({"id": self.video.model_name, "type": "model",
+                             "capabilities": ["videos"]})
             self._json(200, {"data": data, "has_more": False})
         elif path == "/api/hello":
             # Not an Anthropic endpoint; probe traffic just needs "reachable".
             self._json(200, {"ok": True})
+        elif path.startswith("/v1/videos"):
+            import video_backend
+            if not video_backend.handle_get(self, path):
+                self._error(404, "not_found_error", self.path)
         else:
             self._error(404, "not_found_error", self.path)
+
+    def do_DELETE(self):
+        path = self._path_only()
+        if path.startswith("/v1/videos/"):
+            import video_backend
+            if video_backend.handle_delete(self, path):
+                return
+        self._error(404, "not_found_error", self.path)
 
     def do_POST(self):
         try:
@@ -1194,6 +1210,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/images/generations":
             import image_backend
             image_backend.handle_generation(self, req)
+        elif path == "/v1/videos":
+            import video_backend
+            video_backend.handle_create(self, req)
         elif path in ("/v1/messages/count_tokens", "/v1/messages"):
             # The LLM holds the GPU (and its memory) for the whole request; an
             # image model that does not fit beside it is unloaded first.
@@ -1460,6 +1479,24 @@ def build_image_backend(args):
     return image_backend.ImageBackend(argv, mem_gb=args.image_mem_gb)
 
 
+def build_video_backend(args):
+    import video_backend
+    # --video-te may list slices, so the preset loader cannot resolve it as
+    # one path: expand each part here (absolute or ~ paths in a preset).
+    te = ",".join(os.path.expanduser(p) for p in args.video_te.split(",") if p)
+    argv = [args.video_bin, "--dit", args.video_dit, "--te", te,
+            "--embed", args.video_embed, "--tokenizer", args.video_tokenizer,
+            "--vae", args.video_vae, "--steps", str(args.video_steps),
+            "--shift-video", repr(args.video_shift), "--keep", args.video_keep]
+    if args.video_audio_vae:
+        argv += ["--audio-vae", args.video_audio_vae]
+    # The DiT's shapes are dynamic: without activation reuse every
+    # intermediate keeps its own buffer (tens of GB at 768p). The LLM's
+    # VKOP_NO_COOP pin is deliberately not passed: H3 needs the coop8 GEMMs.
+    env = {"VKOP_ACTIVATION_REUSE": "1"}
+    return video_backend.VideoBackend(argv, env, mem_gb=args.video_mem_gb)
+
+
 def _default_budget_gb():
     """70% of physical memory: what the resident models may add up to.
 
@@ -1522,6 +1559,20 @@ _PRESET_OPTIONS = {
     "image-keep": (False, str),
     "image-mem-gb": (False, float),
     "image-model-name": (False, str),
+    "video": (False, bool),
+    "video-bin": (True, str),
+    "video-dit": (True, str),
+    "video-te": (False, str),  # one graph or comma-separated slices (absolute or ~)
+    "video-embed": (True, str),
+    "video-tokenizer": (True, str),
+    "video-vae": (True, str),
+    "video-audio-vae": (True, str),
+    "video-steps": (False, int),
+    "video-shift": (False, float),
+    "video-keep": (False, str),
+    "video-keep-jobs": (False, int),
+    "video-mem-gb": (False, float),
+    "video-model-name": (False, str),
 }
 
 # The environment variable each option already honoured, so a preset that takes
@@ -1753,6 +1804,40 @@ def main():
     g.add_argument("--image-model-name", default="vkop-qwen-image")
     g.add_argument("--image-mem-gb", type=float, default=22.0,
                    help="resident estimate for the image model (its peak)")
+    v = ap.add_argument_group(
+        "video generation",
+        "--video adds MiniMax-H3 FL2VA (text -> video with sound) behind the "
+        "asynchronous /v1/videos routes (OpenAI Videos API shape): POST "
+        "/v1/videos queues a job, GET /v1/videos/{id} polls it, GET "
+        "/v1/videos/{id}/content downloads the mp4. It shares the GPU and the "
+        "memory budget with the other models the same way --image does.")
+    v.add_argument("--video", action="store_true",
+                   default=os.environ.get("VKOP_VIDEO", "") not in ("", "0"))
+    v.add_argument("--video-bin", default=os.path.join(ROOT, "build", "h3_serve"))
+    v.add_argument("--video-dit", default="", help="DiT graph (e.g. the turbo 4-step int4)")
+    v.add_argument("--video-te", default="",
+                   help="text tower graph, or comma-separated layer slices")
+    v.add_argument("--video-embed", default="", help="the tower's bf16 embedding table")
+    v.add_argument("--video-tokenizer", default=os.path.join(
+        ROOT, "llm", "tokenizer", "qwen3_vl.bin"))
+    v.add_argument("--video-vae", default="", help="video VAE decoder graph")
+    v.add_argument("--video-audio-vae", default="",
+                   help="audio VAE decoder graph (empty: silent mp4)")
+    v.add_argument("--video-steps", type=int, default=4,
+                   help="denoising steps when a request does not say (4 for "
+                        "the turbo 4-step DiT, 8 for turbo 8, 50 for the base)")
+    v.add_argument("--video-shift", type=float, default=6.0,
+                   help="video sigma shift of --video-dit's schedule (turbo 4: "
+                        "6, otherwise 12)")
+    v.add_argument("--video-keep", choices=("dit", "none"), default="dit",
+                   help="keep the DiT and decoders loaded between jobs (dit) "
+                        "or release them after each (none)")
+    v.add_argument("--video-keep-jobs", type=int, default=32,
+                   help="finished jobs (and their mp4s) the gateway remembers")
+    v.add_argument("--video-model-name", default="vkop-minimax-h3")
+    v.add_argument("--video-mem-gb", type=float, default=18.0,
+                   help="resident estimate for the video model (its peak: the "
+                        "text tower, or the DiT + decoders at 768p)")
     g.add_argument("--llm-mem-gb", type=float, default=12.0,
                    help="resident estimate for the LLM (weights + KV window; the 2B model under --max-kv auto measured ~11 GB)")
     g.add_argument("--mem-budget-gb", type=float, default=_default_budget_gb(),
@@ -1797,6 +1882,14 @@ def main():
         need += [args.image_bin, args.image_prefill, args.image_decode,
                  args.image_text_encoder, args.image_embeds,
                  args.image_tokenizer, args.image_vae]
+    if args.video:
+        need += [args.video_bin, args.video_dit, args.video_embed,
+                 args.video_tokenizer, args.video_vae]
+        need += [os.path.expanduser(p) for p in args.video_te.split(",") if p]
+        if not args.video_te:
+            need.append("--video-te")
+        if args.video_audio_vae:
+            need.append(args.video_audio_vae)
     for path in need:
         if not os.path.exists(path):
             raise SystemExit(f"missing: {path}")
@@ -1826,15 +1919,17 @@ def main():
 
     Handler.backend = backend
     Handler.metrics = Metrics()
-    image = None
-    if args.image:
+    image = video = None
+    mm = None
+    if args.image or args.video:
         from model_manager import ModelManager
         mm = ModelManager(args.mem_budget_gb)
         mm.add("llm", backend)
+        Handler.manager = mm
+    if args.image:
         image = build_image_backend(args)
         image.wait_ready()
         mm.add("image", image)
-        Handler.manager = mm
         Handler.image_model = "image"
         Handler.image_name = args.image_model_name
         Handler.image_steps = args.image_steps
@@ -1843,6 +1938,17 @@ def main():
               f"<= {image.max_prompt_tokens} tokens); memory budget "
               f"{args.mem_budget_gb:g} GB, llm {args.llm_mem_gb:g} GB, image "
               f"{args.image_mem_gb:g} GB", file=sys.stderr)
+    if args.video:
+        import video_backend
+        video = build_video_backend(args)
+        video.wait_ready()
+        mm.add("video", video)
+        Handler.video = video_backend.VideoService(
+            mm, "video", args.video_model_name, keep_jobs=args.video_keep_jobs)
+        print(f"[serve] video: POST http://{args.host}:{args.port}/v1/videos "
+              f"(prompt <= {video.max_prompt_tokens} tokens, {video.default_steps} "
+              f"steps by default); memory budget {args.mem_budget_gb:g} GB, video "
+              f"{args.video_mem_gb:g} GB", file=sys.stderr)
     Handler.default_model = args.model_name
     Handler.max_output = args.max_output
     print(f"[serve] metrics: http://{args.host}:{args.port}/metrics",
@@ -1858,6 +1964,8 @@ def main():
         backend.close()
         if image is not None:
             image.close()
+        if video is not None:
+            video.close()
 
 
 if __name__ == "__main__":

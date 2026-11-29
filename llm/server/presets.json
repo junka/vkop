@@ -66,6 +66,27 @@
       "prefill-chunk": 1024,
       "max-output": 256,
       "kv-cache": ""
+    },
+
+    "qwen3-vl-2b-video": {
+      "_comment": "The 2B LLM plus MiniMax-H3 FL2VA (prompt -> video with sound) behind the asynchronous /v1/videos routes: the turbo 4-step int4+ConvRot DiT (4 steps, video shift 6), the NVFP4 text tower, the int8 video VAE and the fp32 audio VAE. The video model's peak (~18 GB: the text tower, or the DiT + decoders at 768p) and the LLM do not fit the default budget together on a 36 GB machine, so whichever ran less recently is unloaded first. Model paths are where model/exporter/minimax_h3/FL2VA.md builds them.",
+      "model": "../exporter/llm.vkopbin",
+      "embed": "../exporter/embed_tokens.bin",
+      "tokenizer": "../tokenizer/qwen3_vl.bin",
+      "model-name": "vkop-qwen3-vl-2b",
+      "context-length": 262144,
+      "max-kv": "auto",
+      "prefill-chunk": 256,
+      "max-output": 1024,
+      "kv-cache": "../exporter/kv_prefix.bin",
+      "video": true,
+      "video-dit": "~/models/h3_fl2va_turbo4v2/dit_int4.vkopbin",
+      "video-te": "~/models/h3_fl2va_te4/te.vkopbin",
+      "video-embed": "~/models/h3_fl2va_te/embed_tokens.bf16",
+      "video-vae": "~/models/h3_fl2va_vae/vae.vkopbin",
+      "video-audio-vae": "~/models/h3_fl2va_avae/avae_fp32.vkopbin",
+      "video-steps": 4,
+      "video-shift": 6.0
     }
   }
 }

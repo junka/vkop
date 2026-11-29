@@ -421,6 +421,54 @@ curl -s http://127.0.0.1:8787/v1/images/generations -H 'content-type: applicatio
 | 中文一句话 | 21.6 s | 2.5 s | 含把 LLM 换回来；改写仍是中文 |
 | 83 token 的长描述 | 22.4 s | 3.0 s | 不带 `enhance` 是 400；改写后 57 token，细节都在 |
 
+## 出视频（`--video`）：异步任务
+
+`--video`（或 preset `qwen3-vl-2b-video`）再挂一个 MiniMax-H3 FL2VA 后端 `h3_serve`
+（`example/minimax_h3/h3_serve.cpp`，同一套行协议，写在它的文件头里）：一句 prompt 生成一段
+带声音的视频。一条请求要几十秒到几分钟，所以对外按 OpenAI Videos API 的**异步任务**形状：
+提交、轮询、下载。
+
+```bash
+make llm_serve h3_serve
+python3 llm/server/anthropic_server.py --config llm/server/presets.json --preset qwen3-vl-2b-video
+
+ID=$(curl -s http://127.0.0.1:8787/v1/videos -H 'content-type: application/json' \
+  -d '{"prompt": "A red fox trots through fresh snow at dawn. Audio: crunching snow.", "size": "512x288", "seconds": "2.3", "seed": 3}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+curl -s http://127.0.0.1:8787/v1/videos/$ID          # status / progress / vkop 计时
+curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
+```
+
+- `POST /v1/videos`：`prompt`、`model`（可省，给了就必须是 `--video-model-name`）、`size`
+  （`WxH`，32 的倍数，256..1920）、`seconds`（数字或 OpenAI 那样的字符串，按 24 fps 换成帧数，
+  再向上对齐到 17k+5 帧；也可以直接给扩展字段 `frames`）；扩展字段 `steps`（默认
+  `--video-steps`）、`seed`（缺省随机）。参数不对直接 400；prompt 超长在后端空闲时就 400，
+  后端正忙时由任务本身报 `failed`（不为数 token 排几分钟的队）。回包是 `status: "queued"` 的
+  video 对象。
+- `GET /v1/videos/{id}`：`status` 为 `queued` / `in_progress` / `completed` / `failed`，
+  `progress` 0..100（按阶段和去噪步估），`vkop` 里有帧数、步数、种子、当前阶段，完成后还有各阶段
+  耗时；`failed` 时带 `error`（取消的任务 `code` 是 `cancelled`）。
+- `GET /v1/videos/{id}/content`：完成后返回 mp4（H.264 + AAC），之前是 409。
+- `GET /v1/videos`：网关还记得的任务，新的在前。`DELETE /v1/videos/{id}`：排队中的直接移除、
+  永远不跑；在跑的发 STOP，在下一个去噪步停下；文件一起删。
+- 任务按提交顺序、一个一个地跑（一个后台线程），GPU 仍由 `model_manager` 仲裁。完成的任务
+  （和 mp4）保留最近 `--video-keep-jobs`（32）个。
+
+**常驻**：文本塔（13.7 GB）、DiT（10.8 GB）、解码器（2.7 GB）不能同时装下。`h3_serve` 每个
+新 prompt 临时装文本塔、用完即放，输出（每个 prompt 约 1 MB）按 prompt 缓存；DiT 和两个
+解码器在请求之间常驻（`--video-keep dit`），新 prompt 来时先放掉再跑文本塔。`UNLOAD`（被
+`model_manager` 淘汰时）全部放掉，进程和 prompt 缓存留着。`--video-mem-gb` 默认 18：
+实测进程峰值 512×288 是 14.8 GB（文本塔阶段），1344×768 是 17.5 GB（DiT + VAE）。
+
+实测（M5 Max 36 GB，turbo 4 步 int4 DiT，56 帧）：
+
+| 请求 | 墙钟 | 说明 |
+|---|---|---|
+| 512×288，新 prompt | 32.2 s | 先让 LLM 退出（0.7 s）；文本塔 2.8 + 装 DiT 2.3 + 去噪 17.0 + 音频 0.7 + VAE 9.0 + 编码 0.2 s |
+| 同 prompt 换种子 | 29.2 s | prompt 缓存命中、DiT 常驻：只有去噪 + 解码 |
+| 运行中 DELETE | 下一步内停 | 任务记为 `failed` / `cancelled`，文件不留 |
+| 1344×768，同 prompt | 335.6 s | 去噪 4 × 58.8 s + 音频 1.6 + VAE 98.3 s；长序列自动用短 command buffer（`VKOP_GRAPH_SEGMENT=8`） |
+
 ## 协议细节
 
 - **流式**：`stream: true` 走 chunked SSE，事件顺序是
