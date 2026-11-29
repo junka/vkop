@@ -150,9 +150,9 @@ struct Ctx {
     bool tiled = false;
     bool tile128 = false;
     bool ksplit_ok = false;
-    // True when the winning shape is a transB=1 byte weight admitted by the
-    // split-K GEMV's [batch, N, K] form. The WIDE variants keep their
-    // [K, N]-only assumption, so w8_wide_ok must exclude this.
+    // True when the winning shape is a transB=1 byte or fp16 weight admitted
+    // by the split-K GEMV's [batch, N, K] form. The WIDE variants keep their
+    // [K, N]-only assumption, so w8_wide_ok and fp16_wide_ok exclude this.
     bool ksplit_transb = false;
     bool w8_quad = false;
     bool w4_quad = false;
@@ -314,12 +314,22 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
     // lanes busy at decode, i.e. 6.25% occupancy, which is where the 27B's
     // ~20 GB/s and 15x gap to the DRAM floor came from.
     //
-    // The fp16 ksplit kernels (matmul16_ksplit / _wide) still have only the
-    // [K, N] form: their inner loop steps by N. They stay gated on !transB,
-    // and so do the WIDE byte variants.
+    // The plain fp16 GEMV (matmul16_ksplit) has the same [N, K] form
+    // (matmul16_ksplit_transb), which every --hf-checkpoint graph needs: it
+    // keeps the checkpoint's [out, in] rows in place. K even is already
+    // required below. The WIDE fp16 / byte kernels and the 4-bit ones still
+    // have only the [K, N] form and stay gated on !transB (fp16_wide_ok and
+    // w8_wide_ok test ksplit_transb).
     const bool transb_byte_ok =
         f.transB && c.weight_byte && (s.k % 4 == 0);
-    const bool ksplit = c.fused && (!f.transB || transb_byte_ok) &&
+    // Not the attention QK^T forms (epi_bias / attn_softmax): the split-K
+    // fold (ks_store_flat_at) applies neither epilogue, and those transB
+    // shapes keep the column kernels that do.
+    const bool transb_fp16_ok =
+        f.transB && !c.weight_byte && !c.weight_4bit && !f.down_act &&
+        !f.epi_bias && !f.attn_softmax;
+    const bool ksplit = c.fused &&
+                        (!f.transB || transb_byte_ok || transb_fp16_ok) &&
                         (s.n % 4 == 0) && ((s.k % 2) == 0) &&
                         (s.batch * s.m <= 8) && (s.k >= 256);
     c.ksplit_ok = ksplit && !c.tiled;
@@ -671,8 +681,8 @@ bool fp16_wide_ok(const Ctx &c) {
     // (matmul16_w4_ksplit_wide) in the same -DW8_WIDE module. It must not fall
     // into this one: matmul16_ksplit_wide reads B with unpackHalf2x16, which
     // turns packed nibbles into plausible-looking garbage.
-    return c.ksplit_ok && !c.weight_4bit && !c.wide_disabled &&
-           !c.weight_byte && (c.s->n % 8 == 0) &&
+    return c.ksplit_ok && !c.ksplit_transb && !c.weight_4bit &&
+           !c.wide_disabled && !c.weight_byte && (c.s->n % 8 == 0) &&
            (c.wide_forced || c.s->n >= c.wide_thr_fp16);
 }
 

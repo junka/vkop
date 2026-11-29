@@ -1466,12 +1466,75 @@ void matmul16_w4_ksplit() {
 // row instead of one int8 word. Flat split-K layout (quad = lane % ksplit_q,
 // slice = lane / ksplit_q) shared with the int8 kernel so the host's
 // occupancy knob is live here too; folding goes through ks_flat.
+// Split-K GEMV for an fp16 weight stored [batch, N, K] (uPC.transB != 0): the
+// layout an --hf-checkpoint graph keeps, since it references the checkpoint's
+// [out, in] rows in place. Before this the shape fell to matmul16_even_n
+// (16 of 256 lanes busy at decode, ~100 GB/s on M5 Max for a 2048x2048).
+//
+// Same lane mapping and interleaved word walk as matmul16_w8_ksplit_transb
+// (read its comment): slice = lane % n_slice walks words w = slice + n_slice*t,
+// so consecutive lanes read consecutive words of one column and a 32-lane warp
+// at q <= 8 covers one 128-byte line. A word here is two halves (k, k+1), so
+// the walk is over K/2 words. Two words per column per trip -- eight weight
+// loads in flight per lane, as in the byte form.
+//
+// HOST PRECONDITIONS: K even (whole words, and the A half2 alignment), N % 4
+// == 0 (the quad), K >= 256, batch*m <= 8.
+void matmul16_ksplit_transb(int row, int lane, int q, int n_slice) {
+    int quad = lane / n_slice;
+    int slice = lane % n_slice;
+    int ja = (int(gl_WorkGroupID.x) * q + quad) * 4;
+    vec4 s = vec4(0.0);
+    if (ja >= uPC.N) {
+        ks_store_flat_at(s, row, ja, quad, slice);
+        return;
+    }
+    int n = row / uPC.M;
+    int aw0 = (row * uPC.K) >> 1;
+    int kw = uPC.K >> 1;
+    // Word index of column ja's first word; the next columns are kw apart.
+    int bw0 = (bmap(n) * uPC.K * uPC.N + ja * uPC.K) >> 1;
+    int w = slice;
+    for (; w + n_slice < kw; w += 2 * n_slice) {
+        int w2 = w + n_slice;
+        uint r0 = uInputB.data[bw0 + w];
+        uint r1 = uInputB.data[bw0 + w2];
+        uint r2 = uInputB.data[bw0 + kw + w];
+        uint r3 = uInputB.data[bw0 + kw + w2];
+        uint r4 = uInputB.data[bw0 + 2 * kw + w];
+        uint r5 = uInputB.data[bw0 + 2 * kw + w2];
+        uint r6 = uInputB.data[bw0 + 3 * kw + w];
+        uint r7 = uInputB.data[bw0 + 3 * kw + w2];
+        vec2 a0 = unpackA2(uInputA.data[aw0 + w]);
+        vec2 a1 = unpackA2(uInputA.data[aw0 + w2]);
+        s.x += dot(a0, unpackB2(r0)) + dot(a1, unpackB2(r1));
+        s.y += dot(a0, unpackB2(r2)) + dot(a1, unpackB2(r3));
+        s.z += dot(a0, unpackB2(r4)) + dot(a1, unpackB2(r5));
+        s.w += dot(a0, unpackB2(r6)) + dot(a1, unpackB2(r7));
+    }
+    // 0 or 1 more word: the lanes with slice < (K/2) mod n_slice.
+    for (; w < kw; w += n_slice) {
+        vec2 a0 = unpackA2(uInputA.data[aw0 + w]);
+        s.x += dot(a0, unpackB2(uInputB.data[bw0 + w]));
+        s.y += dot(a0, unpackB2(uInputB.data[bw0 + kw + w]));
+        s.z += dot(a0, unpackB2(uInputB.data[bw0 + 2 * kw + w]));
+        s.w += dot(a0, unpackB2(uInputB.data[bw0 + 3 * kw + w]));
+    }
+    ks_store_flat_at(s, row, ja, quad, slice);
+}
+
 void matmul16_ksplit() {
     int row = int(gl_WorkGroupID.y);
     if (row >= uPC.batch * uPC.M) return;
     int lane = int(gl_LocalInvocationID.y) * KSG + int(gl_LocalInvocationID.x);
     int q = uPC.ksplit_q;
     int n_slice = KS_LANES / q;
+    // [batch, N, K]: the K-contiguous lane mapping, a separate body for the
+    // same reason as in matmul16_w8_ksplit.
+    if (uPC.transB != 0) {
+        matmul16_ksplit_transb(row, lane, q, n_slice);
+        return;
+    }
     int quad = lane % q;
     int ja = (int(gl_WorkGroupID.x) * q + quad) * 4;
     int n = row / uPC.M;
@@ -2906,7 +2969,51 @@ void matmul16_tiled128() {
 
 // Odd-N fallback: one thread per output element, fp32 result to scratch;
 // matmul_pack.comp does the half2 pack afterwards.
+// N < 16: the grid is one block column (gx = UP_DIV(N, 16)), so 16 - N of
+// each block row's x-lanes would idle while lane j walks all of K alone -- a
+// 2048-deep dot product on one lane is ~0.13 ms (Qwen2-MoE's shared_expert_gate,
+// N = 1, once per layer per token). Here the row's x-lanes split K instead:
+// lane x owns column j = x % N and K slice x / N of nsl = LX / N interleaved
+// slices, and the slices are summed in a fixed order through ks_flat (free
+// here: only the split-K GEMV uses it, and a dispatch runs one kernel).
+void matmul16_odd_n_narrow() {
+    const int LX = int(gl_WorkGroupSize.x);
+    int x = int(gl_LocalInvocationID.x);
+    int lane = int(gl_LocalInvocationID.y) * LX + x;
+    int yi = int(gl_GlobalInvocationID.y);
+    int N = uPC.N;
+    int nsl = LX / N;
+    int j = x % N;
+    int sl = x / N;
+    int n = yi / uPC.M;
+    int i = yi % uPC.M;
+    bool row_ok = n < uPC.batch;
+    float sum = 0.0;
+    if (row_ok && sl < nsl) {
+        int a_base = n * uPC.M * uPC.K + i * uPC.K;
+        int b_base = bmap(n) * uPC.K * uPC.N;
+        for (int k = sl; k < uPC.K; k += nsl) {
+            int b_idx = (uPC.transB != 0) ? (b_base + j * uPC.K + k)
+                                          : (b_base + k * uPC.N + j);
+            sum += load_a(a_base + k) * load_b(b_idx);
+        }
+    }
+    ks_flat[lane] = vec4(sum);
+    barrier();
+    if (!row_ok || x >= N) return;
+    sum = 0.0;
+    for (int s = 0; s < nsl; ++s) sum += ks_flat[lane + s * N].x;
+    if (uPC.epi_bias != 0) {
+        sum = sum * uPC.epi_scale + epi_bias_at(n, i, j);
+    }
+    uScratch.data[n * uPC.M * uPC.N + i * uPC.N + j] = floatBitsToUint(sum);
+}
+
 void matmul16_odd_n() {
+    if (uPC.N < 16) {  // uniform: a push constant
+        matmul16_odd_n_narrow();
+        return;
+    }
     int j = int(gl_GlobalInvocationID.x);
     int yi = int(gl_GlobalInvocationID.y);
     if (j >= uPC.N) return;

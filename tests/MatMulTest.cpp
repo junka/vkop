@@ -211,6 +211,57 @@ TEST(MatMulTest, MatMulBatchBroadcastWeight) {
     }
 }
 
+// The fp16 split-K GEMV on a [N, K] weight (matmul16_ksplit_transb), the
+// layout every --hf-checkpoint graph keeps. Decode rows (batch*m <= 8,
+// K >= 256): K/2 not a multiple of the lane slice count (ragged last word),
+// N not a multiple of a block's columns (quads past N), one and several rows.
+TEST(MatMulTest, MatMulSplitKGemvTransB) {
+    vkop::tests::ScopedBufferBackend buffer;
+    struct Case {
+        int batch, m, k, n;
+    };
+    const std::vector<Case> cases = {
+        {1, 1, 2048, 2048}, {1, 1, 1410, 68}, {2, 3, 258, 12},
+        {1, 8, 5632, 96},   {1, 1, 256, 4},
+    };
+    for (const auto &c : cases) {
+        MatMulBroadcastWeightTest<uint16_t> t(c.batch, c.m, c.k, c.n, true);
+        EXPECT_TRUE(t.run_test({t.inputa, t.inputb}, {t.output},
+            [](std::unique_ptr<vkop::ops::Operator> &op) {
+                op->setAttribute({{"transB", "1"}});
+            }))
+            << "batch=" << c.batch << " m=" << c.m << " k=" << c.k
+            << " n=" << c.n;
+    }
+}
+
+// Odd N < 16 (matmul16_odd_n_narrow): a block row's x-lanes split K across
+// the few columns. N = 1 is Qwen2-MoE's shared_expert_gate; both layouts,
+// decode and prefill rows, a row count that leaves a block row partly empty.
+TEST(MatMulTest, MatMulNarrowOddN) {
+    vkop::tests::ScopedBufferBackend buffer;
+    struct Case {
+        int batch, m, k, n;
+        bool trans_b;
+    };
+    const std::vector<Case> cases = {
+        {1, 1, 2048, 1, false}, {1, 1, 2048, 1, true}, {2, 3, 300, 3, true},
+        {1, 37, 2048, 1, false}, {1, 5, 129, 7, false}, {1, 2, 1000, 15, true},
+    };
+    for (const auto &c : cases) {
+        MatMulBroadcastWeightTest<uint16_t> t(c.batch, c.m, c.k, c.n,
+                                              c.trans_b);
+        std::unordered_map<std::string, std::string> attrs;
+        if (c.trans_b) attrs["transB"] = "1";
+        EXPECT_TRUE(t.run_test({t.inputa, t.inputb}, {t.output},
+            [attrs](std::unique_ptr<vkop::ops::Operator> &op) {
+                if (!attrs.empty()) op->setAttribute(attrs);
+            }))
+            << "batch=" << c.batch << " m=" << c.m << " k=" << c.k
+            << " n=" << c.n << " transB=" << c.trans_b;
+    }
+}
+
 // The Apple 8x8x8 coopmat GEMM (matmul_coop8.comp, MoltenVK only; elsewhere
 // these shapes run the SIMT tile and the test still holds). It takes the
 // plain fp16 tile shape with N % 64 == 0, K % 16 == 0 and M >= 64: M off the
