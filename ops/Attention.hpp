@@ -260,6 +260,8 @@ class AttentionBuffer : public BufferFactory {
     // readback has moved to refresh_dynamic_params(), which the runtime calls
     // on every round INCLUDING replayed ones. So a replay skips nothing.
     bool did_host_work_last_round() const override {
+        // A Metal 4 round is encoded on the host (try_metal4).
+        if (metal_last_) return true;
         return host_work_observed_ ? host_work_last_round_ : !dyn_live_;
     }
     // Replayability. The PC used to carry kv_len / kv_past, both of which grow
@@ -280,7 +282,7 @@ class AttentionBuffer : public BufferFactory {
     // dispatch whose PC bakes kv_len/kv_past, so it reports "changes" for as
     // long as the last execute() took that route.
     bool recording_changes_per_round() const override {
-        return !dyn_live_ || flash_cache_last_;
+        return !dyn_live_ || flash_cache_last_ || metal_last_;
     }
 
     // The per-round half of the above: refresh the parameter SSBO and the
@@ -463,6 +465,7 @@ class AttentionBuffer : public BufferFactory {
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) override {
         // Inputs: 0=Q, 1=K, 2=V, then [cache,] [mask].
+        metal_last_ = false;
         auto q_shape = inputs[0]->getShape();
         auto k_shape = inputs[1]->getShape();
         const bool has_cache = has_cache_ != 0;
@@ -953,10 +956,10 @@ class AttentionBuffer : public BufferFactory {
             objs_.emplace_back(dummy_buffer_);
         }
 
-        // Metal 4 tensor-op flash attention (core/MetalBridge.mm): the plain
-        // self-attention form only, encoded on the bridge's Metal queue
-        // between two Vulkan submits.
-        if (try_metal4(outputs, rank3, seq_major, has_cache, has_mask,
+        // Metal 4 tensor-op flash attention (core/MetalBridge.mm), encoded
+        // on the bridge's Metal queue between two Vulkan submits: self- or
+        // KV-cache attention, causal and/or an additive mask, GQA.
+        if (try_metal4(outputs, pc, rank3, seq_major, has_cache, has_mask,
                        v_comp_count, batch, heads, kv_heads, seq, kv_len,
                        head_dim)) {
             return;
@@ -1196,38 +1199,86 @@ class AttentionBuffer : public BufferFactory {
     }
 
     bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
-                    bool rank3, bool seq_major, bool has_cache, bool has_mask,
-                    int v_comp_count, int batch, int heads, int kv_heads,
-                    int seq, int kv_len, int head_dim) {
+                    const AttentionPC &pc, bool rank3, bool seq_major,
+                    bool has_cache, bool has_mask, int v_comp_count, int batch,
+                    int heads, int kv_heads, int seq, int kv_len, int head_dim) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_METAL4_ATTN_MIN_ROWS");
             return e ? std::atoi(e) : 256;
         }();
-        // seq_major (rank-3 [S,H,D] or [1,S,H,D]): the kernel reads rows at a
-        // pitch of H*D and heads D apart -- batch 1 only.
-        if (!VulkanCommandBuffer::foreign_queue_hook || fp16_ != 2 ||
-            (rank3 && !seq_major) || (seq_major && batch != 1) ||
-            has_cache || has_mask || causal_ != 0 ||
-            v_comp_count != 0 || kv_heads != heads || kv_len != seq ||
+        const core::ElemKind ek = outputs[0]->elem_kind();
+        const bool half16 = ek == core::ElemKind::kFloat16;
+        // seq_major rank 3 is [S,H,D] (batch 1); a rank-3 [B*H,S,D] is not
+        // taken. A cache must be the activation's own 16-bit type (no fp8
+        // bytes), unrotated (no ring).
+        if (!VulkanCommandBuffer::foreign_queue_hook ||
+            fp16_ != (half16 ? 1 : 2) ||
+            !(half16 || ek == core::ElemKind::kBFloat16) ||
+            (rank3 && !seq_major) || (rank3 && batch != 1) ||
+            v_comp_count != 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
+            (!has_cache && kv_len != seq) ||
+            (has_cache && (pc.cache_fp8 != 0 || pc.ring != 0 || batch != 1 ||
+                           pc.dst_stride < kv_len ||
+                           (pc.inplace == 0 && pc.src_stride < pc.kv_past))) ||
             seq < min_rows ||
-            outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
-            !metal4::attention_eligible(m_dev_.get(), batch * heads, seq, head_dim) ||
-            !metal4::attention_supported(m_dev_.get())) {
+            !metal4::attention_eligible(m_dev_.get(), batch * heads, seq, head_dim)) {
             return false;
         }
-        // objs_[0..3] = Y, Q, K, V (bound above), each a dense [B,H,S,D]
-        // (or [S,H,D] under seq_major).
-        metal4::AttnBF16 a;
-        a.y = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
-        a.q = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-        a.k = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
-        a.v = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
-        if (!a.q || !a.k || !a.v || !a.y) return false;
-        a.heads = batch * heads;
+        // objs_ = Y, Q, K, V, mask|dummy, cache_in|dummy, cache_out|dummy
+        // (bound above).
+        auto buf = [&](int i) {
+            return std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        };
+        const int D = head_dim;
+        metal4::Attn a;
+        a.y = buf(0);
+        a.q = buf(1);
+        a.B = batch;
+        a.H = heads;
+        a.rep = heads / kv_heads;
         a.S = seq;
-        a.D = head_dim;
+        a.kv = kv_len;
+        a.D = D;
         a.scale = scale_;
-        a.seq_major = seq_major;
+        a.half = half16;
+        a.causal = causal_ != 0 || mask_causal_ != 0;
+        if (has_mask) {
+            a.mask = buf(4);
+            if (!a.mask) return false;
+        }
+        a.q_rs = seq_major ? heads * D : D;
+        a.q_hs = seq_major ? D : long(seq) * D;
+        a.q_bs = long(heads) * seq * D;
+        if (has_cache) {
+            // present ([2, Hkv, dst_stride, D]) receives the fresh rows (and
+            // the history when it is not the past buffer), then serves K/V.
+            a.k = a.v = buf(6);
+            a.kn = buf(2);
+            a.vn = buf(3);
+            if (!a.kn || !a.vn) return false;
+            if (pc.inplace == 0) {
+                a.old = buf(5);
+                if (!a.old) return false;
+            }
+            a.append = true;
+            a.Hkv = kv_heads;
+            a.past = pc.kv_past;
+            a.dcap = pc.dst_stride;
+            a.scap = pc.src_stride;
+            a.s_rs = (seq_major ? kv_heads * D : D) / 2;
+            a.s_hs = (seq_major ? D : seq * D) / 2;
+            a.k_rs = D;
+            a.k_hs = long(pc.dst_stride) * D;
+            a.k_bs = 0;
+            a.v_off = long(kv_heads) * pc.dst_stride * D;
+        } else {
+            a.k = buf(2);
+            a.v = buf(3);
+            a.k_rs = seq_major ? kv_heads * D : D;
+            a.k_hs = seq_major ? D : long(kv_len) * D;
+            a.k_bs = long(kv_heads) * kv_len * D;
+        }
+        if (!a.q || !a.k || !a.v || !a.y) return false;
         VulkanDevice *dev = m_dev_.get();
         VulkanCommandBuffer::foreign_queue_hook(
             [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
@@ -1235,8 +1286,8 @@ class AttentionBuffer : public BufferFactory {
                 metal4::attention(dev, a, after, after_val, done, done_val);
             });
         // Encoded on the host every round: never replay a segment that
-        // assumes it is in the Vulkan recording.
-        set_did_host_work_last_round(true);
+        // assumes it is in the Vulkan recording (did_host_work_last_round).
+        metal_last_ = true;
         route_tag_ = "metal4";
         return true;
     }
@@ -1601,6 +1652,8 @@ class AttentionBuffer : public BufferFactory {
     const char *route_tag_ = "";
     // The last execute() was a cache-form round on the tiled route.
     bool flash_cache_last_ = false;
+    // The last execute() ran on the Metal 4 bridge (try_metal4).
+    bool metal_last_ = false;
     std::unique_ptr<VulkanPipeline> flash_pipe_;
     VkDescriptorSet flash_ds_[vkop::kInflight] = {nullptr};
     // Split-KV decode route state (split_route / split_pipeline /

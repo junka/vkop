@@ -229,7 +229,14 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
 // online softmax is plain SIMT code, TPR threads per row, in log2 units, and
 // rescales lazily (FA3): a row's reference max moves only when the new max
 // exceeds it by more than 2^8, so O is rescaled only on the steps where some
-// row moved. P is rounded to bf16 for P·V.
+// row moved. P is rounded to ET for P·V (P <= 2^8, safe in fp16).
+//
+// ET: bfloat or half. Heads z = head0 + tg.y over B*H; query head h of batch b
+// reads kv head h / rep (GQA). Every operand is addressed by (batch, head,
+// row) strides, so [B,H,S,D], seq-major [B,S,H,D] and a KV cache's
+// [2,Hkv,cap,D] slab are all the same kernel. Y uses Q's strides.
+// CAUSAL: query row r sees kv rows j <= past + r (past = kv - S); tiles past
+// a block's last visible row are skipped. MASK: an additive ET bias [B,S,kv].
 const char *kAttnSrc = R"(
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -242,30 +249,36 @@ using namespace mpp::tensor_ops;
 #define SST (BC + 4)
 #define PST (BC + 8)
 #define TH 8.0f
-using TT = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
-// hs: elements between heads; rs: elements between rows of one head
-// (dense [H,S,D]: hs = S*D, rs = D; seq-major [S,H,D]: hs = D, rs = H*D).
-struct AP { int S; float scale; int head0; int rs; long hs; };
+using TT = tensor<device ET, dextents<int32_t, 2>, tensor_inline>;
+struct AP {
+    int S, kv, head0, H, rep, q_rs, k_rs, past;
+    float scale;
+    int pad;
+    long q_hs, q_bs, k_hs, k_bs;
+};
 
-kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
-                 device bfloat *v [[buffer(2)]], device bfloat *y [[buffer(3)]],
+kernel void attn(device ET *q [[buffer(0)]], device ET *k [[buffer(1)]],
+                 device ET *v [[buffer(2)]], device ET *y [[buffer(3)]],
                  constant AP &p [[buffer(4)]],
+                 device const ET *mask [[buffer(5)]],
                  uint2 tg [[threadgroup_position_in_grid]],
                  ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float sS[BQ * SST];
-    threadgroup bfloat sP[BQ * PST];
+    threadgroup ET sP[BQ * PST];
     threadgroup float sA[BQ], sL[BQ];
     threadgroup int sF[2];  // some row's max moved this step (ping-pong)
-    const int S = p.S;
+    const int S = p.S, KV = p.kv;
     const int row0 = int(tg.x) * BQ;
-    const size_t hb = size_t(p.head0 + int(tg.y)) * size_t(p.hs);
-    const array<int32_t, 2> st{1, p.rs};
-    TT Q(q + hb, dextents<int32_t, 2>(D, S), st);
-    TT K(k + hb, dextents<int32_t, 2>(D, S), st);
-    TT V(v + hb, dextents<int32_t, 2>(D, S), st);
+    const int z = p.head0 + int(tg.y);
+    const int b = z / p.H, h = z - b * p.H, hk = h / p.rep;
+    const size_t qb = size_t(b) * size_t(p.q_bs) + size_t(h) * size_t(p.q_hs);
+    const size_t kb = size_t(b) * size_t(p.k_bs) + size_t(hk) * size_t(p.k_hs);
+    TT Q(q + qb, dextents<int32_t, 2>(D, S), array<int32_t, 2>{1, p.q_rs});
+    TT K(k + kb, dextents<int32_t, 2>(D, KV), array<int32_t, 2>{1, p.k_rs});
+    TT V(v + kb, dextents<int32_t, 2>(D, KV), array<int32_t, 2>{1, p.k_rs});
     auto tS = tensor<threadgroup float, extents<int32_t, BC, BQ>, tensor_inline>(
         sS, extents<int32_t, BC, BQ>(), array<int32_t, 2>{1, SST});
-    auto tP = tensor<threadgroup bfloat, extents<int32_t, BC, BQ>, tensor_inline>(
+    auto tP = tensor<threadgroup ET, extents<int32_t, BC, BQ>, tensor_inline>(
         sP, extents<int32_t, BC, BQ>(), array<int32_t, 2>{1, PST});
     constexpr auto dqk = matmul2d_descriptor(BQ, BC, D, false, true, false,
                                              matmul2d_descriptor::mode::multiply);
@@ -282,29 +295,54 @@ kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
         if (oT.is_valid_element(i)) oT[i] = 0.0f;
     const float c = p.scale * 1.4426950408889634f;
     const int r = tid / TPR, part = tid % TPR;
-    float m = -INFINITY, l = 0.0f;
+    // finite start: a row whose first tile is all masked keeps p = 0, not NaN
+    float m = -1e30f, l = 0.0f;
     if (tid < 2) sF[tid] = 0;
     int fp = 0;
-    for (int kv0 = 0; kv0 < S; kv0 += BC, fp ^= 1) {
+#if CAUSAL
+    const int kv_end = min(KV, p.past + row0 + BQ);
+    const int vis = p.past + row0 + r;  // this row's last visible kv row
+#else
+    const int kv_end = KV;
+#endif
+#if MASK
+    const bool mrow = row0 + r < S;
+    device const ET *mr = mask + (size_t(b) * S + size_t(mrow ? row0 + r : 0)) * KV;
+#endif
+    for (int kv0 = 0; kv0 < kv_end; kv0 += BC, fp ^= 1) {
         auto mK = K.slice(0, kv0);
         auto mV = V.slice(0, kv0);
         qk.run(mQ, mK, sT);
         sT.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int lim = min(BC, S - kv0);
-        threadgroup const float *srow = sS + r * SST;
+#if CAUSAL
+        const int lim = min(min(BC, KV - kv0), vis - kv0 + 1);
+#else
+        const int lim = min(BC, KV - kv0);
+#endif
+        threadgroup float *srow = sS + r * SST;
+#if MASK
+        if (mrow)
+            for (int j = part; j < lim; j += TPR)
+                srow[j] = srow[j] * c + float(mr[kv0 + j]) * 1.4426950408889634f;
+        else
+            for (int j = part; j < lim; j += TPR) srow[j] *= c;
+        const float cs = 1.0f;
+#else
+        const float cs = c;
+#endif
         float mx = -INFINITY;
         for (int j = part; j < lim; j += TPR) mx = max(mx, srow[j]);
         for (int o = TPR / 2; o > 0; o >>= 1) mx = max(mx, simd_shuffle_xor(mx, ushort(o)));
-        mx *= c;
+        mx *= cs;
         float a = 1.0f;
         if (mx > m + TH) { a = fast::exp2(m - mx); m = mx; l *= a; }
         float sum = 0.0f;
-        threadgroup bfloat *prow = sP + r * PST;
+        threadgroup ET *prow = sP + r * PST;
         for (int j = part; j < BC; j += TPR) {
-            const float pj = j < lim ? fast::exp2(srow[j] * c - m) : 0.0f;
+            const float pj = j < lim ? fast::exp2(srow[j] * cs - m) : 0.0f;
             sum += pj;
-            prow[j] = bfloat(pj);
+            prow[j] = ET(pj);
         }
         for (int o = TPR / 2; o > 0; o >>= 1) sum += simd_shuffle_xor(sum, ushort(o));
         l += sum;
@@ -319,14 +357,40 @@ kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
         }
         pv.run(tP, mV, oT);
     }
-    if (part == 0) sL[r] = 1.0f / l;
+    if (part == 0) sL[r] = l > 0.0f ? 1.0f / l : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint16_t i = 0; i < oT.get_capacity(); ++i) {
         if (!oT.is_valid_element(i)) continue;
         auto ix = oT.get_multidimensional_index(i);
         const int rr = row0 + ix[1];
-        if (rr < S) y[hb + size_t(rr) * p.rs + ix[0]] = bfloat(oT[i] * sL[ix[1]]);
+        if (rr < S) y[qb + size_t(rr) * p.q_rs + ix[0]] = ET(oT[i] * sL[ix[1]]);
     }
+}
+
+// KV cache append: the S fresh K/V rows (src, row r of kv head hk at
+// hk * s_hs + r * s_rs, in 32-bit words) land at cache rows [past, past + S)
+// of dst ([2, Hkv, dcap, D]); with hist, rows [0, past) are copied from the old
+// cache ([2, Hkv, scap, D]) too. One thread per word.
+struct CP { int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist; };
+kernel void kv_append(device const uint *kn [[buffer(0)]], device const uint *vn [[buffer(1)]],
+                      device const uint *old [[buffer(2)]], device uint *dst [[buffer(3)]],
+                      constant CP &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const int rows = p.hist ? p.past + p.S : p.S;
+    const int total = 2 * p.Hkv * rows * p.W;
+    if (int(gid) >= total) return;
+    const int w = int(gid) % p.W;
+    int t = int(gid) / p.W;
+    const int j = (p.hist ? 0 : p.past) + t % rows;
+    t /= rows;
+    const int hk = t % p.Hkv, cmp = t / p.Hkv;
+    uint val;
+    if (j < p.past) {
+        val = old[(size_t(cmp * p.Hkv + hk) * p.scap + j) * p.W + w];
+    } else {
+        const size_t o = size_t(hk) * p.s_hs + size_t(j - p.past) * p.s_rs + w;
+        val = cmp == 0 ? kn[o] : vn[o];
+    }
+    dst[(size_t(cmp * p.Hkv + hk) * p.dcap + j) * p.W + w] = val;
 }
 )";
 const int kBQ = 64, kBC = 64, kANSG = 4;
@@ -339,8 +403,11 @@ struct Bridge {
     id<MTLCommandQueue> queue = nil;
     // GEMM variants by gemm_variant(), compiled on first use.
     std::unordered_map<int, id<MTLComputePipelineState>> gemm;
-    // Attention by head dim (index 0: D = 64, 1: D = 128); nil: unavailable.
-    id<MTLComputePipelineState> attn[2] = {nil, nil};
+    // Attention variants by attn_variant(), compiled on first use; attn_ok:
+    // the bf16 D=128 form compiled at init (proves the toolchain).
+    std::unordered_map<int, id<MTLComputePipelineState>> attn;
+    id<MTLComputePipelineState> kv_append = nil;
+    bool attn_ok = false;
     std::unique_ptr<VulkanSemaphore> done_sem;           // Metal -> Vulkan
     id<MTLSharedEvent> done_event = nil;
     uint64_t done_val = 0;
@@ -417,6 +484,26 @@ id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
     return ps;
 }
 
+// Attention key: causal | mask << 1 | half << 2 | (D == 128) << 3.
+int attn_variant(int D, bool half, bool causal, bool mask) {
+    return (causal ? 1 : 0) | (mask ? 2 : 0) | (half ? 4 : 0) | (D == 128 ? 8 : 0);
+}
+
+id<MTLComputePipelineState> attn_pipeline(Bridge &br, int variant) {
+    auto &ps = br.attn[variant];
+    if (!ps) {
+        char defs[192];
+        snprintf(defs, sizeof defs,
+                 "#define BQ %d\n#define BC %d\n#define NSG %d\n#define D %d\n#define ET %s\n"
+                 "#define CAUSAL %d\n#define MASK %d\n",
+                 kBQ, kBC, kANSG, (variant & 8) ? 128 : 64, (variant & 4) ? "half" : "bfloat",
+                 variant & 1, (variant >> 1) & 1);
+        ps = compile(br.dev, defs, kAttnSrc, "attn", "tensor-op attention");
+        if (ps && !br.kv_append) br.kv_append = compile(br.dev, defs, kAttnSrc, "kv_append", "kv append");
+    }
+    return ps;
+}
+
 Bridge *bridge_for(VulkanDevice *vdev) {
     static std::mutex mu;
     // Never destroyed: a bridge owns a VkSemaphore, and static destruction
@@ -455,12 +542,7 @@ Bridge *bridge_for(VulkanDevice *vdev) {
         if (!gemm_pipeline(br, 0)) return slot.get();
         const char *aenv = std::getenv("VKOP_METAL4_ATTN");
         if (!(aenv && aenv[0] == '0')) {
-            for (int di = 0; di < 2; ++di) {
-                char defs[128];
-                snprintf(defs, sizeof defs, "#define BQ %d\n#define BC %d\n#define NSG %d\n#define D %d\n",
-                         kBQ, kBC, kANSG, di ? 128 : 64);
-                br.attn[di] = compile(br.dev, defs, kAttnSrc, "attn", "tensor-op attention");
-            }
+            br.attn_ok = attn_pipeline(br, attn_variant(128, false, false, false)) != nil;
         }
         br.queue = [br.dev newCommandQueue];
         br.done_sem = std::make_unique<VulkanSemaphore>(vk, true, 0);
@@ -540,52 +622,79 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
 bool attention_supported(VulkanDevice *dev) {
     if (!dev) return false;
     Bridge *br = bridge_for(dev);
-    return br->ok && (br->attn[0] || br->attn[1]);
+    return br->ok && br->attn_ok;
 }
 
 bool attention_eligible(VulkanDevice *dev, int heads, int S, int D) {
     if (heads < 1 || S < 1 || (D != 64 && D != 128) || !dev) return false;
-    Bridge *br = bridge_for(dev);
-    return br->ok && br->attn[D == 128 ? 1 : 0];
+    return attention_supported(dev);
 }
 
-void attention(VulkanDevice *vdev, const AttnBF16 &a, VkSemaphore after_sem,
+void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
                uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val) {
     Bridge &br = *bridge_for(vdev);
     std::lock_guard<std::mutex> lk(br.mu);
     @autoreleasepool {
-        VkDeviceSize qo = 0, ko = 0, vo = 0, yo = 0;
+        id<MTLComputePipelineState> ps =
+            attn_pipeline(br, attn_variant(a.D, a.half, a.causal, a.mask != nullptr));
+        if (!ps || (a.append && !br.kv_append))
+            throw std::runtime_error("metal4: attention variant failed to compile");
+        VkDeviceSize qo = 0, ko = 0, vo = 0, yo = 0, mo = 0;
         id<MTLBuffer> mq = br.buffer(*a.q, &qo), mk = br.buffer(*a.k, &ko),
                       mv = br.buffer(*a.v, &vo), my = br.buffer(*a.y, &yo);
+        id<MTLBuffer> mm = a.mask ? br.buffer(*a.mask, &mo) : mq;
+        if (!a.mask) mo = qo;
+        const VkDeviceSize vbyte = vo + VkDeviceSize(a.v_off) * 2;
         // The macOS GPU watchdog kills a command buffer that runs for
         // seconds: split the heads so each command buffer stays near 0.5 s
         // (at a pessimistic 10 TFLOP/s). One queue keeps them in order.
-        const double flops_per_head = 4.0 * double(a.S) * a.S * a.D;
-        const int per_cb = std::max(1, std::min(a.heads, int(0.5 * 10e12 / flops_per_head)));
-        for (int h0 = 0; h0 < a.heads; h0 += per_cb) {
-            const int nh = std::min(per_cb, a.heads - h0);
+        const int nz = a.B * a.H;
+        const double flops_per_head =
+            4.0 * double(a.S) * a.kv * a.D * (a.causal ? 0.5 : 1.0);
+        const int per_cb = std::max(1, std::min(nz, int(0.5 * 10e12 / flops_per_head)));
+        struct {
+            int S, kv, head0, H, rep, q_rs, k_rs, past;
+            float scale;
+            int pad;
+            long q_hs, q_bs, k_hs, k_bs;
+        } p{a.S, a.kv, 0, a.H, a.rep, a.q_rs, a.k_rs, a.kv - a.S, a.scale, 0,
+            a.q_hs, a.q_bs, a.k_hs, a.k_bs};
+        for (int z0 = 0; z0 < nz; z0 += per_cb) {
+            const int nh = std::min(per_cb, nz - z0);
             id<MTLCommandBuffer> cb = [br.queue commandBufferWithUnretainedReferences];
-            if (h0 == 0 && after_sem != VK_NULL_HANDLE)
+            if (z0 == 0 && after_sem != VK_NULL_HANDLE)
                 [cb encodeWaitForEvent:br.event(after_sem) value:after_val];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-            [e setComputePipelineState:br.attn[a.D == 128 ? 1 : 0]];
+            if (z0 == 0 && a.append) {
+                VkDeviceSize no = 0, wo = 0, oo = 0;
+                id<MTLBuffer> mkn = br.buffer(*a.kn, &no), mvn = br.buffer(*a.vn, &wo);
+                id<MTLBuffer> mold = a.old ? br.buffer(*a.old, &oo) : mk;
+                if (!a.old) oo = ko;
+                struct { int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist; } cp{
+                    a.D / 2, a.Hkv, a.S, a.past, a.dcap, a.scap, a.s_rs, a.s_hs, a.old ? 1 : 0};
+                const long total = 2L * a.Hkv * (a.old ? a.past + a.S : a.S) * (a.D / 2);
+                [e setComputePipelineState:br.kv_append];
+                [e setBuffer:mkn offset:no atIndex:0];
+                [e setBuffer:mvn offset:wo atIndex:1];
+                [e setBuffer:mold offset:oo atIndex:2];
+                [e setBuffer:mk offset:ko atIndex:3];
+                [e setBytes:&cp length:sizeof cp atIndex:4];
+                [e dispatchThreads:MTLSizeMake(NSUInteger(total), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [e setComputePipelineState:ps];
             [e setBuffer:mq offset:qo atIndex:0];
             [e setBuffer:mk offset:ko atIndex:1];
-            [e setBuffer:mv offset:vo atIndex:2];
+            [e setBuffer:mv offset:vbyte atIndex:2];
             [e setBuffer:my offset:yo atIndex:3];
-            struct {
-                int S;
-                float scale;
-                int head0;
-                int rs;
-                long hs;
-            } p{a.S, a.scale, h0, a.seq_major ? a.heads * a.D : a.D,
-                a.seq_major ? long(a.D) : long(a.S) * a.D};
+            p.head0 = z0;
             [e setBytes:&p length:sizeof p atIndex:4];
+            [e setBuffer:mm offset:mo atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake((a.S + kBQ - 1) / kBQ, nh, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * kANSG, 1, 1)];
             [e endEncoding];
-            if (h0 + nh >= a.heads) [cb encodeSignalEvent:br.done_event value:++br.done_val];
+            if (z0 + nh >= nz) [cb encodeSignalEvent:br.done_event value:++br.done_val];
             [cb commit];
         }
         *done_sem = br.done_sem->getSemaphore();

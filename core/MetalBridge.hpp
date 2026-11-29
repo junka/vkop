@@ -53,25 +53,39 @@ struct GemmW4 {
     bool half = false;
 };
 
-// Y = softmax(Q·Kᵀ * scale)·V per head, no mask, not causal: bf16 Q/K/V/Y
-// [heads, S, D] contiguous (a [B,H,S,D] tensor is B*H heads), or with
-// seq_major the [S, heads, D] layout (batch 1), D = 64 or 128.
-struct AttnBF16 {
-    std::shared_ptr<VulkanBuffer> q, k, v, y;
-    int heads = 0, S = 0, D = 0;
+// Y = softmax(Q·Kᵀ * scale [+ mask])·V per head, Q/K/V/Y bf16 or fp16
+// (half), D = 64 or 128. Heads run over B*H; query head h reads kv head
+// h / rep. Each operand is addressed in elements by strides: Q (and Y) row
+// q_rs, head q_hs, batch q_bs; K and V share k_rs / k_hs / k_bs, V starting
+// v_off elements into its buffer (a KV cache stacks K and V in one).
+// causal: row r sees kv rows j <= kv - S + r. mask: an additive [B, S, kv]
+// bias of the activation type.
+// append: first copy the S fresh rows kn / vn (kv head hk, row r at word
+// hk * s_hs + r * s_rs) into the cache k ([2, Hkv, dcap, D]) at rows
+// [past, past + S); with old != null (present is not the past buffer) the
+// history rows [0, past) are copied from old ([2, Hkv, scap, D]) as well.
+// K/V are then read from that cache.
+struct Attn {
+    std::shared_ptr<VulkanBuffer> q, k, v, y, mask;
+    std::shared_ptr<VulkanBuffer> kn, vn, old;
+    int B = 1, H = 0, rep = 1, S = 0, kv = 0, D = 0;
     float scale = 1.0f;
-    bool seq_major = false;
+    bool half = false, causal = false;
+    int q_rs = 0, k_rs = 0;
+    long q_hs = 0, q_bs = 0, k_hs = 0, k_bs = 0, v_off = 0;
+    bool append = false;
+    int Hkv = 0, past = 0, dcap = 0, scap = 0, s_rs = 0, s_hs = 0;
 };
 
 #ifdef __APPLE__
 // The bridge for this device is usable (Apple GPU, VK_EXT_metal_objects,
 // Metal 4 tensor ops compiled). VKOP_METAL4=0 forces false.
 bool supported(VulkanDevice *dev);
-// The attention kernel compiled too (VKOP_METAL4_ATTN=0 forces false).
+// The attention kernels compile (VKOP_METAL4_ATTN=0 forces false).
 bool attention_supported(VulkanDevice *dev);
-bool attention_eligible(VulkanDevice *dev, int heads, int S, int D);
+bool attention_eligible(VulkanDevice *dev, int heads, int S, int D);  // D 64/128
 // Same contract as gemm_w4.
-void attention(VulkanDevice *dev, const AttnBF16 &a, VkSemaphore after_sem,
+void attention(VulkanDevice *dev, const Attn &a, VkSemaphore after_sem,
                uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val);
 // Shapes the 4-bit GEMM takes (N % 64, K % 64, K % group == 0, even group).
 bool gemm_w4_eligible(int M, int N, int K, int group);
@@ -94,7 +108,7 @@ inline void gemm_w4(VulkanDevice *, const GemmW4 &, VkSemaphore, uint64_t,
                     VkSemaphore *, uint64_t *) {}
 inline bool attention_supported(VulkanDevice *) { return false; }
 inline bool attention_eligible(VulkanDevice *, int, int, int) { return false; }
-inline void attention(VulkanDevice *, const AttnBF16 &, VkSemaphore, uint64_t,
+inline void attention(VulkanDevice *, const Attn &, VkSemaphore, uint64_t,
                       VkSemaphore *, uint64_t *) {}
 #endif
 
