@@ -1,0 +1,54 @@
+#version 450 core
+#extension GL_EXT_control_flow_attributes : enable
+
+// bf16 -> fp16 pre-pass for the bf16 coop8 flash Attention (ops/Attention.hpp,
+// kv16). The flash kernel re-stages every K/V tile once per 64-row Q block, so
+// at long sequences (MiniMax-H3 1080p: 34919 rows, 546 Q blocks per head) the
+// per-tile bf16 decode, range scan and workgroup max dominate its staging.
+// Converting K and V once here lets the kernel stage the fp16 words directly.
+//
+// Values outside fp16's range (|x| > 65504, inf) set the flag word; the flash
+// kernel reads it and then stages from the original bf16 tensors with its
+// range scaling, so the result never depends on the fast path being safe.
+// NaN converts to NaN either way.
+//
+// Elementwise over a contiguous range of bf16 words, 8 elements per lane,
+// grid-stride (a 1080p K is 31M uvec4, past the 65535-workgroup limit).
+
+#include "../common/bf16.comp"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Out4 { uvec4 data[]; } uOut4;
+layout(set = 0, binding = 0) buffer OutW { uint data[]; } uOutW;
+layout(set = 0, binding = 1) readonly buffer In4 { uvec4 data[]; } uIn4;
+
+layout(push_constant) uniform PC {
+    uint n;         // uvec4 (8 elements) to convert
+    uint out_off;   // destination offset in uvec4
+    uint flag_word; // overflow flag, uint index into the destination
+    uint mode;      // 1: only clear the flag (its own dispatch, before)
+} uPC;
+
+void main() {
+    if (uPC.mode == 1u) {
+        if (gl_GlobalInvocationID.x == 0u) uOutW.data[uPC.flag_word] = 0u;
+        return;
+    }
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    bool ovf = false;
+    for (uint i = gl_GlobalInvocationID.x; i < uPC.n; i += stride) {
+        const uvec4 w = uIn4.data[i];
+        uvec4 o;
+        [[unroll]] for (int c = 0; c < 4; ++c) {
+            const vec2 f = unpackBF16x2(w[c]);
+            // NaN compares false: not an overflow
+            ovf = ovf || any(greaterThan(abs(f), vec2(65504.0)));
+            o[c] = packHalf2x16(f);
+        }
+        uOut4.data[uPC.out_off + i] = o;
+    }
+    if (ovf) {
+        atomicOr(uOutW.data[uPC.flag_word], 1u);
+    }
+}

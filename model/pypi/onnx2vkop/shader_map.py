@@ -537,6 +537,8 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # keys, and the coop8 flash build's -DACT_BF16 form on MoltenVK.
         "buffer_attention_flash_bf16",
         "buffer_attention_flash_coop8_bf16",
+        # Its bf16 -> fp16 K/V pre-pass (AttentionBuffer::prepare_kv16).
+        "buffer_attention_kv_f16",
         "buffer_attention_split_bf16",
         "buffer_attention_split_bf16_sg",
     ],

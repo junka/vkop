@@ -61,8 +61,21 @@ struct alignas(16) AttentionPC {
     // Tiled kernels: first workgroup of this dispatch (a long attention is
     // dispatched in chunks of workgroups, see submit_flash).
     int wg_base;
+    // bf16 coop8 flash only: K/V staged from fp16 copies (see prepare_kv16).
+    int kv16;
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
 };
 static_assert(sizeof(AttentionPC) <= 128, "AttentionPC PC overflow");
+
+// attention_kv_f16.comp push constants.
+struct alignas(16) AttentionKvF16PC {
+    uint32_t n;         // uvec4 to convert
+    uint32_t out_off;   // destination offset, uvec4
+    uint32_t flag_word; // overflow flag, uint index
+    uint32_t mode;      // 1: only clear the flag
+};
 
 // Fused attention: P = softmax(Q·Kᵀ*scale + mask); Y = P·V, one dispatch.
 // Replaces the converter's MatMul(QKᵀ) -> [*scale +bias] -> Softmax ->
@@ -940,11 +953,14 @@ class AttentionBuffer : public BufferFactory {
         }
 
         if (use_flash) {
+            const bool kv16 =
+                !has_cache && prepare_kv16(&pc, inputs[1], inputs[2], seq);
             const bool chunked = submit_flash(&pc, dyn_this_round_, grid);
             // A chunked dispatch bakes this round's grid (direct dispatches),
-            // so its recording is not round-invariant.
+            // so its recording is not round-invariant; nor are the kv16
+            // conversions, sized by this round's K/V.
             if (dyn_this_round_) {
-                dyn_live_ = !chunked;
+                dyn_live_ = !chunked && !kv16;
             }
         } else if (use_split) {
             if (dyn_this_round_) {
@@ -1046,6 +1062,7 @@ class AttentionBuffer : public BufferFactory {
             }
             if (c8.first != nullptr) try {
                 flash_wg_base_ = spv_names(c8, "wg_base");
+                flash_kv16_ = fp16_ == 2 && spv_names(c8, "kv16_flag");
                 flash_pipe_ = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                     c8.first, static_cast<int>(c8.second), use_uab, 0,
@@ -1167,6 +1184,123 @@ class AttentionBuffer : public BufferFactory {
             dispatch_and_record(grid, 1, 1, pc);
         }
         return false;
+    }
+
+    // ---- kv16: K/V converted to fp16 once, before the bf16 flash kernel ----
+    // The flash kernel stages each 32-row K/V tile once per 64-row Q block,
+    // and under -DACT_BF16 every staging decodes bf16, scans the tile max
+    // (a workgroup reduction with a barrier) and range-scales into fp16. At
+    // MiniMax-H3 1080p (34919 rows) that is 546 restagings of every tile.
+    // attention_kv_f16.comp converts K and V once into a scratch buffer bound
+    // at binding 5 (the cache slot, unused without a cache) and the kernel
+    // stages those words directly. A value outside fp16's range sets a flag
+    // the kernel reads, and then it stages from the bf16 tensors as before:
+    // the result never depends on the fast path being safe.
+    //
+    // The scratch is shared by every Attention op of the process (each one
+    // re-acquires it per round; 1 GB at 1080p would otherwise be per layer).
+    // Ops in one recording are serialized on it by full memory barriers.
+    // VKOP_ATTN_KV16=0 turns it off; VKOP_ATTN_KV16_MIN_ROWS (default 256)
+    // is the smallest query length that uses it: the conversion is O(kv),
+    // the saving O(seq * kv / 64), and at 16 rows it is a loss.
+    static std::weak_ptr<VulkanBuffer> &kv16_shared() {
+        static std::weak_ptr<VulkanBuffer> buf;
+        return buf;
+    }
+
+    bool prepare_kv16(AttentionPC *pc,
+                      const std::shared_ptr<core::ITensor> &K,
+                      const std::shared_ptr<core::ITensor> &V, int seq) {
+        static const bool enabled = [] {
+            const char *e = std::getenv("VKOP_ATTN_KV16");
+            return !(e && e[0] == '0');
+        }();
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_ATTN_KV16_MIN_ROWS");
+            return e ? std::atoi(e) : 256;
+        }();
+        if (!enabled || !flash_is_coop8_ || !flash_kv16_ || kv16_unavailable_ ||
+            seq < min_rows || pc->kv_past != 0 || pc->v_base_extra != 0 ||
+            pc->v_step_extra != 0 || objs_.size() < 6) {
+            return false;
+        }
+        const int64_t ke = total_elems(K->getShape());
+        const int64_t ve = total_elems(V->getShape());
+        if (ke % 8 != 0 || ve % 8 != 0) return false;
+        if (!kv16_pipe_) {
+            if (!archive_has_spv("buffer_attention_kv_f16")) {
+                kv16_unavailable_ = true;
+                return false;
+            }
+            auto spv = resolve_spv("buffer_attention_kv_f16");
+            kv16_pipe_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>{DESCRIPTOR_TYPE_STORAGE,
+                                              DESCRIPTOR_TYPE_STORAGE},
+                sizeof(AttentionKvF16PC), spv.first,
+                static_cast<int>(spv.second), false, 0, nullptr);
+            for (auto &pair : kv16_ds_) {
+                for (auto &ds : pair) ds = kv16_pipe_->allocDescriptorSets();
+            }
+        }
+        const uint32_t kn = static_cast<uint32_t>(ke / 8);
+        const uint32_t vn = static_cast<uint32_t>(ve / 8);
+        const uint32_t v_off = (kn + 63u) & ~63u;
+        const uint32_t flag_word = (v_off + vn) * 4u;
+        const VkDeviceSize bytes =
+            static_cast<VkDeviceSize>(v_off + vn) * 16 + 256;
+        kv16_buf_ = kv16_shared().lock();
+        if (!kv16_buf_ || kv16_buf_->getSize() < bytes) {
+            kv16_buf_.reset();
+            kv16_buf_ = std::make_shared<VulkanBuffer>(
+                m_dev_, bytes, STORAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            kv16_shared() = kv16_buf_;
+        }
+        std::shared_ptr<VulkanResource> scratch =
+            std::static_pointer_cast<VulkanResource>(kv16_buf_);
+        const std::shared_ptr<VulkanResource> src[2] = {objs_[2], objs_[3]};
+        for (int t = 0; t < 2; ++t) {
+            std::vector<VkWriteDescriptorSet> w(2);
+            const std::shared_ptr<VulkanResource> res[2] = {scratch, src[t]};
+            for (int i = 0; i < 2; ++i) {
+                w[i] = {};
+                w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w[i].dstSet = kv16_ds_[m_id_][t];
+                w[i].dstBinding = static_cast<uint32_t>(i);
+                w[i].descriptorCount = 1;
+                w[i].descriptorType = DESCRIPTOR_TYPE_STORAGE;
+                w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
+                    res[i]->getDescriptorInfo());
+            }
+            kv16_pipe_->updateDescriptorSets(w);
+        }
+        // Earlier users of the shared scratch (another Attention in this
+        // recording) are done reading it; then clear, convert, and publish.
+        m_cmd_->fullMemoryBarrier();
+        kv16_pc_[0] = {0u, 0u, flag_word, 1u};
+        m_cmd_->bind(*kv16_pipe_, kv16_ds_[m_id_][0]);
+        m_cmd_->push_constants(*kv16_pipe_, sizeof(AttentionKvF16PC),
+                               &kv16_pc_[0]);
+        dispatch_and_record(1, 1, 1, &kv16_pc_[0], sizeof(AttentionKvF16PC));
+        m_cmd_->fullMemoryBarrier();
+        kv16_pc_[1] = {kn, 0u, flag_word, 0u};
+        kv16_pc_[2] = {vn, v_off, flag_word, 0u};
+        for (int t = 0; t < 2; ++t) {
+            const uint32_t n = kv16_pc_[1 + t].n;
+            m_cmd_->bind(*kv16_pipe_, kv16_ds_[m_id_][t]);
+            m_cmd_->push_constants(*kv16_pipe_, sizeof(AttentionKvF16PC),
+                                   &kv16_pc_[1 + t]);
+            dispatch_and_record(
+                static_cast<int>(std::min<uint32_t>((n + 255) / 256, 4096u)), 1,
+                1, &kv16_pc_[1 + t], sizeof(AttentionKvF16PC));
+        }
+        m_cmd_->fullMemoryBarrier();
+        objs_[5] = scratch;
+        pc->kv16 = 1;
+        pc->kv16_k_off = 0;
+        pc->kv16_v_off = static_cast<int>(v_off);
+        pc->kv16_flag = static_cast<int>(flag_word);
+        return true;
     }
 
     // ---- split-KV decode route (attention.comp -DKV_SPLIT) ----
@@ -1400,6 +1534,14 @@ class AttentionBuffer : public BufferFactory {
     bool flash_unavailable_ = false;
     // flash_pipe_ is the coopmat build (attention_flash_coop8.comp).
     bool flash_is_coop8_ = false;
+    // kv16 (prepare_kv16): the resolved bf16 coop8 module has the fields,
+    // the converter pipeline, and this op's handle on the shared scratch.
+    bool flash_kv16_ = false;
+    bool kv16_unavailable_ = false;
+    std::unique_ptr<VulkanPipeline> kv16_pipe_;
+    VkDescriptorSet kv16_ds_[vkop::kInflight][2] = {};
+    AttentionKvF16PC kv16_pc_[3] = {};
+    std::shared_ptr<VulkanBuffer> kv16_buf_;
     // Which kernel the last execute() recorded (route_tag()).
     const char *route_tag_ = "";
     // The last execute() was a cache-form round on the tiled route.

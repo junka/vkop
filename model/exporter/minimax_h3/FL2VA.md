@@ -865,10 +865,23 @@ deleted on 2026-11-28. The exporters rebuild any of them.
 - The 4-step LoRA is trained for 768p; try it at 1344×768 (needs the
   activation budget at ~3× the rows).
 - The int4 coop8 B stage's remaining ~7 % against fp16 B (§6a).
-- Attention is already near the coop8 ceiling. 1080p is 35 TFLOP per layer
-  in 3.77 s, about 9.3 TFLOP/s. The bf16 range scaling costs ≤ 1.5–4 %, and
-  most of the rest of the gap to fp16 (3.22 s) is the bf16→fp16 staging
-  conversion. Larger flash tiles do not fit the 32 KB threadgroup memory.
+- Attention. The bf16 coop8 flash kernel stages every K/V tile once per
+  64-row Q block, and each staging decoded bf16, scanned the tile max (a
+  workgroup reduction) and range-scaled into fp16. The op now converts K and
+  V to fp16 once (`attention_kv_f16.comp`, `prepare_kv16` in
+  ops/Attention.hpp) and the kernel stages those words. A value past 65504
+  sets a flag, and the kernel then stages the bf16 tensors as before, so the
+  output is bit-identical either way. The scratch is shared by all Attention
+  ops (1 GB at 1080p). It is on from 256 query rows; `VKOP_ATTN_KV16=0` turns
+  it off.
+  - bench_attention, 56 heads: 34919 rows 3.89 → 3.40–3.53 s (the fp16 op
+    takes 3.44–3.58 s in the same runs); 17375 rows 909 → 798–810 ms;
+    2687 rows 22.0 → 19.7 ms.
+  - 1-layer 1080p DiT: 6.79 → 6.36 s, outputs bit-identical. Turbo 4-step at
+    512×288: 12.39 → 12.10 s/step, latents bit-identical.
+  - Models need the key: `tools/patch_model_shaders.py <model>
+    build/vkop_shaders.bin --add-keys buffer_attention_kv_f16`. A model
+    without it (or with an older flash shader) keeps the old path.
 - 1080p time per block: 451.7 s/step is 9.0 s per block, but one block
   exported at the 1080p geometry (`~/models/tools/prof1080.sh`) runs in
   6.7 s in graph mode. The chunking and submit settings make no difference:

@@ -120,6 +120,14 @@ layout(push_constant) uniform PC_ATTN {
     int split_phase;
     int kv_splits;
     int wg_base;  // first workgroup of this (chunked) dispatch
+    // kv16 (ACT_BF16, no cache): K and V were converted to fp16 by
+    // attention_kv_f16.comp into the buffer at binding 5, at these uvec4
+    // offsets; a set overflow flag (uint index kv16_flag) falls back to
+    // staging the bf16 tensors with range scaling.
+    int kv16;
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
 } uA;
 
 int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
@@ -348,9 +356,35 @@ void main() {
 
     const int kvw = (BC * PK) >> 1; // words per staged K (or V) tile
     const bool v_vec = ((uA.v_base_extra | uA.v_step_extra) & 7) == 0;
+#ifdef ACT_BF16
+    // uniform: one flag word for the whole dispatch
+    const bool kv16 = uA.kv16 != 0 && uCacheIn.data[uA.kv16_flag] == 0u;
+#endif
     for (int t0 = 0; t0 < t_end; t0 += BC) {
         barrier(); // previous tile's (or the Q staging's) readers are done
 #ifdef ACT_BF16
+        bool v_moved = false;
+        float valpha = 1.0;
+        float s_scale = uA.scale * exp2(float(eq));
+        if (kv16) {
+            // fp16 copies, in range: no scan, no scale (ek = ev = 0)
+            [[unroll]] for (int it = 0; it < 2; ++it) {
+                int e = lid + it * 256;
+                if (e < BC * HQ) {
+                    int rr = e / HQ;
+                    int w = e - rr * HQ;
+                    int j = t0 + rr;
+                    uvec4 kw = uvec4(0u);
+                    uvec4 vw = uvec4(0u);
+                    if (j < kv) {
+                        kw = uCacheIn4.data[uA.kv16_k_off + ((k_base + j * kv_step) >> 3) + w];
+                        vw = uCacheIn4.data[uA.kv16_v_off + ((v_base + j * v_step) >> 3) + w];
+                    }
+                    sPool[rr * PKV + w] = kw;
+                    sPool[(kvw >> 2) + rr * PKV + w] = vw;
+                }
+            }
+        } else {
         // BC * HQ <= 32 * 16 = 2 * 256 uvec4 per lane for each of K and V.
         // A V row off the 8-element grid (v_vec false) is gathered by words.
         uvec4 kr[2];
@@ -390,8 +424,8 @@ void main() {
         const int ek = range_exp(kvm.x);
         const int ev_tile = range_exp(kvm.y);
         // V's reference only rises; a rise rescales O below (uniform).
-        const bool v_moved = ev_tile > ev_ref;
-        const float valpha = v_moved ? exp2(float(ev_ref - ev_tile)) : 1.0;
+        v_moved = ev_tile > ev_ref;
+        valpha = v_moved ? exp2(float(ev_ref - ev_tile)) : 1.0;
         ev_ref = max(ev_ref, ev_tile);
         [[unroll]] for (int it = 0; it < 2; ++it) {
             int e = lid + it * 256;
@@ -403,7 +437,8 @@ void main() {
                     to_half8(vr[it], exp2(float(-ev_ref)));
             }
         }
-        const float s_scale = uA.scale * exp2(float(eq + ek));
+        s_scale = uA.scale * exp2(float(eq + ek));
+        }
 #else
         const bool v_moved = false;
         const float valpha = 1.0;
