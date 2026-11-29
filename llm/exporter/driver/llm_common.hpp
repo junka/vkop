@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -395,6 +396,88 @@ struct SampleParams {
 //     real tail) redraws over the full row. The result has exactly the
 //     softmax distribution; only the RNG stream differs from pick().
 // Anything else falls back to pick() on the full row (`full_row`).
+// ------------------------------------------------------------ SegmentTuner --
+// Picks Runtime::set_graph_segment per row count q by measuring. Graph-mode
+// segments are recorded and submitted progressively, so the segment length
+// sets how CPU recording overlaps GPU work; the best length depends on the
+// model and on q (Qwen3.5-0.8B release: 64 levels for q=1, 48 for a 2..8-row
+// verify -- 12.7 vs 11.4 ms at q=2). For each new q it skips one warm-up Run, then
+// cycles the candidates `reps` times (interleaved, so drift hits all alike)
+// and keeps the one with the lowest minimum run time -- unless it beats the
+// default 64 by less than 3 %, then 64 stays. VKOP_SEG_TUNE=0 turns it
+// off (the runtime default, or VKOP_GRAPH_SEGMENT, applies).
+class SegmentTuner {
+  public:
+    explicit SegmentTuner(std::vector<int> candidates = {32, 48, 64, 96},
+                          int reps = 3)
+        : cands_(std::move(candidates)), reps_(reps) {
+        const char *e = std::getenv("VKOP_SEG_TUNE");
+        enabled_ = !(e && std::strcmp(e, "0") == 0) &&
+                   std::getenv("VKOP_GRAPH_SEGMENT") == nullptr &&
+                   !cands_.empty() && reps_ > 0;
+    }
+
+    bool enabled() const { return enabled_; }
+    // Runs a q needs before its choice is final (warm-up included).
+    int trials() const {
+        return enabled_ ? 1 + static_cast<int>(cands_.size()) * reps_ : 0;
+    }
+
+    // Segment length for the next Run with q rows (0 = runtime default).
+    int pick(int q) {
+        if (!enabled_) return 0;
+        State &st = state_[q];
+        if (st.best > 0) return st.best;
+        if (st.runs == 0) return 0;   // warm-up: whatever the default is
+        return cands_[(st.runs - 1) % cands_.size()];
+    }
+
+    // The Run that used pick(q) took `ms`.
+    void report(int q, double ms) {
+        if (!enabled_) return;
+        State &st = state_[q];
+        if (st.best > 0) return;
+        if (st.min_ms.empty()) st.min_ms.assign(cands_.size(), 1e30);
+        if (st.runs > 0) {
+            double &m = st.min_ms[(st.runs - 1) % cands_.size()];
+            m = std::min(m, ms);
+        }
+        if (++st.runs >= trials()) {
+            size_t bi = 0;
+            for (size_t i = 1; i < cands_.size(); ++i)
+                if (st.min_ms[i] < st.min_ms[bi]) bi = i;
+            // Keep the runtime default unless another length is clearly
+            // faster: a 2 % win in three samples is noise (q=1 picked 48
+            // over 64 on 10.29 vs 10.51 ms and then ran 0.3 ms slower).
+            for (size_t i = 0; i < cands_.size(); ++i)
+                if (cands_[i] == kDefault &&
+                    st.min_ms[bi] > st.min_ms[i] * (1.0 - kMargin))
+                    bi = i;
+            st.best = cands_[bi];
+            if (std::getenv("VKOP_SEG_TUNE_LOG")) {
+                std::printf("[segtune] q=%d ->", q);
+                for (size_t i = 0; i < cands_.size(); ++i)
+                    std::printf(" %d:%.2f", cands_[i], st.min_ms[i]);
+                std::printf("  pick %d\n", st.best);
+                std::fflush(stdout);
+            }
+        }
+    }
+
+  private:
+    static constexpr int kDefault = 64;        // Runtime's own default
+    static constexpr double kMargin = 0.03;    // required win over it
+    struct State {
+        int runs = 0;
+        int best = 0;
+        std::vector<double> min_ms;
+    };
+    std::vector<int> cands_;
+    int reps_;
+    bool enabled_ = false;
+    std::map<int, State> state_;
+};
+
 class Sampler {
   public:
     explicit Sampler(uint64_t seed = 0) : rng_(seed) {}

@@ -4061,7 +4061,7 @@ double Runtime::Run() {
     // nonsensical. A one-shot warning is emitted so the operator knows their
     // setting was overridden, rather than silently doing something unexpected.
     static bool gs_warned = false;
-    int graph_segment = 64;
+    int graph_segment = graph_segment_hint_ > 0 ? graph_segment_hint_ : 64;
     if (const char *gse = std::getenv("VKOP_GRAPH_SEGMENT")) {
         graph_segment = std::atoi(gse);
         if (graph_segment <= 0) {

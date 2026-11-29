@@ -95,6 +95,7 @@ class Runtime {
                                    const std::vector<bool> &side_effect);
 
   private:
+    int graph_segment_hint_ = 0;
     // Graph precision for the tensors this Runtime allocates (outputs at load
     // time, plus the fallback for ops whose own dtypes are not informative).
     // The fp16/fp32 shader module is picked per op from the tensor dtype, so
@@ -424,6 +425,15 @@ class Runtime {
     size_t shader_archive_entries() const {
         return shader_archive_ ? shader_archive_->entry_count() : 0;
     }
+
+    // Levels per graph-mode segment for the following Run()s (0 = default
+    // 64). Segments are recorded and submitted progressively, so this sets
+    // how CPU recording overlaps GPU work, and the best value depends on how
+    // much GPU work a level carries: Qwen3.5-0.8B decode (q=1) is fastest at
+    // 64, a 2..8-row speculative verify at 48. VKOP_GRAPH_SEGMENT, when set,
+    // overrides this for A/B runs.
+    void set_graph_segment(int levels) { graph_segment_hint_ = levels; }
+    int graph_segment() const { return graph_segment_hint_; }
 
     // Drop every op's cached recording (back to FRESH) so the next Run()
     // re-records all. Call across a phase boundary where shapes change en masse

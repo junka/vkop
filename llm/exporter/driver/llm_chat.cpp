@@ -563,6 +563,8 @@ int main(int argc, char** argv) {
     // 状态，advance() 把输出拷回输入。状态只能往前推、不能回退到任意位置 ——
     // 所以前缀复用只在新 prompt 完整覆盖上一轮全部序列时成立（见下面 P 的处理）。
     LinearState lin(rt, cmdpool);
+    // Per-q graph segment length, measured (llm_common.hpp SegmentTuner).
+    vkop::llm::SegmentTuner seg_tuner;
     if (lin.present()) {
         if (rt->GetInput("kv_ring_head") != nullptr)
             throw std::runtime_error("linear-attention state + KV ring is unsupported");
@@ -1034,6 +1036,7 @@ int main(int argc, char** argv) {
         std::printf("  upload ok, calling Run()...\n"); std::fflush(stdout);
 
         auto t_prefill_start = std::chrono::steady_clock::now();
+        rt->set_graph_segment(0);   // prefill keeps the runtime default
         double run_ms = rt->Run();
         auto t_prefill_end = std::chrono::steady_clock::now();
         ms += run_ms;
@@ -1224,7 +1227,8 @@ int main(int argc, char** argv) {
                           : std::vector<uint32_t>{1u, static_cast<uint32_t>(q)};
                 auto ab = causal_bias(q, past_len + q);
                 std::vector<double> run_v, wall_v;
-                for (int r = 0; r < reps + 3; ++r) {
+                const int warm = 3 + seg_tuner.trials();
+                for (int r = 0; r < reps + warm; ++r) {
                     auto tw = std::chrono::steady_clock::now();
                     fill_fp16_input(rt, "inputs_embeds",
                                     {1u, static_cast<uint32_t>(q),
@@ -1239,6 +1243,7 @@ int main(int argc, char** argv) {
                     upload_input(cmdpool, rt->GetInput("inputs_embeds"));
                     upload_input(cmdpool, rt->GetInput("position_ids"));
                     upload_input(cmdpool, rt->GetInput("attention_bias"));
+                    rt->set_graph_segment(seg_tuner.pick(q));
                     auto t0 = std::chrono::steady_clock::now();
                     rt->Run();
                     int nidx = 0;
@@ -1248,11 +1253,13 @@ int main(int argc, char** argv) {
                         nidx = static_cast<int>(ti->num_elements());
                     }
                     auto t1 = std::chrono::steady_clock::now();
+                    seg_tuner.report(q, std::chrono::duration<double, std::milli>(
+                                            t1 - t0).count());
                     if (lin.present()) lin.advance();
                     if (r == 0 && nidx != q)
                         std::printf("[vbench] WARN q=%d but %d top-1 rows "
                                     "(graph not --all-logits-rows?)\n", q, nidx);
-                    if (r < 3) continue;   // record + warm-up
+                    if (r < warm) continue;   // record, warm-up, tuning
                     run_v.push_back(std::chrono::duration<double, std::milli>(
                         t1 - t0).count());
                     wall_v.push_back(std::chrono::duration<double, std::milli>(
@@ -1260,9 +1267,9 @@ int main(int argc, char** argv) {
                 }
                 std::sort(run_v.begin(), run_v.end());
                 std::sort(wall_v.begin(), wall_v.end());
-                std::printf("[vbench] past=%d q=%d  run median %.2f ms (min "
+                std::printf("[vbench] past=%d q=%d seg=%d  run median %.2f ms (min "
                             "%.2f)  wall median %.2f ms  -> %.2f ms/row\n",
-                            past_len, q, run_v[run_v.size() / 2], run_v[0],
+                            past_len, q, seg_tuner.pick(q), run_v[run_v.size() / 2], run_v[0],
                             wall_v[wall_v.size() / 2],
                             run_v[run_v.size() / 2] / q);
                 std::fflush(stdout);
@@ -1318,9 +1325,11 @@ int main(int argc, char** argv) {
                         static_cast<int64_t>(dec_base + past_len) + rope_delta,
                         past_len + 1);
 
+            rt->set_graph_segment(seg_tuner.pick(1));
             auto t0 = std::chrono::steady_clock::now();
             ms = rt->Run();
             auto t1 = std::chrono::steady_clock::now();
+            seg_tuner.report(1, ms);
             next_id = pick();
             out_ids.push_back(static_cast<uint32_t>(next_id));
             // argmax 读回了 logits，GPU 已空闲；本步喂进去的 token 折进状态。
