@@ -6436,7 +6436,7 @@ class FusionOptimizer:
     # to [x, Wgu, Wgu_scale] with the two tables interleaved like the columns.
     # Any other quantized pair keeps the unfused graph.
     @staticmethod
-    def _streamed_4bit_pair(dag_model, gate, up):
+    def _streamed_4bit_pair(dag_model, gate, up, trans_b=False):
         """(eg, eu) when gate/up are a foldable streamed 4-bit pair, else None.
 
         Both B operands deferred under the same grouped 4-bit format and group,
@@ -6455,9 +6455,17 @@ class FusionOptimizer:
         want = 4 if eg.get("quant") == "nvfp4" else 3
         if len(gate.inputs) != want or len(up.inputs) != want:
             return None
+        # trans_b: both sources the checkpoint's [N, K] rows (an
+        # --hf-checkpoint graph). The fold interleaves ROWS, and the [K, N]
+        # flip (KnWeightLayout) later turns that into the column interleave
+        # the kernels read; int8 joins the 4-bit formats there. nvfp4 re-derives
+        # its two scale levels from the [K, N] interleave, so it stays [K, N]
+        # only.
+        allowed = ("int4", "nf4", "int8") if trans_b else \
+            ("int4", "nf4", "nvfp4")
         for e, node in ((eg, gate), (eu, up)):
-            if (e.get("quant") not in ("int4", "nf4", "nvfp4")
-                    or e.get("transposed")
+            if (e.get("quant") not in allowed
+                    or bool(e.get("transposed")) != bool(trans_b)
                     or e.get("transpose_payload") or e.get("interleave")
                     or e.get("lane_major") or not e.get("scale")
                     or node.inputs[2]["name"] != e["scale"]
@@ -6468,9 +6476,10 @@ class FusionOptimizer:
                     or node.inputs[3]["name"] != e["scale_global"]
                     or e["scale_global"] not in dag_model.initializers):
                 return None
+        grouped = eg["quant"] != "int8"
         if (eg["quant"] != eu["quant"]
                 or int(eg.get("group") or 0) != int(eu.get("group") or 0)
-                or int(eg.get("group") or 0) <= 0
+                or (grouped and int(eg.get("group") or 0) <= 0)
                 or eg.get("src_dtype") != eu.get("src_dtype")):
             return None
         return eg, eu
@@ -6532,20 +6541,21 @@ class FusionOptimizer:
                         break
             if gate is None or gate is up or len(gate.inputs) not in (2, 3, 4):
                 continue
+            # transB: both weights the checkpoint's [N, K] rows (an
+            # --hf-checkpoint graph references them in place). The fold's B
+            # is then [2N, K] with ROWS interleaved four at a time; a streamed
+            # int8/int4 pair keeps that order (InterleavedReader rows mode)
+            # until KnWeightLayout flips it to the [K, 2N] column interleave.
+            tb_g = int(gate.attributes.get("transB", 0) or 0)
+            tb_u = int(up.attributes.get("transB", 0) or 0)
+            if tb_g != tb_u:
+                continue
             quant_pair = None
             if len(gate.inputs) >= 3 or len(up.inputs) >= 3:
                 quant_pair = FusionOptimizer._streamed_4bit_pair(
-                    dag_model, gate, up)
+                    dag_model, gate, up, trans_b=bool(tb_g))
                 if quant_pair is None:
                     continue
-            # transB: both weights the checkpoint's [N, K] rows (an
-            # --hf-checkpoint graph references them in place). Float only --
-            # the fold's B is then [2N, K] with ROWS interleaved four at a
-            # time, which no quantized payload has a layout for.
-            tb_g = int(gate.attributes.get("transB", 0) or 0)
-            tb_u = int(up.attributes.get("transB", 0) or 0)
-            if tb_g != tb_u or (tb_g and quant_pair is not None):
-                continue
             if any(k != "transB" for k in list(gate.attributes) + list(up.attributes)):
                 continue
             x, wg = gate.inputs[:2]
@@ -6582,8 +6592,10 @@ class FusionOptimizer:
                 # interleave needs the two to line up row for row.
                 sg = inits[quant_pair[0]["scale"]]
                 su = inits[quant_pair[1]["scale"]]
-                if list(sg.dims) != list(su.dims) or len(sg.dims) != 2 \
-                        or int(sg.dims[1]) != n_dim:
+                # int8: one scale per output column, [N].
+                if list(sg.dims) != list(su.dims) or int(sg.dims[-1]) != n_dim \
+                        or len(sg.dims) != (1 if quant_pair[0]["quant"] ==
+                                            "int8" else 2):
                     continue
                 # Each scale must be read by its MatMul alone: the fold
                 # replaces both tables with the interleaved one.
@@ -6842,13 +6854,16 @@ class FusionOptimizer:
                 scale_name = name + "_scale"
                 sg = numpy_helper.to_array(inits[eg["scale"]])
                 su = numpy_helper.to_array(inits[eu["scale"]])
-                groups = sg.shape[0]
+                # int8's per-column [N] scale is one row of the same table.
+                flat = sg.ndim == 1
+                groups = 1 if flat else sg.shape[0]
                 sgu = np.concatenate(
                     [sg.reshape(groups, n_dim // 4, 4),
                      su.reshape(groups, n_dim // 4, 4)], axis=2)
+                sgu = sgu.reshape((2 * n_dim,) if flat
+                                  else (groups, 2 * n_dim))
                 scale_init = numpy_helper.from_array(
-                    np.ascontiguousarray(
-                        sgu.reshape(groups, 2 * n_dim), dtype=np.float32),
+                    np.ascontiguousarray(sgu, dtype=np.float32),
                     scale_name)
                 scale_init.data_type = TensorProto.FLOAT
                 del inits[eg["scale"]]
@@ -6857,7 +6872,7 @@ class FusionOptimizer:
                 entry["scale"] = scale_name
                 entry.pop("scale_values", None)
                 quant_scale = {"name": scale_name,
-                               "shape": [groups, 2 * n_dim]}
+                               "shape": list(sgu.shape)}
             deferred[name] = entry
             deferred.pop(wg, None)
             deferred.pop(wu, None)
@@ -9611,14 +9626,16 @@ class Quantizer:
                 "weight of a down_act fold (its kernel ABI reads a float "
                 "weight and has no dequant scale slot)")
         if "swiglu" in folded and family != "4bit":
-            # 4-bit is the one quantized form the swiglu epilogue implements:
-            # the nibble WIDE GEMV stores through ks_store_wide, which carries
-            # the activation. Every other payload hits a store that has no
-            # swiglu arm (int8/fp8 through ks_store_wide_w8) or a node whose
-            # admission requires a float B.
+            # In memory, 4-bit is the one quantized form this pass encodes for
+            # a folded weight. int8 has a runtime swiglu arm too (the int8
+            # WIDE store, ks_store_wide_w8, under wide == 2), but it reaches it
+            # only through the STREAMED fold, which quantizes gate and up
+            # before interleaving them (weight_stream / quant_payload); a
+            # hydrated folded weight stays float under int8. fp8 has no arm.
             reasons.append(
-                "weight of a swiglu fold (only the float and 4-bit forms of "
-                "its epilogue exist; this format has no dequant scale slot)")
+                "weight of a swiglu fold (in memory only the float and 4-bit "
+                "forms are encoded; streamed int8 folds are quantized "
+                "upstream)")
 
         is_b_operand = all(
             len(node.inputs) > 1 and node.inputs[1]["name"] == name
@@ -9883,6 +9900,13 @@ class Quantizer:
                     and len(node.inputs) ==
                     (4 if payload.data_type == onnx.TensorProto.FLOAT4E2M1
                      else 3)):
+                continue
+            # int8 [x, W, column_scale]: the streamed fold's output; the int8
+            # WIDE GEMV stores it through ks_store_wide_w8's swiglu arm and
+            # every other int8 route through the scratch+pack pass.
+            if (payload is not None
+                    and payload.data_type == onnx.TensorProto.INT8
+                    and len(node.inputs) == 3):
                 continue
             out_name = node.outputs[0]["name"] if node.outputs else "?"
             got = (onnx.TensorProto.DataType.Name(payload.data_type)

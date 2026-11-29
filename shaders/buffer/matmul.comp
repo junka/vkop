@@ -1955,6 +1955,24 @@ void ks_store_wide_w8(vec4 s0, vec4 s1, vec4 s2, vec4 s3, int row, int c) {
                    uintBitsToFloat(uScale.data[c + 13]),
                    uintBitsToFloat(uScale.data[c + 14]),
                    uintBitsToFloat(uScale.data[c + 15]));
+    if (uPC.wide == 2) {
+        // SwiGLU gate/up fold over an int8 [K, 2N] B (columns interleaved
+        // four at a time, scales the same): this lane's sixteen columns are
+        // gate/up/gate/up quads, i.e. output columns c/2 .. c/2+7 of the
+        // [rows, N/2] result. Applied after the per-column dequant scale,
+        // the order a float kernel applies it in. N % 8 == 0 (host gate), so
+        // a lane whose second pair is past the end has a whole first pair.
+        int o = row * (uPC.N >> 1) + (c >> 1);
+        vec4 h0 = v0 / (1.0 + exp(-v0)) * v1;
+        uOutput.data[o >> 1] = ENC2(h0.xy);
+        uOutput.data[(o >> 1) + 1] = ENC2(h0.zw);
+        if (c + 15 < uPC.N) {
+            vec4 h1 = v2 / (1.0 + exp(-v2)) * v3;
+            uOutput.data[(o >> 1) + 2] = ENC2(h1.xy);
+            uOutput.data[(o >> 1) + 3] = ENC2(h1.zw);
+        }
+        return;
+    }
     int out_idx = row * uPC.N + c;
     uOutput.data[out_idx >> 1] = ENC2(v0.xy);
     if (c + 3 < uPC.N) uOutput.data[(out_idx + 2) >> 1] = ENC2(v0.zw);

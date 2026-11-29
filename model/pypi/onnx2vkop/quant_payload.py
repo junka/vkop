@@ -466,21 +466,30 @@ class InterleavedReader:
 
     def __init__(self, entry, name, path_for=None):
         spec = entry["interleave"]
-        if spec.get("rows"):
-            # The transB form ([2N, K], rows interleaved) is an fp16
-            # pass-through only; nothing encodes it.
-            raise ValueError(f"'{name}': a row-interleaved SwiGLU weight "
-                             "has no quantizing reader")
         self.name = name
+        # rows: the transB form. Gate and up are the checkpoint's [N, K]
+        # rows and the fused weight is [2N, K] with ROWS interleaved four at
+        # a time (g0..g3 u0..u3 g4 ..); each row is an output column, so a
+        # per-row quantizer scale is the column's scale, and KnWeightLayout's
+        # flip later turns the row interleave into the column interleave.
+        self.rows = bool(spec.get("rows"))
         self.g = WeightReader(spec["g"], name + " (gate)", path_for=path_for)
         self.u = WeightReader(spec["u"], name + " (up)", path_for=path_for)
-        if (self.g.k, self.g.n) != (self.u.k, self.u.n) or self.g.n % 4:
+        if (self.g.k, self.g.n) != (self.u.k, self.u.n) or \
+                (self.g.k if self.rows else self.g.n) % 4:
             raise ValueError(
                 f"'{name}': gate {self.g.k}x{self.g.n} and up "
-                f"{self.u.k}x{self.u.n} cannot interleave four columns at a time")
-        self.k, self.n = self.g.k, 2 * self.g.n
+                f"{self.u.k}x{self.u.n} cannot interleave four "
+                f"{'rows' if self.rows else 'columns'} at a time")
+        if self.rows:
+            self.k, self.n = 2 * self.g.k, self.g.n
+        else:
+            self.k, self.n = self.g.k, 2 * self.g.n
 
     def bands(self, block=None):
+        if self.rows:
+            yield from self._row_bands(block)
+            return
         half = self.g.n
         if block is None:
             block = default_block(self.n)
@@ -492,6 +501,26 @@ class InterleavedReader:
             yield og, np.concatenate(
                 [bg.reshape(rows, half // 4, 4), bu.reshape(rows, half // 4, 4)],
                 axis=2).reshape(rows, 2 * half)
+
+
+def _interleaved_row_bands(self, block=None):
+    """Bands of the [2N, K] row interleave: `block` fused rows (rounded down
+    to a multiple of 8, so each source contributes whole groups of four)."""
+    if block is None:
+        block = default_block(self.n)
+    half = max(4, (int(block) // 2) & ~3)
+    for (og, bg), (ou, bu) in zip(self.g.bands(half), self.u.bands(half)):
+        if og != ou or bg.shape != bu.shape or bg.shape[0] % 4:
+            raise ValueError(
+                f"'{self.name}': gate and up row bands disagree at "
+                f"{og}/{ou} ({bg.shape} vs {bu.shape})")
+        r = bg.shape[0]
+        yield 2 * og, np.concatenate(
+            [bg.reshape(r // 4, 4, self.n), bu.reshape(r // 4, 4, self.n)],
+            axis=1).reshape(2 * r, self.n)
+
+
+InterleavedReader._row_bands = _interleaved_row_bands
 
 
 def reader_for(entry, name, path_for=None):

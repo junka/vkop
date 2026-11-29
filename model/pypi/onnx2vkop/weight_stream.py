@@ -1402,7 +1402,7 @@ def _write_quantized(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
     if entry.get("transpose_payload"):
         return _write_quantized_transposed(entry, out_f, base_dir, dag_model)
 
-    reader = quant_payload.WeightReader(
+    reader = quant_payload.reader_for(
         entry, entry["name"],
         path_for=lambda e: source_read_path(e, out_f, base_dir))
     # Which stored axis holds the output columns -- recorded by prepare while
@@ -1591,7 +1591,7 @@ def _write_quantized_transposed(entry: dict, out_f, base_dir: str,
     """
     from . import quant_payload
 
-    reader = quant_payload.WeightReader(
+    reader = quant_payload.reader_for(
         entry, entry["name"],
         path_for=lambda e: source_read_path(e, out_f, base_dir))
     transposed = bool(entry.get("transposed"))

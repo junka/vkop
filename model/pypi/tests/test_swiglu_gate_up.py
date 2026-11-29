@@ -250,29 +250,40 @@ def test_4bit_converts_a_folded_gate_up_weight(fmt, quantize):
     Quantizer._validate_folded_weights(m)
 
 
-def test_a_byte_quantized_folded_weight_is_refused_by_the_validator():
-    """If a byte payload ever reached the fold, the conversion fails instead of
-    shipping.
+def _byte_folded(dtype):
+    m, _, _ = build()
+    assert fold_all(m) == 1
+    fused = [n for n in m.nodes.values() if n.attributes.get("swiglu")][0]
+    name = fused.inputs[1]["name"]
+    fake = numpy_helper.from_array(np.zeros((K, 2 * N_UP), dtype=np.uint8),
+                                   name)
+    fake.data_type = dtype
+    m.initializers[name] = fake
+    m.initializers[name + "_scale"] = numpy_helper.from_array(
+        np.ones(2 * N_UP, dtype=np.float32), name + "_scale")
+    fused.inputs.append({"name": name + "_scale", "shape": [2 * N_UP]})
+    return m
+
+
+def test_an_fp8_folded_weight_is_refused_by_the_validator():
+    """If an fp8 payload ever reached the fold, the conversion fails instead
+    of shipping: no fp8 store has a swiglu arm.
 
     This is the fail-closed half: PreQuantizedWeights can import somebody
     else's payload and weight_stream can encode a streamed one, so the gate is
     not the only route to a quantized folded weight. The validator runs at the
     end of the quantization stage in converter.py.
     """
-    m, _, _ = build()
-    assert fold_all(m) == 1
-    fused = [n for n in m.nodes.values() if n.attributes.get("swiglu")][0]
-    name = fused.inputs[1]["name"]
-
-    fake = numpy_helper.from_array(np.zeros((K, 2 * N_UP), dtype=np.int8), name)
-    fake.data_type = TensorProto.INT8
-    m.initializers[name] = fake
-    m.initializers[name + "_scale"] = numpy_helper.from_array(
-        np.ones(2 * N_UP, dtype=np.float32), name + "_scale")
-    fused.inputs.append({"name": name + "_scale", "shape": [2 * N_UP]})
-
     with pytest.raises(ValueError, match="swiglu"):
-        Quantizer._validate_folded_weights(m)
+        Quantizer._validate_folded_weights(
+            _byte_folded(TensorProto.FLOAT8E4M3FN))
+
+
+def test_an_int8_folded_weight_with_its_column_scale_is_accepted():
+    """int8 [x, W, column_scale] is the streamed fold's output: the int8 WIDE
+    store (ks_store_wide_w8) carries a swiglu arm, the other int8 routes the
+    scratch+pack pass (tests/MatMulTest.cpp MatMulInt8SwigluGateUp)."""
+    Quantizer._validate_folded_weights(_byte_folded(TensorProto.INT8))
 
 
 # ---- transB: an --hf-checkpoint pair ([N, K] rows read with transB=1) ----

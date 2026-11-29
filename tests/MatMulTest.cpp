@@ -746,10 +746,15 @@ public:
     std::shared_ptr<Tensor<float>> scale_data;
     std::shared_ptr<Tensor<T>> output;
 
-    MatMulInt8Test(int batch, int m, int k, int n, bool transB, bool batched_b)
+    // swiglu: B is the converter's int8 gate/up fold, [K, 2*N_up] with the
+    // columns interleaved four at a time and one scale per column; the
+    // output is silu(g) * u, [.., N_up] (ops/Matmul.hpp swiglu_int8).
+    MatMulInt8Test(int batch, int m, int k, int n, bool transB, bool batched_b,
+                   bool swiglu = false)
         : TestCase<T>("MatMul"), batch_(batch), m_(m), k_(k), n_(n),
-          transB_(transB), batched_b_(batched_b) {
+          transB_(transB), batched_b_(batched_b), swiglu_(swiglu) {
         attr = {{"transB", transB_ ? "1" : "0"}};
+        if (swiglu_) attr["swiglu"] = "1";
         initTestData();
     }
 
@@ -796,6 +801,7 @@ public:
   private:
     int batch_, m_, k_, n_;
     bool transB_, batched_b_;
+    bool swiglu_ = false;
     // Per-output-element bound on the error A's int8 quantization introduces,
     // flattened in the same order as the output.
     std::vector<float> tol_bound_;
@@ -835,8 +841,8 @@ public:
         auto deq = q.to(torch::kFloat32) * scale.to(torch::kFloat32);
         auto b = transB_ ? deq.t() : deq; // [K, N]
 
-        auto y = torch::matmul(a.to(torch::kFloat32), b);
-
+        torch::Tensor y;
+        torch::Tensor bound;
         // A is quantized to int8 per output ROW at runtime (the weight path
         // only quantized B), so each A element carries up to amax_row/254 of
         // error. Worst case every tap aligns with |b|: bound = (amax/254) *
@@ -845,8 +851,24 @@ public:
         {
             auto a32 = a.to(torch::kFloat32);
             auto row_amax = std::get<0>(a32.abs().max(-1, true)); // [.., m, 1]
-            auto col_abs_sum = b.abs().sum(-2, true);             // [1, n]
-            auto bound = (row_amax / 254.0) * col_abs_sum;        // [.., m, n]
+            if (swiglu_) {
+                // The two halves of every column octet, then silu(g) * u; the
+                // bound propagates each half's through |d silu| <= 1.1.
+                const int64_t n_up = n_ / 2;
+                auto p = b.reshape({k_, n_up / 4, 2, 4});
+                auto g = p.select(2, 0).reshape({k_, n_up});
+                auto u = p.select(2, 1).reshape({k_, n_up});
+                auto gg = torch::matmul(a32, g);
+                auto uu = torch::matmul(a32, u);
+                auto sg = gg * torch::sigmoid(gg);
+                y = sg * uu;
+                auto bg = (row_amax / 254.0) * g.abs().sum(-2, true);
+                auto bu = (row_amax / 254.0) * u.abs().sum(-2, true);
+                bound = 1.1 * uu.abs() * bg + sg.abs() * bu;
+            } else {
+                y = torch::matmul(a32, b);
+                bound = (row_amax / 254.0) * b.abs().sum(-2, true);
+            }
             auto flat = bound.contiguous().flatten();
             auto acc = flat.accessor<float, 1>();
             tol_bound_.reserve(flat.numel());
@@ -2190,6 +2212,32 @@ TEST(MatMulTest, MatMulGroupedBatchBuffer) {
 // All three nibble meanings run, because the decode branch (int4 / nf4 / uint4)
 // and the swiglu store are independent and the WIDE kernel once hard-coded the
 // signed one.
+// SwiGLU gate/up fold over an int8 weight (the converter's streamed fold of
+// an --hf-checkpoint pair, flipped to [K, 2*N_up]). Decode shapes reach the
+// int8 WIDE GEMV, whose store (ks_store_wide_w8) applies silu(g) * u under
+// wide == 2; the rest go through scratch + pack.
+TEST(MatMulTest, MatMulInt8SwigluGateUp) {
+    vkop::tests::ScopedBufferBackend buffer;
+    const std::vector<std::tuple<int, int, int>> cases = {
+        {1, 2560, 9728},  // Qwen3-4B gate/up: int8 WIDE epilogue
+        {1, 512, 2048},   // WIDE
+        {1, 128, 64},     // narrow: scratch + pack
+        {1, 128, 72},     // N % 16 == 8 tail (N_up % 8 == 4)
+        {4, 128, 96},     // m = 4
+        {20, 128, 96},    // prefill tile
+        {33, 512, 64},    // prefill tile, deeper K
+    };
+    for (const auto &[m, k, n_up] : cases) {
+        MatMulInt8Test<uint16_t> t(1, m, k, 2 * n_up, false, false,
+                                   /*swiglu=*/true);
+        EXPECT_TRUE(t.run_test({t.inputa, t.weight, t.scale_data}, {t.output},
+                               [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                                   op->setAttribute(t.attr);
+                               }))
+            << "m=" << m << " k=" << k << " n_up=" << n_up;
+    }
+}
+
 TEST(MatMulTest, MatMulW4SwigluGateUp) {
     vkop::tests::ScopedBufferBackend buffer;
     struct Case {

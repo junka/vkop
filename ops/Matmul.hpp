@@ -1114,10 +1114,12 @@ class MatMulBuffer : public BufferFactory {
         //             the WIDE GEMV), which the 4-bit WIDE kernel also reaches,
         //             so the activation is applied after the per-group scale --
         //             the same order a float kernel would apply it in.
-        // int8/fp8 are deliberately absent: their WIDE kernels store through
-        // ks_store_wide_w8 (four 16-column groups and a per-column scale), a
-        // different epilogue that has no swiglu arm, so a byte weight would
-        // silently write the plain [M, 2*N] product.
+        // int8: [x, W, column_scale] with W [K, 2N] (the converter's streamed
+        // fold, flipped to [K, N] by KnWeightLayout). The int8 WIDE store
+        // (ks_store_wide_w8) has its own swiglu arm under wide == 2; every
+        // other byte route writes the scaled [M, 2*N] product into the
+        // scratch+pack path below. fp8 is not folded by the converter and
+        // stays refused.
         // A bf16 B beside a bf16 activation is the --act bf16 fold: every
         // epilogue that applies it (coop8, the WIDE GEMV, the swiglu_pack
         // pass) reads and writes bf16 in the _bf16 module.
@@ -1128,17 +1130,19 @@ class MatMulBuffer : public BufferFactory {
             inputs.size() == 2;
         const bool swiglu_4bit =
             weight_4bit && inputs.size() == (weight_nvfp4 ? 4u : 3u);
+        const bool swiglu_int8 = weight_int8 && inputs.size() == 3u;
         // transB: a float [2*N_up, K] B whose ROWS interleave four at a time
         // (the converter's fold of an --hf-checkpoint [out, in] pair) -- the
         // same output columns, so every epilogue below applies unchanged; the
         // 4-bit payloads are [K, N] only.
         if (swiglu_ && (fp16_ == 0 || (transB_ && !swiglu_float) ||
                         rank_b < 2 || (n % 8) != 0 ||
-                        !(swiglu_float || swiglu_4bit))) {
+                        !(swiglu_float || swiglu_4bit || swiglu_int8))) {
             throw std::runtime_error(
                 "vkop: MatMul swiglu needs fp16, a plain [K, 2*N_up] B "
-                "(float, or a 4-bit payload with its group scale; transB only "
-                "for float) with N_up % 4 == 0 (got N = " +
+                "(float, a 4-bit payload with its group scale, or int8 with "
+                "its column scale; transB only for float) with N_up % 4 == 0 "
+                "(got N = " +
                 std::to_string(n) + ")");
         }
         // Both SwiGLU folds read their float weights as 16-bit words (fp16, or
@@ -1930,7 +1934,10 @@ class MatMulBuffer : public BufferFactory {
             // [M, 2*N] product, which is what the pack pass expects).
             const bool gemv = plan.route == core::MatmulRoute::kKsplitWide ||
                               plan.route == core::MatmulRoute::kKsplitWide512 ||
-                              plan.route == core::MatmulRoute::kKsplitW4Wide;
+                              plan.route == core::MatmulRoute::kKsplitW4Wide ||
+                              plan.route == core::MatmulRoute::kKsplitW8Wide ||
+                              plan.route ==
+                                  core::MatmulRoute::kKsplitW8Wide512;
             // The 4-column split-K GEMV on a transB B (matmul16_ksplit_transb)
             // applies it in ks_store_flat_at, flagged by the same wide == 2:
             // a transB B never reaches the WIDE kernel the flag selects
