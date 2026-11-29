@@ -817,7 +817,7 @@ Peak is now ≈ 10.8 GB weights + ~0.14 MB per row (planned). Measured turbo
 |---|---|---|---|
 | 512×288 | 2687 | 11.9 | 11.4 GB |
 | 704×384 | 4727 | 23.5 | 11.3 GB (planned) |
-| 1344×768 (768p) | 17375 | 123.5 (74.0 with Metal 4 GEMM) | 13.0 GB (planned) |
+| 1344×768 (768p) | 17375 | 123.5 (74.0 Metal GEMM, 60.8 + Metal attention) | 13.0 GB (planned) |
 | 1920×1088 (1080p) | 34919 | 451.7 | 18.7 GB (pool; ~15.5 planned) |
 
 The driver releases the DiT before the decoders load. At 768p the VAE takes
@@ -882,8 +882,23 @@ deleted on 2026-11-28. The exporters rebuild any of them.
     71.5/72.4/75.5/76.4 s as the GPU warms), peak 17.0 GB, VAE unchanged
     (86.7 s). Latents vs the old run: 18 % rel rms (cos 0.983); frames look
     the same.
-  - Attention (~3.4 s of the 5.5 s block at 1080p) is now the large part; a
-    tensor-op flash attention is the next step.
+  - Attention (~3.4 s of the 5.5 s block at 1080p) was then the large part.
+- Metal 4 flash attention (b26577d). The DiT self-attention (bf16, no mask,
+  >= 256 rows) runs as a tensor-op flash kernel on the same bridge;
+  `VKOP_METAL4_ATTN=0` turns it off.
+  - Kernel: 64 query rows per threadgroup of 4 simdgroups, Q·Kᵀ and P·V as
+    `execution_simdgroups<4>` matmul2d over 64-row K/V steps, S through padded
+    threadgroup memory, SIMT online softmax with a lazy (FA3) rescale, bf16 P.
+  - Probe (`benchmark/metal4_attention_probe.mm`, 56 heads): 20.4 TFLOP/s at
+    17375 rows (425 ms vs coop8 kv16 798 ms), 23 at 2687. The forms built on
+    MPP's single-simdgroup `reduce_rows` / cooperative left inputs top out at
+    ~17: 16-row per-simdgroup matmuls do not fill the tensor units, and each
+    simdgroup re-reading K/V from memory is bandwidth bound.
+  - One block: 512×288 119.8 → 106.2 ms, 1080p 4.56 → 2.95 s; outputs within
+    0.34 % rel rms of the coop8 route.
+  - Turbo 4-step at 1344×768: 74.0 → 60.8 s/step (55.4/65.0/61.9/61.0 s),
+    123.5 → 60.8 since both Metal routes; peak 16.6 GB. Latents vs the
+    GEMM-only run: 20 % rel rms (cos 0.980); frames look the same.
 - Attention. The bf16 coop8 flash kernel stages every K/V tile once per
   64-row Q block, and each staging decoded bf16, scanned the tile max (a
   workgroup reduction) and range-scaled into fp16. The op now converts K and
