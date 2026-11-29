@@ -1,6 +1,7 @@
 // Copyright 2025 - 2026 @junka
 #include "vulkan/VulkanCommandBuffer.hpp"
 #include "vulkan/VulkanSemaphore.hpp"
+#include "vulkan/BarrierTracker.hpp"
 
 #include "vulkan/DescriptorWriteProf.hpp"
 #include "vulkan/VulkanLib.hpp"
@@ -54,6 +55,11 @@ void VulkanCommandBuffer::pipelineBarrier(bool order_transfer_writes) {
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    barrier_track_global(
+        m_commandBuffer_,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        barrier.dstAccessMask);
 }
 
 void VulkanCommandBuffer::fullMemoryBarrier() {
@@ -64,6 +70,9 @@ void VulkanCommandBuffer::fullMemoryBarrier() {
     vkCmdPipelineBarrier(m_commandBuffer_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
                          0, nullptr, 0, nullptr);
+    barrier_track_global(m_commandBuffer_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         barrier.dstAccessMask);
 }
 
 void VulkanCommandBuffer::execute_commands(
@@ -73,6 +82,7 @@ void VulkanCommandBuffer::execute_commands(
     // ONE call for the whole round; the memory dependency between the chained
     // secondaries is the barrier each one records as its last command (see
     // Runtime's VKOP_SEC_CMD branch of graph_submit).
+    barrier_track_work(m_commandBuffer_);
     vkCmdExecuteCommands(m_commandBuffer_,
                          static_cast<uint32_t>(secondaries.size()),
                          secondaries.data());
@@ -214,6 +224,7 @@ void VulkanCommandBuffer::begin() {
     // reset externally); descriptor-buffer binding is recording state.
     m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
     m_bound_pipeline_ = VK_NULL_HANDLE;
+    barrier_track_reset(m_commandBuffer_);
 
     // Defensive: a NULL handle means the buffer was never allocated (or was
     // lost); re-allocate rather than crashing inside vkBeginCommandBuffer.
@@ -355,6 +366,7 @@ void VulkanCommandBuffer::reset() {
     }
     m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
     m_bound_pipeline_ = VK_NULL_HANDLE;
+    barrier_track_reset(m_commandBuffer_);
 }
 
 void VulkanCommandBuffer::push_constants(VulkanPipeline &pipeline,
@@ -370,12 +382,14 @@ void VulkanCommandBuffer::push_constants(VulkanPipeline &pipeline,
 
 void VulkanCommandBuffer::dispatch(int w, int h, int z) {
     VulkanDebug::insert_label(m_commandBuffer_, debug_label_.c_str());
+    barrier_track_work(m_commandBuffer_);
     vkCmdDispatch(m_commandBuffer_, w, h, z);
 }
 
 void VulkanCommandBuffer::dispatch_indirect(VkBuffer buffer,
                                             VkDeviceSize offset) {
     VulkanDebug::insert_label(m_commandBuffer_, debug_label_.c_str());
+    barrier_track_work(m_commandBuffer_);
     vkCmdDispatchIndirect(m_commandBuffer_, buffer, offset);
 }
 

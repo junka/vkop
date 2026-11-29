@@ -3,6 +3,7 @@
 #define OPS_SCATTER_ELEMENTS_HPP_
 
 #include "ops/BufferBase.hpp"
+#include "vulkan/BarrierTracker.hpp"
 #include <numeric>
 
 namespace vkop {
@@ -184,6 +185,7 @@ class ScatterElements : public BufferFactory {
                     // TRANSFER_WRITE as the copy destination.
                     src_buf->transferReadBarrier(m_cmd_->get(), region.size);
                     out_buf->transferWriteBarrier(m_cmd_->get(), region.size);
+                    barrier_track_work(m_cmd_->get());
                     vkCmdCopyBuffer(m_cmd_->get(), src_buf->getBuffer(),
                                     out_buf->getBuffer(), 1, &region);
                     // Copy -> scatter dispatch. The source stage must include

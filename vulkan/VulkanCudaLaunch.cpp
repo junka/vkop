@@ -2,6 +2,7 @@
 #ifdef ENABLE_CUDA_LAUNCH
 #include "vulkan/VulkanCudaLaunch.hpp"
 #include "vulkan/VulkanInstance.hpp"
+#include "vulkan/BarrierTracker.hpp"
 
 namespace vkop {
 
@@ -116,6 +117,7 @@ void VulkanCudaLaunch::run(VkCommandBuffer cmdBuffer, int width, int height,
         reinterpret_cast<PFN_vkCmdCudaLaunchKernelNV>(vkGetInstanceProcAddr(
             VulkanInstance::getVulkanInstance().getInstance(),
             "vkCmdCudaLaunchKernelNV"));
+    barrier_track_work(cmdBuffer);
     vkCmdCudaLaunchKernelNV(cmdBuffer, &launch_info);
 }
 

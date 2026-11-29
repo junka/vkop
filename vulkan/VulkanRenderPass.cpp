@@ -1,4 +1,5 @@
 #include "vulkan/VulkanRenderPass.hpp"
+#include "vulkan/BarrierTracker.hpp"
 
 namespace vkop {
 VulkanRenderPass::VulkanRenderPass(VkDevice device, VkFormat format)
@@ -69,6 +70,7 @@ void VulkanRenderPass::begin(VkCommandBuffer commandBuffer,
     renderpass_begininfo.clearValueCount = 1;
     renderpass_begininfo.pClearValues = &clear_values;
 
+    barrier_track_work(commandBuffer);
     vkCmdBeginRenderPass(commandBuffer, &renderpass_begininfo,
                          VK_SUBPASS_CONTENTS_INLINE);
 

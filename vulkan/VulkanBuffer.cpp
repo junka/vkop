@@ -2,6 +2,7 @@
 #include "VulkanBuffer.hpp"
 #include "VulkanLib.hpp"
 #include "VulkanResource.hpp"
+#include "vulkan/BarrierTracker.hpp"
 #include <stdexcept>
 #include <utility>
 
@@ -355,6 +356,12 @@ void VulkanBuffer::transitionBuffer(VkCommandBuffer commandBuffer,
         return;
     }
     VkBuffer buff = getBuffer();
+    // Implied by graph mode's per-level global barrier: see BarrierTracker.hpp.
+    if (barrier_track_skip(commandBuffer, buff, src_stage, dst_stage,
+                           dstAccessMask)) {
+        m_access_ = dstAccessMask;
+        return;
+    }
     VkBufferMemoryBarrier barrier;
     barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     barrier.pNext = nullptr;
@@ -513,6 +520,7 @@ void VulkanBuffer::copyBufferToStageBuffer(VkCommandBuffer commandBuffer,
     copy_region.dstOffset = dstoffset;
     copy_region.size = size;
 
+    barrier_track_work(commandBuffer);
     vkCmdCopyBuffer(commandBuffer, buffer, dstbuffer, 1, &copy_region);
 
     transferBarrier(commandBuffer, old_access, size, offset);
@@ -540,6 +548,7 @@ void VulkanBuffer::copyStageBufferToBuffer(VkCommandBuffer commandBuffer,
     copy_region.dstOffset = offset;
     copy_region.size = size;
 
+    barrier_track_work(commandBuffer);
     vkCmdCopyBuffer(commandBuffer, srcbuffer, buffer, 1, &copy_region);
 
     transferBarrier(commandBuffer, old_access, size, offset);
@@ -557,6 +566,7 @@ void VulkanBuffer::fillBuffer(VkCommandBuffer commandBuffer, uint32_t value,
         transferWriteBarrier(commandBuffer, size, offset);
     }
     VkBuffer buffer = getBuffer();
+    barrier_track_work(commandBuffer);
     vkCmdFillBuffer(commandBuffer, buffer, offset, size, value);
     transferBarrier(commandBuffer, old_access, size, offset);
 }
@@ -579,6 +589,7 @@ void VulkanBuffer::updateBuffer(VkCommandBuffer commandBuffer, const void *data,
         transferWriteBarrier(commandBuffer, size, offset);
     }
     VkBuffer buffer = getBuffer();
+    barrier_track_work(commandBuffer);
     vkCmdUpdateBuffer(commandBuffer, buffer, offset, size, data);
     transferBarrier(commandBuffer, old_access, size, offset);
 }

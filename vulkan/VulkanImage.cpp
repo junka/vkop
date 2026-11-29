@@ -3,6 +3,7 @@
 #include "include/logger.hpp"
 #include "vulkan/VulkanInstance.hpp"
 #include "vulkan/VulkanLib.hpp"
+#include "vulkan/BarrierTracker.hpp"
 #include <cassert>
 #include <cstdio>
 
@@ -429,6 +430,10 @@ void VulkanImage::transitionImageLayout(VkCommandBuffer commandBuffer,
     barrier.srcAccessMask = m_access_;
     barrier.dstAccessMask = dstAccessMask;
 
+    // A layout transition rewrites the image's memory: treat it as work so a
+    // later buffer barrier is not skipped on the strength of an earlier
+    // global barrier (BarrierTracker.hpp).
+    barrier_track_work(commandBuffer);
     vkCmdPipelineBarrier(commandBuffer, sourceStage, destinationStage, 0, 0,
                          nullptr, 0, nullptr, 1, &barrier);
 
@@ -509,6 +514,7 @@ void VulkanImage::copyImageToBuffer(VkCommandBuffer commandBuffer,
     region.imageExtent = m_dim_;
 
     assert(m_layout_ == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier_track_work(commandBuffer);
     vkCmdCopyImageToBuffer(commandBuffer, img, m_layout_, buffer, 1, &region);
 
     // Optionally transition the image back to its original layout
@@ -536,6 +542,7 @@ void VulkanImage::copyBufferToImage(VkCommandBuffer commandBuffer,
     region.imageOffset = {0, 0, 0};
     region.imageExtent = m_dim_;
     assert(m_layout_ == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    barrier_track_work(commandBuffer);
     vkCmdCopyBufferToImage(commandBuffer, buffer, img, m_layout_, 1, &region);
 
     // Optionally transition the image back to its original layout
@@ -576,6 +583,7 @@ void VulkanImage::copyImageToImage(VkCommandBuffer commandBuffer,
     region.dstOffset = dstOffset;
 
     assert(m_layout_ == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    barrier_track_work(commandBuffer);
     vkCmdCopyImage(commandBuffer, src->getImage(),
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, m_layout_, 1,
                    &region);

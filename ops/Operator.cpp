@@ -4,6 +4,7 @@
 // don't have to pull in model/load.hpp; anything that dereferences the
 // archive pointer lives here.
 
+#include "vulkan/BarrierTracker.hpp"
 #include "ops/Operator.hpp"
 
 #include <cstdio>
@@ -486,12 +487,33 @@ void Operator::onExecute(
         // correct because objs_ is still empty at that point).
         objs_.clear();
         fp_passes_.clear();
+        const VkCommandBuffer vk_cmd = m_cmd_->get();
+        barrier_track_op_begin(vk_cmd);
         if (prof_query_pool_ != VK_NULL_HANDLE) {
             m_cmd_->writeTimestampBegin(prof_query_pool_, prof_query_base_);
         }
         execute(inputs, outputs);
         if (prof_query_pool_ != VK_NULL_HANDLE) {
             m_cmd_->writeTimestampEnd(prof_query_pool_, prof_query_base_ + 1);
+        }
+        // Hand the buffers this op bound to the barrier tracker, so a later
+        // op of the same level keeps its barrier on any of them.
+        {
+            thread_local std::vector<VkBuffer> bound;
+            bound.clear();
+            auto note = [](const std::shared_ptr<core::ITensor> &t) {
+                if (!t)
+                    return;
+                const VulkanResource *res = t->gpu_resource();
+                if (res && res->getResourceType() == ResourceType::VK_BUFFER)
+                    bound.push_back(
+                        static_cast<const VulkanBuffer *>(res)->getBuffer());
+            };
+            for (const auto &t : inputs)
+                note(t);
+            for (const auto &t : outputs)
+                note(t);
+            barrier_track_op_end(vk_cmd, bound);
         }
         m_cmd_ = saved_cmd;
         return;
