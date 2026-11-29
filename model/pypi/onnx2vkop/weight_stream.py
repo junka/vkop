@@ -161,6 +161,14 @@ _WEIGHT_ONLY_CONSUMERS = frozenset({"MatMul", "Gemm", "Conv"})
 _VIEW_OPS = frozenset({"Transpose", "Reshape", "Squeeze", "Unsqueeze",
                        "Identity", "Flatten"})
 
+# (op, operand) pairs that read an initializer as a stored TABLE: the runtime
+# kernel indexes its rows, the converter never computes on it. Only for a
+# 16-bit pass-through payload (the kernels read fp16): ArgmaxEmbed's operand 2
+# is the tied embedding / lm_head of a Qwen3.5 MTP graph (hf_builders/
+# qwen3_5.py), which is also the tower's lm_head -- the one weight with
+# several readers, and at 248320 x 1024 the largest in the model.
+_TABLE_READERS = frozenset({("ArgmaxEmbed", 2)})
+
 # How far to follow a view chain before giving up. The graphs that need this
 # are one or two hops (`Transpose -> MatMul`, the shape every folding-off
 # exporter emits); a bound keeps a pathological chain from turning the gate
@@ -746,7 +754,13 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                 # The second form is what an exporter with constant folding off
                 # produces, and on the 27B it is 48.9 GiB of the 49.3 GiB.
                 and (_only_weight_consumers(consumers.get(init.name))
-                     or _reachable_as_weight(uses, init.name)))
+                     or _reachable_as_weight(uses, init.name)
+                     # Several readers: only a pass-through payload, which
+                     # records no per-reader layout -- see
+                     # view_chains_to_weight.
+                     or (not quantizes
+                         and view_chains_to_weight(
+                             uses, init.name, tables=True) is not None)))
             if (keep_in_file_gates and quantizes
                     and quant in _FOUR_BIT_FORMATS):
                 # A 4-bit payload has a layout the graph has to agree with
@@ -950,6 +964,52 @@ def is_transposed_weight(uses: Dict[str, list], name) -> bool:
     if chain is None:
         return False
     return any(_last_two_swap(node) for node, _ in chain)
+
+
+def view_chains_to_weight(uses: Dict[str, list], name, *,
+                          tables: bool = False):
+    """Every branch from `name` to its readers, or None.
+
+    `view_chain_to_weight` refuses a branch: its callers (the 4-bit layout
+    gates, the scale-axis decision) need ONE chain, because they record one
+    layout per payload. A 16-bit pass-through payload records nothing about
+    its readers, so for it the same safety argument holds branch by branch:
+    if every path from the tensor is a pure-view chain ending at a weight
+    position (or, with `tables`, a `_TABLE_READERS` operand), no path reads a
+    value in the converter, and the bytes can stay in the file. A shared
+    `Transpose` feeding several MatMuls (the tied head read by the tower and
+    by the MTP head) is one such tree.
+
+    Returns the list of hop lists (one per leaf), or None when any branch
+    ends anywhere else or the tensor has no reader.
+    """
+    chains = []
+
+    def walk(cur, prefix, depth):
+        readers = uses.get(cur, [])
+        if not readers or depth > _VIEW_CHAIN_MAX:
+            return False
+        for node, operand in readers:
+            op = node.op_type
+            hop = prefix + [(node, operand)]
+            if op in _WEIGHT_ONLY_CONSUMERS:
+                if operand < 1:
+                    return False
+                chains.append(hop)
+                continue
+            if tables and (op, operand) in _TABLE_READERS:
+                chains.append(hop)
+                continue
+            if op not in _VIEW_OPS:
+                return False
+            outs = getattr(node, "output", None)
+            if outs is None:
+                outs = [o["name"] for o in node.outputs]
+            if len(outs) != 1 or not walk(outs[0], hop, depth + 1):
+                return False
+        return True
+
+    return chains if walk(name, [], 0) and chains else None
 
 
 def _reachable_as_weight(uses: Dict[str, list], name) -> bool:

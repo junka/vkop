@@ -187,8 +187,11 @@ def _chained_weight_model(tmp_path, *, perm=(1, 0), views=(), value_op=None,
 
     `views` inserts extra pure views (`"Identity"`) before the MatMul;
     `value_op` inserts an op that reads the value (`"Cast"`); `branch` gives the
-    final view a second consumer; `activation_slot` puts the weight in MatMul's
-    A position instead of B.
+    final view a second consumer -- True: another MatMul reading it as B,
+    "activation": a MatMul reading it as A (computes on it), "table": the
+    final view feeds MatMul and the RAW weight also feeds ArgmaxEmbed's table
+    operand (the tied lm_head of a Qwen3.5 MTP graph); `activation_slot` puts
+    the weight in MatMul's A position instead of B.
     """
     w = numpy.ones((n, n), dtype=numpy.float16)
     inits = [helper.make_tensor("W", TensorProto.FLOAT16, [n, n],
@@ -215,9 +218,16 @@ def _chained_weight_model(tmp_path, *, perm=(1, 0), views=(), value_op=None,
         nodes.append(helper.make_node("MatMul", [cur, "X"], ["Y"], name="mm"))
         x_shape = [n, n]
     elif branch:
-        # Two readers of the chain's result: no single path to reason about.
         nodes.append(helper.make_node("MatMul", ["X", cur], ["Y"], name="mm0"))
-        nodes.append(helper.make_node("MatMul", ["X", cur], ["Y2"], name="mm1"))
+        if branch == "table":
+            nodes.append(helper.make_node("ArgmaxEmbed", ["X", "I", "W"],
+                                          ["Y2"], name="ae"))
+        elif branch == "activation":
+            nodes.append(helper.make_node("MatMul", [cur, "X"], ["Y2"],
+                                          name="mm1"))
+        else:
+            nodes.append(helper.make_node("MatMul", ["X", cur], ["Y2"],
+                                          name="mm1"))
         x_shape = [1, n]
     else:
         nodes.append(helper.make_node("MatMul", ["X", cur], ["Y"], name="mm"))
@@ -229,7 +239,9 @@ def _chained_weight_model(tmp_path, *, perm=(1, 0), views=(), value_op=None,
             helper.make_tensor_value_info("Y2", TensorProto.FLOAT16, [1, n]))
     graph = helper.make_graph(
         nodes, "g",
-        [helper.make_tensor_value_info("X", TensorProto.FLOAT16, x_shape)],
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT16, x_shape)]
+        + ([helper.make_tensor_value_info("I", TensorProto.INT64, [1])]
+           if branch == "table" else []),
         outputs, inits)
     model = helper.make_model(graph, producer_name="test")
     model.opset_import[0].version = 17
@@ -282,10 +294,43 @@ def test_a_value_op_on_the_chain_hydrates_the_weight(tmp_path, monkeypatch):
     assert len(loaded.graph.initializer[0].raw_data) > 0
 
 
-def test_a_branching_view_hydrates_the_weight(tmp_path, monkeypatch):
-    """A view with two consumers means one path the walk did not look at."""
-    plan, _ = _chained_plan(tmp_path, monkeypatch, branch=True)
+def test_a_branching_view_into_weight_positions_streams(tmp_path, monkeypatch):
+    """A view read by two MatMuls, both as B: every path is a view chain ending
+    at a weight position, so a 16-bit pass-through payload stays in the file
+    (the tied lm_head shared by the tower and an MTP head)."""
+    plan, loaded = _chained_plan(tmp_path, monkeypatch, branch=True)
+    assert sorted(plan) == ["W"]
+    assert len(loaded.graph.initializer[0].raw_data) == 0
+
+
+def test_a_branch_that_computes_on_the_weight_hydrates(tmp_path, monkeypatch):
+    """One branch reads the weight as MatMul's A: that path computes on the
+    value, so the whole tensor hydrates."""
+    plan, _ = _chained_plan(tmp_path, monkeypatch, branch="activation")
     assert plan == {}
+
+
+def test_a_table_reader_branch_streams(tmp_path, monkeypatch):
+    """W -> Transpose -> MatMul plus W -> ArgmaxEmbed (table operand): the
+    runtime kernel only indexes the table's rows."""
+    plan, _ = _chained_plan(tmp_path, monkeypatch, branch="table")
+    assert sorted(plan) == ["W"]
+
+
+def test_a_branching_view_hydrates_a_quantized_weight(tmp_path, monkeypatch):
+    """A quantizing payload records one layout (scale axis, transposed) per
+    tensor, so several readers still hydrate it -- while the same weight
+    with one reader defers (the control that keeps this from passing
+    vacuously)."""
+    monkeypatch.delenv("VKOP_STREAM_WEIGHTS", raising=False)
+    monkeypatch.setenv("VKOP_STREAM_MIN_MIB", "0")
+    for branch, want in ((False, ["W"]), (True, [])):
+        d = tmp_path / str(branch)
+        d.mkdir()
+        src = _chained_weight_model(d, branch=branch)
+        loaded = onnx.load(str(src), load_external_data=False)
+        plan = ws.prepare(loaded, str(d), quant="int8", unify=False)
+        assert sorted(plan) == want, branch
 
 
 def test_a_weight_in_the_activation_slot_is_not_a_weight_position(
