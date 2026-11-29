@@ -28,6 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..hf_import import GraphSpec, HFImportError, buffers_to_params
 
@@ -258,3 +259,64 @@ def llm_spec(wrapper, index, *, nlayers, hidden, num_kv, head_dim, dtype,
 
 def warn(msg: str) -> None:
     print(f"[hf] {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# fused projections
+# ---------------------------------------------------------------------------
+
+def fuse_linears(module, names, fused: str) -> list:
+    """Replace `module.<names>` (nn.Linear reading the same input) with one
+    projection: `module.<fused>_weight` [sum(N_i), H] and, when they have
+    biases, `module.<fused>_bias`. Returns the output split sizes, in order.
+
+    Several small GEMVs over the same activation read far below DRAM
+    bandwidth (Qwen1.5-MoE's three 8 MB q/k/v GEMVs ran at ~270 GB/s; fused,
+    360 GB/s and decode 18.2 -> 15.5 ms/token), and each carries its own
+    dispatch. The trace then has ONE MatMul (+ one bias Add) and a Split,
+    which at decode is a zero-copy view. On --hf-checkpoint the fused tensors
+    are declared as GraphSpec.stacks of the checkpoint's own tensors
+    (`fused_stacks`), streamed -- and quantized -- without concatenating
+    them; eagerly and on meta the concatenation below is the same rows.
+    """
+    import torch.nn as nn
+    projs = [getattr(module, n) for n in names]
+    widths = {int(p.weight.shape[1]) for p in projs}
+    if len(widths) != 1:
+        raise HFImportError(f"cannot fuse {names}: input widths {widths}")
+    biases = [p.bias for p in projs]
+    if any(b is None for b in biases) and not all(b is None for b in biases):
+        raise HFImportError(f"{names} disagree on having a bias")
+    with torch.no_grad():
+        setattr(module, f"{fused}_weight", nn.Parameter(
+            torch.cat([p.weight for p in projs], dim=0), requires_grad=False))
+        setattr(module, f"{fused}_bias", None if biases[0] is None else
+                nn.Parameter(torch.cat(biases, dim=0), requires_grad=False))
+    # The originals stay: an exporter's self-check runs HF's own forward on
+    # these same modules after make_wrapper. The trace reads only the fused
+    # parameters, so the originals never reach the graph.
+    splits = [int(p.weight.shape[0]) for p in projs]
+    module.__dict__[f"{fused}_split"] = splits   # plain attribute, not state
+    return splits
+
+
+def fused_stacks(wrapper_path: str, ckpt_path: str, names, fused: str,
+                 has_bias: bool) -> dict:
+    """GraphSpec.stacks entries for one `fuse_linears` result.
+
+    `wrapper_path` is the module's name inside the wrapper (e.g.
+    "layers.3.self_attn"), `ckpt_path` the same module in the checkpoint
+    (e.g. "model.layers.3.self_attn")."""
+    out = {f"{wrapper_path}.{fused}_weight":
+           [f"{ckpt_path}.{n}.weight" for n in names]}
+    if has_bias:
+        out[f"{wrapper_path}.{fused}_bias"] = [f"{ckpt_path}.{n}.bias"
+                                               for n in names]
+    return out
+
+
+def fused_linear(module, fused: str, x):
+    """Run a `fuse_linears` projection and split it back into its parts."""
+    y = F.linear(x, getattr(module, f"{fused}_weight"),
+                 getattr(module, f"{fused}_bias"))
+    return y.split(module.__dict__[f"{fused}_split"], dim=-1)

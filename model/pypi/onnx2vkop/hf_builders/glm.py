@@ -29,6 +29,9 @@ from ..hf_import import GraphSpec, HFImportError
 from . import common
 
 
+QKV = ("q_proj", "k_proj", "v_proj")
+
+
 def _to_halfsplit_basis(x):
     """[..., D] -> [even cols || odd cols] (permutation P)."""
     *lead, d = x.shape
@@ -98,6 +101,8 @@ class GlmLM(nn.Module):
         self.groups = self.num_heads // self.num_kv
         self.scaling = float(lm.layers[0].self_attn.scaling)
         self.inter = int(cfg.intermediate_size)
+        for layer in self.layers:
+            common.fuse_linears(layer.self_attn, QKV, "qkv")
 
     def block(self, layer, hidden, cos, sin, attention_bias, past_kv):
         B, q_len, _ = hidden.shape
@@ -105,9 +110,10 @@ class GlmLM(nn.Module):
         residual = hidden
         h = layer.input_layernorm(hidden)
         attn = layer.self_attn
-        q = attn.q_proj(h).view(B, q_len, nh, hd).transpose(1, 2)
-        k = attn.k_proj(h).view(B, q_len, nkv, hd).transpose(1, 2)
-        v = attn.v_proj(h).view(B, q_len, nkv, hd).transpose(1, 2)
+        q, k, v = common.fused_linear(attn, "qkv", h)
+        q = q.reshape(B, q_len, nh, hd).transpose(1, 2)
+        k = k.reshape(B, q_len, nkv, hd).transpose(1, 2)
+        v = v.reshape(B, q_len, nkv, hd).transpose(1, 2)
         q, k = rope_halfsplit_equivalent(q, k, cos, sin)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
@@ -222,9 +228,15 @@ def build(config, dtype, index) -> GraphSpec:
     cfg = common.text_config(config)
     model = common.meta_model(GlmForCausalLM, cfg, dtype)
     w = make_wrapper(model)
-    return common.llm_spec(
+    spec = common.llm_spec(
         w, index, nlayers=len(w.layers), hidden=int(cfg.hidden_size),
         num_kv=w.num_kv, head_dim=w.head_dim, dtype=dtype,
         summary={"builder": "glm", "layers": len(w.layers),
                  "heads": w.num_heads, "kv_heads": w.num_kv,
                  "head_dim": w.head_dim, "rope": "interleaved->half-split"})
+    prefix = common.text_prefix(index) or ""
+    for L in range(len(w.layers)):
+        spec.stacks.update(common.fused_stacks(
+            f"layers.{L}.self_attn", f"{prefix}layers.{L}.self_attn", QKV,
+            "qkv", False))
+    return spec

@@ -327,10 +327,9 @@ def linear_attention_forward(layer, x, conv_state, rec_state, d: Dims,
     la = layer.linear_attn
     B, S, _ = x.shape
 
-    mixed = la.in_proj_qkv(x)                       # (B,S,CONV_DIM)
-    z = la.in_proj_z(x).reshape(B, S, d.lin_heads_v, d.lin_dv)
-    b = la.in_proj_b(x)
-    a = la.in_proj_a(x)
+    # in_proj_qkv / _z / _b / _a: one fused projection (fuse_linears)
+    mixed, z, b, a = common.fused_linear(la, "in_proj", x)
+    z = z.reshape(B, S, d.lin_heads_v, d.lin_dv)
 
     # causal conv: HF's F.conv1d(padding=K-1)[:, :, :S] with the state prefix
     mixed_cs = mixed.transpose(1, 2).contiguous()    # (B,C_conv,S)
@@ -372,14 +371,15 @@ def full_attention_forward(layer, x, cos, sin, attention_bias, past_kv,
     attn = layer.self_attn
     B, S, _ = x.shape
 
-    qg = attn.q_proj(x).view(B, S, d.num_heads, d.head_dim * 2)
+    qg, k, v = common.fused_linear(attn, "qkv", x)
+    qg = qg.reshape(B, S, d.num_heads, d.head_dim * 2)
     q, gate = torch.chunk(qg, 2, dim=-1)
     gate = gate.reshape(B, S, d.num_heads * d.head_dim)
 
     q = attn.q_norm(q).transpose(1, 2)
     kv_shape = (B, S, d.num_kv, d.head_dim)
-    k = attn.k_norm(attn.k_proj(x).view(kv_shape)).transpose(1, 2)
-    v = attn.v_proj(x).view(kv_shape).transpose(1, 2)
+    k = attn.k_norm(k.reshape(kv_shape)).transpose(1, 2)
+    v = v.reshape(kv_shape).transpose(1, 2)
 
     q, k = apply_partial_rope(q, k, cos, sin, d.rotary_dim)
 
@@ -414,6 +414,12 @@ class Qwen3_5LM(nn.Module):
         self.layers = lm.layers
         self.norm = lm.norm
         self.lm_head = model.lm_head
+        # One projection per attention block (common.fuse_linears).
+        for idx, layer in enumerate(self.layers):
+            if self.d.layer_types[idx] == "full_attention":
+                common.fuse_linears(layer.self_attn, QKV, "qkv")
+            else:
+                common.fuse_linears(layer.linear_attn, IN_PROJ, "in_proj")
         self.mrope = StaticInterleavedMrope(
             lm.rotary_emb, device="meta" if common.is_meta(model) else None)
         self._la, self._conv = make_custom_ops(self.d)
@@ -455,6 +461,22 @@ class Qwen3_5LM(nn.Module):
 
         logits = self.lm_head(self.norm(h))
         return (logits, *presents, *conv_outs, *rec_outs)
+
+
+QKV = ("q_proj", "k_proj", "v_proj")
+IN_PROJ = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+
+
+def fused_stacks(d, prefix: str) -> dict:
+    """GraphSpec.stacks for every layer's fused projection."""
+    out = {}
+    for idx in range(d.nlayers):
+        full = d.layer_types[idx] == "full_attention"
+        mod = "self_attn" if full else "linear_attn"
+        out.update(common.fused_stacks(
+            f"layers.{idx}.{mod}", f"{prefix}layers.{idx}.{mod}",
+            QKV if full else IN_PROJ, "qkv" if full else "in_proj", False))
+    return out
 
 
 def make_wrapper(model) -> Qwen3_5LM:
@@ -623,6 +645,7 @@ def build(config, dtype, index) -> GraphSpec:
         wrapper=w, dummies=inputs, input_names=ins, output_names=outs,
         dynamic_axes=dyn, constants={"mrope.M": w.mrope.M_value.numpy()},
         aliases=common.tied_head_alias(index, prefix), ckpt_prefix=prefix,
+        stacks=fused_stacks(d, prefix or ""),
         addend=dict(w.folded),
         post_splice=lambda proto: annotate_custom_ops(proto, d),
         summary={"builder": "qwen3_5", "layers": d.nlayers,

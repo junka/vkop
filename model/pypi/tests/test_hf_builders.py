@@ -14,6 +14,7 @@ that leave the model directory, so the ONNX is written inside the checkpoint.
 The export scripts under llm/exporter/export/ build from the same
 `make_wrapper`, so these also cover what they export.
 """
+import json
 import os
 
 import numpy as np
@@ -89,7 +90,8 @@ def _decoder_vs_hf(ckpt, onnx_path, embed, S=5):
     nkv = cfg.num_key_value_heads
     hd = getattr(cfg, "head_dim", None) or (cfg.hidden_size
                                             // cfg.num_attention_heads)
-    sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(hf_import.inline_graph(onnx_path),
+                                providers=["CPUExecutionProvider"])
     f = {"inputs_embeds": emb[:, :S].astype(np.float16),
          "position_ids": np.arange(S, dtype=np.int64)[None],
          "attention_bias": np.triu(np.full((S, S), -65504, np.float16),
@@ -117,8 +119,14 @@ def test_decoder_builders_match_hf(tmp_path, make, builder):
     onnx_path = os.path.join(ckpt, "graph.onnx")
     hf_import.export_graph_onnx(ckpt, onnx_path, trace_dtype="fp16")
     m = onnx.load(onnx_path, load_external_data=False)
-    ext = {kv.value for i in m.graph.initializer for kv in i.external_data
-           if kv.key == "location"}
+    ext = set()
+    for i in m.graph.initializer:
+        kv = {e.key: e.value for e in i.external_data}
+        if kv.get("location") == hf_import.STACK_LOCATION:  # fused q/k/v
+            ext |= {loc for loc, _o, _n in
+                    json.loads(kv[hf_import.STACK_KEY])}
+        elif "location" in kv:
+            ext.add(kv["location"])
     assert ext and all(e.endswith(".safetensors") for e in ext), ext
     _decoder_vs_hf(ckpt, onnx_path, lambda mod: mod.model.embed_tokens)
 

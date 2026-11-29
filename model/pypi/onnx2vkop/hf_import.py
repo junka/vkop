@@ -357,6 +357,58 @@ def _location(path: str, onnx_dir: str) -> str:
         return os.path.abspath(path)
 
 
+def inline_graph(onnx_path: str) -> bytes:
+    """The graph-only ONNX with every initializer's bytes inline, stacks
+    (STACK_LOCATION, which only onnx2vkop can read) concatenated -- for
+    running a small `--hf-checkpoint` graph in ONNX Runtime."""
+    import json
+    import onnx
+    from onnx.external_data_helper import load_external_data_for_tensor
+    base = os.path.dirname(os.path.abspath(onnx_path))
+    m = onnx.load(onnx_path, load_external_data=False)
+    for t in m.graph.initializer:
+        if t.data_location != onnx.TensorProto.EXTERNAL:
+            continue
+        kv = {e.key: e.value for e in t.external_data}
+        if kv.get("location") == STACK_LOCATION:
+            parts = []
+            for loc, off, n in json.loads(kv[STACK_KEY]):
+                with open(os.path.join(base, loc), "rb") as f:
+                    f.seek(off)
+                    parts.append(f.read(n))
+            t.raw_data = b"".join(parts)
+        else:
+            load_external_data_for_tensor(t, base)
+        t.data_location = onnx.TensorProto.DEFAULT
+        del t.external_data[:]
+    return m.SerializeToString()
+
+
+def _stack_in_place(name: str, shape, keys, index, traced: str) -> bool:
+    """Can `name` be declared as its checkpoint ranges, as they are?
+
+    The rule an unfused weight follows (splice_to_shards): the source dtype
+    is the traced one, or bf16 (which the converter reads under an fp16/fp32
+    trace). An expert pool (rank 3) must be in place -- its MoE kernels read
+    16-bit pools and it is too large to convert in RAM. Raises for a missing
+    source or mixed dtypes, which no conversion fixes."""
+    dtypes = set()
+    for k in keys:
+        if k not in index:
+            raise HFImportError(f"{name}: stack source {k} not in the "
+                                f"checkpoint")
+        dtypes.add(index.get(k)["dtype"])
+    if len(dtypes) != 1:
+        raise HFImportError(f"{name}: stack mixes {sorted(dtypes)}")
+    (src,) = dtypes
+    ok = src == traced or (src == "BF16" and traced in ("F16", "F32"))
+    if len(shape) > 2 and not (ok and src in ("BF16", "F16")):
+        raise HFImportError(f"{name}: stack source dtype {src} under a "
+                            f"{traced} trace; stacked expert pools stream "
+                            f"16-bit floats only")
+    return ok and src in ("BF16", "F16", "F32")
+
+
 def _splice_stack(proto, name: str, shape, keys, index,
                   onnx_dir: str) -> None:
     """Declare `name` as checkpoint `keys` concatenated, row-major.
@@ -373,9 +425,9 @@ def _splice_stack(proto, name: str, shape, keys, index,
             raise HFImportError(f"{name}: stack source {k} not in the "
                                 f"checkpoint")
         e = index.get(k)
-        if e["dtype"] not in ("BF16", "F16"):
+        if e["dtype"] not in ("BF16", "F16", "F32"):
             raise HFImportError(f"{name}: stack source {k} is {e['dtype']}; "
-                                f"stacked weights stream 16-bit floats only")
+                                f"stacked weights stream float tensors only")
         if dtype not in (None, e["dtype"]):
             raise HFImportError(f"{name}: stack mixes {dtype} and "
                                 f"{e['dtype']}")
@@ -429,16 +481,43 @@ def splice_to_shards(proto, shapes: Mapping[str, list],
     side = None
     side_off = 0
     try:
+        # Parameters no node reads (a module kept beside its fused
+        # replacement, common.fuse_linears) are dropped, not spliced: they
+        # would only become dead initializers the converter has to stream.
+        read = {i for n in proto.graph.node for i in n.input}
         for vi in proto.graph.input:
             name = vi.name
             if name not in shapes:
                 keep.append(vi)          # a real graph input
                 continue
+            if name not in read:
+                counts["unused"] = counts.get("unused", 0) + 1
+                continue
             traced = dtypes[name]
             if name in spec.stacks:
-                _splice_stack(proto, name, shapes[name], spec.stacks[name],
-                              index, onnx_dir)
-                counts["shard"] += 1
+                keys = spec.stacks[name]
+                if _stack_in_place(name, shapes[name], keys, index, traced):
+                    _splice_stack(proto, name, shapes[name], keys, index,
+                                  onnx_dir)
+                    counts["shard"] += 1
+                    continue
+                # A fused projection whose sources need converting (an fp32
+                # checkpoint under an fp16 trace, ...): each source converted
+                # exactly as an unfused weight would be, back to back in the
+                # side file -- one tensor in RAM at a time.
+                if side is None:
+                    side = open(side_path, "wb")
+                start = side_off
+                for k in keys:
+                    blob = SE._convert_tensor(index.get(k), traced)
+                    side.write(blob)
+                    side_off += len(blob)
+                init = proto.graph.initializer.add()
+                init.name = name
+                init.dims.extend(int(d) for d in shapes[name])
+                init.data_type = _ST_TO_ONNX[traced]
+                _external(init, side_file, start, side_off - start)
+                counts["side"] += 1
                 continue
             if name in spec.constants:
                 arr = np.asarray(spec.constants[name])

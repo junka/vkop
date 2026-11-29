@@ -16,6 +16,7 @@ from ..hf_import import GraphSpec, HFImportError
 from . import common
 
 TESTED = {"llama", "mistral", "qwen2", "qwen3"}
+QKV = ("q_proj", "k_proj", "v_proj")
 
 
 def _rotate_half(x):
@@ -39,6 +40,9 @@ class DecoderLM(nn.Module):
                             or cfg.hidden_size // self.num_heads)
         self.scaling = float(getattr(lm.layers[0].self_attn, "scaling",
                                      self.head_dim ** -0.5))
+        # One q/k/v projection per layer (common.fuse_linears).
+        for layer in self.layers:
+            common.fuse_linears(layer.self_attn, QKV, "qkv")
 
     def block(self, layer, hidden, cos, sin, attention_bias, past_kv):
         nh, nkv, hd = self.num_heads, self.num_kv, self.head_dim
@@ -46,15 +50,16 @@ class DecoderLM(nn.Module):
         residual = hidden
         h = layer.input_layernorm(hidden)
         attn = layer.self_attn
-        q = attn.q_proj(h).view(B, q_len, nh, hd)
+        q, k, v = common.fused_linear(attn, "qkv", h)
+        q = q.reshape(B, q_len, nh, hd)
         if getattr(attn, "q_norm", None) is not None:
             q = attn.q_norm(q)
         q = q.transpose(1, 2)
-        k = attn.k_proj(h).view(B, q_len, nkv, hd)
+        k = k.reshape(B, q_len, nkv, hd)
         if getattr(attn, "k_norm", None) is not None:
             k = attn.k_norm(k)
         k = k.transpose(1, 2)
-        v = attn.v_proj(h).view(B, q_len, nkv, hd).transpose(1, 2)
+        v = v.reshape(B, q_len, nkv, hd).transpose(1, 2)
         c = cos.unsqueeze(1)
         s = sin.unsqueeze(1)
         q = (q * c) + (_rotate_half(q) * s)
@@ -138,9 +143,16 @@ def build(config, dtype, index) -> GraphSpec:
     rope = common.refuse_dynamic_rope(cfg)
     model = common.meta_model(AutoModelForCausalLM, cfg, dtype)
     w = make_wrapper(model)
-    return common.llm_spec(
+    spec = common.llm_spec(
         w, index, nlayers=len(w.layers), hidden=int(cfg.hidden_size),
         num_kv=w.num_kv, head_dim=w.head_dim, dtype=dtype,
         summary={"builder": "llama", "model_type": cfg.model_type,
                  "layers": len(w.layers), "heads": w.num_heads,
                  "kv_heads": w.num_kv, "head_dim": w.head_dim, "rope": rope})
+    prefix = common.text_prefix(index) or ""
+    has_bias = w.layers[0].self_attn.qkv_bias is not None
+    for L in range(len(w.layers)):
+        spec.stacks.update(common.fused_stacks(
+            f"layers.{L}.self_attn", f"{prefix}layers.{L}.self_attn", QKV,
+            "qkv", has_bias))
+    return spec

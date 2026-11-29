@@ -19,6 +19,7 @@ files and carry non-zero offsets), exports them through hf_import, and checks:
 ORT refuses external paths that leave the model's directory, so the ORT
 checks write the ONNX inside the checkpoint directory.
 """
+import json
 import os
 import subprocess
 import sys
@@ -77,7 +78,8 @@ def _ort_vs_hf(ckpt, onnx_path, trace_dtype):
     nkv = cfg.num_key_value_heads
     hd = getattr(cfg, "head_dim", None) or (cfg.hidden_size
                                             // cfg.num_attention_heads)
-    sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(hf_import.inline_graph(onnx_path),
+                                providers=["CPUExecutionProvider"])
     feeds = {"inputs_embeds": emb[:, :S].astype(np_dt),
              "position_ids": np.arange(S, dtype=np.int64)[None],
              "attention_bias": np.triu(np.full((S, S), np.finfo(np_dt).min,
@@ -119,15 +121,29 @@ def test_graph_matches_hf(tmp_path, kind, dtype, trace, where):
     for init in ext:
         kv = _ext(init)
         if where == "shard":
-            assert kv["location"].endswith(".safetensors"), kv
-            path = os.path.join(ckpt, kv["location"])
-            hits = [e for e in index.entries.values()
-                    if os.path.samefile(e["shard"], path)
-                    and e["offset"] == int(kv["offset"])]
-            assert len(hits) == 1 and hits[0]["nbytes"] == int(kv["length"])
+            # A fused projection is a stack of shard ranges; each range (or
+            # the plain tensor) must be exactly one checkpoint tensor.
+            if kv["location"] == hf_import.STACK_LOCATION:
+                ranges = json.loads(kv[hf_import.STACK_KEY])
+            else:
+                ranges = [(kv["location"], int(kv["offset"]),
+                           int(kv["length"]))]
+            for loc, off, n in ranges:
+                assert loc.endswith(".safetensors"), kv
+                path = os.path.join(ckpt, loc)
+                hits = [e for e in index.entries.values()
+                        if os.path.samefile(e["shard"], path)
+                        and e["offset"] == int(off)]
+                assert len(hits) == 1 and hits[0]["nbytes"] == int(n)
         else:
             assert kv["location"] == "graph.side.bin", kv
     assert not [f for f in os.listdir(ckpt) if f.endswith(".weights.bin")]
+    # q/k/v run as one fused projection; the unfused modules the wrapper
+    # keeps (for HF self-checks) must not reach the graph as dead weights.
+    names = {i.name for i in m.graph.initializer}
+    assert not {n for n in names if any(p in n for p in (
+        "q_proj", "k_proj", "v_proj"))}, sorted(names)
+    assert {f"layers.{L}.self_attn.qkv_weight" for L in range(2)} <= names
     _ort_vs_hf(ckpt, onnx_path, trace)
 
 
@@ -139,7 +155,12 @@ def test_bf16_stays_in_shards(tmp_path):
     ext = [i for i in m.graph.initializer
            if i.data_location == onnx.TensorProto.EXTERNAL]
     assert ext and all(i.data_type == onnx.TensorProto.BFLOAT16 for i in ext)
-    assert all(_ext(i)["location"].startswith("../ckpt/") for i in ext)
+    for i in ext:
+        kv = _ext(i)
+        locs = ([loc for loc, _o, _n in json.loads(kv[hf_import.STACK_KEY])]
+                if kv["location"] == hf_import.STACK_LOCATION
+                else [kv["location"]])
+        assert all(loc.startswith("../ckpt/") for loc in locs), kv
     # --act bf16 traces fp32 (the bf16 domain pass only rewrites FLOAT).
     assert hf_import.pick_trace_dtype("auto", "bf16",
                                       SafetensorsIndex(ckpt)) == "fp32"

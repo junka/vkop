@@ -144,11 +144,8 @@ class Qwen2MoeLM(nn.Module):
         self.head_dim = int(getattr(cfg, "head_dim", None)
                             or cfg.hidden_size // self.num_heads)
         self.groups = self.num_heads // self.num_kv
-        self.qkv_split = [self.num_heads * self.head_dim,
-                          self.num_kv * self.head_dim,
-                          self.num_kv * self.head_dim]
         for layer in self.layers:
-            fuse_qkv(layer.self_attn)
+            common.fuse_linears(layer.self_attn, QKV, "qkv")
         self.scaling = float(lm.layers[0].self_attn.scaling)
 
     def block(self, layer, hidden, cos, sin, attention_bias, past_kv):
@@ -156,8 +153,7 @@ class Qwen2MoeLM(nn.Module):
         residual = hidden
         h = layer.input_layernorm(hidden)
         attn = layer.self_attn
-        q, k, v = F.linear(h, attn.qkv_weight, attn.qkv_bias).split(
-            self.qkv_split, dim=-1)
+        q, k, v = common.fused_linear(attn, "qkv", h)
         q = q.view(B, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         cs = (B, q_len, self.num_kv, self.head_dim)
         k = k.reshape(cs).transpose(1, 2)
@@ -193,39 +189,6 @@ class Qwen2MoeLM(nn.Module):
 
 
 QKV = ("q_proj", "k_proj", "v_proj")
-
-
-def fuse_qkv(attn) -> None:
-    """Replace q/k/v_proj with one [Nq+Nk+Nv, H] projection (+ bias).
-
-    The graph then runs ONE GEMV, one bias Add and a Split instead of three
-    GEMVs and three Adds; at decode the Split is a zero-copy view (every dim
-    before the split axis is 1). On `--hf-checkpoint` the fused tensors are
-    declared as GraphSpec.stacks of the checkpoint's own q/k/v tensors, so
-    nothing is concatenated in RAM; eagerly (and on meta) the concatenation
-    below is the same rows in the same order.
-    """
-    projs = [getattr(attn, n) for n in QKV]
-    biases = [p.bias for p in projs]
-    if any(b is None for b in biases) and not all(b is None for b in biases):
-        raise HFImportError("q/k/v_proj disagree on having a bias")
-    with torch.no_grad():
-        attn.qkv_weight = nn.Parameter(
-            torch.cat([p.weight for p in projs], dim=0), requires_grad=False)
-        attn.qkv_bias = (None if biases[0] is None else nn.Parameter(
-            torch.cat(biases, dim=0), requires_grad=False))
-    for n in QKV:
-        delattr(attn, n)
-
-
-def qkv_stacks(prefix: str, L: int, has_bias: bool) -> dict:
-    """GraphSpec.stacks entries for layer L's fused projection."""
-    at = f"{prefix}layers.{L}.self_attn."
-    out = {f"layers.{L}.self_attn.qkv_weight":
-           [f"{at}{n}.weight" for n in QKV]}
-    if has_bias:
-        out[f"layers.{L}.self_attn.qkv_bias"] = [f"{at}{n}.bias" for n in QKV]
-    return out
 
 
 def check(model) -> None:
@@ -377,6 +340,8 @@ def build(config, dtype, index) -> GraphSpec:
                  "experts_op": "MoeGateUp/MoeDown (routed)"})
     has_bias = w.layers[0].self_attn.qkv_bias is not None
     for L in range(nlayers):
-        stacks.update(qkv_stacks(prefix, L, has_bias))
+        stacks.update(common.fused_stacks(
+            f"layers.{L}.self_attn", f"{prefix}layers.{L}.self_attn", QKV,
+            "qkv", has_bias))
     spec.stacks = stacks
     return spec
