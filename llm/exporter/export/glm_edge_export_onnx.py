@@ -34,11 +34,12 @@ fuse_rotary_embedding pattern 都按半切约定实现，所以这里把交错�
 `rope_type=default`（无 longrope/llama3 那种数据相关分支），inv_freq 常量，
 attention_scaling 1.0 —— 脚本在导出前逐条断言，不接受「大概是默认」这类假设。
 
-注意力**不按 HF 那样 repeat_kv 展开 K/V**，而是把同一组的 g 个 q 头并进矩阵乘的
-m 维（`attention_gqa`，导出前用 `_selfcheck_gqa` 断言两条路等价）。展开在图上等于
-每步 decode 重写 g 倍历史长度 fp16（GLM 是 56 个 Expand），实测是 ms/token 随
-past_len 线性增长的主要来源之一。代价是 attention_bias 要沿 q 轴平铺 g 份
-（比 K/V 的展开小两个数量级），以及 q/out 各多一次 5-D permute 的搬数。
+注意力按 HF 的 repeat_kv 写成 expand（`attention_repeat_kv`，与 llama builder
+同形）：转换器把它融合成一个带 cache 的 GQA Attention 节点（num_heads=16,
+num_kv_heads=4），直接读 attention_bias，K/V 的展开不会真的物化。早先的
+`attention_gqa`（把 g 个 q 头并进 m 维）是在这个融合之前写的，它留下一个按 KV 长度
+算形状的派生 bias，graph 模式 decode 第 2 步不再重新解析，触发
+"Attention: the additive bias ... got 48 elements, expected 52"。
 
 用法:
   python3 export/glm_edge_export_onnx.py            # → text_glm_edge/llm.onnx + llm.weights.bin

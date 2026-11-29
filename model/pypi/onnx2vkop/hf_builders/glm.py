@@ -61,6 +61,32 @@ def rope_halfsplit_equivalent(q, k, cos, sin):
     return _from_halfsplit_basis(qr), _from_halfsplit_basis(kr)
 
 
+def attention_repeat_kv(q, k, v, attention_bias, scaling, groups):
+    """HF's repeat_kv-then-attend, written as an expand (the llama builder's
+    form); returns (B, q, nq*hd).
+
+    The converter fuses this into one GQA Attention node that reads
+    attention_bias as given and the cache directly, so the repeat is never
+    materialized. The q-group fold below (attention_gqa) predates that
+    fusion: it left a derived bias -- attention_bias expanded to a shape
+    computed from the KV length -- that graph-mode decode did not re-resolve
+    after the first step (Attention: "got 48 elements, expected 52").
+    """
+    B, nq, q_len, hd = q.shape
+    if groups > 1:
+        b, n, slen, d = k.shape
+        k = k[:, :, None].expand(b, n, groups, slen, d).reshape(
+            b, n * groups, slen, d)
+        v = v[:, :, None].expand(b, n, groups, slen, d).reshape(
+            b, n * groups, slen, d)
+    w = torch.matmul(q, k.transpose(2, 3)) * scaling
+    w = w + attention_bias
+    w = torch.nn.functional.softmax(w, dim=-1,
+                                    dtype=torch.float32).to(q.dtype)
+    out = torch.matmul(w, v)
+    return out.transpose(1, 2).reshape(B, q_len, nq * hd)
+
+
 def attention_gqa(q, k, v, attention_bias, scaling, groups):
     """Attention equal to repeat_kv-then-attend; returns (B, q, nq*hd).
 
@@ -117,8 +143,8 @@ class GlmLM(nn.Module):
         q, k = rope_halfsplit_equivalent(q, k, cos, sin)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
-        out = attention_gqa(q, k_new, v_new, attention_bias, self.scaling,
-                            self.groups)
+        out = attention_repeat_kv(q, k_new, v_new, attention_bias,
+                                  self.scaling, self.groups)
         hidden = residual + attn.o_proj(out)
         residual = hidden
         h = layer.post_attention_layernorm(hidden)
@@ -200,7 +226,7 @@ def selfcheck(wrapper, hidden_size) -> None:
         bias = torch.triu(torch.full((S, KV), torch.finfo(torch.float16).min,
                                      dtype=torch.float16), diagonal=1)[None,
                                                                        None]
-        a = attention_gqa(q, k, v, bias, wrapper.scaling, g)
+        a = attention_repeat_kv(q, k, v, bias, wrapper.scaling, g)
         k_r, v_r = repeat_kv(k, g), repeat_kv(v, g)
         sc = torch.matmul(q, k_r.transpose(2, 3)) * wrapper.scaling
         w = torch.nn.functional.softmax(sc + bias, dim=-1,
