@@ -900,3 +900,24 @@ the driver must still release each graph before loading the next.
 | Decode Time | N/A (not implemented) | ~ms per token |
 | Peak Memory | 16.6 GB (torch) / 14.4 GB (ORT) | ~8-12 GB |
 | Operator Gap | 5.6% | ~0% (fully supported) |
+
+
+## 2026-11-29: Metal 4 fp16 GEMM route, gate/up fold
+
+- MetalBridge GEMM got a dense mode: fp16×fp16 (or bf16×bf16) with B `[K, N]`
+  read straight from device memory, plus the SwiGLU epilogue. The Matmul op
+  takes it for a plain `[A, B]` MatMul of one 16-bit type with M ≥ 256 in
+  graph mode (`VKOP_METAL4=0` turns it off).
+- 512×512, 40 steps, fox prompt, seed 7: denoise **53.4 → 21.5 s** (1.3 →
+  0.5 s/step), end to end 60.9 → 29.2 s. Latent cos 1.00000, rel rms 0.09 %,
+  image PSNR 58.4 dB against the coop8 run.
+- `dit_{prefill,decode}_static.vkopbin` were reconverted from the `_lifted`
+  ONNX with today's converter. `fuse_swiglu_gate_up` folds the FFN gate/up
+  pair (decode MatMul 230 → 198, FE 99 → 67): denoise 21.5 → 19.2 s, e2e
+  27.0 s. The image is 51 dB from both earlier runs (the new conversion
+  also carries every pass added since 11-21). The old pair is kept as
+  `*.vkopbin.prev`.
+- Per-op decode step now: MatMul 374 ms (~38 TFLOP/s of ~14.3 TFLOP),
+  attention 61 ms (13 %, still coop8 fp16), the rest 5 %. The next lever is
+  attention on Metal 4: that needs fp16, Q length ≠ K/V length (1024 vs
+  1088) and the additive `attention_bias`.

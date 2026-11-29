@@ -33,6 +33,9 @@ namespace metal4 {
 //   w8 = false: B plain signed int4 [K, N] (eight nibbles per uint, element 0
 //               low) with fp32 scales [K / group, N];
 //   w8 = true:  B signed int8 [K, N] row-major with fp32 column scales [N].
+//   dense:      B the activation's own type [K, N] row-major, no scale (s
+//               may be null).
+// half: fp16 activations / output (else bf16).
 // bias (optional): fp32 [N], added to the scaled product (MatMul col_bias=1).
 // swiglu: B's columns are interleaved gate/up four at a time and C is
 // silu(g) * u, N' = N / 2 (MatMul swiglu=1); else N' = N.
@@ -41,6 +44,8 @@ struct GemmW4 {
     int M = 0, N = 0, K = 0, group = 0;
     bool swiglu = false;
     bool w8 = false;
+    bool dense = false;
+    bool half = false;
 };
 
 // Y = softmax(Q·Kᵀ * scale)·V per head, no mask, not causal: bf16 Q/K/V/Y
@@ -67,6 +72,8 @@ void attention(VulkanDevice *dev, const AttnBF16 &a, VkSemaphore after_sem,
 bool gemm_w4_eligible(int M, int N, int K, int group);
 // The int8 form: N % 64, K % 64.
 bool gemm_w8_eligible(int M, int N, int K);
+// The dense fp16/bf16 form: N % 64, K % 64.
+bool gemm_dense_eligible(int M, int N, int K);
 // Encodes and commits the GEMM on the bridge's Metal queue, ordered after
 // `after_sem` reaching `after_val` (VK_NULL_HANDLE: no wait). Returns the
 // timeline semaphore / value its completion signals, for the next Vulkan
@@ -77,6 +84,7 @@ void gemm_w4(VulkanDevice *dev, const GemmW4 &g, VkSemaphore after_sem,
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_w4_eligible(int, int, int, int) { return false; }
 inline bool gemm_w8_eligible(int, int, int) { return false; }
+inline bool gemm_dense_eligible(int, int, int) { return false; }
 inline void gemm_w4(VulkanDevice *, const GemmW4 &, VkSemaphore, uint64_t,
                     VkSemaphore *, uint64_t *) {}
 inline bool attention_supported(VulkanDevice *) { return false; }

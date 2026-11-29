@@ -4164,16 +4164,49 @@ class MatMulBuffer : public BufferFactory {
         }();
         const int rows = batch * m;
         const size_t want_scale = col_bias_ ? 3u : 2u;
+        // Dense form: B is a plain [K, N] of the activation's own 16-bit
+        // type (fp16 x fp16, e.g. the Qwen-Image DiT, or bf16 x bf16).
+        const core::ElemKind out_kind = outputs[0]->elem_kind();
+        const bool half16 = out_kind == core::ElemKind::kFloat16;
+        const bool dense =
+            !weight_int4 && !weight_int8 && !col_bias_ && inputs.size() == 2 &&
+            (half16 || out_kind == core::ElemKind::kBFloat16) &&
+            inputs[0]->elem_kind() == out_kind &&
+            inputs[1]->elem_kind() == out_kind;
         if (!VulkanCommandBuffer::foreign_queue_hook ||
-            !(weight_int4 || weight_int8) || fp16_ != 2 || transB_ ||
+            !(weight_int4 || weight_int8 || dense) || transB_ ||
             rank_b != 2 || rep != 1 || epi_bias_ || down_act_ ||
-            attn_softmax_ || scale_index != want_scale ||
-            inputs.size() != want_scale + 1 || rows < min_rows ||
-            outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
+            attn_softmax_ || rows < min_rows ||
+            (!dense && (fp16_ != 2 || scale_index != want_scale ||
+                        inputs.size() != want_scale + 1 ||
+                        out_kind != core::ElemKind::kBFloat16)) ||
             (weight_int4 && !metal4::gemm_w4_eligible(rows, n, k, group_size)) ||
             (weight_int8 && !metal4::gemm_w8_eligible(rows, n, k)) ||
+            (dense && !metal4::gemm_dense_eligible(rows, n, k)) ||
             !metal4::supported(m_dev_.get())) {
             return false;
+        }
+        if (dense) {
+            metal4::GemmW4 g;
+            g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
+            g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
+            g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+            if (!g.a || !g.b || !g.c) return false;
+            g.M = rows;
+            g.N = n;
+            g.K = k;
+            g.swiglu = swiglu_;
+            g.dense = true;
+            g.half = half16;
+            VulkanDevice *dev = m_dev_.get();
+            VulkanCommandBuffer::foreign_queue_hook(
+                [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                    uint64_t *done_val) {
+                    metal4::gemm_w4(dev, g, after, after_val, done, done_val);
+                });
+            set_did_host_work_last_round(true);
+            set_route("metal4", batch, m, n, k, 1);
+            return true;
         }
         // objs_[0..2] = output, A, B (bound above); then the scale (and the
         // column bias).
