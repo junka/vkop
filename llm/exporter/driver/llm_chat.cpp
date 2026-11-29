@@ -974,6 +974,15 @@ int main(int argc, char** argv) {
                           static_cast<uint32_t>(Pc + C)}, ab.data());
         }
         std::printf("  attention_bias ok\n"); std::fflush(stdout);
+        // MTP head (if the graph has one): row j's next token is the prompt's
+        // own; the last prompt row takes its argmax (the first new token).
+        {
+            std::vector<int64_t> nx(static_cast<size_t>(C));
+            for (int i = 0; i < C; ++i)
+                nx[i] = (A + i + 1 < L) ? static_cast<int64_t>(ids[A + i + 1])
+                                        : -1;
+            vkop::llm::fill_mtp_ids(rt, cmdpool, nx);
+        }
 
         // deepstack_embeds_{0,1,2}: 仅多模态模型有此输入。多图时 HF 把每张
         // 图的 deepstack 按 prompt 顺序拼成 (total_img, hidden) 一个输入。
@@ -1212,6 +1221,9 @@ int main(int argc, char** argv) {
                 const char *e = std::getenv("VKOP_VERIFY_REPS");
                 return e ? std::atoi(e) : 20;
             }();
+            // VKOP_VERIFY_HIST=1: also record the per-position state history
+            // (what a real verify round needs on a linear-state model).
+            if (std::getenv("VKOP_VERIFY_HIST")) rt->set_state_history(true);
             for (int q : qs) {
                 if (q <= 0) continue;
                 rt->invalidate_replay();
@@ -1240,6 +1252,8 @@ int main(int argc, char** argv) {
                                      static_cast<uint32_t>(past_len + q)},
                                     ab.data());
                     kv.resume_from(past_len);
+                    vkop::llm::fill_mtp_ids(
+                        rt, cmdpool, std::vector<int64_t>(static_cast<size_t>(q), -1));
                     upload_input(cmdpool, rt->GetInput("inputs_embeds"));
                     upload_input(cmdpool, rt->GetInput("position_ids"));
                     upload_input(cmdpool, rt->GetInput("attention_bias"));
@@ -1275,6 +1289,251 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
             std::exit(0);
+        }
+
+        // VKOP_SPEC_TEST=K with VKOP_SPEC_REF=<ids file>: speculative decoding
+        // with an ORACLE draft, as a correctness test of the verify/rollback
+        // path. The reference file holds a plain greedy run's token ids
+        // (prefill token first). Each step feeds [cur, d1..d(K-1)] where d are
+        // the reference's next tokens, every third step with one draft token
+        // deliberately wrong so partial acceptance (KV rows rewound, linear
+        // state taken from the per-position history) is exercised. Accept the
+        // longest prefix the model agrees with; the emitted ids must equal the
+        // reference exactly. Writes them to VKOP_SPEC_OUT (if set), prints
+        // acceptance stats, exits. Needs an --all-logits-rows graph.
+        if (const char *st = std::getenv("VKOP_SPEC_TEST"); st && !ring) {
+            const int K = std::max(2, std::atoi(st));
+            std::vector<uint32_t> ref;
+            if (const char *rf = std::getenv("VKOP_SPEC_REF")) {
+                std::ifstream in(rf);
+                uint32_t v;
+                while (in >> v) ref.push_back(v);
+            }
+            if (ref.size() < 2 || ref[0] != static_cast<uint32_t>(next_id)) {
+                std::printf("[spec] reference missing or its first id (%u) != "
+                            "prefill token %d\n",
+                            ref.empty() ? 0u : ref[0], next_id);
+                std::exit(2);
+            }
+            rt->set_state_history(true);
+            std::vector<uint32_t> gen = {static_cast<uint32_t>(next_id)};
+            int past = past_len, steps = 0, accepted = 0, rejected_steps = 0;
+            const bool three = arch.position_ids_dims == 3;
+            double wall_ms = 0;
+            while (gen.size() + K - 1 < ref.size()) {
+                auto tw = std::chrono::steady_clock::now();
+                const size_t n = gen.size() - 1;   // index of cur in gen/ref
+                std::vector<uint32_t> rows(static_cast<size_t>(K));
+                rows[0] = gen.back();
+                for (int j = 1; j < K; ++j) rows[j] = ref[n + j];
+                if (steps % 3 == 1) {   // inject a wrong draft token
+                    const int j = 1 + (steps / 3) % (K - 1);
+                    rows[j] = (rows[j] + 1) % static_cast<uint32_t>(vocab);
+                }
+                auto emb = embed_lookup(embed_table, rows, vocab, arch.hidden);
+                std::vector<int64_t> pos(static_cast<size_t>(K) * (three ? 3 : 1));
+                for (size_t i = 0; i < pos.size(); ++i)
+                    pos[i] = past + rope_delta + static_cast<int64_t>(i % K);
+                auto ab = causal_bias(K, past + K);
+                fill_fp16_input(rt, "inputs_embeds",
+                                {1u, static_cast<uint32_t>(K),
+                                 static_cast<uint32_t>(arch.hidden)},
+                                emb.data());
+                fill_i64_input(rt, "position_ids",
+                               three ? std::vector<uint32_t>{3u, 1u,
+                                                             static_cast<uint32_t>(K)}
+                                     : std::vector<uint32_t>{
+                                           1u, static_cast<uint32_t>(K)},
+                               pos.data());
+                fill_fp16_input(rt, "attention_bias",
+                                {1u, 1u, static_cast<uint32_t>(K),
+                                 static_cast<uint32_t>(past + K)},
+                                ab.data());
+                kv.resume_from(past);
+                vkop::llm::fill_mtp_ids(
+                    rt, cmdpool, std::vector<int64_t>(static_cast<size_t>(K), -1));
+                upload_input(cmdpool, rt->GetInput("inputs_embeds"));
+                upload_input(cmdpool, rt->GetInput("position_ids"));
+                upload_input(cmdpool, rt->GetInput("attention_bias"));
+                rt->set_graph_segment(seg_tuner.pick(K));
+                auto t0 = std::chrono::steady_clock::now();
+                rt->Run();
+                std::vector<int> top(static_cast<size_t>(K), -1);
+                if (auto io = rt->GetOutput("post_TopK1")) {
+                    auto ti = as_tensor<int>(io);
+                    ti->copyToCPU(cmdpool);
+                    if (static_cast<int>(ti->num_elements()) != K) {
+                        std::printf("[spec] %d top-1 rows for q=%d (graph not "
+                                    "--all-logits-rows?)\n",
+                                    static_cast<int>(ti->num_elements()), K);
+                        std::exit(2);
+                    }
+                    for (int i = 0; i < K; ++i) top[i] = ti->at(i);
+                }
+                seg_tuner.report(K, std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count());
+                int a = 0;   // accepted draft tokens
+                while (a < K - 1 &&
+                       rows[a + 1] == static_cast<uint32_t>(top[a]))
+                    ++a;
+                for (int i = 0; i <= a; ++i)
+                    gen.push_back(static_cast<uint32_t>(top[i]));
+                const int keep = a + 1;
+                // VKOP_SPEC_NO_ROLLBACK=1: negative control -- fold every fed
+                // token into the linear state; the run must then DIVERGE.
+                if (lin.present())
+                    lin.advance(std::getenv("VKOP_SPEC_NO_ROLLBACK") ? 0 : keep,
+                                K);
+                past += keep;
+                accepted += a;
+                rejected_steps += (a < K - 1);
+                ++steps;
+                wall_ms += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - tw)
+                               .count();
+            }
+            rt->set_state_history(false);
+            size_t match = 0;
+            while (match < gen.size() && match < ref.size() &&
+                   gen[match] == ref[match])
+                ++match;
+            std::printf("[spec] K=%d steps=%d tokens=%zu accepted_drafts=%d "
+                        "partial_steps=%d tokens/step=%.2f wall %.2f ms/token  "
+                        "match %zu/%zu %s\n",
+                        K, steps, gen.size() - 1, accepted, rejected_steps,
+                        steps ? static_cast<double>(gen.size() - 1) / steps : 0.0,
+                        gen.size() > 1 ? wall_ms / (gen.size() - 1) : 0.0,
+                        match, gen.size(),
+                        match == gen.size() ? "IDENTICAL" : "DIVERGED");
+            if (const char *of = std::getenv("VKOP_SPEC_OUT")) {
+                std::ofstream out(of);
+                for (auto v : gen) out << v << "\n";
+            }
+            std::fflush(stdout);
+            std::exit(match == gen.size() ? 0 : 1);
+        }
+
+        // VKOP_MTP_DECODE=1: greedy speculative decoding with the graph's own
+        // MTP head (hf_builders/qwen3_5.py VKOP_MTP=1) -- one draft token per
+        // step, so every verify round is q=2: [cur, draft]. mtp_next[r] is the
+        // head's guess for the token after row r's top-1, so the next draft is
+        // mtp_next at the last accepted row. Prints acceptance and ms/token,
+        // writes ids to VKOP_SPEC_OUT, compares with VKOP_SPEC_REF if given
+        // (the output must equal plain greedy decoding), exits.
+        if (std::getenv("VKOP_MTP_DECODE") && !ring) {
+            auto read_mtp = [&](int rows) {
+                std::vector<int> v(static_cast<size_t>(rows), -1);
+                auto o = rt->GetOutput("mtp_next");
+                if (!o) {
+                    std::printf("[mtp] graph has no mtp_next output (convert "
+                                "with VKOP_MTP=1)\n");
+                    std::exit(2);
+                }
+                auto ti = as_tensor<int>(o);
+                ti->copyToCPU(cmdpool);
+                const int n = static_cast<int>(ti->num_elements());
+                for (int i = 0; i < rows && i < n; ++i)
+                    v[i] = ti->at(n - rows + i);
+                return v;
+            };
+            int draft = read_mtp(1)[0];   // prefill's last row
+            std::vector<uint32_t> ref;
+            if (const char *rf = std::getenv("VKOP_SPEC_REF")) {
+                std::ifstream in(rf);
+                uint32_t v;
+                while (in >> v) ref.push_back(v);
+            }
+            rt->set_state_history(true);
+            const int K = 2;
+            const bool three = arch.position_ids_dims == 3;
+            std::vector<uint32_t> gen = {static_cast<uint32_t>(next_id)};
+            int past = past_len, steps = 0, accepted = 0;
+            double wall_ms = 0;
+            while (static_cast<int>(gen.size()) < max_new) {
+                auto tw = std::chrono::steady_clock::now();
+                std::vector<uint32_t> rows = {gen.back(),
+                                              static_cast<uint32_t>(draft)};
+                auto emb = embed_lookup(embed_table, rows, vocab, arch.hidden);
+                std::vector<int64_t> pos(static_cast<size_t>(K) * (three ? 3 : 1));
+                for (size_t i = 0; i < pos.size(); ++i)
+                    pos[i] = past + rope_delta + static_cast<int64_t>(i % K);
+                auto ab = causal_bias(K, past + K);
+                fill_fp16_input(rt, "inputs_embeds",
+                                {1u, static_cast<uint32_t>(K),
+                                 static_cast<uint32_t>(arch.hidden)},
+                                emb.data());
+                fill_i64_input(rt, "position_ids",
+                               three ? std::vector<uint32_t>{3u, 1u, 2u}
+                                     : std::vector<uint32_t>{1u, 2u},
+                               pos.data());
+                fill_fp16_input(rt, "attention_bias",
+                                {1u, 1u, 2u, static_cast<uint32_t>(past + K)},
+                                ab.data());
+                kv.resume_from(past);
+                vkop::llm::fill_mtp_ids(rt, cmdpool, {-1, -1});
+                upload_input(cmdpool, rt->GetInput("inputs_embeds"));
+                upload_input(cmdpool, rt->GetInput("position_ids"));
+                upload_input(cmdpool, rt->GetInput("attention_bias"));
+                rt->set_graph_segment(seg_tuner.pick(K));
+                auto t0 = std::chrono::steady_clock::now();
+                rt->Run();
+                std::vector<int> top(2, -1);
+                {
+                    auto ti = as_tensor<int>(rt->GetOutput("post_TopK1"));
+                    ti->copyToCPU(cmdpool);
+                    if (static_cast<int>(ti->num_elements()) != K) {
+                        std::printf("[mtp] %d top-1 rows for q=2 (graph not "
+                                    "--all-logits-rows?)\n",
+                                    static_cast<int>(ti->num_elements()));
+                        std::exit(2);
+                    }
+                    top = {ti->at(0), ti->at(1)};
+                }
+                auto mn = read_mtp(K);
+                seg_tuner.report(K, std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count());
+                const bool ok = top[0] == draft;
+                if (ok) {
+                    gen.push_back(static_cast<uint32_t>(top[0]));
+                    gen.push_back(static_cast<uint32_t>(top[1]));
+                    draft = mn[1];
+                } else {
+                    gen.push_back(static_cast<uint32_t>(top[0]));
+                    draft = mn[0];
+                }
+                const int keep = ok ? 2 : 1;
+                if (lin.present()) lin.advance(keep, K);
+                past += keep;
+                accepted += ok ? 1 : 0;
+                ++steps;
+                wall_ms += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - tw)
+                               .count();
+            }
+            rt->set_state_history(false);
+            size_t match = 0;
+            while (match < gen.size() && match < ref.size() &&
+                   gen[match] == ref[match])
+                ++match;
+            const size_t cmp_n = std::min(gen.size(), ref.size());
+            std::printf("[mtp] steps=%d tokens=%zu accepted=%d (%.1f%%) "
+                        "tokens/step=%.2f wall %.2f ms/token",
+                        steps, gen.size() - 1, accepted,
+                        steps ? 100.0 * accepted / steps : 0.0,
+                        steps ? static_cast<double>(gen.size() - 1) / steps : 0.0,
+                        gen.size() > 1 ? wall_ms / (gen.size() - 1) : 0.0);
+            if (!ref.empty())
+                std::printf("  match %zu/%zu %s", match, cmp_n,
+                            match >= cmp_n ? "IDENTICAL" : "DIVERGED");
+            std::printf("\n%s\n", tok.decode(gen).c_str());
+            if (const char *of = std::getenv("VKOP_SPEC_OUT")) {
+                std::ofstream out(of);
+                for (auto v : gen) out << v << "\n";
+            }
+            std::fflush(stdout);
+            std::exit(ref.empty() || match >= cmp_n ? 0 : 1);
         }
 
         // ---- install host-imported decode inputs for this round ----
@@ -1325,6 +1584,7 @@ int main(int argc, char** argv) {
                         static_cast<int64_t>(dec_base + past_len) + rope_delta,
                         past_len + 1);
 
+            vkop::llm::fill_mtp_ids(rt, cmdpool, {-1});
             rt->set_graph_segment(seg_tuner.pick(1));
             auto t0 = std::chrono::steady_clock::now();
             ms = rt->Run();

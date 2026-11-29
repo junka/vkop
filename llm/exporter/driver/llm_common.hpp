@@ -234,6 +234,19 @@ inline void upload_input(const std::shared_ptr<VulkanCommandPool> &cp,
         as_tensor<uint16_t>(t)->copyToGPU(cp, nullptr, nullptr, batch);
 }
 
+// MTP head input (hf_builders/qwen3_5.py VKOP_MTP=1): per row, the token that
+// follows it, or -1 for "the row's own top-1" (ArgmaxEmbed). Fills and
+// uploads `mtp_ids` when the graph has it; a no-op otherwise.
+inline void fill_mtp_ids(const std::shared_ptr<Runtime> &rt,
+                         const std::shared_ptr<VulkanCommandPool> &cmdpool,
+                         const std::vector<int64_t> &ids) {
+    auto t = rt->GetInput("mtp_ids");
+    if (!t || ids.empty()) return;
+    fill_i64_input(rt, "mtp_ids", {1u, static_cast<uint32_t>(ids.size())},
+                   ids.data());
+    upload_input(cmdpool, rt->GetInput("mtp_ids"));
+}
+
 // (1,1,q,kv) causal bias: query i sees keys [0, i + (kv - q)].
 inline std::vector<uint16_t> causal_bias(int q, int kv) {
     std::vector<uint16_t> m(static_cast<size_t>(q) * kv, 0);
