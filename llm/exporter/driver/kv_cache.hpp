@@ -339,6 +339,21 @@ public:
     bool present() const { return !pairs_.empty(); }
     size_t pair_count() const { return pairs_.size(); }
 
+    // After a Run() with Runtime::set_state_history(true): does every state
+    // have a `keep`-token history window? False when the model's shaders
+    // predate the history binding -- advance(keep < seq) would throw, so a
+    // speculative caller checks this first and falls back to plain decode.
+    bool history_ready(int keep) const {
+        for (const auto &p : pairs_) {
+            std::shared_ptr<VulkanBuffer> hb;
+            VkDeviceSize off = 0, bytes = 0;
+            if (!rt_->state_history_window(p.out_name, keep, hb, off, bytes) ||
+                !hb || bytes == 0)
+                return false;
+        }
+        return true;
+    }
+
     // Zero every state, in preparation for a fresh conversation.
     void reset() {
         for (auto &p : pairs_) zero_(p.in);
