@@ -74,8 +74,26 @@ template <typename U> std::string shape_to_string(const std::vector<U> &shape) {
     return s + "]";
 }
 
-class ITensor {
+// Tensor objects are touched by every op on every round (shape, size, flags,
+// the GPU resource), so the hot fields are packed into one 128-byte Apple
+// Silicon cache line and the object is aligned to it. Rarely used state lives
+// behind cold_ (see ColdState). static_asserts after Tensor<T> keep it there.
+class alignas(128) ITensor {
   public:
+    // dims_ slots. Buffer kernels take at most 8 (push-constant dims[8]) and
+    // every rank-generic op enforces that; host-side shape tensors may use
+    // more. Setters throw past this instead of writing out of bounds.
+    static constexpr int kMaxDims = 16;
+
+    // The flags are one-bit fields (C++17 has no default member initializers
+    // for bit-fields), so they are cleared here.
+    ITensor()
+        : read_only_leaf_(false), transpose_(false), pack_(false),
+          converted_(false), prealloc_keep_(false),
+          activation_storage_retired_(false), host_authoritative_(false),
+          host_copy_valid_(false) {}
+    virtual ~ITensor() = default;
+
     virtual const std::type_info &dtype() const = 0;
 
     // What the elements MEAN, as opposed to dtype(), the C++ type holding them.
@@ -231,20 +249,41 @@ class ITensor {
     // ---- GPU-driven shape-meta side-channel accessors (Phase 2-4) ----
     // True when this tensor carries an authoritative GPU-resident shape SSBO
     // that downstream GPU-driven consumers can read instead of getShape().
-    bool has_shape_ssbo() const { return shape_ssbo_ != nullptr; }
-    std::shared_ptr<VulkanBuffer> get_shape_ssbo() const { return shape_ssbo_; }
-    int get_shape_ssbo_rank() const { return shape_ssbo_rank_; }
+    bool has_shape_ssbo() const { return cold_ && cold_->shape_ssbo; }
+    std::shared_ptr<VulkanBuffer> get_shape_ssbo() const {
+        return cold_ ? cold_->shape_ssbo : nullptr;
+    }
+    int get_shape_ssbo_rank() const { return cold_ ? cold_->shape_ssbo_rank : 0; }
     // Populate the side-channel. `buf` is an int64 SSBO holding `rank` dims.
     // Callers alias the tensor's OWN producing SSBO where the tensor's data IS
     // shape values (Shape/Gather/Concat/Reshape/Expand int64 outputs).
     void set_shape_ssbo(std::shared_ptr<VulkanBuffer> buf, int rank) {
-        shape_ssbo_ = std::move(buf);
-        shape_ssbo_rank_ = rank;
+        if (!buf && !cold_)
+            return;
+        cold().shape_ssbo = std::move(buf);
+        cold_->shape_ssbo_rank = rank;
     }
     void clear_shape_ssbo() {
-        shape_ssbo_.reset();
-        shape_ssbo_rank_ = 0;
+        if (!cold_)
+            return;
+        cold_->shape_ssbo.reset();
+        cold_->shape_ssbo_rank = 0;
     }
+    // Zero-allocation view of the logical dims, for hot paths that only read
+    // them (getShape() builds a std::vector every call). Valid until the
+    // tensor is resized.
+    struct DimsView {
+        const int *p;
+        size_t n;
+        size_t size() const { return n; }
+        bool empty() const { return n == 0; }
+        int operator[](size_t i) const { return p[i]; }
+        int back() const { return p[n - 1]; }
+        const int *begin() const { return p; }
+        const int *end() const { return p + n; }
+    };
+    DimsView dims() const { return {dims_, n_dims_}; }
+
     std::vector<int> getShape() {
         std::vector<int> shape;
         shape.reserve(n_dims_);
@@ -359,6 +398,7 @@ class ITensor {
                          shape_to_string(dims_, n_dims_).c_str(),
                          shape_to_string(shape).c_str(), ne_new);
         }
+        check_rank(shape.size());
         memset(dims_, 0, sizeof(dims_));
         n_dims_ = static_cast<uint8_t>(shape.size());
         for (size_t i = 0; i < shape.size(); ++i) {
@@ -528,23 +568,24 @@ class ITensor {
     }
 
   protected:
+    // ---- hot: read by ops every round ----------------------------------
+    // Logical tensor dims. The image path only ever uses the first 4 slots
+    // (image packing is NCHW/NCW/etc.); the SSBO buffer path uses up to 8
+    // (push-constant dims[8] convention). Setters reject more than kMaxDims.
+    int dims_[kMaxDims] = {};
+    size_t size_ = 0;
+    uint16_t ref_cnt_ = 0;
+    uint8_t n_dims_ = 0;
     // ElemKind pinned by the model file's dtype string, or kInvalid to fall
     // back on the storage type's own meaning (see Tensor::elem_kind()).
     ElemKind declared_kind_ = ElemKind::kInvalid;
-
-    // Logical tensor dims. The image path only ever uses the first 4 slots
-    // (image packing is NCHW/NCW/etc.); the SSBO buffer path may use up to
-    // 8 (push-constant dims[8] convention). 16 slots keep headroom.
-    int dims_[16] = {};
-    size_t size_ = 0;
-    uint16_t ref_cnt_ = 0;
+    int gpu_row_pad_ = 0;
     // Set by the loader for an initializer / graph input; see
     // is_read_only_leaf().
-    bool read_only_leaf_ = false;
-    uint8_t n_dims_ = 0;
-    bool transpose_ = false;
-    bool pack_ = false;
-    bool converted_ = false;
+    bool read_only_leaf_ : 1;
+    bool transpose_ : 1;
+    bool pack_ : 1;
+    bool converted_ : 1;
     // When true, make_vkbuff reuses an existing VkBuffer as long as it is
     // LARGE ENOUGH (>= aligned) rather than requiring an exact size match.
     // Used by the LLM KV-cache: past/present buffers are pre-allocated to
@@ -553,35 +594,64 @@ class ITensor {
     // bounded by push-constant dims + dispatch count, so over-allocation is
     // safe). Without this, make_vkbuff would drop and reallocate the buffer
     // every round because aligned changes as kv_len grows.
-    bool prealloc_keep_ = false;
-    bool activation_storage_retired_ = false;
+    bool prealloc_keep_ : 1;
+    bool activation_storage_retired_ : 1;
     // data_ is the source of truth for this tensor's lifetime (read-only
     // initializer); copyToCPU skips the GPU->CPU round trip. See setter doc.
-    bool host_authoritative_ = false;
+    bool host_authoritative_ : 1;
     // A driver-supplied graph input: data_ is the bytes the driver wrote and
     // no op overwrites them, so copyToCPU may return them — but the tensor is
     // not a host-chain member, so path selection must ignore this flag. See
     // setter doc.
-    bool host_copy_valid_ = false;
-    // 64bytes here
-    int gpu_row_pad_ = 0;
+    bool host_copy_valid_ : 1;
 
-    // ---- GPU-driven shape-meta side-channel (Phase 2-4) ----
-    // Authoritative producing-shape for GPU-driven downstream consumers. An
-    // int64 SSBO carrying this tensor's REAL shape values (rank dims),
-    // populated by the op that produced the tensor (Shape/Gather/Concat/
-    // Reshape/Expand on their int64 shape-value outputs). When non-null,
-    // downstream GPU shaders (Binary/MatMul) read broadcast/dispatch dims
-    // from here instead of push_constant dims — eliminating the copyToCPU
-    // readback those ops otherwise do to resolve output dims on the CPU.
-    //
-    // Migration invariant: a tensor carries BOTH dims_ (best-effort, may be a
-    // placeholder whose product == element count) AND shape_ssbo_
-    // (authoritative). Downstream checks shape_ssbo_ first; if absent it
-    // falls back to getShape() (compat with unconverted ops), so partial
-    // migration is safe. Cleared by the recycle path (see reset_for_reuse).
-    std::shared_ptr<VulkanBuffer> shape_ssbo_;
-    int shape_ssbo_rank_ = 0;
+    // ---- cold: allocated on first use -----------------------------------
+    struct ColdState {
+        // GPU-driven shape-meta side-channel (Phase 2-4). Authoritative
+        // producing-shape for GPU-driven downstream consumers: an int64 SSBO
+        // carrying this tensor's REAL shape values (rank dims), populated by
+        // the op that produced the tensor (Shape/Gather/Concat/Reshape/Expand
+        // on their int64 shape-value outputs). When set, downstream GPU
+        // shaders (Binary/MatMul) read broadcast/dispatch dims from here
+        // instead of push_constant dims — eliminating the copyToCPU readback
+        // those ops otherwise do to resolve output dims on the CPU.
+        //
+        // Migration invariant: a tensor carries BOTH dims_ (best-effort, may
+        // be a placeholder whose product == element count) AND shape_ssbo
+        // (authoritative). Downstream checks shape_ssbo first; if absent it
+        // falls back to getShape() (compat with unconverted ops), so partial
+        // migration is safe. Cleared by the recycle path (reset_for_reuse).
+        std::shared_ptr<VulkanBuffer> shape_ssbo;
+        int shape_ssbo_rank = 0;
+        // Cached borrowed sub-range view (see alias_storage_buffer_range).
+        // Kept so the same view object — hence the same descriptor binding
+        // and objs_ pointer identity — is reused across rounds rather than
+        // re-created.
+        std::shared_ptr<VulkanBuffer> view_range;
+        // Host-imported storage (see as_host_imported_buffer): the aligned
+        // block the VkBuffer is imported from. posix_memalign'd, freed by the
+        // deleter when the tensor dies — the VulkanBuffer shares the bytes
+        // but never frees them. Lives in the base, so it is freed after the
+        // derived class's vkobj_ (the importing VkBuffer) is released.
+        std::unique_ptr<void, void (*)(void *)> host_import_ptr{nullptr,
+                                                                ::free};
+        size_t host_import_bytes = 0;
+    };
+    ColdState &cold() {
+        if (!cold_)
+            cold_ = std::make_unique<ColdState>();
+        return *cold_;
+    }
+    std::unique_ptr<ColdState> cold_;
+
+    // Throws for a rank past kMaxDims, before any dims_ write.
+    static void check_rank(size_t rank) {
+        if (rank > static_cast<size_t>(kMaxDims)) {
+            throw std::runtime_error("vkop: tensor rank " +
+                                     std::to_string(rank) + " exceeds " +
+                                     std::to_string(kMaxDims));
+        }
+    }
 };
 
 template <typename T> class Tensor : public ITensor {
@@ -633,6 +703,7 @@ template <typename T> class Tensor : public ITensor {
     // nchw in vector
     template <typename U>
     explicit Tensor(const std::vector<U> &dims, bool is_on_GPU = false) {
+        check_rank(dims.size());
         memset(dims_, 0, sizeof(dims_));
         // A rank-0 (scalar, empty dims) tensor holds exactly 1 element — same
         // as ONNX (). Treating it as 0 bytes (the old behaviour) discarded the
@@ -700,7 +771,8 @@ template <typename T> class Tensor : public ITensor {
     }
 
     template <typename U> void resize(const std::vector<U> &dims) {
-        int old_dims[16];
+        check_rank(dims.size());
+        int old_dims[kMaxDims];
         memcpy(old_dims, dims_, sizeof(dims_));
         uint8_t old_n_dims = n_dims_;
 
@@ -957,13 +1029,14 @@ template <typename T> class Tensor : public ITensor {
             throw std::runtime_error(
                 "vkop: alias_storage_buffer_range with a null source buffer");
         }
-        if (!view_range_ || view_range_->parent() != src ||
-            view_range_->range_offset() != byte_offset ||
-            view_range_->getSize() != byte_len) {
-            view_range_ =
+        auto &view_range = cold().view_range;
+        if (!view_range || view_range->parent() != src ||
+            view_range->range_offset() != byte_offset ||
+            view_range->getSize() != byte_len) {
+            view_range =
                 std::make_shared<VulkanBuffer>(src, byte_offset, byte_len);
         }
-        vkobj_ = view_range_;
+        vkobj_ = view_range;
         activation_storage_retired_ = false;
         src->mark_view_aliased();
         shape_view_stats().buffer_aliases++;
@@ -1003,7 +1076,7 @@ template <typename T> class Tensor : public ITensor {
             return;
         }
         vkobj_.reset();
-        view_range_.reset();
+        drop_view_range();
     }
 
     // Upload host data (data_) into the backing SSBO NON-synchronously: records
@@ -1236,7 +1309,7 @@ template <typename T> class Tensor : public ITensor {
         // previous round's import that is now too small) and install a fresh
         // import.
         vkobj_.reset();
-        view_range_.reset();
+        drop_view_range();
         prealloc_keep_ = true;
         converted_ = true;
         auto align = vd->host_import_alignment();
@@ -1251,15 +1324,15 @@ template <typename T> class Tensor : public ITensor {
             throw std::runtime_error(
                 "vkop: _aligned_malloc failed for a host-imported tensor");
         }
-        host_import_ptr_ = HostBlock(p, _aligned_free);
+        cold().host_import_ptr = HostBlock(p, _aligned_free);
 #else
         if (posix_memalign(&p, align, host_bytes) != 0) {
             throw std::runtime_error(
                 "vkop: posix_memalign failed for a host-imported tensor");
         }
-        host_import_ptr_ = HostBlock(p, ::free);
+        cold().host_import_ptr = HostBlock(p, ::free);
 #endif
-        host_import_bytes_ = host_bytes;
+        cold_->host_import_bytes = host_bytes;
         vkobj_ = std::make_shared<VulkanBuffer>(
             vd, bytes,
             STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -1271,8 +1344,12 @@ template <typename T> class Tensor : public ITensor {
     // The aligned host block backing a host-imported tensor (null until
     // as_host_imported_buffer runs). The CPU writes per-step bytes here;
     // shaders bound to this tensor's SSBO read them.
-    void *host_import_ptr() const { return host_import_ptr_.get(); }
-    size_t host_import_bytes() const { return host_import_bytes_; }
+    void *host_import_ptr() const {
+        return cold_ ? cold_->host_import_ptr.get() : nullptr;
+    }
+    size_t host_import_bytes() const {
+        return cold_ ? cold_->host_import_bytes : 0;
+    }
     // True when this tensor's current storage is a host-imported buffer and
     // the CPU should write host_import_ptr() instead of calling copyToGPU().
     bool is_host_imported() const {
@@ -1772,18 +1849,14 @@ template <typename T> class Tensor : public ITensor {
   private:
     std::shared_ptr<VulkanResource> vkobj_;
     std::unique_ptr<std::vector<T>> data_;
-    // Cached borrowed sub-range view (see alias_storage_buffer_range). Kept so
-    // the same view object — hence the same descriptor binding and objs_
-    // pointer identity — is reused across rounds rather than re-created.
-    std::shared_ptr<VulkanBuffer> view_range_;
-
-    // Host-imported storage (see as_host_imported_buffer): the aligned block
-    // the VkBuffer is imported from. posix_memalign'd here, freed by the
-    // deleter when the tensor dies — the VulkanBuffer shares the bytes but
-    // never frees them.
+    // The sub-range view cache and the host-import block live in ITensor's
+    // ColdState (cold_): rarely set, and keeping them out keeps the object in
+    // one cache line.
     using HostBlock = std::unique_ptr<void, void (*)(void *)>;
-    HostBlock host_import_ptr_{nullptr, ::free};
-    size_t host_import_bytes_ = 0;
+    void drop_view_range() {
+        if (cold_)
+            cold_->view_range.reset();
+    }
 
     void make_vkbuff(std::shared_ptr<VulkanDevice> &vd, uint32_t flags) {
         auto aligned = sizeof(T) * UP_DIV(num_elements(), 4) * 4;
@@ -1828,7 +1901,7 @@ template <typename T> class Tensor : public ITensor {
                     return;
                 }
                 vkobj_.reset();
-                view_range_.reset();
+                drop_view_range();
             }
             if (buff) {
                 if (prealloc_keep_ ? (buff->getSize() >= aligned)
@@ -1837,7 +1910,7 @@ template <typename T> class Tensor : public ITensor {
                 }
             }
             vkobj_.reset();
-            view_range_.reset();
+            drop_view_range();
         }
         VkMemoryPropertyFlags props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         if (upload_in_place_eligible(vd)) {
@@ -2519,6 +2592,16 @@ template <typename T> class Tensor : public ITensor {
         data_ = std::move(new_data);
     }
 };
+
+#if !defined(_MSC_VER)
+// One 128-byte cache line per tensor (Itanium ABI: Tensor<T>'s fields fill
+// ITensor's tail padding). A new hot field that breaks this belongs in
+// ITensor::ColdState unless it is read on every round.
+static_assert(alignof(Tensor<float>) == 128, "Tensor alignment drift");
+static_assert(sizeof(Tensor<float>) == 128, "Tensor no longer one cache line");
+static_assert(sizeof(Tensor<uint16_t>) == 128,
+              "Tensor no longer one cache line");
+#endif
 
 template <typename T>
 inline std::shared_ptr<Tensor<T>>

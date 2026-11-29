@@ -4116,6 +4116,11 @@ double Runtime::Run() {
     // 仅当 graph_mode 开时有效. 与 Operator 级 replay_mode_ 互不干扰.
     bool seg_replay = false;
     const bool seg_trace = std::getenv("VKOP_SEG_TRACE") != nullptr;
+    // Per-node probes, read once per Run() rather than once per node (tests
+    // toggle VKOP_NODE_DUMP between runs, so not once per process).
+    const bool shape_trace = std::getenv("VKOP_SHAPE_TRACE") != nullptr;
+    const bool node_dump = std::getenv("VKOP_NODE_DUMP") != nullptr;
+    const bool node_dump_in = std::getenv("VKOP_NODE_DUMP_IN") != nullptr;
     if (graph_mode) {
         if (const char *sr = std::getenv("VKOP_SEGMENT_REPLAY")) {
             seg_replay = sr[0] == '1';
@@ -4203,7 +4208,7 @@ double Runtime::Run() {
         graph_seg->begin();
         if (activation_reuse) graph_seg->fullMemoryBarrier();
         graph_seg_start = level_idx;
-        if (std::getenv("VKOP_SEG_TRACE"))
+        if (seg_trace)
             std::fprintf(stderr, "[seg-open] ord=%zu lvl=%zu\n",
                          graph_next_seg - 1, level_idx);
     };
@@ -4852,6 +4857,7 @@ double Runtime::Run() {
         });
     }
 
+    std::vector<std::vector<VkSubmitInfo>> level_sis(vkop::kInflight);
     for (size_t level_idx = 0; level_idx < n_levels;
          level_idx++) {
         graph_cur_level = level_idx;
@@ -5113,7 +5119,10 @@ double Runtime::Run() {
         std::vector<std::shared_ptr<VulkanCommandBuffer>> cur_level_cmds;
         bool level_had_readback = false;
         // Per-lane submit batches (multi-queue case); single-queue uses [0].
-        std::vector<std::vector<VkSubmitInfo>> sis(vkop::kInflight);
+        // Allocated once per Run() (level_sis below) and emptied per level.
+        auto &sis = level_sis;
+        for (auto &lane : sis)
+            lane.clear();
         int id = 0;
         double onexec_ms = 0.0;
         double reshape_ms = 0, addwait_ms = 0, buildsi_ms = 0;
@@ -5183,7 +5192,7 @@ double Runtime::Run() {
             // with VKOP_SHAPE_TRACE the post-execute trace is block-buffered,
             // so a crash inside onExecute loses it and the offending node stays
             // anonymous. This line survives and names exactly that node.
-            if (std::getenv("VKOP_SHAPE_TRACE"))
+            if (shape_trace)
                 fprintf(stderr, "[exec] lvl=%zu node=%zu %s\n", level_idx,
                         node_idx, node_ops_[node_idx]->get_name().c_str());
             // A pure-view op hands its output the producer's VkBuffer instead
@@ -5273,7 +5282,7 @@ double Runtime::Run() {
                     static_cast<int>(node_idx));
             }
             // [probe] report-only per-node live shape trace
-            if (std::getenv("VKOP_SHAPE_TRACE")) {
+            if (shape_trace) {
                 printf("[shape] lvl=%zu node=%zu %s", level_idx, node_idx,
                        node_ops_[node_idx]->get_name().c_str());
                 for (size_t k = 0; k < node_input_tensors_[node_idx].size();
@@ -5300,7 +5309,7 @@ double Runtime::Run() {
             }
             // [probe] report-only per-node output byte dump for offline
             // first-divergence analysis against ORT intermediates.
-            if (std::getenv("VKOP_NODE_DUMP")) {
+            if (node_dump) {
                 static int dump_seq = 0;
                 auto dump_one = [&](const std::shared_ptr<core::ITensor> &t,
                                     const char *kind, size_t k) {
@@ -5356,7 +5365,7 @@ double Runtime::Run() {
                 };
                 for (size_t k = 0; k < node_input_tensors_[node_idx].size();
                      ++k) {
-                    if (std::getenv("VKOP_NODE_DUMP_IN"))
+                    if (node_dump_in)
                         dump_one(node_input_tensors_[node_idx][k], "in", k);
                 }
                 for (size_t k = 0; k < node_output_tensors_[node_idx].size();
@@ -5540,7 +5549,8 @@ double Runtime::Run() {
                                        sis[ci].end());
             }
         }
-        sis.clear(); // level-local sis is no longer needed
+        for (auto &lane : sis) // contents were copied into batched_sis
+            lane.clear();
         levels_since_flush++;
         bool must_flush =
             level_had_readback ||
@@ -6162,7 +6172,7 @@ void Runtime::eval_host_target_shape(size_t node_idx) {
         if (!t.src) {
             throw std::runtime_error("vkop_host_shape: null REF tensor");
         }
-        const auto &s = t.src->getShape();
+        const auto s = t.src->dims();
         if (t.dim_idx < 0 || t.dim_idx >= static_cast<int>(s.size())) {
             throw std::runtime_error("vkop_host_shape: dim_idx " +
                                      std::to_string(t.dim_idx) +

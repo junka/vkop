@@ -95,7 +95,7 @@ class RMSNormBuffer : public BufferFactory {
     void execute(
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) override {
-        auto shape = inputs[0]->getShape();
+        const auto shape = inputs[0]->dims();
         int total = total_elems(shape);
         int rank = static_cast<int>(shape.size());
         int ax = axis_;
@@ -160,7 +160,7 @@ class RMSNormBuffer : public BufferFactory {
             using T = decltype(type_tag);
             auto output = core::as_tensor<T>(outputs[0]);
             if (output->num_elements() != total) {
-                output->resize(shape);
+                output->resize(std::vector<int>(shape.begin(), shape.end()));
             }
             out_buf = bind_ssbo<T>(outputs[0], /*is_output=*/true);
         });
@@ -187,7 +187,7 @@ class RMSNormBuffer : public BufferFactory {
                 using T = decltype(type_tag);
                 auto sum = core::as_tensor<T>(outputs[1]);
                 if (sum->num_elements() != total) {
-                    sum->resize(shape);
+                    sum->resize(std::vector<int>(shape.begin(), shape.end()));
                 }
                 sum_buf = bind_ssbo<T>(outputs[1], /*is_output=*/true);
             });

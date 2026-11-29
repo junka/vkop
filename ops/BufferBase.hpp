@@ -570,6 +570,10 @@ inline int total_elems(const std::vector<int> &shape) {
     return static_cast<int>(
         std::accumulate(shape.begin(), shape.end(), 1, std::multiplies<>()));
 }
+inline int total_elems(const core::ITensor::DimsView &shape) {
+    return static_cast<int>(
+        std::accumulate(shape.begin(), shape.end(), 1, std::multiplies<>()));
+}
 
 // Contiguous sub-range test for the zero-copy view fast path. Given the input
 // shape, the Slice-selected output shape, and the full-rank per-axis

@@ -126,7 +126,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // head_dim] — shape[-2] is num_heads and shape[-3] is seq (swapped
         // relative to the default). The output is still [B, num_heads, seq,
         // head_dim]; the shader remaps the read index accordingly.
-        std::vector<int> xshape = inputs[0]->getShape();
+        const auto xshape = inputs[0]->dims();
         int head_dim = xshape.back();
         int seq = xshape[xshape.size() - 2];
         int num_heads = xshape.size() >= 3 ? xshape[xshape.size() - 3] : 1;
@@ -164,7 +164,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // 模型里 它只有 head_dim 的一部分（128 维只转前 96
         // 维），内核据此决定哪一段参与 旋转、哪一段直通。取不到（旧图/缺 shape
         // 信息）时按整维处理，行为与原来 一致。
-        std::vector<int> cshape = inputs[1]->getShape();
+        const auto cshape = inputs[1]->dims();
         int rotary_dim = cshape.empty() ? head_dim : cshape.back();
         if (rotary_dim <= 0 || rotary_dim > head_dim)
             rotary_dim = head_dim;
@@ -190,7 +190,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // output dims_ metadata to the untransposed layout and corrupt every
         // downstream op that reads getShape() for dispatch/broadcast math.
         // A component read likewise outputs [seq, heads, dim], not X's rank-4.
-        std::vector<int> out_shape = xshape;
+        std::vector<int> out_shape(xshape.begin(), xshape.end());
         if (input_component_ >= 0) {
             out_shape = {seq, num_heads, head_dim};
         } else if (input_untransposed_ && out_shape.size() >= 3) {
