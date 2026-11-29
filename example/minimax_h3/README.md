@@ -112,6 +112,16 @@ Measured on an M5 Max (pruned FL2VA, 554 packed rows): 2.3 s/step, 21.4 GiB
 peak; the fp32-activation artifact (`--dtype fp32`, `--act fp32`) runs the
 same model at 46.8 s/step because no tiled kernel takes fp32 A with int8 B.
 
+### As a service (`h3_serve`)
+
+`h3_serve.cpp` runs the same pipeline (`fl2va_core.hpp`, shared with
+`fl2va.cpp`) as a resident line-protocol server: tokenizer in-process, the
+text tower loaded per new prompt and its output cached per prompt, the DiT
+and decoders kept loaded between requests, the mp4 muxed by ffmpeg. The
+gateway (`llm/server/anthropic_server.py --video`) puts it behind the
+asynchronous `/v1/videos` routes; see `llm/server/README.md`.
+`llm/server/smoke_video_rpc.py` drives the protocol directly.
+
 ### Activation reuse (opt-in)
 
 `VKOP_ACTIVATION_REUSE=1` gives a buffer-backend Runtime a pool for

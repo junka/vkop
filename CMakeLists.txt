@@ -1592,3 +1592,15 @@ if (ENABLE_IMAGE_GEN)
     add_executable(te_gen image/exporter/te_gen.cpp)
     target_link_libraries(te_gen PRIVATE vkop vload)
 endif()
+
+# MiniMax-H3 FL2VA (minimax_h3_fl2va above) as a resident line-protocol
+# server for the gateway (llm/server/video_backend.py). Tokenizes in-process, so it needs the
+# tokenizer target (ENABLE_LLM_CHAT or ENABLE_IMAGE_GEN add it above).
+if (TARGET tokenizer)
+    add_executable(h3_serve EXCLUDE_FROM_ALL example/minimax_h3/h3_serve.cpp)
+    target_link_libraries(h3_serve PRIVATE vkop vload tokenizer)
+    target_include_directories(h3_serve PRIVATE ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+    target_compile_features(h3_serve PRIVATE cxx_std_20)
+    # fl2va_core.hpp also carries the Ref2VA helpers the server does not use
+    target_compile_options(h3_serve PRIVATE -O2 -Wno-unused-function)
+endif ()
