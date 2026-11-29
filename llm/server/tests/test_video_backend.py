@@ -169,6 +169,7 @@ class FakeBackend:
 
 class FakeService:
     model_name = "vkop-minimax-h3"
+    limits = {}
 
     def __init__(self, queue):
         self.backend = FakeBackend()

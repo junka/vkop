@@ -158,7 +158,7 @@ def snap_frames(frames):
 
 
 def parse_request(req, model_name, default_steps, default_size="512x288",
-                  default_seconds=2.3):
+                  default_seconds=2.3, max_steps=100, max_frames=241):
     """Request JSON -> dict(prompt, width, height, frames, steps, seed)."""
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -176,23 +176,26 @@ def parse_request(req, model_name, default_steps, default_size="512x288",
         raise BadVideoRequest("width and height must be multiples of 32 in 256..1920")
     if "frames" in req:
         frames = req["frames"]
-        if not isinstance(frames, int) or isinstance(frames, bool) or not 5 <= frames <= 241:
-            raise BadVideoRequest("frames must be an integer in 5..241")
+        if not isinstance(frames, int) or isinstance(frames, bool) \
+                or not 5 <= frames <= max_frames:
+            raise BadVideoRequest(f"frames must be an integer in 5..{max_frames}")
     else:
         seconds = req.get("seconds", default_seconds)
         try:
             seconds = float(seconds)  # OpenAI sends it as a string
         except (TypeError, ValueError):
             raise BadVideoRequest("seconds must be a number (or a numeric string)")
-        if not 0.2 <= seconds <= 10.0:
-            raise BadVideoRequest("seconds must be in 0.2..10")
+        if not 0.2 <= seconds <= max_frames / FPS:
+            raise BadVideoRequest(f"seconds must be in 0.2..{max_frames / FPS:g}")
         frames = round(seconds * FPS)
     frames = snap_frames(frames)
-    if frames > 241:
-        raise BadVideoRequest("at most 241 frames (10 s at 24 fps)")
+    if frames > max_frames:
+        raise BadVideoRequest(f"at most {max_frames} frames "
+                              f"({max_frames / FPS:g} s at {FPS} fps)")
     steps = req.get("steps", default_steps)
-    if not isinstance(steps, int) or isinstance(steps, bool) or not 1 <= steps <= 100:
-        raise BadVideoRequest("steps must be an integer in 1..100")
+    if not isinstance(steps, int) or isinstance(steps, bool) \
+            or not 1 <= steps <= max_steps:
+        raise BadVideoRequest(f"steps must be an integer in 1..{max_steps}")
     seed = req.get("seed")
     if seed is None:
         seed = secrets.randbelow(2**31)
@@ -348,7 +351,14 @@ def _remove(path):
 class VideoService:
     """The model manager's video worker plus the job queue in front of it."""
 
-    def __init__(self, manager, name, model_name, keep_jobs=32):
+    # Jobs run in the background: an interactive request (chat, an image)
+    # that arrives while jobs are queued goes before the next one.
+    PRIORITY = -1
+
+    def __init__(self, manager, name, model_name, keep_jobs=32, limits=None):
+        self.limits = {"max_steps": 100, "max_frames": 241,
+                       "default_size": "512x288", "default_seconds": 2.3,
+                       **(limits or {})}
         self.manager = manager
         self.name = name
         self.model_name = model_name
@@ -359,7 +369,7 @@ class VideoService:
         p = job.params
         if job.cancel:
             return
-        with self.manager.use(self.name) as be:
+        with self.manager.use(self.name, priority=self.PRIORITY) as be:
             for fr in be.generate(job.id, p["prompt"], p["width"], p["height"],
                                   p["frames"], p["steps"], p["seed"]):
                 if fr[0] == "stage":
@@ -393,7 +403,8 @@ def handle_create(handler, req):
         return
     be = svc.backend
     try:
-        params = parse_request(req, svc.model_name, be.default_steps)
+        params = parse_request(req, svc.model_name, be.default_steps,
+                               **svc.limits)
         # Tokenizer only, no GPU -- but the process is busy for minutes while
         # a job runs, so only ask when it is free; otherwise the job itself
         # reports an over-long prompt.
@@ -433,17 +444,20 @@ def handle_get(handler, path):
                        f"video {job.id} is {job.status}, not completed")
         return True
     try:
-        with open(job.path, "rb") as f:
-            body = f.read()
+        f = open(job.path, "rb")
     except OSError as e:
         handler._error(410, "not_found_error", f"the file is gone: {e}")
         return True
-    handler.send_response(200)
-    handler.send_header("Content-Type", "video/mp4")
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Content-Disposition", f'attachment; filename="{job.id}.mp4"')
-    handler.end_headers()
-    handler.wfile.write(body)
+    with f:
+        # Streamed from disk: a 1080p clip is tens of MB, no reason to hold
+        # it in memory per download.
+        handler.send_response(200)
+        handler.send_header("Content-Type", "video/mp4")
+        handler.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+        handler.send_header("Content-Disposition",
+                            f'attachment; filename="{job.id}.mp4"')
+        handler.end_headers()
+        shutil.copyfileobj(f, handler.wfile, 1 << 20)
     return True
 
 

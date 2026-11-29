@@ -146,13 +146,13 @@ class BadImageRequest(ValueError):
     pass
 
 
-def parse_request(req, backend, default_steps):
+def parse_request(req, backend, default_steps, max_n=16, max_steps=200):
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadImageRequest("prompt must be a non-empty string")
     n = req.get("n", 1)
-    if not isinstance(n, int) or not 1 <= n <= 16:
-        raise BadImageRequest("n must be an integer in 1..16")
+    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= max_n:
+        raise BadImageRequest(f"n must be an integer in 1..{max_n}")
     size = req.get("size") or f"{backend.width}x{backend.height}"
     if size != f"{backend.width}x{backend.height}":
         raise BadImageRequest(
@@ -162,8 +162,9 @@ def parse_request(req, backend, default_steps):
     if fmt != "b64_json":
         raise BadImageRequest("response_format must be b64_json (no file hosting)")
     steps = req.get("steps", default_steps)
-    if not isinstance(steps, int) or not 1 <= steps <= 200:
-        raise BadImageRequest("steps must be an integer in 1..200")
+    if not isinstance(steps, int) or isinstance(steps, bool) \
+            or not 1 <= steps <= max_steps:
+        raise BadImageRequest(f"steps must be an integer in 1..{max_steps}")
     seed = req.get("seed")
     if seed is None:
         seed = secrets.randbelow(2**31)
@@ -258,7 +259,7 @@ class _RewriteCache:
 _rewrites = _RewriteCache()
 
 
-def enhance_prompt(handler, prompt, image):
+def enhance_prompt(handler, prompt, image, on_wait=None):
     """Rewrite `prompt` with the gateway's LLM; return (revised, info).
 
     Takes the GPU for the LLM only for the rewrite. With both models over the
@@ -271,7 +272,7 @@ def enhance_prompt(handler, prompt, image):
         return revised, {"enhance_cached": True, "enhance_s": 0.0}
     msgs = [("system", ENHANCE_SYSTEM), ("user", prompt)]
     text, out_tokens = [], 0
-    with handler.manager.use(handler.llm_model) as llm:
+    with handler.manager.use(handler.llm_model, on_wait=on_wait) as llm:
         for fr in llm.generate(msgs, image.max_prompt_tokens + ENHANCE_SLACK_TOKENS,
                                rid="enh_" + secrets.token_hex(6)):
             if fr[0] == "delta":
@@ -310,7 +311,7 @@ def handle_generation(handler, req):
     tokens = None
     try:
         prompt, n, steps, seed, stream, enhance = parse_request(
-            req, backend, handler.image_steps)
+            req, backend, handler.image_steps, **handler.image_limits)
         if not enhance:
             # Tokenizer only, no GPU, so it runs before taking the GPU lock:
             # an over-long prompt is a 400 at once rather than after the queue.
@@ -335,13 +336,22 @@ def handle_generation(handler, req):
         data = f"event: {kind}\ndata: {json.dumps(payload)}\n\n".encode()
         handler._sse_write(data)
 
+    # While another model holds the GPU (a video job: minutes), a streamed
+    # request says so every few seconds; a client that left is noticed by the
+    # failed write and leaves the queue instead of being served to nobody.
+    def queued(waited, holder):
+        event("progress", {"stage": "queued", "waited_s": round(waited, 1),
+                           "behind": holder})
+    on_wait = queued if stream else None
+
     try:
         if enhance:
             gone = False
             if stream:
                 gone = not _try_event(event, "progress", {"stage": "enhance"})
             if not gone:
-                revised, enh_info = enhance_prompt(handler, prompt, backend)
+                revised, enh_info = enhance_prompt(handler, prompt, backend,
+                                                   on_wait=on_wait)
                 prompt = revised
             if stream and not gone:
                 gone = not _try_event(event, "progress", {
@@ -351,7 +361,7 @@ def handle_generation(handler, req):
                 raise _ClientGone()
         if tokens is None:
             tokens = backend.count(prompt)
-        with mm.use(name) as be:
+        with mm.use(name, on_wait=on_wait) as be:
             gen = be.generate(prompt, steps, seed, n, rid)
             stopping = False
             for fr in gen:
@@ -380,7 +390,7 @@ def handle_generation(handler, req):
                     err = "client disconnected"
                     stopping = True
                     be.stop(rid)
-    except _ClientGone:
+    except (_ClientGone, BrokenPipeError, ConnectionResetError):
         err = "client disconnected"
     except Exception as e:  # backend error: report, and log below
         err = str(e)

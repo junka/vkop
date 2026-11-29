@@ -245,7 +245,88 @@ def test_enhance_prompt():
           out2 == out and info2["enhance_cached"] and llm.calls == 1)
 
 
-for fn in [test_too_big_together_evicts_the_other,
+def _hold_then_queue(mm, waiters):
+    """Hold the GPU, queue `waiters` [(label, name, priority)] one by one
+    (each surely waiting before the next arrives), release, return the order
+    they ran in."""
+    order, release = [], threading.Event()
+    holding = threading.Event()
+
+    def holder():
+        with mm.use("a"):
+            holding.set()
+            release.wait()
+
+    def waiter(label, name, prio):
+        with mm.use(name, priority=prio):
+            order.append(label)
+
+    th = [threading.Thread(target=holder)]
+    th[0].start()
+    holding.wait()
+    for label, name, prio in waiters:
+        n0 = len(mm._waiting)
+        t = threading.Thread(target=waiter, args=(label, name, prio))
+        t.start()
+        th.append(t)
+        while len(mm._waiting) == n0:
+            time.sleep(0.001)
+    release.set()
+    for t in th:
+        t.join(5)
+    return order
+
+
+def test_priority_and_fifo():
+    mm = mm_with(100, a=Fake(1, True), b=Fake(1, True))
+    order = _hold_then_queue(mm, [("v1", "b", -1), ("v2", "b", -1),
+                                  ("chat1", "a", 0), ("chat2", "a", 0)])
+    check("interactive waiters jump background ones, FIFO within a level",
+          order == ["chat1", "chat2", "v1", "v2"], order)
+
+
+def test_on_wait_ticks_and_abandon():
+    mm = mm_with(100, a=Fake(1, True))
+    ticks, release, holding = [], threading.Event(), threading.Event()
+
+    def holder():
+        with mm.use("a"):
+            holding.set()
+            release.wait()
+
+    t = threading.Thread(target=holder)
+    t.start()
+    holding.wait()
+
+    class Gone(Exception):
+        pass
+
+    def on_wait(waited, who):
+        ticks.append((round(waited, 2), who))
+        if len(ticks) == 3:
+            raise Gone()  # the client went away while queued
+
+    try:
+        with mm.use("a", on_wait=on_wait, tick=0.02):
+            check("an abandoned wait never gets the GPU", False)
+    except Gone:
+        pass
+    check("on_wait ticks while waiting and names the holder",
+          len(ticks) == 3 and all(w == "a" for _, w in ticks), ticks)
+    check("an abandoned waiter leaves the queue", mm._waiting == [], mm._waiting)
+    st = mm.status()["a"]
+    check("status shows the holder busy", st["busy"] and st["waiting"] == 0, st)
+    release.set()
+    t.join(5)
+    with mm.use("a"):
+        pass
+    check("the GPU is free again after the holder leaves",
+          not mm.status()["a"]["busy"])
+
+
+for fn in [test_priority_and_fifo,
+           test_on_wait_ticks_and_abandon,
+           test_too_big_together_evicts_the_other,
            test_fits_together_evicts_nothing,
            test_lru_order,
            test_only_as_many_as_needed,

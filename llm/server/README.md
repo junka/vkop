@@ -116,6 +116,7 @@ Claude Code 就按这个窗口做自动压缩。
 | `--coop` | 关 | 打开 coopmat 选路（当前构建下它有已知的数值错误，见「已知问题」） |
 | `--repetition-penalty` | 1.0 | 对本轮**已生成**的 token 做 HF 式重复惩罚（1.0＝关）。不碰提示 token。结构化输出别超过 1.1，见「协议细节」 |
 | `--seed` | 0 | 采样 RNG 种子，每轮请求重置，保证同 prompt+同参数可复现。贪心时无作用 |
+| `--temperature` / `--top-k` / `--top-p` | 不设（贪心） | 服务端采样默认值：请求**没带**的参数用它，带了的永远以请求为准（`temperature: 0` 仍是贪心）。给 thinking 模型用——贪心会在 `<think>` 里打转。`/v1/models` 的 `sampling_defaults` 显示当前值 |
 
 客户端的输出上限要和 `--max-output` 对齐，否则它会把「被截断」当成错误：
 
@@ -373,9 +374,23 @@ curl -s http://127.0.0.1:8787/v1/images/generations -H 'content-type: applicatio
 - `"stream": true` 走 SSE：`progress`（阶段 + 每个去噪步）、`image`（每出一张就发）、
   `done`（带 `vkop` 计时）、出错时 `error`。客户端中途断开，服务端在下一次写失败时发 STOP，
   几步之内停下，后面的请求不用等它跑完。
-- `GET /v1/models` 列出两个模型；`GET /metrics` 多一个 `models` 字段，显示谁常驻。
+- `GET /v1/models`（和 `/v1/models/{id}`）列出每个模型的能力与**实时**上限：LLM 的
+  `context_window`（llm_serve READY 报回的真实窗口，就是 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+  该填的数）、`max_output_tokens`、`sampling_defaults`；出图的尺寸、prompt token 上限、默认/
+  最大步数、`max_n`；视频的默认尺寸/时长、最大帧数/步数；外加 `resident` / `busy` / `waiting`。
+  `GET /metrics` 多一个 `models` 字段，显示谁常驻。
+- 上限可配（preset 键同名）：`--image-max-n`（16）、`--image-max-steps`（200）；视频
+  `--video-max-steps`（100）、`--video-max-frames`（241）、`--video-default-size`
+  （`512x288`）、`--video-default-seconds`（2.3）。
 
 **调度**（`model_manager.py`）：一块 GPU、一池统一内存，所以
+
+0. 谁先拿 GPU 由网关决定，不靠线程抢锁：交互请求（对话、出图）优先级 0，视频任务 −1，同级先到先得。
+   排着三个视频任务时来了一条对话，它排在**正在跑的那个**之后，而不是三个之后。
+   排队期间流式请求不再是静默的：对话的 SSE 先开流，每 5 秒发一行注释 `: queued 35s behind video`
+   （所有 SSE 解析器都忽略注释行）；出图流发 `progress {"stage": "queued", "waited_s", "behind"}`。
+   客户端在排队时断开，下一次写失败就让它退出队列，轮到它时不会给没人看的请求换模型、跑 GPU。
+   `/metrics` 的 `models` 里每个模型多了 `busy` / `waiting`。
 
 1. 所有 GPU 请求排一个队，LLM 和出图不并发 —— 并发不会更快，而每个模型的峰值内存都是按
    独占设备估的；
@@ -451,7 +466,8 @@ curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
 - `GET /v1/videos/{id}/content`：完成后返回 mp4（H.264 + AAC），之前是 409。
 - `GET /v1/videos`：网关还记得的任务，新的在前。`DELETE /v1/videos/{id}`：排队中的直接移除、
   永远不跑；在跑的发 STOP，在下一个去噪步停下；文件一起删。
-- 任务按提交顺序、一个一个地跑（一个后台线程），GPU 仍由 `model_manager` 仲裁。完成的任务
+- 任务按提交顺序、一个一个地跑（一个后台线程），GPU 仍由 `model_manager` 仲裁，优先级低于
+  交互请求：任务之间来的对话 / 出图先跑。成片下载直接从文件流式发出，不整段读进内存。完成的任务
   （和 mp4）保留最近 `--video-keep-jobs`（32）个。
 
 **常驻**：文本塔（13.7 GB）、DiT（10.8 GB）、解码器（2.7 GB）不能同时装下。`h3_serve` 每个
@@ -500,6 +516,12 @@ curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
   实测边界：1.1 下工具调用的路径仍然正确；**1.5 会把 JSON 里反复出现的 `"` `:` `/`
   压歪，路径被幻觉成别的字符串**。结构化输出场景不要超过 1.1。
 - **图片**：不接受（视觉塔是另一张图）。图片 block 会被替换成一行说明文字。
+- **窗口检查不必每次分词**：`_prepare` 原来每个请求都发一次 `COUNT`（整段历史过一遍
+  分词器，实测约 3.5 ms / 1k token，Claude Code 的 12k token 提示约 40 ms，而前缀命中后
+  TTFT 只有 0.13–0.38 s）。byte-level BPE 每个 token 至少一个字节，所以「UTF-8 字节数 +
+  每轮 16 + 固定 128」是 token 数的上界（`token_upper_bound`）；上界都装得下就跳过
+  `COUNT`，`--max-kv auto` 的大窗口下基本每个请求都跳过。装不下时照旧精确计数，裁剪改成
+  对丢弃点二分（原来每丢一轮就重新计数一次），结果与逐轮裁剪逐条相同。
 - **KV 前缀复用**：每轮请求都把整段历史重发。`llm_serve` 记住上一轮渲染出的 turn 列表和
   **真实 id 流**（prompt + 生成并喂回的 token + 模板的轮末串），下一轮只要这些 turn 原样
   还在，就把 id 流接上去，只编码新增的轮次。
@@ -548,6 +570,7 @@ curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
 
 ```bash
 python3 llm/server/smoke_rpc.py --max-new 8      # 只测行协议，不起 HTTP
+for t in llm/server/tests/test_*.py; do python3 $t | tail -1; done   # 无 GPU：调度、路由、解析
 curl -s localhost:8787/v1/messages -H 'content-type: application/json' -d '{
   "model":"vkop","max_tokens":16,
   "messages":[{"role":"user","content":"What is the capital of France?"}]}'

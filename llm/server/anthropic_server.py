@@ -49,6 +49,7 @@ if os.name == "nt":
     import msvcrt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_STARTED_AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
 TOOL_OPEN = "<tool_call>"
@@ -405,14 +406,21 @@ def _tools_preamble(tools):
     )
 
 
-def _sampling(req):
+def _sampling(req, defaults=None):
     """Anthropic sampling params -> the GEN line's three trailing fields.
 
-    -1 means the client never sent the parameter, so the backend default
-    (greedy) stands. An absent temperature must not silently enable sampling.
+    -1 means "not set", so the backend default (greedy) stands. A parameter
+    the client sends wins; one it leaves out falls back to the server's
+    configured default (--temperature / --top-k / --top-p, e.g. the sampling
+    a thinking model needs so its <think> block does not loop), and only
+    then to -1. An absent temperature must not silently enable sampling.
     """
+    defaults = defaults or {}
+
     def num(key, cast):
         v = req.get(key)
+        if v is None:
+            v = defaults.get(key)
         if v is None:
             return -1
         try:
@@ -485,6 +493,30 @@ def to_backend_messages(req):
     return out
 
 
+# Every byte-level BPE token covers at least one UTF-8 byte (a special token's
+# text is longer than the one id it becomes), so a turn can never tokenize to
+# more ids than it has bytes. The chat template adds a bounded frame per turn
+# (<|im_start|>role\n ... <|im_end|>\n) and a few fixed ids (the generation
+# prompt, an empty <think></think>, or a default system line some templates
+# insert). The margins below are several times what any shipped template adds.
+_TEMPLATE_IDS_PER_TURN = 16
+_TEMPLATE_IDS_FIXED = 128
+
+
+def token_upper_bound(msgs):
+    """An upper bound on the prompt's token count, without the tokenizer.
+
+    When even this fits the window, the exact COUNT round trip (a full
+    tokenizer pass over the whole history: ~40 ms for Claude Code's 12k-token
+    prompt, measured) cannot change the answer, so _prepare skips it. On a
+    window much bigger than the prompt -- the usual case under --max-kv auto --
+    that is every request.
+    """
+    return _TEMPLATE_IDS_FIXED + sum(
+        len(text.encode("utf-8")) + len(role) + _TEMPLATE_IDS_PER_TURN
+        for role, text in msgs)
+
+
 def trim_to_window(msgs, max_tokens, budget, count=None):
     """Drop the oldest conversation rounds until the whole thing fits.
 
@@ -492,31 +524,42 @@ def trim_to_window(msgs, max_tokens, budget, count=None):
     `user` turn and the `assistant` turn after it are dropped as a pair, the
     same rule llm_chat uses, so the history always starts on a user turn.
 
-    `count` is the backend's exact tokenizer count. With it the loop is exact;
-    without it a character heuristic (~3 chars/token) is the only estimate
-    available, and the backend's own clamp catches the rest.
+    `count` is the backend's exact tokenizer count. With it the result is
+    exact; without it a character heuristic (~3 chars/token) is the only
+    estimate available, and the backend's own clamp catches the rest. Fewer
+    turns never count more tokens, so the cut is a binary search over the drop
+    sequence: O(log rounds) tokenizer passes instead of one per dropped round.
 
     Returns (msgs, trimmed).
     """
     if budget <= 0 or len(msgs) <= 2:
         return msgs, False
-    head = msgs[0] if msgs and msgs[0][0] == "system" else None
+    head = [msgs[0]] if msgs and msgs[0][0] == "system" else []
     body = msgs[1:] if head else msgs
-    trimmed = False
 
-    def fits():
-        cur = ([head] if head else []) + body
+    def fits(b):
         if count is not None:
-            return count(cur) + max_tokens <= budget
-        return sum(len(t) for _, t in body) // 3 + max_tokens <= budget
+            return count(head + b) + max_tokens <= budget
+        return sum(len(t) for _, t in b) // 3 + max_tokens <= budget
 
-    while len(body) > 1 and not fits():
-        if body[0][0] == "user" and len(body) > 1 and body[1][0] == "assistant":
-            body = body[2:]
+    # Every history a drop-one-round-at-a-time loop could stop at, in order.
+    cuts, i = [0], 0
+    while len(body) - i > 1:
+        if body[i][0] == "user" and body[i + 1][0] == "assistant":
+            i += 2
         else:
-            body = body[1:]
-        trimmed = True
-    return ([head] if head else []) + body, trimmed
+            i += 1
+        cuts.append(i)
+    if len(cuts) == 1 or fits(body):
+        return msgs, False
+    lo, hi = 0, len(cuts) - 1   # cuts[lo] does not fit; take cuts[hi] if none do
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if fits(body[cuts[mid]:]):
+            hi = mid
+        else:
+            lo = mid
+    return head + body[cuts[hi]:], True
 
 
 # --------------------------------------------------------------------------
@@ -1073,6 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "vkop-anthropic/1"
 
     backend: Backend = None
+    _sse_open = False
     metrics: Metrics = None
     # Set when the gateway fronts more than the LLM (see main()).
     manager = None          # model_manager.ModelManager
@@ -1083,9 +1127,56 @@ class Handler(BaseHTTPRequestHandler):
     video = None            # video_backend.VideoService, or None
     default_model = "vkop-qwen3-vl-2b"
     max_output = 1024
+    sampling = {}           # server defaults for temperature / top_k / top_p
+    image_limits = {}       # image_backend.parse_request limits
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[http] %s\n" % (fmt % args))
+
+    # -- model catalogue ---------------------------------------------------
+    def models(self):
+        """What each served model can do and its limits, for /v1/models.
+
+        The numbers are the live ones (the KV window is what llm_serve
+        reported in READY, not the preset's request), so a client can size
+        itself from here instead of from the README: context_window is the
+        value for CLAUDE_CODE_MAX_CONTEXT_TOKENS.
+        """
+        status = self.manager.status() if self.manager is not None else {}
+
+        def entry(mid, name, caps, limits):
+            st = status.get(name, {})
+            return {"id": mid, "type": "model", "object": "model",
+                    "display_name": mid, "created_at": _STARTED_AT,
+                    "capabilities": caps,
+                    "vkop": {**limits,
+                             **{k: st[k] for k in ("resident", "busy", "waiting")
+                                if k in st}}}
+
+        sp = {k: v for k, v in self.sampling.items() if v is not None}
+        out = [entry(self.default_model, self.llm_model,
+                     ["messages", "streaming", "tools", "count_tokens"],
+                     {"context_window": self.backend.max_kv,
+                      "max_output_tokens": self.max_output,
+                      "sampling_defaults": sp or "greedy"})]
+        if self.image_model:
+            be = self.manager.workers[self.image_model]
+            lim = self.image_limits
+            out.append(entry(self.image_name, self.image_model,
+                             ["images.generations", "streaming", "enhance"],
+                             {"sizes": [f"{be.width}x{be.height}"],
+                              "max_prompt_tokens": be.max_prompt_tokens,
+                              "default_steps": self.image_steps,
+                              "max_steps": lim.get("max_steps", 200),
+                              "max_n": lim.get("max_n", 16),
+                              "response_formats": ["b64_json"]}))
+        if self.video is not None:
+            v = self.video
+            out.append(entry(v.model_name, v.name, ["videos", "async"],
+                             {"max_prompt_tokens": v.backend.max_prompt_tokens,
+                              "default_steps": v.backend.default_steps,
+                              **v.limits}))
+        return out
 
     # -- helpers -----------------------------------------------------------
     def _json(self, code, payload):
@@ -1102,6 +1193,12 @@ class Handler(BaseHTTPRequestHandler):
     # the connection open waiting for a body that never ends -- the stream
     # arrives but the request never completes.
     def _sse_start(self):
+        # Idempotent: a request that waited for the GPU has opened its stream
+        # already (see _keepalive). _sse_close resets it for the next request
+        # on the same keep-alive connection.
+        if self._sse_open:
+            return
+        self._sse_open = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1111,14 +1208,36 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _sse_write(self, data: bytes):
-        self.wfile.write(b"%X\r\n" % len(data))
-        self.wfile.write(data)
-        self.wfile.write(b"\r\n")
-        self.wfile.flush()
+        # One chunk, one send: wfile is unbuffered, so three writes were three
+        # syscalls (and three TCP segments) per token.
+        self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data))
 
     def _sse_close(self):
+        self._sse_open = False
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
+
+    def _keepalive(self, stream):
+        """on_wait for ModelManager.use: while a request queues behind another
+        model's work (a video job holds the GPU for minutes), a streamed reply
+        opens its event stream and sends an SSE comment every tick. Every SSE
+        parser ignores comment lines, so the client sees a live connection
+        instead of minutes of silence -- and a client that has gone away is
+        noticed here (the write fails) and leaves the queue, rather than being
+        served to nobody when its turn comes."""
+        if not stream:
+            return None
+
+        def tick(waited, holder):
+            self._sse_start()
+            self._sse_write(b": queued %.0fs behind %s\n\n"
+                            % (waited, (holder or "?").encode()))
+        return tick
+
+    def _llm_slot(self, on_wait=None):
+        if self.manager is None:
+            return contextlib.nullcontext(self.backend)
+        return self.manager.use(self.llm_model, on_wait=on_wait)
 
     def _error(self, code, err_type, message):
         self._json(code, {"type": "error",
@@ -1172,15 +1291,17 @@ class Handler(BaseHTTPRequestHandler):
             if self.manager is not None:
                 snap["models"] = self.manager.status()
             self._json(200, snap)
-        elif path.startswith("/v1/models"):
-            data = [{"id": self.default_model, "type": "model"}]
-            if self.image_model:
-                data.append({"id": self.image_name, "type": "model",
-                             "capabilities": ["images.generations"]})
-            if self.video is not None:
-                data.append({"id": self.video.model_name, "type": "model",
-                             "capabilities": ["videos"]})
-            self._json(200, {"data": data, "has_more": False})
+        elif path == "/v1/models":
+            data = self.models()
+            self._json(200, {"data": data, "has_more": False,
+                             "first_id": data[0]["id"], "last_id": data[-1]["id"]})
+        elif path.startswith("/v1/models/"):
+            want = path[len("/v1/models/"):]
+            hit = [m for m in self.models() if m["id"] == want]
+            if hit:
+                self._json(200, hit[0])
+            else:
+                self._error(404, "not_found_error", f"no model {want!r}")
         elif path == "/api/hello":
             # Not an Anthropic endpoint; probe traffic just needs "reachable".
             self._json(200, {"ok": True})
@@ -1200,6 +1321,7 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "not_found_error", self.path)
 
     def do_POST(self):
+        self._sse_open = False
         try:
             req = self._read_json()
         except (ValueError, UnicodeDecodeError) as e:
@@ -1213,16 +1335,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/videos":
             import video_backend
             video_backend.handle_create(self, req)
-        elif path in ("/v1/messages/count_tokens", "/v1/messages"):
+        elif path == "/v1/messages":
+            self._messages(req)
+        elif path == "/v1/messages/count_tokens":
             # The LLM holds the GPU (and its memory) for the whole request; an
             # image model that does not fit beside it is unloaded first.
-            slot = (self.manager.use(self.llm_model) if self.manager is not None
-                    else contextlib.nullcontext())
-            with slot:
-                if path == "/v1/messages":
-                    self._messages(req)
-                else:
-                    self._count_tokens(req)
+            with self._llm_slot():
+                self._count_tokens(req)
         else:
             self._error(404, "not_found_error", self.path)
 
@@ -1251,6 +1370,8 @@ class Handler(BaseHTTPRequestHandler):
             # closer to 1.3 bytes/token, so 3 chars/token under-estimates
             # badly and would let an over-long prompt through.
             msgs, trimmed = trim_to_window(msgs, max_tokens, budget)
+            if token_upper_bound(msgs) + max_tokens <= budget:
+                return msgs, max_tokens, trimmed
             try:
                 if self.backend.count(msgs) + max_tokens > budget:
                     msgs, trimmed2 = trim_to_window(
@@ -1308,18 +1429,41 @@ class Handler(BaseHTTPRequestHandler):
                                 out_tokens, stop_reason, trimmed, error)
 
     def _messages(self, req):
-        model = req.get("model") or self.default_model
-        max_tokens = int(req.get("max_tokens") or 1024)
         stream = bool(req.get("stream"))
-        stop_sequences = req.get("stop_sequences") or []
         msg_id = "msg_" + uuid.uuid4().hex[:24]
         t0 = time.time()
+        entered = False
+        try:
+            # The LLM holds the GPU (and its memory) for the whole request; an
+            # image model that does not fit beside it is unloaded first.
+            with self._llm_slot(self._keepalive(stream)):
+                entered = True
+                self._messages_locked(req, stream, msg_id, t0)
+        except OSError:
+            if entered:
+                raise
+            # The keepalive write failed: the client left while queued.
+            self._log_req(msg_id, stream, t0, None, 0, 0, None, False,
+                          error="client disconnected while queued")
+
+    def _messages_locked(self, req, stream, msg_id, t0):
+        model = req.get("model") or self.default_model
+        max_tokens = int(req.get("max_tokens") or 1024)
+        stop_sequences = req.get("stop_sequences") or []
         try:
             msgs, max_tokens, trimmed = self._prepare(req, max_tokens)
         except Exception as e:
             self._log_req(msg_id, stream, t0, None, 0, 0, None, False,
                           error=str(e))
-            self._error(400, "invalid_request_error", str(e))
+            if self._sse_open:
+                # The stream opened while queued: the 400 can only be an event.
+                self._sse_write(b"event: error\ndata: %s\n\n" % json.dumps(
+                    {"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": str(e)}}).encode())
+                self._sse_close()
+            else:
+                self._error(400, "invalid_request_error", str(e))
             return
         if trimmed:
             sys.stderr.write("[serve] history trimmed to fit the KV window\n")
@@ -1342,7 +1486,7 @@ class Handler(BaseHTTPRequestHandler):
         err = None
         try:
             gen = self.backend.generate(msgs, max_tokens, rid=msg_id,
-                                        sample=_sampling(req))
+                                        sample=_sampling(req, self.sampling))
             for frame in gen:
                 if frame[0] == "tokens_in":
                     # message_start carries the prompt's token count, so it
@@ -1396,7 +1540,7 @@ class Handler(BaseHTTPRequestHandler):
         t_first = None
         try:
             for frame in self.backend.generate(msgs, max_tokens, rid=msg_id,
-                                               sample=_sampling(req)):
+                                               sample=_sampling(req, self.sampling)):
                 if frame[0] == "tokens_in":
                     input_tokens = frame[1]
                 elif frame[0] == "delta":
@@ -1545,6 +1689,9 @@ _PRESET_OPTIONS = {
     "repetition-penalty": (False, float),
     "seed": (False, int),
     "max-output": (False, int),
+    "temperature": (False, float),
+    "top-k": (False, int),
+    "top-p": (False, float),
     "llm-mem-gb": (False, float),
     "mem-budget-gb": (False, float),
     "image": (False, bool),
@@ -1559,6 +1706,8 @@ _PRESET_OPTIONS = {
     "image-keep": (False, str),
     "image-mem-gb": (False, float),
     "image-model-name": (False, str),
+    "image-max-n": (False, int),
+    "image-max-steps": (False, int),
     "video": (False, bool),
     "video-bin": (True, str),
     "video-dit": (True, str),
@@ -1573,6 +1722,10 @@ _PRESET_OPTIONS = {
     "video-keep-jobs": (False, int),
     "video-mem-gb": (False, float),
     "video-model-name": (False, str),
+    "video-max-steps": (False, int),
+    "video-max-frames": (False, int),
+    "video-default-size": (False, str),
+    "video-default-seconds": (False, float),
 }
 
 # The environment variable each option already honoured, so a preset that takes
@@ -1771,6 +1924,14 @@ def main():
                     default=int(os.environ.get("VKOP_MAX_OUTPUT", "1024")),
                     help="ceiling on generated tokens per reply (the model "
                          "runs at ~5 tok/s on this class of GPU)")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="default sampling temperature for requests that do "
+                         "not send one (default: greedy). A client value "
+                         "always wins; 0 means greedy")
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="default top_k for requests that do not send one")
+    ap.add_argument("--top-p", type=float, default=None,
+                    help="default top_p for requests that do not send one")
     ap.add_argument("--model-name", default="vkop-qwen3-vl-2b")
     img_dir = os.path.join(ROOT, "image", "exporter")
     g = ap.add_argument_group(
@@ -1802,6 +1963,10 @@ def main():
                    help="keep the denoising graph + VAE loaded between image "
                         "requests (decode) or release them after each (none)")
     g.add_argument("--image-model-name", default="vkop-qwen-image")
+    g.add_argument("--image-max-n", type=int, default=16,
+                   help="most images one request may ask for")
+    g.add_argument("--image-max-steps", type=int, default=200,
+                   help="most denoising steps one request may ask for")
     g.add_argument("--image-mem-gb", type=float, default=22.0,
                    help="resident estimate for the image model (its peak)")
     v = ap.add_argument_group(
@@ -1835,6 +2000,15 @@ def main():
     v.add_argument("--video-keep-jobs", type=int, default=32,
                    help="finished jobs (and their mp4s) the gateway remembers")
     v.add_argument("--video-model-name", default="vkop-minimax-h3")
+    v.add_argument("--video-max-steps", type=int, default=100,
+                   help="most denoising steps one job may ask for")
+    v.add_argument("--video-max-frames", type=int, default=241,
+                   help="longest clip one job may ask for, in frames at 24 fps "
+                        "(snapped to 17k+5; 241 = 10 s)")
+    v.add_argument("--video-default-size", default="512x288",
+                   help="size when a job does not say")
+    v.add_argument("--video-default-seconds", type=float, default=2.3,
+                   help="length when a job gives neither seconds nor frames")
     v.add_argument("--video-mem-gb", type=float, default=18.0,
                    help="resident estimate for the video model (its peak: the "
                         "text tower, or the DiT + decoders at 768p)")
@@ -1907,7 +2081,12 @@ def main():
             print(f"[serve] preset overrode env: {', '.join(shadowed)}",
                   file=sys.stderr)
 
+    # Spawn every backend first, then wait: image_serve and h3_serve answer
+    # READY without loading a graph, so their device/tokenizer start-up
+    # overlaps the LLM's weight load instead of following it.
     backend = build_backend(args)
+    image = build_image_backend(args) if args.image else None
+    video = build_video_backend(args) if args.video else None
     print("[serve] waiting for the model to load...", file=sys.stderr)
     backend.wait_ready()
     print(f"[serve] ready: http://{args.host}:{args.port}", file=sys.stderr)
@@ -1919,7 +2098,8 @@ def main():
 
     Handler.backend = backend
     Handler.metrics = Metrics()
-    image = video = None
+    Handler.sampling = {"temperature": args.temperature, "top_k": args.top_k,
+                        "top_p": args.top_p}
     mm = None
     if args.image or args.video:
         from model_manager import ModelManager
@@ -1927,12 +2107,13 @@ def main():
         mm.add("llm", backend)
         Handler.manager = mm
     if args.image:
-        image = build_image_backend(args)
         image.wait_ready()
         mm.add("image", image)
         Handler.image_model = "image"
         Handler.image_name = args.image_model_name
         Handler.image_steps = args.image_steps
+        Handler.image_limits = {"max_n": args.image_max_n,
+                                "max_steps": args.image_max_steps}
         print(f"[serve] image: POST http://{args.host}:{args.port}"
               f"/v1/images/generations ({image.width}x{image.height}, prompt "
               f"<= {image.max_prompt_tokens} tokens); memory budget "
@@ -1940,11 +2121,14 @@ def main():
               f"{args.image_mem_gb:g} GB", file=sys.stderr)
     if args.video:
         import video_backend
-        video = build_video_backend(args)
         video.wait_ready()
         mm.add("video", video)
         Handler.video = video_backend.VideoService(
-            mm, "video", args.video_model_name, keep_jobs=args.video_keep_jobs)
+            mm, "video", args.video_model_name, keep_jobs=args.video_keep_jobs,
+            limits={"max_steps": args.video_max_steps,
+                    "max_frames": args.video_max_frames,
+                    "default_size": args.video_default_size,
+                    "default_seconds": args.video_default_seconds})
         print(f"[serve] video: POST http://{args.host}:{args.port}/v1/videos "
               f"(prompt <= {video.max_prompt_tokens} tokens, {video.default_steps} "
               f"steps by default); memory budget {args.mem_budget_gb:g} GB, video "
