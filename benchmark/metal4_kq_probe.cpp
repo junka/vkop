@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
                 uint16_t *sp = static_cast<uint16_t *>(bf.S->getMappedMemory());
                 for (size_t i = 0; i < sc.size(); ++i) {
                     sp[2 * i] = to_half(0.01f + 0.04f * float(rng() % 1000) / 1000.0f);
-                    sp[2 * i + 1] = to_half(-0.15f * float(rng() % 1000) / 1000.0f);
+                    sp[2 * i + 1] = to_half(float((1u << bits) - 1) * float(rng() % 1000) / 1000.0f);  // zero
                     sc[i] = from_half(sp[2 * i]);
                     mn[i] = from_half(sp[2 * i + 1]);
                 }
@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
                     for (int k = 0; k < K; ++k) {
                         const size_t si = size_t(j) * ng + k / G;
                         s += double(af[size_t(i) * K + k]) *
-                             (double(codes[size_t(k) * N + j]) * sc[si] + mn[si]);
+                             (double(sc[si]) * (double(codes[size_t(k) * N + j]) - mn[si]));
                     }
                     if (cs.bias) s = rnd(s) + bv[j];
                     return rnd(s);

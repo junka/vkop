@@ -304,12 +304,14 @@ def test_kq_group_params_recovers_gptq_grid(bits):
     z = rng.randint(0, levels + 1, size=(rows, ng, 1))
     s = (rng.rand(rows, ng, 1) * 0.03 + 0.002).astype(np.float16).astype(np.float32)
     v = ((q - z) * s).astype(np.float16).astype(np.float32)
-    scale, mn, on = quant_payload.kq_group_params(v, bits)
+    scale, zero, on = quant_payload.kq_scale_zero(v, bits)
     assert on.all()
-    table = np.stack([scale, mn], axis=-1).astype(np.float16)
+    # On a grid the zero is the integer it is: z - min(q), here z (q has 0).
+    np.testing.assert_array_equal(zero, z[..., 0].astype(np.float32))
+    table = np.stack([scale, zero], axis=-1).astype(np.float16)
     codes = quant_payload.kq_codes(v, table, bits)
     np.testing.assert_array_equal(codes, q)
-    dec = codes * table[..., 0:1].astype(np.float32) + table[..., 1:2].astype(np.float32)
+    dec = table[..., 0:1].astype(np.float32) * (codes - table[..., 1:2].astype(np.float32))
     # Not bit-exact: the table's scale is re-derived (span / steps) from the
     # fp16-rounded values and stored as fp16, so code * d(scale) adds up to
     # ~levels ulps; well under 1/64 of a step.
@@ -321,11 +323,11 @@ def test_kq_group_params_grid_with_missing_codes():
     q = np.tile(np.array([0, 2, 4, 6] * 8), (3, 1))[:, None, :]       # [3,1,32]
     s = np.float32(0.0125)
     v = (q * s - 0.05).astype(np.float16).astype(np.float32)
-    scale, mn, on = quant_payload.kq_group_params(v, 3)
+    scale, zero, on = quant_payload.kq_scale_zero(v, 3)
     assert on.all()
-    table = np.stack([scale, mn], -1).astype(np.float16)
+    table = np.stack([scale, zero], -1).astype(np.float16)
     codes = quant_payload.kq_codes(v, table, 3)
-    dec = codes * table[..., 0:1].astype(np.float32) + table[..., 1:2].astype(np.float32)
+    dec = table[..., 0:1].astype(np.float32) * (codes - table[..., 1:2].astype(np.float32))
     np.testing.assert_allclose(dec, v, atol=1e-4, rtol=0)
 
 
@@ -345,12 +347,14 @@ def test_kq_group_params_rtn_fallback_bound(bits):
 
 
 def test_kq_constant_group_decodes_exactly():
-    v = np.full((2, 1, 32), 0.375, np.float32)
-    scale, mn, _ = quant_payload.kq_group_params(v, 3)
-    table = np.stack([scale, mn], -1).astype(np.float16)
-    codes = quant_payload.kq_codes(v, table, 3)
-    dec = codes * table[..., 0:1].astype(np.float32) + table[..., 1:2].astype(np.float32)
-    np.testing.assert_array_equal(dec, v)
+    for c in (0.375, -0.375, 0.0):
+        v = np.full((2, 1, 32), c, np.float32)
+        scale, zero, _ = quant_payload.kq_scale_zero(v, 3)
+        table = np.stack([scale, zero], -1).astype(np.float16)
+        codes = quant_payload.kq_codes(v, table, 3)
+        dec = table[..., 0:1].astype(np.float32) * (
+            codes - table[..., 1:2].astype(np.float32))
+        np.testing.assert_array_equal(dec, v)
 
 
 @pytest.mark.parametrize("code,bits", [(1002, 2), (1003, 3), (1004, 4)])
@@ -394,6 +398,8 @@ def _tiny_gptq(out, bits, group):
         q = rng.randint(0, 1 << bits, size=(k, n))
         z = rng.randint(1, 1 << bits, size=(ng, n))
         s = (rng.rand(ng, n) * 0.02 + 0.005).astype(np.float16)
+        # AutoRound's symmetric checkpoints carry negative scales too.
+        s[rng.rand(ng, n) < 0.3] *= -1
         g = np.arange(k) // group
         base = name[: -len(".weight")]
         tensors[base + ".qweight"] = gptq_pack_k(q, bits)
@@ -401,7 +407,8 @@ def _tiny_gptq(out, bits, group):
         tensors[base + ".scales"] = s
         tensors[base + ".g_idx"] = g.astype(np.int32)
         ref[base] = (q.T, ((q - z[g]) * s.astype(np.float32)[g]).T.astype(np.float32),
-                     s.astype(np.float32).T)                       # [N,K],[N,K],[N,G]
+                     s.astype(np.float32).T,                       # [N,K],[N,K],[N,G]
+                     z.astype(np.float32).T)                       # zeros [N,G]
     os.remove(os.path.join(out, "model.safetensors"))
     st.save_file(tensors, os.path.join(out, "model.safetensors"))
     with open(os.path.join(out, "config.json")) as f:
@@ -481,9 +488,9 @@ def test_gptq_checkpoint_converts_to_kq3(tmp_path):
         table = np.frombuffer(payload(t), np.float16).reshape(n, k // group, 2)
         codes = unpack_kq_ref(bits, np.frombuffer(payload(r), "<u4"), k, n)
         sc = table[..., 0].astype(np.float32)
-        mn = table[..., 1].astype(np.float32)
+        zr = table[..., 1].astype(np.float32)
         g = np.arange(k) // group
-        return codes, sc, codes * sc[:, g] + mn[:, g]
+        return codes, (sc, zr), sc[:, g] * (codes - zr[:, g])
 
     for name, parts in fused.items():
         w_ref = np.concatenate([ref[pp][1] for pp in parts])          # [2N, K]
@@ -508,19 +515,12 @@ def test_gptq_checkpoint_converts_to_kq3(tmp_path):
         w_ref = np.concatenate([ref[pp][1] for pp in parts])
         s_ref = np.concatenate([ref[pp][2] for pp in parts])           # [N, G]
         n, k = w_ref.shape
-        codes, sc, dec = decode(name, n, k)
-        g = np.arange(k) // group
-        # The checkpoint's grid survives: scale == GPTQ scale (fp16), codes are
-        # the GPTQ codes shifted by the group's lowest one.
-        full = (codes_ref.reshape(n, -1, group).min(-1) == 0) & \
-               (codes_ref.reshape(n, -1, group).max(-1) == levels)
-        assert full.mean() > 0.9
-        np.testing.assert_allclose(sc[full], s_ref[full], rtol=2e-3)
-        qmin = codes_ref.reshape(n, -1, group).min(-1, keepdims=True)
-        np.testing.assert_array_equal(
-            codes.reshape(n, -1, group),
-            codes_ref.reshape(n, -1, group) - qmin, err_msg=name)
-        # Values: GPTQ dequant to fp16 precision of the (scale, min) pair.
-        tol = np.abs(s_ref[:, g]) * 2.0 ** -6
-        assert (np.abs(dec - w_ref) <= tol).all(), (
-            name, float(np.abs(dec - w_ref).max()))
+        codes, (sc, zr), dec = decode(name, n, k)
+        # Bit-exact: the table IS the checkpoint's (scale, zero) and the
+        # codes are its codes, so scale * (q - zero) in fp32 is the GPTQ
+        # dequant exactly.
+        z_ref = np.concatenate([ref[pp][3] for pp in parts])           # [N, G]
+        np.testing.assert_array_equal(sc, s_ref, err_msg=name)
+        np.testing.assert_array_equal(zr, z_ref, err_msg=name)
+        np.testing.assert_array_equal(codes, codes_ref, err_msg=name)
+        np.testing.assert_array_equal(dec, w_ref, err_msg=name)

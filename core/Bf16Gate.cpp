@@ -171,6 +171,18 @@ bool bf16_int8_weight_slot(ops::OpType type,
         return index == 3 && inputs[3] &&
                inputs[3]->elem_kind() == ElemKind::kFloat32;
     }
+    // K-major affine low-bit (kq2/3/4): [A, W, scale_zero fp16] or, under
+    // col_bias, [A, W, bias fp32, scale_zero fp16]; execute_lowbit takes the
+    // activation width from A (fp32 / fp16 / bf16) and decodes the table in
+    // fp32 on every route.
+    if (w == ElemKind::kKq2 || w == ElemKind::kKq3 || w == ElemKind::kKq4) {
+        if (index == 1) return true;
+        const size_t scale = inputs.size() == 4 ? 3 : 2;
+        if (index == scale)
+            return inputs[index] && inputs[index]->elem_kind() == ElemKind::kFloat16;
+        return inputs.size() == 4 && index == 2 && inputs[2] &&
+               inputs[2]->elem_kind() == ElemKind::kFloat32;
+    }
     if (w != ElemKind::kInt8 && w != ElemKind::kInt4) {
         return false;
     }

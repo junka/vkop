@@ -177,13 +177,13 @@ def unpack_bitstream(words: np.ndarray, bits: int, axis: int) -> np.ndarray:
     return np.moveaxis(out, -1, axis)
 
 
-def dequantize(desc: dict) -> np.ndarray:
-    """The whole weight as fp32 [N, K] (a Linear weight)."""
+def scales_zeros(desc: dict):
+    """The checkpoint's group table as fp32 ([G, N] scales, [G, N] zeros), the
+    zeros already in dequant convention (v1's stored + 1 applied)."""
     bits, k, n, group = desc["bits"], desc["k"], desc["n"], desc["group"]
-    q = unpack_bitstream(_read_ref(desc["qweight"], np.int32), bits, 0)  # [K, N]
     z = unpack_bitstream(_read_ref(desc["qzeros"], np.int32), bits, 1)   # [G, N]
-    if q.shape != (k, n) or z.shape[0] != k // group or z.shape[1] < n:
-        raise GptqError(f"GPTQ shapes q{q.shape} z{z.shape} vs K={k} N={n}")
+    if z.shape[0] != k // group or z.shape[1] < n:
+        raise GptqError(f"GPTQ qzeros {z.shape} vs K={k}/group {group} N={n}")
     z = z[:, :n].astype(np.float32)
     if not desc.get("v2"):
         z = z + 1.0
@@ -192,7 +192,24 @@ def dequantize(desc: dict) -> np.ndarray:
     s = _read_ref(desc["scales"], sdt)
     if desc["scales_dtype"] == "BF16":
         s = (s.astype(np.uint32) << 16).view(np.float32)
-    s = s.astype(np.float32)                                              # [G, N]
+    return s.astype(np.float32), z
+
+
+def gptq_scale_zero(desc: dict):
+    """(scales [N, G], zeros [N, G]) fp32 -- the kq table rows of this weight,
+    w[n, k] = scales[n, g] * (q - zeros[n, g]). Exact in fp16 for an F16
+    scales tensor (zeros are small integers)."""
+    s, z = scales_zeros(desc)
+    return np.ascontiguousarray(s.T), np.ascontiguousarray(z.T)
+
+
+def dequantize(desc: dict) -> np.ndarray:
+    """The whole weight as fp32 [N, K] (a Linear weight)."""
+    bits, k, n, group = desc["bits"], desc["k"], desc["n"], desc["group"]
+    q = unpack_bitstream(_read_ref(desc["qweight"], np.int32), bits, 0)  # [K, N]
+    if q.shape != (k, n):
+        raise GptqError(f"GPTQ qweight {q.shape} vs K={k} N={n}")
+    s, z = scales_zeros(desc)                                             # [G, N]
     g = np.arange(k) // group
     w = (q.astype(np.float32) - z[g]) * s[g]                              # [K, N]
     return np.ascontiguousarray(w.T)

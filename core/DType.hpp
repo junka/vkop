@@ -77,8 +77,10 @@ enum class ElemKind : uint8_t {
     kUint4,
 
     // K-major affine low-bit weights (kq2 / kq3 / kq4): unsigned codes in
-    // [0, 2^bits), dequantized as code * scale + min with one fp16 (scale,
-    // min) pair per (output column, K group). Unlike every format above the
+    // [0, 2^bits), dequantized as scale * (code - zero) with one fp16
+    // (scale, zero) pair per (output column, K group); zero is in code units
+    // and may be fractional (an integer for a GPTQ import, so the checkpoint's
+    // own table is stored exactly). Unlike every format above the
     // payload is NOT [K, N] row-major: each output column is one contiguous
     // run of 32-k blocks of `bits` uint32 words, so a decode GEMV's simdgroup
     // reads consecutive blocks of one column (shaders/buffer/

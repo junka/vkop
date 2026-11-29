@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import os
 
+import json
+
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
@@ -733,12 +735,16 @@ def finalize(model, deferred, verbose=True) -> int:
             appended[name] = scale_name
             continue
         if entry["quant"] in KQ_FORMATS:
-            # One fp16 (scale, min) pair per (output column, K group), from the
-            # [N, K] source whose rows are those columns.
+            # One fp16 (scale, zero) pair per (output column, K group), from
+            # the [N, K] source whose rows are those columns (a GPTQ source's
+            # own table where it has one, see kq_table).
             if scale_name not in existing:
+                kq_stats = {}
                 table, snapped = kq_table(WeightReader(entry, name),
                                           int(entry["group"]),
-                                          KQ_BITS[entry["quant"]], name)
+                                          KQ_BITS[entry["quant"]], name,
+                                          stats=kq_stats)
+                entry["kq_checkpoint"] = kq_stats.get("checkpoint", 0)
                 graph.initializer.append(numpy_helper.from_array(
                     table, scale_name))
                 existing.add(scale_name)
@@ -786,8 +792,10 @@ def finalize(model, deferred, verbose=True) -> int:
         if kq:
             tot = sum(e["kq_groups"] for e in kq)
             snap = sum(e.get("kq_snapped", 0) for e in kq)
-            print(f"[quant] kq: {snap}/{tot} group(s) kept an exact value "
-                  f"grid (a GPTQ source's codes); the rest min/max RTN")
+            ckpt = sum(e.get("kq_checkpoint", 0) for e in kq)
+            print(f"[quant] kq: {ckpt}/{tot} group(s) take the GPTQ "
+                  f"checkpoint's own (scale, zero); {snap} sit on an exact "
+                  f"value grid; the rest min/max RTN")
     return len(appended)
 
 
@@ -850,14 +858,38 @@ def kq_group_params(v: np.ndarray, bits: int):
     return scale, mn, on_grid
 
 
+def kq_scale_zero(v: np.ndarray, bits: int):
+    """(scale, zero, on_grid) fp32 per group of `v` [..., group]: the kq table
+    entries, w = scale * (q - zero).
+
+    zero is in code units. On a snapped grid it is rounded to the integer it
+    is (a GPTQ-style grid then stores exactly); for an RTN group it is the
+    fractional -min / scale. A constant group v0 != 0 gets scale |v0| with
+    code 1 (v0 > 0, zero 0) or code 0 (v0 < 0, zero 1), which reproduces v0
+    exactly; an all-zero group is (0, 0).
+    """
+    s, m, on = kq_group_params(v, bits)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(s > 0, -m / np.where(s > 0, s, 1.0), 0.0)
+    z = np.where(on & (s > 0), np.round(z), z)
+    const = s <= 0
+    s = np.where(const, np.abs(m), s)
+    z = np.where(const, np.where(m < 0, 1.0, 0.0), z)
+    return s.astype(np.float32), z.astype(np.float32), on
+
+
 def kq_codes(v: np.ndarray, table: np.ndarray, bits: int) -> np.ndarray:
-    """uint8 codes for `v` [rows, ng, group] against its fp16 table [rows, ng, 2]
-    (the values the kernel will decode with)."""
+    """uint8 codes for `v` [rows, ng, group] against its fp16 (scale, zero)
+    table [rows, ng, 2] (the values the kernel will decode with)."""
     levels = (1 << bits) - 1
     s = table[..., 0].astype(np.float32)[..., None]
-    m = table[..., 1].astype(np.float32)[..., None]
+    z = table[..., 1].astype(np.float32)[..., None]
+    # Any nonzero scale, either sign: a symmetric GPTQ / AutoRound checkpoint
+    # stores negative scales (the group's sign folded in), and its table is
+    # taken as-is (kq_table), so a "s > 0" test here zeroed whole groups.
+    nz = s != 0
     with np.errstate(divide="ignore", invalid="ignore"):
-        q = np.where(s > 0, np.round((v - m) / np.where(s > 0, s, 1.0)), 0.0)
+        q = np.where(nz, np.round(v / np.where(nz, s, 1.0) + z), 0.0)
     return np.clip(q, 0, levels).astype(np.uint8)
 
 
@@ -887,9 +919,15 @@ def kq_pack_rows(codes: np.ndarray, bits: int) -> np.ndarray:
         rows, nb * 3)
 
 
-def kq_table(reader, group: int, bits: int, name="<weight>"):
-    """The fp16 [N, K/group, 2] (scale, min) table of an [N, K] source, one row
-    band at a time; also returns how many groups sat on an exact grid."""
+def kq_table(reader, group: int, bits: int, name="<weight>", stats=None):
+    """The fp16 [N, K/group, 2] (scale, zero) table of an [N, K] source, one
+    row band at a time; also returns how many groups sat on an exact grid.
+
+    Rows that come from a GPTQ checkpoint of the same width and group (a
+    virtual gptq_source tensor, alone or as one range of a stacked
+    projection) take the checkpoint's own scales and zeros instead of the
+    values the grid snap re-derives from the fp16 dequant, so the table is
+    the checkpoint's, bit for bit (`stats["checkpoint"]` counts them)."""
     n_rows, k = reader.k, reader.n          # stored [N, K]: rows are columns
     if k % group or group % 32:
         raise ValueError(f"'{name}': kq needs group % 32 == 0 and K % group "
@@ -899,8 +937,42 @@ def kq_table(reader, group: int, bits: int, name="<weight>"):
     snapped = 0
     for off, band in reader.bands():
         rows = band.shape[0]
-        s, m, on = kq_group_params(band.reshape(rows, ng, group), bits)
+        s, z, on = kq_scale_zero(band.reshape(rows, ng, group), bits)
         table[off:off + rows, :, 0] = s.astype(np.float16)
-        table[off:off + rows, :, 1] = m.astype(np.float16)
+        table[off:off + rows, :, 1] = z.astype(np.float16)
         snapped += int(on.sum())
+    exact = _kq_checkpoint_rows(reader, table, group, bits)
+    if stats is not None:
+        stats["checkpoint"] = stats.get("checkpoint", 0) + exact
     return table, snapped
+
+
+def _kq_checkpoint_rows(reader, table, group: int, bits: int) -> int:
+    """Overwrite the rows of `table` whose source is a same-width GPTQ trio
+    with that checkpoint's (scale, zero); returns the groups replaced."""
+    entry = getattr(reader, "entry", None)
+    if entry is None:
+        return 0
+    try:
+        from .weight_stream import source_segments
+        from . import gptq_source
+    except ImportError:  # flat-module layout
+        from weight_stream import source_segments
+        import gptq_source
+    k = reader.n
+    row_bytes = k * reader.dtype.itemsize
+    row = 0
+    replaced = 0
+    for path, off, length in source_segments(entry):
+        rows = length // row_bytes
+        if gptq_source.is_virtual(path) and off == 0:
+            desc = json.loads(path[len(gptq_source.PREFIX):])
+            if (desc["bits"] == bits and desc["group"] == group
+                    and desc["k"] == k and desc["n"] == rows
+                    and desc["scales_dtype"] == "F16"):
+                s, z = gptq_source.gptq_scale_zero(desc)
+                table[row:row + rows, :, 0] = s.astype(np.float16)
+                table[row:row + rows, :, 1] = z.astype(np.float16)
+                replaced += s.size
+        row += rows
+    return replaced

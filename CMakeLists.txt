@@ -232,6 +232,10 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_down_act\\.comp$")
 # matmul_lowbit.comp has no meaningful default build: every key is a BITS/RM
 # variant (vkop_shader_variant below).
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit\\.comp$")
+# matmul_lowbit_coop.comp: likewise, every key is a TILE/BITS variant.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_coop\\.comp$")
+# matmul_lowbit_tile.comp (SIMT kq GEMM): every key is a BITS/tile variant.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_tile\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -944,6 +948,24 @@ vkop_shader_variant(buffer_attention_flash_coop8_bf16 buffer/attention_flash_coo
 foreach(_kq_bits 2 3 4)
     vkop_shader_variant(buffer_matmul_lowbit_kq${_kq_bits} buffer/matmul_lowbit -DBITS=${_kq_bits} -DRM=1 -O --target-env=vulkan1.1)
     vkop_shader_variant(buffer_matmul_lowbit_kq${_kq_bits}_r4 buffer/matmul_lowbit -DBITS=${_kq_bits} -DRM=4 -O --target-env=vulkan1.1)
+endforeach()
+# Cooperative-matrix kq GEMM for prefill rows (MatMulBuffer::try_lowbit_coop):
+# Apple 8x8x8 (MoltenVK) and KHR 16x16x16 builds per code width, each with a
+# bf16-activation (range-scaled A) twin. Plain glslc, no extension probe: the
+# KHR coopmat SPIR-V compiles everywhere and the host only builds the module
+# on a device that lists 16x16x16 (the 8x8 one only on Apple / MoltenVK).
+foreach(_kq_bits 2 3 4)
+    foreach(_kq_tile 8 16)
+        vkop_shader_variant(buffer_matmul_lowbit_coop${_kq_tile}_kq${_kq_bits} buffer/matmul_lowbit_coop -DTILE=${_kq_tile} -DBITS=${_kq_bits})
+        vkop_shader_variant(buffer_matmul_lowbit_coop${_kq_tile}_kq${_kq_bits}_bf16 buffer/matmul_lowbit_coop -DTILE=${_kq_tile} -DBITS=${_kq_bits} -DACT_BF16)
+    endforeach()
+endforeach()
+# Portable SIMT tiled kq GEMM for prefill rows (MatMulBuffer::try_lowbit_tiled,
+# any Vulkan device): a 64x64 tile and a 32x64 tile with two K slices per
+# workgroup (narrow N / few rows) per code width. -O as for the GEMV.
+foreach(_kq_bits 2 3 4)
+    vkop_shader_variant(buffer_matmul_lowbit_tile_kq${_kq_bits} buffer/matmul_lowbit_tile -DBITS=${_kq_bits} -DBM=64 -DBN=64 -O --target-env=vulkan1.1)
+    vkop_shader_variant(buffer_matmul_lowbit_tile_kq${_kq_bits}_m32s buffer/matmul_lowbit_tile -DBITS=${_kq_bits} -DBM=32 -DBN=64 -DKSPLIT=2 -O --target-env=vulkan1.1)
 endforeach()
 
 # Narrower-row builds of the Apple coopmat 3x3 conv (conv_coop8.comp, default

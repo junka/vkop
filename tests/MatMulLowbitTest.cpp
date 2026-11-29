@@ -1,6 +1,6 @@
 // K-major affine low-bit weight-only MatMul (core::ElemKind::kKq2/3/4,
 // shaders/buffer/matmul_lowbit.comp) against a double-precision reference of
-// the same codes: [A, W_kq, scale_min fp16 [N, K/group, 2]].
+// the same codes: [A, W_kq, scale_zero fp16 [N, K/group, 2]], w = s * (q - z).
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -114,7 +114,9 @@ class MatMulLowbitTest : public TestCase<T> {
         std::mt19937 rng(1234 + bits_ * 7 + m_ + k_ + n_);
         std::uniform_real_distribution<float> ud(-1.F, 1.F);
         std::uniform_real_distribution<float> sd(0.01F, 0.05F);
-        std::uniform_real_distribution<float> md(-0.1F, 0.02F);
+        // zero in code units, fractional (an RTN group) -- the kernel must not
+        // assume an integer.
+        std::uniform_real_distribution<float> md(0.0F, float((1 << bits_) - 1));
         const int levels = 1 << bits_;
         const int ng = k_ / group_;
 
@@ -139,8 +141,8 @@ class MatMulLowbitTest : public TestCase<T> {
                 double acc = 0.0;
                 for (int kk = 0; kk < k_; ++kk) {
                     const size_t gi = (static_cast<size_t>(n) * ng + kk / group_) * 2;
-                    const double w = codes[static_cast<size_t>(kk) * n_ + n] * double(sf[gi]) +
-                                     double(sf[gi + 1]);
+                    const double w = double(sf[gi]) *
+                                     (codes[static_cast<size_t>(kk) * n_ + n] - double(sf[gi + 1]));
                     acc += double(af[static_cast<size_t>(i) * k_ + kk]) * w;
                 }
                 y[static_cast<size_t>(i) * n_ + n] = from_float(static_cast<float>(acc));
@@ -224,3 +226,54 @@ void run_lowbit_swiglu() {
 TEST(MatMulLowbitTest, Fp16Activations) { lowbit_test::run_lowbit<uint16_t>(lowbit_test::kCases); }
 TEST(MatMulLowbitTest, Fp32Activations) { lowbit_test::run_lowbit<float>(lowbit_test::kCases); }
 TEST(MatMulLowbitTest, SwigluEpilogue) { lowbit_test::run_lowbit_swiglu(); }
+// Prefill-sized row counts: the cooperative-matrix GEMM (try_lowbit_coop:
+// Apple 8x8 via MoltenVK, KHR 16x16 where listed; else the GEMV), with a
+// ragged last 64-row tile and N not a multiple of the 64-column tile.
+TEST(MatMulLowbitTest, PrefillRows) {
+    lowbit_test::run_lowbit<uint16_t>(
+        {{24, 512, 200, 32}, {100, 1024, 328, 128}, {300, 256, 72, 64}});
+}
+TEST(MatMulLowbitTest, PrefillRowsSwiglu) {
+    for (int bits : {2, 3, 4}) {
+        for (const auto &[m, k, n, group] :
+             std::vector<std::tuple<int, int, int, int>>{
+                 {64, 384, 136, 128}, {130, 512, 64, 32}}) {
+            lowbit_test::MatMulLowbitTest<uint16_t> t(bits, m, k, n, group, true);
+            EXPECT_TRUE(t.run_test(
+                {t.inputa, t.weight, t.scale_min}, {t.output},
+                [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                    op->setAttribute(t.attr);
+                }))
+                << "swiglu kq" << bits << " m" << m << " k" << k << " n" << n;
+        }
+    }
+}
+// Large-M cases for the SIMT tiled GEMM (try_lowbit_tiled, 64x64 and 32x64
+// two-K-slice tiles; taken from 12 / 20 rows up). On a device with coopmat or
+// Metal 4 those routes win; force this one with VKOP_LOWBIT_COOP=0
+// VKOP_METAL4_KQ_MIN_ROWS=100000 (and VKOP_LOWBIT_TILED_CFG=64|32 to pin a
+// tile). Ragged rows against both tile heights, N not a multiple of 64, an
+// odd K block count (the two-slice split), groups 32 / 64 / 128.
+namespace lowbit_test {
+const std::vector<std::tuple<int, int, int, int>> kTiledCases = {
+    {31, 512, 200, 64}, {64, 160, 136, 32}, {100, 640, 328, 128},
+    {300, 384, 72, 64}, {5, 256, 64, 32},
+};
+} // namespace lowbit_test
+TEST(MatMulLowbitTest, TiledRowsFp16) { lowbit_test::run_lowbit<uint16_t>(lowbit_test::kTiledCases); }
+TEST(MatMulLowbitTest, TiledRowsFp32) { lowbit_test::run_lowbit<float>(lowbit_test::kTiledCases); }
+TEST(MatMulLowbitTest, TiledRowsSwiglu) {
+    for (int bits : {2, 3, 4}) {
+        for (const auto &[m, k, n, group] :
+             std::vector<std::tuple<int, int, int, int>>{
+                 {31, 352, 200, 32}, {300, 256, 136, 128}}) {
+            lowbit_test::MatMulLowbitTest<uint16_t> t(bits, m, k, n, group, true);
+            EXPECT_TRUE(t.run_test(
+                {t.inputa, t.weight, t.scale_min}, {t.output},
+                [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                    op->setAttribute(t.attr);
+                }))
+                << "tiled swiglu kq" << bits << " m" << m << " k" << k << " n" << n;
+        }
+    }
+}

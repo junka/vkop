@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
     Buf A = make_buf(size_t(K) * 2), O = make_buf(size_t(N) * 4);
     Buf W = make_buf(wbytes * copies), S = make_buf(sbytes * copies);
     std::vector<float> af(K);
-    std::uniform_real_distribution<float> ud(-1.f, 1.f), sd(1e-3f, 1e-2f), md(-2e-2f, 0.f);
+    std::uniform_real_distribution<float> ud(-1.f, 1.f), sd(1e-3f, 1e-2f), md(0.f, float((1 << BITS) - 1));  // md: zero (code units)
     for (int k = 0; k < K; ++k) { ((uint16_t *)A.p)[k] = f2h(ud(rng)); af[k] = h2f(((uint16_t *)A.p)[k]); }
     for (size_t i = 0; i < wbytes * copies / 4; ++i) ((uint32_t *)W.p)[i] = rng();
     for (size_t i = 0; i < sbytes * copies / 4; ++i) ((uint32_t *)S.p)[i] = uint32_t(f2h(sd(rng))) | (uint32_t(f2h(md(rng))) << 16);
@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
         double acc = 0;
         for (int k = 0; k < K; ++k) {
             const uint32_t e = sp[size_t(n) * (K / G) + k / G];
-            acc += double(af[k]) * (double(code_at(BITS, wp, K, k, n)) * h2f(e & 0xFFFF) + h2f(e >> 16));
+            acc += double(af[k]) * (double(h2f(e & 0xFFFF)) * (double(code_at(BITS, wp, K, k, n)) - h2f(e >> 16)));
         }
         ref[n] = acc;
     }

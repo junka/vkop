@@ -166,6 +166,21 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_matmul_lowbit_kq2", "buffer_matmul_lowbit_kq2_r4",
         "buffer_matmul_lowbit_kq3", "buffer_matmul_lowbit_kq3_r4",
         "buffer_matmul_lowbit_kq4", "buffer_matmul_lowbit_kq4_r4",
+        # Their cooperative-matrix prefill GEMM (matmul_lowbit_coop.comp):
+        # Apple 8x8 / KHR 16x16 builds, fp16 and bf16 activations; the host
+        # picks by device (MatMulBuffer::try_lowbit_coop).
+        "buffer_matmul_lowbit_coop8_kq2", "buffer_matmul_lowbit_coop8_kq2_bf16",
+        "buffer_matmul_lowbit_coop16_kq2", "buffer_matmul_lowbit_coop16_kq2_bf16",
+        "buffer_matmul_lowbit_coop8_kq3", "buffer_matmul_lowbit_coop8_kq3_bf16",
+        "buffer_matmul_lowbit_coop16_kq3", "buffer_matmul_lowbit_coop16_kq3_bf16",
+        "buffer_matmul_lowbit_coop8_kq4", "buffer_matmul_lowbit_coop8_kq4_bf16",
+        "buffer_matmul_lowbit_coop16_kq4", "buffer_matmul_lowbit_coop16_kq4_bf16",
+        # Their portable SIMT tiled GEMM (matmul_lowbit_tile.comp): a 64x64
+        # tile and a 32x64 two-K-slice tile per code width
+        # (MatMulBuffer::try_lowbit_tiled, any device).
+        "buffer_matmul_lowbit_tile_kq2", "buffer_matmul_lowbit_tile_kq2_m32s",
+        "buffer_matmul_lowbit_tile_kq3", "buffer_matmul_lowbit_tile_kq3_m32s",
+        "buffer_matmul_lowbit_tile_kq4", "buffer_matmul_lowbit_tile_kq4_m32s",
         "buffer_matmul_coop16",
         # Larger 16x16x16 workgroups of the same coop16 source (-DACC_M/-DACC_N):
         # 64x64 and 64x128 output footprints. Which one a MatMul dispatches is a

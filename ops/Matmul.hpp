@@ -4405,6 +4405,16 @@ class MatMulBuffer : public BufferFactory {
             }
         }
 
+        // Prefill-sized row counts on Vulkan (any device: no Metal 4, or
+        // VKOP_METAL4=0): a tiled GEMM. Cooperative-matrix first (KHR 16x16
+        // or Apple's 8x8 via MoltenVK), then the SIMT tile. Each returns
+        // false when the device / shape / build cannot take it, leaving the
+        // GEMV below. objs_ is [C (or the col_bias scratch), A, W, scale].
+        if (try_lowbit_coop(bits, rows, n, k, group, act, kernel_swiglu) ||
+            try_lowbit_tiled(bits, rows, n, k, group, act, kernel_swiglu)) {
+            return;
+        }
+
         // One row per workgroup for decode (and short verify batches: the
         // weight then comes from cache), four for anything longer.
         const int rm = rows <= 4 ? 1 : 4;
@@ -4420,6 +4430,198 @@ class MatMulBuffer : public BufferFactory {
         m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_pc_);
         dispatch_and_record(UP_DIV(n, 32), UP_DIV(rows, rm), 1, &lowbit_pc_,
                             sizeof(LowbitPC));
+    }
+
+    // Cooperative-matrix kq GEMM (shaders/buffer/matmul_lowbit_coop.comp):
+    // the B stage decodes whole 32-k blocks per column into fp16 shared
+    // memory (w = s * (q - z)), 64x64 tiles, fp32 accumulators, SwiGLU and
+    // fp16 / bf16 stores in its epilogue. Two builds of the one source:
+    //   coop16: KHR 16x16x16 fp16 -> fp32, only on a device that LISTS that
+    //           shape (VKOP_NO_COOP=1 skips it) with a 32-wide subgroup (or
+    //           one it can pin to 32);
+    //   coop8:  Apple's 8x8x8 simdgroup matrix through MoltenVK (off-spec,
+    //           gated like coop8_pipeline on core::device_supports_apple_coop8).
+    // VKOP_LOWBIT_COOP=0 disables both; VKOP_LOWBIT_COOP_MIN_ROWS is the row
+    // floor (below it the GEMV wins). fp16 / bf16 activations only. A
+    // rejected pipeline marks that build unavailable and falls through.
+    // objs_ = [C (or the col_bias scratch), A, W, scale].
+    int lowbit_coop_flavor() {
+        if (lowbit_coop_flavor_ >= 0) return lowbit_coop_flavor_;
+        lowbit_coop_flavor_ = 0;
+        const core::DeviceTraits &tr = m_dev_->device_traits();
+        if (!coop_env_off() && m_dev_->supports_coopmat_fp16_tile(16, 16, 16)) {
+            if (tr.subgroup_size == 32) {
+                lowbit_coop_flavor_ = 16;
+                lowbit_coop_sgsize_ = 0;
+            } else if (m_dev_->getMinSubgroupSize() != 0 &&
+                       m_dev_->getMinSubgroupSize() <= 32 &&
+                       m_dev_->getMaxSubgroupSize() >= 32) {
+                lowbit_coop_flavor_ = 16;
+                lowbit_coop_sgsize_ = 32;
+            }
+        }
+        if (lowbit_coop_flavor_ == 0 && core::device_supports_apple_coop8(tr)) {
+            lowbit_coop_flavor_ = 8;
+            lowbit_coop_sgsize_ = 0;
+        }
+        return lowbit_coop_flavor_;
+    }
+
+    bool try_lowbit_coop(int bits, int rows, int n, int k, int group, int act,
+                         bool swiglu) {
+        static const bool env_on = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_COOP");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_COOP_MIN_ROWS");
+            return (e != nullptr && *e) ? std::atoi(e) : 16;
+        }();
+        if (!env_on || rows < min_rows || (act != 1 && act != 2) ||
+            k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
+            return false;
+        }
+        const int flavor = lowbit_coop_flavor();
+        if (flavor == 0) return false;
+        const int bf = act == 2 ? 1 : 0;
+        int &state = lowbit_coop_state_[bits - 2][bf];
+        if (state < 0) return false;
+        auto &pipe = lowbit_coop_pipe_[bits - 2][bf];
+        if (!pipe) {
+            const std::string key = std::string("buffer_matmul_lowbit_coop") +
+                                    (flavor == 16 ? "16" : "8") + "_kq" +
+                                    std::to_string(bits) + (bf ? "_bf16" : "");
+            try {
+                auto spv = resolve_spv(key.c_str());
+                const bool use_uab =
+                    update_after_bind_ &&
+                    m_dev_->is_support_descriptor_update_after_bind();
+                pipe = std::make_unique<VulkanPipeline>(
+                    m_dev_->getLogicalDevice(),
+                    std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
+                    sizeof(LowbitPC), spv.first, static_cast<int>(spv.second),
+                    use_uab, lowbit_coop_sgsize_, nullptr);
+                for (auto &ds : lowbit_coop_ds_[bits - 2][bf]) {
+                    ds = pipe->allocDescriptorSets();
+                }
+            } catch (const std::exception &e) {
+                std::fprintf(stderr,
+                             "[vkop] %s rejected (%s); keeping the kq GEMV\n",
+                             key.c_str(), e.what());
+                pipe.reset();
+                state = -1;
+                return false;
+            }
+            state = 1;
+        }
+        lowbit_coop_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0};
+        const char *tag = flavor == 16 ? (swiglu ? "lowbit_coop16_swiglu"
+                                                 : "lowbit_coop16")
+                                       : (swiglu ? "lowbit_coop8_swiglu"
+                                                 : "lowbit_coop8");
+        set_route(tag, 1, rows, n, k, 1);
+        VkDescriptorSet ds = lowbit_coop_ds_[bits - 2][bf][m_id_];
+        fillDescriptorWrites(ds);
+        pipe->updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(*pipe, ds);
+        m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_coop_pc_);
+        dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, 64), 1,
+                            &lowbit_coop_pc_, sizeof(LowbitPC));
+        return true;
+    }
+
+    // Portable SIMT tiled kq GEMM (shaders/buffer/matmul_lowbit_tile.comp):
+    // no cooperative matrix, no subgroup ops, <= 27 KB shared -- any Vulkan
+    // device, any activation (fp32 / fp16 / bf16), the swiglu epilogue in
+    // registers. Two builds per code width:
+    //   _kq<b>      64x64 tile, 128 threads;
+    //   _kq<b>_m32s 32x64 tile, two K slices (128 threads, 64 per slice),
+    //               for row counts / narrow N that leave the 64x64 grid
+    //               short of workgroups.
+    // Policy, measured on M5 Max / MoltenVK with Metal 4 and coopmat off
+    // (benchmark/lowbit_tile_probe, Qwen3-4B kq3 shapes; the RM=4 GEMV
+    // fallback runs at ~1.5 TFLOP/s at every row count, this kernel 3-7):
+    //   - rows >= 12 for N >= 4096 (the gate/up / qkv projections: 1.5x
+    //     the GEMV at 12 rows), rows >= 20 for narrower N (the o / down
+    //     projections; at 16 rows the GEMV still ties or wins);
+    //   - 64x64 when rows > 32 and its grid has >= 96 workgroups, else the
+    //     32x64 two-slice tile (M = 64 x N = 2560: 4.0-4.5 vs 3.1-3.2
+    //     TFLOP/s; M >= 128 or N >= 6144: 64x64 by 5-15%).
+    // Other devices (NVIDIA / AMD / Intel natively, Apple without Metal 4)
+    // take the same thresholds UNMEASURED: the kernel is portable, but the
+    // 96-workgroup cutoff is ~2.4x the 40 cores of this box and a 100+ SM
+    // dGPU would want the 32x64 tile longer; VKOP_LOWBIT_TILED_MIN_ROWS
+    // overrides the row floor (both widths), VKOP_LOWBIT_TILED=0 disables
+    // the route, VKOP_LOWBIT_TILED_CFG=64|32 pins the tile.
+    bool try_lowbit_tiled(int bits, int rows, int n, int k, int group, int act,
+                          bool swiglu) {
+        static const bool env_on = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_TILED");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        static const int env_min_rows = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_TILED_MIN_ROWS");
+            return (e != nullptr && *e) ? std::atoi(e) : 0;
+        }();
+        static const int env_cfg = [] {
+            const char *e = std::getenv("VKOP_LOWBIT_TILED_CFG");
+            return (e != nullptr && *e) ? std::atoi(e) : 0;
+        }();
+        const int min_rows =
+            env_min_rows > 0 ? env_min_rows : (n >= 4096 ? 12 : 20);
+        if (!env_on || rows < min_rows || act < 0 || act > 2 ||
+            k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
+            return false;
+        }
+        const int grid64 = UP_DIV(n, 64) * UP_DIV(rows, 64);
+        int cfg = (rows > 32 && grid64 >= 96) ? 0 : 1;  // 0: 64x64, 1: m32s
+        if (env_cfg == 64) cfg = 0;
+        if (env_cfg == 32) cfg = 1;
+        int &state = lowbit_tile_state_[bits - 2][cfg];
+        if (state < 0) return false;
+        auto &pipe = lowbit_tile_pipe_[bits - 2][cfg];
+        if (!pipe) {
+            const std::string key = "buffer_matmul_lowbit_tile_kq" +
+                                    std::to_string(bits) +
+                                    (cfg == 0 ? "" : "_m32s");
+            try {
+                auto spv = resolve_spv(key.c_str());
+                const bool use_uab =
+                    update_after_bind_ &&
+                    m_dev_->is_support_descriptor_update_after_bind();
+                pipe = std::make_unique<VulkanPipeline>(
+                    m_dev_->getLogicalDevice(),
+                    std::vector<VkDescriptorType>(4, DESCRIPTOR_TYPE_STORAGE),
+                    sizeof(LowbitPC), spv.first, static_cast<int>(spv.second),
+                    use_uab, 0, nullptr);
+                for (auto &ds : lowbit_tile_ds_[bits - 2][cfg]) {
+                    ds = pipe->allocDescriptorSets();
+                }
+            } catch (const std::exception &e) {
+                // A model converted before these keys existed (or a driver
+                // that refuses the module): keep the GEMV.
+                std::fprintf(stderr,
+                             "[vkop] %s unavailable (%s); keeping the kq GEMV\n",
+                             key.c_str(), e.what());
+                pipe.reset();
+                state = -1;
+                return false;
+            }
+            state = 1;
+        }
+        lowbit_tile_pc_ = {rows, n, k, group, act, swiglu ? 1 : 0};
+        const char *tag = cfg == 0 ? (swiglu ? "lowbit_tile_swiglu" : "lowbit_tile")
+                                   : (swiglu ? "lowbit_tile_m32s_swiglu"
+                                             : "lowbit_tile_m32s");
+        set_route(tag, 1, rows, n, k, 1);
+        VkDescriptorSet ds = lowbit_tile_ds_[bits - 2][cfg][m_id_];
+        fillDescriptorWrites(ds);
+        pipe->updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(*pipe, ds);
+        m_cmd_->push_constants(*pipe, sizeof(LowbitPC), &lowbit_tile_pc_);
+        dispatch_and_record(UP_DIV(n, 64), UP_DIV(rows, cfg == 0 ? 64 : 32), 1,
+                            &lowbit_tile_pc_, sizeof(LowbitPC));
+        return true;
     }
 
     VulkanPipeline *lowbit_pipeline(int bits, int rm) {
@@ -4698,6 +4900,21 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> lowbit_pipe_[3][2];
     VkDescriptorSet lowbit_ds_[3][2][vkop::kInflight] = {};
     LowbitPC lowbit_pc_{};
+    // Cooperative-matrix kq GEMM (try_lowbit_coop): [bits - 2][bf16 act].
+    // state 0 = not built yet, 1 = ready, -1 = rejected. flavor -1 = not
+    // probed, 0 = none, 8 = Apple 8x8x8, 16 = KHR 16x16x16.
+    std::unique_ptr<VulkanPipeline> lowbit_coop_pipe_[3][2];
+    VkDescriptorSet lowbit_coop_ds_[3][2][vkop::kInflight] = {};
+    int lowbit_coop_state_[3][2] = {};
+    int lowbit_coop_flavor_ = -1;
+    uint32_t lowbit_coop_sgsize_ = 0;
+    LowbitPC lowbit_coop_pc_{};
+    // SIMT tiled kq GEMM (try_lowbit_tiled): [bits - 2][0 = 64x64, 1 = m32s];
+    // state 0 = not built yet, 1 = ready, -1 = unavailable.
+    std::unique_ptr<VulkanPipeline> lowbit_tile_pipe_[3][2];
+    VkDescriptorSet lowbit_tile_ds_[3][2][vkop::kInflight] = {};
+    int lowbit_tile_state_[3][2] = {};
+    LowbitPC lowbit_tile_pc_{};
     int hadamard_ = 0;
     bool hadamard_unavailable_ = false;
     std::unique_ptr<VulkanPipeline> hadamard_pipe_;

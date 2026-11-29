@@ -1,7 +1,7 @@
 #version 450
 // K-major affine low-bit weight-only MatMul (kq2 / kq3 / kq4):
 //
-//     C[rows, N] = A[rows, K] x W[K, N],   W[k, n] = q[k, n] * scale[n, g] + min[n, g]
+//     C[rows, N] = A[rows, K] x W[K, N],   W[k, n] = scale[n, g] * (q[k, n] - zero[n, g])
 //
 // with q an unsigned BITS-bit code and g = k / group. Built per BITS (2, 3, 4)
 // and per RM, the activation rows one workgroup carries (1 for decode, 4 for
@@ -15,7 +15,7 @@
 //       BITS 2: word j (k 16j..16j+15): byte b, bit pair p -> k = 16j + 4p + b
 //       BITS 3: words 0, 1 = the low two bits exactly as BITS 2; word 2 the
 //               high bit: byte b, bit p -> k = 4p + b
-//   scale (binding 3): fp16 [N, K / group, 2] = (scale, min) per (column,
+//   scale (binding 3): fp16 [N, K / group, 2] = (scale, zero) per (column,
 //     group), one uint32 word each.
 //
 // Geometry: 256 lanes = 8 teams of 32. A team owns R = 4 consecutive output
@@ -24,8 +24,8 @@
 // of one column -- coalesced at any N, which is what the [K, N] row-major
 // nibble layout of matmul.comp is not on a narrow-N projection (measured,
 // benchmark/lowbit_gemv_probe). Each lane reuses one block's activations and
-// their sum across its R columns: the min term needs no per-column work,
-//   sum_k a_k (s q_k + m) = s * sum_k a_k q_k + m * sum_k a_k.
+// their sum across its R columns: the zero term needs no per-column work,
+//   sum_k a_k s (q_k - z) = s * (sum_k a_k q_k - z * sum_k a_k).
 // The workgroup's 32 column sums meet in shared memory and one lane stores
 // each output word -- applying silu(g) * u there under swiglu (the gate/up
 // fold's octets g0..g3 u0..u3 never straddle a workgroup), so the fold needs
@@ -81,7 +81,7 @@ layout(push_constant) uniform PC {
     int rows;   // flattened batch * M
     int N;      // product columns (2 * N_up under swiglu)
     int K;
-    int group;  // K values per (scale, min) pair; a multiple of 32
+    int group;  // K values per (scale, zero) pair; a multiple of 32
     int act;    // A and C element format: 0 fp32, 1 fp16, 2 bf16
     int swiglu; // 1: N columns are octets g0..g3 u0..u3; write silu(g) * u
 } pc;
@@ -182,7 +182,9 @@ void main() {
                     const uint n = n0 + slot + uint(j * SLOTS);
                     const float d = dot_codes(n, kb, nb, av);
                     const vec2 s = unpackHalf2x16(sm[n * ngr + g]);
-                    acc[0][j] += d * (s.x * 255.0) + asum * s.y;
+                    // w = s * (q - z): s * (sum a q - z * sum a); d is
+                    // sum a (q / 255) from the unorm decode.
+                    acc[0][j] += s.x * (d * 255.0 - asum * s.y);
                 }
 #else
                 // Several rows: decode each column's block per row and reread
@@ -204,8 +206,8 @@ void main() {
                         if (row0 + r < pc.rows) {
                             vec4 av[8];
                             load_act(row0 + r, kb, av);
-                            acc[r][j] += dot_codes(n, kb, nb, av) * (s.x * 255.0) +
-                                         asum[r] * s.y;
+                            acc[r][j] += s.x * (dot_codes(n, kb, nb, av) * 255.0 -
+                                                asum[r] * s.y);
                         }
                     }
                 }

@@ -41,7 +41,7 @@ namespace metal4 {
 //               may be null);
 //   kq = 2/3/4: B the K-major affine low-bit payload of core::ElemKind::kKq2
 //               (shaders/buffer/matmul_lowbit.comp has the layout), s the fp16
-//               (scale, min) table [N, K / group, 2]; w = code * scale + min.
+//               (scale, zero) table [N, K / group, 2]; w = scale * (code - zero).
 // half: fp16 activations / output (else bf16).
 // bias (optional): fp32 [N], added to the scaled product (MatMul col_bias=1).
 // swiglu: B's columns are interleaved gate/up four at a time and C is

@@ -1,0 +1,430 @@
+#version 450 core
+// Cooperative-matrix GEMM on K-major affine low-bit weights (kq2 / kq3 / kq4),
+// for prefill-sized row counts:
+//
+//     C[rows, N] = A[rows, K] x W[K, N],   W[k, n] = scale[n, g] * (q[k, n] - zero[n, g])
+//
+// Payload and table exactly as shaders/buffer/matmul_lowbit.comp documents
+// (binding 2: each column a run of K / 32 blocks of BITS words; binding 3:
+// fp16 [N, K / group, 2] = (scale, zero), group % 32 == 0).
+//
+// Two flavors of ONE source, picked by -DTILE:
+//   TILE 8:  Apple GPUs through MoltenVK (the hidden 8x8x8 simdgroup_matrix
+//            lowering, see matmul_coop8.comp's header). MoltenVK does not list
+//            VK_KHR_cooperative_matrix; the host gates this build on the
+//            device (core::device_supports_apple_coop8) and a rejected
+//            pipeline just falls through. SPIRV-Cross restrictions apply:
+//            no ARRAY of coopmat (accumulators are named variables generated
+//            by the macros below) and no coopmat element access (the epilogue
+//            spills to shared memory).
+//   TILE 16: VK_KHR_cooperative_matrix 16x16x16 fp16 x fp16 -> fp32, only on a
+//            device that lists that shape (NVIDIA Ada; MatMulBuffer probes
+//            supports_coopmat_fp16_tile(16, 16, 16)).
+// Everything but the fragment shape (staging, dequantization, bf16 scaling,
+// epilogue) is shared code, so the TILE 8 runtime tests cover it.
+//
+// Workgroup = SG_M x SG_N subgroups of 32 lanes (gl_SubgroupID addressing: the
+// host pins / requires a 32-wide subgroup). Each subgroup owns a 32 x 32 block
+// of C as (32 / TILE)^2 fp32 accumulators; BM = 32 SG_M, BN = 32 SG_N.
+// One K step is BK = 32 * KB, i.e. KB whole 32-k blocks per column:
+//   A [BM x BK] staged row-major in shA (fp16; bf16 re-encoded, see below);
+//   B [BK x BN] staged COLUMN-major in shB: each thread decodes 16
+//     consecutive k of one column (half a block) with unpackUnorm4x8 and
+//     applies w = s * (q - z) in fp32 (one FMA: (s * 255) * (q / 255) - s z)
+//     before rounding to fp16, so the MMA sees the same fp16 weight a
+//     dequantized fp16 matrix would hold.
+// The next step's raw words are prefetched into registers while this step
+// multiplies; decode / convert runs right after the MMA, outside the two
+// staging barriers.
+//
+// Epilogue: per accumulator row, the subgroup spills a TILE x 32 fp32 strip
+// to its own shC slot and each lane packs 8 consecutive columns: fp16 / bf16
+// stores (pc.act), or under pc.swiglu the 8 columns are the gate/up fold's
+// g0..g3 u0..u3 octet and the lane stores four silu(g) * u (g and u rounded
+// to the activation type first, as the unfused graph would). Rows >= rows and
+// columns >= N (N % 8 == 0, host-checked) are skipped; B columns past N
+// stage as zero.
+//
+// bf16 ACTIVATIONS (-DACT_BF16 build): the MMA is fp16, so an A value past
+// 65504 cannot be re-encoded as is. As in matmul_coop8.comp, each A row gets
+// a power-of-two scale 2^-e chosen so its largest finite |value| < 2^15
+// (exact for bf16), undone in the fp32 epilogue. The exponents are found by
+// pass 0 (e = 0, records any out-of-range finite value per row with a shared
+// atomicMax); only a workgroup that saw one reruns the K loop as pass 1. B
+// is the fp16 dequantized weight and needs no scale.
+//
+// Grid: x = ceil(N / BN), y = ceil(rows / BM).
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef BITS
+#define BITS 4
+#endif
+#ifndef TILE
+#define TILE 8
+#endif
+#ifndef SG_M
+#define SG_M 2
+#endif
+#ifndef SG_N
+#define SG_N 2
+#endif
+#ifndef KB
+#define KB 1
+#endif
+
+#define NT (SG_M * SG_N * 32)
+#define BM (SG_M * 32)
+#define BN (SG_N * 32)
+#define BK (32 * KB)
+#define PAD 8
+#define LDA (BK + PAD) // halves per staged A row
+#define LDB (BK + PAD) // halves per staged B column
+#define LDC 32         // fp32 per epilogue strip row
+
+layout(local_size_x = NT, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out4 { uvec4 o4[]; };
+layout(set = 0, binding = 0) writeonly buffer Out2 { uvec2 o2[]; };
+layout(set = 0, binding = 1) readonly buffer Act { uvec4 a4[]; };
+layout(set = 0, binding = 2) readonly buffer Wts { uint w[]; };
+layout(set = 0, binding = 3) readonly buffer Scl { uint sm[]; };
+
+layout(push_constant) uniform PC {
+    int rows;   // flattened batch * M
+    int N;      // product columns (2 * N_up under swiglu)
+    int K;
+    int group;  // K values per (scale, zero) pair; a multiple of 32
+    int act;    // A and C element format: 1 fp16, 2 bf16 (fp32 not taken)
+    int swiglu; // 1: N columns are octets g0..g3 u0..u3; write silu(g) * u
+} pc;
+
+#include "../common/bf16.comp"
+
+#if ((BM * BK / 8) % NT) != 0 || ((BN * BK / 16) % NT) != 0
+#error "matmul_lowbit_coop: staging does not divide over the workgroup"
+#endif
+#define A_V (BM * BK / 8 / NT)  // A uvec4 (8 halves) per thread per step
+#define B_V (BN * BK / 16 / NT) // B half-blocks (16 k) per thread per step
+
+shared uvec4 shA[BM * LDA / 8];
+shared uvec4 shB[BN * LDB / 8];
+shared uvec4 shC[SG_M * SG_N * TILE * LDC / 4];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator>
+#define FRA coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA>
+#define FRB coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB>
+
+// Named accumulators / fragments (no coopmat arrays, see the header).
+#if TILE == 8
+#define FOR_T(F) F(0) F(1) F(2) F(3)
+#define ROW(i, F) F(i, 0) F(i, 1) F(i, 2) F(i, 3)
+#elif TILE == 16
+#define FOR_T(F) F(0) F(1)
+#define ROW(i, F) F(i, 0) F(i, 1)
+#else
+#error "matmul_lowbit_coop: TILE must be 8 or 16"
+#endif
+#define DECL_C(i, j) ACC c##i##j = ACC(0.0);
+#define ZERO_C(i, j) c##i##j = ACC(0.0);
+#define DECL_ROW(i) ROW(i, DECL_C)
+#define ZERO_ROW(i) ROW(i, ZERO_C)
+#define DECL_F(i) FRA fa##i; FRB fb##i;
+#define LOAD_A(i)                                                           \
+    coopMatLoad(fa##i, shA, (a_base + (i) * TILE * LDA + kk) / 8, LDA / 8,  \
+                gl_CooperativeMatrixLayoutRowMajor);
+#define LOAD_B(j)                                                           \
+    coopMatLoad(fb##j, shB, ((b_base + (j) * TILE) * LDB + kk) / 8,         \
+                LDB / 8, gl_CooperativeMatrixLayoutColumnMajor);
+#define MMA_C(i, j) c##i##j = coopMatMulAdd(fa##i, fb##j, c##i##j);
+#define MMA_ROW(i) ROW(i, MMA_C)
+#define ST_C(i, j)                                                          \
+    coopMatStore(c##i##j, shC, (c_base + (j) * TILE) / 4, LDC / 4,          \
+                 gl_CooperativeMatrixLayoutRowMajor);
+#define ST_ROW(i)                                                           \
+    ROW(i, ST_C)                                                            \
+    subgroupMemoryBarrierShared();                                          \
+    subgroupBarrier();                                                      \
+    epi_strip(c_base, row_sg + (i) * TILE, col_sg);                         \
+    subgroupMemoryBarrierShared();                                          \
+    subgroupBarrier();
+
+#ifdef ACT_BF16
+// Per-tile-row scaling state (see the header): largest out-of-range finite
+// |a| (fp32 bits, sign cleared; 0 = none), the pass-1 exponent, any-flag.
+shared uint sc_rmax[BM];
+shared int sc_re[BM];
+shared uint sc_any;
+#define HALF_MAX_BITS 0x477FE000u
+#define F32_INF_BITS 0x7F800000u
+int sc_exp(uint bits) {
+    if (bits == 0u) return 0;
+    return max(0, int(bits >> 23) - 127 - 14);
+}
+uint bf16_over(uint x) {
+    const uint lo = (x << 16) & 0x7FFF0000u;
+    const uint hi = x & 0x7FFF0000u;
+    uint r = 0u;
+    if (lo > HALF_MAX_BITS && lo < F32_INF_BITS) r = lo;
+    if (hi > HALF_MAX_BITS && hi < F32_INF_BITS) r = max(r, hi);
+    return r;
+}
+uint bf16x8_absmax(uvec4 x) {
+    const uvec4 m = max((x << 16) & 0x7FFF0000u, x & 0x7FFF0000u);
+    return max(max(m.x, m.y), max(m.z, m.w));
+}
+uvec4 bf16x8_scaled(uvec4 x, float s) {
+    return uvec4(packHalf2x16(unpackBF16x2(x.x) * s), packHalf2x16(unpackBF16x2(x.y) * s),
+                 packHalf2x16(unpackBF16x2(x.z) * s), packHalf2x16(unpackBF16x2(x.w) * s));
+}
+#endif
+
+// 16 dequantized weights (k ascending) of one half-block, as 8 half2 words.
+// raw: BITS 4 the half's two words; BITS 2 .x the half's word; BITS 3 .x the
+// half's low-plane word, .y the block's high-bit word. hf: which half.
+void decode16(uvec2 raw, uint sw, uint hf, out uvec4 h0, out uvec4 h1) {
+    const vec2 s = unpackHalf2x16(sw);
+    const float mul = s.x * 255.0;   // unorm decode gives q / 255
+    const float add = -s.x * s.y;    // - s * z
+    vec4 q[4];
+#if BITS == 4
+    q[0] = unpackUnorm4x8(raw.x & 0x0F0F0F0Fu);
+    q[1] = unpackUnorm4x8((raw.x >> 4) & 0x0F0F0F0Fu);
+    q[2] = unpackUnorm4x8(raw.y & 0x0F0F0F0Fu);
+    q[3] = unpackUnorm4x8((raw.y >> 4) & 0x0F0F0F0Fu);
+#elif BITS == 2
+    [[unroll]] for (int p = 0; p < 4; ++p)
+        q[p] = unpackUnorm4x8((raw.x >> (2 * p)) & 0x03030303u);
+#else
+    const uint hs = raw.y >> (4u * hf);
+    [[unroll]] for (int p = 0; p < 4; ++p)
+        q[p] = unpackUnorm4x8(((raw.x >> (2 * p)) & 0x03030303u) |
+                              (((hs >> p) & 0x01010101u) << 2));
+#endif
+    vec4 v[4];
+    [[unroll]] for (int p = 0; p < 4; ++p) v[p] = q[p] * mul + add;
+    h0 = uvec4(packHalf2x16(v[0].xy), packHalf2x16(v[0].zw),
+               packHalf2x16(v[1].xy), packHalf2x16(v[1].zw));
+    h1 = uvec4(packHalf2x16(v[2].xy), packHalf2x16(v[2].zw),
+               packHalf2x16(v[3].xy), packHalf2x16(v[3].zw));
+}
+
+uint pack_act(vec2 v) {
+#ifdef ACT_BF16
+    return packBF16x2(v);
+#else
+    return pc.act == 2 ? packBF16x2(v) : packHalf2x16(v);
+#endif
+}
+float round_act(float f) {
+#ifdef ACT_BF16
+    return unpackBF16x2(packBF16x2(vec2(f, 0.0))).x;
+#else
+    return pc.act == 2 ? unpackBF16x2(packBF16x2(vec2(f, 0.0))).x
+                       : unpackHalf2x16(packHalf2x16(vec2(f, 0.0))).x;
+#endif
+}
+
+int g_row0, g_col0;
+
+// One spilled TILE x 32 strip (this subgroup's shC slot at c_base) -> C.
+// lrow0 / lcol0: the strip's first tile row / column within the workgroup.
+void epi_strip(uint c_base, int lrow0, int lcol0) {
+    const uint lanes = gl_SubgroupSize;
+    for (uint ch = gl_SubgroupInvocationID; ch < uint(TILE * 4); ch += lanes) {
+        const int lr = int(ch >> 2), lq = int(ch & 3u);
+        const int row = g_row0 + lrow0 + lr;
+        const int col = g_col0 + lcol0 + lq * 8;
+        if (row >= pc.rows || col >= pc.N) continue;
+        const uint s = (c_base + uint(lr * LDC + lq * 8)) / 4u;
+        vec4 f0 = uintBitsToFloat(shC[s]);
+        vec4 f1 = uintBitsToFloat(shC[s + 1u]);
+#ifdef ACT_BF16
+        const float re = exp2(float(sc_re[lrow0 + lr]));
+        f0 *= re;
+        f1 *= re;
+#endif
+        if (pc.swiglu != 0) {
+            vec4 g, u;
+            [[unroll]] for (int e = 0; e < 4; ++e) {
+                g[e] = round_act(f0[e]);
+                u[e] = round_act(f1[e]);
+            }
+            const vec4 hv = g / (1.0 + exp(-g)) * u;
+            const uint o = (uint(row) * uint(pc.N >> 1) + uint(col >> 1)) >> 2;
+            o2[o] = uvec2(pack_act(hv.xy), pack_act(hv.zw));
+        } else {
+            const uint o = (uint(row) * uint(pc.N) + uint(col)) >> 3;
+            o4[o] = uvec4(pack_act(f0.xy), pack_act(f0.zw), pack_act(f1.xy),
+                          pack_act(f1.zw));
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const int sgm = int(sg) / SG_N, sgn = int(sg) % SG_N;
+    g_row0 = int(gl_WorkGroupID.y) * BM;
+    g_col0 = int(gl_WorkGroupID.x) * BN;
+    const int rows = pc.rows;
+    const uint N = uint(pc.N), K = uint(pc.K);
+    const uint k8 = K >> 3, nb = K >> 5;
+    const uint gpb = uint(pc.group) >> 5, ngr = uint(pc.K / pc.group);
+
+    // A: thread's words = (tile row r, 8-k chunk c) of each step.
+    uint a_idx[A_V];
+    uint a_sh[A_V];
+    bool a_ok[A_V];
+    int a_row[A_V];
+    [[unroll]] for (int i = 0; i < A_V; ++i) {
+        const int e = int(tid) + i * NT;
+        const int r = e / (BK / 8), c = e % (BK / 8);
+        a_ok[i] = g_row0 + r < rows;
+        a_idx[i] = uint(g_row0 + r) * k8 + uint(c);
+        a_sh[i] = uint(r * LDA + c * 8) / 8u;
+        a_row[i] = r;
+    }
+    // B: thread's half-blocks = (tile column, half h of the step's 2 KB).
+    uint b_col[B_V];  // global column
+    uint b_h[B_V];    // half index within the step (0 .. 2 KB - 1)
+    uint b_sh[B_V];
+    [[unroll]] for (int i = 0; i < B_V; ++i) {
+        const int e = int(tid) + i * NT;
+        const int c = e / (BK / 16), h = e % (BK / 16);
+        b_col[i] = uint(g_col0 + c);
+        b_h[i] = uint(h);
+        b_sh[i] = uint(c * LDB + h * 16) / 8u;
+    }
+
+    uvec4 ra[A_V];
+    uvec2 rb[B_V];
+    uint rs[B_V];
+    uvec4 ha[A_V];
+    uvec4 hb[2 * B_V];
+
+    ROW(0, DECL_C)
+#if TILE == 8
+    DECL_ROW(1)
+    DECL_ROW(2)
+    DECL_ROW(3)
+#else
+    DECL_ROW(1)
+#endif
+
+    const uint a_base = uint(sgm) * 32u * LDA;
+    const uint b_base = uint(sgn) * 32u;
+    const int nk = int(K) / BK;
+
+#define LOAD_RAW(t)                                                         \
+    [[unroll]] for (int i = 0; i < A_V; ++i)                                \
+        ra[i] = a_ok[i] ? a4[a_idx[i] + uint(t) * (BK / 8)] : uvec4(0u);    \
+    [[unroll]] for (int i = 0; i < B_V; ++i) {                              \
+        rb[i] = uvec2(0u);                                                  \
+        rs[i] = 0u;                                                         \
+        if (b_col[i] < N) {                                                 \
+            const uint kb = uint(t) * KB + (b_h[i] >> 1);                   \
+            const uint hf = b_h[i] & 1u;                                    \
+            const uint wb = (b_col[i] * nb + kb) * BITS;                    \
+            if (BITS == 4) rb[i] = uvec2(w[wb + 2u * hf], w[wb + 2u * hf + 1u]); \
+            else if (BITS == 2) rb[i].x = w[wb + hf];                        \
+            else rb[i] = uvec2(w[wb + hf], w[wb + 2u]);                     \
+            rs[i] = sm[b_col[i] * ngr + kb / gpb];                          \
+        }                                                                   \
+    }
+
+#ifdef ACT_BF16
+#define NPASS 2
+    for (uint i = tid; i < uint(BM); i += uint(NT)) {
+        sc_rmax[i] = 0u;
+        sc_re[i] = 0;
+    }
+    if (tid == 0u) sc_any = 0u;
+    barrier();
+#define CVT_A(PASS)                                                         \
+    [[unroll]] for (int i = 0; i < A_V; ++i) {                              \
+        if ((PASS) == 0) {                                                  \
+            if (bf16x8_absmax(ra[i]) > HALF_MAX_BITS) {                     \
+                const uint o = max(max(bf16_over(ra[i].x), bf16_over(ra[i].y)), \
+                                   max(bf16_over(ra[i].z), bf16_over(ra[i].w))); \
+                if (o != 0u) {                                              \
+                    atomicMax(sc_rmax[a_row[i]], o);                        \
+                    sc_any = 1u;                                            \
+                }                                                           \
+            }                                                               \
+            ha[i] = bf16x8_scaled(ra[i], 1.0);                              \
+        } else {                                                            \
+            ha[i] = bf16x8_scaled(ra[i], exp2(-float(sc_re[a_row[i]])));    \
+        }                                                                   \
+    }
+#else
+#define NPASS 1
+#define CVT_A(PASS)                                                         \
+    [[unroll]] for (int i = 0; i < A_V; ++i) ha[i] = ra[i];
+#endif
+#define CVT(PASS)                                                           \
+    CVT_A(PASS)                                                             \
+    [[unroll]] for (int i = 0; i < B_V; ++i)                                \
+        decode16(rb[i], rs[i], b_h[i] & 1u, hb[2 * i], hb[2 * i + 1]);
+
+    for (int pass = 0; pass < NPASS; ++pass) {
+#ifdef ACT_BF16
+        if (pass == 1) {
+            barrier();
+            if (sc_any == 0u) break; // uniform: one shared word
+            for (uint i = tid; i < uint(BM); i += uint(NT)) sc_re[i] = sc_exp(sc_rmax[i]);
+            barrier();
+            ZERO_ROW(0)
+#if TILE == 8
+            ZERO_ROW(1)
+            ZERO_ROW(2)
+            ZERO_ROW(3)
+#else
+            ZERO_ROW(1)
+#endif
+        }
+#endif
+        LOAD_RAW(0)
+        CVT(pass)
+        for (int t = 0; t < nk; ++t) {
+            barrier();
+            [[unroll]] for (int i = 0; i < A_V; ++i) shA[a_sh[i]] = ha[i];
+            [[unroll]] for (int i = 0; i < B_V; ++i) {
+                shB[b_sh[i]] = hb[2 * i];
+                shB[b_sh[i] + 1u] = hb[2 * i + 1];
+            }
+            barrier();
+            if (t + 1 < nk) {
+                LOAD_RAW(t + 1)
+            }
+            [[unroll]] for (uint kk = 0u; kk < uint(BK); kk += uint(TILE)) {
+                FOR_T(DECL_F)
+                FOR_T(LOAD_A)
+                FOR_T(LOAD_B)
+                MMA_ROW(0)
+                MMA_ROW(1)
+#if TILE == 8
+                MMA_ROW(2)
+                MMA_ROW(3)
+#endif
+            }
+            if (t + 1 < nk) {
+                CVT(pass)
+            }
+        }
+    }
+
+    // Epilogue (shC is its own region, so no workgroup barrier is needed).
+    const uint c_base = sg * uint(TILE * LDC);
+    const int row_sg = sgm * 32, col_sg = sgn * 32;
+    ST_ROW(0)
+    ST_ROW(1)
+#if TILE == 8
+    ST_ROW(2)
+    ST_ROW(3)
+#endif
+}

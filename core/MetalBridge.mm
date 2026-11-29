@@ -50,8 +50,8 @@ struct P { int M, N, K, group; };
 // WMODE 3: b is the K-major affine low-bit payload (core::ElemKind::kKq2;
 //          shaders/buffer/matmul_lowbit.comp has the layout), FMT = BITS
 //          (2, 3, 4): column n is a run of K / 32 blocks of BITS words. s is
-//          the fp16 (scale, min) table [N, K / group, 2]; w = code * scale +
-//          min, applied while B is staged. One thread decodes one whole
+//          the fp16 (scale, zero) table [N, K / group, 2]; w = scale *
+//          (code - zero), applied while B is staged. One thread decodes one whole
 //          32-k block of one column per step. KQT 1 stages B transposed
 //          ([TN][KC + 8], transpose_right) so a thread's 32 values are
 //          contiguous; KQT 0 stages [KC][TN] like the other modes.
@@ -207,7 +207,7 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
                 const uint q = ((wv[i >> 4] >> (8 * (i & 3) + 2 * ((i >> 2) & 3))) & 3u) |
                                (((wh >> (8 * (i & 3) + (i >> 2))) & 1u) << 2);
 #endif
-                KQ_DST(i) = AT(fma(float(q), sv.x, sv.y));
+                KQ_DST(i) = AT(sv.x * (float(q) - sv.y));
             }
 #undef KQ_DST
         }
