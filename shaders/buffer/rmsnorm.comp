@@ -78,7 +78,7 @@ layout(push_constant) uniform PC_RMSN {
 #define uSum uRMSN.uSum
 #endif
 
-shared float s_sumsq[256];
+shared float s_sumsq_rows8[256];
 
 #ifdef FP16
 // half2 load/store helpers (packed in uint words). Both 16-bit float formats
@@ -121,10 +121,24 @@ uint in_word(int i) {
 #endif
 }
 
+// Short rows (inner_size <= RMSN_SHORT, e.g. a 64/128-wide q/k head norm):
+// one workgroup per row would leave most of its 256 lanes idle, so each
+// 32-lane group owns a row (8 rows per workgroup) and reduces in its own
+// 32-entry slice of s_sumsq_rows8. ops/RMSNorm.hpp dispatches outer/8 groups for
+// them; the rule is derived from inner_size on both sides.
+#define RMSN_SHORT 256
+#define RMSN_LANES 32u
+
 void main() {
-    uint wg = gl_WorkGroupID.x;          // slice index
+    const bool short_rows = uRMSN.inner_size <= RMSN_SHORT;  // uniform
     uint lid = gl_LocalInvocationID.x;
-    if (wg >= uint(uRMSN.outer_size)) return;
+    uint wg = short_rows ? gl_WorkGroupID.x * (gl_WorkGroupSize.x / RMSN_LANES) +
+                               lid / RMSN_LANES
+                         : gl_WorkGroupID.x;   // slice index
+    const bool row_live = wg < uint(uRMSN.outer_size);
+    if (!short_rows && !row_live) return;
+    const uint stride = short_rows ? RMSN_LANES : gl_WorkGroupSize.x;
+    if (short_rows) lid &= (RMSN_LANES - 1u);  // lane within the row group
 
     int base = int(wg) * uRMSN.inner_size;
 
@@ -135,9 +149,9 @@ void main() {
     // is head_dim (always even for these models), so each slice starts on a
     // word boundary at base/2 and there's no padding tail to worry about; the
     // odd-inner_size masking below is a defensive no-op for even sizes.
-    int nwords = (uRMSN.inner_size + 1) / 2;
+    int nwords = row_live ? (uRMSN.inner_size + 1) / 2 : 0;
     int slice_end = int(wg) * uRMSN.inner_size + uRMSN.inner_size;
-    for (int w = int(lid); w < nwords; w += int(gl_WorkGroupSize.x)) {
+    for (int w = int(lid); w < nwords; w += int(stride)) {
         uint word = in_word(base/2 + w);
         if (uRMSN.residual != 0) uSum.data[base/2 + w] = word;
         float a = unpack_lo(word);
@@ -150,32 +164,48 @@ void main() {
         }
     }
 #else
-    for (int i = int(lid); i < uRMSN.inner_size; i += int(gl_WorkGroupSize.x)) {
+    for (int i = int(lid); row_live && i < uRMSN.inner_size; i += int(stride)) {
         uint word = in_word(base + i);
         if (uRMSN.residual != 0) uSum.data[base + i] = word;
         float x = uintBitsToFloat(word);
         lsq += x * x;
     }
 #endif
-#ifdef SUBGROUP
-    VKOP_WG_REDUCE_SUM(s_sumsq, lsq);
-#else
-    s_sumsq[lid] = lsq;
-    barrier();
-
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (lid < s) {
-            s_sumsq[lid] += s_sumsq[lid + s];
-        }
+    float total_sq;
+    if (short_rows) {
+        // 32-wide tree inside this row group's slice (every lane of the
+        // workgroup reaches each barrier).
+        const uint g0 = gl_LocalInvocationID.x & ~(RMSN_LANES - 1u);
+        s_sumsq_rows8[g0 + lid] = lsq;
         barrier();
-    }
+        for (uint s = RMSN_LANES / 2u; s > 0; s >>= 1) {
+            if (lid < s) s_sumsq_rows8[g0 + lid] += s_sumsq_rows8[g0 + lid + s];
+            barrier();
+        }
+        total_sq = s_sumsq_rows8[g0];
+        if (!row_live) return;
+    } else {
+#ifdef SUBGROUP
+        VKOP_WG_REDUCE_SUM(s_sumsq_rows8, lsq);
+#else
+        s_sumsq_rows8[lid] = lsq;
+        barrier();
+
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (lid < s) {
+                s_sumsq_rows8[lid] += s_sumsq_rows8[lid + s];
+            }
+            barrier();
+        }
 #endif // SUBGROUP
-    float rms = s_sumsq[0] / float(uRMSN.inner_size);
+        total_sq = s_sumsq_rows8[0];
+    }
+    float rms = total_sq / float(uRMSN.inner_size);
     float inv_rms = inversesqrt(rms + uRMSN.eps);
 
     // ---- pass 2: out = x * inv_rms * weight ----
 #ifdef FP16
-    for (int w = int(lid); w < nwords; w += int(gl_WorkGroupSize.x)) {
+    for (int w = int(lid); w < nwords; w += int(stride)) {
         uint xword = in_word(base/2 + w);
         float xa = unpack_lo(xword);
         float xb = unpack_hi(xword);
@@ -192,7 +222,7 @@ void main() {
         uOutput.data[base/2 + w] = pack2(oa, ob);
     }
 #else
-    for (int i = int(lid); i < uRMSN.inner_size; i += int(gl_WorkGroupSize.x)) {
+    for (int i = int(lid); i < uRMSN.inner_size; i += int(stride)) {
         float x = uintBitsToFloat(in_word(base + i));
         float wt = uintBitsToFloat(uWeight.data[i]);
         uOutput.data[base + i] = floatBitsToUint(x * inv_rms * wt);

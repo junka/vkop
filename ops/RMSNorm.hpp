@@ -5,6 +5,7 @@
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
 #include <memory>
+#include <string_view>
 
 namespace vkop {
 namespace ops {
@@ -200,7 +201,21 @@ class RMSNormBuffer : public BufferFactory {
         pc.inner_size = inner_size;
         pc.outer_size = outer_size;
         pc.residual = residual_ ? 1 : 0;
-        // One workgroup per outer slice (the reduce is intra-slice shared mem).
+        // One workgroup per outer slice (the reduce is intra-slice shared mem),
+        // or for short slices (inner_size <= 256, rmsnorm.comp RMSN_SHORT)
+        // eight slices per workgroup, 32 lanes each.
+        // Only when the model's embedded module has that path (its shared
+        // array is named s_sumsq_rows8): an older module does one slice per
+        // workgroup and would leave 7 of every 8 rows unwritten.
+        if (short_rows_spv_ != spv_) {
+            short_rows_spv_ = spv_;
+            const std::string_view hay(reinterpret_cast<const char *>(spv_),
+                                       spv_ ? spv_len_ : 0);
+            short_rows_ok_ = hay.find("s_sumsq_rows8") != std::string_view::npos;
+        }
+        const int groups = (short_rows_ok_ && inner_size <= 256)
+                               ? (outer_size + 7) / 8
+                               : outer_size;
         if (bda_ready() && out_buf && in_buf && weight_buf && res_buf &&
             sum_buf && out_buf->hasDeviceAddress() &&
             in_buf->hasDeviceAddress() && weight_buf->hasDeviceAddress() &&
@@ -220,14 +235,16 @@ class RMSNormBuffer : public BufferFactory {
                 bpc.weight_addr = weight_addr;
                 bpc.res_addr = res_addr;
                 bpc.sum_addr = sum_addr;
-                submit_bda(&bpc, sizeof(bpc), outer_size, 1, 1);
+                submit_bda(&bpc, sizeof(bpc), groups, 1, 1);
                 return;
             }
         }
-        submit(&pc, outer_size, 1, 1);
+        submit(&pc, groups, 1, 1);
     }
 
     int fp16_;
+    const uint8_t *short_rows_spv_ = nullptr;
+    bool short_rows_ok_ = false;
     float eps_ = 1e-6f;
     long axis_ = -1;
     bool residual_ = false;
