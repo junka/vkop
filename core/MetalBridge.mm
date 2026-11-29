@@ -172,7 +172,9 @@ using namespace mpp::tensor_ops;
 #define PST (BC + 8)
 #define TH 8.0f
 using TT = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
-struct AP { int S; float scale; int head0; int pad; };
+// hs: elements between heads; rs: elements between rows of one head
+// (dense [H,S,D]: hs = S*D, rs = D; seq-major [S,H,D]: hs = D, rs = H*D).
+struct AP { int S; float scale; int head0; int rs; long hs; };
 
 kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
                  device bfloat *v [[buffer(2)]], device bfloat *y [[buffer(3)]],
@@ -185,10 +187,11 @@ kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
     threadgroup int sF[2];  // some row's max moved this step (ping-pong)
     const int S = p.S;
     const int row0 = int(tg.x) * BQ;
-    const size_t hb = size_t(p.head0 + int(tg.y)) * size_t(S) * D;
-    TT Q(q + hb, dextents<int32_t, 2>(D, S));
-    TT K(k + hb, dextents<int32_t, 2>(D, S));
-    TT V(v + hb, dextents<int32_t, 2>(D, S));
+    const size_t hb = size_t(p.head0 + int(tg.y)) * size_t(p.hs);
+    const array<int32_t, 2> st{1, p.rs};
+    TT Q(q + hb, dextents<int32_t, 2>(D, S), st);
+    TT K(k + hb, dextents<int32_t, 2>(D, S), st);
+    TT V(v + hb, dextents<int32_t, 2>(D, S), st);
     auto tS = tensor<threadgroup float, extents<int32_t, BC, BQ>, tensor_inline>(
         sS, extents<int32_t, BC, BQ>(), array<int32_t, 2>{1, SST});
     auto tP = tensor<threadgroup bfloat, extents<int32_t, BC, BQ>, tensor_inline>(
@@ -251,7 +254,7 @@ kernel void attn(device bfloat *q [[buffer(0)]], device bfloat *k [[buffer(1)]],
         if (!oT.is_valid_element(i)) continue;
         auto ix = oT.get_multidimensional_index(i);
         const int rr = row0 + ix[1];
-        if (rr < S) y[hb + size_t(rr) * D + ix[0]] = bfloat(oT[i] * sL[ix[1]]);
+        if (rr < S) y[hb + size_t(rr) * p.rs + ix[0]] = bfloat(oT[i] * sL[ix[1]]);
     }
 }
 )";
@@ -476,7 +479,14 @@ void attention(VulkanDevice *vdev, const AttnBF16 &a, VkSemaphore after_sem,
             [e setBuffer:mk offset:ko atIndex:1];
             [e setBuffer:mv offset:vo atIndex:2];
             [e setBuffer:my offset:yo atIndex:3];
-            struct { int S; float scale; int head0; int pad; } p{a.S, a.scale, h0, 0};
+            struct {
+                int S;
+                float scale;
+                int head0;
+                int rs;
+                long hs;
+            } p{a.S, a.scale, h0, a.seq_major ? a.heads * a.D : a.D,
+                a.seq_major ? long(a.D) : long(a.S) * a.D};
             [e setBytes:&p length:sizeof p atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake((a.S + kBQ - 1) / kBQ, nh, 1)
                 threadsPerThreadgroup:MTLSizeMake(32 * kANSG, 1, 1)];

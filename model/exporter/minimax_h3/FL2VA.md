@@ -961,6 +961,23 @@ deleted on 2026-11-28. The exporters rebuild any of them.
     broadcast and the RotaryEmbedding one reads the wrong layout.
   - Left over per tile (per-op ratios): MatMul 64 %, attention 19 %, small
     ops ~17 %.
+- Layout folds (2026-11-29, after the VAE work). The rank-3 attention
+  head-reorder (`[S,H,D]` → Transpose `[1,0,2]` + Unsqueeze for q/k/v,
+  Squeeze + Transpose back after) now folds into `seq_major=1`, and the Metal
+  4 attention takes it: rows H·D apart, heads D apart. That removes 4
+  Transposes per layer in the DiT and the VAE, with bit-identical outputs.
+  `fuse_split_rope` also matches the DiT's RoPE (R = 48, rotary 96 of 128).
+  - 1-layer 1080p DiT, graph mode, rotating the order across 4 rounds: the
+    plain graph, + RoPE fold, and + seq_major run within ±2 % of each other,
+    in no consistent order. Thermal throttling moves each round ~+300 ms
+    (2.9 → 3.8 s). Small ops are not where the DiT's time goes (per-op:
+    attention 55 %, MatMul 40 %, the rest ~5 %), and graph mode overlaps
+    most of them. The folds still save passes over the activations
+    (12 Transposes, 12 RoPE Slices, 8 FEs, 6 Concats per block at
+    34919 × 7168).
+  - The production DiTs (turbo4v2 etc.) keep their graphs: re-exporting
+    needs a 37 GB `dit.weights.bin` intermediate, which does not fit on disk
+    now. The runtime-side gains (Metal 4 int8/D=64) need no reconversion.
 - VAE (before Metal 4). A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
   mode on a cool GPU. Inside the 1080p run it averaged 2.33 s, and 1.92 s at
   768p: the GPU is hot after the DiT. (`VKOP_GRAPH_SEGMENT=8` /

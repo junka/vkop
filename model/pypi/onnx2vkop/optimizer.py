@@ -5165,10 +5165,23 @@ class FusionOptimizer:
                 if len(cs) != 1:
                     continue
                 otr = cs[0][0]
+                # Rank-3 form: Squeeze(0) -> Transpose([1,0,2]) back to
+                # [S,H,D] (MiniMax-H3 DiT/VAE); Y is then written rank-3.
+                osq = None
+                if (otr.op_type == "Squeeze" and len(otr.outputs) == 1
+                        and FusionOptimizer._axes_as_list(dag_model, otr)
+                        == [0]):
+                    sq_cs = consumers.get(otr.outputs[0]["name"], [])
+                    if len(sq_cs) != 1:
+                        continue
+                    osq, otr = otr, sq_cs[0][0]
+                    want_perm = [1, 0, 2]
+                else:
+                    want_perm = [0, 2, 1, 3]
                 if otr.op_type != "Transpose" or len(otr.outputs) != 1:
                     continue
                 operm = otr.attributes.get("perm")
-                if not isinstance(operm, list) or [int(p) for p in operm] != [0, 2, 1, 3]:
+                if not isinstance(operm, list) or [int(p) for p in operm] != want_perm:
                     continue
                 matches.append({
                     "attention": node,
@@ -5177,7 +5190,7 @@ class FusionOptimizer:
                     "out_tensor": otr.outputs[0],
                     "nodes_to_delete": [c["unsqueeze"] for c in chains]
                     + [c["transpose"] for c in chains]
-                    + [otr],
+                    + [otr] + ([osq] if osq is not None else []),
                 })
         return matches
 

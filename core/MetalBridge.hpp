@@ -44,11 +44,13 @@ struct GemmW4 {
 };
 
 // Y = softmax(Q·Kᵀ * scale)·V per head, no mask, not causal: bf16 Q/K/V/Y
-// [heads, S, D] contiguous (a [B,H,S,D] tensor is B*H heads), D = 64 or 128.
+// [heads, S, D] contiguous (a [B,H,S,D] tensor is B*H heads), or with
+// seq_major the [S, heads, D] layout (batch 1), D = 64 or 128.
 struct AttnBF16 {
     std::shared_ptr<VulkanBuffer> q, k, v, y;
     int heads = 0, S = 0, D = 0;
     float scale = 1.0f;
+    bool seq_major = false;
 };
 
 #ifdef __APPLE__

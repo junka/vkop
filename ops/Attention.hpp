@@ -1203,8 +1203,11 @@ class AttentionBuffer : public BufferFactory {
             const char *e = std::getenv("VKOP_METAL4_ATTN_MIN_ROWS");
             return e ? std::atoi(e) : 256;
         }();
-        if (!VulkanCommandBuffer::foreign_queue_hook || fp16_ != 2 || rank3 ||
-            seq_major || has_cache || has_mask || causal_ != 0 ||
+        // seq_major (rank-3 [S,H,D] or [1,S,H,D]): the kernel reads rows at a
+        // pitch of H*D and heads D apart -- batch 1 only.
+        if (!VulkanCommandBuffer::foreign_queue_hook || fp16_ != 2 ||
+            (rank3 && !seq_major) || (seq_major && batch != 1) ||
+            has_cache || has_mask || causal_ != 0 ||
             v_comp_count != 0 || kv_heads != heads || kv_len != seq ||
             seq < min_rows ||
             outputs[0]->elem_kind() != core::ElemKind::kBFloat16 ||
@@ -1212,7 +1215,8 @@ class AttentionBuffer : public BufferFactory {
             !metal4::attention_supported(m_dev_.get())) {
             return false;
         }
-        // objs_[0..3] = Y, Q, K, V (bound above), each a dense [B,H,S,D].
+        // objs_[0..3] = Y, Q, K, V (bound above), each a dense [B,H,S,D]
+        // (or [S,H,D] under seq_major).
         metal4::AttnBF16 a;
         a.y = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
         a.q = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
@@ -1223,6 +1227,7 @@ class AttentionBuffer : public BufferFactory {
         a.S = seq;
         a.D = head_dim;
         a.scale = scale_;
+        a.seq_major = seq_major;
         VulkanDevice *dev = m_dev_.get();
         VulkanCommandBuffer::foreign_queue_hook(
             [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
