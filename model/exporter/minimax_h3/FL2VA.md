@@ -869,6 +869,16 @@ deleted on 2026-11-28. The exporters rebuild any of them.
   in 3.77 s, about 9.3 TFLOP/s. The bf16 range scaling costs ≤ 1.5–4 %, and
   most of the rest of the gap to fp16 (3.22 s) is the bf16→fp16 staging
   conversion. Larger flash tiles do not fit the 32 KB threadgroup memory.
+- 1080p time per block: 451.7 s/step is 9.0 s per block, but one block
+  exported at the 1080p geometry (`~/models/tools/prof1080.sh`) runs in
+  6.7 s in graph mode. The chunking and submit settings make no difference:
+  default, `SEGMENT=8 MAX_INFLIGHT=2` (the driver's 1080p setting) and
+  `VKOP_ATTN_CHUNK_MS=1000` all land at 6.66–6.87 s. The gap is thermal:
+  60 back-to-back runs (`VKOP_BENCH_ITER_LOG=1`) hold 6.7 s for ~70 s, climb
+  from there, and settle at ~8.3 s (+24 %) after ~4 min. The full step adds the
+  refiner and head on top of 50 blocks, after a GPU that is already hot. The
+  only software lever is doing less work. Compare A/B runs only when they are
+  short or interleaved.
 - VAE. A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
   mode on a cool GPU. Inside the 1080p run it averaged 2.33 s, and 1.92 s at
   768p: the GPU is hot after the DiT. (`VKOP_GRAPH_SEGMENT=8` /

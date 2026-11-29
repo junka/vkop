@@ -935,6 +935,10 @@ int main(int argc, char **argv) {
             rt->Run();
             auto t1 = std::chrono::steady_clock::now();
             samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            // VKOP_BENCH_ITER_LOG=1: one line per iteration, to see drift
+            // (thermal throttling) over a long run.
+            if (std::getenv("VKOP_BENCH_ITER_LOG") != nullptr)
+                std::printf("  iter %d  %.3f ms\n", i, samples.back());
         }
     } catch (const std::exception &e) {
         backend_mismatch("Run", e);
