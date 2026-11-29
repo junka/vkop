@@ -53,10 +53,53 @@ layout(push_constant) uniform parameter {
     int sorted;
     int init;
     int fp16;
+    // 1: the input is a router's logits and the values written are their
+    // softmax probabilities, exp(v - max) / sum(exp(row - max)). Softmax is
+    // monotonic, so the indices are the logits' own top-k. Single pass only
+    // (the whole row is in sharedData); ops/Topk.hpp enforces it.
+    int softmax;
 } uParam;
 
 shared FLOAT sharedData[512];
 shared uint sharedIndices[512];
+shared float sRed[256];
+
+// Row max and sum(exp(v - max)) over sharedData[0, count), `per` elements per
+// invocation. Call in uniform control flow BEFORE the sort reorders the row.
+vec2 row_softmax_stats(int count, int per) {
+    int lid = int(gl_LocalInvocationID.x);
+    float m = -3.4e38;
+    for (int e = 0; e < per; ++e) {
+        int i = lid * per + e;
+        if (i < count) m = max(m, float(sharedData[i]));
+    }
+    sRed[lid] = m;
+    barrier();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (lid < st) sRed[lid] = max(sRed[lid], sRed[lid + st]);
+        barrier();
+    }
+    float mx = sRed[0];
+    barrier();
+    float sm = 0.0;
+    for (int e = 0; e < per; ++e) {
+        int i = lid * per + e;
+        if (i < count) sm += exp(float(sharedData[i]) - mx);
+    }
+    sRed[lid] = sm;
+    barrier();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (lid < st) sRed[lid] += sRed[lid + st];
+        barrier();
+    }
+    float total = sRed[0];
+    barrier();
+    return vec2(mx, total);
+}
+
+float prob_of(FLOAT v, vec2 st) {
+    return exp(float(v) - st.x) / st.y;
+}
 
 #define SWAP_FLOAT(a, b)  { FLOAT _t = (a); (a) = (b); (b) = _t;}
 #define SWAP_UINT(a, b)  { uint _t = (a); (a) = (b); (b) = _t; }
@@ -153,11 +196,15 @@ void topk32() {
         }
         barrier();
 
+        vec2 st = vec2(0.0, 1.0);
+        if (uParam.softmax != 0) st = row_softmax_stats(localCount, 1);
         bitonicSort32(localCount);
 
         if (lid < uParam.k && lid < localCount) {
             uint outOffset = group_id * uParam.k;
-            uValue.data[outOffset + lid] = floatBitsToUint(sharedData[lid]);
+            float v = float(sharedData[lid]);
+            if (uParam.softmax != 0) v = prob_of(sharedData[lid], st);
+            uValue.data[outOffset + lid] = floatBitsToUint(v);
             uIndice.data[outOffset + lid] = sharedIndices[lid];
         }
     } else if (uParam.axis == 1) {
@@ -181,12 +228,16 @@ void topk32() {
         }
         barrier();
 
+        vec2 st = vec2(0.0, 1.0);
+        if (uParam.softmax != 0) st = row_softmax_stats(localCount, 1);
         bitonicSort32(localCount);
 
         uint num_wgx = (cols + 255)/256;
         if (lid < uParam.k && lid < localCount) {
             uint outOffset = (y * num_wgx + group_id) * uParam.k;
-            uValue.data[outOffset + lid] = floatBitsToUint(sharedData[lid]);
+            float v = float(sharedData[lid]);
+            if (uParam.softmax != 0) v = prob_of(sharedData[lid], st);
+            uValue.data[outOffset + lid] = floatBitsToUint(v);
             uIndice.data[outOffset + lid] = sharedIndices[lid];
         }
     }
@@ -253,6 +304,8 @@ void topk16()
 
     barrier();
 
+    vec2 st = vec2(0.0, 1.0);
+    if (uParam.softmax != 0) st = row_softmax_stats(local_count, 2);
     bitonicSort16(local_count);
 
     // --- Write back ---
@@ -266,8 +319,12 @@ void topk16()
     int idx1 = idx0 + 1;
 
     if (idx0 < uParam.k || idx1 < uParam.k) {
-        FLOAT v0 = (idx0 < local_count && idx0 < uParam.k) ? sharedData[idx0] : FLOAT(0.0);
-        FLOAT v1 = (idx1 < local_count && idx1 < uParam.k) ? sharedData[idx1] : FLOAT(0.0);
+        float v0 = (idx0 < local_count && idx0 < uParam.k) ?
+            (uParam.softmax != 0 ? prob_of(sharedData[idx0], st)
+                                 : float(sharedData[idx0])) : 0.0;
+        float v1 = (idx1 < local_count && idx1 < uParam.k) ?
+            (uParam.softmax != 0 ? prob_of(sharedData[idx1], st)
+                                 : float(sharedData[idx1])) : 0.0;
         uValue.data[out_base / 2u + pair_id] = packHalf2x16(vec2(v0, v1));
 
         if (idx0 < uParam.k && idx0 < local_count) {

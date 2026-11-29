@@ -49,12 +49,17 @@ public:
     int axis = -1;
     std::unordered_map<std::string, std::string> attrs;
 
-    TopkTest(const std::vector<int> &shape, const int k, const int axis):TestCase<T>("TopK"),t (shape), k(k), axis(axis) {
+    bool softmax = false;
+
+    TopkTest(const std::vector<int> &shape, const int k, const int axis,
+             bool softmax = false)
+        : TestCase<T>("TopK"), t(shape), k(k), axis(axis), softmax(softmax) {
         attrs = {
             {"k", std::to_string(k)},
             {"axis", std::to_string(axis)},
             {"largest", "1"},
-            {"sorted", "1"}
+            {"sorted", "1"},
+            {"softmax", softmax ? "1" : "0"}
         };
         initTestdata();
     }
@@ -73,6 +78,12 @@ private:
         auto torch_input = torch::randn(ishape, this->getTorchConf());
         auto torch_topk = torch::topk(torch_input, k, axis, true, true);
         auto [value, indices64] = torch_topk;
+        if (softmax) {
+            // softmax=1: the same experts, valued by softmax over the row
+            // (computed in fp32 from the stored input, rounded once to T).
+            auto probs = torch::softmax(torch_input.to(torch::kFloat32), axis);
+            value = probs.gather(axis, indices64).to(torch_input.scalar_type());
+        }
         auto indices32 = indices64.to(torch::kInt);
 
         printf("\n===input =======\n");
@@ -87,6 +98,27 @@ private:
         this->fillTensorFromTorch(indexs, indices32);
     }
 };
+}
+
+// softmax=1 (converter fuse_softmax_topk): an MoE router's Softmax -> TopK
+// over the logits; experts as torch.topk(logits), values softmax(logits).
+TEST(TopkTest, TopkSoftmaxRouter) {
+    const std::vector<std::tuple<std::vector<int>, int>> cases = {
+        {{1, 60}, 4}, {{7, 60}, 4}, {{3, 128}, 8}, {{2, 256}, 8}};
+    for (const auto &[t, k] : cases) {
+        TopkTest<float> a(t, k, -1, true);
+        EXPECT_TRUE(a.run_test({a.input}, {a.output, a.indexs},
+                               [&a](std::unique_ptr<vkop::ops::Operator> &op) {
+                                   dynamic_cast<Topk *>(op.get())
+                                       ->setAttribute(a.attrs);
+                               }));
+        TopkTest<uint16_t> b(t, k, -1, true);
+        EXPECT_TRUE(b.run_test({b.input}, {b.output, b.indexs},
+                               [&b](std::unique_ptr<vkop::ops::Operator> &op) {
+                                   dynamic_cast<Topk *>(op.get())
+                                       ->setAttribute(b.attrs);
+                               }));
+    }
 }
 
 TEST(TopkTest, TopkComprehensiveTest) {

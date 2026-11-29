@@ -20,6 +20,10 @@ struct alignas(16) GpuTopkParam {
     int sorted;
     int init;
     int fp16;
+    // 1 = write softmax(row) at the top-k positions instead of the raw
+    // values (an MoE router's Softmax -> TopK, fused by the converter's
+    // fuse_softmax_topk). Single pass only; see execute().
+    int softmax;
 };
 } // namespace topk
 
@@ -42,6 +46,7 @@ class Topk : public Operator {
         para_.largest = 1;
         para_.sorted = 1;
         para_.fp16 = fp16_;
+        para_.softmax = 0;
 
         if (fp16_ == 1) {
             tempvalue1_ = std::make_shared<core::Tensor<uint16_t>>();
@@ -81,6 +86,9 @@ class Topk : public Operator {
             para_.axis = std::stol(attributes.at("axis"));
         }
         attr_axis_ = para_.axis;
+        if (attributes.find("softmax") != attributes.end()) {
+            para_.softmax = std::stol(attributes.at("softmax")) != 0 ? 1 : 0;
+        }
     }
 
   private:
@@ -219,6 +227,18 @@ class Topk : public Operator {
 
         int data_size = inshape[axis];
         int round = compute_passes(data_size, para_.k);
+        // softmax=1 normalizes over the row the kernel holds in shared
+        // memory, so the whole row must be one workgroup's: a later pass
+        // would see only the survivors of the first and divide by their sum.
+        // `largest` too -- the probabilities of the SMALLEST logits are not
+        // what a router's Softmax -> TopK selects.
+        if (para_.softmax != 0 && (round != 1 || para_.largest == 0 ||
+                                   axis != rank - 1)) {
+            throw std::runtime_error(
+                "TopK softmax=1 needs largest=1 over the last axis of at "
+                "most 256 values (got " + std::to_string(data_size) +
+                " values, largest=" + std::to_string(para_.largest) + ")");
+        }
         for (int i = 0; i < rank; i++) {
             para_.inShape[i] = inshape[i];
         }

@@ -1394,6 +1394,14 @@ class FusionOptimizer:
         )
         optimizer.register_pass(
             PatternBasedFusionPass(
+                "fuse_softmax_topk",
+                FusionOptimizer.match_softmax_topk,
+                FusionOptimizer.fold_softmax_topk,
+                priority=96,
+            )
+        )
+        optimizer.register_pass(
+            PatternBasedFusionPass(
                 "fold_fp32_softmax_island",
                 FusionOptimizer.match_fp32_softmax_island,
                 FusionOptimizer.fold_fp32_softmax_island,
@@ -5683,6 +5691,68 @@ class FusionOptimizer:
             if n and n.name in dag_model.nodes:
                 del dag_model.nodes[n.name]
         dag_model.nodes[fused.name] = fused
+        return True
+
+    # ---- Router Softmax into TopK ----
+    # An MoE router's `p = Softmax(logits); v, i = TopK(p, k)`: Softmax is
+    # monotonic, so TopK over the logits picks the same experts, and the
+    # TopK kernel (softmax=1, ops/Topk.hpp) turns the k chosen logits into
+    # their probabilities from the row max and exp-sum it already holds in
+    # shared memory. One dispatch and graph level per layer.
+    _SOFTMAX_TOPK_MAX = 256   # one TopK workgroup holds the whole row
+
+    @staticmethod
+    def match_softmax_topk(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        matches = []
+        for tk in list(dag_model.nodes.values()):
+            if tk.op_type != "TopK" or tk.attributes.get("softmax"):
+                continue
+            sm = producer.get(tk.inputs[0]["name"])
+            if sm is None or sm.op_type != "Softmax" or len(sm.outputs) != 1:
+                continue
+            cons = consumers.get(sm.outputs[0]["name"], [])
+            if len(cons) != 1 or cons[0][0].name != tk.name:
+                continue
+            if int(tk.attributes.get("largest", 1)) != 1:
+                continue
+            shape = sm.inputs[0].get("shape")
+            if not shape:
+                continue
+            rank = len(shape)
+            sm_axis = int(sm.attributes.get("axis", -1))
+            tk_axis = int(tk.attributes.get("axis", -1))
+            if (sm_axis % rank) != rank - 1 or (tk_axis % rank) != rank - 1:
+                continue
+            n = shape[-1]
+            if not isinstance(n, int) or not 0 < n <= \
+                    FusionOptimizer._SOFTMAX_TOPK_MAX:
+                continue
+            matches.append({"softmax": sm, "topk": tk})
+        if matches:
+            print(f"[fuse_softmax_topk] {len(matches)} Softmax -> TopK "
+                  f"router(s)")
+        return matches
+
+    @staticmethod
+    def fold_softmax_topk(dag_model, match) -> bool:
+        sm, tk = match["softmax"], match["topk"]
+        if sm.name not in dag_model.nodes or tk.name not in dag_model.nodes:
+            return False
+        logits = dict(sm.inputs[0])
+        if logits.get("dtype") is not None and tk.outputs[0].get("dtype") \
+                is not None and logits["dtype"] != tk.outputs[0]["dtype"]:
+            return False    # the kernel writes values in the input's dtype
+        fused = Node(
+            op_type="TopK",
+            name=tk.name,
+            attributes={**tk.attributes, "softmax": 1},
+            inputs=[logits] + [dict(t) for t in tk.inputs[1:]],
+            outputs=tk.outputs,
+        )
+        del dag_model.nodes[sm.name]
+        dag_model.nodes[tk.name] = fused
         return True
 
     # ---- Residual add into RMSNorm ----
