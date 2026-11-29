@@ -262,3 +262,24 @@ def test_fused_expert_checkpoint_refused(tmp_path):
     config = transformers.AutoConfig.from_pretrained(ckpt)
     with pytest.raises(hf_import.HFImportError, match="per-expert"):
         qwen2_moe.build(config, torch.float32, index)
+
+
+def test_residual_add_follows_the_moe_sum_directly(tmp_path):
+    """MoeDown -> Add(+shared) -> Add(+residual), no Reshape between the two
+    Adds: the converter's elementwise-chain fusion only grows through
+    single-consumer elementwise ops, so a Reshape there left the residual
+    add as its own dispatch in every layer."""
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    _path, m = _export(ckpt)
+    nodes = list(m.graph.node)
+    readers = {}
+    for n in nodes:
+        for i in n.input:
+            readers.setdefault(i, []).append(n)
+    down = [n for n in nodes if n.op_type == "MoeDown"]
+    assert len(down) == 2
+    for dn in down:
+        (moe_sum,) = readers[dn.output[0]]
+        assert moe_sum.op_type == "Add"
+        (res_add,) = readers[moe_sum.output[0]]
+        assert res_add.op_type == "Add"

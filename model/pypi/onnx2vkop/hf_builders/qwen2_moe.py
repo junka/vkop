@@ -84,7 +84,15 @@ class SparseMoeOnnx(nn.Module):
         self.shared_expert = old.shared_expert
         self.shared_expert_gate = old.shared_expert_gate
 
-    def forward(self, x):
+    def forward(self, x, residual=None):
+        """MoE(x), plus `residual` when given.
+
+        The residual is added in the flat [T,H] form, BEFORE the reshape back
+        to [B,S,H]: the trace then reads Add(MoeDown, sh*sg) -> Add(residual)
+        with nothing in between, which the converter fuses into one
+        FusedElemwise. With HF's `residual + mlp(h)` a Reshape sat between
+        the two Adds and the residual add was its own dispatch per layer.
+        """
         B, S, _ = x.shape
         flat = x.reshape(-1, self.hidden)
         if self.gate.num_experts != self.num_experts or \
@@ -110,7 +118,10 @@ class SparseMoeOnnx(nn.Module):
         se = self.shared_expert
         sh = se.down_proj(F.silu(se.gate_proj(flat)) * se.up_proj(flat))
         sg = torch.sigmoid(self.shared_expert_gate(flat))
-        return (out + sh * sg).reshape(B, S, self.hidden)
+        y = out + sh * sg
+        if residual is not None:
+            y = residual.reshape(-1, self.hidden) + y
+        return y.reshape(B, S, self.hidden)
 
 
 class Qwen2MoeLM(nn.Module):
@@ -159,7 +170,7 @@ class Qwen2MoeLM(nn.Module):
         hidden = residual + attn.o_proj(out)
         residual = hidden
         h = layer.post_attention_layernorm(hidden)
-        hidden = residual + layer.mlp(h)
+        hidden = layer.mlp(h, residual)
         return hidden, torch.stack([k_new, v_new], dim=1)
 
     def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
