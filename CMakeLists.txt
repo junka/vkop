@@ -1522,9 +1522,9 @@ if (ENABLE_LLM_CHAT)
 
     # Line-protocol inference server: the HTTP/Anthropic/SSE layer lives in
     # Python (llm/server), which spawns this binary and talks role/text pairs
-    # over two inherited fds. Shares arch inference, input helpers, GPU argmax
-    # and the zero-copy decode inputs with llm_chat (driver/llm_common.hpp);
-    # the ring KV is still llm_chat-only.
+    # over two inherited fds. llm_chat, llm_serve and llm_bench are front ends
+    # over one engine (driver/llm_engine.hpp): load, prefix reuse, chunked
+    # prefill, MTP speculative decoding, sampling, KV window and prefix cache.
     add_executable(llm_serve llm/exporter/driver/llm_serve.cpp)
     target_link_libraries(llm_serve PRIVATE vkop vload tokenizer)
     target_include_directories(llm_serve PRIVATE
@@ -1532,6 +1532,20 @@ if (ENABLE_LLM_CHAT)
     target_link_libraries(llm_serve PRIVATE Threads::Threads)
     if(NOT MSVC)
         target_link_libraries(llm_serve PRIVATE utf8proc)
+    endif()
+
+    # Measurement modes over the same engine (speculative-verify timing),
+    # kept out of the interactive driver.
+    add_executable(llm_bench llm/exporter/driver/llm_bench.cpp
+                   llm/exporter/driver/conversation.cc)
+    target_link_libraries(llm_bench PRIVATE vkop vload tokenizer Threads::Threads)
+    target_include_directories(llm_bench PRIVATE
+        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+    if(APPLE AND BREW_UTF8_PREFIX)
+        target_link_directories(llm_bench PRIVATE ${BREW_UTF8_PREFIX}/lib)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(llm_bench PRIVATE utf8proc)
     endif()
 
     # Visual encoder probe: runs visual.vkopbin standalone to verify the visual

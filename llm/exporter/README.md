@@ -382,12 +382,16 @@ printf '请先记住：我的名字叫小明，我喜欢打篮球。只需要回
 |---|---|
 | `VKOP_RAW_PROMPT=1` | 跳过 chat template **和多轮历史**，每行输入独立（对齐参考 `export/dump_llm_decode.py`，不走对话格式） |
 | `VKOP_MAX_CTX=<tokens>` | 多轮上下文的 token 预算，默认 `8192 - max_new`；超预算整对丢掉最旧的一问一答 |
-| `VKOP_CHATDBG=1` | 打印每轮 KV cache 反馈形状 + logits top5 |
+| `VKOP_CHATDBG=1` | 打印每轮 prompt 的 token ids（与 HF/ORT 逐 token 对齐用） |
 | `VKOP_NO_KV_REUSE=1` | 关掉跨轮 KV 前缀复用，每轮整段重新 prefill，用来 A/B 出「复用是否逐位相同」 |
+| `VKOP_MTP=0` | 带 MTP 头的图（`VKOP_MTP=1` 转换）默认在贪心解码时走投机解码，输出与普通 decode 逐 token 一致；设 0 关掉。`llm_chat` / `llm_serve` 同一个引擎（`driver/llm_engine.hpp`） |
+| `VKOP_MTP_DRAFTS=<n>` | 每轮草稿数上限（深度 2 的图默认 2） |
+| `VKOP_MTP_VOCAB=<ids>` | 子集草稿词表头（`VKOP_MTP_VOCAB` 转换）的 ids 文件；不设时找模型旁的 `<model>.mtp_vocab.txt` |
+| `VKOP_SPEC_REF=<ids>` / `VKOP_SPEC_OUT=<file>` | `llm_chat`：每轮把生成的 token 与参考 ids 比对（打印 IDENTICAL/DIVERGED）/ 写出本轮 token |
 | `VKOP_PREFILL_CHUNK=<n>` | 把分块 prefill 的块长压到 `n` 并强制分块（窗口 `W` 不变，所以一块行都不会丢）。同一条序列、同一个窗口、不同块边界必须得到同一个结果 —— 这是「窗口只由 W 决定」的直接检验；也用来给 lm_head 的 logits buffer 封顶 |
 | `VKOP_PROFILE=1` | 开启性能分析：每轮结束输出 prefill/decode 的 tokens/s、延迟百分位 (p50/p90/p99)、KV cache 利用率；会话结束时打印全局汇总统计 |
 | `VKOP_LOAD_MMAP=1` | 载入走旧的 mmap 路径。默认（不设）走**从文件 pread 直灌 staging buffer**：多 GB initializer 逐页 fault 实测 ~1.4 GB/s，大块 pread 快得多且省掉 host→host memcpy。三个模型的 vkopbin 上 warm cache 差距只有 ~10%，冷启动才明显；仅影响 `LoadModel`，数值路径逐 token 不变 |
-| `VKOP_DUMP_TENSORS='*'` | dump 所有命名中间张量（fp16 hex + fp32 dec；配合 `VKOP_DUMP_INT64=1` 看 int64） |
+| `VKOP_DUMP_TENSORS='*'` | `llm_driver` / `visual_probe`（`llm_chat` 已不带）：dump 所有命名中间张量（fp16 hex + fp32 dec；配合 `VKOP_DUMP_INT64=1` 看 int64） |
 | `VKOP_DUMP_OFF='name:offset'` | 只 dump 某张量 offset 起 16 个元素 |
 | `VKOP_DUMP_INT64=1` | dump int64 张量（默认跳过，因为体积大） |
 | `VKOP_DUMP_FP32=1` | dump fp32 张量（`typeid(float)` 的那些；默认跳过） |
