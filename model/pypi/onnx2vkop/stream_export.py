@@ -452,7 +452,11 @@ def _convert_tensor(entry: dict, target: str,
 
 
 def _read_all(entry: dict) -> bytes:
-    with open(entry["shard"], "rb") as f:
+    try:
+        from .gptq_source import open_source
+    except ImportError:  # flat-module layout
+        from gptq_source import open_source
+    with open_source(entry["shard"], "rb") as f:
         f.seek(entry["offset"])
         return f.read(entry["nbytes"])
 

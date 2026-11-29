@@ -1331,6 +1331,20 @@ class MultiRoundOptimizer:
 _LAST_ROW_END_MIN = 1 << 31
 
 
+# dag.py's private payload codes for the kq formats (not ONNX DataTypes).
+_KQ_PRIVATE_DTYPES = {1002: "kq2", 1003: "kq3", 1004: "kq4"}
+
+
+def _dtype_name(data_type):
+    """DataType.Name that also names vkop's private kq codes."""
+    if data_type in _KQ_PRIVATE_DTYPES:
+        return _KQ_PRIVATE_DTYPES[data_type]
+    try:
+        return onnx.TensorProto.DataType.Name(data_type)
+    except (KeyError, ValueError):
+        return f"elem_type {data_type}"
+
+
 class FusionOptimizer:
     """Class for fusing operators in the model."""
 
@@ -6693,8 +6707,11 @@ class FusionOptimizer:
         # the kernels read; int8 joins the 4-bit formats there. nvfp4 re-derives
         # its two scale levels from the [K, N] interleave, so it stays [K, N]
         # only.
-        allowed = ("int4", "nf4", "int8") if trans_b else \
-            ("int4", "nf4", "nvfp4")
+        # kq (K-major affine low-bit) is streamed only from [N, K] rows, so it
+        # joins the transB form: its [N, K/group, 2] tables interleave by row
+        # exactly like the payload.
+        allowed = ("int4", "nf4", "int8", "kq2", "kq3", "kq4") if trans_b \
+            else ("int4", "nf4", "nvfp4")
         for e, node in ((eg, gate), (eu, up)):
             if (e.get("quant") not in allowed
                     or bool(e.get("transposed")) != bool(trans_b)
@@ -6824,8 +6841,16 @@ class FusionOptimizer:
                 # interleave needs the two to line up row for row.
                 sg = inits[quant_pair[0]["scale"]]
                 su = inits[quant_pair[1]["scale"]]
+                if quant_pair[0]["quant"] in ("kq2", "kq3", "kq4"):
+                    # kq: fp16 [N, K/group, 2] (scale, min), one row per
+                    # output column.
+                    if list(sg.dims) != list(su.dims) or len(sg.dims) != 3 \
+                            or int(sg.dims[0]) != n_dim \
+                            or int(sg.dims[2]) != 2:
+                        continue
                 # int8: one scale per output column, [N].
-                if list(sg.dims) != list(su.dims) or int(sg.dims[-1]) != n_dim \
+                elif list(sg.dims) != list(su.dims) \
+                        or int(sg.dims[-1]) != n_dim \
                         or len(sg.dims) != (1 if quant_pair[0]["quant"] ==
                                             "int8" else 2):
                     continue
@@ -7264,6 +7289,29 @@ class FusionOptimizer:
                 quant_scale = {"name": scale_name,
                                "shape": [groups, 2 * n_dim]}
                 quant_global = {"name": global_name, "shape": [1]}
+            elif match.get("quant") and eg.get("quant") in (
+                    "kq2", "kq3", "kq4"):
+                # kq: the writer re-encodes the interleaved [2N, K] rows
+                # (InterleavedReader rows mode) against a table whose rows
+                # interleave the same way, four at a time -- every row keeps
+                # its own fp16 (scale, min), so the codes are the unfused
+                # weights' codes, moved.
+                scale_name = name + "_scale"
+                sg = numpy_helper.to_array(inits[eg["scale"]])
+                su = numpy_helper.to_array(inits[eu["scale"]])
+                ng = sg.shape[1]
+                sgu = np.concatenate(
+                    [sg.reshape(n_dim // 4, 4, ng, 2),
+                     su.reshape(n_dim // 4, 4, ng, 2)],
+                    axis=1).reshape(2 * n_dim, ng, 2)
+                del inits[eg["scale"]]
+                del inits[eu["scale"]]
+                inits[scale_name] = numpy_helper.from_array(
+                    np.ascontiguousarray(sgu, dtype=np.float16), scale_name)
+                entry["scale"] = scale_name
+                entry.pop("scale_values", None)
+                quant_scale = {"name": scale_name,
+                               "shape": list(sgu.shape)}
             elif match.get("quant"):
                 # The fused weight is encoded as ONE [K, 2N] 4-bit payload,
                 # exactly as the in-memory pass encodes the fp16 fold: the
@@ -10292,7 +10340,7 @@ class Quantizer:
                     want = "three fp16/bf16 weights"
                 if not ok:
                     out_name = node.outputs[0]["name"] if node.outputs else "?"
-                    got = [onnx.TensorProto.DataType.Name(k) if k is not None
+                    got = [_dtype_name(k) if k is not None
                            else "?" for k in kinds]
                     raise ValueError(
                         f"vkop: SwiGLU-fold MatMul '{out_name}' has weight "
@@ -10339,6 +10387,15 @@ class Quantizer:
                     (4 if payload.data_type == onnx.TensorProto.FLOAT4E2M1
                      else 3)):
                 continue
+            # kq [x, W_kq, scale_min fp16 [2N, K/group, 2]]: the streamed
+            # kq fold's output; matmul_lowbit.comp's store applies silu(g)*u.
+            if (payload is not None
+                    and payload.data_type in _KQ_PRIVATE_DTYPES
+                    and len(node.inputs) == 3):
+                s_init = dag_model.initializers.get(node.inputs[2]["name"])
+                if s_init is not None and \
+                        s_init.data_type == onnx.TensorProto.FLOAT16:
+                    continue
             # int8 [x, W, column_scale]: the streamed fold's output; the int8
             # WIDE GEMV stores it through ks_store_wide_w8's swiglu arm and
             # every other int8 route through the scratch+pack pass.
@@ -10347,7 +10404,7 @@ class Quantizer:
                     and len(node.inputs) == 3):
                 continue
             out_name = node.outputs[0]["name"] if node.outputs else "?"
-            got = (onnx.TensorProto.DataType.Name(payload.data_type)
+            got = (_dtype_name(payload.data_type)
                    if payload is not None else "?")
             if got == "FLOAT":
                 raise ValueError(
@@ -10866,7 +10923,8 @@ class Quantizer:
         """
         family = {"fp8e4m3": "fp8", "fp8e5m2": "fp8",
                   "int4": "4bit", "nf4": "4bit", "nvfp4": "4bit",
-                  "int8": "int8", "awq": "4bit"}.get(fmt)
+                  "int8": "int8", "awq": "4bit",
+                  "kq2": "kq", "kq3": "kq", "kq4": "kq"}.get(fmt)
         if family is None:
             return set()
         gate_fmt = "int4" if fmt == "awq" else fmt
@@ -10896,6 +10954,8 @@ class Quantizer:
                 if deferred[name].get("scale_global"):
                     out.add(deferred[name]["scale_global"])
                 continue
+            if family == "kq":
+                continue  # kq is streamed-only: an in-memory weight stays float
             try:
                 gate = Quantizer._match_weight_only(
                     name, init, consumers.get(name, []), gate_fmt, group_size)
@@ -11969,7 +12029,9 @@ class KnWeightLayout:
             # A streamed nvfp4 weight (FLOAT4E2M1 storage, same nibble layout
             # and [K, N]-only contract) needs it for the same reason.
             streamed_nf4 = entry is not None and (
-                (entry.get("quant") == "nf4"
+                (entry.get("quant") in ("kq2", "kq3", "kq4")
+                 and dtype in (1002, 1003, 1004))
+                or (entry.get("quant") == "nf4"
                  and dtype == onnx.TensorProto.UINT4)
                 or (entry.get("quant") == "nvfp4"
                     and dtype == onnx.TensorProto.FLOAT4E2M1))

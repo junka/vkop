@@ -145,7 +145,7 @@ ACTIVATION_DTYPES = ("fp16", "bf16", "fp32")
 # was the only domain for weight-only formats before the FP16 domain became
 # the default (2ebbbae). -q bf16 and -q fp16 never had one.
 _FP32_ACT_WEIGHT_FORMATS = ("fp32", "int8", "fp8e4m3", "fp8e5m2", "int4",
-                            "nf4", "nvfp4", "awq")
+                            "nf4", "nvfp4", "awq", "kq2", "kq3", "kq4")
 
 
 def resolve_precision(quant, act=None, legacy_half=None):
@@ -558,6 +558,7 @@ class ModelConverter:
                          keep_bf16: bool = False,
                          act: str = "fp16",
                          exclude=None,
+                         kq_float_weights: str = None,
                          expert_quant: str = "none") -> DAGBasedModel:
         """Parse and convert ONNX model to DAG format.
 
@@ -605,6 +606,11 @@ class ModelConverter:
         deferred_weights = weight_stream.prepare(
             model, base_dir, quant=quant, unify=unify, rgba=rgba,
             group_size=group_size, hold=held)
+        if kq_float_weights not in (None, "keep"):
+            if quant not in ("kq2", "kq3", "kq4"):
+                raise ValueError("--kq-float-weights needs -q kq2/kq3/kq4")
+            weight_stream.promote_float_to_kq(
+                model, deferred_weights, kq_float_weights, group_size)
 
         # A float32 weight left in its file under a byte format is quantized on
         # the way into the trailer, so its scale has to exist in the graph: this
@@ -1448,6 +1454,18 @@ class ModelConverter:
                 dag_model, getattr(args, "group_size", 64), args.quant,
                 exclude=excluded_weights,
             )
+        elif args.quant in ("kq2", "kq3", "kq4"):
+            # K-major affine low-bit: streamed only (weight_stream._write_kq
+            # encodes the [N, K] source rows on the way into the trailer). A
+            # weight that did not stream -- below the stream cap, held by an
+            # --exclude-* flag, a [K, N] source, a float tensor of a GPTQ
+            # import -- keeps its float payload; say how many did which.
+            deferred = getattr(dag_model, "deferred_weights", {}) or {}
+            n_kq = sum(1 for e in deferred.values()
+                       if e.get("quant") == args.quant)
+            print(f"[{args.quant}] {n_kq} weight(s) stream as K-major "
+                  f"{args.quant} (group {getattr(args, 'group_size', 64)}); "
+                  f"everything else keeps its float payload")
         elif args.quant in ("fp8e4m3", "fp8e5m2"):
             self.quantizer.quantize_to_fp8_weight_only(
                 dag_model, args.quant, exclude=excluded_weights

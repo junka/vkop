@@ -159,6 +159,13 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # Pack pass of the SwiGLU gate/up fold (swiglu=1) on routes without
         # the swiglu epilogue.
         "buffer_matmul_swiglu_pack",
+        # K-major affine low-bit weights (kq2/kq3/kq4,
+        # shaders/buffer/matmul_lowbit.comp): one module per code width, a
+        # single-row (decode) and a 4-row build each. MatMulBuffer picks by
+        # the weight's element kind and the row count.
+        "buffer_matmul_lowbit_kq2", "buffer_matmul_lowbit_kq2_r4",
+        "buffer_matmul_lowbit_kq3", "buffer_matmul_lowbit_kq3_r4",
+        "buffer_matmul_lowbit_kq4", "buffer_matmul_lowbit_kq4_r4",
         "buffer_matmul_coop16",
         # Larger 16x16x16 workgroups of the same coop16 source (-DACC_M/-DACC_N):
         # 64x64 and 64x128 output footprints. Which one a MatMul dispatches is a

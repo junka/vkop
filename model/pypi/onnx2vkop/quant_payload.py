@@ -130,7 +130,11 @@ class WeightReader:
             offset += seg_len // row_bytes
 
     def _bands_of(self, path, seg_off, seg_len, offset, block, row_bytes):
-        with open(path, "rb") as f:
+        try:
+            from .gptq_source import open_source
+        except ImportError:  # flat-module layout
+            from gptq_source import open_source
+        with open_source(path, "rb") as f:
             f.seek(seg_off)
             remaining = seg_len
             while remaining:
@@ -728,6 +732,23 @@ def finalize(model, deferred, verbose=True) -> int:
             carrier.input.append(global_name)
             appended[name] = scale_name
             continue
+        if entry["quant"] in KQ_FORMATS:
+            # One fp16 (scale, min) pair per (output column, K group), from the
+            # [N, K] source whose rows are those columns.
+            if scale_name not in existing:
+                table, snapped = kq_table(WeightReader(entry, name),
+                                          int(entry["group"]),
+                                          KQ_BITS[entry["quant"]], name)
+                graph.initializer.append(numpy_helper.from_array(
+                    table, scale_name))
+                existing.add(scale_name)
+                entry["kq_snapped"] = snapped
+                entry["kq_groups"] = int(table.shape[0] * table.shape[1])
+                del table
+            entry["scale"] = scale_name
+            carrier.input.append(scale_name)
+            appended[name] = scale_name
+            continue
         if scale_name not in existing:
             reader = WeightReader(entry, name)
             scale = scale_for(entry["quant"], reader,
@@ -761,4 +782,125 @@ def finalize(model, deferred, verbose=True) -> int:
     if verbose:
         print(f"[quant] {len(appended)} streaming weight(s) will be quantized "
               f"on the way into the trailer")
+        kq = [e for e in quantized.values() if e.get("kq_groups")]
+        if kq:
+            tot = sum(e["kq_groups"] for e in kq)
+            snap = sum(e.get("kq_snapped", 0) for e in kq)
+            print(f"[quant] kq: {snap}/{tot} group(s) kept an exact value "
+                  f"grid (a GPTQ source's codes); the rest min/max RTN")
     return len(appended)
+
+
+# ---- K-major affine low-bit (kq2 / kq3 / kq4) --------------------------------
+# Unsigned codes in [0, 2^bits), w = code * scale + min per (output column,
+# K group), scale/min stored as one fp16 pair each: a FLOAT16 [N, K/group, 2]
+# initializer appended to the MatMul. The payload is K-major: each output
+# column is a run of K/32 blocks of `bits` uint32 words (the in-block packing is
+# shaders/buffer/matmul_lowbit.comp's; tests/MatMulLowbitTest.cpp pack_kq is the
+# C++ twin of kq_pack_rows). Streamed only, from an [N, K] source (a checkpoint
+# Linear): its rows ARE the output columns, so a band of rows is a run of whole
+# payload columns and no transpose is ever materialized.
+KQ_FORMATS = ("kq2", "kq3", "kq4")
+KQ_BITS = {"kq2": 2, "kq3": 3, "kq4": 4}
+# Codes vs. a value grid: a group whose values sit (to fp16 rounding) on an
+# affine grid of <= 2^bits levels -- a GPTQ/AutoRound weight read through
+# gptq_source -- keeps exactly that grid; others get min/max RTN with a small
+# clip search.
+_KQ_SNAP_TOL = 0.05
+_KQ_CLIP = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75)
+
+
+def kq_group_params(v: np.ndarray, bits: int):
+    """(scale, min) fp32 for each group of `v` [..., group] (last axis)."""
+    levels = (1 << bits) - 1
+    v = np.asarray(v, dtype=np.float32)
+    vmin = v.min(axis=-1)
+    vmax = v.max(axis=-1)
+    span = vmax - vmin
+    # Grid snap. The smallest real gap between sorted values is one step (or a
+    # multiple of it when no two adjacent codes occur, which is still exact).
+    srt = np.sort(v, axis=-1)
+    gaps = np.diff(srt, axis=-1)
+    thr = (span / levels * 0.1)[..., None]
+    g0 = np.where(gaps > thr, gaps, np.inf).min(axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        steps = np.where(np.isfinite(g0), np.round(span / g0), 0.0)
+        s_snap = np.where(steps >= 1, span / np.maximum(steps, 1), 0.0)
+        r = (v - vmin[..., None]) / np.where(s_snap > 0, s_snap, 1.0)[..., None]
+    frac = np.abs(r - np.round(r)).max(axis=-1)
+    on_grid = (steps >= 1) & (steps <= levels) & (frac <= _KQ_SNAP_TOL)
+
+    # RTN fallback: shrink the range toward its midpoint, keep the lowest MSE.
+    best_s = span / levels
+    best_m = vmin.copy()
+    best_e = np.full(vmin.shape, np.inf, dtype=np.float32)
+    mid = (vmax + vmin) * 0.5
+    for p in _KQ_CLIP:
+        lo = mid - (mid - vmin) * p
+        s = (span * p) / levels
+        safe = np.where(s > 0, s, 1.0)
+        q = np.clip(np.round((v - lo[..., None]) / safe[..., None]), 0, levels)
+        e = ((q * s[..., None] + lo[..., None] - v) ** 2).sum(axis=-1)
+        take = e < best_e
+        best_e = np.where(take, e, best_e)
+        best_s = np.where(take, s, best_s)
+        best_m = np.where(take, lo, best_m)
+    scale = np.where(on_grid, s_snap, best_s).astype(np.float32)
+    mn = np.where(on_grid, vmin, best_m).astype(np.float32)
+    return scale, mn, on_grid
+
+
+def kq_codes(v: np.ndarray, table: np.ndarray, bits: int) -> np.ndarray:
+    """uint8 codes for `v` [rows, ng, group] against its fp16 table [rows, ng, 2]
+    (the values the kernel will decode with)."""
+    levels = (1 << bits) - 1
+    s = table[..., 0].astype(np.float32)[..., None]
+    m = table[..., 1].astype(np.float32)[..., None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(s > 0, np.round((v - m) / np.where(s > 0, s, 1.0)), 0.0)
+    return np.clip(q, 0, levels).astype(np.uint8)
+
+
+def kq_pack_rows(codes: np.ndarray, bits: int) -> np.ndarray:
+    """codes [rows, K] (K % 32 == 0) -> uint32 [rows, K / 32 * bits], each
+    32-k block as matmul_lowbit.comp reads it."""
+    rows, k = codes.shape
+    nb = k // 32
+    c = codes.reshape(rows, nb, 32).astype(np.uint32)
+    if bits == 4:
+        # word j: k = 8j + 4p + b at byte b, nibble p
+        c = c.reshape(rows, nb, 4, 2, 4)                 # [.., j, p, b]
+        sh = (8 * np.arange(4)[None, :] + 4 * np.arange(2)[:, None]).astype(np.uint32)
+        words = (c << sh).sum(axis=(-2, -1), dtype=np.uint64).astype(np.uint32)
+        return words.reshape(rows, nb * 4)
+    # 2-bit plane: word j: k = 16j + 4p + b at byte b, bit pair p
+    lo = (c & 3).reshape(rows, nb, 2, 4, 4)              # [.., j, p, b]
+    sh = (8 * np.arange(4)[None, :] + 2 * np.arange(4)[:, None]).astype(np.uint32)
+    lo_words = (lo << sh).sum(axis=(-2, -1), dtype=np.uint64).astype(np.uint32)
+    if bits == 2:
+        return lo_words.reshape(rows, nb * 2)
+    # 3-bit: word 2 = the high bits, k = 4p + b at byte b, bit p
+    hi = (c >> 2).reshape(rows, nb, 8, 4)                # [.., p, b]
+    sh = (8 * np.arange(4)[None, :] + np.arange(8)[:, None]).astype(np.uint32)
+    hi_word = (hi << sh).sum(axis=(-2, -1), dtype=np.uint64).astype(np.uint32)
+    return np.concatenate([lo_words, hi_word[..., None]], axis=-1).reshape(
+        rows, nb * 3)
+
+
+def kq_table(reader, group: int, bits: int, name="<weight>"):
+    """The fp16 [N, K/group, 2] (scale, min) table of an [N, K] source, one row
+    band at a time; also returns how many groups sat on an exact grid."""
+    n_rows, k = reader.k, reader.n          # stored [N, K]: rows are columns
+    if k % group or group % 32:
+        raise ValueError(f"'{name}': kq needs group % 32 == 0 and K % group "
+                         f"== 0, got K={k} group={group}")
+    ng = k // group
+    table = np.empty((n_rows, ng, 2), dtype=np.float16)
+    snapped = 0
+    for off, band in reader.bands():
+        rows = band.shape[0]
+        s, m, on = kq_group_params(band.reshape(rows, ng, group), bits)
+        table[off:off + rows, :, 0] = s.astype(np.float16)
+        table[off:off + rows, :, 1] = m.astype(np.float16)
+        snapped += int(on.sum())
+    return table, snapped

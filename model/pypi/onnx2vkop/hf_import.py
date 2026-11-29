@@ -351,6 +351,9 @@ def _location(path: str, onnx_dir: str) -> str:
     (different volume). `weight_stream._hydrate` and the trailer writer both
     accept either.
     """
+    from .gptq_source import is_virtual
+    if is_virtual(path):
+        return path                      # a dequantized GPTQ trio, no file
     try:
         return os.path.relpath(path, onnx_dir)
     except ValueError:
@@ -636,6 +639,19 @@ def export_graph_onnx(ckpt_dir: str, onnx_path: str, *,
     ckpt_dir = os.path.abspath(ckpt_dir)
     load_config(ckpt_dir)                    # a clear error for a wrong dir
     index = SE.SafetensorsIndex(ckpt_dir)
+    # A GPTQ / AutoRound checkpoint has X.qweight/qzeros/scales where the
+    # builder expects X.weight: give each trio a virtual fp16 X.weight
+    # (gptq_source), dequantized only when a reader asks for its bytes.
+    from . import gptq_source
+    gptq_qc = gptq_source.quant_config(ckpt_dir)
+    if gptq_qc is not None:
+        n_virtual = gptq_source.virtual_entries(index, gptq_qc)
+        print(f"[hf] GPTQ checkpoint ({gptq_qc.get('quant_method')}, "
+              f"{gptq_qc.get('bits')}-bit, group {gptq_qc.get('group_size')}): "
+              f"{n_virtual} linear(s) read as dequantized fp16; convert with "
+              f"-q kq{gptq_qc.get('bits')} --group-size "
+              f"{gptq_qc.get('group_size')} to keep the checkpoint's codes",
+              flush=True)
     census = float_dtype_census(index)
     print(f"[hf] {ckpt_dir}: {len(index.entries)} tensor(s) in "
           f"{len(index.shards)} shard(s); "

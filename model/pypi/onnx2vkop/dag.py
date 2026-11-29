@@ -72,7 +72,16 @@ _DATA_TYPE_MAP = {
     21: "uint4",
     22: "int4",
     23: "float4e2m1fn",
+    # vkop-private codes, never an ONNX tensor's type: a streamed K-major
+    # affine low-bit payload (weight_stream.KQ_DATA_TYPES), named only on its
+    # deferred row.
+    1002: "kq2",
+    1003: "kq3",
+    1004: "kq4",
 }
+
+# Bits per element of those private codes (see _init_byte_len).
+_KQ_BITS = {1002: 2, 1003: 3, 1004: 4}
 
 # Sub-byte element types: two values per byte, the even element in the low
 # nibble, in the array's row-major order. ONNX's raw_data for these is already
@@ -144,6 +153,8 @@ def _init_byte_len(arr, dtype=None) -> int:
     for d in arr.dims:
         n *= int(d)
     kind = arr.data_type if dtype is None else dtype
+    if kind in _KQ_BITS:
+        return (n * _KQ_BITS[kind] + 7) // 8
     if kind in _PACKED_DATA_TYPES:
         return (n * _PACKED_BITS + 7) // 8
     nbytes = _DTYPE_BYTES.get(kind, 0)

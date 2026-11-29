@@ -48,6 +48,11 @@ from onnx import TensorProto, numpy_helper
 import numpy as np
 from onnx.external_data_helper import uses_external_data
 
+try:
+    from .gptq_source import is_virtual as _is_virtual, open_source as _open_source
+except ImportError:  # flat-module layout
+    from gptq_source import is_virtual as _is_virtual, open_source as _open_source
+
 # Chunk size for the file-to-file copy.
 _CHUNK_BYTES = 1 << 23
 
@@ -92,7 +97,8 @@ _PASS_THROUGH_ITEMSIZE = {TensorProto.FLOAT16: 2, TensorProto.BFLOAT16: 2,
 # and amax_tensor is the max of the [K/16, N] block-absmax table the same
 # grouped sweep builds -- so one pass still yields both levels
 # (quant_payload.nvfp4_tables).
-_VALUE_FREE_FORMATS = ("int8", "fp8e4m3", "fp8e5m2", "int4", "nf4", "nvfp4")
+_VALUE_FREE_FORMATS = ("int8", "fp8e4m3", "fp8e5m2", "int4", "nf4", "nvfp4",
+                       "kq2", "kq3", "kq4")
 
 # Values per band for the [K, N] 4-bit writer (see _write_int4).
 _BAND_VALUES = 1 << 22
@@ -109,6 +115,13 @@ _TRANSPOSED_BAND_ROWS = 2048
 _FOUR_BIT_FORMATS = ("int4", "nf4", "nvfp4")
 _NVFP4_BLOCK = 16
 
+# K-major affine low-bit (quant_payload.KQ_FORMATS). Their payload has no ONNX
+# element type at all, so the deferred row names it by a vkop-private code that
+# only dag.py's dtype table (-> "kq2"/"kq3"/"kq4") and byte-length rule read;
+# the tensor itself keeps its float type, like every quantizing row.
+_KQ_FORMATS = ("kq2", "kq3", "kq4")
+KQ_DATA_TYPES = {"kq2": 1002, "kq3": 1003, "kq4": 1004}
+
 # The payload element type each of those produces. The deferred row
 # records it, which is what lets the extent checks and the writer treat
 # a 1-byte (or half-byte) payload as the same number of elements as the
@@ -124,6 +137,7 @@ _PAYLOAD_DTYPES = {
     "nf4": TensorProto.UINT4,
     # NVFP4's E2M1 nibble; its two scale levels are separate initializers.
     "nvfp4": TensorProto.FLOAT4E2M1,
+    **KQ_DATA_TYPES,
 }
 
 
@@ -290,7 +304,7 @@ def source_segments(entry: dict, path_for=None,
             path = path_for(part)
         else:
             path = part["location"]
-            if not os.path.isabs(path):
+            if not os.path.isabs(path) and not _is_virtual(path):
                 path = os.path.join(part.get("base_dir") or base_dir, path)
         out.append((path, int(part["offset"]), int(part["length"])))
     return out
@@ -371,8 +385,9 @@ def _hydrate(tensor, base_dir: str) -> None:
         # which is what lets every in-memory pass treat it as one tensor.
         chunks = []
         for loc, off, n in srcs:
-            path = loc if os.path.isabs(loc) else os.path.join(base_dir, loc)
-            with open(path, "rb") as f:
+            path = (loc if os.path.isabs(loc) or _is_virtual(loc)
+                    else os.path.join(base_dir, loc))
+            with _open_source(path, "rb") as f:
                 f.seek(off)
                 data = f.read(n)
             if len(data) != n:
@@ -386,9 +401,9 @@ def _hydrate(tensor, base_dir: str) -> None:
         return
     location, offset, length = _external_fields(tensor)
     path = location
-    if not os.path.isabs(path):
+    if not os.path.isabs(path) and not _is_virtual(path):
         path = os.path.join(base_dir, path)
-    with open(path, "rb") as f:
+    with _open_source(path, "rb") as f:
         f.seek(offset)
         data = f.read(length)
     if len(data) != length:
@@ -575,7 +590,7 @@ def bf16_payload_roundtrip(entry: dict, base_dir: str = ""):
                 f"deferred weight '{entry['name']}': a bf16 payload from "
                 f"source dtype {dtype}")
         path = source_read_path(src, None, base_dir)
-        with open(path, "rb") as f:
+        with _open_source(path, "rb") as f:
             f.seek(int(src["offset"]))
             remaining = length
             while remaining:
@@ -639,6 +654,41 @@ def _int4_layout_ok(init, uses: Dict[str, list], group_size: int,
     return k % group_size == 0
 
 
+def _virtual_source(init) -> bool:
+    """Does this initializer read (any of) its bytes from a GPTQ trio?"""
+    meta = {e.key: e.value for e in init.external_data}
+    loc = meta.get("location", "")
+    if _is_virtual(loc):
+        return True
+    if loc == STACK_LOCATION and meta.get(STACK_KEY):
+        return any(_is_virtual(str(src[0]))
+                   for src in json.loads(meta[STACK_KEY]))
+    return False
+
+
+def _kq_layout_ok(init, uses: Dict[str, list], group_size: int) -> bool:
+    """Can this weight stream as a K-major kq payload?
+
+    The source must be the checkpoint's [N, K] behind a transB / Transpose (its
+    rows are the output columns the payload is laid out by), read by exactly one
+    MatMul in the B slot; N % 8 (the runtime's output word / team width),
+    K % group and group % 32 (a K block never straddles a group)."""
+    dims = [int(d) for d in init.dims]
+    if len(dims) != 2:
+        return False
+    chain = view_chain_to_weight(uses, init.name)
+    if chain is None:
+        return False
+    node, operand = chain[-1]
+    if node.op_type != "MatMul" or operand != 1:
+        return False
+    if not is_transposed_weight(uses, init.name):
+        return False
+    n, k = dims
+    return (n % 8 == 0 and group_size > 0 and group_size % 32 == 0
+            and k % group_size == 0)
+
+
 def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             unify: bool = False, rgba: bool = False, group_size: int = 0,
             hold=(), verbose: bool = True) -> Dict[str, dict]:
@@ -672,6 +722,14 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
         refusal = "--exclude-* not resolvable before load"
     cap = stream_min_bytes() if refusal is None else 0
 
+    # -q kq<b> on a GPTQ import quantizes only the checkpoint's own quantized
+    # linears (their codes are kept exactly); the tensors it stored in float
+    # -- the tied embedding / lm_head above all -- stay float.
+    kq_gptq_only = quant in _KQ_FORMATS and any(
+        _virtual_source(t) for t in graph.initializer)
+    if kq_gptq_only and verbose:
+        print(f"[stream] -q {quant}: GPTQ checkpoint, quantizing only its "
+              f"GPTQ linears; float tensors stay float")
     deferred: Dict[str, dict] = {}
     # The writer finds a payload by name, so a name repeated in the graph cannot
     # be tracked by `deferred` alone -- those tensors are hydrated instead of
@@ -745,6 +803,12 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                                         TensorProto.FLOAT16,
                                         TensorProto.BFLOAT16)
                      and not exports_weight_values(quant, unify, rgba))
+        if quantizes and kq_gptq_only and not _virtual_source(init):
+            # A float tensor of a GPTQ import (the tied embedding / lm_head)
+            # stays float -- but streams as a pass-through like any 16-bit
+            # weight rather than being hydrated: the 151936-row lm_head alone
+            # is 0.75 GiB, and in RAM the passes copy it several times over.
+            quantizes = False
         if keep_in_file_gates:
             keep_in_file_gates = (
                 (init.data_type in _PASS_THROUGH_DATA_TYPES
@@ -776,6 +840,8 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                     init, uses,
                     _NVFP4_BLOCK if quant == "nvfp4" else group_size,
                     matmul_only=quant == "nvfp4")
+        if keep_in_file_gates and quantizes and quant in _KQ_FORMATS:
+            keep_in_file_gates = _kq_layout_ok(init, uses, group_size)
         if keep_in_file_gates and srcs is not None and len(init.dims) != 2:
             keep_in_file_gates = False   # a stacked bias: hydrate it
         if keep_in_file_gates:
@@ -806,6 +872,8 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
                 # this is the only point that still has the graph: by the time
                 # the scale is computed the Transpose may have been folded away.
                 entry["transposed"] = is_transposed_weight(uses, init.name)
+                if quant in _KQ_FORMATS:
+                    entry["group"] = int(group_size)
                 if quant in _FOUR_BIT_FORMATS:
                     # The group length, recorded because the scale table's row
                     # count is derived from it (n_groups = K / group) and a
@@ -848,7 +916,7 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             kept_bytes = sum(e["length"] for e in deferred.values())
             print(f"[stream] streaming {len(deferred)} initializer(s) "
                   f"({kept_bytes >> 20} MiB) straight from "
-                  f"{sorted({e['location'] for e in deferred.values()})}; "
+                  f"{sorted({'vkop:gptq' if _is_virtual(e['location']) else e['location'] for e in deferred.values()})}; "
                   f"{hydrated} read into memory "
                   f"[cap {cap >> 20} MiB, pass-through dtypes "
                   f"{sorted(_PASS_THROUGH_DATA_TYPES)}, consumers "
@@ -1138,6 +1206,8 @@ def source_read_path(entry: dict, out_f, base_dir: str,
     copied nothing (the common case) leaves the plain path alone.
     """
     path = entry["location"]
+    if _is_virtual(path):
+        return path
     if not os.path.isabs(path):
         path = os.path.join(entry.get("base_dir") or base_dir, path)
     g = guard if guard is not None else _active_guard
@@ -1212,7 +1282,7 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
         except ImportError:  # flat-module layout
             from bf16_weights import TileScan
         tile_scan = TileScan()
-    with open(path, "rb") as src:
+    with _open_source(path, "rb") as src:
         src.seek(entry["offset"])
         while remaining:
             block = src.read(min(_CHUNK_BYTES, remaining))
@@ -1260,7 +1330,7 @@ def _read_rows(src_entry: dict, base_dir: str, row0: int, rows: int,
     """
     path = source_read_path(src_entry, out_f, base_dir)
     want = rows * n_dim * 2
-    with open(path, "rb") as f:
+    with _open_source(path, "rb") as f:
         f.seek(int(src_entry["offset"]) + row0 * n_dim * 2)
         block = f.read(want)
     if len(block) != want:
@@ -1346,7 +1416,7 @@ def _write_lane_major(entry: dict, out_f, base_dir: str) -> int:
     k_dim, n_dim, padded = entry["lane_major"]
     rows = entry["length"] // max(1, n_dim * 2)   # fp16 source: 2 bytes/element
     written = 0
-    with open(path, "rb") as src:
+    with _open_source(path, "rb") as src:
         src.seek(entry["offset"])
         band = max(1, _CHUNK_BYTES // max(1, n_dim * 2))
         left = rows
@@ -1458,6 +1528,8 @@ def _write_quantized(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
 
     if entry.get("quant") in _FOUR_BIT_FORMATS:
         return _write_int4(entry, out_f, dag_model, base_dir)
+    if entry.get("quant") in _KQ_FORMATS:
+        return _write_kq(entry, out_f, dag_model, base_dir)
 
     if entry.get("transpose_payload"):
         return _write_quantized_transposed(entry, out_f, base_dir, dag_model)
@@ -1482,6 +1554,50 @@ def _write_quantized(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
         blob = codes(offset, band)
         out_f.write(blob.tobytes())
         written += blob.size
+    return written
+
+
+def _write_kq(entry: dict, out_f, dag_model=None, base_dir: str = "") -> int:
+    """Stream a kq entry: [N, K] source rows -> K-major column blocks.
+
+    Each source row is one output column, so a band of rows is a run of whole
+    payload columns in payload order: encode against the fp16 (scale, min)
+    rows finalize stored, pack, write. KnWeightLayout must have flipped the
+    consumer to [K, N] / transB=0 (the runtime reads kq only that way); the
+    bytes are the same either way, the flip is only the graph's declaration.
+    """
+    from . import quant_payload
+
+    fmt = entry["quant"]
+    bits = quant_payload.KQ_BITS[fmt]
+    group = int(entry.get("group") or 0)
+    if not entry.get("transposed") or not entry.get("transpose_payload"):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}' is {fmt} but its consumer was "
+            f"not re-laid as [K, N] with transB=0; the kq kernel reads only "
+            f"that declaration. Exclude it from -q {fmt}.")
+    reader = quant_payload.reader_for(
+        entry, entry["name"],
+        path_for=lambda e: source_read_path(e, out_f, base_dir))
+    if dag_model is None:
+        raise DeferredWeightError(f"'{entry['name']}': kq needs the graph's "
+                                  f"scale table")
+    init = _scale_init(entry, dag_model, "scale")
+    table = numpy_helper.to_array(init)
+    ng = reader.n // group
+    if table.shape != (reader.k, ng, 2):
+        raise DeferredWeightError(
+            f"'{entry['name']}': kq table {table.shape} != "
+            f"({reader.k}, {ng}, 2)")
+    written = 0
+    block = max(8, (_BAND_VALUES // max(1, reader.n)) & ~7)
+    for offset, band in reader.bands(block=block):
+        rows = band.shape[0]
+        codes = quant_payload.kq_codes(band.reshape(rows, ng, group),
+                                       table[offset:offset + rows], bits)
+        words = quant_payload.kq_pack_rows(codes.reshape(rows, reader.n), bits)
+        out_f.write(np.ascontiguousarray(words, dtype="<u4").tobytes())
+        written += words.nbytes
     return written
 
 
@@ -1818,3 +1934,48 @@ def install_guard() -> None:
         return
     numpy_helper.to_array = guarded_to_array
     setattr(guarded_to_array, _GUARD_ATTR, True)
+
+
+def promote_float_to_kq(model, deferred: Dict[str, dict], fmt: str,
+                        group_size: int, verbose: bool = True) -> int:
+    """--kq-float-weights: quantize a GPTQ import's FLOAT linears to `fmt` too.
+
+    Under -q kq<b> on a GPTQ checkpoint, prepare streams only the checkpoint's
+    own quantized linears as kq; the tensors it stored in float (the tied
+    lm_head above all: 0.75 GiB of fp16 that decode reads every token) become
+    plain 16-bit pass-throughs. This turns each such pass-through row that
+    passes the same kq layout gate (_kq_layout_ok: an [N, K] source behind a
+    transB, one MatMul B reader, N % 8, K % group) into a quantizing kq row --
+    min/max RTN codes (quant_payload.kq_group_params), since a float source has
+    no grid to keep. Runs after prepare and before quant_payload.finalize,
+    which then computes the tables. Returns how many rows it promoted."""
+    if fmt not in _KQ_FORMATS:
+        raise ValueError(f"--kq-float-weights {fmt!r}: want one of "
+                         f"{', '.join(_KQ_FORMATS)}")
+    uses: Dict[str, list] = {}
+    for node in model.graph.node:
+        for i, name in enumerate(node.input):
+            uses.setdefault(name, []).append((node, i))
+    inits = {init.name: init for init in model.graph.initializer}
+    promoted = []
+    for name, entry in deferred.items():
+        init = inits.get(name)
+        if (init is None or entry.get("quant") or entry.get("stack")
+                or entry.get("location") == STACK_LOCATION
+                or _virtual_source(init)
+                or entry.get("data_type") != TensorProto.FLOAT16
+                or entry.get("src_dtype", TensorProto.FLOAT16)
+                not in (TensorProto.FLOAT16, TensorProto.BFLOAT16)
+                or not _kq_layout_ok(init, uses, group_size)):
+            continue
+        entry["src_dtype"] = entry.get("src_dtype", TensorProto.FLOAT16)
+        entry["data_type"] = _PAYLOAD_DTYPES[fmt]
+        entry["quant"] = fmt
+        entry["transposed"] = True   # _kq_layout_ok checked the transB
+        entry["group"] = int(group_size)
+        promoted.append(name)
+    if verbose:
+        print(f"[stream] --kq-float-weights {fmt}: {len(promoted)} float "
+              f"weight(s) promoted to {fmt} (RTN)"
+              + (f": {', '.join(promoted[:4])}" if promoted else ""))
+    return len(promoted)

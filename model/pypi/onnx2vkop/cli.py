@@ -331,7 +331,8 @@ Examples:
     )
     parser.add_argument(
         "-q", "--quant", choices=["fp32", "fp16", "bf16", "int8", "fp8e4m3",
-                                  "fp8e5m2", "int4", "nf4", "nvfp4", "awq"],
+                                  "fp8e5m2", "int4", "nf4", "nvfp4", "awq",
+                                  "kq2", "kq3", "kq4"],
         help="WEIGHT format, i.e. how initializer payloads are stored. The "
              "activation dtype is --act, a separate knob. fp32 (keep the "
              "export's weight bytes; implies --act fp32), fp16 (an FP16 "
@@ -379,9 +380,19 @@ Examples:
     )
     parser.add_argument(
         "--group-size", type=int, default=64,
-        help="Values of K sharing one fp32 scale for -q int4/nf4 and for "
+        help="Values of K sharing one fp32 scale for -q int4/nf4 (and one "
+             "fp16 scale/min pair for -q kq2/kq3/kq4, a multiple of 32), and for "
              "-q awq when --awq-format is int4/nf4 (default: 64). nvfp4 ignores "
              "it: its block is fixed at 16 values.",
+    )
+    parser.add_argument(
+        "--kq-float-weights", choices=["keep", "kq2", "kq3", "kq4"],
+        default="keep",
+        help="-q kq2/kq3/kq4 on a GPTQ checkpoint quantizes only the "
+             "checkpoint's GPTQ linears (keeping their codes); the linears it "
+             "stored in float -- the tied lm_head -- stay fp16 (keep, the "
+             "default). kq2/kq3/kq4: quantize those too, min/max RTN with the "
+             "same --group-size (e.g. kq4 for the lm_head).",
     )
     parser.add_argument(
         "--awq-format", choices=["int8", "fp8e4m3", "fp8e5m2", "int4", "nf4",
@@ -733,7 +744,8 @@ def main():
             keep_bf16=args.keep_bf16, act=args.act,
             exclude=(args.exclude_nodes, args.exclude_scopes,
                      args.exclude_downstream_of),
-            expert_quant=args.expert_quant)
+            expert_quant=args.expert_quant,
+            kq_float_weights=getattr(args, "kq_float_weights", "keep"))
 
         # Create a simple args object for apply_optimizations
         class Args:
