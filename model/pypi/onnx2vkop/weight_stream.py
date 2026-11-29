@@ -666,6 +666,16 @@ def _virtual_source(init) -> bool:
     return False
 
 
+#: MoE op -> its expert pool input (moe_quant.POOL_INPUT).
+_MOE_POOL_INPUT = {"MoeGateUp": 2, "MoeDown": 3}
+
+
+def _moe_pool(uses: Dict[str, list], name: str) -> bool:
+    """Is `name` read as a routed-MoE expert pool?"""
+    return any(_MOE_POOL_INPUT.get(node.op_type) == i
+               for node, i in uses.get(name, ()))
+
+
 def _kq_layout_ok(init, uses: Dict[str, list], group_size: int) -> bool:
     """Can this weight stream as a K-major kq payload?
 
@@ -808,6 +818,12 @@ def prepare(model, base_dir: str, *, quant: Optional[str] = None,
             # stays float -- but streams as a pass-through like any 16-bit
             # weight rather than being hydrated: the 151936-row lm_head alone
             # is 0.75 GiB, and in RAM the passes copy it several times over.
+            quantizes = False
+        if quantizes and _moe_pool(uses, init.name):
+            # A routed-MoE expert pool (MoeGateUp / MoeDown) is never a -q
+            # weight: --expert-quant (moe_quant.py) owns its format, and
+            # without it the pool streams 16-bit. A 3-D pool also fits no
+            # 2-D MatMul layout gate, which would hydrate it whole.
             quantizes = False
         if keep_in_file_gates:
             keep_in_file_gates = (
@@ -1237,12 +1253,12 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
     one byte per element where the source had four, which is why the entry --
     not the tensor -- is what says how many bytes this writes.
     """
-    if entry.get("quant") == "moe_int8":
+    if entry.get("quant") in ("moe_int8", "moe_kq"):
         try:
             from . import moe_quant
         except ImportError:  # flat-module layout
             import moe_quant
-        return moe_quant.write_codes(entry, out_f, base_dir)
+        return moe_quant.write_codes(entry, out_f, base_dir, dag_model)
     if entry.get("quant") is not None:
         return _write_quantized(entry, out_f, base_dir, dag_model)
     if entry.get("lane_major") is not None:

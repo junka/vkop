@@ -6,9 +6,11 @@
 // picks distinct experts per token in arbitrary order, so a kernel that
 // ignored the ids, read slot s as expert s, or swapped the gate and up halves
 // of the fused [E, 2I, H] pool would be caught. Each op is checked on its own
-// (MoeDown is fed the reference h), fp32 and fp16, with a same-width pool and
-// with an int8 pool plus per-row scales.
+// (MoeDown is fed the reference h), fp32 and fp16, with a same-width pool,
+// with an int8 pool plus per-row scales, and with K-major kq2/kq3/kq4 pools
+// plus their fp16 (scale, zero) tables.
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -77,6 +79,76 @@ template <typename T> class MoeFfnCase : public TestCase<T> {
         return p;
     }
 
+    // K-major affine kq<bits> (onnx2vkop --expert-quant kq<b>): per (row,
+    // group of C) min/max RTN, w = s * (q - z) with s and z stored fp16 (z
+    // fractional, s of either sign); each row packed as matmul_lowbit.comp's
+    // column blocks.
+    struct KqPool {
+        std::shared_ptr<Tensor<int8_t>> codes;
+        std::shared_ptr<Tensor<uint16_t>> table;
+        torch::Tensor dequant;
+    };
+    static KqPool kq_pool(const torch::Tensor &w, int bits, int group) {
+        const int E = w.size(0), R = w.size(1), C = w.size(2);
+        const int ng = C / group;
+        const int levels = (1 << bits) - 1;
+        auto g = w.reshape({E, R, ng, group});
+        auto mn = std::get<0>(g.min(3));
+        auto mx = std::get<0>(g.max(3));
+        auto sc = ((mx - mn) / levels).clamp_min(1e-6);
+        auto z = -mn / sc;
+        // Half the groups with a NEGATIVE scale (sym GPTQ / AutoRound exports
+        // carry them): s' = -s, z' = levels - z decodes the same range.
+        auto neg = torch::rand(sc.sizes()) < 0.5;
+        sc = torch::where(neg, -sc, sc);
+        z = torch::where(neg, levels - z, z);
+        // what the kernel decodes with
+        auto sh = sc.to(torch::kHalf).to(torch::kFloat32);
+        auto zh = z.to(torch::kHalf).to(torch::kFloat32);
+        auto q = torch::round(g / sh.unsqueeze(3) + zh.unsqueeze(3))
+                     .clamp(0, levels);
+        KqPool p;
+        p.dequant = (sh.unsqueeze(3) * (q - zh.unsqueeze(3)))
+                        .reshape({E, R, C});
+        auto qc = q.reshape({E * R, C}).to(torch::kUInt8).contiguous();
+        const uint8_t *qp = qc.data_ptr<uint8_t>();
+        const int nb = C / 32;
+        std::vector<uint32_t> words(static_cast<size_t>(E) * R * nb * bits, 0u);
+        for (int r = 0; r < E * R; ++r) {
+            for (int kb = 0; kb < nb; ++kb) {
+                uint32_t *b = &words[(static_cast<size_t>(r) * nb + kb) * bits];
+                for (int kk = 0; kk < 32; ++kk) {
+                    const uint32_t c = qp[static_cast<size_t>(r) * C + kb * 32 + kk];
+                    if (bits == 4) {
+                        const int j = kk / 8, x = kk % 8;
+                        b[j] |= (c & 15u) << (8 * (x % 4) + 4 * (x / 4));
+                    } else {
+                        const int j = kk / 16, x = kk % 16;
+                        b[j] |= (c & 3u) << (8 * (x % 4) + 2 * (x / 4));
+                        if (bits == 3) {
+                            b[2] |= ((c >> 2) & 1u) << (8 * (kk % 4) + kk / 4);
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<int8_t> bytes(words.size() * 4);
+        std::memcpy(bytes.data(), words.data(), bytes.size());
+        p.codes = std::make_shared<Tensor<int8_t>>(std::vector<int>{E, R, C});
+        p.codes->set_elem_kind(bits == 2   ? vkop::core::ElemKind::kKq2
+                               : bits == 3 ? vkop::core::ElemKind::kKq3
+                                           : vkop::core::ElemKind::kKq4);
+        p.codes->set_payload_bytes(static_cast<int>(bytes.size()));
+        p.codes->fillToCPU(bytes);
+        auto tab = torch::stack({sc, z}, 3).to(torch::kHalf).contiguous();
+        const auto *tp = reinterpret_cast<const uint16_t *>(tab.data_ptr());
+        std::vector<uint16_t> tv(tp, tp + tab.numel());
+        p.table = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{E, R, ng, 2});
+        p.table->fillToCPU(tv);
+        return p;
+    }
+
     static std::shared_ptr<Tensor<int>> id_tensor(const torch::Tensor &ids) {
         std::vector<int> shape(ids.sizes().begin(), ids.sizes().end());
         auto out = std::make_shared<Tensor<int>>(shape);
@@ -87,7 +159,9 @@ template <typename T> class MoeFfnCase : public TestCase<T> {
     }
 };
 
-template <typename T> bool gate_up_matches(const MoeShape &s, bool int8) {
+// pool: 0 same width, 1 int8, 2/3/4 kq<pool> with K group `group`.
+template <typename T>
+bool gate_up_matches(const MoeShape &s, int pool, int group = 32) {
     MoeFfnCase<T> c("MoeGateUp");
     auto x = c.as_dev(torch::randn({s.tokens, s.hidden}));
     auto w = c.as_dev(torch::randn({s.experts, 2 * s.inter, s.hidden}) /
@@ -95,7 +169,12 @@ template <typename T> bool gate_up_matches(const MoeShape &s, bool int8) {
     auto ids = routing(s);
     std::vector<std::shared_ptr<vkop::core::ITensor>> in{
         c.dev_tensor(x), MoeFfnCase<T>::id_tensor(ids)};
-    if (int8) {
+    if (pool >= 2) {
+        auto p = MoeFfnCase<T>::kq_pool(w, pool, group);
+        w = p.dequant;
+        in.push_back(p.codes);
+        in.push_back(p.table);
+    } else if (pool == 1) {
         auto p = MoeFfnCase<T>::int8_pool(w);
         w = p.dequant;
         in.push_back(p.codes);
@@ -109,7 +188,8 @@ template <typename T> bool gate_up_matches(const MoeShape &s, bool int8) {
     return c.run_test(in, {c.dev_tensor(h)});
 }
 
-template <typename T> bool down_matches(const MoeShape &s, bool int8) {
+template <typename T>
+bool down_matches(const MoeShape &s, int pool, int group = 32) {
     MoeFfnCase<T> c("MoeDown");
     auto h = c.as_dev(torch::randn({s.tokens, s.top_k, s.inter}));
     auto rw = c.as_dev(torch::softmax(torch::randn({s.tokens, s.top_k}), 1));
@@ -118,7 +198,12 @@ template <typename T> bool down_matches(const MoeShape &s, bool int8) {
     auto ids = routing(s);
     std::vector<std::shared_ptr<vkop::core::ITensor>> in{
         c.dev_tensor(h), MoeFfnCase<T>::id_tensor(ids), c.dev_tensor(rw)};
-    if (int8) {
+    if (pool >= 2) {
+        auto p = MoeFfnCase<T>::kq_pool(w, pool, group);
+        w = p.dequant;
+        in.push_back(p.codes);
+        in.push_back(p.table);
+    } else if (pool == 1) {
         auto p = MoeFfnCase<T>::int8_pool(w);
         w = p.dequant;
         in.push_back(p.codes);
@@ -178,11 +263,14 @@ class MoeFfnTest : public ::testing::Test {
 };
 
 #define FOR_EACH_PATH_AND_SHAPE(body)                                      \
+    FOR_EACH_PATH_AND_SHAPE_IN(kShapes, body)
+
+#define FOR_EACH_PATH_AND_SHAPE_IN(shapes, body)                           \
     for (const Path &path : kPaths) {                                      \
         setenv("VKOP_MOE_GROUPED_MIN_T", path.min_t, 1);                   \
         setenv("VKOP_MOE_COOP8", path.coop8, 1);                           \
         setenv("VKOP_MOE_COOP8_ROWS", path.rows, 1);                       \
-        for (const auto &s : kShapes) {                                    \
+        for (const auto &s : shapes) {                                     \
             SCOPED_TRACE(std::string("grouped_min_t=") + path.min_t +      \
                          " coop8=" + path.coop8 + "/" + path.rows +        \
                          " T=" + std::to_string(s.tokens) +                \
@@ -192,31 +280,71 @@ class MoeFfnTest : public ::testing::Test {
     }
 
 TEST_F(MoeFfnTest, GateUpFp32) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, false)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, 0)));
 }
 TEST_F(MoeFfnTest, GateUpFp16) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, false)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, 0)));
 }
 TEST_F(MoeFfnTest, DownFp32) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, false)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, 0)));
 }
 TEST_F(MoeFfnTest, DownFp16) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, false)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, 0)));
 }
 // int8 pools (per-row codes + fp32 scales) against the DEQUANTIZED pool, so
 // the tolerance is the kernel's, not the quantizer's. The odd row widths put
 // rows at byte offsets that are not word aligned.
 TEST_F(MoeFfnTest, GateUpInt8PoolFp32) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, true)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<float>(s, 1)));
 }
 TEST_F(MoeFfnTest, GateUpInt8PoolFp16) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, true)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(gate_up_matches<uint16_t>(s, 1)));
 }
 TEST_F(MoeFfnTest, DownInt8PoolFp32) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, true)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<float>(s, 1)));
 }
 TEST_F(MoeFfnTest, DownInt8PoolFp16) {
-    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, true)));
+    FOR_EACH_PATH_AND_SHAPE(EXPECT_TRUE(down_matches<uint16_t>(s, 1)));
+}
+
+// kq pools need H and I % 32 (whole 32-k blocks). Decode (T = 1, 2),
+// grouped SIMT and coop8 (the last two shapes are coop8-eligible), groups
+// 32 and 64, every code width; checked against the DEQUANTIZED pool.
+const std::vector<MoeShape> kKqShapes = {
+    {1, 2, 6, 96, 64},    // decode, 3 / 2 blocks per row (lane tails)
+    {2, 4, 6, 128, 32},   // decode, top-4, I = one block
+    {3, 2, 40, 64, 32},   // more experts than rows
+    {40, 4, 9, 128, 64},  // 160 rows: partial 64-row tiles per expert
+    {130, 2, 5, 64, 96},  // I = 3 blocks
+};
+
+TEST_F(MoeFfnTest, GateUpKqPool) {
+    for (int bits : {2, 3, 4}) {
+        for (int group : {32, 64}) {
+            SCOPED_TRACE("kq" + std::to_string(bits) + " g" +
+                         std::to_string(group));
+            FOR_EACH_PATH_AND_SHAPE_IN(
+                kKqShapes,
+                if (s.hidden % group == 0) {
+                    EXPECT_TRUE(gate_up_matches<uint16_t>(s, bits, group));
+                    EXPECT_TRUE(gate_up_matches<float>(s, bits, group));
+                });
+        }
+    }
+}
+TEST_F(MoeFfnTest, DownKqPool) {
+    for (int bits : {2, 3, 4}) {
+        for (int group : {32, 64}) {
+            SCOPED_TRACE("kq" + std::to_string(bits) + " g" +
+                         std::to_string(group));
+            FOR_EACH_PATH_AND_SHAPE_IN(
+                kKqShapes,
+                if (s.inter % group == 0) {
+                    EXPECT_TRUE(down_matches<uint16_t>(s, bits, group));
+                    EXPECT_TRUE(down_matches<float>(s, bits, group));
+                });
+        }
+    }
 }
 
 } // namespace

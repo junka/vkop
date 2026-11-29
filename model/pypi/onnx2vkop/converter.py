@@ -621,11 +621,13 @@ class ModelConverter:
             quant_payload.finalize(model, deferred_weights)
         # MoE expert pools narrowed independently of -q (moe_quant.py): after
         # finalize, which must never see a pool as a 2-D MatMul weight.
-        if expert_quant == "int8":
-            moe_quant.quantize_pools(model, deferred_weights, base_dir)
+        if expert_quant in ("int8", "kq2", "kq3", "kq4"):
+            moe_quant.quantize_pools(model, deferred_weights, base_dir,
+                                     fmt=expert_quant,
+                                     group_size=group_size or 128)
         elif expert_quant != "none":
-            raise ValueError(f"--expert-quant {expert_quant!r}: want none "
-                             f"or int8")
+            raise ValueError(f"--expert-quant {expert_quant!r}: want none, "
+                             f"int8 or kq2/kq3/kq4")
 
         # Normalize bf16 away before anything reads a dtype: the runtime has no
         # bf16 kernel and no bf16 storage type, so a model that spells it has to

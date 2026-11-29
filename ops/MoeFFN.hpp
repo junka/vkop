@@ -30,7 +30,13 @@
 // (vkop's TopK writes int32); bf16 is refused. The expert pool is either the
 // same width, or int8 codes (onnx2vkop --expert-quant int8) with an fp32
 // scale per pool row as one more input: [E, 2I] for MoeGateUp, [E, H] for
-// MoeDown.
+// MoeDown, or K-major affine kq2/kq3/kq4 codes (onnx2vkop --expert-quant
+// kq<b>; core::ElemKind::kKq2) whose extra input is an fp16 (scale, zero)
+// table [E, R, C / group, 2] (R pool rows of C inputs; w = scale * (q -
+// zero)). A kq pool row is laid out like one output column of the kq MatMul
+// (shaders/buffer/matmul_lowbit.comp): the decode GEMV gives each lane whole
+// 32-k blocks, the coop8 grouped GEMM dequantizes while staging B, and the
+// SIMT grouped tile decodes per element.
 #ifndef OPS_MOE_FFN_HPP_
 #define OPS_MOE_FFN_HPP_
 
@@ -160,12 +166,50 @@ void shape_output(const std::shared_ptr<core::ITensor> &out,
     }
 }
 
-// An int8 pool needs fp32 row scales [E, rows]; a same-width pool takes none.
-// Returns whether the pool is int8.
-inline int check_pool(const std::shared_ptr<core::ITensor> &pool,
-                      const std::shared_ptr<core::ITensor> &scale,
-                      const std::type_info &act, int experts, int rows,
-                      const char *name) {
+// A pool's format (MoePC.w_fmt): 0 the activation width, 1 int8, 2/3/4 kq
+// bits; group = the kq K group (0 otherwise).
+struct PoolFmt {
+    int fmt = 0;
+    int group = 0;
+};
+
+// An int8 pool needs fp32 row scales [E, rows]; a kq pool an fp16 (scale,
+// zero) table [E, rows, cols / group, 2]; a same-width pool takes none.
+inline PoolFmt check_pool(const std::shared_ptr<core::ITensor> &pool,
+                          const std::shared_ptr<core::ITensor> &scale,
+                          const std::type_info &act, int experts, int rows,
+                          int cols, const char *name) {
+    const core::ElemKind pk = pool->elem_kind();
+    if (core::elem_kind_kmajor(pk)) {
+        const int bits = pk == core::ElemKind::kKq2   ? 2
+                         : pk == core::ElemKind::kKq3 ? 3
+                                                      : 4;
+        const std::string what = std::string(name) + ": a kq" +
+                                 std::to_string(bits) + " expert pool ";
+        if (cols % 32 != 0) {
+            throw std::runtime_error(what + "needs its row width (" +
+                                     std::to_string(cols) +
+                                     ") to be a multiple of 32");
+        }
+        const long long per = static_cast<long long>(experts) * rows * 2;
+        const long long n = scale ? elements(scale) : 0;
+        if (!scale || scale->dtype() != typeid(uint16_t) ||
+            scale->elem_kind() == core::ElemKind::kBFloat16 || n == 0 ||
+            n % per != 0) {
+            throw std::runtime_error(
+                what + "needs an fp16 (scale, zero) table [" +
+                std::to_string(experts) + ", " + std::to_string(rows) +
+                ", cols / group, 2]");
+        }
+        const int groups = static_cast<int>(n / per);
+        if (cols % groups != 0 || (cols / groups) % 32 != 0) {
+            throw std::runtime_error(what + "group " +
+                                     std::to_string(cols / groups) +
+                                     " must divide " + std::to_string(cols) +
+                                     " and be a multiple of 32");
+        }
+        return {bits, cols / groups};
+    }
     if (pool->dtype() == typeid(int8_t)) {
         if (!scale || scale->dtype() != typeid(float) ||
             elements(scale) != experts * rows) {
@@ -174,14 +218,14 @@ inline int check_pool(const std::shared_ptr<core::ITensor> &pool,
                 "scale per pool row (" + std::to_string(experts) + " x " +
                 std::to_string(rows) + ")");
         }
-        return 1;
+        return {1, 0};
     }
     require_float_like(pool, act, name, "the expert pool");
     if (scale) {
         throw std::runtime_error(std::string(name) +
                                  ": a scale input with a float expert pool");
     }
-    return 0;
+    return {};
 }
 
 } // namespace moe_detail
@@ -210,8 +254,12 @@ class MoeBuffer : public BufferFactory {
     template <typename T>
     std::pair<std::shared_ptr<VulkanBuffer>, std::shared_ptr<VulkanBuffer>>
     bind_pool(const std::shared_ptr<core::ITensor> &pool,
-              const std::shared_ptr<core::ITensor> &scale, int w_int8) {
-        if (w_int8) {
+              const std::shared_ptr<core::ITensor> &scale, int w_fmt) {
+        if (w_fmt >= 2) { // kq codes + fp16 (scale, zero) words
+            auto p = bind_ssbo<int8_t>(pool, false);
+            return {p, bind_ssbo<uint16_t>(scale, false)};
+        }
+        if (w_fmt == 1) {
             auto p = bind_ssbo<int8_t>(pool, false);
             return {p, bind_ssbo<float>(scale, false)};
         }
@@ -241,14 +289,15 @@ class MoeBuffer : public BufferFactory {
     // One grouped GEMM over the route table: out[rid] = A[rid / a_div] .
     // pool[e]^T (wide == 2: the SwiGLU of its gate/up halves). Bindings
     // follow matmul_coop8.comp: 0 out, 1 A, 2 pool, 3 unused, 4 scale,
-    // 5 route.
+    // 5 route. A kq pool rides a_dim (its code width; a field the MoE build
+    // never reads otherwise) and group, and is dequantized while staging.
     void run_coop8(const std::shared_ptr<VulkanBuffer> &out,
                    const std::shared_ptr<VulkanBuffer> &a,
                    const std::shared_ptr<VulkanBuffer> &pool,
                    const std::shared_ptr<VulkanBuffer> &scale,
                    const std::shared_ptr<VulkanBuffer> &route, int rows,
-                   int n, int k, int a_div, int tiles, int w_int8, int wide,
-                   int tile_rows) {
+                   int n, int k, int a_div, int tiles,
+                   const moe_detail::PoolFmt &fmt, int wide, int tile_rows) {
         Coop8 &c = c8_[tile_rows == moe_detail::kCoop8Rows ? 0 : 1];
         matmul::GpuMatMulParam p{};
         p.M = rows;
@@ -258,7 +307,9 @@ class MoeBuffer : public BufferFactory {
         p.fp32 = 0;
         p.transB = 1;
         p.tile = 2;
-        p.weight_int8 = w_int8;
+        p.weight_int8 = fmt.fmt == 1 ? 1 : 0;
+        p.a_dim = fmt.fmt >= 2 ? fmt.fmt : 0;
+        p.group = fmt.fmt >= 2 ? fmt.group : 0;
         p.wide = wide;
         p.rep = a_div;        // uPC.rep: A row = route row id / a_div
         c.pc = p;
@@ -381,8 +432,8 @@ class MoeGateUpBuffer : public MoeBuffer {
         moe_detail::require_float_like(x, want, kOp, "x");
         moe_detail::require_float_like(outputs[0], want, kOp, "h");
         const auto scale = inputs.size() > 3 ? inputs[3] : nullptr;
-        const int w_int8 = moe_detail::check_pool(w, scale, want, experts,
-                                                  2 * inter, kOp);
+        const moe_detail::PoolFmt fmt = moe_detail::check_pool(
+            w, scale, want, experts, 2 * inter, hidden, kOp);
 
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
         const int rows = tokens * top_k;
@@ -403,11 +454,12 @@ class MoeGateUpBuffer : public MoeBuffer {
             out_b = bind_ssbo<T>(outputs[0], /*is_output=*/true);
             x_b = bind_ssbo<T>(x, false);
             bind_ssbo<int>(inputs[1], false);
-            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, w_int8);
+            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, fmt.fmt);
         });
         objs_.emplace_back(route_);
         MoePC pc{};
-        pc.w_int8 = w_int8;
+        pc.w_fmt = fmt.fmt;
+        pc.group = fmt.group;
         pc.tokens = tokens;
         pc.top_k = top_k;
         pc.hidden = hidden;
@@ -425,7 +477,7 @@ class MoeGateUpBuffer : public MoeBuffer {
         route_->shaderWriteBarrier(m_cmd_->get());
         if (coop8) {
             run_coop8(out_b, x_b, pool_b, scale_b, route_, rows, 2 * inter,
-                      hidden, /*a_div=*/top_k, tiles, w_int8, /*wide=*/2, tr);
+                      hidden, /*a_div=*/top_k, tiles, fmt, /*wide=*/2, tr);
             return;
         }
         pc.mode = 2;
@@ -486,8 +538,8 @@ class MoeDownBuffer : public MoeBuffer {
         moe_detail::require_float_like(rw, want, kOp, "routing weights");
         moe_detail::require_float_like(outputs[0], want, kOp, "y");
         const auto scale = inputs.size() > 4 ? inputs[4] : nullptr;
-        const int w_int8 =
-            moe_detail::check_pool(w, scale, want, experts, hidden, kOp);
+        const moe_detail::PoolFmt fmt = moe_detail::check_pool(
+            w, scale, want, experts, hidden, inter, kOp);
 
         const bool grouped = tokens >= moe_detail::grouped_min_tokens();
         const int rows = tokens * top_k;
@@ -514,12 +566,13 @@ class MoeDownBuffer : public MoeBuffer {
             h_b = bind_ssbo<T>(h, false);
             bind_ssbo<int>(inputs[1], false);
             bind_ssbo<T>(rw, false);
-            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, w_int8);
+            std::tie(pool_b, scale_b) = bind_pool<T>(w, scale, fmt.fmt);
         });
         objs_.emplace_back(route_);
         objs_.emplace_back(ys_);
         MoePC pc{};
-        pc.w_int8 = w_int8;
+        pc.w_fmt = fmt.fmt;
+        pc.group = fmt.group;
         pc.tokens = tokens;
         pc.top_k = top_k;
         pc.hidden = hidden;
@@ -537,7 +590,7 @@ class MoeDownBuffer : public MoeBuffer {
         route_->shaderWriteBarrier(m_cmd_->get());
         if (coop8) {
             run_coop8(ys_, h_b, pool_b, scale_b, route_, rows, hidden, inter,
-                      /*a_div=*/1, tiles, w_int8, /*wide=*/0, tr);
+                      /*a_div=*/1, tiles, fmt, /*wide=*/0, tr);
         } else {
             pc.mode = 2;
             submit(&pc, tiles, UP_DIV(hidden, moe_detail::kSimtCols), 1);

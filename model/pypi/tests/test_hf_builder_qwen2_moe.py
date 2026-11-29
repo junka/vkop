@@ -389,3 +389,164 @@ def test_stacked_qkv_quantizes_like_an_in_memory_weight(tmp_path, quant):
         assert ws == wm
         assert ss is not None and ss == sm
         assert bs == bm
+
+
+def _trailer(out):
+    from onnx2vkop.inspect import ModelView
+    view = ModelView(str(out))
+    rows = {r["name"]: r for r in view.initializers()}
+    data = out.read_bytes()
+
+    def payload(name, dtype):
+        r = rows[name]
+        off = view.external_blob_trailer + r["offset"]
+        return np.frombuffer(data[off:off + r["size"]], dtype=dtype)
+    return view, rows, payload
+
+
+def _pool_sources(tensors, L, experts, get):
+    pre = f"model.layers.{L}.mlp.experts."
+    return (
+        (f"layers.{L}.mlp.experts.gate_up_proj",
+         [get(f"{pre}{e}.{p}") for e in range(experts)
+          for p in ("gate_proj", "up_proj")]),
+        (f"layers.{L}.mlp.experts.down_proj",
+         [get(f"{pre}{e}.down_proj") for e in range(experts)]))
+
+
+@pytest.mark.parametrize("fmt,group", [("kq3", 32), ("kq4", 32), ("kq2", 32)])
+def test_converter_writes_kq_pools(tmp_path, fmt, group):
+    """--expert-quant kq<b>: K-major codes + an fp16 (scale, zero) table
+    [E, R, C / G, 2] per pool, exactly quant_payload's encoding of the
+    checkpoint values, and the ops get the table."""
+    safetensors = pytest.importorskip("safetensors.torch")
+    from onnx2vkop import quant_payload
+    bits = int(fmt[2])
+    ckpt = _tiny(str(tmp_path / "ckpt"), experts=4, top_k=2)
+    out = tmp_path / "m.vkopbin"
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", ckpt,
+         "-o", str(out), "-q", "fp16", "--expert-quant", fmt,
+         "--group-size", str(group)],
+        cwd=_PYPI, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+    assert f"4 expert pool(s) -> K-major {fmt} g{group}" in p.stdout
+
+    view, rows, payload = _trailer(out)
+    tensors = {}
+    for f in os.listdir(ckpt):
+        if f.endswith(".safetensors"):
+            tensors.update(safetensors.load_file(os.path.join(ckpt, f)))
+    for L in range(2):
+        for name, parts in _pool_sources(
+                tensors, L, 4, lambda k: tensors[k + ".weight"]):
+            src = torch.cat([t.float().reshape(-1, t.shape[-1])
+                             for t in parts]).numpy()           # [E*R, C]
+            rws, c = src.shape
+            ng = c // group
+            s, z, _ = quant_payload.kq_scale_zero(
+                src.reshape(rws, ng, group), bits)
+            table = np.stack([s, z], -1).astype(np.float16)
+            codes = quant_payload.kq_codes(src.reshape(rws, ng, group),
+                                           table, bits)
+            words = quant_payload.kq_pack_rows(codes.reshape(rws, c), bits)
+            assert rows[name]["dtype"] == fmt
+            assert rows[name + "_kq_table"]["dtype"] == "float16"
+            np.testing.assert_array_equal(payload(name, "<u4"),
+                                          words.reshape(-1))
+            np.testing.assert_array_equal(
+                payload(name + "_kq_table", np.float16), table.reshape(-1))
+    ins = {n["name"]: [i["name"] for i in n["inputs"]]
+           for n in view.nodes() if n["op_type"] in ("MoeGateUp", "MoeDown")}
+    assert (all(v[-1].endswith("_kq_table") for v in ins.values())
+            and len(ins) == 4)
+
+
+def _gptq4_trio(w, group, rng):
+    """auto_gptq v1 4-bit trio of an [N, K] weight: RTN with an integer zero
+    per (group, column); returns (tensors, codes [N, K], scales [N, G],
+    zeros [N, G])."""
+    n, k = w.shape
+    g = w.reshape(n, k // group, group)
+    lo, hi = g.min(-1), g.max(-1)
+    # Half the groups get a NEGATIVE scale, as sym AutoRound / GPTQ exports
+    # carry: code 0 then sits at the group's max.
+    neg = rng.rand(*lo.shape) < 0.5
+    s = (np.maximum((hi - lo) / 15.0, 1e-4) * np.where(neg, -1, 1)).astype(
+        np.float16)
+    sf = s.astype(np.float32)
+    z = np.clip(np.round(-np.where(neg, hi, lo) / sf), 0, 15)
+    q = np.clip(np.round(g / sf[..., None] + z[..., None]), 0, 15)
+    q = q.reshape(n, k).astype(np.uint32)
+    qkn = q.T                                            # [K, N]
+    qw = np.zeros((k // 8, n), dtype=np.uint32)
+    for j in range(8):
+        qw |= qkn[j::8] << np.uint32(4 * j)
+    zs = (z.T.astype(np.uint32) - 1) & 15                # v1: stored z - 1
+    qz = np.zeros((k // group, n // 8), dtype=np.uint32)
+    for j in range(8):
+        qz |= zs[:, j::8] << np.uint32(4 * j)
+    t = {"qweight": torch.from_numpy(qw.view(np.int32).copy()),
+         "qzeros": torch.from_numpy(qz.view(np.int32).copy()),
+         "scales": torch.from_numpy(s.T.copy())}
+    return t, q, sf, z.astype(np.float32)
+
+
+def test_gptq_experts_import_as_kq4_exactly(tmp_path):
+    """A GPTQ MoE checkpoint (experts as qweight/qzeros/scales trios): the
+    pools stack the virtual dequantized experts, and --expert-quant kq4 at
+    the checkpoint's group keeps its codes and (scale, zero) bit for bit."""
+    st = pytest.importorskip("safetensors.torch")
+    group = 32
+    ckpt = tmp_path / "ckpt"
+    _tiny(str(ckpt), experts=4, top_k=2)
+    tensors = {}
+    for f in os.listdir(ckpt):
+        if f.endswith(".safetensors"):
+            tensors.update(st.load_file(os.path.join(ckpt, f)))
+            os.remove(os.path.join(ckpt, f))
+    os.remove(os.path.join(ckpt, "model.safetensors.index.json"))
+    rng = np.random.RandomState(0)
+    ref = {}
+    out_t = {}
+    for name, t in tensors.items():
+        if ".mlp.experts." in name and name.endswith(".weight"):
+            base = name[:-len(".weight")]
+            trio, q, s, z = _gptq4_trio(t.float().numpy(), group, rng)
+            for kk, v in trio.items():
+                out_t[f"{base}.{kk}"] = v
+            ref[base] = (q, s, z)
+        else:
+            out_t[name] = t.contiguous()
+    st.save_file(out_t, str(ckpt / "model.safetensors"))
+    cfg = json.loads((ckpt / "config.json").read_text())
+    cfg["quantization_config"] = {"quant_method": "gptq", "bits": 4,
+                                  "group_size": group, "desc_act": False,
+                                  "sym": False}
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+
+    out = tmp_path / "m.vkopbin"
+    p = subprocess.run(
+        [sys.executable, "-m", "onnx2vkop.cli", "--hf-checkpoint", str(ckpt),
+         "-o", str(out), "-q", "fp16", "--expert-quant", "kq4",
+         "--group-size", str(group)],
+        cwd=_PYPI, capture_output=True, text=True)
+    assert p.returncode == 0, (p.stdout + p.stderr)[-3000:]
+    from onnx2vkop import quant_payload
+    view, rows, payload = _trailer(out)
+    assert any((x[1] < 0).any() for x in ref.values())
+    for L in range(2):
+        for name, parts in _pool_sources(None, L, 4, lambda k: ref[k]):
+            q = np.concatenate([x[0] for x in parts])
+            s = np.concatenate([x[1] for x in parts])
+            z = np.concatenate([x[2] for x in parts])
+            words = quant_payload.kq_pack_rows(q.astype(np.uint8), 4)
+            np.testing.assert_array_equal(payload(name, "<u4"),
+                                          words.reshape(-1))
+            tab = payload(name + "_kq_table", np.float16).reshape(
+                q.shape[0], -1, 2).astype(np.float32)
+            np.testing.assert_array_equal(tab[..., 0], s)
+            np.testing.assert_array_equal(tab[..., 1], z)
+    assert "group(s) take a GPTQ checkpoint's table" in p.stdout
+    total = sum(1 for line in p.stdout.splitlines() if "K-major kq4" in line)
+    assert total == 1

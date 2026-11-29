@@ -196,8 +196,19 @@ def check(model) -> None:
     cfg = model.config
     qm = getattr(cfg, "quantization_config", None)
     if qm is not None:
-        raise HFImportError(f"quantized checkpoint ({qm}): expert weights are "
-                            f"not fp16/bf16 parameters; dequantize first")
+        # A GPTQ / AutoRound (auto_gptq packing) checkpoint is read through
+        # gptq_source: hf_import gives every qweight/qzeros/scales trio a
+        # virtual fp16 X.weight, so the experts stack like float tensors
+        # (and --expert-quant kq<bits> keeps their codes). Others refused.
+        qd = qm if isinstance(qm, dict) else (
+            qm.to_dict() if hasattr(qm, "to_dict") else {})
+        method = str(qd.get("quant_method", "")).lower()
+        packing = str(qd.get("packing_format", "") or "").lower()
+        if not (method == "gptq" or ("auto" in method and "round" in method
+                                     and "gptq" in packing)):
+            raise HFImportError(f"quantized checkpoint ({qm}): expert "
+                                f"weights are not fp16/bf16 parameters; "
+                                f"dequantize first")
     if cfg.decoder_sparse_step not in (None, 1) or cfg.mlp_only_layers:
         raise HFImportError(
             f"decoder_sparse_step={cfg.decoder_sparse_step}, mlp_only_layers="

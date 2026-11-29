@@ -358,13 +358,17 @@ Examples:
              "onnx2vkop/exclusion.py.",
     )
     parser.add_argument(
-        "--expert-quant", choices=("none", "int8"), default="none",
+        "--expert-quant", choices=("none", "int8", "kq2", "kq3", "kq4"),
+        default="none",
         help="Weight format of routed MoE expert pools (MoeGateUp/MoeDown, "
              "e.g. qwen2_moe via --hf-checkpoint), independent of -q: int8 is "
              "symmetric per-row int8 with fp32 row scales, streamed from the "
              "checkpoint. The pools dominate an MoE's size and its per-token "
              "weight traffic, so int8 here halves both while the dense layers "
-             "keep -q's width.")
+             "keep -q's width. kq2/kq3/kq4: K-major affine low-bit codes with "
+             "an fp16 (scale, zero) pair per --group-size inputs of each pool "
+             "row (a multiple of 32); from a GPTQ checkpoint of the same bits "
+             "and group the checkpoint's own codes and table are kept.")
     parser.add_argument(
         "--keep-bf16", action="store_true",
         help="Keep a bfloat16 source weight as bfloat16 instead of "

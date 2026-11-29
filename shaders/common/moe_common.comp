@@ -1,6 +1,8 @@
 // Shared by shaders/buffer/moe_gate_up.comp and moe_down.comp
 // (ops/MoeFFN.hpp). Included after the including shader has declared uP (the
-// MoePC push constants), uIds, uW, uScale and uRoute.
+// MoePC push constants), uIds, uW, uScale and uRoute, plus MOE_ACT(i) (one
+// activation) and moe_act_block(i, av) (32 activations from i, i % 32 == 0,
+// as 8 vec4).
 //
 // Modes (uP.mode):
 //   0  GEMV: one workgroup per (token or token-slot, band of output rows),
@@ -27,13 +29,107 @@
 #define MOE_MAX_E 256
 
 // The expert pool is bound as raw words and decoded per element, so one
-// pipeline serves all three pool formats (uP.w_int8):
+// pipeline serves every pool format (uP.w_fmt):
 //   0: the activation width -- fp32 bits (base build) or two halves per word
 //      (-DFP16 build)
 //   1: int8 codes, four per word, times a per-row fp32 scale (uScale), which
 //      the caller applies once after the row's dot product
+//   2, 3, 4: K-major affine kq2/kq3/kq4 (core::ElemKind::kKq2): each pool row
+//      (one output of one expert, C inputs) is a run of C / 32 blocks of
+//      w_fmt words, packed as shaders/buffer/matmul_lowbit.comp documents;
+//      uScale holds fp16 (scale, zero) pairs, one word per (row, K group of
+//      uP.group), and w = scale * (q - zero). Dequantized here (kq_at,
+//      moe_kq_dot), so the caller applies no scale.
+#define MOE_FMT_INT8 1
+#define MOE_FMT_KQ 2      // w_fmt >= this: kq, w_fmt = the code width
+
+// The code of input k of pool row `row` (C inputs per row).
+uint kq_code(uint row, uint k, uint C) {
+    const uint bits = uint(uP.w_fmt);
+    const uint wb = (row * (C >> 5) + (k >> 5)) * bits;
+    const uint kk = k & 31u;
+    if (bits == 4u) {
+        const uint r = kk & 7u;
+        return (uW.data[wb + (kk >> 3)] >> (8u * (r & 3u) + 4u * (r >> 2))) &
+               15u;
+    }
+    const uint r = kk & 15u;
+    uint q = (uW.data[wb + (kk >> 4)] >> (8u * (r & 3u) + 2u * (r >> 2))) & 3u;
+    if (bits == 3u) {
+        q |= ((uW.data[wb + 2u] >> (8u * (kk & 3u) + (kk >> 2))) & 1u) << 2;
+    }
+    return q;
+}
+
+vec2 kq_scale_zero(uint row, uint k, uint C) {
+    const uint ngr = C / uint(uP.group);
+    return unpackHalf2x16(
+        floatBitsToUint(uScale.data[row * ngr + k / uint(uP.group)]));
+}
+
+// One dequantized kq weight (the grouped SIMT tile's per-element read).
+float kq_at(uint row, uint k, uint C) {
+    const vec2 sz = kq_scale_zero(row, k, C);
+    return sz.x * (float(kq_code(row, k, C)) - sz.y);
+}
+
+// sum over the block's 32 k of av[k] * q[k] / 255 (unorm decode: one
+// unpackUnorm4x8 covers four consecutive k). wb = the block's first word.
+float kq_block_dot(uint wb, vec4 av[8]) {
+    const uint bits = uint(uP.w_fmt);
+    float d = 0.0;
+    if (bits == 4u) {
+        for (int j = 0; j < 4; ++j) {
+            const uint x = uW.data[wb + uint(j)];
+            d += dot(av[2 * j], unpackUnorm4x8(x & 0x0F0F0F0Fu)) +
+                 dot(av[2 * j + 1], unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu));
+        }
+    } else if (bits == 2u) {
+        for (int j = 0; j < 2; ++j) {
+            const uint x = uW.data[wb + uint(j)];
+            for (int p = 0; p < 4; ++p) {
+                d += dot(av[4 * j + p],
+                         unpackUnorm4x8((x >> (2 * p)) & 0x03030303u));
+            }
+        }
+    } else {
+        const uint x0 = uW.data[wb], x1 = uW.data[wb + 1u],
+                   h = uW.data[wb + 2u];
+        for (int t = 0; t < 8; ++t) {
+            const uint lo = ((t < 4 ? x0 : x1) >> (2 * (t & 3))) & 0x03030303u;
+            const uint hi = ((h >> t) & 0x01010101u) << 2;
+            d += dot(av[t], unpackUnorm4x8(lo | hi));
+        }
+    }
+    return d;
+}
+
+// Mode 0's row dot product for a kq pool, dequantized: lane l takes the
+// row's 32-k blocks l, l + LANES, ..., so a warp reads LANES consecutive
+// blocks of one row (coalesced). The zero term rides on the block's
+// activation sum: sum a s (q - z) = s (sum a q - z sum a).
+float moe_kq_dot(uint xb, uint row, uint C, uint lane) {
+    const uint nb = C >> 5;
+    const uint bits = uint(uP.w_fmt);
+    const uint ngr = C / uint(uP.group);
+    const uint gpb = uint(uP.group) >> 5;
+    float s = 0.0;
+    for (uint kb = lane; kb < nb; kb += LANES) {
+        vec4 av[8];
+        moe_act_block(xb + kb * 32u, av);
+        const vec4 a4 = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] +
+                        av[7];
+        const float asum = a4.x + a4.y + a4.z + a4.w;
+        const float d = kq_block_dot((row * nb + kb) * bits, av);
+        const vec2 sz = unpackHalf2x16(
+            floatBitsToUint(uScale.data[row * ngr + kb / gpb]));
+        s += sz.x * (d * 255.0 - sz.y * asum);
+    }
+    return s;
+}
+
 float pool_at(uint i) {
-    if (uP.w_int8 != 0) {
+    if (uP.w_fmt == MOE_FMT_INT8) {
         const uint w = uW.data[i >> 2];
         return float(bitfieldExtract(int(w), int((i & 3u) * 8u), 8));
     }
@@ -45,8 +141,16 @@ float pool_at(uint i) {
 #endif
 }
 
+// Element k of pool row `row` (C inputs per row), dequantized for kq and
+// unscaled for int8 (whose caller applies the row scale).
+float pool_val(uint row, uint k, uint C) {
+    if (uP.w_fmt >= MOE_FMT_KQ) return kq_at(row, k, C);
+    return pool_at(row * C + k);
+}
+
 // Mode 0's row dot product: sum over k < n of act[xb + k] * pool[wb + k],
-// unscaled (an int8 caller applies the row scale). LANES lanes share the row.
+// unscaled (an int8 caller applies the row scale; a kq row comes back
+// dequantized). LANES lanes share the row.
 // MOE_ACT(i) is the including shader's activation read (x or h).
 //
 // Lanes stride over whole pool WORDS -- four int8 codes or two halves -- so a
@@ -55,8 +159,9 @@ float pool_at(uint i) {
 // quarter of that and ran the decode GEMV near 165-230 GB/s; it stays as the
 // fallback when the row is not word-aligned.
 float moe_row_dot(uint xb, uint wb, uint n, uint lane) {
+    if (uP.w_fmt >= MOE_FMT_KQ) return moe_kq_dot(xb, wb / n, n, lane);
     float s = 0.0;
-    if (uP.w_int8 != 0) {
+    if (uP.w_fmt == MOE_FMT_INT8) {
         if (((wb | n) & 3u) == 0u) {
             const uint w0 = wb >> 2;
             const uint nw = n >> 2;

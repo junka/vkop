@@ -302,11 +302,12 @@ struct alignas(16) MoePC {
     int hidden;      // H
     int inter;       // I
     int num_experts; // E
-    int w_int8;      // 1: the pool is int8 codes with an fp32 scale per row
+    int w_fmt;       // pool: 0 activation width, 1 int8 codes + fp32 row
+                     // scales, 2/3/4 K-major kq2/kq3/kq4 + fp16 (scale, zero)
     int mode;        // 0 GEMV, 1 route, 2 grouped GEMM, 3 combine (MoeDown)
     int max_tiles;   // route table size (shaders/common/moe_common.comp)
     int tile_rows;   // rows per route tile: 32 (SIMT grouped) or 64 (coop8)
-    int _pad0;
+    int group;       // kq pools: K values per (scale, zero) pair
     int _pad1;
     int _pad2;
 };

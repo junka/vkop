@@ -296,7 +296,55 @@ uvec4 i8x8_half8(uvec2 w) {
 //   int8:      the eight codes in .xy (decoded by the stage, scaled in the
 //              epilogue);
 //   int4:      already the eight halves of code * scale[k / group][n + j].
+#ifdef MOE_GROUPED
+// K-major kq expert pool (MoeGateUp / MoeDown with a kq2/3/4 pool, see
+// ops/MoeFFN.hpp): uPC.a_dim = the code width (2/3/4; 0 = not kq -- a_dim is
+// a repeat_kv field this build never reads) and uPC.group its K group. The
+// pool is [E * N rows, K] with each row a run of K / 32 blocks of BITS words
+// (shaders/buffer/matmul_lowbit.comp has the in-block packing) and an fp16
+// (scale, zero) pair per (row, group) at binding 4, w = scale * (q - zero).
+// Staged word idx (eight k of one transB row: row = idx / (K / 8)) is decoded
+// and dequantized here, so the stage stores it like an fp16 word.
+uvec4 kq_load8(int idx) {
+    const uint k8 = uint(uPC.K) >> 3;
+    const uint row = uint(idx) / k8;
+    const uint k = (uint(idx) % k8) * 8u;
+    const uint bits = uint(uPC.a_dim);
+    const uint wb = (row * (uint(uPC.K) >> 5) + (k >> 5)) * bits;
+    const uint kk = k & 31u;                 // 0, 8, 16 or 24
+    vec4 lo, hi;
+    if (bits == 4u) {
+        const uint x = uInputBW4.data[wb + (kk >> 3)];
+        lo = unpackUnorm4x8(x & 0x0F0F0F0Fu) * 255.0;
+        hi = unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu) * 255.0;
+    } else {
+        const uint x = uInputBW4.data[wb + (kk >> 4)];
+        const uint t = kk >> 2;              // k / 4 of the first value
+        const uint p = t & 3u;               // its bit pair in word kk / 16
+        uint l0 = (x >> (2u * p)) & 0x03030303u;
+        uint l1 = (x >> (2u * p + 2u)) & 0x03030303u;
+        if (bits == 3u) {
+            const uint h = uInputBW4.data[wb + 2u];
+            l0 |= ((h >> t) & 0x01010101u) << 2;
+            l1 |= ((h >> (t + 1u)) & 0x01010101u) << 2;
+        }
+        lo = unpackUnorm4x8(l0) * 255.0;
+        hi = unpackUnorm4x8(l1) * 255.0;
+    }
+    const uint ngr = uint(uPC.K / uPC.group);
+    const vec2 sz = unpackHalf2x16(
+        floatBitsToUint(uScale.data[row * ngr + k / uint(uPC.group)]));
+    lo = sz.x * (lo - sz.y);
+    hi = sz.x * (hi - sz.y);
+    return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw),
+                 packHalf2x16(hi.xy), packHalf2x16(hi.zw));
+}
+#endif
+
 uvec4 load_b(int idx, int k, int n) {
+#ifdef MOE_GROUPED
+    if (uPC.a_dim != 0) return kq_load8(idx);
+#endif
     if (uPC.w4 != 0) {
         const uint w = uInputBW4.data[idx];
         const int sb = (k / uPC.group) * uPC.N + n;

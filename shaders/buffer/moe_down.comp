@@ -6,7 +6,8 @@
 //   y[t,m] = sum_s w[t*K + s] * (h[t,s] . W[e_s, m]),   e_s = ids[t*K + s]
 //
 // W is the layer's expert pool [E, H, I], each row an (out, in) row of I
-// inputs (an int8 pool adds one fp32 scale per pool row, [E, H]).
+// inputs (an int8 pool adds one fp32 scale per pool row, [E, H]; a kq2/3/4
+// pool its fp16 (scale, zero) table [E, H, I / group, 2] in the same slot).
 //
 // Paths (modes, see ../common/moe_common.comp):
 //   mode 0, decode: workgroup (t, band of 8 outputs), 32 lanes per output
@@ -50,16 +51,30 @@ layout(push_constant) uniform PC_uMoe {
     int hidden;
     int inter;
     int num_experts;
-    int w_int8;     // 1: the pool is int8 codes with per-row scales
+    int w_fmt;      // pool format: 0 float, 1 int8 + row scales, 2/3/4 kq
+                    // (see ../common/moe_common.comp)
     int mode;       // 0 GEMV, 1 route, 2 grouped, 3 combine
     int max_tiles;  // modes 1/2: route table size, see moe_common.comp
     int tile_rows;  // rows per route tile (32 here; 64 for the coop8 GEMM)
-    int _pad0;
+    int group;      // kq: K values per (scale, zero) pair
     int _pad1;
     int _pad2;
 } uP;
 
 #define MOE_ACT(i) float(uH.data[i])
+// The same binding as 16-byte words, for kq's 32-activation blocks.
+layout(set = 0, binding = 1) readonly buffer Hin4 { uvec4 data[]; } uH4;
+void moe_act_block(uint i, out vec4 av[8]) {
+#ifdef FP16
+    for (int j = 0; j < 4; ++j) {
+        const uvec4 w = uH4.data[(i >> 3) + uint(j)];
+        av[2 * j] = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        av[2 * j + 1] = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+    }
+#else
+    for (int j = 0; j < 8; ++j) av[j] = uintBitsToFloat(uH4.data[(i >> 2) + uint(j)]);
+#endif
+}
 #include "../common/moe_common.comp"
 
 // ---------------------------------------------------------------- mode 0
@@ -85,7 +100,7 @@ void gemv() {
             const uint wbase = (e * H + row) * I;
             const uint hbase = ts * I;
             float part = moe_row_dot(hbase, wbase, I, lane);
-            if (uP.w_int8 != 0) part *= uScale.data[e * H + row];
+            if (uP.w_fmt == MOE_FMT_INT8) part *= uScale.data[e * H + row];
             acc += wt * part;
         }
     }
@@ -128,7 +143,7 @@ void grouped() {
             hs[a][kk] = (rid >= 0 && k < I)
                             ? float(uH.data[uint(rid) * I + k]) : 0.0;
             const uint n = n_base + a;
-            ws[a][kk] = (n < H && k < I) ? pool_at((e * H + n) * I + k) : 0.0;
+            ws[a][kk] = (n < H && k < I) ? pool_val(e * H + n, k, I) : 0.0;
         }
         barrier();
         for (uint kk = 0u; kk < MOE_TK; ++kk) {
@@ -143,7 +158,7 @@ void grouped() {
         const uint n = n_base + ng * 4u + j;
         if (n >= H) continue;
         float v = acc[j];
-        if (uP.w_int8 != 0) v *= uScale.data[e * H + n];
+        if (uP.w_fmt == MOE_FMT_INT8) v *= uScale.data[e * H + n];
         uYs.data[uint(rid) * H + n] = ELEM(v);
     }
 }

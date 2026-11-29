@@ -9,7 +9,9 @@
 // rows 0..I-1, up rows I..2I-1, each row an (out, in) row of H inputs), so the
 // expert is chosen here, on the GPU, from the router's ids. An int8 pool
 // (onnx2vkop --expert-quant int8) carries one fp32 scale per pool row,
-// [E, 2I]; the row's dot product is scaled once at the end.
+// [E, 2I]; the row's dot product is scaled once at the end. A kq2/3/4 pool
+// (onnx2vkop --expert-quant kq<b>; K-major, ../common/moe_common.comp) takes
+// that slot for its fp16 (scale, zero) table [E, 2I, H / group, 2].
 //
 // Two paths (modes, see ../common/moe_common.comp):
 //   mode 0, decode: workgroup (t*K + s, band of 8 outputs), LANES lanes per
@@ -47,16 +49,30 @@ layout(push_constant) uniform PC_uMoe {
     int hidden;
     int inter;
     int num_experts;
-    int w_int8;     // 1: the pool is int8 codes with per-row scales
+    int w_fmt;      // pool format: 0 float, 1 int8 + row scales, 2/3/4 kq
+                    // (see ../common/moe_common.comp)
     int mode;       // 0 GEMV, 1 route, 2 grouped
     int max_tiles;  // modes 1/2: route table size, see moe_common.comp
     int tile_rows;  // rows per route tile (32 here; 64 for the coop8 GEMM)
-    int _pad0;
+    int group;      // kq: K values per (scale, zero) pair
     int _pad1;
     int _pad2;
 } uP;
 
 #define MOE_ACT(i) float(uX.data[i])
+// The same binding as 16-byte words, for kq's 32-activation blocks.
+layout(set = 0, binding = 1) readonly buffer X4 { uvec4 data[]; } uX4;
+void moe_act_block(uint i, out vec4 av[8]) {
+#ifdef FP16
+    for (int j = 0; j < 4; ++j) {
+        const uvec4 w = uX4.data[(i >> 3) + uint(j)];
+        av[2 * j] = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        av[2 * j + 1] = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+    }
+#else
+    for (int j = 0; j < 8; ++j) av[j] = uintBitsToFloat(uX4.data[(i >> 2) + uint(j)]);
+#endif
+}
 #include "../common/moe_common.comp"
 
 float silu_mul(float g, float u) { return g / (1.0 + exp(-g)) * u; }
@@ -99,7 +115,7 @@ void gemv() {
     if (lane == 0u && live) {
         float gs = red_g[lid];
         float us = red_u[lid];
-        if (uP.w_int8 != 0) {
+        if (uP.w_fmt == MOE_FMT_INT8) {
             gs *= uScale.data[e * 2u * I + row];
             us *= uScale.data[e * 2u * I + I + row];
         }
@@ -141,8 +157,8 @@ void grouped() {
                             ? float(uX.data[(uint(rid) / K) * H + k]) : 0.0;
             const uint n = n_base + a;
             const bool wl = n < I && k < H;
-            wg[a][kk] = wl ? pool_at((e * 2u * I + n) * H + k) : 0.0;
-            wu[a][kk] = wl ? pool_at((e * 2u * I + I + n) * H + k) : 0.0;
+            wg[a][kk] = wl ? pool_val(e * 2u * I + n, k, H) : 0.0;
+            wu[a][kk] = wl ? pool_val(e * 2u * I + I + n, k, H) : 0.0;
         }
         barrier();
         for (uint kk = 0u; kk < MOE_TK; ++kk) {
@@ -161,7 +177,7 @@ void grouped() {
         if (n >= I) continue;
         float gs = g[j];
         float us = u[j];
-        if (uP.w_int8 != 0) {
+        if (uP.w_fmt == MOE_FMT_INT8) {
             gs *= uScale.data[e * 2u * I + n];
             us *= uScale.data[e * 2u * I + I + n];
         }
