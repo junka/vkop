@@ -869,14 +869,27 @@ deleted on 2026-11-28. The exporters rebuild any of them.
   in 3.77 s, about 9.3 TFLOP/s. The bf16 range scaling costs ≤ 1.5–4 %, and
   most of the rest of the gap to fp16 (3.22 s) is the bf16→fp16 staging
   conversion. Larger flash tiles do not fit the 32 KB threadgroup memory.
-- VAE, one 320-px tile call (2805 tokens), 2.74 s GPU:
-  - MatMul 70 %, coop8 at ~7 TFLOP/s (K = 2048 is short);
-  - attention 16 %;
-  - Slice 6 %, FusedElemwise 3.5 %, Gemm-bias Add 2.4 % (0.86 ms each, a slow
-    broadcast path).
-
-  The FFN is the same gate|up GLU as the DiT's fc1. A SwiGLU fold needs the w1
-  bias handled (MatMul → Add → Slice), worth ~5 % of the VAE.
+- VAE. A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
+  mode on a cool GPU. Inside the 1080p run it averaged 2.33 s, and 1.92 s at
+  768p: the GPU is hot after the DiT. (`VKOP_GRAPH_SEGMENT=8` /
+  `MAX_INFLIGHT=2`, which the driver sets for the DiT, stay set for the decode
+  but cost nothing there.)
+  - The per-op profile (`VKOP_SUBMIT_PROF=1 VKOP_GRAPH_SUBMIT=0`) adds up to
+    2.74 s and puts the int8 GEMMs at ~7 TFLOP/s. `bench_matmul` runs the same
+    shapes (M 2805, bf16 A, int8 B) at 11.2 TFLOP/s, with all-ones or random A
+    (`BENCH_A_RANDOM`). The gap is the per-op path: the GPU idles between
+    submits and its clock drops, so read that profile for ratios, not for
+    TFLOP/s. In graph mode the GEMMs are near the coop8 ceiling.
+  - Ratios from that profile: MatMul 70 %, attention 16 %, Slice 6 %,
+    FusedElemwise 3.5 %, Gemm-bias Add 2.4 %.
+  - Decoded work is ~1.95× the output, set by comfy's tiling: 1080p is
+    3 temporal clips (7 latents, 2 overlapping, 21 decoded for 17) ×
+    4 × 8 spatial 320-px tiles with ≥ 64 px overlap (1.57× the area).
+    Cutting it needs larger tiles (the decoder breaks up past ~320 px) or less
+    overlap (seams), and either changes the output.
+  - The FFN is the same gate|up GLU as the DiT's fc1. A SwiGLU fold needs the
+    w1 bias handled (MatMul → Add → Slice). It removes ~4 passes over the
+    92 MB fc1 output per layer: ~4 % of the VAE, ~6 s at 1080p.
 - The 768p planned-vs-pooled step time (147 vs 133 s) was measured in a fixed
   order on a busy machine. Alternating runs at 704×384 show no difference.
 - Audio VAE speed: ~60 % of its GPU time goes to the 127 alias-free

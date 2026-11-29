@@ -568,6 +568,14 @@ int main(int argc, char **argv) {
             }
             dev->wait_all_done();
         }
+        // BENCH_A_RANDOM: random activations (after the all-ones probe), to
+        // check that timing does not depend on the data (on M5 Max it does not).
+        if (std::getenv("BENCH_A_RANDOM") != nullptr) {
+            if (act_bf16) fill_random_bf16(A); else fill_random_f16(A);
+            A->toCPU();
+            A->copyToGPU(cmdpool);
+            dev->wait_all_done();
+        }
 
         // Every replay re-emits the same timestamp pair, so after the loop the
         // queries hold the LAST replay's span: TOP_OF_PIPE (this cmd reaches the
