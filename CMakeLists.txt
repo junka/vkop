@@ -1243,8 +1243,19 @@ add_custom_target(shader_archive ALL DEPENDS ${VKOP_SHADER_ARCHIVE_FILE})
 add_dependencies(shader_archive compile_shaders)
 
 
+# Metal 4 tensor-op kernels between Vulkan submits (core/MetalBridge.mm,
+# Objective-C++): Apple only; elsewhere the header's inline stubs report
+# unsupported.
+if(APPLE)
+    list(APPEND SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc -fno-objc-msgsend-selector-stubs -fno-objc-msgsend-class-selector-stubs")
+endif()
 # Add executable
 add_library(vkop ${SRC_FILES})
+if(APPLE)
+    target_link_libraries(vkop PUBLIC "-framework Metal" "-framework Foundation")
+endif()
 if(MSVC)
     # The feature descriptors in VulkanDevice.cpp are built with designated
     # initializers; MSVC only accepts those under /std:c++20.
