@@ -1331,9 +1331,22 @@ int main(int argc, char** argv) {
             auto t1 = std::chrono::steady_clock::now();
             seg_tuner.report(1, ms);
             next_id = pick();
+            auto t2 = std::chrono::steady_clock::now();
             out_ids.push_back(static_cast<uint32_t>(next_id));
             // argmax 读回了 logits，GPU 已空闲；本步喂进去的 token 折进状态。
             if (lin.present()) lin.advance();
+            // VKOP_STEP_PROF=1: where the wall time outside Run() goes.
+            static const bool step_prof = std::getenv("VKOP_STEP_PROF") != nullptr;
+            if (step_prof) {
+                auto t3 = std::chrono::steady_clock::now();
+                auto d = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                std::fprintf(stderr,
+                             "[stepprof] inputs=%.3fms run=%.3fms pick=%.3fms "
+                             "advance=%.3fms\n",
+                             d(t_wall, t0), d(t0, t1), d(t1, t2), d(t2, t3));
+            }
             // [seg-replay debug] checksum the raw logits row (NOT the TopK
             // output): if the logits checksum is fresh but argmax disagrees,
             // the TopK post-process read a stale row; if the checksum itself

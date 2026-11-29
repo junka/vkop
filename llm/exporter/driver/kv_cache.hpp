@@ -389,12 +389,28 @@ public:
     // barriers are still required: the producer left `out` in SHADER_WRITE
     // (or TRANSFER_WRITE for the view case) and the next round reads `in` as
     // an SSBO.
+    //
+    // RECORDED ONCE. The pairs' buffers are allocated at load and never move,
+    // so the 2 x layers copies (plus their barriers) are recorded into one
+    // replayable command buffer the first time and re-submitted every round
+    // after; the recording is redone only if a (buffer, offset, size) window
+    // changes. Re-recording each round cost a command-buffer allocation, 4
+    // barriers per pair through the stateful per-buffer access tracking and
+    // the vkCmd* calls. Qwen3.5-0.8B (36 pairs), release build, M5 Max:
+    // advance() 0.44-0.55 -> 0.29-0.32 ms per decode step (llm_chat
+    // VKOP_STEP_PROF=1), identical greedy tokens. The submit + wait remain.
+    //
+    // The barriers are global memory barriers around the copies rather than
+    // per-buffer transitions: those read and update each VulkanBuffer's
+    // tracked access mask, which a recording replayed many rounds later
+    // must not depend on. Before: any prior write/read -> transfer. After:
+    // transfer -> any later shader access (the next round reads `in` and
+    // overwrites `out`).
     void advance() {
         if (pairs_.empty()) return;
         auto dev = cmdpool_->getVulkanDevice();
-        VulkanCommandBuffer cmd(cmdpool_);
-        cmd.begin();
-        size_t recorded = 0;
+        std::vector<CopyWindow> windows;
+        windows.reserve(pairs_.size());
         for (auto &p : pairs_) {
             auto from = core::as_tensor<float>(p.out);
             auto to = core::as_tensor<float>(p.in);
@@ -406,33 +422,58 @@ public:
                 throw std::runtime_error(
                     "LinearState::advance: zero-element state tensor");
             }
-            // Barrier the whole touched window, offsets included: a borrowed
-            // sub-range forwards the barrier to its parent, and passing the
-            // region's own offset keeps a shared parent from being
-            // transitioned for ranges this copy never touches.
-            src->transferReadBarrier(cmd.get(), bytes, src_off);
-            dst->transferWriteBarrier(cmd.get(), bytes, dst_off);
-            VkBufferCopy region{};
-            region.srcOffset = src_off;
-            region.dstOffset = dst_off;
-            region.size = bytes;
-            vkCmdCopyBuffer(cmd.get(), src->getBuffer(), dst->getBuffer(),
-                            1, &region);
-            dst->readBarrier(cmd.get(), bytes, dst_off);
-            src->readBarrier(cmd.get(), bytes, src_off);
-            ++recorded;
+            windows.push_back({src->getBuffer(), src_off, dst->getBuffer(),
+                               dst_off, bytes});
         }
-        cmd.end();
-        // Every pair is either copied or the loop threw; a silent skip here is
-        // exactly the failure the two alias attempts had, so the count is
+        // Every pair is either resolved or the loop threw; a silent skip here
+        // is exactly the failure the two alias attempts had, so the count is
         // checked rather than trusted.
-        if (recorded != pairs_.size()) {
+        if (windows.size() != pairs_.size()) {
             throw std::runtime_error(
-                "LinearState::advance: recorded " + std::to_string(recorded) +
-                " of " + std::to_string(pairs_.size()) + " state copies");
+                "LinearState::advance: resolved " +
+                std::to_string(windows.size()) + " of " +
+                std::to_string(pairs_.size()) + " state copies");
         }
-        cmd.submit(dev->getComputeQueue());
-        cmd.wait();
+        if (!adv_cmd_ || windows != adv_windows_) {
+            if (!adv_cmd_) adv_cmd_ = std::make_unique<VulkanCommandBuffer>(cmdpool_);
+            adv_cmd_->set_replayable(true);  // begin() resets; SIMULTANEOUS_USE
+            adv_cmd_->begin();
+            VkMemoryBarrier pre{};
+            pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            pre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_SHADER_READ_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_READ_BIT;
+            pre.dstAccessMask =
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(adv_cmd_->get(),
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0,
+                                 nullptr, 0, nullptr);
+            for (const auto &w : windows) {
+                VkBufferCopy region{};
+                region.srcOffset = w.src_off;
+                region.dstOffset = w.dst_off;
+                region.size = w.bytes;
+                vkCmdCopyBuffer(adv_cmd_->get(), w.src, w.dst, 1, &region);
+            }
+            VkMemoryBarrier post{};
+            post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            post.srcAccessMask =
+                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_SHADER_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT |
+                                 VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(adv_cmd_->get(),
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                                 &post, 0, nullptr, 0, nullptr);
+            adv_cmd_->end();
+            adv_windows_ = std::move(windows);
+        }
+        adv_cmd_->submit(dev->getComputeQueue());
+        adv_cmd_->wait();
         // The graph's output tensors were never host-resident on this path, so
         // they stay on-GPU. The inputs stay on-GPU too -- copyToGPU's staging
         // path is not used here at all.
@@ -559,10 +600,27 @@ private:
     }
 
 
+    // One state copy as advance() recorded it: the root buffers and byte
+    // windows the replayable recording names.
+    struct CopyWindow {
+        VkBuffer src;
+        VkDeviceSize src_off;
+        VkBuffer dst;
+        VkDeviceSize dst_off;
+        VkDeviceSize bytes;
+        bool operator==(const CopyWindow &o) const {
+            return src == o.src && src_off == o.src_off && dst == o.dst &&
+                   dst_off == o.dst_off && bytes == o.bytes;
+        }
+        bool operator!=(const CopyWindow &o) const { return !(*this == o); }
+    };
+
     std::shared_ptr<core::Runtime> rt_;
     std::shared_ptr<VulkanCommandPool> cmdpool_;
     std::vector<int> layers_;
     std::vector<Pair> pairs_;
+    std::unique_ptr<VulkanCommandBuffer> adv_cmd_;
+    std::vector<CopyWindow> adv_windows_;
 };
 
 } // namespace export_

@@ -1394,7 +1394,6 @@ if(ENABLE_ASAN)
     message(STATUS "AddressSanitizer enabled for target: your_target_name")
 endif()
 
-if (ENABLE_EXAMPLE)
 # The Qwen tokenizer ships its own CMake project under llm/tokenizer/. It is
 # added HERE, before example/, because example/minimax_h3 links it for the
 # --prompt path and a target added later in the file is not visible there.
@@ -1408,6 +1407,7 @@ if (ENABLE_EXAMPLE)
 if (ENABLE_LLM_CHAT AND EXISTS ${CMAKE_SOURCE_DIR}/llm/tokenizer/CMakeLists.txt)
     add_subdirectory(llm/tokenizer llm_tokenizer)
 endif ()
+if (ENABLE_EXAMPLE)
 add_subdirectory(example)
 endif ()
 
