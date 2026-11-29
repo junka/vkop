@@ -1,8 +1,8 @@
 // Checks core/MetalBridge's tensor-op GEMM on K-major affine low-bit weights
 // (kq2 / kq3 / kq4, shaders/buffer/matmul_lowbit.comp has the layout) against
 // the CPU, bf16 and fp16 activations, plain / SwiGLU / column bias, M not a
-// multiple of the 64-row tile; with an argument, times the Qwen3-4B prefill
-// shapes over M.
+// multiple of the tile (1..300 rows); with an argument, times the Qwen3-4B
+// prefill shapes over M against the old unsplit 64-row tile.
 //
 //   cmake --build build-agentA --target vkop -j8
 //   /opt/homebrew/opt/llvm/bin/clang++ -O2 -march=armv8.2-a+fp16 -std=gnu++17 -DVK_ENABLE_BETA_EXTENSIONS -I. -Imodel \
@@ -11,7 +11,10 @@
 //     build-agentA/model/libvload.a -framework Metal -framework Foundation \
 //     -o build-agentA/metal4_kq_probe
 //   build-agentA/metal4_kq_probe          # numerics
-//   build-agentA/metal4_kq_probe t        # + timing
+//   build-agentA/metal4_kq_probe t3       # + timing, kq3 (t2 / t4: that width)
+//   build-agentA/metal4_kq_probe t3 s     # + every (tile rows, K splits)
+// The numerics run every case under the shape heuristic and forced (tile
+// rows, split-K) plans, with negative scales mixed in.
 #include "core/MetalBridge.hpp"
 #include "include/logger.hpp"
 #include "vulkan/VulkanBuffer.hpp"
@@ -112,10 +115,20 @@ int main(int argc, char **argv) {
         {300, 256, 512, 128, false, false}, {37, 128, 256, 32, false, false},
         {64, 192, 384, 64, false, false},   {129, 256, 512, 128, true, false},
         {77, 128, 512, 128, false, true},
+        // small M (split-K / short tiles), Qwen3-like K
+        {1, 192, 2560, 128, false, false},  {3, 256, 1024, 128, true, false},
+        {8, 128, 2560, 128, false, true},   {17, 256, 2048, 64, true, true},
+        {24, 192, 4096, 128, false, false}, {33, 128, 1536, 32, false, false},
+        {48, 256, 1024, 128, true, false},  {63, 128, 2560, 128, false, true},
     };
+    // (tile rows, K splits): 0 = the shape heuristic
+    struct Force { int tm, split; };
+    const Force forces[] = {{0, 0}, {64, 1}, {64, 5}, {32, 4}, {16, 3}, {16, 1}};
     for (int half = 0; half < 2; ++half)
         for (int bits : {2, 3, 4})
-            for (const auto &cs : cases) {
+            for (const auto &cs : cases)
+              for (const auto &fc : forces) {
+                if (cs.M > 64 && fc.tm != 0) continue;
                 const int M = cs.M, N = cs.N, K = cs.K, G = cs.group;
                 const int No = cs.swiglu ? N / 2 : N;
                 Buf bf = alloc(M, N, K, bits, G, No);
@@ -133,7 +146,9 @@ int main(int argc, char **argv) {
                 std::vector<float> sc(size_t(N) * ng), mn(size_t(N) * ng);
                 uint16_t *sp = static_cast<uint16_t *>(bf.S->getMappedMemory());
                 for (size_t i = 0; i < sc.size(); ++i) {
-                    sp[2 * i] = to_half(0.01f + 0.04f * float(rng() % 1000) / 1000.0f);
+                    // GPTQ / AutoRound scales can be negative
+                    const float mag = 0.01f + 0.04f * float(rng() % 1000) / 1000.0f;
+                    sp[2 * i] = to_half(rng() % 4 == 0 ? -mag : mag);
                     sp[2 * i + 1] = to_half(float((1u << bits) - 1) * float(rng() % 1000) / 1000.0f);  // zero
                     sc[i] = from_half(sp[2 * i]);
                     mn[i] = from_half(sp[2 * i + 1]);
@@ -149,6 +164,7 @@ int main(int argc, char **argv) {
                 g.bias = cs.bias ? bf.Bi : nullptr;
                 g.M = M; g.N = N; g.K = K; g.group = G;
                 g.kq = bits; g.swiglu = cs.swiglu; g.half = half;
+                g.force_tm = fc.tm; g.force_split = fc.split;
                 if (!metal4::gemm_kq_eligible(M, N, K, G)) {
                     printf("not eligible\n");
                     return 1;
@@ -161,8 +177,9 @@ int main(int argc, char **argv) {
                     double s = 0;
                     for (int k = 0; k < K; ++k) {
                         const size_t si = size_t(j) * ng + k / G;
-                        s += double(af[size_t(i) * K + k]) *
-                             (double(sc[si]) * (double(codes[size_t(k) * N + j]) - mn[si]));
+                        // the kernel stages each weight rounded to AT
+                        const float w = sc[si] * (float(codes[size_t(k) * N + j]) - mn[si]);
+                        s += double(af[size_t(i) * K + k]) * rnd(w);
                     }
                     if (cs.bias) s = rnd(s) + bv[j];
                     return rnd(s);
@@ -185,26 +202,32 @@ int main(int argc, char **argv) {
                     const double got = half ? from_half(o) : from_bf16(o);
                     const double err = std::fabs(got - ref) / std::max(1.0, std::fabs(ref));
                     worst = std::max(worst, std::isnan(err) ? 1e9 : err);
-                    // staging rounds each dequantized weight to AT (bf16: 8
-                    // bits); SwiGLU multiplies two such rounded products
+                    // output rounding (and SwiGLU's two rounded products)
                     bad += !(err <= (half ? 1.0 / 256 : 1.0 / 32) * (cs.swiglu ? 2 : 1));
                     ++checked;
                 }
                 fails += bad != 0;
-                printf("%-5s kq%d M=%d N=%d K=%d g%d%s%s: %s (%d/%d bad, worst %.2g)\n",
-                       half ? "fp16" : "bf16", bits, M, N, K, G, cs.swiglu ? " swiglu" : "",
-                       cs.bias ? " bias" : "", bad ? "FAIL" : "ok", bad, checked, worst);
+                if (bad || fc.tm == 0)
+                    printf("%-5s kq%d M=%d N=%d K=%d g%d%s%s tm%d s%d: %s (%d/%d bad, worst %.2g)\n",
+                           half ? "fp16" : "bf16", bits, M, N, K, G, cs.swiglu ? " swiglu" : "",
+                           cs.bias ? " bias" : "", fc.tm, fc.split, bad ? "FAIL" : "ok", bad,
+                           checked, worst);
             }
     printf("%s\n", fails ? "SOME FAILED" : "all ok");
     if (!timing) return fails != 0;
 
     // ---- timing: Qwen3-4B (hidden 2560) projections, g128 ----
+    // "t": per shape and M, the default plan, the old 64-row unsplit tile and
+    // the best forced (tile rows, splits); "t3"/"t4"/"t2": that bit width only.
     struct Shape { const char *name; int N, K; bool swiglu; };
     const Shape shapes[] = {{"qkv", 6144, 2560, false}, {"o", 2560, 4096, false},
                             {"gate_up", 19456, 2560, true}, {"down", 2560, 9728, false}};
-    for (int bits : {3, 4, 2}) {
-        for (int M : {8, 16, 32, 64, 128, 256, 512}) {
-            double tot_ms = 0, tot_fl = 0;
+    std::vector<int> bit_list = {3};
+    if (argv[1][1]) bit_list = {argv[1][1] - '0'};
+    const bool sweep = argc > 2;  // print every (tm, split)
+    for (int bits : bit_list) {
+        for (int M : {1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512}) {
+            double tot_def = 0, tot_old = 0, tot_best = 0, tot_fl = 0;
             for (const auto &sh : shapes) {
                 const int No = sh.swiglu ? sh.N / 2 : sh.N;
                 Buf bf = alloc(M, sh.N, sh.K, bits, 128, No);
@@ -214,18 +237,32 @@ int main(int argc, char **argv) {
                 g.a = bf.A; g.b = bf.B; g.c = bf.C; g.s = bf.S;
                 g.M = M; g.N = sh.N; g.K = sh.K; g.group = 128;
                 g.kq = bits; g.swiglu = sh.swiglu; g.half = false;
-                run(g, 3);
-                double ms = 1e30;
-                for (int t = 0; t < 4; ++t) ms = std::min(ms, run(g, 10));
+                auto time = [&](int tm, int split) {
+                    g.force_tm = tm; g.force_split = split;
+                    run(g, 3);
+                    double ms = 1e30;
+                    for (int t = 0; t < 4; ++t) ms = std::min(ms, run(g, 10));
+                    return ms;
+                };
+                const double def = time(0, 0), old = time(64, 1);
+                double best = 1e30;
+                int btm = 0, bs = 0;
+                for (int tm : {64, 32, 16}) {
+                    if (tm > 16 && M <= 8 && tm != 64) continue;
+                    for (int split : {1, 2, 3, 4, 5, 6, 8, 10, 12, 16}) {
+                        if (M > 128 && split > 2) continue;
+                        const double ms = time(tm, split);
+                        if (sweep) printf("    %s M=%d tm%d s%d %.4f\n", sh.name, M, tm, split, ms);
+                        if (ms < best) { best = ms; btm = tm; bs = split; }
+                    }
+                }
                 const double fl = 2.0 * M * sh.N * sh.K;
-                tot_ms += ms;
-                tot_fl += fl;
-                if (M == 512 || M == 8 || M == 64)
-                    printf("  kq%d %-8s M=%-4d N=%-5d K=%-5d %8.3f ms %6.2f TFLOP/s\n", bits, sh.name,
-                           M, sh.N, sh.K, ms, fl / ms / 1e9);
+                tot_def += def; tot_old += old; tot_best += best; tot_fl += fl;
+                printf("  kq%d %-8s M=%-4d default %7.4f ms (%5.2f TF) old %7.4f best %7.4f tm%d s%d\n",
+                       bits, sh.name, M, def, fl / def / 1e9, old, best, btm, bs);
             }
-            printf("kq%d M=%-4d layer(4 GEMMs) %8.3f ms  %6.2f TFLOP/s  x36 layers %7.2f ms\n", bits,
-                   M, tot_ms, tot_fl / tot_ms / 1e9, tot_ms * 36);
+            printf("kq%d M=%-4d layer default %7.4f ms (%5.2f TF) old %7.4f best %7.4f\n", bits, M,
+                   tot_def, tot_fl / tot_def / 1e9, tot_old, tot_best);
         }
     }
     return 0;

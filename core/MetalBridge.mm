@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace vkop {
 namespace metal4 {
@@ -36,7 +37,7 @@ const char *kGemmW4Src = R"(
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct P { int M, N, K, group; };
+struct P { int M, N, K, group, ks, ns, pad0, pad1; };
 
 // AT: the activation / output element type (bfloat or half).
 // WMODE 0: b is a 4-bit payload [K, N] (eight nibbles per uint), scaled per
@@ -56,6 +57,12 @@ struct P { int M, N, K, group; };
 //          ([TN][KC + 8], transpose_right) so a thread's 32 values are
 //          contiguous; KQT 0 stages [KC][TN] like the other modes.
 // BIAS:    bias fp32 [N] added after the scale (before SwiGLU).
+// SPLIT:   split-K: threadgroup z sums k in [z * ks, z * ks + ks) and writes
+//          its fp32 tile to part[z][M][N]; gemm_reduce then sums the ns
+//          slices and runs the epilogue (scale / bias / rounding / SwiGLU),
+//          so the result matches the unsplit kernel up to fp32 summation
+//          order. For small M, where N / TN threadgroups cannot fill the GPU.
+// TM:      rows per tile (64, or 32 / 16 for small M).
 
 // fp8 e4m3fn: its bits moved into an IEEE half's (sign to bit 15, the rest
 // shifted up 7) are the value times 2^-8, subnormals included (NaN codes
@@ -104,10 +111,13 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
                     constant P &p [[buffer(4)]],
                     device const float *bias [[buffer(5)]],
                     device const float *gs [[buffer(6)]],
-                    uint2 tg [[threadgroup_position_in_grid]],
+                    device float *part [[buffer(7)]],
+                    uint3 tg [[threadgroup_position_in_grid]],
                     uint lid [[thread_index_in_threadgroup]]) {
-    const int M = p.M, N = p.N, K = p.K;
+    const int M = p.M, N = p.N;
     const int row0 = int(tg.y) * TM, col0 = int(tg.x) * TN;
+    // this threadgroup's k range (the whole K unless SPLIT)
+    const int kbeg = int(tg.z) * p.ks, K = min(p.K, kbeg + p.ks);
 #if WMODE == 2
     constexpr int SH = TM * TN;
 #elif WMODE == 3 && KQT
@@ -119,7 +129,7 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     threadgroup float shm[SH];
     threadgroup float *sc = shm;
     auto A = tensor<device AT, dextents<int32_t, 2>, tensor_inline>(
-        (device AT *)a, dextents<int32_t, 2>(K, M));
+        (device AT *)a, dextents<int32_t, 2>(p.K, M));
 #if WMODE == 3 && KQT
     constexpr auto desc = matmul2d_descriptor(TM, TN, KC, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -129,16 +139,16 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
 #endif
     matmul2d<desc, execution_simdgroups<4>> op;
     // M edge: m stays dynamic, so the op bounds-checks the last row block.
-    auto mA0 = A.slice<KC, dynamic_extent>(0, row0);
+    auto mA0 = A.slice<KC, dynamic_extent>(kbeg, row0);
 #if WMODE == 2
     auto B = tensor<device AT, dextents<int32_t, 2>, tensor_inline>(
-        (device AT *)b, dextents<int32_t, 2>(N, K));
-    auto mB0 = B.slice<TN, KC>(col0, 0);
+        (device AT *)b, dextents<int32_t, 2>(N, p.K));
+    auto mB0 = B.slice<TN, KC>(col0, kbeg);
     auto acc = op.get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    for (int k0 = 0; k0 < K; k0 += KC) {
+    for (int k0 = kbeg; k0 < K; k0 += KC) {
         auto mA = A.slice<KC, dynamic_extent>(k0, row0);
         auto mB = B.slice<TN, KC>(col0, k0);
         op.run(mA, mB, acc);
@@ -161,9 +171,9 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     device const uint2 *b8 = (device const uint2 *)b;
 #elif WMODE == 3
     device const half2 *sm2 = (device const half2 *)s;
-    const int nb = K >> 5, ngr = K / p.group;
+    const int nb = p.K >> 5, ngr = p.K / p.group;
 #endif
-    for (int k0 = 0; k0 < K; k0 += KC) {
+    for (int k0 = kbeg; k0 < K; k0 += KC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if WMODE == 1
         for (int e = int(lid); e < KC * (TN / 8); e += 128) {
@@ -243,6 +253,13 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
     acc.store(tC);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int rows = min(TM, M - row0);
+#if SPLIT
+    for (int e = int(lid); e < rows * (TN / 4); e += 128) {
+        const int r = e / (TN / 4), o = e - r * (TN / 4);
+        *((device float4 *)(part + (size_t(tg.z) * M + row0 + r) * N + col0) + o) =
+            *((threadgroup const float4 *)(sc + r * TN) + o);
+    }
+#else
     // The product as the Vulkan routes produce it: scaled, rounded to AT,
     // then (BIAS) plus the column bias and rounded again.
     auto val = [&](threadgroup const float *t, int j, int col) {
@@ -278,6 +295,53 @@ kernel void gemm_w4(device const AT *a [[buffer(0)]],
         #pragma unroll
         for (int j = 0; j < 8; ++j) dst[j] = AT(val(t, j, cb + j));
     }
+#endif
+#endif  // SPLIT
+}
+
+// Split-K reduce: one thread per (row, 8 columns) sums the ns fp32 slices of
+// part and runs gemm_w4's epilogue.
+kernel void gemm_reduce(device const float *s [[buffer(2)]],
+                        device AT *c [[buffer(3)]],
+                        constant P &p [[buffer(4)]],
+                        device const float *bias [[buffer(5)]],
+                        device const float *part [[buffer(7)]],
+                        uint gid [[thread_position_in_grid]]) {
+    const int M = p.M, N = p.N, w8 = N >> 3;
+    if (int(gid) >= M * w8) return;
+    const int r = int(gid) / w8, cb = (int(gid) - r * w8) * 8;
+    float t[8];
+    {
+        device const float4 *q = (device const float4 *)(part + size_t(r) * N + cb);
+        float4 lo = q[0], hi = q[1];
+        for (int z = 1; z < p.ns; ++z) {
+            q = (device const float4 *)(part + (size_t(z) * M + r) * N + cb);
+            lo += q[0];
+            hi += q[1];
+        }
+        for (int j = 0; j < 4; ++j) { t[j] = lo[j]; t[4 + j] = hi[j]; }
+    }
+    auto val = [&](int j, int col) {
+        float v = t[j];
+#if WMODE == 1
+        v *= s[col];
+#endif
+#if BIAS
+        v = float(AT(v)) + bias[col];
+#endif
+        return float(AT(v));
+    };
+#if SWIGLU
+    device AT *dst = c + size_t(r) * (N >> 1) + (cb >> 1);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float gt = val(j, cb + j), up = val(4 + j, cb + 4 + j);
+        dst[j] = AT(gt / (1.0f + exp(-gt)) * up);
+    }
+#else
+    device AT *dst = c + size_t(r) * N + cb;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = AT(val(j, cb + j));
 #endif
 }
 )";
@@ -462,8 +526,14 @@ struct Bridge {
     PFN_vkExportMetalObjectsEXT export_fn = nullptr;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    // GEMM variants by gemm_variant(), compiled on first use.
-    std::unordered_map<int, id<MTLComputePipelineState>> gemm;
+    // GEMM variants by gemm_variant(), compiled on first use; gemm_red: the
+    // split-K reduce of a SPLIT variant.
+    std::unordered_map<int, id<MTLComputePipelineState>> gemm, gemm_red;
+    // Split-K fp32 partials (private, grown on demand). Command buffers are
+    // made with unretained references, so a replaced buffer stays alive in
+    // part_old (growth is rare and geometric).
+    id<MTLBuffer> part = nil;
+    std::vector<id<MTLBuffer>> part_old;
     // Attention variants by attn_variant(), compiled on first use; attn_ok:
     // the bf16 D=128 form compiled at init (proves the toolchain).
     std::unordered_map<int, id<MTLComputePipelineState>> attn;
@@ -522,28 +592,80 @@ id<MTLComputePipelineState> compile(id<MTLDevice> dev, const char *defs, const c
     return ps;
 }
 
+// Small-M plan of a kq GEMM (see kq_plan): tile rows and K splits.
+struct Plan {
+    int tm = 0;  // 0: kTM
+    int ns = 1;  // K splits (1: none)
+    int ks = 0;  // k per split, a multiple of kKC
+};
+
 // Pipeline key: bias | swiglu << 1 | half << 2 | wmode << 3 | fmt << 5 |
-// kqt << 8; wmode 0 4-bit, 1 byte, 2 dense, 3 kq (fmt = its bits); half: fp16
-// activations (else bf16). Caller holds br.mu (or is init).
-int gemm_variant(const GemmW4 &g) {
+// kqt << 8 | tm << 9 (0 kTM, 1 32, 2 16) | split << 11; wmode 0 4-bit, 1
+// byte, 2 dense, 3 kq (fmt = its bits); half: fp16 activations (else bf16).
+// Caller holds br.mu (or is init).
+int gemm_variant(const GemmW4 &g, const Plan &pl = Plan()) {
     const int wmode = g.kq ? 3 : g.dense ? 2 : (g.w8 ? 1 : 0);
     const int fmt = g.kq ? g.kq : g.dense ? 0 : g.fmt;
+    const int tmc = pl.tm == 32 ? 1 : pl.tm == 16 ? 2 : 0;
     return (g.bias ? 1 : 0) | (g.swiglu ? 2 : 0) | (g.half ? 4 : 0) | (wmode << 3) |
-           (fmt << 5) | ((g.kq && kKqT) ? 256 : 0);
+           (fmt << 5) | ((g.kq && kKqT) ? 256 : 0) | (tmc << 9) | (pl.ns > 1 ? 2048 : 0);
 }
 
-id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant) {
-    auto &ps = br.gemm[variant];
+id<MTLComputePipelineState> gemm_pipeline(Bridge &br, int variant, bool reduce = false) {
+    auto &ps = (reduce ? br.gemm_red : br.gemm)[variant];
     if (!ps) {
-        char defs[256];
+        const int tmc = (variant >> 9) & 3;
+        char defs[320];
         snprintf(defs, sizeof defs,
                  "#define TM %d\n#define TN %d\n#define KC %d\n#define WMODE %d\n#define AT %s\n"
-                 "#define SWIGLU %d\n#define BIAS %d\n#define FMT %d\n#define KQT %d\n",
-                 kTM, kTN, kKC, (variant >> 3) & 3, (variant & 4) ? "half" : "bfloat",
-                 (variant >> 1) & 1, variant & 1, (variant >> 5) & 7, (variant >> 8) & 1);
-        ps = compile(br.dev, defs, kGemmW4Src, "gemm_w4", "tensor-op GEMM");
+                 "#define SWIGLU %d\n#define BIAS %d\n#define FMT %d\n#define KQT %d\n"
+                 "#define SPLIT %d\n",
+                 tmc == 1 ? 32 : tmc == 2 ? 16 : kTM, kTN, kKC, (variant >> 3) & 3,
+                 (variant & 4) ? "half" : "bfloat", (variant >> 1) & 1, variant & 1,
+                 (variant >> 5) & 7, (variant >> 8) & 1, (variant >> 11) & 1);
+        ps = compile(br.dev, defs, kGemmW4Src, reduce ? "gemm_reduce" : "gemm_w4",
+                     reduce ? "tensor-op GEMM reduce" : "tensor-op GEMM");
     }
     return ps;
+}
+
+// Tile rows / split-K for a kq GEMM. The 64-row tile grid has only N / 64 *
+// ceil(M / 64) threadgroups, too few to fill the GPU at small M (each one
+// walks all of K serially); split K over ns threadgroups (fp32 partials +
+// gemm_reduce) and use a shorter tile when M is small.
+// VKOP_METAL4_KQ_TM=64/32/16 and VKOP_METAL4_KQ_SPLIT=S (1: off) force them.
+Plan kq_plan(const GemmW4 &g) {
+    static const int env_tm = [] {
+        const char *e = std::getenv("VKOP_METAL4_KQ_TM");
+        return e ? std::atoi(e) : 0;
+    }();
+    static const int env_split = [] {
+        const char *e = std::getenv("VKOP_METAL4_KQ_SPLIT");
+        return e ? std::atoi(e) : 0;
+    }();
+    Plan pl;
+    if (!g.kq || kTM != 64) return pl;
+    // The smallest tile that holds every row once (a second row tile would
+    // dequantize B twice), 64 above M = 32.
+    int tm = g.force_tm ? g.force_tm : env_tm;
+    if (tm != 64 && tm != 32 && tm != 16) tm = g.M <= 16 ? 16 : g.M <= 32 ? 32 : 64;
+    pl.tm = tm == 64 ? 0 : tm;
+    // Split K until ~kTargetTgs threadgroups run (4 per core on the 40-core
+    // M5 Max; benchmark/metal4_kq_probe.cpp "t": Qwen3-4B o / down at M <= 64
+    // best at 4-8 splits, qkv at 2, gate_up (304 column tiles) unsplit).
+    constexpr int kTargetTgs = 160;
+    const int tiles = (g.N / kTN) * ((g.M + tm - 1) / tm);
+    int ns = g.force_split > 0   ? g.force_split
+             : env_split > 0     ? env_split
+                                 : (kTargetTgs + tiles - 1) / tiles;
+    const int kblocks = g.K / kKC;
+    if (g.force_split <= 0 && env_split <= 0)
+        ns = std::min(ns, std::max(1, kblocks / 4));  // >= 4 k-steps per split
+    ns = std::max(1, std::min(ns, kblocks));
+    const int per = (kblocks + ns - 1) / ns;
+    pl.ks = per * kKC;
+    pl.ns = (kblocks + per - 1) / per;
+    return pl;
 }
 
 // Attention key: causal | mask << 1 | half << 2 | (D == 128) << 3.
@@ -654,8 +776,21 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
         id<MTLCommandBuffer> cb = [br.queue commandBufferWithUnretainedReferences];
         if (after_sem != VK_NULL_HANDLE) [cb encodeWaitForEvent:br.event(after_sem) value:after_val];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        id<MTLComputePipelineState> ps = gemm_pipeline(br, gemm_variant(g));
-        if (!ps) throw std::runtime_error("metal4: GEMM variant failed to compile");
+        const Plan pl = kq_plan(g);
+        const int variant = gemm_variant(g, pl);
+        id<MTLComputePipelineState> ps = gemm_pipeline(br, variant);
+        id<MTLComputePipelineState> red = pl.ns > 1 ? gemm_pipeline(br, variant, true) : nil;
+        if (!ps || (pl.ns > 1 && !red))
+            throw std::runtime_error("metal4: GEMM variant failed to compile");
+        if (pl.ns > 1) {
+            const NSUInteger need = NSUInteger(pl.ns) * g.M * g.N * sizeof(float);
+            if (!br.part || br.part.length < need) {
+                if (br.part) br.part_old.push_back(br.part);
+                br.part = [br.dev newBufferWithLength:std::max<NSUInteger>(need, br.part ? br.part.length * 2 : 0)
+                                              options:MTLResourceStorageModePrivate];
+                if (!br.part) throw std::runtime_error("metal4: split-K scratch allocation failed");
+            }
+        }
         [e setComputePipelineState:ps];
         [e setBuffer:ma offset:ao atIndex:0];
         [e setBuffer:mb offset:bo atIndex:1];
@@ -675,10 +810,19 @@ void gemm_w4(VulkanDevice *vdev, const GemmW4 &g, VkSemaphore after_sem,
         } else {
             [e setBuffer:ms offset:so atIndex:6];  // unread
         }
-        const int p[4] = {g.M, g.N, g.K, (g.w8 || g.dense) && !g.kq ? 0 : g.group};
+        const int tm = pl.tm ? pl.tm : kTM;
+        const int p[8] = {g.M, g.N, g.K, (g.w8 || g.dense) && !g.kq ? 0 : g.group,
+                          pl.ns > 1 ? pl.ks : g.K, pl.ns, 0, 0};
         [e setBytes:p length:sizeof p atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(g.N / kTN, (g.M + kTM - 1) / kTM, 1)
+        [e setBuffer:(pl.ns > 1 ? br.part : ms) offset:(pl.ns > 1 ? 0 : so) atIndex:7];
+        [e dispatchThreadgroups:MTLSizeMake(g.N / kTN, (g.M + tm - 1) / tm, pl.ns)
             threadsPerThreadgroup:MTLSizeMake(ps.threadExecutionWidth * 4, 1, 1)];
+        if (pl.ns > 1) {
+            // a serial encoder: the reduce starts after every partial landed
+            [e setComputePipelineState:red];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(g.M) * (g.N / 8), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         [e endEncoding];
         [cb encodeSignalEvent:br.done_event value:++br.done_val];
         [cb commit];

@@ -55,6 +55,10 @@ struct GemmW4 {
     bool w8 = false;
     bool dense = false;
     bool half = false;
+    // kq only, for probes: force the tile rows (64 / 32 / 16) and the K
+    // split count (1: none); 0 = the shape heuristic (VKOP_METAL4_KQ_TM /
+    // VKOP_METAL4_KQ_SPLIT override that too).
+    int force_tm = 0, force_split = 0;
 };
 
 // Y = softmax(Q·Kᵀ * scale [+ mask])·V per head, Q/K/V/Y bf16 or fp16
