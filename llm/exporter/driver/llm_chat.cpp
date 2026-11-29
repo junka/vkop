@@ -1422,9 +1422,28 @@ int main(int argc, char** argv) {
         // writes ids to VKOP_SPEC_OUT, compares with VKOP_SPEC_REF if given
         // (the output must equal plain greedy decoding), exits.
         if (std::getenv("VKOP_MTP_DECODE") && !ring) {
+            // A head converted with VKOP_MTP_VOCAB emits `mtp_next_sub`, an
+            // index into that draft vocabulary; the same ids file maps it back.
+            std::vector<int> mtp_vocab;
+            const bool mtp_sub = rt->GetOutput("mtp_next_sub") != nullptr;
+            if (mtp_sub) {
+                const char *vf = std::getenv("VKOP_MTP_VOCAB");
+                if (vf) {
+                    std::ifstream in(vf);
+                    int v;
+                    while (in >> v) mtp_vocab.push_back(v);
+                }
+                if (mtp_vocab.empty()) {
+                    std::printf("[mtp] graph emits mtp_next_sub: set "
+                                "VKOP_MTP_VOCAB to the ids file it was "
+                                "converted with\n");
+                    std::exit(2);
+                }
+                std::sort(mtp_vocab.begin(), mtp_vocab.end());
+            }
             auto read_mtp = [&](int rows) {
                 std::vector<int> v(static_cast<size_t>(rows), -1);
-                auto o = rt->GetOutput("mtp_next");
+                auto o = rt->GetOutput(mtp_sub ? "mtp_next_sub" : "mtp_next");
                 if (!o) {
                     std::printf("[mtp] graph has no mtp_next output (convert "
                                 "with VKOP_MTP=1)\n");
@@ -1433,8 +1452,13 @@ int main(int argc, char** argv) {
                 auto ti = as_tensor<int>(o);
                 ti->copyToCPU(cmdpool);
                 const int n = static_cast<int>(ti->num_elements());
-                for (int i = 0; i < rows && i < n; ++i)
-                    v[i] = ti->at(n - rows + i);
+                for (int i = 0; i < rows && i < n; ++i) {
+                    int x = ti->at(n - rows + i);
+                    if (mtp_sub)
+                        x = (x >= 0 && x < static_cast<int>(mtp_vocab.size()))
+                                ? mtp_vocab[x] : 0;
+                    v[i] = x;
+                }
                 return v;
             };
             int draft = read_mtp(1)[0];   // prefill's last row

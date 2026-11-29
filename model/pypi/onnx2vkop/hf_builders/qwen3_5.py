@@ -34,6 +34,7 @@ I/O (llm.onnx):
 from __future__ import annotations
 
 import dataclasses
+import os
 import types
 from typing import Dict, List
 
@@ -489,6 +490,26 @@ class Qwen3_5LM(nn.Module):
                             for k, v in fold_zero_centered_norms(m).items()})
         self.mtp = m
         self.embed_tokens = lm.embed_tokens
+        # VKOP_MTP_VOCAB=<ids file> (llm/exporter/export/mtp_vocab.py): the
+        # head's logits over that subset only. It only proposes drafts, and
+        # verification keeps the full lm_head, so the subset changes the
+        # acceptance rate, never the output -- while the head stops reading
+        # the whole 248k-row table every round. The rows are a computed
+        # constant (build() gathers them from the checkpoint); the output
+        # becomes `mtp_next_sub`, an index INTO the subset that the driver
+        # maps back with the same file.
+        self.mtp_vocab = None
+        vpath = os.environ.get("VKOP_MTP_VOCAB")
+        if vpath:
+            with open(vpath) as f:
+                ids = sorted({int(x) for x in f.read().split()})
+            vocab = int(self.lm_head.weight.shape[0])
+            if not ids or ids[0] < 0 or ids[-1] >= vocab:
+                raise HFImportError(f"{vpath}: ids outside [0, {vocab})")
+            self.mtp_vocab = ids
+            self.mtp_head_weight = nn.Parameter(torch.empty(
+                len(ids), H, dtype=ref.dtype, device=ref.device),
+                requires_grad=False)
         self.mtp_hidden_pre = os.environ.get("VKOP_MTP_HIDDEN", "post") == "pre"
         self.mtp_cat_he = os.environ.get("VKOP_MTP_CAT", "eh") == "he"
 
@@ -550,7 +571,10 @@ class Qwen3_5LM(nn.Module):
         mlp = layer.mlp
         x = mlp.down_proj(mlp.act_fn(mlp.gate_proj(x)) * mlp.up_proj(x))
         x = residual + x
-        mtp_logits = self.lm_head(m.norm(x))
+        if self.mtp_vocab is not None:
+            mtp_logits = F.linear(m.norm(x), self.mtp_head_weight)
+        else:
+            mtp_logits = self.lm_head(m.norm(x))
         _, mtp_next = torch.topk(mtp_logits, 1, dim=-1)
         return (logits, *presents, *conv_outs, *rec_outs, mtp_present,
                 mtp_next)
@@ -581,7 +605,7 @@ def make_wrapper(model, mtp: bool = False) -> Qwen3_5LM:
 # ---------------------------------------------------------------------------
 
 def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
-           mtp: bool = False):
+           mtp: bool = False, mtp_sub: bool = False):
     """(inputs, input_names, output_names, dynamic_axes).
 
     Every dummy goes on the model's own device: under meta a single CPU tensor
@@ -624,7 +648,8 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
     if mtp:
         k = d.mtp_kv_layer
         input_names += [f"past_key_values_{k}", "mtp_ids"]
-        output_names += [f"present_key_values_{k}", "mtp_next"]
+        output_names += [f"present_key_values_{k}",
+                         "mtp_next_sub" if mtp_sub else "mtp_next"]
     dynamic_axes = {
         "inputs_embeds": {0: "batch", 1: "seq"},
         "position_ids": {1: "batch", 2: "seq"},
@@ -636,7 +661,8 @@ def llm_io(d: Dims, dtype=torch.float16, *, seq: int = 16, device="cpu",
         dynamic_axes[f"present_key_values_{i}"] = {0: "batch", 3: "kv_len"}
     if mtp:
         dynamic_axes["mtp_ids"] = {0: "batch", 1: "seq"}
-        dynamic_axes["mtp_next"] = {0: "batch", 1: "seq"}
+        dynamic_axes["mtp_next_sub" if mtp_sub else "mtp_next"] = {
+            0: "batch", 1: "seq"}
     return inputs, input_names, output_names, dynamic_axes
 
 
@@ -738,6 +764,34 @@ def self_check(model, wrapper, inputs, tol: float = 0.05) -> float:
 # --hf-checkpoint entry
 # ---------------------------------------------------------------------------
 
+def _gather_head_rows(index, prefix, ids):
+    """The lm_head rows `ids` as an fp16 [len(ids), H] array, read from the
+    checkpoint in row chunks (never the whole table at once). A tied head
+    reads the embedding."""
+    import numpy as np
+    from safetensors import safe_open
+    name = common.tied_head_alias(index, prefix).get("lm_head.weight",
+                                                    "lm_head.weight")
+    if name not in index:
+        name = next((k for k in index.entries
+                     if k.endswith("lm_head.weight")), name)
+    entry = index.get(name)
+    want = np.asarray(ids, dtype=np.int64)
+    out = None
+    with safe_open(entry["shard"], "pt") as f:
+        sl = f.get_slice(name)
+        rows, H = sl.get_shape()
+        out = np.empty((len(ids), H), dtype=np.float16)
+        chunk = 16384
+        for s0 in range(0, rows, chunk):
+            sel = np.nonzero((want >= s0) & (want < s0 + chunk))[0]
+            if sel.size == 0:
+                continue
+            block = sl[s0:min(rows, s0 + chunk)].to(torch.float16).numpy()
+            out[sel] = block[want[sel] - s0]
+    return out
+
+
 def build(config, dtype, index) -> GraphSpec:
     from transformers import AutoModelForCausalLM
     if dtype != torch.float16:
@@ -762,7 +816,13 @@ def build(config, dtype, index) -> GraphSpec:
         raise HFImportError(f"unexpected buffers {converted}; only mrope.M "
                             f"has a known value")
     prefix = common.text_prefix(index)
-    inputs, ins, outs, dyn = llm_io(d, dtype, device="meta", mtp=mtp)
+    mtp_sub = mtp and w.mtp_vocab is not None
+    inputs, ins, outs, dyn = llm_io(d, dtype, device="meta", mtp=mtp,
+                                    mtp_sub=mtp_sub)
+    constants = {"mrope.M": w.mrope.M_value.numpy()}
+    if mtp_sub:
+        constants["mtp_head_weight"] = _gather_head_rows(
+            index, prefix, w.mtp_vocab)
     stacks = fused_stacks(d, prefix or "")
     if mtp:
         # The head lives at the checkpoint's top level (`mtp.*`), outside the
@@ -772,7 +832,7 @@ def build(config, dtype, index) -> GraphSpec:
             False))
     return GraphSpec(
         wrapper=w, dummies=inputs, input_names=ins, output_names=outs,
-        dynamic_axes=dyn, constants={"mrope.M": w.mrope.M_value.numpy()},
+        dynamic_axes=dyn, constants=constants,
         aliases=common.tied_head_alias(index, prefix), ckpt_prefix=prefix,
         stacks=stacks,
         addend=dict(w.folded),
@@ -782,4 +842,5 @@ def build(config, dtype, index) -> GraphSpec:
                  "heads": d.num_heads, "kv_heads": d.num_kv,
                  "head_dim": d.head_dim, "rotary_dim": d.rotary_dim,
                  "ckpt_prefix": prefix, "norm_addends": len(w.folded),
-                 "mtp": mtp})
+                 "mtp": mtp,
+                 "mtp_vocab": len(w.mtp_vocab) if mtp_sub else 0})
