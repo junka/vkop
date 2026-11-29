@@ -44,13 +44,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from h3_export_fl2va import hadamard, rotate_in
+from h3_export_fl2va import hadamard, rotate_in, swiglu_perm
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 CFG = dict(dim=2048, heads=32, dim_head=64, layers=36, z=24, eps=1e-5,
-           n_reg=4, rope_pairs=24, out=3 * 4 * 16 * 16, convrot=0)
+           n_reg=4, rope_pairs=24, out=3 * 4 * 16 * 16, convrot=0,
+           swiglu_interleave=0)
 ROT_LINEARS = ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
 
 
@@ -121,8 +122,16 @@ class Block(nn.Module):
         o = torch.matmul(torch.softmax(s, -1), v).squeeze(0).transpose(0, 1)
         x = x + self.attn.to_out(rot(o.reshape(L, H * D))) * self.scale1.to(x.dtype)
         h = self.ff.w1(rot(rms(x, self.norm2.weight, c["eps"])))
-        g, u = h[:, :4 * c["dim"]], h[:, 4 * c["dim"]:]
-        return x + self.ff.w2(rot(F.silu(g) * u)) * self.scale2.to(x.dtype)
+        f = 4 * c["dim"]
+        if c.get("swiglu_interleave"):
+            # w1 rows (and bias) interleaved by swiglu_perm: the converter
+            # folds this tail and the bias into one MatMul (swiglu, col_bias)
+            h4 = h.reshape(-1, f // 4, 2, 4)
+            y = (F.silu(h4[:, :, 0]) * h4[:, :, 1]).reshape(-1, f)
+        else:
+            g, u = h[:, :f], h[:, f:]
+            y = F.silu(g) * u
+        return x + self.ff.w2(rot(y)) * self.scale2.to(x.dtype)
 
 
 class Decoder(nn.Module):
@@ -244,6 +253,11 @@ def main(argv=None):
     ap.add_argument("--num-layers", type=int, default=CFG["layers"])
     ap.add_argument("--reference", default=None)
     ap.add_argument("--clip", default="7,8,8", help="T,H,W of the trace/reference clip")
+    ap.add_argument("--swiglu-interleave", type=int, default=1,
+                    help="store ff.w1 gate/up interleaved four at a time so the "
+                         "converter folds the SwiGLU and the w1 bias into the "
+                         "GEMM (MatMul swiglu=1 col_bias=1); 0 keeps the plain "
+                         "layout")
     ap.add_argument("--convrot", type=int, default=0,
                     help="ConvRot group for a plain checkpoint (256 = the "
                          "repack's recipe); set from the file for int8_convrot")
@@ -255,7 +269,12 @@ def main(argv=None):
         if args.convrot and args.convrot != g:
             raise SystemExit(f"--convrot {args.convrot} but the checkpoint uses {g}")
         print(f"[int8_convrot] {len(quant)} pre-quantized linears, group {g}")
-    c = dict(CFG, layers=args.num_layers, convrot=g)
+    c = dict(CFG, layers=args.num_layers, convrot=g,
+             swiglu_interleave=args.swiglu_interleave)
+    perm = swiglu_perm(2 * 4 * c["dim"])
+    w1_names = ([f"decoder.transformer_blocks.{i}.ff.w1.{t}"
+                 for i in range(c["layers"]) for t in ("weight", "bias")]
+                if c["swiglu_interleave"] else [])
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
 
@@ -278,6 +297,8 @@ def main(argv=None):
                 t = f.get_tensor(name).float()
                 if name in tf:
                     t = torch.from_numpy(np.asarray(tf[name](t.numpy()), np.float32))
+                if name in w1_names:
+                    t = t[torch.from_numpy(perm)]
                 sd[name] = t
         model.load_state_dict(sd, assign=True)
         with torch.no_grad():
@@ -304,6 +325,11 @@ def main(argv=None):
         transforms = weight_transforms(args.ckpt, quant, wrapper.convrot_names(), g)
         computed = {"convrot_h": onnx.numpy_helper.from_array(
             hadamard(g).astype(np.float16), "convrot_h")}
+    for n in w1_names:
+        # rows of [2F, K] / entries of [2F]; after any rotation (which acts on
+        # the input axis, so the two commute)
+        prev = transforms.get(n)
+        transforms[n] = (lambda w, prev=prev: (prev(w) if prev else w)[perm])
     with torch.no_grad():
         common.export_streaming_real(
             wrapper, dummies, INPUT_NAMES, OUTPUT_NAMES, DYNAMIC_AXES,

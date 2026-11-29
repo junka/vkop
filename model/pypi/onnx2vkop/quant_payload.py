@@ -608,6 +608,14 @@ def scale_slot(node) -> int | None:
     if node.op_type == "Conv":
         return 3 if _has_bias(node) else 2
     if node.op_type == "MatMul":
+        # MatMul col_bias=1 (fuse_swiglu_interleaved over a biased linear)
+        # takes the Gemm spelling [A, B, bias, scale].
+        for attr in node.attribute:
+            if attr.name == "col_bias":
+                v = helper.get_attribute_value(attr)
+                v = v[0] if isinstance(v, (list, tuple)) and v else v
+                if int(v or 0):
+                    return 3
         return 2
     return None
 

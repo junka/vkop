@@ -95,6 +95,20 @@ _BF16_QUANT_FORMATS = {"int8": _INT8, "int4": _INT4}
 _BF16_INT8_UNVERIFIED_ATTRS = ("swiglu", "epi_bias", "attn_softmax",
                                "down_act")
 
+
+def _set(v):
+    return v not in (None, 0, "0", [0], [])
+
+
+def _int8_folded(node):
+    """An unverified epilogue on an int8 MatMul under --act bf16. swiglu with
+    col_bias=1 is not one: every Vulkan route writes the plain int8 product
+    (the verified bf16 path) and the pack pass (bf16 mode) adds the bias and
+    applies silu(g) * u; the Metal 4 route reads bf16 natively."""
+    cb = _set(node.attributes.get("col_bias"))
+    return any(_set(node.attributes.get(a)) and not (a == "swiglu" and cb)
+               for a in _BF16_INT8_UNVERIFIED_ATTRS)
+
 # The ops whose `_bf16` build decodes AND encodes bf16 end to end -- the
 # converter mirror of core/Bf16Gate.cpp's bf16_activation_op, which the
 # runtime enforces at LoadModel. Under --act bf16 these run their _bf16
@@ -324,8 +338,7 @@ class GraphFp16:
         caller recorded or, after quantization, by its INT8 declaration."""
         if node.op_type != "MatMul" or len(node.inputs) < 2:
             return ()
-        if any(node.attributes.get(a) not in (None, 0, "0", [0], [])
-               for a in _BF16_INT8_UNVERIFIED_ATTRS):
+        if _int8_folded(node):
             return ()
         wname = node.inputs[1].get("name")
         fmt = quantized.get(wname) if isinstance(quantized, dict) else None
@@ -347,6 +360,15 @@ class GraphFp16:
         if len(node.inputs) == 2:
             return (1,)
         sd = decls.get(node.inputs[2].get("name")) or {}
+        if _set(node.attributes.get("col_bias")):
+            # [A, W, bias fp32(, scale fp32)]
+            if len(node.inputs) == 3 and sd.get("elem") == _FLOAT:
+                return (1, 2)
+            td = decls.get(node.inputs[3].get("name")) or {} \
+                if len(node.inputs) == 4 else {}
+            if sd.get("elem") == _FLOAT and td.get("elem") == _FLOAT:
+                return (1, 2, 3)
+            return ()
         if len(node.inputs) == 3 and sd.get("elem") == _FLOAT:
             return (1, 2)
         return ()
@@ -369,9 +391,7 @@ class GraphFp16:
                 # quantized format has no bf16-activation kernel.
                 fmt = quantized.get(wname) if isinstance(quantized, dict) \
                     else None
-                folded = any(node.attributes.get(a) not in (None, 0, "0", [0],
-                                                            [])
-                             for a in _BF16_INT8_UNVERIFIED_ATTRS)
+                folded = _int8_folded(node)
                 if fmt not in _BF16_QUANT_FORMATS or folded:
                     return ("MatMul: a quantized weight has no bf16-"
                             "activation kernel")
@@ -1071,6 +1091,12 @@ class GraphFp16:
                     continue
                 rule = _bf16_slot_rule(node.op_type, i) \
                     if kind == "bf16" else None
+                if (kind == "bf16" and node.op_type == "MatMul" and i in (2, 3)
+                        and _set(node.attributes.get("col_bias"))
+                        and name in inits and orig(name) == _FLOAT):
+                    # col_bias's fp32 bias and scale (core/Bf16Gate.cpp)
+                    init_any.add(name)
+                    continue
                 if rule is not None:
                     # A slot that reads its operand at its own format
                     # (_BF16_OTHER_FLOAT_SLOTS): "any" takes every width,
@@ -1148,6 +1174,9 @@ class GraphFp16:
                       else None)
             int8_w = (len(node.inputs) == 3
                       and w_elem in _BF16_QUANT_FORMATS.values())
+            cb_w = (len(node.inputs) == 4 and node.op_type == "MatMul"
+                    and _set(node.attributes.get("col_bias"))
+                    and w_elem in _BF16_QUANT_FORMATS.values())
             # NVFP4's fp32 global (input 3) is read at fp32 the same way.
             nvfp4_w = len(node.inputs) == 4 and w_elem == _FLOAT4E2M1
             bf, other = [], []
@@ -1158,6 +1187,8 @@ class GraphFp16:
                 if i in wslots and e["name"] in dag_model.initializers:
                     continue
                 if int8_w and i == 2 and d["elem"] == _FLOAT:
+                    continue
+                if cb_w and i in (2, 3) and d["elem"] == _FLOAT:
                     continue
                 if nvfp4_w and i == 3 and d["elem"] == _FLOAT:
                     continue

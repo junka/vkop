@@ -1629,6 +1629,19 @@ class FusionOptimizer:
             )
         )
 
+        # Split-half partial RoPE written out per term (MiniMax-H3 VAE's
+        # kitchen rms_rope): Concat(a*cos - b*sin, b*cos + a*sin, rest) over
+        # three Slices of X with half-width cos/sin -> one RotaryEmbedding
+        # with the cos/sin doubled once per graph.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_split_rope",
+                FusionOptimizer.match_split_rope,
+                FusionOptimizer.fold_split_rope,
+                priority=79,
+            )
+        )
+
         # Transpose-into-RotaryEmbedding: fold Transpose(perm=[0,2,1,3]) ->
         # RotaryEmbedding(X) into RE with input_untransposed=1 (56 instances in
         # Qwen3-VL attention, all Q/K head-reorder before RoPE). RE reads the
@@ -5503,6 +5516,147 @@ class FusionOptimizer:
         return matches
 
     @staticmethod
+    def match_split_rope(dag_model):
+        """Concat([a*c - b*s, b*c + a*s, rest], axis=-1) where a, b, rest are
+        Slices X[..., :R], X[..., R:2R], X[..., 2R:] and c/s are [.., R]
+        tables shared by both products. Rank-3 seq-major X ([S, H, D]) only:
+        RotaryEmbedding's seq_major form, cos/sin [S, 1, 2R] after the fold."""
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        P = lambda t: producer.get(t["name"])
+
+        def mul_parts(node):
+            if node is None or node.op_type != "Mul" or len(node.inputs) != 2:
+                return None
+            return node.inputs[0]["name"], node.inputs[1]["name"]
+
+        def single(name, node):
+            cs = consumers.get(name, [])
+            return len(cs) == 1 and cs[0][0] is node
+
+        matches = []
+        for cat in list(dag_model.nodes.values()):
+            if cat.op_type != "Concat" or len(cat.inputs) != 3:
+                continue
+            if int(cat.attributes.get("axis", 0)) not in (-1, 2):
+                continue
+            sub, add, rest = P(cat.inputs[0]), P(cat.inputs[1]), P(cat.inputs[2])
+            if (sub is None or sub.op_type != "Sub" or add is None
+                    or add.op_type != "Add" or rest is None
+                    or rest.op_type != "Slice"):
+                continue
+            m1, m2 = P(sub.inputs[0]), P(sub.inputs[1])
+            m3, m4 = P(add.inputs[0]), P(add.inputs[1])
+            parts = [mul_parts(m) for m in (m1, m2, m3, m4)]
+            if any(p is None for p in parts):
+                continue
+            # m1 = a*c, m2 = b*s, m3 = b*c, m4 = a*s (operands in any order)
+            sl = {}
+            tab = {}
+            ok = True
+            for m, (x0, x1) in zip(("ac", "bs", "bc", "as"), parts):
+                p0 = producer.get(x0)
+                if p0 is not None and p0.op_type == "Slice":
+                    sname, tname = x0, x1
+                else:
+                    sname, tname = x1, x0
+                if sl.setdefault(m[0], sname) != sname or \
+                        tab.setdefault(m[1], tname) != tname:
+                    ok = False
+                    break
+            if not ok or len(sl) != 2 or len(tab) != 2 or tab["c"] == tab["s"]:
+                continue
+            sa, sb = producer.get(sl["a"]), producer.get(sl["b"])
+            if sa is None or sb is None or sa.op_type != "Slice" or \
+                    sb.op_type != "Slice":
+                continue
+            x = sa.inputs[0]
+            if sb.inputs[0]["name"] != x["name"] or \
+                    rest.inputs[0]["name"] != x["name"]:
+                continue
+            xs = list(x.get("shape") or [])
+            if len(xs) != 3 or not isinstance(xs[-1], int):
+                continue
+            D = xs[-1]
+            got = []
+            for s_ in (sa, sb, rest):
+                v = FusionOptimizer._const_scalar_ints(dag_model, producer, s_,
+                                                       [1, 2, 3])
+                st = (FusionOptimizer._const_scalar_ints(
+                    dag_model, producer, s_, [4])
+                      if len(s_.inputs) > 4 and s_.inputs[4]["name"] else [1])
+                if v is None or st is None or st[0] != 1 or \
+                        v[2] not in (-1, 2):
+                    got = None
+                    break
+                got.append((v[0], min(v[1], D)))
+            if not got:
+                continue
+            (a0, a1), (b0, b1), (r0, r1) = got
+            R = a1
+            if not (a0 == 0 and b0 == R and b1 == 2 * R and r0 == 2 * R
+                    and r1 == D and 0 < 2 * R <= D):
+                continue
+            # every intermediate read once (Slices: a and b twice, by design)
+            inner = [m1, m2, m3, m4, sub, add]
+            if not all(single(n.outputs[0]["name"], c) for n, c in
+                       ((m1, sub), (m2, sub), (m3, add), (m4, add),
+                        (sub, cat), (add, cat))):
+                continue
+            if not single(rest.outputs[0]["name"], cat):
+                continue
+            if len(consumers.get(sa.outputs[0]["name"], [])) != 2 or \
+                    len(consumers.get(sb.outputs[0]["name"], [])) != 2:
+                continue
+            ct = next(i for i in m1.inputs if i["name"] == tab["c"])
+            st_ = next(i for i in m2.inputs if i["name"] == tab["s"])
+            cs = list(ct.get("shape") or [])
+            if not cs or cs[-1] != R:
+                continue
+            matches.append({"cat": cat, "x": x, "cos": ct, "sin": st_,
+                            "R": R,
+                            "dead": inner + [sa, sb, rest]})
+        if matches:
+            print(f"[fuse_split_rope] {len(matches)} split-half partial RoPE")
+        return matches
+
+    @staticmethod
+    def fold_split_rope(dag_model, match) -> bool:
+        if any(n.name not in dag_model.nodes for n in match["dead"]) or \
+                match["cat"].name not in dag_model.nodes:
+            return False
+        R = match["R"]
+        tabs = []
+        for key in ("cos", "sin"):
+            t = match[key]
+            dname = f"{t['name']}__rope2x"
+            if not any(o["name"] == dname for n in dag_model.nodes.values()
+                       for o in n.outputs):
+                shape = list(t.get("shape") or [])
+                shape2 = shape[:-1] + [2 * R]
+                dag_model.nodes[f"Concat_{dname}"] = Node(
+                    op_type="Concat", name=f"Concat_{dname}",
+                    attributes={"axis": -1}, inputs=[dict(t), dict(t)],
+                    outputs=[{"name": dname, "shape": shape2,
+                              "dtype": t.get("dtype"),
+                              "value_dynamic": t.get("value_dynamic", False)}])
+            tabs.append({"name": dname,
+                         "shape": list(t.get("shape") or [])[:-1] + [2 * R],
+                         "dtype": t.get("dtype"),
+                         "value_dynamic": t.get("value_dynamic", False)})
+        cat = match["cat"]
+        fused = Node(op_type="RotaryEmbedding",
+                     name=f"RotaryEmbedding_split_{cat.name}", attributes={},
+                     inputs=[dict(match["x"])] + tabs,
+                     outputs=cat.outputs[:])
+        for n in match["dead"] + [cat]:
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        dag_model.nodes[fused.name] = fused
+        dag_model.build_dependencies()
+        return True
+
+    @staticmethod
     def fold_rotary_embedding(dag_model, match) -> bool:
         """Fold the 7-node rotate_half subgraph into one RotaryEmbedding node.
 
@@ -5618,8 +5772,13 @@ class FusionOptimizer:
                     break
                 chain.append(nxt)
                 cur = nxt
-            if not ok or len(chain) != 6:
+            # Weightless (q/k norm, `rms(x, None)`): the chain ends at Cast1
+            # and the fused node gets a ones weight of the normalized axis.
+            weightless = (not ok and len(chain) == 5)
+            if not ok and not weightless:
                 continue
+            if weightless:
+                chain.append(None)
             add_node, sqrt_node, div_node, mul1_node, cast1_node, mul2_node = chain
 
             # eps: Add's non-ReduceMean input.
@@ -5646,12 +5805,14 @@ class FusionOptimizer:
             # is the weight. Identify the weight input (not Cast1's output).
             cast1_out = cast1_node.outputs[0]["name"]
             weight_input = None
-            for inp in mul2_node.inputs:
-                if inp["name"] != cast1_out:
-                    weight_input = inp
-                    break
-            if weight_input is None:
-                continue
+            ones_dim = None
+            if mul2_node is not None:
+                for inp in mul2_node.inputs:
+                    if inp["name"] != cast1_out:
+                        weight_input = inp
+                        break
+                if weight_input is None:
+                    continue
 
             # x_input = Cast0's input (the fp16 activation).
             x_input = cast0.inputs[0]
@@ -5661,13 +5822,21 @@ class FusionOptimizer:
             axes_attr = rm_node.attributes.get("axes")
             if isinstance(axes_attr, list) and len(axes_attr) == 1:
                 axis = int(axes_attr[0])
+            if weightless:
+                xs = list(x_input.get("shape") or [])
+                if (not xs or axis not in (-1, len(xs) - 1)
+                        or not isinstance(xs[-1], int) or xs[-1] <= 0
+                        or rm_node.attributes.get("keepdims", 1) in (0, [0])):
+                    continue
+                ones_dim = int(xs[-1])
 
             matches.append({
                 "x_input": x_input,
                 "weight_input": weight_input,
+                "ones_dim": ones_dim,
                 "eps_val": eps_val,
                 "axis": axis,
-                "mul2_node": mul2_node,
+                "mul2_node": mul2_node if mul2_node is not None else cast1_node,
                 "nodes_to_delete": [
                     cast0, pow_node, rm_node, add_node, sqrt_node,
                     div_node, mul1_node, cast1_node, mul2_node,
@@ -5680,11 +5849,20 @@ class FusionOptimizer:
     def fold_rms_norm(dag_model, match) -> bool:
         """Emit RMSNorm(x, weight) -> Mul2's output. Delete the 9 source nodes."""
         mul2_node = match["mul2_node"]
+        weight_input = match["weight_input"]
+        if weight_input is None:
+            d = match["ones_dim"]
+            wname = f"rmsnorm_ones_{d}"
+            if wname not in dag_model.initializers:
+                dag_model.initializers[wname] = numpy_helper.from_array(
+                    np.ones(d, dtype=np.float32), wname)
+            weight_input = {"name": wname, "shape": [d],
+                            "dtype": TensorProto.FLOAT}
         fused = Node(
             op_type="RMSNorm",
             name=f"RMSNorm_fused_{mul2_node.name}",
             attributes={"eps": match["eps_val"], "axis": match["axis"]},
-            inputs=[match["x_input"], match["weight_input"]],
+            inputs=[match["x_input"], weight_input],
             outputs=mul2_node.outputs[:],  # reuse the final Mul's output tensor
         )
         for n in match["nodes_to_delete"]:
@@ -6709,6 +6887,27 @@ class FusionOptimizer:
             if n2 % 16 != 0:
                 continue
             r1 = only(mm.outputs[0]["name"])
+            # A biased linear (Gemm lowered to MatMul + Add): the bias rides
+            # into the fused MatMul as col_bias=1, [A, B, bias(, scale)].
+            # Only a weight streamed as int8/int4 takes it -- those are the
+            # formats ops/Matmul.hpp accepts a column bias for.
+            bias_add, bias_arr = None, None
+            if r1 is not None and r1.op_type == "Add" and len(r1.inputs) == 2:
+                other = [i for i in r1.inputs
+                         if i["name"] != mm.outputs[0]["name"]]
+                bias_arr = (FusionOptimizer._swiglu_bias_array(
+                    dag_model, other[0]["name"]) if len(other) == 1 else None)
+                wname = mm.inputs[1]["name"]
+                wp = producer.get(wname)
+                if wp is not None and wp.op_type == "Transpose":
+                    wname = wp.inputs[0]["name"]
+                entry = getattr(dag_model, "deferred_weights", {}).get(wname)
+                if (bias_arr is None or bias_arr.shape != (n2,)
+                        or len(mm.inputs) not in (2, 3) or entry is None
+                        or entry.get("quant") not in ("int8", "int4")):
+                    continue
+                bias_add = r1
+                r1 = only(r1.outputs[0]["name"])
             if r1 is None or r1.op_type != "Reshape":
                 continue
             d1 = dims(r1.outputs[0])
@@ -6757,22 +6956,52 @@ class FusionOptimizer:
             if len(d2) != 2 or d2[1] * 2 != n2:
                 continue
             matches.append({"mm": mm, "r1": r1, "gate": gate, "up": up,
-                            "sig": sig, "m1": m1, "m2": m2, "r2": r2})
+                            "sig": sig, "m1": m1, "m2": m2, "r2": r2,
+                            "bias_add": bias_add, "bias_arr": bias_arr})
         return matches
+
+    @staticmethod
+    def _swiglu_bias_array(dag_model, name):
+        """A 1-D float initializer as fp32 (bf16/fp16/fp32), else None."""
+        t = dag_model.initializers.get(name)
+        if t is None or len(t.dims) != 1:
+            return None
+        if t.data_type == TensorProto.BFLOAT16:
+            if t.raw_data:
+                bits = np.frombuffer(t.raw_data, dtype=np.uint16)
+            else:
+                bits = np.asarray(t.int32_data, dtype=np.uint16)
+            return bf16_bits_to_fp32(bits).astype(np.float32)
+        if t.data_type in (TensorProto.FLOAT, TensorProto.FLOAT16):
+            return numpy_helper.to_array(t).astype(np.float32)
+        return None
 
     @staticmethod
     def fold_swiglu_interleaved(dag_model, match) -> bool:
         mm = match["mm"]
+        attrs = dict(mm.attributes, swiglu=[1])
+        inputs = mm.inputs[:]
+        if match.get("bias_add") is not None:
+            # fp32 bias: the Metal epilogue and the pack pass read floats.
+            bname = mm.name + "_col_bias"
+            dag_model.initializers[bname] = numpy_helper.from_array(
+                np.ascontiguousarray(match["bias_arr"], dtype=np.float32),
+                bname)
+            n2 = int(match["bias_arr"].shape[0])
+            inputs = inputs[:2] + [{"name": bname, "shape": [n2],
+                                    "dtype": TensorProto.FLOAT}] + inputs[2:]
+            attrs["col_bias"] = [1]
         fused = Node(
             op_type="MatMul",
             name=mm.name + "_swiglu",
-            attributes=dict(mm.attributes, swiglu=[1]),
-            inputs=mm.inputs[:],
+            attributes=attrs,
+            inputs=inputs,
             outputs=match["r2"].outputs[:],
         )
-        for key in ("mm", "r1", "gate", "up", "sig", "m1", "m2", "r2"):
-            n = match[key]
-            if n.name in dag_model.nodes:
+        for key in ("mm", "bias_add", "r1", "gate", "up", "sig", "m1", "m2",
+                    "r2"):
+            n = match.get(key)
+            if n is not None and n.name in dag_model.nodes:
                 del dag_model.nodes[n.name]
         dag_model.nodes[fused.name] = fused
         return True
@@ -9893,6 +10122,23 @@ class Quantizer:
             # no activation, so it would silently write the plain [M, 2*N].
             payload = dag_model.initializers.get(node.inputs[1]["name"]) \
                 if len(node.inputs) > 1 else None
+            # col_bias=1: [x, W, bias(fp32), scale] -- int8/int4 only.
+            cbv = node.attributes.get("col_bias")
+            cbv = cbv[0] if isinstance(cbv, (list, tuple)) and cbv else cbv
+            nb = 1 if int(cbv or 0) else 0
+            if nb:
+                b_init = dag_model.initializers.get(node.inputs[2]["name"]) \
+                    if len(node.inputs) > 2 else None
+                if (payload is None or b_init is None
+                        or b_init.data_type != onnx.TensorProto.FLOAT
+                        or payload.data_type not in (onnx.TensorProto.INT8,
+                                                     onnx.TensorProto.INT4)
+                        or len(node.inputs) != 4):
+                    raise ValueError(
+                        f"vkop: col_bias SwiGLU MatMul "
+                        f"'{node.outputs[0]['name']}' must be [x, W int8/int4, "
+                        f"bias fp32, scale], got {len(node.inputs)} inputs")
+                continue
             kinds_ok = payload is not None and payload.data_type in float_kinds
             if (len(node.inputs) == 2 and kinds_ok) or (
                     payload is not None

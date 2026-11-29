@@ -852,7 +852,8 @@ peak is weights plus a few GB.
 | `h3_fl2va_cr`, `h3_fl2va_turbo8`, `h3_fl2va_turbo4` `/dit_int4.vkopbin` | older | the same three before the SwiGLU/FWHT folds (their export intermediates deleted) |
 | `h3_fl2va_bf16/dit_int4.vkopbin`, `dit_int4h.vkopbin`, `dit_int8.vkopbin` | comparison | DiT without rotation (all int4 / head wide / int8) |
 | `h3_fl2va_bf16/rope_inv_freq.f32`, `adaln_t_table.f32` | yes | DiT host tables (the driver reads them from the DiT's directory) |
-| `h3_fl2va_vae/vae.vkopbin` | yes | |
+| `h3_fl2va_vae/vae.vkopbin` | yes | plain w1 layout (runs Metal 4 int8 GEMM + attention too) |
+| `h3_fl2va_vae2/vae3.vkopbin` | yes | interleaved w1 + col_bias SwiGLU fold + qk RMSNorm/RoPE folds (`vae.vkopbin` there: without the norm/RoPE folds) |
 | `h3_fl2va_avae/avae_fp32.vkopbin` | yes | audio VAE decoder (`avae_fp16`/`avae_bf16.vkopbin`: less accurate comparisons) |
 | `h3_ref2va/vae_enc/vae_enc_fp32.vkopbin` | Ref2VA | video VAE encoder, one tile (§3f) |
 | `*/…weights.bin` | no | export intermediates, only needed to reconvert |
@@ -926,7 +927,41 @@ deleted on 2026-11-28. The exporters rebuild any of them.
   refiner and head on top of 50 blocks, after a GPU that is already hot. The
   only software lever is doing less work. Compare A/B runs only when they are
   short or interleaved.
-- VAE. A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
+- VAE on Metal 4 (2026-11-29). 1080p decode of the ad shot 01 latent:
+  **176.9 → 68.0 s** (96 tile calls), peak 5.6 GB, frames 59.6 dB PSNR
+  (min 59.1) against the old Vulkan decode. Per 320-px tile (2800 + 5
+  rows): 1679 → 843 ms (int8 GEMM route) → 707 ms (+ D=64 attention) →
+  ~630 ms with the re-exported graph below.
+  - Metal 4 GEMM takes int8 weights (`GemmW4::w8`: B staged int8 → bf16,
+    which is exact, column scale applied in the epilogue) and an optional
+    fp32 column bias. Variants compile on first use. The flash attention
+    kernel is built for D = 64 and 128.
+  - MatMul `col_bias=1`: `[A, B, bias fp32, scale]` (int8/int4), the Gemm
+    spelling. Metal 4 adds the bias in the epilogue (before SwiGLU). Every
+    Vulkan route writes the plain product to the scratch and
+    `matmul_swiglu_pack.comp` adds it (flags bit 0; bit 1 = bias only, no
+    SwiGLU).
+  - The exporter's `--swiglu-interleave 1` (now the default) stores ff.w1's
+    rows and bias interleaved by `swiglu_perm`. `fuse_swiglu_interleaved`
+    then takes `MatMul → Add(bias) → Reshape/Gather/silu·u` into one
+    `MatMul swiglu=1 col_bias=1`, only for a weight streamed as int8/int4.
+    This removes per layer the 2 × 46 MB w1 Slices, the bias Add and the
+    SwiGLU FE (Slice 398 → 326, Add 75 → 39).
+  - `match_rms_norm` also takes the weightless q/k norm (a ones weight), and
+    `fuse_split_rope` folds the per-term partial RoPE (3 Slices, 4 Mul,
+    Sub/Add, Concat per q and k) into `RotaryEmbedding` with the half-width
+    cos/sin doubled once per graph. In graph mode this is within noise
+    (those ops overlapped already), with ~350 fewer dispatches per tile.
+  - Accuracy at 2 layers against the fp32 torch port (`--reference`): 1.01 %
+    rel rms for every variant (Vulkan / Metal 4, plain / folded graph). The
+    int8 weights dominate. Over 36 layers the variants differ from each
+    other by 0.7–1.0 %, which is rounding.
+  - Tile benchmark inputs: `rope_cos/sin` need z's rows + 5 (the register
+    tokens and the zero token). With equal row counts the old graph silently
+    broadcast and the RotaryEmbedding one reads the wrong layout.
+  - Left over per tile (per-op ratios): MatMul 64 %, attention 19 %, small
+    ops ~17 %.
+- VAE (before Metal 4). A 320-px tile call (2805 tokens, 13.5 TFLOP) takes 1.70 s in graph
   mode on a cool GPU. Inside the 1080p run it averaged 2.33 s, and 1.92 s at
   768p: the GPU is hot after the DiT. (`VKOP_GRAPH_SEGMENT=8` /
   `MAX_INFLIGHT=2`, which the driver sets for the DiT, stay set for the decode
