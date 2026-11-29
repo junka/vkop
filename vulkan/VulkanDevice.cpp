@@ -1308,6 +1308,12 @@ bool VulkanDevice::createLogicalDevice(
 #ifdef VK_EXT_external_memory_host
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
 #endif
+#ifdef __APPLE__
+        // MoltenVK: MTLDevice/MTLBuffer/MTLSharedEvent export for the Metal 4
+        // tensor-op kernels (core/MetalBridge). Literal: the macro needs
+        // VK_USE_PLATFORM_METAL_EXT.
+        "VK_EXT_metal_objects",
+#endif
 #ifdef VK_EXT_memory_budget
         // Lets VMA track real heap usage/budget (it is only legal to ask VMA
         // for that once the extension is enabled on the device).

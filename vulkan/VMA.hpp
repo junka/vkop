@@ -59,6 +59,10 @@ class VMA {
     void destroyImage(struct VmaImage *img);
 
     static void *getMappedMemory(struct VmaBuffer *buf);
+    // The VkDeviceMemory block and byte offset VMA placed this buffer at
+    // (Metal interop exports the block as one MTLBuffer).
+    static void getMemoryRange(const struct VmaBuffer *buf, VkDeviceMemory *mem,
+                               VkDeviceSize *offset);
 
     // Host -> device visibility for direct mapped access. The staging pool
     // can land on HOST_CACHED memory WITHOUT HOST_COHERENT (VMA's

@@ -138,6 +138,14 @@ void *VMA::getMappedMemory(struct VmaBuffer *buf) {
     return info.pMappedData;
 }
 
+void VMA::getMemoryRange(const struct VmaBuffer *buf, VkDeviceMemory *mem,
+                         VkDeviceSize *offset) {
+    VmaAllocationInfo info;
+    vmaGetAllocationInfo(buf->allocator, buf->allocation, &info);
+    *mem = info.deviceMemory;
+    *offset = info.offset;
+}
+
 void VMA::flushAllocation(struct VmaBuffer *buf, VkDeviceSize offset,
                           VkDeviceSize size) {
     // vmaFlushAllocation is a no-op on HOST_COHERENT memory types; the

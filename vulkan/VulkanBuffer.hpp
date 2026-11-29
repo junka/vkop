@@ -77,6 +77,10 @@ class VulkanBuffer : public VulkanResource {
     // of a view (a contiguous Slice of a Split block) is otherwise bound short
     // by every ancestor's offset. Only the descriptor path needs this — the
     // movers adopt the root buffer but walk offsets incrementally.
+    // The VkDeviceMemory this buffer's bytes live in and the byte offset of
+    // this buffer (view offsets included) within it. Metal interop maps the
+    // memory to its MTLBuffer (core/MetalBridge).
+    void memory_range(VkDeviceMemory *mem, VkDeviceSize *offset) const;
     VkDeviceSize abs_offset() const {
         return range_offset_ + (parent_ ? parent_->abs_offset() : 0);
     }

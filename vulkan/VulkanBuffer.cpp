@@ -57,6 +57,25 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
 #endif
 }
 
+void VulkanBuffer::memory_range(VkDeviceMemory *mem, VkDeviceSize *offset) const {
+    if (parent_) {
+        parent_->memory_range(mem, offset);
+        *offset += range_offset_;
+        return;
+    }
+    if (host_imported_) {
+        *mem = ext_memory_;
+        *offset = 0;
+        return;
+    }
+#ifdef USE_VMA
+    VMA::getMemoryRange(&m_vma_buffer_, mem, offset);
+#else
+    *mem = getMemory();
+    *offset = 0;
+#endif
+}
+
 // Borrowed sub-range view: share the parent's VkBuffer, own nothing. m_vdev_
 // comes from the parent (protected member accessed on a VulkanBuffer object,
 // which the language allows from a VulkanBuffer member). No createBuffer, no
