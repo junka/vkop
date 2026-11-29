@@ -254,7 +254,10 @@ TEST(BufferBackendTest, Reshape) {
     auto torch_in = torch::randn({2, 3, 4});
     auto input = std::make_shared<Tensor<float>>(std::vector<int>{2, 3, 4});
     fill(input, torch_in);
-    auto shape_tensor = std::make_shared<Tensor<int64_t>>(std::vector<int64_t>{6, 4});
+    // A 1-D tensor of 2 elements holding the target shape. Constructing it
+    // from vector<int64_t>{6, 4} made a [6, 4] tensor (24 elements), so
+    // Reshape read a rank-24 target and wrote past Tensor::dims_.
+    auto shape_tensor = std::make_shared<Tensor<int64_t>>(std::vector<int>{2});
     shape_tensor->fillToCPU(std::vector<int64_t>{6, 4});
     shape_tensor->toGPU();
     auto output = std::make_shared<Tensor<float>>(std::vector<int>{6, 4});

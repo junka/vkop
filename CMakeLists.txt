@@ -1361,6 +1361,11 @@ option(ENABLE_EXAMPLE "Enable example" ON)
 option(ENABLE_BENCHMARK "Enable benchmark" ON)
 option(ENABLE_TESTS "Enable testing" ON)
 option(ENABLE_CUDA_LAUNCH "Enable cuda kernel launch" OFF)
+# Declared here, not next to llm_chat below: the tokenizer subdirectory is
+# added under `if (ENABLE_LLM_CHAT)` before that block, and a fresh configure
+# read the still-undefined option as OFF there (llm_chat then failed to link
+# with "library 'tokenizer' not found").
+option(ENABLE_LLM_CHAT "Build the LLM conversational driver (llm_chat)" ON)
 option(USE_PLATFORM_WAYLAND "Enable Wayland" OFF)
 # Auto-enable XCB and XLIB on Linux — virtually all desktop systems have X11
 # and Vulkan loader enumerates VK_KHR_xcb_surface / VK_KHR_xlib_surface.
@@ -1519,7 +1524,6 @@ target_compile_options(minimax_h3_fl2va PRIVATE -O2)
 # called it), so its tokenizer_test joins the top-level ctest cleanly.
 # vulkan is resolved at runtime via dlopen inside libvkop (VulkanLib.cpp), so
 # no -lvulkan link is needed here.
-option(ENABLE_LLM_CHAT "Build the LLM conversational driver (llm_chat)" ON)
 if (ENABLE_LLM_CHAT)
     # llm/tokenizer was already added above, before example/, because
     # example/minimax_h3 links it -- see the comment there. Adding it again

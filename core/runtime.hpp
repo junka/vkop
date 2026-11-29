@@ -95,6 +95,17 @@ class Runtime {
                                    const std::vector<bool> &side_effect);
 
   private:
+    // Debug-only alternatives to Run()'s dispatch loop (VKOP_NAN_SCAN /
+    // VKOP_LEVEL_STAT); both return Run()'s elapsed-ms result.
+    double run_nan_scan(
+        const std::chrono::steady_clock::time_point &start,
+        const std::function<void(size_t)> &apply_recorded_input_views);
+    double run_level_stat(
+        const std::chrono::steady_clock::time_point &start,
+        const std::function<void(size_t)> &apply_recorded_input_views,
+        size_t lstat_lo, size_t lstat_hi);
+    // VKOP_SUBMIT_PROF report for the levels [0, n_levels) Run() executed.
+    void report_submit_prof(size_t n_levels);
     int graph_segment_hint_ = 0;
     // Graph precision for the tensors this Runtime allocates (outputs at load
     // time, plus the fallback for ops whose own dtypes are not informative).

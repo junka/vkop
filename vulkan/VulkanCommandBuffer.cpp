@@ -245,9 +245,9 @@ void VulkanCommandBuffer::end() {
 uint64_t
 VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue) {
 
-    if (m_support_timeline_) {
-        m_signalValue_ = m_cmdpool_->getNextSubmitValue();
-    } else {
+    // buildSubmitInfo() reserves the timeline signal value; reserving one
+    // here as well burnt two values per submit and threw the first away.
+    if (!m_support_timeline_) {
         m_signalValue_ = 0;
     }
 
@@ -307,7 +307,9 @@ VkSubmitInfo VulkanCommandBuffer::buildSubmitInfo() {
             m_waitvalues_.empty() ? nullptr : m_waitvalues_.data();
         m_timeline_submit_info_.signalSemaphoreValueCount =
             static_cast<uint32_t>(m_sigsems_.size());
-        m_sigvalues_.resize(m_sigsems_.size(), m_signalValue_);
+        // assign, not resize: resize only fills NEW slots, so a second build
+        // without clearWaits() kept the previous submit's signal values.
+        m_sigvalues_.assign(m_sigsems_.size(), m_signalValue_);
         m_timeline_submit_info_.pSignalSemaphoreValues = m_sigvalues_.data();
         submit_info.pNext = &m_timeline_submit_info_;
     }
@@ -318,10 +320,22 @@ VkSubmitInfo VulkanCommandBuffer::buildSubmitInfo() {
 int VulkanCommandBuffer::wait() {
     std::shared_ptr<VulkanDevice> device = m_cmdpool_->getVulkanDevice();
 
-    if (!m_waitsems_.empty())
-        m_waitsems_.pop_back();
-
-    // this structure can not accept binary semaphore
+    // A binary semaphore cannot be waited on from the host (vkWaitSemaphores
+    // takes timeline semaphores only, and pValues = nullptr was invalid).
+    // Without timeline support there is no per-submit host sync object, so
+    // wait for the whole device instead: heavier, but correct.
+    //
+    // This used to pop one entry off m_waitsems_ first, leaving it shorter
+    // than m_waitvalues_/m_waitstages_; callers clearWaits() after waiting,
+    // so the pop did nothing useful and could only desync the three lists.
+    if (!m_support_timeline_) {
+        VkResult wres = vkDeviceWaitIdle(device->getLogicalDevice());
+        if (wres != VK_SUCCESS) {
+            throw std::runtime_error("Failed to wait for device idle! " +
+                                     vk_result_label(wres));
+        }
+        return 0;
+    }
 
     auto *signalsem = m_signalsem_->getSemaphore();
     VkSemaphoreWaitInfo wait_info{};
@@ -330,17 +344,14 @@ int VulkanCommandBuffer::wait() {
     wait_info.pSemaphores = &signalsem;
 
     uint64_t cur_time = 0;
-    if (m_support_timeline_) {
-        vkGetSemaphoreCounterValue(device->getLogicalDevice(), signalsem,
-                                   &cur_time);
-        if (cur_time > m_signalValue_) {
-            return 0;
-        }
-
-        wait_info.pValues = &m_signalValue_;
-    } else {
-        wait_info.pValues = nullptr;
+    vkGetSemaphoreCounterValue(device->getLogicalDevice(), signalsem,
+                               &cur_time);
+    // Reached means done: >= (it was >, which paid a vkWaitSemaphores call
+    // for every buffer whose counter sat exactly on its signal value).
+    if (cur_time >= m_signalValue_) {
+        return 0;
     }
+    wait_info.pValues = &m_signalValue_;
 
     VkResult wres = vkWaitSemaphores(device->getLogicalDevice(), &wait_info,
                                      UINT64_MAX);
@@ -353,7 +364,7 @@ int VulkanCommandBuffer::wait() {
                      static_cast<unsigned long long>(m_signalValue_),
                      static_cast<unsigned long long>(cur_time),
                      static_cast<void *>(this));
-        throw std::runtime_error("Failed to wait for binary semaphore! " +
+        throw std::runtime_error("Failed to wait for timeline semaphore! " +
                                  vk_result_label(wres));
     }
 

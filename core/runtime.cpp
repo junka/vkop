@@ -2881,6 +2881,734 @@ int Runtime::compute_live_levels() {
     return skipped;
 }
 
+// VKOP_NAN_SCAN=1 (see Run): per-level synchronous execution with a
+// NaN/Inf scan of every node output. Moved out of Run() unchanged.
+double Runtime::run_nan_scan(
+    const std::chrono::steady_clock::time_point &start,
+    const std::function<void(size_t)> &apply_recorded_input_views) {
+    auto dev = m_cmdpool_->getVulkanDevice();
+    size_t last_level_index = level_node_indices_.size() - 1;
+    for (size_t level_idx = 0; level_idx < level_node_indices_.size();
+         level_idx++) {
+        const auto &level_nodes = level_node_indices_[level_idx];
+        int id = 0;
+        std::vector<std::shared_ptr<VulkanCommandBuffer>> cmds;
+        for (auto node_idx : level_nodes) {
+            // Apply this consumer's recorded logical view to each input
+            // tensor right before recording. reshape_view is a pure
+            // metadata reset (guards on equal element count), so sharing
+            // one tensor across consumers with different views is safe:
+            // each onExecute sees exactly the shape recorded for IT, in
+            // execution order, with no last-writer-wins race.
+            apply_recorded_input_views(node_idx);
+            eval_host_target_shape(node_idx);
+            node_ops_[node_idx]->set_input_value_dynamic(
+                node_input_value_dynamic_[node_idx]);
+            node_ops_[node_idx]->onExecute(node_input_tensors_[node_idx],
+                                           node_output_tensors_[node_idx],
+                                           id);
+            auto cmd = node_ops_[node_idx]->get_record();
+            for (auto &dep : node_dependency_indices_[node_idx]) {
+                cmd->addWait(
+                    node_ops_[dep]->get_record()->getSignalSemaphore(),
+                    node_ops_[dep]->get_record()->getSignalValue());
+            }
+            cmds.push_back(cmd);
+            id++;
+            id %= vkop::kInflight;
+        }
+        // Submit + wait this level before proceeding so outputs are ready.
+        std::vector<VkSubmitInfo> sis;
+        for (auto &c : cmds)
+            sis.push_back(c->buildSubmitInfo());
+        if (!sis.empty()) {
+            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
+        }
+        for (auto &c : cmds)
+            c->wait();
+        for (auto &c : cmds) {
+            c->clearWaits();
+            c->reset();
+        }
+
+        // Scan outputs of every node in this level for NaN/Inf.
+        for (auto node_idx : level_nodes) {
+            const auto &outs = node_output_tensors_[node_idx];
+            for (size_t oi = 0; oi < outs.size(); ++oi) {
+                auto &t = outs[oi];
+                if (!t)
+                    continue;
+                // Only float-bearing dtypes can hold NaN.
+                bool is_fp16 = (t->dtype() == typeid(uint16_t));
+                bool is_fp32 = (t->dtype() == typeid(float));
+                if (!is_fp16 && !is_fp32)
+                    continue;
+                int ne = static_cast<int>(t->size() /
+                                          (is_fp16 ? 2 : 4));
+                if (ne <= 0)
+                    continue;
+                // bf16 shares fp16's uint16_t container, so the storage
+                // type alone cannot pick the decode -- elem_kind has to.
+                // Reading bf16 bits with unpackHalf2x16 turned every
+                // ordinary value into a spurious NaN (0x7C2A is a fine
+                // bf16 and an fp16 NaN), which sent two debugging rounds
+                // after a defect that was in this scanner, not the graph.
+                const bool is_bf16 =
+                    t->elem_kind() == core::ElemKind::kBFloat16;
+                int nan_cnt = 0, inf_cnt = 0;
+                if (is_fp16) {
+                    auto tg = as_tensor<uint16_t>(t);
+                    tg->copyToCPU(m_cmdpool_);
+                    const uint16_t *p = reinterpret_cast<const uint16_t *>(
+                        tg->data().data());
+                    for (int i = 0; i < ne; ++i) {
+                        const float v =
+                            is_bf16 ? core::bf16_to_float(p[i])
+                                    : ITensor::fp16_to_fp32(p[i]);
+                        if (std::isnan(v))
+                            nan_cnt++;
+                        else if (std::isinf(v))
+                            inf_cnt++;
+                    }
+                } else {
+                    auto tg = as_tensor<float>(t);
+                    tg->copyToCPU(m_cmdpool_);
+                    const float *p =
+                        reinterpret_cast<const float *>(tg->data().data());
+                    for (int i = 0; i < ne; ++i) {
+                        if (std::isnan(p[i]))
+                            nan_cnt++;
+                        else if (std::isinf(p[i]))
+                            inf_cnt++;
+                    }
+                }
+                if (nan_cnt > 0 || inf_cnt > 0) {
+                    std::printf(
+                        "[NANSCAN] FIRST NaN/Inf at level=%zu nodeidx=%zu "
+                        "name=%s out=%zu ne=%d nan=%d inf=%d\n",
+                        level_idx, node_idx,
+                        node_ops_[node_idx]->get_name().c_str(), oi, ne,
+                        nan_cnt, inf_cnt);
+                    // Dump input stats so we can tell whether the NaN came
+                    // from the op itself or was already in its inputs.
+                    const auto &ins = node_input_tensors_[node_idx];
+                    for (size_t ii = 0; ii < ins.size(); ++ii) {
+                        auto &it = ins[ii];
+                        if (!it) {
+                            std::printf("  in[%zu]=null\n", ii);
+                            continue;
+                        }
+                        bool ifp16 = (it->dtype() == typeid(uint16_t));
+                        bool ifp32 = (it->dtype() == typeid(float));
+                        if (!ifp16 && !ifp32) {
+                            std::printf("  in[%zu] ne=%zu (non-fp)\n", ii,
+                                        it->size());
+                            continue;
+                        }
+                        int ine = static_cast<int>(it->size() /
+                                                   (ifp16 ? 2 : 4));
+                        if (ine <= 0) {
+                            std::printf("  in[%zu] ne=0\n", ii);
+                            continue;
+                        }
+                        const bool ibf16 =
+                            it->elem_kind() == core::ElemKind::kBFloat16;
+                        int inan = 0, iinf = 0;
+                        float imn = 1e30f, imx = -1e30f;
+                        if (ifp16) {
+                            auto tg = as_tensor<uint16_t>(it);
+                            tg->copyToCPU(m_cmdpool_);
+                            const uint16_t *p =
+                                reinterpret_cast<const uint16_t *>(
+                                    tg->data().data());
+                            for (int i = 0; i < ine; ++i) {
+                                const float v =
+                                    ibf16 ? core::bf16_to_float(p[i])
+                                          : ITensor::fp16_to_fp32(p[i]);
+                                if (std::isnan(v))
+                                    inan++;
+                                else if (std::isinf(v))
+                                    iinf++;
+                                else {
+                                    if (v < imn)
+                                        imn = v;
+                                    if (v > imx)
+                                        imx = v;
+                                }
+                            }
+                        } else {
+                            auto tg = as_tensor<float>(it);
+                            tg->copyToCPU(m_cmdpool_);
+                            const float *p =
+                                reinterpret_cast<const float *>(
+                                    tg->data().data());
+                            for (int i = 0; i < ine; ++i) {
+                                if (std::isnan(p[i]))
+                                    inan++;
+                                else if (std::isinf(p[i]))
+                                    iinf++;
+                                else {
+                                    if (p[i] < imn)
+                                        imn = p[i];
+                                    if (p[i] > imx)
+                                        imx = p[i];
+                                }
+                            }
+                        }
+                        std::printf("  in[%zu] ne=%d nan=%d inf=%d "
+                                    "min=%.5g max=%.5g\n",
+                                    ii, ine, inan, iinf, imn, imx);
+                    }
+                    // Identify which upstream node produced each input by
+                    // pointer-matching against dependency outputs.
+                    for (size_t ii = 0; ii < ins.size(); ++ii) {
+                        auto &it = ins[ii];
+                        if (!it)
+                            continue;
+                        std::string prod = "<none>";
+                        for (auto dep :
+                             node_dependency_indices_[node_idx]) {
+                            if (dep < 0 || dep >= (int)node_ops_.size())
+                                continue;
+                            const auto &douts = node_output_tensors_[dep];
+                            for (size_t k = 0; k < douts.size(); ++k) {
+                                if (douts[k].get() == it.get()) {
+                                    prod = node_ops_[dep]->get_name() +
+                                           "/out" + std::to_string(k);
+                                    break;
+                                }
+                            }
+                            if (prod != "<none>")
+                                break;
+                        }
+                        std::printf("  in[%zu] <- %s\n", ii, prod.c_str());
+                    }
+                    // Dump up to 16 output-NaN indices paired with the
+                    // corresponding input[0] and input[1] values, so we
+                    // can see exactly which (a,b) pairs go NaN.
+                    //
+                    // Every operand is read through `read_elem`, which
+                    // dispatches on the tensor's OWN dtype and elem_kind.
+                    // Add/Sub/Mul process mixed fp32 and bf16, and the
+                    // earlier version understood only two uint16 inputs --
+                    // a fp32 operand printed as a `nan` placeholder and
+                    // sent debugging rounds after defects that were in this
+                    // probe.
+                    if (oi == 0 && !ins.empty()) {
+                        auto read_elem = [&](const ITensor *tt,
+                                             int i) -> float {
+                            const float nan_v =
+                                std::numeric_limits<float>::quiet_NaN();
+                            if (!tt || i < 0) return nan_v;
+                            if (tt->dtype() == typeid(float)) {
+                                auto *g = const_cast<core::Tensor<float> *>(
+                                    dynamic_cast<const core::Tensor<float> *>(tt));
+                                if (!g) return nan_v;
+                                if (g->gpu_resource()) g->copyToCPU(m_cmdpool_);
+                                return g->data()[static_cast<size_t>(i)];
+                            }
+                            if (tt->dtype() != typeid(uint16_t))
+                                return nan_v;
+                            const auto *g =
+                                dynamic_cast<const core::Tensor<uint16_t> *>(tt);
+                            if (!g) return nan_v;
+                            const uint16_t bits =
+                                g->data()[static_cast<size_t>(i)];
+                            return tt->elem_kind() ==
+                                           core::ElemKind::kBFloat16
+                                       ? core::bf16_to_float(bits)
+                                       : ITensor::fp16_to_fp32(bits);
+                        };
+                        int shown = 0;
+                        std::printf("  nanidx (i: a -> out):");
+                        for (int i = 0; i < ne && shown < 16; ++i) {
+                            const float ov = read_elem(t.get(), i);
+                            if (!std::isnan(ov) && !std::isinf(ov)) continue;
+                            const float av = read_elem(ins[0].get(), i);
+                            const float bv =
+                                ins.size() > 1
+                                    ? read_elem(ins[1].get(), i)
+                                    : std::numeric_limits<float>::
+                                          quiet_NaN();
+                            std::printf(" [%d: a=%.6g b=%.6g o=%.6g]", i,
+                                        av, bv, ov);
+                            shown++;
+                        }
+                        std::printf("\n");
+                    }
+                    std::fflush(stdout);
+                    (void)last_level_index;
+                    auto end = std::chrono::steady_clock::now();
+                    std::chrono::duration<double> e = end - start;
+                    return e.count() * 1000.0F;
+                }
+            }
+        }
+    }
+    auto end = std::chrono::steady_clock::now();
+    std::chrono::duration<double> elapsed = end - start;
+    return elapsed.count() * 1000.0F;
+}
+
+// VKOP_LEVEL_STAT=1 (see Run): per-level synchronous execution with
+// output statistics for levels in [lstat_lo, lstat_hi). Moved out of
+// Run() unchanged.
+double Runtime::run_level_stat(
+    const std::chrono::steady_clock::time_point &start,
+    const std::function<void(size_t)> &apply_recorded_input_views,
+    size_t lstat_lo, size_t lstat_hi) {
+    auto dev = m_cmdpool_->getVulkanDevice();
+    std::vector<std::shared_ptr<VulkanCommandBuffer>> prev_cmds;
+    for (size_t level_idx = 0; level_idx < level_node_indices_.size();
+         level_idx++) {
+        const auto &level_nodes = level_node_indices_[level_idx];
+        std::vector<std::shared_ptr<VulkanCommandBuffer>> cur_cmds;
+        std::vector<VkSubmitInfo> sis;
+        int id = 0;
+        for (auto node_idx : level_nodes) {
+            apply_recorded_input_views(node_idx);
+            eval_host_target_shape(node_idx);
+            node_ops_[node_idx]->set_input_value_dynamic(
+                node_input_value_dynamic_[node_idx]);
+            node_ops_[node_idx]->onExecute(node_input_tensors_[node_idx],
+                                           node_output_tensors_[node_idx],
+                                           id);
+            auto cmd = node_ops_[node_idx]->get_record();
+            for (auto &dep : node_dependency_indices_[node_idx]) {
+                cmd->addWait(
+                    node_ops_[dep]->get_record()->getSignalSemaphore(),
+                    node_ops_[dep]->get_record()->getSignalValue());
+            }
+            for (const auto &pc : prev_cmds) {
+                cmd->addWait(pc->getSignalSemaphore(),
+                             pc->getSignalValue());
+            }
+            sis.push_back(cmd->buildSubmitInfo());
+            cur_cmds.push_back(cmd);
+            id++;
+            id %= vkop::kInflight;
+        }
+        if (!sis.empty()) {
+            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
+        }
+        for (auto &c : cur_cmds)
+            c->wait();
+        bool in_range = (level_idx >= lstat_lo && level_idx < lstat_hi);
+        // Helper: compute (min,max,mean,nan,inf,zero) for an fp tensor.
+        auto fp_stats = [&](const std::shared_ptr<ITensor> &tt, float &mn,
+                            float &mx, float &meanv, int &nan_cnt,
+                            int &inf_cnt, int &zero_cnt) -> int {
+            mn = 1e30f;
+            mx = -1e30f;
+            nan_cnt = inf_cnt = zero_cnt = 0;
+            double sum = 0;
+            bool f16 = (tt->dtype() == typeid(uint16_t));
+            bool f32 = (tt->dtype() == typeid(float));
+            if (!f16 && !f32)
+                return 0;
+            int ne = static_cast<int>(tt->size() / (f16 ? 2 : 4));
+            if (ne <= 0)
+                return 0;
+            if (f16) {
+                auto tg = as_tensor<uint16_t>(tt);
+                tg->copyToCPU(m_cmdpool_);
+                const uint16_t *p =
+                    reinterpret_cast<const uint16_t *>(tg->data().data());
+                for (int i = 0; i < ne; ++i) {
+                    float v = ITensor::fp16_to_fp32(p[i]);
+                    if (std::isnan(v)) {
+                        nan_cnt++;
+                        continue;
+                    }
+                    if (std::isinf(v)) {
+                        inf_cnt++;
+                        continue;
+                    }
+                    if (v == 0.f)
+                        zero_cnt++;
+                    sum += v;
+                    if (v < mn)
+                        mn = v;
+                    if (v > mx)
+                        mx = v;
+                }
+            } else {
+                auto tg = as_tensor<float>(tt);
+                tg->copyToCPU(m_cmdpool_);
+                const float *p =
+                    reinterpret_cast<const float *>(tg->data().data());
+                for (int i = 0; i < ne; ++i) {
+                    float v = p[i];
+                    if (std::isnan(v)) {
+                        nan_cnt++;
+                        continue;
+                    }
+                    if (std::isinf(v)) {
+                        inf_cnt++;
+                        continue;
+                    }
+                    if (v == 0.f)
+                        zero_cnt++;
+                    sum += v;
+                    if (v < mn)
+                        mn = v;
+                    if (v > mx)
+                        mx = v;
+                }
+            }
+            meanv = (ne - nan_cnt - inf_cnt) > 0
+                        ? (float)(sum / (ne - nan_cnt - inf_cnt))
+                        : 0.f;
+            return ne;
+        };
+        if (in_range) {
+            int ni = 0;
+            for (auto node_idx : level_nodes) {
+                const auto &outs = node_output_tensors_[node_idx];
+                auto &t = outs.empty() ? nullptr : outs[0];
+                if (!t)
+                    continue;
+                bool is_fp16 = (t->dtype() == typeid(uint16_t));
+                bool is_fp32 = (t->dtype() == typeid(float));
+                if (!is_fp16 && !is_fp32)
+                    continue;
+                int ne = static_cast<int>(t->size() /
+                                          (is_fp16 ? 2 : 4));
+                if (ne <= 0)
+                    continue;
+                int nan_cnt = 0, inf_cnt = 0, zero_cnt = 0;
+                double sum = 0;
+                float mn = 1e30f, mx = -1e30f;
+                if (is_fp16) {
+                    auto tg = as_tensor<uint16_t>(t);
+                    tg->copyToCPU(m_cmdpool_);
+                    const uint16_t *p = reinterpret_cast<const uint16_t *>(
+                        tg->data().data());
+                    for (int i = 0; i < ne; ++i) {
+                        float v = ITensor::fp16_to_fp32(p[i]);
+                        if (std::isnan(v)) {
+                            nan_cnt++;
+                            continue;
+                        }
+                        if (std::isinf(v)) {
+                            inf_cnt++;
+                            continue;
+                        }
+                        if (v == 0.f)
+                            zero_cnt++;
+                        sum += v;
+                        if (v < mn)
+                            mn = v;
+                        if (v > mx)
+                            mx = v;
+                    }
+                } else {
+                    auto tg = as_tensor<float>(t);
+                    tg->copyToCPU(m_cmdpool_);
+                    const float *p =
+                        reinterpret_cast<const float *>(tg->data().data());
+                    for (int i = 0; i < ne; ++i) {
+                        float v = p[i];
+                        if (std::isnan(v)) {
+                            nan_cnt++;
+                            continue;
+                        }
+                        if (std::isinf(v)) {
+                            inf_cnt++;
+                            continue;
+                        }
+                        if (v == 0.f)
+                            zero_cnt++;
+                        sum += v;
+                        if (v < mn)
+                            mn = v;
+                        if (v > mx)
+                            mx = v;
+                    }
+                }
+                float mean = (ne - nan_cnt - inf_cnt) > 0
+                                 ? (float)(sum / (ne - nan_cnt - inf_cnt))
+                                 : 0.f;
+                std::printf(
+                    "[LSTAT] L=%zu n=%zu ni=%d name=%s ne=%d "
+                    "nan=%d inf=%d zero=%d min=%.5g max=%.5g mean=%.5g\n",
+                    level_idx, level_nodes.size(), ni,
+                    node_ops_[node_idx]->get_name().c_str(), ne, nan_cnt,
+                    inf_cnt, zero_cnt, mn, mx, mean);
+                // Dump each fp input's min/max/mean so we can compare a
+                // node's input against its producer's reported output
+                // (catches tensor-recycle buffer aliasing: if an input's
+                // stats here differ from when it was produced, the buffer
+                // was overwritten between the two levels).
+                {
+                    const auto &ins = node_input_tensors_[node_idx];
+                    for (size_t ii = 0; ii < ins.size(); ++ii) {
+                        auto &it = ins[ii];
+                        if (!it)
+                            continue;
+                        float imn, imx, imean;
+                        int inan, iinf, izero;
+                        int ine = fp_stats(it, imn, imx, imean, inan, iinf,
+                                           izero);
+                        if (ine <= 0)
+                            continue;
+                        std::printf("[LIN]  L=%zu %s in[%zu] ne=%d "
+                                    "min=%.5g max=%.5g mean=%.5g\n",
+                                    level_idx,
+                                    node_ops_[node_idx]->get_name().c_str(),
+                                    ii, ine, imn, imx, imean);
+                    }
+                }
+                // For input_layernorm (block 0) nodes, dump each fp
+                // input's dtype + first values + output dtype, to trace
+                // the fp32-domain RMSNorm chain.
+                std::string nm = node_ops_[node_idx]->get_name();
+                if (nm.find("input_layernorm/") != std::string::npos &&
+                    nm.find("input_layernorm_") == std::string::npos) {
+                    const auto &ins = node_input_tensors_[node_idx];
+                    for (size_t ii = 0; ii < ins.size(); ++ii) {
+                        auto &it = ins[ii];
+                        if (!it) {
+                            std::printf("[LTR] %s in[%zu]=null\n",
+                                        nm.c_str(), ii);
+                            continue;
+                        }
+                        bool ifp16 = (it->dtype() == typeid(uint16_t));
+                        bool ifp32 = (it->dtype() == typeid(float));
+                        if (!ifp16 && !ifp32) {
+                            std::printf("[LTR] %s in[%zu] dtype=other\n",
+                                        nm.c_str(), ii);
+                            continue;
+                        }
+                        int ine = static_cast<int>(it->size() /
+                                                   (ifp16 ? 2 : 4));
+                        std::printf(
+                            "[LTR] %s in[%zu] dtype=%s ne=%d: ", nm.c_str(),
+                            ii, ifp16 ? "f16" : "f32", ine);
+                        if (ifp16) {
+                            auto itg = as_tensor<uint16_t>(it);
+                            itg->copyToCPU(m_cmdpool_);
+                            for (int i = 0; i < 4 && i < ine; ++i)
+                                std::printf(
+                                    "%.4g ",
+                                    ITensor::fp16_to_fp32(
+                                        reinterpret_cast<const uint16_t *>(
+                                            itg->data().data())[i]));
+                        } else {
+                            auto itg = as_tensor<float>(it);
+                            itg->copyToCPU(m_cmdpool_);
+                            for (int i = 0; i < 4 && i < ine; ++i)
+                                std::printf("%.4g ",
+                                            reinterpret_cast<const float *>(
+                                                itg->data().data())[i]);
+                        }
+                        std::printf("\n");
+                    }
+                    std::printf("[LTR] %s out dtype=%s\n", nm.c_str(),
+                                is_fp16 ? "f16" : "f32");
+                }
+                // [ROT] trace the rotary_emb cos/sin chain + the RoPE
+                // application Muls. Dumps output shape/size/dtype + first
+                // values, and each input's shape/size/dtype + first values,
+                // so we can see exactly where cos/sin go wrong.
+                if (nm.find("rotary_emb/") != std::string::npos ||
+                    (nm.size() && nm[0] == '/' &&
+                     (nm == "/Mul" || nm == "/Mul_1" || nm == "/Mul_2" ||
+                      nm == "/Mul_3" || nm == "/Add" || nm == "/Add_1" ||
+                      nm == "/Concat_3" || nm == "/Concat_4"))) {
+                    auto dump_t = [&](const char *tag,
+                                      const std::shared_ptr<ITensor> &tt) {
+                        if (!tt) {
+                            std::printf("[ROT]   %s=null\n", tag);
+                            return;
+                        }
+                        bool f16 = (tt->dtype() == typeid(uint16_t));
+                        bool f32 = (tt->dtype() == typeid(float));
+                        auto sh = tt->getShape();
+                        std::printf("[ROT]   %s dtype=%s size=%zu shape=[",
+                                    tag,
+                                    f16 ? "f16" : (f32 ? "f32" : "other"),
+                                    tt->size());
+                        for (size_t d = 0; d < sh.size(); ++d)
+                            std::printf("%d%s", sh[d],
+                                        d + 1 < sh.size() ? "," : "");
+                        std::printf("] vals=");
+                        if (f16) {
+                            auto tg = as_tensor<uint16_t>(tt);
+                            tg->copyToCPU(m_cmdpool_);
+                            int ne = (int)(tt->size() / 2);
+                            for (int i = 0; i < 8 && i < ne; ++i)
+                                std::printf(
+                                    "%.4g ",
+                                    ITensor::fp16_to_fp32(
+                                        reinterpret_cast<const uint16_t *>(
+                                            tg->data().data())[i]));
+                        } else if (f32) {
+                            auto tg = as_tensor<float>(tt);
+                            tg->copyToCPU(m_cmdpool_);
+                            int ne = (int)(tt->size() / 4);
+                            for (int i = 0; i < 8 && i < ne; ++i)
+                                std::printf("%.4g ",
+                                            reinterpret_cast<const float *>(
+                                                tg->data().data())[i]);
+                        }
+                        std::printf("\n");
+                    };
+                    std::printf("[ROT] L=%d %s\n", (int)level_idx,
+                                nm.c_str());
+                    const auto &rins = node_input_tensors_[node_idx];
+                    for (size_t ii = 0; ii < rins.size(); ++ii) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "in[%zu]", ii);
+                        dump_t(buf, rins[ii]);
+                    }
+                    dump_t("out", t);
+                }
+                ni++;
+            }
+        }
+        for (auto &c : cur_cmds) {
+            c->clearWaits();
+            c->reset();
+        }
+        prev_cmds = std::move(cur_cmds);
+    }
+    auto end = std::chrono::steady_clock::now();
+    std::chrono::duration<double> elapsed = end - start;
+    return elapsed.count() * 1000.0F;
+}
+
+// VKOP_SUBMIT_PROF: read back the per-op timestamp queries of the round
+// that just finished and print GPU time per op / op type. Moved out of
+// Run() unchanged.
+void Runtime::report_submit_prof(size_t n_levels) {
+    auto dev = m_cmdpool_->getVulkanDevice();
+    // Only nodes that actually executed wrote their timestamps: a round
+    // that skipped a dead tail (set_unused_outputs) leaves those queries
+    // with no result, and VK_QUERY_RESULT_WAIT_BIT would block forever on
+    // one that is never written. Query the executed range only.
+    uint32_t executed = 0;
+    for (size_t li = 0; li < n_levels && li < level_node_indices_.size();
+         ++li) {
+        for (int ni : level_node_indices_[li]) {
+            if (ni >= 0 && static_cast<uint32_t>(ni) + 1 > executed) {
+                executed = static_cast<uint32_t>(ni) + 1;
+            }
+        }
+    }
+    const uint32_t nq = executed * 2;
+    std::vector<uint64_t> ts(nq, 0);
+    // VK_QUERY_RESULT_WAIT_BIT blocks until each query is available; since
+    // the final-level wait above already drained the queue, all are ready.
+    VkResult r = nq == 0
+                     ? VK_SUCCESS
+                     : vkGetQueryPoolResults(
+                           dev->getLogicalDevice(), submit_prof_pool_, 0, nq,
+                           nq * sizeof(uint64_t), ts.data(),
+                           sizeof(uint64_t),
+                           VK_QUERY_RESULT_64_BIT |
+                               VK_QUERY_RESULT_WAIT_BIT);
+    if (r == VK_SUCCESS) {
+        // Aggregate per op-type. Sum the per-op GPU ms.
+        std::map<std::string, std::pair<double, int>>
+            agg; // name -> (ms, count)
+        double total_gpu_ms = 0.0;
+        struct PerOp {
+            double ms;
+            std::string type;
+            std::string name;
+        };
+        std::vector<PerOp> per_op_ms;
+        for (size_t i = 0; i < executed; ++i) {
+            uint64_t b = ts[i * 2];
+            uint64_t e = ts[i * 2 + 1];
+            if (e < b)
+                continue; // unavailable / wrapped
+            double ns = static_cast<double>(e - b) * timestamp_period_;
+            double ms = ns / 1.0e6;
+            if (ms < 0)
+                continue;
+            auto name = convert_optype_to_string(node_ops_[i]->get_type());
+            auto &entry = agg[name];
+            entry.first += ms;
+            entry.second += 1;
+            total_gpu_ms += ms;
+            // Also collect per-op (name+type) for a top-N slowest listing.
+            per_op_ms.push_back({ms, name, node_ops_[i]->get_name()});
+        }
+        // Cache the same data as last_run_timings_ so a driver (e.g.
+        // vkop-bench --profile-out) can walk it without scraping stderr.
+        // Node index -> level mapping comes from level_node_indices_,
+        // built once per readback (cheap; runs after Run()).
+        {
+            std::vector<int> node_level(node_ops_.size(), -1);
+            for (size_t lvl = 0; lvl < level_node_indices_.size(); ++lvl) {
+                for (size_t ni : level_node_indices_[lvl]) {
+                    if (ni < node_level.size())
+                        node_level[ni] = static_cast<int>(lvl);
+                }
+            }
+            last_run_timings_.clear();
+            last_run_timings_.reserve(per_op_ms.size());
+            // Correlate per_op_ms entries back to node index by the
+            // order they were pushed -- same iteration order as the
+            // query readback above.
+            size_t oi = 0;
+            for (size_t i = 0; i < executed; ++i) {
+                uint64_t b = ts[i * 2];
+                uint64_t e = ts[i * 2 + 1];
+                if (e < b)
+                    continue;
+                double ns = static_cast<double>(e - b) * timestamp_period_;
+                double ms = ns / 1.0e6;
+                if (ms < 0)
+                    continue;
+                if (oi >= per_op_ms.size())
+                    break;
+                last_run_timings_.push_back({per_op_ms[oi].type,
+                                             per_op_ms[oi].name,
+                                             node_level[i], ms});
+                ++oi;
+            }
+        }
+        fprintf(stderr,
+                "[submitprof] op-type       calls   gpu_ms   avg_ms\n");
+        std::vector<std::pair<std::string, std::pair<double, int>>> sv(
+            agg.begin(), agg.end());
+        std::sort(sv.begin(), sv.end(), [](const auto &a, const auto &b) {
+            return a.second.first > b.second.first;
+        });
+        for (const auto &p : sv) {
+            double avg =
+                p.second.second ? p.second.first / p.second.second : 0.0;
+            fprintf(stderr, "[submitprof] %-14s %6d %8.2f %8.3f\n",
+                    p.first.c_str(), p.second.second, p.second.first, avg);
+        }
+        fprintf(stderr, "[submitprof] %-14s %6d %8.2f\n", "TOTAL",
+                static_cast<int>(node_ops_.size()), total_gpu_ms);
+        // Top-N slowest individual ops (reveals which MatMuls dominate).
+        // VKOP_SUBMITPROF_TOPN raises the list for per-node studies: the
+        // default 15 truncates a graph whose interesting family (e.g. the
+        // 28 down_proj nodes) is larger than that, and a truncated sum
+        // silently under-reports. 0 means "every op".
+        std::sort(per_op_ms.begin(), per_op_ms.end(),
+                  [](const auto &a, const auto &b) { return a.ms > b.ms; });
+        const char *topn_env = std::getenv("VKOP_SUBMITPROF_TOPN");
+        const int topn = topn_env ? std::atoi(topn_env) : 15;
+        const int topn_clamped =
+            (topn <= 0) ? static_cast<int>(per_op_ms.size()) : topn;
+        fprintf(stderr, "[submitprof] --- top %d slowest ops ---\n",
+                topn_clamped);
+        for (int i = 0; i < topn_clamped && i < (int)per_op_ms.size(); ++i) {
+            const auto &e = per_op_ms[i];
+            fprintf(stderr, "[submitprof] %8.3fms  %-12s %s\n", e.ms,
+                    e.type.c_str(), e.name.c_str());
+        }
+    } else {
+        fprintf(stderr, "[submitprof] vkGetQueryPoolResults = %d\n", r);
+    }
+}
+
 double Runtime::Run() {
     auto dev = m_cmdpool_->getVulkanDevice();
     auto start = std::chrono::steady_clock::now();
@@ -3153,6 +3881,40 @@ double Runtime::Run() {
         init_ptrs.insert(kv.second.get());
     }
 
+    // Apply node_idx's recorded logical view to each of its input tensors
+    // right before it records. reshape_view is a pure metadata reset (guards
+    // on equal element count), so one tensor shared by consumers with
+    // different views is safe: each onExecute sees exactly the shape recorded
+    // for IT, in execution order. It is called both in a per-level pre-pass
+    // and again per node, because an op may itself reshape_view a shared
+    // input (Expand's 5-D view) and the next consumer needs its own back.
+    //   - Empty recorded shape = scalar. dag.py materializes every Constant
+    //     as a >=1-D initializer (np.atleast_1d), so an ONNX scalar such as
+    //     /rotary_emb/Constant_8 arrives with dims_=[1]; passing [] restores
+    //     rank 0 so Gather's index-rank -> output-rank matches ORT. Only for
+    //     initializers: a [] on a node output means "unknown shape", and
+    //     making a 1-element node output scalar crashes int64 Concat.
+    //   - A recorded shape with a -1 (symbolic dim the converter could not
+    //     resolve) is skipped: the live tensor already holds the concrete
+    //     runtime shape (ResizeInput, or the producing op), and a -1 in dims_
+    //     would make size_ negative. 0 means genuinely empty and IS applied.
+    auto apply_recorded_input_views = [&](size_t node_idx) {
+        const auto &shapes = node_input_shapes_[node_idx];
+        const auto &ins = node_input_tensors_[node_idx];
+        for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
+            if (!ins[k])
+                continue;
+            if (shapes[k].empty()) {
+                if (init_ptrs.count(ins[k].get()))
+                    ins[k]->reshape_view(shapes[k]);
+                continue;
+            }
+            if (std::find(shapes[k].begin(), shapes[k].end(), -1) ==
+                shapes[k].end())
+                ins[k]->reshape_view(shapes[k]);
+        }
+    };
+
     // Debug: VKOP_NAN_SCAN=1 synchronizes after every concurrent level and
     // scans each node's output tensors for NaN/Inf, printing the first node
     // (name + op idx + level) that produces a non-finite value. Slow (forces
@@ -3161,318 +3923,7 @@ double Runtime::Run() {
     bool nan_scan = nan_scan_env && nan_scan_env[0] == '1';
 
     if (nan_scan) {
-        size_t last_level_index = level_node_indices_.size() - 1;
-        for (size_t level_idx = 0; level_idx < level_node_indices_.size();
-             level_idx++) {
-            const auto &level_nodes = level_node_indices_[level_idx];
-            int id = 0;
-            std::vector<std::shared_ptr<VulkanCommandBuffer>> cmds;
-            for (auto node_idx : level_nodes) {
-                // Apply this consumer's recorded logical view to each input
-                // tensor right before recording. reshape_view is a pure
-                // metadata reset (guards on equal element count), so sharing
-                // one tensor across consumers with different views is safe:
-                // each onExecute sees exactly the shape recorded for IT, in
-                // execution order, with no last-writer-wins race.
-                const auto &shapes = node_input_shapes_[node_idx];
-                const auto &ins = node_input_tensors_[node_idx];
-                for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
-                    // An empty recorded shape means "scalar" (rank-0). The
-                    // converter's dag.py materializes every Constant as a
-                    // >=1-D initializer (np.atleast_1d), so an ONNX scalar
-                    // index like /rotary_emb/Constant_8 (value 0, shape ())
-                    // arrives with dims_=[1] even though the node's recorded
-                    // input shape is []. Passing [] here lets reshape_view
-                    // restore n_dims_=0 (ne_new=1 == ne_old=1 for the 1-elem
-                    // tensor), so Gather computes a rank-(N-1) output matching
-                    // ORT instead of inflating the rank by 1. The element-count
-                    // guard inside reshape_view rejects this for any genuinely
-                    // multi-element tensor, so a stray [] (unknown shape) is
-                    // safe.
-                    if (!ins[k]) {
-                        continue;
-                    }
-                    if (shapes[k].empty()) {
-                        // Scalar Constant: an ONNX scalar whose materialized
-                        // dims_=[1] should be rank-0 for Gather's
-                        // index-rank→output-rank to match ORT. Only for
-                        // initializers (a [] node output means "unknown").
-                        if (init_ptrs.count(ins[k].get())) {
-                            ins[k]->reshape_view(shapes[k]);
-                        }
-                    } else {
-                        // Skip the recorded-view reset when the recorded shape
-                        // carries a -1 "dynamic" sentinel (symbolic dim_param
-                        // the converter couldn't resolve). The live tensor
-                        // already holds the concrete runtime shape — set by
-                        // ResizeInput for graph inputs or recomputed by the
-                        // producing op for intermediates. Applying the -1 here
-                        // would clobber a concrete batch/seq (e.g. past_key
-                        // values resized to [1,2,8,0,128]), and a -1 in dims_
-                        // would also make size_ negative, breaking
-                        // num_elements(). 0 now means genuinely empty
-                        // (kv_len=0) and IS applied. Static (-1-free) recorded
-                        // views still apply, so shared-tensor rank
-                        // reinterpretation ([4]↔[2,2]) works.
-                        bool has_dyn = false;
-                        for (int d : shapes[k]) {
-                            if (d == -1) {
-                                has_dyn = true;
-                                break;
-                            }
-                        }
-                        if (!has_dyn) {
-                            ins[k]->reshape_view(shapes[k]);
-                        }
-                    }
-                }
-                eval_host_target_shape(node_idx);
-                node_ops_[node_idx]->set_input_value_dynamic(
-                    node_input_value_dynamic_[node_idx]);
-                node_ops_[node_idx]->onExecute(node_input_tensors_[node_idx],
-                                               node_output_tensors_[node_idx],
-                                               id);
-                auto cmd = node_ops_[node_idx]->get_record();
-                for (auto &dep : node_dependency_indices_[node_idx]) {
-                    cmd->addWait(
-                        node_ops_[dep]->get_record()->getSignalSemaphore(),
-                        node_ops_[dep]->get_record()->getSignalValue());
-                }
-                cmds.push_back(cmd);
-                id++;
-                id %= vkop::kInflight;
-            }
-            // Submit + wait this level before proceeding so outputs are ready.
-            std::vector<VkSubmitInfo> sis;
-            for (auto &c : cmds)
-                sis.push_back(c->buildSubmitInfo());
-            if (!sis.empty()) {
-                VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
-            }
-            for (auto &c : cmds)
-                c->wait();
-            for (auto &c : cmds) {
-                c->clearWaits();
-                c->reset();
-            }
-
-            // Scan outputs of every node in this level for NaN/Inf.
-            for (auto node_idx : level_nodes) {
-                const auto &outs = node_output_tensors_[node_idx];
-                for (size_t oi = 0; oi < outs.size(); ++oi) {
-                    auto &t = outs[oi];
-                    if (!t)
-                        continue;
-                    // Only float-bearing dtypes can hold NaN.
-                    bool is_fp16 = (t->dtype() == typeid(uint16_t));
-                    bool is_fp32 = (t->dtype() == typeid(float));
-                    if (!is_fp16 && !is_fp32)
-                        continue;
-                    int ne = static_cast<int>(t->size() /
-                                              (is_fp16 ? 2 : 4));
-                    if (ne <= 0)
-                        continue;
-                    // bf16 shares fp16's uint16_t container, so the storage
-                    // type alone cannot pick the decode -- elem_kind has to.
-                    // Reading bf16 bits with unpackHalf2x16 turned every
-                    // ordinary value into a spurious NaN (0x7C2A is a fine
-                    // bf16 and an fp16 NaN), which sent two debugging rounds
-                    // after a defect that was in this scanner, not the graph.
-                    const bool is_bf16 =
-                        t->elem_kind() == core::ElemKind::kBFloat16;
-                    int nan_cnt = 0, inf_cnt = 0;
-                    if (is_fp16) {
-                        auto tg = as_tensor<uint16_t>(t);
-                        tg->copyToCPU(m_cmdpool_);
-                        const uint16_t *p = reinterpret_cast<const uint16_t *>(
-                            tg->data().data());
-                        for (int i = 0; i < ne; ++i) {
-                            const float v =
-                                is_bf16 ? core::bf16_to_float(p[i])
-                                        : ITensor::fp16_to_fp32(p[i]);
-                            if (std::isnan(v))
-                                nan_cnt++;
-                            else if (std::isinf(v))
-                                inf_cnt++;
-                        }
-                    } else {
-                        auto tg = as_tensor<float>(t);
-                        tg->copyToCPU(m_cmdpool_);
-                        const float *p =
-                            reinterpret_cast<const float *>(tg->data().data());
-                        for (int i = 0; i < ne; ++i) {
-                            if (std::isnan(p[i]))
-                                nan_cnt++;
-                            else if (std::isinf(p[i]))
-                                inf_cnt++;
-                        }
-                    }
-                    if (nan_cnt > 0 || inf_cnt > 0) {
-                        std::printf(
-                            "[NANSCAN] FIRST NaN/Inf at level=%zu nodeidx=%zu "
-                            "name=%s out=%zu ne=%d nan=%d inf=%d\n",
-                            level_idx, node_idx,
-                            node_ops_[node_idx]->get_name().c_str(), oi, ne,
-                            nan_cnt, inf_cnt);
-                        // Dump input stats so we can tell whether the NaN came
-                        // from the op itself or was already in its inputs.
-                        const auto &ins = node_input_tensors_[node_idx];
-                        for (size_t ii = 0; ii < ins.size(); ++ii) {
-                            auto &it = ins[ii];
-                            if (!it) {
-                                std::printf("  in[%zu]=null\n", ii);
-                                continue;
-                            }
-                            bool ifp16 = (it->dtype() == typeid(uint16_t));
-                            bool ifp32 = (it->dtype() == typeid(float));
-                            if (!ifp16 && !ifp32) {
-                                std::printf("  in[%zu] ne=%zu (non-fp)\n", ii,
-                                            it->size());
-                                continue;
-                            }
-                            int ine = static_cast<int>(it->size() /
-                                                       (ifp16 ? 2 : 4));
-                            if (ine <= 0) {
-                                std::printf("  in[%zu] ne=0\n", ii);
-                                continue;
-                            }
-                            const bool ibf16 =
-                                it->elem_kind() == core::ElemKind::kBFloat16;
-                            int inan = 0, iinf = 0;
-                            float imn = 1e30f, imx = -1e30f;
-                            if (ifp16) {
-                                auto tg = as_tensor<uint16_t>(it);
-                                tg->copyToCPU(m_cmdpool_);
-                                const uint16_t *p =
-                                    reinterpret_cast<const uint16_t *>(
-                                        tg->data().data());
-                                for (int i = 0; i < ine; ++i) {
-                                    const float v =
-                                        ibf16 ? core::bf16_to_float(p[i])
-                                              : ITensor::fp16_to_fp32(p[i]);
-                                    if (std::isnan(v))
-                                        inan++;
-                                    else if (std::isinf(v))
-                                        iinf++;
-                                    else {
-                                        if (v < imn)
-                                            imn = v;
-                                        if (v > imx)
-                                            imx = v;
-                                    }
-                                }
-                            } else {
-                                auto tg = as_tensor<float>(it);
-                                tg->copyToCPU(m_cmdpool_);
-                                const float *p =
-                                    reinterpret_cast<const float *>(
-                                        tg->data().data());
-                                for (int i = 0; i < ine; ++i) {
-                                    if (std::isnan(p[i]))
-                                        inan++;
-                                    else if (std::isinf(p[i]))
-                                        iinf++;
-                                    else {
-                                        if (p[i] < imn)
-                                            imn = p[i];
-                                        if (p[i] > imx)
-                                            imx = p[i];
-                                    }
-                                }
-                            }
-                            std::printf("  in[%zu] ne=%d nan=%d inf=%d "
-                                        "min=%.5g max=%.5g\n",
-                                        ii, ine, inan, iinf, imn, imx);
-                        }
-                        // Identify which upstream node produced each input by
-                        // pointer-matching against dependency outputs.
-                        for (size_t ii = 0; ii < ins.size(); ++ii) {
-                            auto &it = ins[ii];
-                            if (!it)
-                                continue;
-                            std::string prod = "<none>";
-                            for (auto dep :
-                                 node_dependency_indices_[node_idx]) {
-                                if (dep < 0 || dep >= (int)node_ops_.size())
-                                    continue;
-                                const auto &douts = node_output_tensors_[dep];
-                                for (size_t k = 0; k < douts.size(); ++k) {
-                                    if (douts[k].get() == it.get()) {
-                                        prod = node_ops_[dep]->get_name() +
-                                               "/out" + std::to_string(k);
-                                        break;
-                                    }
-                                }
-                                if (prod != "<none>")
-                                    break;
-                            }
-                            std::printf("  in[%zu] <- %s\n", ii, prod.c_str());
-                        }
-                        // Dump up to 16 output-NaN indices paired with the
-                        // corresponding input[0] and input[1] values, so we
-                        // can see exactly which (a,b) pairs go NaN.
-                        //
-                        // Every operand is read through `read_elem`, which
-                        // dispatches on the tensor's OWN dtype and elem_kind.
-                        // Add/Sub/Mul process mixed fp32 and bf16, and the
-                        // earlier version understood only two uint16 inputs --
-                        // a fp32 operand printed as a `nan` placeholder and
-                        // sent debugging rounds after defects that were in this
-                        // probe.
-                        if (oi == 0 && !ins.empty()) {
-                            auto read_elem = [&](const ITensor *tt,
-                                                 int i) -> float {
-                                const float nan_v =
-                                    std::numeric_limits<float>::quiet_NaN();
-                                if (!tt || i < 0) return nan_v;
-                                if (tt->dtype() == typeid(float)) {
-                                    auto *g = const_cast<core::Tensor<float> *>(
-                                        dynamic_cast<const core::Tensor<float> *>(tt));
-                                    if (!g) return nan_v;
-                                    if (g->gpu_resource()) g->copyToCPU(m_cmdpool_);
-                                    return g->data()[static_cast<size_t>(i)];
-                                }
-                                if (tt->dtype() != typeid(uint16_t))
-                                    return nan_v;
-                                const auto *g =
-                                    dynamic_cast<const core::Tensor<uint16_t> *>(tt);
-                                if (!g) return nan_v;
-                                const uint16_t bits =
-                                    g->data()[static_cast<size_t>(i)];
-                                return tt->elem_kind() ==
-                                               core::ElemKind::kBFloat16
-                                           ? core::bf16_to_float(bits)
-                                           : ITensor::fp16_to_fp32(bits);
-                            };
-                            int shown = 0;
-                            std::printf("  nanidx (i: a -> out):");
-                            for (int i = 0; i < ne && shown < 16; ++i) {
-                                const float ov = read_elem(t.get(), i);
-                                if (!std::isnan(ov) && !std::isinf(ov)) continue;
-                                const float av = read_elem(ins[0].get(), i);
-                                const float bv =
-                                    ins.size() > 1
-                                        ? read_elem(ins[1].get(), i)
-                                        : std::numeric_limits<float>::
-                                              quiet_NaN();
-                                std::printf(" [%d: a=%.6g b=%.6g o=%.6g]", i,
-                                            av, bv, ov);
-                                shown++;
-                            }
-                            std::printf("\n");
-                        }
-                        std::fflush(stdout);
-                        (void)last_level_index;
-                        auto end = std::chrono::steady_clock::now();
-                        std::chrono::duration<double> e = end - start;
-                        return e.count() * 1000.0F;
-                    }
-                }
-            }
-        }
-        auto end = std::chrono::steady_clock::now();
-        std::chrono::duration<double> elapsed = end - start;
-        return elapsed.count() * 1000.0F;
+        return run_nan_scan(start, apply_recorded_input_views);
     }
 
     // Debug: VKOP_LEVEL_STAT=1 submits per-level (with a CPU wait after each
@@ -3492,375 +3943,8 @@ double Runtime::Run() {
         }
     }
     if (level_stat) {
-        std::vector<std::shared_ptr<VulkanCommandBuffer>> prev_cmds;
-        for (size_t level_idx = 0; level_idx < level_node_indices_.size();
-             level_idx++) {
-            const auto &level_nodes = level_node_indices_[level_idx];
-            std::vector<std::shared_ptr<VulkanCommandBuffer>> cur_cmds;
-            std::vector<VkSubmitInfo> sis;
-            int id = 0;
-            for (auto node_idx : level_nodes) {
-                const auto &shapes = node_input_shapes_[node_idx];
-                const auto &ins = node_input_tensors_[node_idx];
-                for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
-                    // An empty recorded shape means "scalar" (rank-0). The
-                    // converter's dag.py materializes every Constant as a
-                    // >=1-D initializer (np.atleast_1d), so an ONNX scalar
-                    // index like /rotary_emb/Constant_8 (value 0, shape ())
-                    // arrives with dims_=[1] even though the node's recorded
-                    // input shape is []. Passing [] here lets reshape_view
-                    // restore n_dims_=0 (ne_new=1 == ne_old=1 for the 1-elem
-                    // tensor), so Gather computes a rank-(N-1) output matching
-                    // ORT instead of inflating the rank by 1. The element-count
-                    // guard inside reshape_view rejects this for any genuinely
-                    // multi-element tensor, so a stray [] (unknown shape) is
-                    // safe.
-                    if (!ins[k]) {
-                        continue;
-                    }
-                    if (shapes[k].empty()) {
-                        // Scalar Constant: an ONNX scalar whose materialized
-                        // dims_=[1] should be rank-0 for Gather's
-                        // index-rank→output-rank to match ORT. Only for
-                        // initializers (a [] node output means "unknown").
-                        if (init_ptrs.count(ins[k].get())) {
-                            ins[k]->reshape_view(shapes[k]);
-                        }
-                    } else {
-                        // Skip the recorded-view reset when the recorded shape
-                        // carries a -1 "dynamic" sentinel (symbolic dim_param
-                        // the converter couldn't resolve). The live tensor
-                        // already holds the concrete runtime shape — set by
-                        // ResizeInput for graph inputs or recomputed by the
-                        // producing op for intermediates. Applying the -1 here
-                        // would clobber a concrete batch/seq (e.g. past_key
-                        // values resized to [1,2,8,0,128]), and a -1 in dims_
-                        // would also make size_ negative, breaking
-                        // num_elements(). 0 now means genuinely empty
-                        // (kv_len=0) and IS applied. Static (-1-free) recorded
-                        // views still apply, so shared-tensor rank
-                        // reinterpretation ([4]↔[2,2]) works.
-                        bool has_dyn = false;
-                        for (int d : shapes[k]) {
-                            if (d == -1) {
-                                has_dyn = true;
-                                break;
-                            }
-                        }
-                        if (!has_dyn) {
-                            ins[k]->reshape_view(shapes[k]);
-                        }
-                    }
-                }
-                eval_host_target_shape(node_idx);
-                node_ops_[node_idx]->set_input_value_dynamic(
-                    node_input_value_dynamic_[node_idx]);
-                node_ops_[node_idx]->onExecute(node_input_tensors_[node_idx],
-                                               node_output_tensors_[node_idx],
-                                               id);
-                auto cmd = node_ops_[node_idx]->get_record();
-                for (auto &dep : node_dependency_indices_[node_idx]) {
-                    cmd->addWait(
-                        node_ops_[dep]->get_record()->getSignalSemaphore(),
-                        node_ops_[dep]->get_record()->getSignalValue());
-                }
-                for (const auto &pc : prev_cmds) {
-                    cmd->addWait(pc->getSignalSemaphore(),
-                                 pc->getSignalValue());
-                }
-                sis.push_back(cmd->buildSubmitInfo());
-                cur_cmds.push_back(cmd);
-                id++;
-                id %= vkop::kInflight;
-            }
-            if (!sis.empty()) {
-                VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
-            }
-            for (auto &c : cur_cmds)
-                c->wait();
-            bool in_range = (level_idx >= lstat_lo && level_idx < lstat_hi);
-            // Helper: compute (min,max,mean,nan,inf,zero) for an fp tensor.
-            auto fp_stats = [&](const std::shared_ptr<ITensor> &tt, float &mn,
-                                float &mx, float &meanv, int &nan_cnt,
-                                int &inf_cnt, int &zero_cnt) -> int {
-                mn = 1e30f;
-                mx = -1e30f;
-                nan_cnt = inf_cnt = zero_cnt = 0;
-                double sum = 0;
-                bool f16 = (tt->dtype() == typeid(uint16_t));
-                bool f32 = (tt->dtype() == typeid(float));
-                if (!f16 && !f32)
-                    return 0;
-                int ne = static_cast<int>(tt->size() / (f16 ? 2 : 4));
-                if (ne <= 0)
-                    return 0;
-                if (f16) {
-                    auto tg = as_tensor<uint16_t>(tt);
-                    tg->copyToCPU(m_cmdpool_);
-                    const uint16_t *p =
-                        reinterpret_cast<const uint16_t *>(tg->data().data());
-                    for (int i = 0; i < ne; ++i) {
-                        float v = ITensor::fp16_to_fp32(p[i]);
-                        if (std::isnan(v)) {
-                            nan_cnt++;
-                            continue;
-                        }
-                        if (std::isinf(v)) {
-                            inf_cnt++;
-                            continue;
-                        }
-                        if (v == 0.f)
-                            zero_cnt++;
-                        sum += v;
-                        if (v < mn)
-                            mn = v;
-                        if (v > mx)
-                            mx = v;
-                    }
-                } else {
-                    auto tg = as_tensor<float>(tt);
-                    tg->copyToCPU(m_cmdpool_);
-                    const float *p =
-                        reinterpret_cast<const float *>(tg->data().data());
-                    for (int i = 0; i < ne; ++i) {
-                        float v = p[i];
-                        if (std::isnan(v)) {
-                            nan_cnt++;
-                            continue;
-                        }
-                        if (std::isinf(v)) {
-                            inf_cnt++;
-                            continue;
-                        }
-                        if (v == 0.f)
-                            zero_cnt++;
-                        sum += v;
-                        if (v < mn)
-                            mn = v;
-                        if (v > mx)
-                            mx = v;
-                    }
-                }
-                meanv = (ne - nan_cnt - inf_cnt) > 0
-                            ? (float)(sum / (ne - nan_cnt - inf_cnt))
-                            : 0.f;
-                return ne;
-            };
-            if (in_range) {
-                int ni = 0;
-                for (auto node_idx : level_nodes) {
-                    const auto &outs = node_output_tensors_[node_idx];
-                    auto &t = outs.empty() ? nullptr : outs[0];
-                    if (!t)
-                        continue;
-                    bool is_fp16 = (t->dtype() == typeid(uint16_t));
-                    bool is_fp32 = (t->dtype() == typeid(float));
-                    if (!is_fp16 && !is_fp32)
-                        continue;
-                    int ne = static_cast<int>(t->size() /
-                                              (is_fp16 ? 2 : 4));
-                    if (ne <= 0)
-                        continue;
-                    int nan_cnt = 0, inf_cnt = 0, zero_cnt = 0;
-                    double sum = 0;
-                    float mn = 1e30f, mx = -1e30f;
-                    if (is_fp16) {
-                        auto tg = as_tensor<uint16_t>(t);
-                        tg->copyToCPU(m_cmdpool_);
-                        const uint16_t *p = reinterpret_cast<const uint16_t *>(
-                            tg->data().data());
-                        for (int i = 0; i < ne; ++i) {
-                            float v = ITensor::fp16_to_fp32(p[i]);
-                            if (std::isnan(v)) {
-                                nan_cnt++;
-                                continue;
-                            }
-                            if (std::isinf(v)) {
-                                inf_cnt++;
-                                continue;
-                            }
-                            if (v == 0.f)
-                                zero_cnt++;
-                            sum += v;
-                            if (v < mn)
-                                mn = v;
-                            if (v > mx)
-                                mx = v;
-                        }
-                    } else {
-                        auto tg = as_tensor<float>(t);
-                        tg->copyToCPU(m_cmdpool_);
-                        const float *p =
-                            reinterpret_cast<const float *>(tg->data().data());
-                        for (int i = 0; i < ne; ++i) {
-                            float v = p[i];
-                            if (std::isnan(v)) {
-                                nan_cnt++;
-                                continue;
-                            }
-                            if (std::isinf(v)) {
-                                inf_cnt++;
-                                continue;
-                            }
-                            if (v == 0.f)
-                                zero_cnt++;
-                            sum += v;
-                            if (v < mn)
-                                mn = v;
-                            if (v > mx)
-                                mx = v;
-                        }
-                    }
-                    float mean = (ne - nan_cnt - inf_cnt) > 0
-                                     ? (float)(sum / (ne - nan_cnt - inf_cnt))
-                                     : 0.f;
-                    std::printf(
-                        "[LSTAT] L=%zu n=%zu ni=%d name=%s ne=%d "
-                        "nan=%d inf=%d zero=%d min=%.5g max=%.5g mean=%.5g\n",
-                        level_idx, level_nodes.size(), ni,
-                        node_ops_[node_idx]->get_name().c_str(), ne, nan_cnt,
-                        inf_cnt, zero_cnt, mn, mx, mean);
-                    // Dump each fp input's min/max/mean so we can compare a
-                    // node's input against its producer's reported output
-                    // (catches tensor-recycle buffer aliasing: if an input's
-                    // stats here differ from when it was produced, the buffer
-                    // was overwritten between the two levels).
-                    {
-                        const auto &ins = node_input_tensors_[node_idx];
-                        for (size_t ii = 0; ii < ins.size(); ++ii) {
-                            auto &it = ins[ii];
-                            if (!it)
-                                continue;
-                            float imn, imx, imean;
-                            int inan, iinf, izero;
-                            int ine = fp_stats(it, imn, imx, imean, inan, iinf,
-                                               izero);
-                            if (ine <= 0)
-                                continue;
-                            std::printf("[LIN]  L=%zu %s in[%zu] ne=%d "
-                                        "min=%.5g max=%.5g mean=%.5g\n",
-                                        level_idx,
-                                        node_ops_[node_idx]->get_name().c_str(),
-                                        ii, ine, imn, imx, imean);
-                        }
-                    }
-                    // For input_layernorm (block 0) nodes, dump each fp
-                    // input's dtype + first values + output dtype, to trace
-                    // the fp32-domain RMSNorm chain.
-                    std::string nm = node_ops_[node_idx]->get_name();
-                    if (nm.find("input_layernorm/") != std::string::npos &&
-                        nm.find("input_layernorm_") == std::string::npos) {
-                        const auto &ins = node_input_tensors_[node_idx];
-                        for (size_t ii = 0; ii < ins.size(); ++ii) {
-                            auto &it = ins[ii];
-                            if (!it) {
-                                std::printf("[LTR] %s in[%zu]=null\n",
-                                            nm.c_str(), ii);
-                                continue;
-                            }
-                            bool ifp16 = (it->dtype() == typeid(uint16_t));
-                            bool ifp32 = (it->dtype() == typeid(float));
-                            if (!ifp16 && !ifp32) {
-                                std::printf("[LTR] %s in[%zu] dtype=other\n",
-                                            nm.c_str(), ii);
-                                continue;
-                            }
-                            int ine = static_cast<int>(it->size() /
-                                                       (ifp16 ? 2 : 4));
-                            std::printf(
-                                "[LTR] %s in[%zu] dtype=%s ne=%d: ", nm.c_str(),
-                                ii, ifp16 ? "f16" : "f32", ine);
-                            if (ifp16) {
-                                auto itg = as_tensor<uint16_t>(it);
-                                itg->copyToCPU(m_cmdpool_);
-                                for (int i = 0; i < 4 && i < ine; ++i)
-                                    std::printf(
-                                        "%.4g ",
-                                        ITensor::fp16_to_fp32(
-                                            reinterpret_cast<const uint16_t *>(
-                                                itg->data().data())[i]));
-                            } else {
-                                auto itg = as_tensor<float>(it);
-                                itg->copyToCPU(m_cmdpool_);
-                                for (int i = 0; i < 4 && i < ine; ++i)
-                                    std::printf("%.4g ",
-                                                reinterpret_cast<const float *>(
-                                                    itg->data().data())[i]);
-                            }
-                            std::printf("\n");
-                        }
-                        std::printf("[LTR] %s out dtype=%s\n", nm.c_str(),
-                                    is_fp16 ? "f16" : "f32");
-                    }
-                    // [ROT] trace the rotary_emb cos/sin chain + the RoPE
-                    // application Muls. Dumps output shape/size/dtype + first
-                    // values, and each input's shape/size/dtype + first values,
-                    // so we can see exactly where cos/sin go wrong.
-                    if (nm.find("rotary_emb/") != std::string::npos ||
-                        (nm.size() && nm[0] == '/' &&
-                         (nm == "/Mul" || nm == "/Mul_1" || nm == "/Mul_2" ||
-                          nm == "/Mul_3" || nm == "/Add" || nm == "/Add_1" ||
-                          nm == "/Concat_3" || nm == "/Concat_4"))) {
-                        auto dump_t = [&](const char *tag,
-                                          const std::shared_ptr<ITensor> &tt) {
-                            if (!tt) {
-                                std::printf("[ROT]   %s=null\n", tag);
-                                return;
-                            }
-                            bool f16 = (tt->dtype() == typeid(uint16_t));
-                            bool f32 = (tt->dtype() == typeid(float));
-                            auto sh = tt->getShape();
-                            std::printf("[ROT]   %s dtype=%s size=%zu shape=[",
-                                        tag,
-                                        f16 ? "f16" : (f32 ? "f32" : "other"),
-                                        tt->size());
-                            for (size_t d = 0; d < sh.size(); ++d)
-                                std::printf("%d%s", sh[d],
-                                            d + 1 < sh.size() ? "," : "");
-                            std::printf("] vals=");
-                            if (f16) {
-                                auto tg = as_tensor<uint16_t>(tt);
-                                tg->copyToCPU(m_cmdpool_);
-                                int ne = (int)(tt->size() / 2);
-                                for (int i = 0; i < 8 && i < ne; ++i)
-                                    std::printf(
-                                        "%.4g ",
-                                        ITensor::fp16_to_fp32(
-                                            reinterpret_cast<const uint16_t *>(
-                                                tg->data().data())[i]));
-                            } else if (f32) {
-                                auto tg = as_tensor<float>(tt);
-                                tg->copyToCPU(m_cmdpool_);
-                                int ne = (int)(tt->size() / 4);
-                                for (int i = 0; i < 8 && i < ne; ++i)
-                                    std::printf("%.4g ",
-                                                reinterpret_cast<const float *>(
-                                                    tg->data().data())[i]);
-                            }
-                            std::printf("\n");
-                        };
-                        std::printf("[ROT] L=%d %s\n", (int)level_idx,
-                                    nm.c_str());
-                        const auto &rins = node_input_tensors_[node_idx];
-                        for (size_t ii = 0; ii < rins.size(); ++ii) {
-                            char buf[32];
-                            std::snprintf(buf, sizeof(buf), "in[%zu]", ii);
-                            dump_t(buf, rins[ii]);
-                        }
-                        dump_t("out", t);
-                    }
-                    ni++;
-                }
-            }
-            for (auto &c : cur_cmds) {
-                c->clearWaits();
-                c->reset();
-            }
-            prev_cmds = std::move(cur_cmds);
-        }
-        auto end = std::chrono::steady_clock::now();
-        std::chrono::duration<double> elapsed = end - start;
-        return elapsed.count() * 1000.0F;
+        return run_level_stat(start, apply_recorded_input_views, lstat_lo,
+                              lstat_hi);
     }
 
     std::vector<std::shared_ptr<VulkanCommandBuffer>> last_commands(
@@ -4944,23 +5028,7 @@ double Runtime::Run() {
         // shape-idempotent (same shape → no-op) so a second occurrence
         // further down the per-op loop is harmless.
         for (int node_idx : level_node_indices_[level_idx]) {
-            const auto &shapes = node_input_shapes_[node_idx];
-            const auto &ins = node_input_tensors_[node_idx];
-            for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
-                if (!ins[k])
-                    continue;
-                if (shapes[k].empty()) {
-                    if (init_ptrs.count(ins[k].get()))
-                        ins[k]->reshape_view(shapes[k]);
-                } else {
-                    bool has_dyn = false;
-                    for (int d : shapes[k]) {
-                        if (d == -1) { has_dyn = true; break; }
-                    }
-                    if (!has_dyn)
-                        ins[k]->reshape_view(shapes[k]);
-                }
-            }
+            apply_recorded_input_views(node_idx);
         }
 
         if (graph_mode) {
@@ -5131,41 +5199,8 @@ double Runtime::Run() {
         for (auto node_idx : level_nodes) {
             auto rs_t0 = run_profile ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-            const auto &shapes = node_input_shapes_[node_idx];
+            apply_recorded_input_views(node_idx);
             const auto &ins = node_input_tensors_[node_idx];
-            for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
-                if (!ins[k]) {
-                    continue;
-                }
-                if (shapes[k].empty()) {
-                    // A recorded [] shape means "scalar Constant" only when
-                    // this tensor is an initializer (ONNX shape () materialized
-                    // as dims_=[1] by dag.py's np.atleast_1d). Reshape it back
-                    // to rank-0 so Gather's index-rank → output-rank matches
-                    // ORT. reshape_view's element-count guard
-                    // (ne_new=1==ne_old) makes this a no-op for any
-                    // multi-element tensor.
-                    if (init_ptrs.count(ins[k].get())) {
-                        ins[k]->reshape_view(shapes[k]);
-                    }
-                } else {
-                    // Skip recorded-view reset when the recorded shape carries
-                    // a -1 "dynamic" sentinel — the live tensor's concrete
-                    // runtime shape is authoritative (see the eager-record path
-                    // above for the full rationale). 0 = genuinely empty
-                    // (applied).
-                    bool has_dyn = false;
-                    for (int d : shapes[k]) {
-                        if (d == -1) {
-                            has_dyn = true;
-                            break;
-                        }
-                    }
-                    if (!has_dyn) {
-                        ins[k]->reshape_view(shapes[k]);
-                    }
-                }
-            }
             if (run_profile) {
                 auto rs_t1 = std::chrono::steady_clock::now();
                 reshape_ms +=
@@ -5777,130 +5812,7 @@ double Runtime::Run() {
     // attribution of the ~515ms submit floor by op-type (opprof is
     // record-side).
     if (submit_prof_ && submit_prof_pool_ != VK_NULL_HANDLE) {
-        // Only nodes that actually executed wrote their timestamps: a round
-        // that skipped a dead tail (set_unused_outputs) leaves those queries
-        // with no result, and VK_QUERY_RESULT_WAIT_BIT would block forever on
-        // one that is never written. Query the executed range only.
-        uint32_t executed = 0;
-        for (size_t li = 0; li < n_levels && li < level_node_indices_.size();
-             ++li) {
-            for (int ni : level_node_indices_[li]) {
-                if (ni >= 0 && static_cast<uint32_t>(ni) + 1 > executed) {
-                    executed = static_cast<uint32_t>(ni) + 1;
-                }
-            }
-        }
-        const uint32_t nq = executed * 2;
-        std::vector<uint64_t> ts(nq, 0);
-        // VK_QUERY_RESULT_WAIT_BIT blocks until each query is available; since
-        // the final-level wait above already drained the queue, all are ready.
-        VkResult r = nq == 0
-                         ? VK_SUCCESS
-                         : vkGetQueryPoolResults(
-                               dev->getLogicalDevice(), submit_prof_pool_, 0, nq,
-                               nq * sizeof(uint64_t), ts.data(),
-                               sizeof(uint64_t),
-                               VK_QUERY_RESULT_64_BIT |
-                                   VK_QUERY_RESULT_WAIT_BIT);
-        if (r == VK_SUCCESS) {
-            // Aggregate per op-type. Sum the per-op GPU ms.
-            std::map<std::string, std::pair<double, int>>
-                agg; // name -> (ms, count)
-            double total_gpu_ms = 0.0;
-            struct PerOp {
-                double ms;
-                std::string type;
-                std::string name;
-            };
-            std::vector<PerOp> per_op_ms;
-            for (size_t i = 0; i < executed; ++i) {
-                uint64_t b = ts[i * 2];
-                uint64_t e = ts[i * 2 + 1];
-                if (e < b)
-                    continue; // unavailable / wrapped
-                double ns = static_cast<double>(e - b) * timestamp_period_;
-                double ms = ns / 1.0e6;
-                if (ms < 0)
-                    continue;
-                auto name = convert_optype_to_string(node_ops_[i]->get_type());
-                auto &entry = agg[name];
-                entry.first += ms;
-                entry.second += 1;
-                total_gpu_ms += ms;
-                // Also collect per-op (name+type) for a top-N slowest listing.
-                per_op_ms.push_back({ms, name, node_ops_[i]->get_name()});
-            }
-            // Cache the same data as last_run_timings_ so a driver (e.g.
-            // vkop-bench --profile-out) can walk it without scraping stderr.
-            // Node index -> level mapping comes from level_node_indices_,
-            // built once per readback (cheap; runs after Run()).
-            {
-                std::vector<int> node_level(node_ops_.size(), -1);
-                for (size_t lvl = 0; lvl < level_node_indices_.size(); ++lvl) {
-                    for (size_t ni : level_node_indices_[lvl]) {
-                        if (ni < node_level.size())
-                            node_level[ni] = static_cast<int>(lvl);
-                    }
-                }
-                last_run_timings_.clear();
-                last_run_timings_.reserve(per_op_ms.size());
-                // Correlate per_op_ms entries back to node index by the
-                // order they were pushed -- same iteration order as the
-                // query readback above.
-                size_t oi = 0;
-                for (size_t i = 0; i < executed; ++i) {
-                    uint64_t b = ts[i * 2];
-                    uint64_t e = ts[i * 2 + 1];
-                    if (e < b)
-                        continue;
-                    double ns = static_cast<double>(e - b) * timestamp_period_;
-                    double ms = ns / 1.0e6;
-                    if (ms < 0)
-                        continue;
-                    if (oi >= per_op_ms.size())
-                        break;
-                    last_run_timings_.push_back({per_op_ms[oi].type,
-                                                 per_op_ms[oi].name,
-                                                 node_level[i], ms});
-                    ++oi;
-                }
-            }
-            fprintf(stderr,
-                    "[submitprof] op-type       calls   gpu_ms   avg_ms\n");
-            std::vector<std::pair<std::string, std::pair<double, int>>> sv(
-                agg.begin(), agg.end());
-            std::sort(sv.begin(), sv.end(), [](const auto &a, const auto &b) {
-                return a.second.first > b.second.first;
-            });
-            for (const auto &p : sv) {
-                double avg =
-                    p.second.second ? p.second.first / p.second.second : 0.0;
-                fprintf(stderr, "[submitprof] %-14s %6d %8.2f %8.3f\n",
-                        p.first.c_str(), p.second.second, p.second.first, avg);
-            }
-            fprintf(stderr, "[submitprof] %-14s %6d %8.2f\n", "TOTAL",
-                    static_cast<int>(node_ops_.size()), total_gpu_ms);
-            // Top-N slowest individual ops (reveals which MatMuls dominate).
-            // VKOP_SUBMITPROF_TOPN raises the list for per-node studies: the
-            // default 15 truncates a graph whose interesting family (e.g. the
-            // 28 down_proj nodes) is larger than that, and a truncated sum
-            // silently under-reports. 0 means "every op".
-            std::sort(per_op_ms.begin(), per_op_ms.end(),
-                      [](const auto &a, const auto &b) { return a.ms > b.ms; });
-            const char *topn_env = std::getenv("VKOP_SUBMITPROF_TOPN");
-            const int topn = topn_env ? std::atoi(topn_env) : 15;
-            const int topn_clamped =
-                (topn <= 0) ? static_cast<int>(per_op_ms.size()) : topn;
-            fprintf(stderr, "[submitprof] --- top %d slowest ops ---\n",
-                    topn_clamped);
-            for (int i = 0; i < topn_clamped && i < (int)per_op_ms.size(); ++i) {
-                const auto &e = per_op_ms[i];
-                fprintf(stderr, "[submitprof] %8.3fms  %-12s %s\n", e.ms,
-                        e.type.c_str(), e.name.c_str());
-            }
-        } else {
-            fprintf(stderr, "[submitprof] vkGetQueryPoolResults = %d\n", r);
-        }
+        report_submit_prof(n_levels);
     }
 
     // Weight-residency hit-rate profiling (VKOP_WEIGHT_PROF=1). Fold this
