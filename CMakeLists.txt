@@ -1299,15 +1299,19 @@ add_dependencies(shader_archive compile_shaders)
 
 # Metal 4 tensor-op kernels between Vulkan submits (core/MetalBridge.mm,
 # Objective-C++): Apple only; elsewhere the header's inline stubs report
-# unsupported.
-if(APPLE)
+# unsupported. Clang only: GCC (the Intel-Mac g++-14 toolchain) has no
+# -fobjc-arc, and builds the header's stubs instead.
+set(VKOP_METAL_BRIDGE OFF)
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(VKOP_METAL_BRIDGE ON)
     list(APPEND SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm
         PROPERTIES COMPILE_FLAGS "-fobjc-arc -fno-objc-msgsend-selector-stubs -fno-objc-msgsend-class-selector-stubs")
 endif()
 # Add executable
 add_library(vkop ${SRC_FILES})
-if(APPLE)
+if(VKOP_METAL_BRIDGE)
+    target_compile_definitions(vkop PUBLIC VKOP_METAL_BRIDGE=1)
     target_link_libraries(vkop PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 if(MSVC)

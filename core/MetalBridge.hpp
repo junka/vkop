@@ -85,7 +85,7 @@ struct Attn {
     int Hkv = 0, past = 0, dcap = 0, scap = 0, s_rs = 0, s_hs = 0;
 };
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(VKOP_METAL_BRIDGE)
 // The bridge for this device is usable (Apple GPU, VK_EXT_metal_objects,
 // Metal 4 tensor ops compiled). VKOP_METAL4=0 forces false.
 bool supported(VulkanDevice *dev);
