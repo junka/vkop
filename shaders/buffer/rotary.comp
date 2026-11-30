@@ -202,6 +202,49 @@ float rotate_one(int gid, int d, int half_dim, int head_dim, int seq,
     }
 }
 
+#ifdef FP16
+// Both elements of one output word at once. Valid when head_dim, the rotary
+// width and half_dim are all even (the caller checks): then d0 = e0 % head_dim
+// is even, so the pair shares b/s/h and lands on the same side of half_dim
+// and rd, and every index below (x, its partner +/- half_dim, the cos/sin
+// slot) is even, i.e. one packed word. Same per-element formulas as
+// rotate_one, so the same results, from one index decode and one load per
+// operand instead of two of each.
+vec2 rotate_pair(int e0, int d0, int half_dim, int head_dim, int seq,
+                 int num_heads) {
+    int b = 0;
+    int s;
+    if (uPC.seq_major != 0 || uPC.comp >= 0) {
+        s = (e0 / head_dim) / num_heads;
+    } else {
+        b = e0 / (head_dim * seq * num_heads);
+        s = (e0 / head_dim) % seq;
+    }
+    int rd = rotary_width();
+    int xidx = in_index(e0, b, s, d0, head_dim, seq, num_heads);
+    vec2 x = BUF_UNPACK2(uInputX.data[xidx >> 1]);
+    if (d0 >= rd) return x;
+    int cs_idx = (b * seq + s) * rd + d0;
+    vec2 cos_v;
+    vec2 sin_v;
+    if (uPC.cs_fp32 != 0) {
+        cos_v = vec2(uintBitsToFloat(uInputCos.data[cs_idx]),
+                     uintBitsToFloat(uInputCos.data[cs_idx + 1]));
+        sin_v = vec2(uintBitsToFloat(uInputSin.data[cs_idx]),
+                     uintBitsToFloat(uInputSin.data[cs_idx + 1]));
+    } else {
+        cos_v = BUF_UNPACK2(uInputCos.data[cs_idx >> 1]);
+        sin_v = BUF_UNPACK2(uInputSin.data[cs_idx >> 1]);
+    }
+    if (d0 < half_dim) {
+        vec2 x2 = BUF_UNPACK2(uInputX.data[(xidx + half_dim) >> 1]);
+        return cos_v * x - sin_v * x2;
+    }
+    vec2 x1 = BUF_UNPACK2(uInputX.data[(xidx - half_dim) >> 1]);
+    return sin_v * x1 + cos_v * x;
+}
+#endif
+
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
     int total = uPC.total;
@@ -216,6 +259,12 @@ void main() {
     if (gid >= words) return;
     int e0 = gid * 2;
     int d0 = e0 % head_dim;
+    if (((head_dim | rotary_width() | half_dim) & 1) == 0) {
+        // Even geometry (every real rotary): total is even too.
+        uOutput.data[gid] =
+            BUF_PACK2(rotate_pair(e0, d0, half_dim, head_dim, seq, num_heads));
+        return;
+    }
     float r0 = rotate_one(e0, d0, half_dim, head_dim, seq, num_heads);
     int e1 = e0 + 1;
     if (e1 < total) {

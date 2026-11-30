@@ -140,8 +140,11 @@ void row_pass(uint wg, uint lid) {
         vec2 v = dec2(uInput.data[base + w]);
         localMax = max(localMax, max(v.x, v.y));
     }
+    // One row per workgroup: s_max and s_sum are each reduced once, so the
+    // single-barrier forms apply (nothing rewrites either array afterwards).
+    float globalMax;
 #ifdef SUBGROUP
-    VKOP_WG_REDUCE_MAX(s_max, localMax);
+    VKOP_WG_REDUCE_MAX_ALL(s_max, localMax, globalMax);
 #else
     s_max[lid] = localMax;
     barrier();
@@ -149,15 +152,16 @@ void row_pass(uint wg, uint lid) {
         if (lid < s) s_max[lid] = max(s_max[lid], s_max[lid + s]);
         barrier();
     }
+    globalMax = s_max[0];
 #endif
-    float globalMax = s_max[0];
     float localSum = 0.0f;
     for (int w = int(lid); w < nw; w += int(gl_WorkGroupSize.x)) {
         vec2 v = dec2(uInput.data[base + w]);
         localSum += exp(v.x - globalMax) + exp(v.y - globalMax);
     }
+    float globalSum;
 #ifdef SUBGROUP
-    VKOP_WG_REDUCE_SUM(s_sum, localSum);
+    VKOP_WG_REDUCE_SUM_ALL(s_sum, localSum, globalSum);
 #else
     s_sum[lid] = localSum;
     barrier();
@@ -165,8 +169,8 @@ void row_pass(uint wg, uint lid) {
         if (lid < s) s_sum[lid] += s_sum[lid + s];
         barrier();
     }
+    globalSum = s_sum[0];
 #endif
-    float globalSum = s_sum[0];
     // An all -inf row sums to 0: store zeros, not 0/0.
     float inv = globalSum > 0.0 ? 1.0 / globalSum : 0.0;
     for (int w = int(lid); w < nw; w += int(gl_WorkGroupSize.x)) {
@@ -212,8 +216,9 @@ void main() {
         int idx = slice_base + a * uSoft.inner_size;
         localMax = max(localMax, load_elem(idx));
     }
+    float globalMax;
 #ifdef SUBGROUP
-    VKOP_WG_REDUCE_MAX(s_max, localMax);
+    VKOP_WG_REDUCE_MAX_ALL(s_max, localMax, globalMax);
 #else
     s_max[lid] = localMax;
     barrier();
@@ -224,8 +229,8 @@ void main() {
         }
         barrier();
     }
+    globalMax = s_max[0];
 #endif // SUBGROUP
-    float globalMax = s_max[0];
 
     // ---- pass 2: sum of exp(x - globalMax) ----
     float localSum = 0.0f;
@@ -233,8 +238,9 @@ void main() {
         int idx = slice_base + a * uSoft.inner_size;
         localSum += exp(load_elem(idx) - globalMax);
     }
+    float globalSum;
 #ifdef SUBGROUP
-    VKOP_WG_REDUCE_SUM(s_sum, localSum);
+    VKOP_WG_REDUCE_SUM_ALL(s_sum, localSum, globalSum);
 #else
     s_sum[lid] = localSum;
     barrier();
@@ -244,8 +250,11 @@ void main() {
         }
         barrier();
     }
+    globalSum = s_sum[0];
 #endif // SUBGROUP
-    float globalSum = s_sum[0];
+    // An all -inf row sums to 0: store zeros, not 0/0. One reciprocal per
+    // row instead of a divide per element (row_pass does the same).
+    float inv = globalSum > 0.0 ? 1.0 / globalSum : 0.0;
 
     // ---- write back ----
     // fp32: write directly to uOutput (one element per word, no race).
@@ -254,8 +263,7 @@ void main() {
     for (int a = int(lid); a < uSoft.axis_size; a += int(gl_WorkGroupSize.x)) {
         int idx = slice_base + a * uSoft.inner_size;
         float x = load_elem(idx);
-        // An all -inf row sums to 0: store zeros, not 0/0.
-        float r = globalSum > 0.0 ? exp(x - globalMax) / globalSum : 0.0;
+        float r = exp(x - globalMax) * inv;
 #ifdef FP16
         uScratch.data[idx] = floatBitsToUint(r);
 #else

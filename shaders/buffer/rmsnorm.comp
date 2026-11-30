@@ -176,17 +176,27 @@ void main() {
         // 32-wide tree inside this row group's slice (every lane of the
         // workgroup reaches each barrier).
         const uint g0 = gl_LocalInvocationID.x & ~(RMSN_LANES - 1u);
-        s_sumsq_rows8[g0 + lid] = lsq;
-        barrier();
-        for (uint s = RMSN_LANES / 2u; s > 0; s >>= 1) {
-            if (lid < s) s_sumsq_rows8[g0 + lid] += s_sumsq_rows8[g0 + lid + s];
+#ifdef SUBGROUP
+        // A 32-wide subgroup is exactly one row group: fold it in registers.
+        // (Uniform test; every lane is still here, row_live or not.)
+        if (gl_SubgroupSize == RMSN_LANES) {
+            total_sq = subgroupAdd(lsq);
+        } else
+#endif
+        {
+            s_sumsq_rows8[g0 + lid] = lsq;
             barrier();
+            for (uint s = RMSN_LANES / 2u; s > 0; s >>= 1) {
+                if (lid < s) s_sumsq_rows8[g0 + lid] += s_sumsq_rows8[g0 + lid + s];
+                barrier();
+            }
+            total_sq = s_sumsq_rows8[g0];
         }
-        total_sq = s_sumsq_rows8[g0];
         if (!row_live) return;
     } else {
 #ifdef SUBGROUP
-        VKOP_WG_REDUCE_SUM(s_sumsq_rows8, lsq);
+        // One reduction per workgroup: single-barrier form.
+        VKOP_WG_REDUCE_SUM_ALL(s_sumsq_rows8, lsq, total_sq);
 #else
         s_sumsq_rows8[lid] = lsq;
         barrier();
@@ -197,8 +207,8 @@ void main() {
             }
             barrier();
         }
-#endif // SUBGROUP
         total_sq = s_sumsq_rows8[0];
+#endif // SUBGROUP
     }
     float rms = total_sq / float(uRMSN.inner_size);
     float inv_rms = inversesqrt(rms + uRMSN.eps);

@@ -181,6 +181,9 @@ shared float s_kn[MAX_HEAD_DIM];
 // pack a whole half2 word in the fp16 build.
 shared float s_out[MAX_HEAD_DIM];
 shared float s_qscale;
+// The l2 sums of squares: one (q^2, k^2) per lane, then 16 partials of 8.
+shared vec2 s_l2[MAX_HEAD_DIM];
+shared vec2 s_l2p[16];
 
 void main() {
     const int h = int(gl_WorkGroupID.x);
@@ -229,23 +232,29 @@ void main() {
                                      uint(dk)
                                : (uint(kh) * uint(seq) + uint(t)) * uint(dk);
         // --- shared l2 input for this token -----------------------------
+        // Each lane keeps its own q/k element in registers; the sums of
+        // squares fold in two parallel steps (16 lanes x 8 slots, then every
+        // lane x 16 partials) instead of lane 0 walking all dk slots twice
+        // while the other lanes wait. dk <= MAX_HEAD_DIM = the lane count.
+        float qe = 0.0;
+        float ke = 0.0;
         if (lane < dk) {
-            s_qn[lane] = ACC_LOAD(uQ.data, qbase + uint(lane));
-            s_kn[lane] = ACC_LOAD(uK.data, qbase + uint(lane));
+            qe = ACC_LOAD(uQ.data, qbase + uint(lane));
+            ke = ACC_LOAD(uK.data, qbase + uint(lane));
+        }
+        s_l2[lane] = vec2(qe * qe, ke * ke);
+        barrier();
+        if (lane < 16) {
+            vec2 p = s_l2[lane];
+            for (int i = 1; i < MAX_HEAD_DIM / 16; i++) p += s_l2[lane + 16 * i];
+            s_l2p[lane] = p;
         }
         barrier();
-        if (lane == 0) {
-            float qss = 0.0, kss = 0.0;
-            for (int i = 0; i < dk; i++) {
-                qss += s_qn[i] * s_qn[i];
-                kss += s_kn[i] * s_kn[i];
-            }
-            const float qinv = inversesqrt(qss + eps) * s_qscale;
-            const float kinv = inversesqrt(kss + eps);
-            for (int i = 0; i < dk; i++) {
-                s_qn[i] *= qinv;
-                s_kn[i] *= kinv;
-            }
+        vec2 ss = s_l2p[0];
+        for (int i = 1; i < 16; i++) ss += s_l2p[i];
+        if (lane < dk) {
+            s_qn[lane] = qe * (inversesqrt(ss.x + eps) * s_qscale);
+            s_kn[lane] = ke * inversesqrt(ss.y + eps);
         }
         barrier();
 
@@ -274,11 +283,9 @@ void main() {
             const float decay = exp(ACC_LOAD(uG.data, gt));
             const float beta = ACC_LOAD(uBeta.data, gt);
 
-            for (int i = 0; i < dk; i++) {
-                s_col[i] *= decay;
-            }
             float kv = 0.0;
             for (int i = 0; i < dk; i++) {
+                s_col[i] *= decay;
                 kv += s_col[i] * s_kn[i];
             }
             const uint vbase = uLinAttn.seq_major != 0

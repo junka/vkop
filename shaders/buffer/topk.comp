@@ -139,7 +139,14 @@ void bitonicSort32(int count) {
 }
 
 void bitonicSort16(int count) {
-    const int N = 512;
+    // Sort only the first power of two >= count (as bitonicSort32 does): the
+    // slots past count hold the worst-value sentinel and are never written
+    // out, and for i < N every partner i ^ stride (stride < size <= N) is < N
+    // too, so the shorter network never reads past N. A 60/64-expert router
+    // row runs 21 stages instead of the fixed 512's 45. N is uniform (one
+    // count per workgroup), so every barrier stays in uniform control flow.
+    int N = 2;
+    while (N < count && N < 512) N <<= 1;
     uint lid = gl_LocalInvocationID.x;
 
     for (int size = 2; size <= N; size <<= 1) {

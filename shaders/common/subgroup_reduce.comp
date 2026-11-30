@@ -59,6 +59,49 @@
         barrier();                                                            \
     } while (false)
 
+// Single-barrier forms: every lane folds the per-subgroup partials itself and
+// gets the result in OUT, instead of lane 0 folding into S[0] behind a second
+// barrier. Same fold order as the forms above, so the same bits. Contract
+// difference: these do NOT end with a barrier -- lanes may still be reading
+// S[0..nsub) when the macro returns, so the caller must put a barrier between
+// this and the next write to S (use a different array for a reduction that
+// follows immediately).
+#define VKOP_WG_REDUCE_SUM_ALL(S, V, OUT)                                     \
+    do {                                                                      \
+        float vkop_part = subgroupAdd(V);                                     \
+        if (gl_SubgroupInvocationID == 0u) S[gl_SubgroupID] = vkop_part;      \
+        barrier();                                                            \
+        float vkop_all = S[0];                                                \
+        for (uint vkop_i = 1u; vkop_i < gl_NumSubgroups; ++vkop_i) {          \
+            vkop_all += S[vkop_i];                                            \
+        }                                                                     \
+        (OUT) = vkop_all;                                                     \
+    } while (false)
+
+#define VKOP_WG_REDUCE_MAX_ALL(S, V, OUT)                                     \
+    do {                                                                      \
+        float vkop_part = subgroupMax(V);                                     \
+        if (gl_SubgroupInvocationID == 0u) S[gl_SubgroupID] = vkop_part;      \
+        barrier();                                                            \
+        float vkop_all = S[0];                                                \
+        for (uint vkop_i = 1u; vkop_i < gl_NumSubgroups; ++vkop_i) {          \
+            vkop_all = max(vkop_all, S[vkop_i]);                              \
+        }                                                                     \
+        (OUT) = vkop_all;                                                     \
+    } while (false)
+
+#define VKOP_WG_REDUCE_SUM2_ALL(S, V0, V1, OUT)                               \
+    do {                                                                      \
+        vec2 vkop_part = vec2(subgroupAdd(V0), subgroupAdd(V1));              \
+        if (gl_SubgroupInvocationID == 0u) S[gl_SubgroupID] = vkop_part;      \
+        barrier();                                                            \
+        vec2 vkop_all = S[0];                                                 \
+        for (uint vkop_i = 1u; vkop_i < gl_NumSubgroups; ++vkop_i) {          \
+            vkop_all += S[vkop_i];                                            \
+        }                                                                     \
+        (OUT) = vkop_all;                                                     \
+    } while (false)
+
 // Two sums folded in one pass (LayerNorm's sum and sum-of-squares). S is a
 // shared vec2 array; the vec2 subgroup op does both in the same shuffles, so
 // this costs two barriers where two VKOP_WG_REDUCE_SUM calls cost four.

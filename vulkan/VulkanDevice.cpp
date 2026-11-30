@@ -425,6 +425,13 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
     // Operator::resolve_primary_spv).
     m_support_subgroup_arithmetic_ = (subgroup_properties.supportedOperations &
                                       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    // VKOP_NO_SUBGROUP_ARITH=1 forces the base (shared-tree) modules, so the
+    // fallback a device without the feature runs can be tested on one that
+    // has it.
+    if (const char *e = std::getenv("VKOP_NO_SUBGROUP_ARITH");
+        e != nullptr && e[0] == '1') {
+        m_support_subgroup_arithmetic_ = false;
+    }
     if (m_support_subgroup_arithmetic_) {
         LOG_INFO("Device support subgroup arithmetic, subgroup size %d",
                  subgroup_properties.subgroupSize);

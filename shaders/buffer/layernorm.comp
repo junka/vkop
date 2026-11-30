@@ -139,8 +139,10 @@ void main() {
         lsq += x * x;
     }
 #endif
+    // One reduction per workgroup, so the single-barrier form applies.
+    vec2 tot;
 #ifdef SUBGROUP
-    VKOP_WG_REDUCE_SUM2(s_red, lsum, lsq);
+    VKOP_WG_REDUCE_SUM2_ALL(s_red, lsum, lsq, tot);
 #else
     s_red[lid] = vec2(lsum, lsq);
     barrier();
@@ -151,9 +153,10 @@ void main() {
         }
         barrier();
     }
+    tot = s_red[0];
 #endif // SUBGROUP
-    float mean = s_red[0].x / float(uLN.inner_size);
-    float var = max(s_red[0].y / float(uLN.inner_size) - mean * mean, 0.0f);
+    float mean = tot.x / float(uLN.inner_size);
+    float var = max(tot.y / float(uLN.inner_size) - mean * mean, 0.0f);
     float inv_std = inversesqrt(var + uLN.eps);
 
     // ---- pass 2: write back ----

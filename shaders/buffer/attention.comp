@@ -340,6 +340,9 @@ uint enc2(vec2 v) {
 shared float sQ[MAX_HD];
 shared float sS[TILE_KV];
 shared float s_red[256];
+// The running sum reduces through its own array, so the tile max can stay in
+// s_red[0] while the sum is formed: no latch barrier between the two.
+shared float s_red2[256];
 // AV partials: nsplit slices of one tile, each n_pair wide. Smallest of the
 // four arrays by far is sS; this one is the budget ceiling at 4 KB.
 shared float sAcc[4][MAX_HD];
@@ -456,8 +459,10 @@ shared float sAcc[4][MAX_HD];
 // -- no call site may store a per-lane value into it, or that store would race
 // with the per-subgroup partials (the base build's 256-slot layout needs the
 // per-lane store, this one must not have it).
-#define REDUCE_MAX(V) VKOP_WG_REDUCE_MAX(s_red, V)
-#define REDUCE_SUM(V) VKOP_WG_REDUCE_SUM(s_red, V)
+// The single-barrier forms: max and sum use different arrays, and each array
+// is next written a tile later, behind the AV pass's barriers.
+#define REDUCE_MAX_TO(V, OUT) VKOP_WG_REDUCE_MAX_ALL(s_red, V, OUT)
+#define REDUCE_SUM_TO(V, OUT) VKOP_WG_REDUCE_SUM_ALL(s_red2, V, OUT)
 #else
 #define REDUCE_MAX(V)                                                          \
     do {                                                                       \
@@ -473,14 +478,24 @@ shared float sAcc[4][MAX_HD];
 
 #define REDUCE_SUM(V)                                                          \
     do {                                                                       \
-        s_red[lid] = (V);                                                      \
+        s_red2[lid] = (V);                                                     \
         barrier();                                                             \
         for (uint t = 128; t > 0; t >>= 1) {                                   \
             if (lid < int(t)) {                                                \
-                s_red[lid] += s_red[lid + int(t)];                             \
+                s_red2[lid] += s_red2[lid + int(t)];                           \
             }                                                                  \
             barrier();                                                         \
         }                                                                      \
+    } while (false)
+#define REDUCE_MAX_TO(V, OUT)                                                  \
+    do {                                                                       \
+        REDUCE_MAX(V);                                                         \
+        (OUT) = s_red[0];                                                      \
+    } while (false)
+#define REDUCE_SUM_TO(V, OUT)                                                  \
+    do {                                                                       \
+        REDUCE_SUM(V);                                                         \
+        (OUT) = s_red2[0];                                                     \
     } while (false)
 #endif // SUBGROUP
 
@@ -810,13 +825,14 @@ void attend() {
         barrier();
 
         // ---- running max ----
-        REDUCE_MAX((lid < tn) ? sS[lid] : ATTN_NEG_INF);
-        float tile_max = s_red[0];
-        // Latch tile_max before s_red is reused as the sum accumulator: lane 0
-        // overwrites s_red[0], and a warp that read it late would take a
-        // partial sum as its max. (This is not hypothetical — the previous
-        // whole-row kernel shipped without it and failed nondeterministically.)
-        barrier();
+        float tile_max;
+        REDUCE_MAX_TO((lid < tn) ? sS[lid] : ATTN_NEG_INF, tile_max);
+        // No latch barrier here: the sum below reduces through s_red2, and
+        // s_red is next written by the following tile's REDUCE_MAX, three
+        // barriers away. (Sharing one array needed a barrier at this point --
+        // a warp reading s_red[0] late took a partial sum as its max; the
+        // previous whole-row kernel shipped without it and failed
+        // nondeterministically.)
         float m_new = max(m, tile_max);
         // m starts at -FLT_MAX: a first tile with a real score gives 0, an
         // all-masked one exp(0) = 1 over l = o = 0.
@@ -828,9 +844,11 @@ void attend() {
             lp = exp(sS[lid] - m_new);
             sS[lid] = lp; // reuse the tile as P, for the AV pass below
         }
-        REDUCE_SUM(lp);
-        l = l * alpha + s_red[0];
-        barrier();
+        // The reduce's barrier also publishes P in sS for the AV pass; s_red2
+        // is next written a tile later, past the AV barriers.
+        float tile_sum;
+        REDUCE_SUM_TO(lp, tile_sum);
+        l = l * alpha + tile_sum;
 
         // ---- AV: fold this tile into the accumulator ----
         // Each of the nsplit slices sums P·V over its own contiguous run of the
