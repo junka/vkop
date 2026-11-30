@@ -91,6 +91,12 @@ def _concat_axis_ok(node, out_rank: int, u_ax: int) -> bool:
     return 0 <= a < u_ax
 
 
+# ConstantFolder.fold's closing dead-code passes (see its `cleaned` flag).
+_FOLD_CLEANUP_PASS_LIST = [
+    "eliminate_deadend", "eliminate_unused_initializer", "eliminate_identity"]
+_FOLD_CLEANUP_PASSES = frozenset(_FOLD_CLEANUP_PASS_LIST)
+
+
 class ConstantFolder:
     """ONNX 常量折叠器：纯 numpy 实现，不依赖 onnxsim。
 
@@ -157,23 +163,37 @@ class ConstantFolder:
         (`total / axis_size`). Measured on the MiniMax-H3 denoiser and video VAE
         (both have `Shape(Transpose(q)) -> Slice -> ... -> Mul` scale chains).
         """
+        v = ConstantFolder._value_info(model, name)
+        if v is None:
+            return False
+        tt = v.type.tensor_type
+        if not tt.HasField("shape"):
+            return False  # rank unknown -> not a known shape
+        dims = tt.shape.dim
+        return all(d.HasField("dim_value") and d.dim_value > 0 for d in dims)
+
+    # (model, {name: ValueInfoProto}) while fold() runs: value_info / input /
+    # output do not change inside its round loop (only nodes and initializers
+    # do), and rescanning them per Shape node was O(nodes x tensors).
+    _vi_cache = None
+
+    @staticmethod
+    def _value_info(model, name):
+        cache = ConstantFolder._vi_cache
+        if cache is not None and cache[0] is model:
+            return cache[1].get(name)
         for v in list(model.graph.value_info) + list(model.graph.input) \
                  + list(model.graph.output):
             if v.name == name:
-                tt = v.type.tensor_type
-                if not tt.HasField("shape"):
-                    return False  # rank unknown -> not a known shape
-                dims = tt.shape.dim
-                return all(d.HasField("dim_value") and d.dim_value > 0 for d in dims)
-        return False
+                return v
+        return None
 
     @staticmethod
     def _shape_of(model, name):
-        for v in list(model.graph.value_info) + list(model.graph.input) \
-                 + list(model.graph.output):
-            if v.name == name:
-                return [d.dim_value for d in v.type.tensor_type.shape.dim]
-        return None
+        v = ConstantFolder._value_info(model, name)
+        if v is None:
+            return None
+        return [d.dim_value for d in v.type.tensor_type.shape.dim]
 
     @staticmethod
     def _eval(node, const, model):
@@ -315,9 +335,13 @@ class ConstantFolder:
         raise NotImplementedError(op)
 
     @staticmethod
-    def _add_initializer(model, name, array):
-        """把 ndarray 作为 initializer 追加进 graph。返回是否真正物化。"""
-        existing = {i.name for i in model.graph.initializer}
+    def _add_initializer(model, name, array, existing=None):
+        """把 ndarray 作为 initializer 追加进 graph。返回是否真正物化。
+
+        `existing` is the caller's live set of initializer names (fold keeps
+        one instead of rebuilding it per call); it is updated here."""
+        if existing is None:
+            existing = {i.name for i in model.graph.initializer}
         if name in existing:
             return True
         if array.size * array.itemsize > (1 << 20):
@@ -326,14 +350,22 @@ class ConstantFolder:
             return False
         model.graph.initializer.append(
             numpy_helper.from_array(array, name=name))
+        existing.add(name)
         return True
 
     @staticmethod
-    def fold(model, max_rounds: int = None, verbose: bool = True):
+    def fold(model, max_rounds: int = None, verbose: bool = True,
+             cleaned: bool = False):
         """迭代常量折叠，直到不动点或 max_rounds。原地修改 model。
 
         max_rounds defaults to VKOP_MAX_FOLD_ROUNDS env, or 25. A caller
         (onnx2vkop --max-fold-rounds) overrides both.
+
+        cleaned=True: the caller has just run onnxoptimizer with (at least)
+        this method's dead-code passes on `model`. When nothing folds, the
+        closing onnxoptimizer + shape-inference round would then reproduce the
+        model this method already shape-inferred on entry, and is skipped
+        (~1 s per call on a 2 B LLM).
         """
         if max_rounds is None:
             max_rounds = _env_int("VKOP_MAX_FOLD_ROUNDS", 25)
@@ -342,8 +374,10 @@ class ConstantFolder:
         #     需要形状/类型信息，权重字节无用。但小 initializer（int64 形状轴、
         #     常量标量，通常 <1MB）的值是 shape 链（Shape/Gather/Slice/Reshape）
         #     折叠的输入，剥掉会让下游 _eval 拿到空数组而静默失败，只剥大块。
+        # Size from dims/dtype and presence from HasField: len(raw_data)
+        # would copy every weight just to measure it.
         for init in model.graph.initializer:
-            if len(init.raw_data) > (1 << 20):
+            if init.HasField("raw_data") and _init_byte_len(init) > (1 << 20):
                 init.raw_data = b""
 
         # 1. 形状推断（data propagation），给 Shape/ConstantOfShape 填 dim_value。
@@ -360,64 +394,75 @@ class ConstantFolder:
         # 重复求值（Constant 分支每轮都会被重新处理，大张量的外部数据
         # 重读一遍就是十几 GB IO）。
         kept_big = set()
-
-        for round_i in range(max_rounds):
-            changed = False
-            for node in list(model.graph.node):
-                if node.op_type not in ConstantFolder._FOLDABLE_OPS:
-                    continue
-                if not node.output:
-                    continue
-                # Constant 例外：_collect_constants 已把它的值收进 const 字典供
-                # 下游折叠使用，但节点本身仍要走一遍流程——物化成 initializer 并
-                # 删除。否则常量永远停留在 Constant 形态，DAG 阶段的按名查表
-                # （如 ReduceSum 从 inputs[1] 取 axes initializer）全部落空，
-                # 把 axes 静默当成空值处理。
-                if node.op_type != "Constant" and node.output[0] in const:
-                    continue
-                if node.output[0] in kept_big:
-                    continue
-                # 判定输入是否全部「已知常量」。
-                # Shape 特殊：输入本身不必是常量，只要形状在 value_info 全已知即可。
-                if node.op_type == "Shape":
-                    ok = bool(node.input[0]) and \
-                         ConstantFolder._shape_known(model, node.input[0])
-                elif node.op_type == "Constant":
-                    ok = True
-                else:
-                    ok = all(i in const for i in node.input if i)
-                if not ok:
-                    continue
-                try:
-                    outs = ConstantFolder._eval(node, const, model)
-                except Exception:
-                    continue
-                materialized = True
-                for nm, arr in zip(node.output, outs):
-                    const[nm] = arr
-                    if not ConstantFolder._add_initializer(model, nm, arr):
-                        materialized = False
-                        kept_big.add(nm)
-                # 有输出 >1MB 没物化成 initializer 时必须保留节点，否则下游
-                # 不可折叠算子（MatMul/Conv 等）的输入会悬空，图直接残废。
-                if materialized:
-                    model.graph.node.remove(node)
-                changed = True
-                total_folded += 1
-            if not changed:
-                break
+        init_names = {i.name for i in model.graph.initializer}
+        vi_map = {}
+        for v in list(model.graph.value_info) + list(model.graph.input) \
+                 + list(model.graph.output):
+            vi_map.setdefault(v.name, v)  # first match, as the scan did
+        ConstantFolder._vi_cache = (model, vi_map)
+        try:
+            for round_i in range(max_rounds):
+                changed = False
+                for node in list(model.graph.node):
+                    if node.op_type not in ConstantFolder._FOLDABLE_OPS:
+                        continue
+                    if not node.output:
+                        continue
+                    # Constant 例外：_collect_constants 已把它的值收进 const 字典供
+                    # 下游折叠使用，但节点本身仍要走一遍流程——物化成 initializer 并
+                    # 删除。否则常量永远停留在 Constant 形态，DAG 阶段的按名查表
+                    # （如 ReduceSum 从 inputs[1] 取 axes initializer）全部落空，
+                    # 把 axes 静默当成空值处理。
+                    if node.op_type != "Constant" and node.output[0] in const:
+                        continue
+                    if node.output[0] in kept_big:
+                        continue
+                    # 判定输入是否全部「已知常量」。
+                    # Shape 特殊：输入本身不必是常量，只要形状在 value_info 全已知即可。
+                    if node.op_type == "Shape":
+                        ok = bool(node.input[0]) and \
+                             ConstantFolder._shape_known(model, node.input[0])
+                    elif node.op_type == "Constant":
+                        ok = True
+                    else:
+                        ok = all(i in const for i in node.input if i)
+                    if not ok:
+                        continue
+                    try:
+                        outs = ConstantFolder._eval(node, const, model)
+                    except Exception:
+                        continue
+                    materialized = True
+                    for nm, arr in zip(node.output, outs):
+                        const[nm] = arr
+                        if not ConstantFolder._add_initializer(
+                                model, nm, arr, init_names):
+                            materialized = False
+                            kept_big.add(nm)
+                    # 有输出 >1MB 没物化成 initializer 时必须保留节点，否则下游
+                    # 不可折叠算子（MatMul/Conv 等）的输入会悬空，图直接残废。
+                    if materialized:
+                        model.graph.node.remove(node)
+                    changed = True
+                    total_folded += 1
+                if not changed:
+                    break
+        finally:
+            ConstantFolder._vi_cache = None
 
         # 折叠后清死代码：删悬空节点 + 无用 initializer（eliminate_deadend 等）。
         # 只在模型能通过 proto 序列化（小模型）时跑；大模型直接跳过。
+        # ByteSize() measures without building the serialized string (which
+        # was a full copy of the model just to test the 2 GiB limit).
         try:
-            model.SerializeToString()
+            fits = model.ByteSize() < (1 << 31)
         except Exception:
+            fits = False
+        if not fits or (cleaned and total_folded == 0):
             pass  # >2GB 模型无法序列化，跳过 onnxoptimizer 死代码清除
         else:
             try:
-                model = optimizer.optimize(model, [
-                    "eliminate_deadend", "eliminate_unused_initializer",
-                    "eliminate_identity"])
+                model = optimizer.optimize(model, list(_FOLD_CLEANUP_PASS_LIST))
                 # data_prop=True：折叠后 shape 链已变成带值的 initializer，
                 # 不开 data_prop 的话 Reshape/Concat 等读不到值，形状推断
                 # 会把刚折出来的具体形状又丢回 unknown。
@@ -844,17 +889,19 @@ class ONNXOptimizer:
                 if cur_nodes == prev_nodes:
                     break
                 prev_nodes = cur_nodes
+                cleaned = False
                 try:
                     nxt = optimizer.optimize(optimized_model, passes)
                     if nxt is not None and len(nxt.graph.node) > 0:
                         optimized_model = nxt
+                        cleaned = _FOLD_CLEANUP_PASSES.issubset(passes)
                     else:
                         print("[optimize] onnxoptimizer returned an empty graph; "
                               "keeping the folded view")
                 except Exception as e:
                     print(f"[optimize] onnxoptimizer skipped ({e})")
                 optimized_model = ConstantFolder.fold(
-                    optimized_model, verbose=(round_i == 0))
+                    optimized_model, verbose=(round_i == 0), cleaned=cleaned)
             _reattach_initializers(optimized_model, demoted, added_inputs, raw_map)
             # fold() strips raw_data from anything above its own 1 MiB cap; the
             # demoted weights are back, the survivors just need their bytes.
@@ -923,7 +970,9 @@ class ONNXOptimizer:
         # 大模型（initializer 权重 >1GB）跳过 onnxsim：它对 LLM 这种动态 shape
         # 模型几乎无收益，却要额外拷一份 stripped dict（数 GB）+ 内部序列化，
         # 叠加 raw_map 的权重副本导致 OOM。ConstantFolder 已是主路径，跳过安全。
-        _total_init_bytes = sum(len(init.raw_data) for init in optimized_model.graph.initializer)
+        _total_init_bytes = sum(_init_byte_len(init)
+                                for init in optimized_model.graph.initializer
+                                if init.HasField("raw_data"))
         if _onnxsim_simplify is not None and _total_init_bytes < (1 << 30):
             # onnxsim 同样会在内部序列化整个 model（>2GB 直接崩），先剥离权重
             # 字节（形状信息足够它做折叠），跑完再按名字还原。
@@ -3759,12 +3808,29 @@ class FusionOptimizer:
             matches.append({"node": node})
         return matches
 
+    class _ProducerLookup:
+        """producer.get(name) by a scan that stops at the first hit. A fold
+        that needs the producer of one or two names (and mutates the graph,
+        so a map built once per pass would go stale) paid for the full
+        producer + consumer maps on every call: 842 calls, 1.4 s of a 19 s
+        GLM-Edge conversion."""
+
+        def __init__(self, dag_model):
+            self._dag = dag_model
+
+        def get(self, name, default=None):
+            for n in self._dag.nodes.values():
+                for o in n.outputs:
+                    if o["name"] == name:
+                        return n
+            return default
+
     @staticmethod
     def fold_const_index_gather(dag_model, match) -> bool:
         node = match["node"]
         if node.name not in dag_model.nodes:
             return False
-        producer, _consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        producer = FusionOptimizer._ProducerLookup(dag_model)
         data_ref = node.inputs[0]
         data_name = data_ref["name"]
         out_name = node.outputs[0]["name"]
