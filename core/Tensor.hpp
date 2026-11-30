@@ -91,7 +91,7 @@ class alignas(128) ITensor {
         : read_only_leaf_(false), transpose_(false), pack_(false),
           converted_(false), prealloc_keep_(false),
           activation_storage_retired_(false), host_authoritative_(false),
-          host_copy_valid_(false), host_readable_(false) {}
+          host_copy_valid_(false), host_readable_(false), host_mirror_(false) {}
     virtual ~ITensor() = default;
 
     virtual const std::type_info &dtype() const = 0;
@@ -156,6 +156,18 @@ class alignas(128) ITensor {
     // the buffer is (re)allocated, i.e. the next Run() that writes it.
     void set_host_readable() { host_readable_ = true; }
     bool host_readable() const { return host_readable_; }
+    // Runtime::LoadModel sets this on a node output that exactly ONE node
+    // writes (the shape pool did not hand the object to a second producer).
+    // copyToGPUDeferred may then write such a tensor's host bytes straight
+    // through a mapped buffer at record time instead of recording a
+    // vkCmdUpdateBuffer: no earlier command of the round can still be reading
+    // the old bytes (Run() drains the previous round before returning, and
+    // within a round every reader of this object comes after its one
+    // writer). With a second writer the record-time write would land before
+    // the first value's GPU readers ran. On MoltenVK each vkCmdUpdateBuffer
+    // switches the compute encoder to a blit encoder and back: ~48 of them
+    // cost Qwen3-VL-2B decode 0.6 ms per token.
+    void set_host_mirror() { host_mirror_ = true; }
     void set_read_only_leaf() { read_only_leaf_ = true; }
 
     // UMA in-place weight upload. While an InitializerUploadScope is alive on
@@ -614,6 +626,8 @@ class alignas(128) ITensor {
     bool host_copy_valid_ : 1;
     // See set_host_readable().
     bool host_readable_ : 1;
+    // See set_host_mirror().
+    bool host_mirror_ : 1;
 
     // ---- cold: allocated on first use -----------------------------------
     struct ColdState {
@@ -638,6 +652,10 @@ class alignas(128) ITensor {
         // and objs_ pointer identity — is reused across rounds rather than
         // re-created.
         std::shared_ptr<VulkanBuffer> view_range;
+        // The buffer write_mapped last confirmed as this tensor's own
+        // allocation (weak: never keeps it alive, never matches a later
+        // buffer that happens to reuse the address).
+        std::weak_ptr<VulkanBuffer> mirror_buf;
         // Host-imported storage (see as_host_imported_buffer): the aligned
         // block the VkBuffer is imported from. posix_memalign'd, freed by the
         // deleter when the tensor dies — the VulkanBuffer shares the bytes
@@ -1119,9 +1137,57 @@ template <typename T> class Tensor : public ITensor {
         if (!data_ || data_->empty()) {
             return;
         }
+        if (host_mirror_ && write_mapped(cmd)) {
+            toGPU();
+            return;
+        }
         buff->updateBuffer(cmd->get(), data_->data(),
                            static_cast<VkDeviceSize>(size_));
         toGPU();
+    }
+
+    // copyToGPUDeferred's mapped path (see set_host_mirror). The buffer must
+    // be this tensor's own allocation. A range view, or a whole buffer this
+    // tensor borrowed from another (alias_storage_buffer), holds bytes some
+    // other writer owns, so those keep the in-order vkCmdUpdateBuffer. Our own
+    // buffer stays writable after a downstream Reshape/Unsqueeze aliased it
+    // OUT: the aliasing objects only read it, and Runtime::Run's write-site
+    // check gives any other writer of such an object a private buffer first.
+    bool write_mapped(const std::shared_ptr<VulkanCommandBuffer> &cmd) {
+        auto buff = as_vk_buffer(vkobj_);
+        if (!buff || buff->is_view_range()) {
+            return false;
+        }
+        const bool own = cold_ && cold_->mirror_buf.lock() == buff;
+        // Not confirmed own and shared: it may be borrowed.
+        if (!own && buff->view_aliased()) {
+            return false;
+        }
+        if (!buff->is_host_visible()) {
+            auto vd = cmd->getCommandPool()->getVulkanDevice();
+            if (!vd->is_unified_memory()) {
+                return false;
+            }
+            // Reallocate mapped once (make_vkbuff honours host_mirror_ from
+            // here on). Nothing has bound the old buffer this round: this
+            // tensor's writer is recording right now.
+            vkobj_.reset();
+            drop_view_range();
+            as_storage_buffer(vd);
+            buff = as_vk_buffer(vkobj_);
+            if (!buff || !buff->is_host_visible()) {
+                return false;
+            }
+        }
+        auto *base = static_cast<char *>(buff->getMappedMemory());
+        if (!base) {
+            return false;
+        }
+        if (!own) {
+            cold().mirror_buf = buff;
+        }
+        std::memcpy(base + buff->abs_offset(), data_->data(), size_);
+        return true;
     }
 
     // Recreate the backing SSBO at the tensor's *current* dims/size, dropping
@@ -1962,6 +2028,9 @@ template <typename T> class Tensor : public ITensor {
             }
             // A host-readable tensor still on a device-only buffer is
             // reallocated mapped (see set_host_readable).
+            // (host_mirror_ is not here: write_mapped reallocates itself, at
+            // the one point -- its writer recording -- where dropping the old
+            // bytes is safe.)
             const bool want_mapped = buff && host_readable_ &&
                                      vd->is_unified_memory() &&
                                      !buff->is_host_visible();
@@ -1976,7 +2045,7 @@ template <typename T> class Tensor : public ITensor {
         }
         VkMemoryPropertyFlags props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         if (upload_in_place_eligible(vd) ||
-            (host_readable_ && vd->is_unified_memory())) {
+            ((host_readable_ || host_mirror_) && vd->is_unified_memory())) {
             props |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
@@ -1985,7 +2054,7 @@ template <typename T> class Tensor : public ITensor {
         // a weight pager evicting a band expects the bytes to go away.
         auto *pool = ActivationBufferPool::active();
         if (pool && !read_only_leaf_ && !prealloc_keep_ &&
-            !host_authoritative_ && !host_readable_ &&
+            !host_authoritative_ && !host_readable_ && !host_mirror_ &&
             (std::is_same<T, float>::value ||
              std::is_same<T, uint16_t>::value)) {
             vkobj_ = pool->acquire(vd, aligned, flags, props,

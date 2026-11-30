@@ -2036,8 +2036,16 @@ void Runtime::LoadModel() {
             // twice and hand one buffer to two unrelated outputs.
             std::unordered_set<const ITensor *> recycled_here;
             for (auto &t : node_inputs) {
+                // Small integer tensors (shape metadata, <= one
+                // vkCmdUpdateBuffer) are not pooled: a few bytes each, and an
+                // object with a single producer may be uploaded through a
+                // mapping instead of an in-order GPU update (set_host_mirror).
+                const bool small_int =
+                    t && (t->dtype() == typeid(int64_t) ||
+                          t->dtype() == typeid(int)) &&
+                    t->size() <= 65536;
                 if (t && t->ref_cnt() == 0 && t->num_dims() > 0 &&
-                    recycled_here.insert(t.get()).second) {
+                    !small_int && recycled_here.insert(t.get()).second) {
                     // recycle to outshape_tensor_map (rank-0/empty-dims
                     // tensors are never pooled — see the pop-side gate).
                     std::string key = "_";
@@ -2315,6 +2323,27 @@ void Runtime::LoadModel() {
         }
     }
     printf("Execution plan built with %zu operations\n", node_ops_.size());
+    // Integer node outputs written by exactly one node may take
+    // copyToGPUDeferred's mapped path (see ITensor::set_host_mirror). The
+    // count is over tensor OBJECTS: the shape pool hands one object to
+    // several producers, and those must keep the in-order GPU update.
+    {
+        std::unordered_map<const ITensor *, int> writers;
+        for (const auto &outs : node_output_tensors_) {
+            std::unordered_set<const ITensor *> seen;
+            for (const auto &t : outs) {
+                if (t && seen.insert(t.get()).second) ++writers[t.get()];
+            }
+        }
+        for (const auto &outs : node_output_tensors_) {
+            for (const auto &t : outs) {
+                if (t && writers[t.get()] == 1 &&
+                    (t->dtype() == typeid(int64_t) || t->dtype() == typeid(int))) {
+                    t->set_host_mirror();
+                }
+            }
+        }
+    }
     // Persist a name->tensor view of every named tensor for post-Run
     // inspection (driver dumps intermediates to diagnose NaN propagation).
     tensor_map_ = tensor_map;
