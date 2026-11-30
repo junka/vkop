@@ -156,6 +156,10 @@ void main() {
     const int row0 = int(gl_WorkGroupID.y) * RM;
     const uint N = uint(pc.N), nb = uint(pc.K) >> 5;
     const uint gpb = uint(pc.group) >> 5, ngr = uint(pc.K / pc.group);
+    // kb / gpb once per block was an integer divide (software on Apple). The
+    // host only guarantees group % 32 == 0, so keep the divide for a
+    // non-power-of-two gpb and shift otherwise (uniform test).
+    const int gsh = (gpb & (gpb - 1u)) == 0u ? findLSB(gpb) : -1;
     // N % R == 0 (host-checked), so a team is wholly in or out of range.
     const bool in_range = n0 < N;
 
@@ -173,7 +177,7 @@ void main() {
             [[unroll]] for (int u = 0; u < UN; ++u) {
                 const uint kb = kb0 + uint(u) * stride;
                 if (UN > 1 && kb >= nb) break;
-                const uint g = kb / gpb;
+                const uint g = gsh >= 0 ? kb >> uint(gsh) : kb / gpb;
 #if RM == 1
                 vec4 av[8];
                 load_act(row0, kb, av);

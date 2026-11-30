@@ -650,6 +650,15 @@ float load_w8(int idx) {
     return w_val((uInputB.data[idx >> 2] >> ((idx & 3) * 8)) & 0xFFu);
 }
 
+// Four int8 weights of one word, low byte first. bitfieldExtract with a signed
+// result sign-extends each byte (GLSL's int(uint) keeps the bit pattern), so
+// this is the same value w8_val gives, in one extract + convert per byte.
+vec4 w8x4(uint word) {
+    const int v = int(word);
+    return vec4(bitfieldExtract(v, 0, 8), bitfieldExtract(v, 8, 8),
+                bitfieldExtract(v, 16, 8), bitfieldExtract(v, 24, 8));
+}
+
 // The four weights of one word, low byte first.
 vec4 unpack_w8(uint word) {
 #ifdef FP8_HW
@@ -973,6 +982,33 @@ void ks_store(vec4 s, int row, int ja) {
 // enters through ks_store_flat_at below, which takes the pair explicitly.
 shared vec4 ks_flat[KS_LANES];
 
+// Parallel pre-fold of the split-K partials. The slot layout is
+// slot = slice * q + quad with n_slice = KS_LANES / q slices per quad; a lone
+// lane per quad summing all n_slice slots was a serial chain of up to 63 LDS
+// reads (q = 4) after the main loop's 4-8 trips. Instead every lane halves
+// the live slice count -- slice s < h - ceil(h/2) adds slot s + ceil(h/2) --
+// until at most KS_FOLD_SERIAL remain, then the folding lane sums those. The
+// read set [ceil(h/2), h) and the write set [0, h - ceil(h/2)) never overlap,
+// and a barrier separates the levels. n_slice is uniform, so every barrier is
+// in uniform control flow; callers must not have returned any lane yet.
+// STEP(dst, src) adds slot src into slot dst of the caller's array(s).
+#define KS_FOLD_SERIAL 8
+#define KS_TREE_FOLD(STEP, n_slice, q, slice, quad)                           \
+    for (int ks_h = (n_slice); ks_h > KS_FOLD_SERIAL;) {                     \
+        int ks_hh = (ks_h + 1) >> 1;                                          \
+        if ((slice) < ks_h - ks_hh) {                                         \
+            STEP((slice) * (q) + (quad), ((slice) + ks_hh) * (q) + (quad));    \
+        }                                                                     \
+        ks_h = ks_hh;                                                         \
+        barrier();                                                            \
+    }
+// Slices left for the serial fold after KS_TREE_FOLD.
+int ks_fold_left(int n_slice) {
+    int h = n_slice;
+    while (h > KS_FOLD_SERIAL) h = (h + 1) >> 1;
+    return h;
+}
+
 // Deposit one lane's partial into slot `slice * q + quad` and let one lane per
 // column quad fold. The (quad, slice) pair is a parameter because the two
 // weight layouts derive it differently (see the transB branch of
@@ -988,12 +1024,22 @@ shared vec4 ks_flat[KS_LANES];
 void ks_store_flat_at(vec4 s, int row, int ja, int quad, int slice) {
     int q = uPC.ksplit_q;
     int n_slice = KS_LANES / q;
-    ks_flat[slice * q + quad] = s;
-    barrier();
-    // One folding lane per column quad; the rest of the block is done.
-    if (slice != 0) return;
-    vec4 v = ks_flat[quad];
-    for (int t = 1; t < n_slice; ++t) v += ks_flat[t * q + quad];
+    vec4 v = s;
+    // n_slice == 1 (q == KS_LANES): every lane already holds its quad's whole
+    // sum, so skip the shared round trip -- except for the SwiGLU fold, whose
+    // even quad reads its odd neighbour's sum out of ks_flat.
+    if (n_slice > 1 || uPC.wide == 2) {
+        ks_flat[slice * q + quad] = s;
+        barrier();
+#define KS_FLAT_STEP(D, S) ks_flat[D] += ks_flat[S]
+        KS_TREE_FOLD(KS_FLAT_STEP, n_slice, q, slice, quad)
+#undef KS_FLAT_STEP
+        // One folding lane per column quad; the rest of the block is done.
+        if (slice != 0) return;
+        int left = ks_fold_left(n_slice);
+        v = ks_flat[quad];
+        for (int t = 1; t < left; ++t) v += ks_flat[t * q + quad];
+    }
     int cja = (int(gl_WorkGroupID.x) * q + quad) * 4;
     if (cja >= uPC.N) return;
     if (uPC.wide == 2) {
@@ -1006,8 +1052,11 @@ void ks_store_flat_at(vec4 s, int row, int ja, int quad, int slice) {
         // (they are all in ks_flat after the barrier) and writes
         // silu(g) * u to output columns cja/2 .. cja/2+3 of [rows, N/2].
         if ((quad & 1) != 0) return;
+        // The odd quad's partials are in ks_flat: the n_slice == 1 shortcut
+        // above is skipped when wide == 2.
+        int left = ks_fold_left(n_slice);
         vec4 u = ks_flat[quad + 1];
-        for (int t = 1; t < n_slice; ++t) u += ks_flat[t * q + quad + 1];
+        for (int t = 1; t < left; ++t) u += ks_flat[t * q + quad + 1];
         vec4 h = v / (1.0 + exp(-v)) * u;
         int o = row * (uPC.N >> 1) + (cja >> 1);
         uOutput.data[o >> 1] = ENC2(h.xy);
@@ -1030,6 +1079,63 @@ void ks_store_flat(vec4 s, int row, int ja) {
     int q = uPC.ksplit_q;
     ks_store_flat_at(s, row, ja, lane % q, lane / q);
 }
+
+// matmul16_w8_ksplit_transb's K walk with the byte/A decoders as parameters.
+#define W8_TRANSB_LOOP(DECW, DECA)                                      \
+    int w = slice;                                                      \
+    for (; w + n_slice < kw; w += 2 * n_slice) {                        \
+        int k = w << 2;                                                 \
+        int k2 = (w + n_slice) << 2;                                    \
+        uint r0 = uInputB.data[(b_c0 + k) >> 2];                        \
+        uint r1 = uInputB.data[(b_c0 + k2) >> 2];                       \
+        uint r2 = uInputB.data[(b_c0 + uPC.K + k) >> 2];                \
+        uint r3 = uInputB.data[(b_c0 + uPC.K + k2) >> 2];               \
+        uint r4 = uInputB.data[(b_c0 + 2 * uPC.K + k) >> 2];            \
+        uint r5 = uInputB.data[(b_c0 + 2 * uPC.K + k2) >> 2];           \
+        uint r6 = uInputB.data[(b_c0 + 3 * uPC.K + k) >> 2];            \
+        uint r7 = uInputB.data[(b_c0 + 3 * uPC.K + k2) >> 2];           \
+        uint aw = (a_off + k) >> 1;                                     \
+        uint aw2 = (a_off + k2) >> 1;                                   \
+        vec2 a0 = DECA(uInputA.data[aw]);                               \
+        vec2 a1 = DECA(uInputA.data[aw + 1]);                           \
+        vec2 a2 = DECA(uInputA.data[aw2]);                              \
+        vec2 a3 = DECA(uInputA.data[aw2 + 1]);                          \
+        vec4 w0 = DECW(r0);                                             \
+        vec4 w1 = DECW(r1);                                             \
+        s.x += a0.x * w0.x + a0.y * w0.y + a1.x * w0.z + a1.y * w0.w +  \
+               a2.x * w1.x + a2.y * w1.y + a3.x * w1.z + a3.y * w1.w;   \
+        vec4 w2 = DECW(r2);                                             \
+        vec4 w3 = DECW(r3);                                             \
+        s.y += a0.x * w2.x + a0.y * w2.y + a1.x * w2.z + a1.y * w2.w +  \
+               a2.x * w3.x + a2.y * w3.y + a3.x * w3.z + a3.y * w3.w;   \
+        vec4 w4 = DECW(r4);                                             \
+        vec4 w5 = DECW(r5);                                             \
+        s.z += a0.x * w4.x + a0.y * w4.y + a1.x * w4.z + a1.y * w4.w +  \
+               a2.x * w5.x + a2.y * w5.y + a3.x * w5.z + a3.y * w5.w;   \
+        vec4 w6 = DECW(r6);                                             \
+        vec4 w7 = DECW(r7);                                             \
+        s.w += a0.x * w6.x + a0.y * w6.y + a1.x * w6.z + a1.y * w6.w +  \
+               a2.x * w7.x + a2.y * w7.y + a3.x * w7.z + a3.y * w7.w;   \
+    }                                                                   \
+    for (; w < kw; w += n_slice) {                                      \
+        int k = w << 2;                                                 \
+        uint r0 = uInputB.data[(b_c0 + k) >> 2];                        \
+        uint r1 = uInputB.data[(b_c0 + uPC.K + k) >> 2];                \
+        uint r2 = uInputB.data[(b_c0 + 2 * uPC.K + k) >> 2];            \
+        uint r3 = uInputB.data[(b_c0 + 3 * uPC.K + k) >> 2];            \
+        uint aw = (a_off + k) >> 1;                                     \
+        vec2 a0 = DECA(uInputA.data[aw]);                               \
+        vec2 a1 = DECA(uInputA.data[aw + 1]);                           \
+        vec4 w0 = DECW(r0);                                             \
+        s.x += a0.x * w0.x + a0.y * w0.y + a1.x * w0.z + a1.y * w0.w;   \
+        vec4 w1 = DECW(r1);                                             \
+        s.y += a0.x * w1.x + a0.y * w1.y + a1.x * w1.z + a1.y * w1.w;   \
+        vec4 w2 = DECW(r2);                                             \
+        s.z += a0.x * w2.x + a0.y * w2.y + a1.x * w2.z + a1.y * w2.w;   \
+        vec4 w3 = DECW(r3);                                             \
+        s.w += a0.x * w3.x + a0.y * w3.y + a1.x * w3.z + a1.y * w3.w;   \
+    }                                                                   \
+    do {} while (false)
 
 // Split-K GEMV for a byte weight stored [batch, N, K] (uPC.transB != 0).
 //
@@ -1136,63 +1242,13 @@ void matmul16_w8_ksplit_transb(int row, int lane, int q, int n_slice) {
     // precondition from K % 4 == 0 to K % 16 == 0 plus 16 B column alignment.
     // Not worth it until something shows the issue rate binding.
     int kw = uPC.K >> 2;
-    int w = slice;
-    for (; w + n_slice < kw; w += 2 * n_slice) {
-        int k = w << 2;
-        int k2 = (w + n_slice) << 2;
-        uint r0 = uInputB.data[(b_c0 + k) >> 2];          // col ja+0, k..k+3
-        uint r1 = uInputB.data[(b_c0 + k2) >> 2];         // col ja+0, k2..k2+3
-        uint r2 = uInputB.data[(b_c0 + uPC.K + k) >> 2];  // col ja+1
-        uint r3 = uInputB.data[(b_c0 + uPC.K + k2) >> 2];
-        uint r4 = uInputB.data[(b_c0 + 2 * uPC.K + k) >> 2];  // col ja+2
-        uint r5 = uInputB.data[(b_c0 + 2 * uPC.K + k2) >> 2];
-        uint r6 = uInputB.data[(b_c0 + 3 * uPC.K + k) >> 2];  // col ja+3
-        uint r7 = uInputB.data[(b_c0 + 3 * uPC.K + k2) >> 2];
-        uint aw = (a_off + k) >> 1;
-        uint aw2 = (a_off + k2) >> 1;
-        vec2 a0 = unpackA2(uInputA.data[aw]);
-        vec2 a1 = unpackA2(uInputA.data[aw + 1]);
-        vec2 a2 = unpackA2(uInputA.data[aw2]);
-        vec2 a3 = unpackA2(uInputA.data[aw2 + 1]);
-        // unpack_w8 is low byte first: .x is k, .w is k+3.
-        vec4 w0 = unpack_w8(r0);
-        vec4 w1 = unpack_w8(r1);
-        s.x += a0.x * w0.x + a0.y * w0.y + a1.x * w0.z + a1.y * w0.w +
-               a2.x * w1.x + a2.y * w1.y + a3.x * w1.z + a3.y * w1.w;
-        vec4 w2 = unpack_w8(r2);
-        vec4 w3 = unpack_w8(r3);
-        s.y += a0.x * w2.x + a0.y * w2.y + a1.x * w2.z + a1.y * w2.w +
-               a2.x * w3.x + a2.y * w3.y + a3.x * w3.z + a3.y * w3.w;
-        vec4 w4 = unpack_w8(r4);
-        vec4 w5 = unpack_w8(r5);
-        s.z += a0.x * w4.x + a0.y * w4.y + a1.x * w4.z + a1.y * w4.w +
-               a2.x * w5.x + a2.y * w5.y + a3.x * w5.z + a3.y * w5.w;
-        vec4 w6 = unpack_w8(r6);
-        vec4 w7 = unpack_w8(r7);
-        s.w += a0.x * w6.x + a0.y * w6.y + a1.x * w6.z + a1.y * w6.w +
-               a2.x * w7.x + a2.y * w7.y + a3.x * w7.z + a3.y * w7.w;
-    }
-    // The lanes whose slice < (K/4) mod n_slice have one word left.
-    // This loop runs 0 or 1 times per lane: it consumes the ragged remainder
-    // when K/4 is not a multiple of n_slice. The lanes whose slice <
-    // (K/4) mod n_slice each own exactly one more word.
-    for (; w < kw; w += n_slice) {
-        int k = w << 2;
-        uint r0 = uInputB.data[(b_c0 + k) >> 2];
-        uint r1 = uInputB.data[(b_c0 + uPC.K + k) >> 2];
-        uint r2 = uInputB.data[(b_c0 + 2 * uPC.K + k) >> 2];
-        uint r3 = uInputB.data[(b_c0 + 3 * uPC.K + k) >> 2];
-        uint aw = (a_off + k) >> 1;
-        vec2 a0 = unpackA2(uInputA.data[aw]);
-        vec2 a1 = unpackA2(uInputA.data[aw + 1]);
-        vec4 w0 = unpack_w8(r0);
-        s.x += a0.x * w0.x + a0.y * w0.y + a1.x * w0.z + a1.y * w0.w;
-        vec4 w1 = unpack_w8(r1);
-        s.y += a0.x * w1.x + a0.y * w1.y + a1.x * w1.z + a1.y * w1.w;
-        vec4 w2 = unpack_w8(r2);
-        s.z += a0.x * w2.x + a0.y * w2.y + a1.x * w2.z + a1.y * w2.w;
-        vec4 w3 = unpack_w8(r3);
-        s.w += a0.x * w3.x + a0.y * w3.y + a1.x * w3.z + a1.y * w3.w;
+    // Format tests lifted out of the K loop (see W8_WIDE_LOOP).
+    if (uPC.fp8 != 0) {
+        W8_TRANSB_LOOP(unpack_w8, unpackA2);
+    } else if ((uPC.bf16 & 2) != 0) {
+        W8_TRANSB_LOOP(w8x4, unpackBF16x2);
+    } else {
+        W8_TRANSB_LOOP(w8x4, unpackHalf2x16);
     }
     // K % 4 == 0 is a HARD host precondition of this route (it is what admits
     // the shape, see transb_byte_ok in core/KernelSelect.cpp), so the word walk
@@ -1480,6 +1536,35 @@ void matmul16_w4_ksplit() {
     ks_store(s, row, ja);
 }
 
+// matmul16_ksplit_transb's K walk with the B/A word decoders as parameters.
+#define KS_TRANSB_LOOP(DECB, DECA)                             \
+    int w = slice;                                             \
+    for (; w + n_slice < kw; w += 2 * n_slice) {               \
+        int w2 = w + n_slice;                                  \
+        uint r0 = uInputB.data[bw0 + w];                       \
+        uint r1 = uInputB.data[bw0 + w2];                      \
+        uint r2 = uInputB.data[bw0 + kw + w];                  \
+        uint r3 = uInputB.data[bw0 + kw + w2];                 \
+        uint r4 = uInputB.data[bw0 + 2 * kw + w];              \
+        uint r5 = uInputB.data[bw0 + 2 * kw + w2];             \
+        uint r6 = uInputB.data[bw0 + 3 * kw + w];              \
+        uint r7 = uInputB.data[bw0 + 3 * kw + w2];             \
+        vec2 a0 = DECA(uInputA.data[aw0 + w]);                 \
+        vec2 a1 = DECA(uInputA.data[aw0 + w2]);                \
+        s.x += dot(a0, DECB(r0)) + dot(a1, DECB(r1));          \
+        s.y += dot(a0, DECB(r2)) + dot(a1, DECB(r3));          \
+        s.z += dot(a0, DECB(r4)) + dot(a1, DECB(r5));          \
+        s.w += dot(a0, DECB(r6)) + dot(a1, DECB(r7));          \
+    }                                                          \
+    for (; w < kw; w += n_slice) {                             \
+        vec2 a0 = DECA(uInputA.data[aw0 + w]);                 \
+        s.x += dot(a0, DECB(uInputB.data[bw0 + w]));           \
+        s.y += dot(a0, DECB(uInputB.data[bw0 + kw + w]));      \
+        s.z += dot(a0, DECB(uInputB.data[bw0 + 2 * kw + w]));  \
+        s.w += dot(a0, DECB(uInputB.data[bw0 + 3 * kw + w]));  \
+    }                                                          \
+    do {} while (false)
+
 // fp16 weight, B is [batch, K, N], N % 4 == 0: a quad is two half2 words per K
 // row instead of one int8 word. Flat split-K layout (quad = lane % ksplit_q,
 // slice = lane / ksplit_q) shared with the int8 kernel so the host's
@@ -1512,31 +1597,11 @@ void matmul16_ksplit_transb(int row, int lane, int q, int n_slice) {
     int kw = uPC.K >> 1;
     // Word index of column ja's first word; the next columns are kw apart.
     int bw0 = (bmap(n) * uPC.K * uPC.N + ja * uPC.K) >> 1;
-    int w = slice;
-    for (; w + n_slice < kw; w += 2 * n_slice) {
-        int w2 = w + n_slice;
-        uint r0 = uInputB.data[bw0 + w];
-        uint r1 = uInputB.data[bw0 + w2];
-        uint r2 = uInputB.data[bw0 + kw + w];
-        uint r3 = uInputB.data[bw0 + kw + w2];
-        uint r4 = uInputB.data[bw0 + 2 * kw + w];
-        uint r5 = uInputB.data[bw0 + 2 * kw + w2];
-        uint r6 = uInputB.data[bw0 + 3 * kw + w];
-        uint r7 = uInputB.data[bw0 + 3 * kw + w2];
-        vec2 a0 = unpackA2(uInputA.data[aw0 + w]);
-        vec2 a1 = unpackA2(uInputA.data[aw0 + w2]);
-        s.x += dot(a0, unpackB2(r0)) + dot(a1, unpackB2(r1));
-        s.y += dot(a0, unpackB2(r2)) + dot(a1, unpackB2(r3));
-        s.z += dot(a0, unpackB2(r4)) + dot(a1, unpackB2(r5));
-        s.w += dot(a0, unpackB2(r6)) + dot(a1, unpackB2(r7));
-    }
-    // 0 or 1 more word: the lanes with slice < (K/2) mod n_slice.
-    for (; w < kw; w += n_slice) {
-        vec2 a0 = unpackA2(uInputA.data[aw0 + w]);
-        s.x += dot(a0, unpackB2(uInputB.data[bw0 + w]));
-        s.y += dot(a0, unpackB2(uInputB.data[bw0 + kw + w]));
-        s.z += dot(a0, unpackB2(uInputB.data[bw0 + 2 * kw + w]));
-        s.w += dot(a0, unpackB2(uInputB.data[bw0 + 3 * kw + w]));
+    // Format tests lifted out of the K loop (see W8_WIDE_LOOP).
+    if (uPC.bf16 == 0) {
+        KS_TRANSB_LOOP(unpackHalf2x16, unpackHalf2x16);
+    } else {
+        KS_TRANSB_LOOP(unpackB2, unpackA2);
     }
     ks_store_flat_at(s, row, ja, quad, slice);
 }
@@ -1643,15 +1708,25 @@ void ks_store_wide(vec4 s0, vec4 s1, int row, int c) {
     int n_slice = KS_LANES / q;
     int oct = lane % q;
     int slice = lane / q;
-    ks_w[slice * q + oct] = s0;
-    ks_w[KS_LANES + slice * q + oct] = s1;
-    barrier();
-    if (lane >= q) return;
-    vec4 v0 = ks_w[oct];
-    vec4 v1 = ks_w[KS_LANES + oct];
-    for (int t = 1; t < n_slice; ++t) {
-        v0 += ks_w[t * q + oct];
-        v1 += ks_w[KS_LANES + t * q + oct];
+    vec4 v0 = s0;
+    vec4 v1 = s1;
+    if (n_slice > 1) {
+        ks_w[slice * q + oct] = s0;
+        ks_w[KS_LANES + slice * q + oct] = s1;
+        barrier();
+#define KS_W_STEP(D, S)                                                       \
+    ks_w[D] += ks_w[S];                                                       \
+    ks_w[KS_LANES + (D)] += ks_w[KS_LANES + (S)]
+        KS_TREE_FOLD(KS_W_STEP, n_slice, q, slice, oct)
+#undef KS_W_STEP
+        if (lane >= q) return;
+        int left = ks_fold_left(n_slice);
+        v0 = ks_w[oct];
+        v1 = ks_w[KS_LANES + oct];
+        for (int t = 1; t < left; ++t) {
+            v0 += ks_w[t * q + oct];
+            v1 += ks_w[KS_LANES + t * q + oct];
+        }
     }
     if (c >= uPC.N) return;
     if (uPC.wide == 2) {
@@ -1714,7 +1789,7 @@ void ks_store_wide(vec4 s0, vec4 s1, int row, int c) {
 // four low columns feed acc and the four high ones acc2. Two scale quads, not
 // one: a column's group scale is its own, and reusing the ja..ja+3 quad for the
 // upper half is silently wrong whenever the two differ.
-#define W4_WIDE_GROUPS(DEC) \
+#define W4_WIDE_GROUPS(DEC, DECA) \
         for (int g = k0 / group; g < ngroups && g * group < kend; ++g) {      \
             int gk0 = max(k0, g * group);                                     \
             int gk1 = min(kend, (g + 1) * group);                             \
@@ -1730,10 +1805,10 @@ void ks_store_wide(vec4 s0, vec4 s1, int row, int c) {
                 uint w5 = uInputB.data[(b_base + (k + 5) * uPC.N) >> 3];      \
                 uint w6 = uInputB.data[(b_base + (k + 6) * uPC.N) >> 3];      \
                 uint w7 = uInputB.data[(b_base + (k + 7) * uPC.N) >> 3];      \
-                vec2 a0 = unpackA2(uInputA.data[(a_off + k) >> 1]);     \
-                vec2 a1 = unpackA2(uInputA.data[(a_off + k + 2) >> 1]); \
-                vec2 a2 = unpackA2(uInputA.data[(a_off + k + 4) >> 1]); \
-                vec2 a3 = unpackA2(uInputA.data[(a_off + k + 6) >> 1]); \
+                vec2 a0 = DECA(uInputA.data[(a_off + k) >> 1]);     \
+                vec2 a1 = DECA(uInputA.data[(a_off + k + 2) >> 1]); \
+                vec2 a2 = DECA(uInputA.data[(a_off + k + 4) >> 1]); \
+                vec2 a3 = DECA(uInputA.data[(a_off + k + 6) >> 1]); \
                 acc += a0.x * vec4(DEC(w0, 0), DEC(w0, 1), DEC(w0, 2),        \
                                    DEC(w0, 3)) +                              \
                        a0.y * vec4(DEC(w1, 0), DEC(w1, 1), DEC(w1, 2),        \
@@ -1823,10 +1898,62 @@ void matmul16_w4_ksplit_wide() {
     vec4 s0 = vec4(0.0);  // cols ja .. ja+3
     vec4 s1 = vec4(0.0);  // cols ja+4 .. ja+7
     if (ja < uPC.N) {
-        W4_WIDE_GROUPS(w4_lutv)
+        // The activation format test lifted out of the K loop too.
+        if ((uPC.bf16 & 2) != 0) {
+            W4_WIDE_GROUPS(w4_lutv, unpackBF16x2)
+        } else {
+            W4_WIDE_GROUPS(w4_lutv, unpackHalf2x16)
+        }
     }
     ks_store_wide(s0, s1, row, ja);
 }
+
+// matmul16_ksplit_wide's K walk with the B/A word decoders as parameters.
+#define KS_WIDE_LOOP(DECB, DECA)                                         \
+        int k = k0;  \
+        const int ns = uPC.N >> 3;                                                      \
+        for (; k + 7 < kend; k += 8) {  \
+            int bw = (b_base + k * uPC.N) >> 3;                                   \
+            uvec4 w0 = uInputB4.data4[bw + 0];  \
+            uvec4 w1 = uInputB4.data4[bw + ns];  \
+            uvec4 w2 = uInputB4.data4[bw + 2 * ns];  \
+            uvec4 w3 = uInputB4.data4[bw + 3 * ns];  \
+            uvec4 w4 = uInputB4.data4[bw + 4 * ns];  \
+            uvec4 w5 = uInputB4.data4[bw + 5 * ns];  \
+            uvec4 w6 = uInputB4.data4[bw + 6 * ns];  \
+            uvec4 w7 = uInputB4.data4[bw + 7 * ns];  \
+            vec2 a0 = DECA(uInputA.data[(a_off + k) >> 1]);              \
+            vec2 a1 = DECA(uInputA.data[(a_off + k + 2) >> 1]);          \
+            vec2 a2 = DECA(uInputA.data[(a_off + k + 4) >> 1]);          \
+            vec2 a3 = DECA(uInputA.data[(a_off + k + 6) >> 1]);          \
+            s0 += a0.x * vec4(DECB(w0.x), DECB(w0.y)) +                  \
+                  a0.y * vec4(DECB(w1.x), DECB(w1.y)) +                  \
+                  a1.x * vec4(DECB(w2.x), DECB(w2.y)) +                  \
+                  a1.y * vec4(DECB(w3.x), DECB(w3.y)) +                  \
+                  a2.x * vec4(DECB(w4.x), DECB(w4.y)) +                  \
+                  a2.y * vec4(DECB(w5.x), DECB(w5.y)) +                  \
+                  a3.x * vec4(DECB(w6.x), DECB(w6.y)) +                  \
+                  a3.y * vec4(DECB(w7.x), DECB(w7.y));                   \
+            s1 += a0.x * vec4(DECB(w0.z), DECB(w0.w)) +                  \
+                  a0.y * vec4(DECB(w1.z), DECB(w1.w)) +                  \
+                  a1.x * vec4(DECB(w2.z), DECB(w2.w)) +                  \
+                  a1.y * vec4(DECB(w3.z), DECB(w3.w)) +                  \
+                  a2.x * vec4(DECB(w4.z), DECB(w4.w)) +                  \
+                  a2.y * vec4(DECB(w5.z), DECB(w5.w)) +                  \
+                  a3.x * vec4(DECB(w6.z), DECB(w6.w)) +                  \
+                  a3.y * vec4(DECB(w7.z), DECB(w7.w));                   \
+        }                                                                \
+        for (; k + 1 < kend; k += 2) {  \
+            int bw = (b_base + k * uPC.N) >> 3;                                   \
+            uvec4 w0 = uInputB4.data4[bw];        \
+            uvec4 w1 = uInputB4.data4[bw + ns];  \
+            vec2 a = DECA(uInputA.data[(a_off + k) >> 1]);               \
+            s0 += a.x * vec4(DECB(w0.x), DECB(w0.y)) +                   \
+                  a.y * vec4(DECB(w1.x), DECB(w1.y));                    \
+            s1 += a.x * vec4(DECB(w0.z), DECB(w0.w)) +                   \
+                  a.y * vec4(DECB(w1.z), DECB(w1.w));                    \
+        }                                                                \
+    do {} while (false)
 
 void matmul16_ksplit_wide() {
     int row = int(gl_WorkGroupID.y);
@@ -1849,48 +1976,11 @@ void matmul16_ksplit_wide() {
     // An octet past the last column reads nothing; ks_store_wide still
     // publishes its zeros so the fold never sees an uninitialized slot.
     if (ja < uPC.N) {
-        // Eight k's per trip: eight uvec4 weights (128 weight bytes per lane)
-        // plus the trip's four A words all in flight together. One uvec4 = the
-        // lane's whole k-row slice, so each weight load feeds BOTH chains.
-        int k = k0;
-        for (; k + 7 < kend; k += 8) {
-            uvec4 w0 = uInputB4.data4[(b_base + (k + 0) * uPC.N) >> 3];
-            uvec4 w1 = uInputB4.data4[(b_base + (k + 1) * uPC.N) >> 3];
-            uvec4 w2 = uInputB4.data4[(b_base + (k + 2) * uPC.N) >> 3];
-            uvec4 w3 = uInputB4.data4[(b_base + (k + 3) * uPC.N) >> 3];
-            uvec4 w4 = uInputB4.data4[(b_base + (k + 4) * uPC.N) >> 3];
-            uvec4 w5 = uInputB4.data4[(b_base + (k + 5) * uPC.N) >> 3];
-            uvec4 w6 = uInputB4.data4[(b_base + (k + 6) * uPC.N) >> 3];
-            uvec4 w7 = uInputB4.data4[(b_base + (k + 7) * uPC.N) >> 3];
-            vec2 a0 = unpackA2(uInputA.data[(a_off + k) >> 1]);
-            vec2 a1 = unpackA2(uInputA.data[(a_off + k + 2) >> 1]);
-            vec2 a2 = unpackA2(uInputA.data[(a_off + k + 4) >> 1]);
-            vec2 a3 = unpackA2(uInputA.data[(a_off + k + 6) >> 1]);
-            s0 += a0.x * vec4(unpackB2(w0.x), unpackB2(w0.y)) +
-                  a0.y * vec4(unpackB2(w1.x), unpackB2(w1.y)) +
-                  a1.x * vec4(unpackB2(w2.x), unpackB2(w2.y)) +
-                  a1.y * vec4(unpackB2(w3.x), unpackB2(w3.y)) +
-                  a2.x * vec4(unpackB2(w4.x), unpackB2(w4.y)) +
-                  a2.y * vec4(unpackB2(w5.x), unpackB2(w5.y)) +
-                  a3.x * vec4(unpackB2(w6.x), unpackB2(w6.y)) +
-                  a3.y * vec4(unpackB2(w7.x), unpackB2(w7.y));
-            s1 += a0.x * vec4(unpackB2(w0.z), unpackB2(w0.w)) +
-                  a0.y * vec4(unpackB2(w1.z), unpackB2(w1.w)) +
-                  a1.x * vec4(unpackB2(w2.z), unpackB2(w2.w)) +
-                  a1.y * vec4(unpackB2(w3.z), unpackB2(w3.w)) +
-                  a2.x * vec4(unpackB2(w4.z), unpackB2(w4.w)) +
-                  a2.y * vec4(unpackB2(w5.z), unpackB2(w5.w)) +
-                  a3.x * vec4(unpackB2(w6.z), unpackB2(w6.w)) +
-                  a3.y * vec4(unpackB2(w7.z), unpackB2(w7.w));
-        }
-        for (; k + 1 < kend; k += 2) {
-            uvec4 w0 = uInputB4.data4[(b_base + k * uPC.N) >> 3];
-            uvec4 w1 = uInputB4.data4[(b_base + (k + 1) * uPC.N) >> 3];
-            vec2 a = unpackA2(uInputA.data[(a_off + k) >> 1]);
-            s0 += a.x * vec4(unpackB2(w0.x), unpackB2(w0.y)) +
-                  a.y * vec4(unpackB2(w1.x), unpackB2(w1.y));
-            s1 += a.x * vec4(unpackB2(w0.z), unpackB2(w0.w)) +
-                  a.y * vec4(unpackB2(w1.z), unpackB2(w1.w));
+        // Format tests lifted out of the K loop (see W8_WIDE_LOOP).
+        if (uPC.bf16 == 0) {
+            KS_WIDE_LOOP(unpackHalf2x16, unpackHalf2x16);
+        } else {
+            KS_WIDE_LOOP(unpackB2, unpackA2);
         }
     }
     ks_store_wide(s0, s1, row, ja);
@@ -1917,21 +2007,35 @@ void ks_store_wide_w8(vec4 s0, vec4 s1, vec4 s2, vec4 s3, int row, int c) {
     int oct = lane % q;
     int slice = lane / q;
     int base = slice * q + oct;
-    ks_w_w8[base] = s0;
-    ks_w_w8[KS_LANES + base] = s1;
-    ks_w_w8[2 * KS_LANES + base] = s2;
-    ks_w_w8[3 * KS_LANES + base] = s3;
-    barrier();
-    if (lane >= q) return;
-    vec4 v0 = ks_w_w8[oct];
-    vec4 v1 = ks_w_w8[KS_LANES + oct];
-    vec4 v2 = ks_w_w8[2 * KS_LANES + oct];
-    vec4 v3 = ks_w_w8[3 * KS_LANES + oct];
-    for (int t = 1; t < n_slice; ++t) {
-        v0 += ks_w_w8[t * q + oct];
-        v1 += ks_w_w8[KS_LANES + t * q + oct];
-        v2 += ks_w_w8[2 * KS_LANES + t * q + oct];
-        v3 += ks_w_w8[3 * KS_LANES + t * q + oct];
+    vec4 v0 = s0;
+    vec4 v1 = s1;
+    vec4 v2 = s2;
+    vec4 v3 = s3;
+    if (n_slice > 1) {
+        ks_w_w8[base] = s0;
+        ks_w_w8[KS_LANES + base] = s1;
+        ks_w_w8[2 * KS_LANES + base] = s2;
+        ks_w_w8[3 * KS_LANES + base] = s3;
+        barrier();
+#define KS_W8_STEP(D, S)                                                      \
+    ks_w_w8[D] += ks_w_w8[S];                                                 \
+    ks_w_w8[KS_LANES + (D)] += ks_w_w8[KS_LANES + (S)];                       \
+    ks_w_w8[2 * KS_LANES + (D)] += ks_w_w8[2 * KS_LANES + (S)];               \
+    ks_w_w8[3 * KS_LANES + (D)] += ks_w_w8[3 * KS_LANES + (S)]
+        KS_TREE_FOLD(KS_W8_STEP, n_slice, q, slice, oct)
+#undef KS_W8_STEP
+        if (lane >= q) return;
+        int left = ks_fold_left(n_slice);
+        v0 = ks_w_w8[oct];
+        v1 = ks_w_w8[KS_LANES + oct];
+        v2 = ks_w_w8[2 * KS_LANES + oct];
+        v3 = ks_w_w8[3 * KS_LANES + oct];
+        for (int t = 1; t < left; ++t) {
+            v0 += ks_w_w8[t * q + oct];
+            v1 += ks_w_w8[KS_LANES + t * q + oct];
+            v2 += ks_w_w8[2 * KS_LANES + t * q + oct];
+            v3 += ks_w_w8[3 * KS_LANES + t * q + oct];
+        }
     }
     if (c >= uPC.N) return;
     // Per-column int8 dequant scale, applied after the K-reduction (scales
@@ -1984,6 +2088,58 @@ void ks_store_wide_w8(vec4 s0, vec4 s1, vec4 s2, vec4 s3, int row, int c) {
     if (c + 15 < uPC.N) uOutput.data[(out_idx + 14) >> 1] = ENC2(v3.zw);
 }
 
+// matmul16_w8_ksplit_wide's K walk over one lane's slice, with the byte and
+// activation decoders as parameters (see the format dispatch in the kernel).
+// Eight k's per trip: eight uvec4 weight loads (128 weight bytes per lane)
+// plus the trip's four A words all in flight together. Each uvec4 is the
+// lane's whole 16-column k-row, feeding all four chains. (No // comments
+// inside: a line splice would pull the next line into the comment.)
+#define W8_WIDE_LOOP(DECW, DECA)                                                \
+        int k = k0;  \
+        const int ns = uPC.N >> 4;                                                             \
+        for (; k + 7 < kend; k += 8) {  \
+            int bw = (b_base + k * uPC.N) >> 4;                                          \
+            uvec4 w0 = uInputB4.data4[bw + 0];         \
+            uvec4 w1 = uInputB4.data4[bw + ns];         \
+            uvec4 w2 = uInputB4.data4[bw + 2 * ns];         \
+            uvec4 w3 = uInputB4.data4[bw + 3 * ns];         \
+            uvec4 w4 = uInputB4.data4[bw + 4 * ns];         \
+            uvec4 w5 = uInputB4.data4[bw + 5 * ns];         \
+            uvec4 w6 = uInputB4.data4[bw + 6 * ns];         \
+            uvec4 w7 = uInputB4.data4[bw + 7 * ns];         \
+            vec2 a0 = DECA(uInputA.data[(a_off + k) >> 1]);                     \
+            vec2 a1 = DECA(uInputA.data[(a_off + k + 2) >> 1]);                 \
+            vec2 a2 = DECA(uInputA.data[(a_off + k + 4) >> 1]);                 \
+            vec2 a3 = DECA(uInputA.data[(a_off + k + 6) >> 1]);                 \
+            s0 += a0.x * DECW(w0.x) + a0.y * DECW(w1.x) +                       \
+                  a1.x * DECW(w2.x) + a1.y * DECW(w3.x) +                       \
+                  a2.x * DECW(w4.x) + a2.y * DECW(w5.x) +                       \
+                  a3.x * DECW(w6.x) + a3.y * DECW(w7.x);                        \
+            s1 += a0.x * DECW(w0.y) + a0.y * DECW(w1.y) +                       \
+                  a1.x * DECW(w2.y) + a1.y * DECW(w3.y) +                       \
+                  a2.x * DECW(w4.y) + a2.y * DECW(w5.y) +                       \
+                  a3.x * DECW(w6.y) + a3.y * DECW(w7.y);                        \
+            s2 += a0.x * DECW(w0.z) + a0.y * DECW(w1.z) +                       \
+                  a1.x * DECW(w2.z) + a1.y * DECW(w3.z) +                       \
+                  a2.x * DECW(w4.z) + a2.y * DECW(w5.z) +                       \
+                  a3.x * DECW(w6.z) + a3.y * DECW(w7.z);                        \
+            s3 += a0.x * DECW(w0.w) + a0.y * DECW(w1.w) +                       \
+                  a1.x * DECW(w2.w) + a1.y * DECW(w3.w) +                       \
+                  a2.x * DECW(w4.w) + a2.y * DECW(w5.w) +                       \
+                  a3.x * DECW(w6.w) + a3.y * DECW(w7.w);                        \
+        }                                                                       \
+        for (; k + 1 < kend; k += 2) {  \
+            int bw = (b_base + k * uPC.N) >> 4;                                          \
+            uvec4 w0 = uInputB4.data4[bw];               \
+            uvec4 w1 = uInputB4.data4[bw + ns];         \
+            vec2 a = DECA(uInputA.data[(a_off + k) >> 1]);                      \
+            s0 += a.x * DECW(w0.x) + a.y * DECW(w1.x);                          \
+            s1 += a.x * DECW(w0.y) + a.y * DECW(w1.y);                          \
+            s2 += a.x * DECW(w0.z) + a.y * DECW(w1.z);                          \
+            s3 += a.x * DECW(w0.w) + a.y * DECW(w1.w);                          \
+        }                                                                       \
+    do {} while (false)
+
 // Reached only from the -DW8_WIDE module build's entry at the end of this file;
 // the general fp16 module never calls it, so SPIR-V DCE drops it there and
 // MoltenVK never sees it.
@@ -2010,48 +2166,16 @@ void matmul16_w8_ksplit_wide() {
     // A 16-column group past the last column reads nothing; ks_store_wide_w8
     // still publishes its zeros so the fold never sees an uninitialized slot.
     if (ja < uPC.N) {
-        // Eight k's per trip: eight uvec4 weight loads (128 weight bytes per
-        // lane) plus the trip's four A words all in flight together. Each
-        // uvec4 is the lane's whole 16-column k-row, feeding all four chains.
-        int k = k0;
-        for (; k + 7 < kend; k += 8) {
-            uvec4 w0 = uInputB4.data4[(b_base + (k + 0) * uPC.N) >> 4];
-            uvec4 w1 = uInputB4.data4[(b_base + (k + 1) * uPC.N) >> 4];
-            uvec4 w2 = uInputB4.data4[(b_base + (k + 2) * uPC.N) >> 4];
-            uvec4 w3 = uInputB4.data4[(b_base + (k + 3) * uPC.N) >> 4];
-            uvec4 w4 = uInputB4.data4[(b_base + (k + 4) * uPC.N) >> 4];
-            uvec4 w5 = uInputB4.data4[(b_base + (k + 5) * uPC.N) >> 4];
-            uvec4 w6 = uInputB4.data4[(b_base + (k + 6) * uPC.N) >> 4];
-            uvec4 w7 = uInputB4.data4[(b_base + (k + 7) * uPC.N) >> 4];
-            vec2 a0 = unpackA2(uInputA.data[(a_off + k) >> 1]);
-            vec2 a1 = unpackA2(uInputA.data[(a_off + k + 2) >> 1]);
-            vec2 a2 = unpackA2(uInputA.data[(a_off + k + 4) >> 1]);
-            vec2 a3 = unpackA2(uInputA.data[(a_off + k + 6) >> 1]);
-            s0 += a0.x * unpack_w8(w0.x) + a0.y * unpack_w8(w1.x) +
-                  a1.x * unpack_w8(w2.x) + a1.y * unpack_w8(w3.x) +
-                  a2.x * unpack_w8(w4.x) + a2.y * unpack_w8(w5.x) +
-                  a3.x * unpack_w8(w6.x) + a3.y * unpack_w8(w7.x);
-            s1 += a0.x * unpack_w8(w0.y) + a0.y * unpack_w8(w1.y) +
-                  a1.x * unpack_w8(w2.y) + a1.y * unpack_w8(w3.y) +
-                  a2.x * unpack_w8(w4.y) + a2.y * unpack_w8(w5.y) +
-                  a3.x * unpack_w8(w6.y) + a3.y * unpack_w8(w7.y);
-            s2 += a0.x * unpack_w8(w0.z) + a0.y * unpack_w8(w1.z) +
-                  a1.x * unpack_w8(w2.z) + a1.y * unpack_w8(w3.z) +
-                  a2.x * unpack_w8(w4.z) + a2.y * unpack_w8(w5.z) +
-                  a3.x * unpack_w8(w6.z) + a3.y * unpack_w8(w7.z);
-            s3 += a0.x * unpack_w8(w0.w) + a0.y * unpack_w8(w1.w) +
-                  a1.x * unpack_w8(w2.w) + a1.y * unpack_w8(w3.w) +
-                  a2.x * unpack_w8(w4.w) + a2.y * unpack_w8(w5.w) +
-                  a3.x * unpack_w8(w6.w) + a3.y * unpack_w8(w7.w);
-        }
-        for (; k + 1 < kend; k += 2) {
-            uvec4 w0 = uInputB4.data4[(b_base + k * uPC.N) >> 4];
-            uvec4 w1 = uInputB4.data4[(b_base + (k + 1) * uPC.N) >> 4];
-            vec2 a = unpackA2(uInputA.data[(a_off + k) >> 1]);
-            s0 += a.x * unpack_w8(w0.x) + a.y * unpack_w8(w1.x);
-            s1 += a.x * unpack_w8(w0.y) + a.y * unpack_w8(w1.y);
-            s2 += a.x * unpack_w8(w0.z) + a.y * unpack_w8(w1.z);
-            s3 += a.x * unpack_w8(w0.w) + a.y * unpack_w8(w1.w);
+        // The weight and activation formats are push-constant uniforms, but
+        // the Metal compiler does not lift their tests out of the K loop (the
+        // w4_at regression: 3 tests x 8 per trip doubled int4 decode). So the
+        // loop is expanded once per format with straight-line decoders.
+        if (uPC.fp8 != 0) {
+            W8_WIDE_LOOP(unpack_w8, unpackA2);
+        } else if ((uPC.bf16 & 2) != 0) {
+            W8_WIDE_LOOP(w8x4, unpackBF16x2);
+        } else {
+            W8_WIDE_LOOP(w8x4, unpackHalf2x16);
         }
     }
     ks_store_wide_w8(s0, s1, s2, s3, row, ja);
@@ -2300,15 +2424,17 @@ void matmul16_softmax() {
     }
 #endif // SUBGROUP
     float row_sum = s_red[0] + 1e-30f;
+    // One reciprocal per row instead of a divide per stored column.
+    float inv_sum = 1.0 / row_sum;
 
     // ---- pass 3: store normalized ----
     int idx = 0;
     for (int ja = lid * SOFTMAX_COLS; ja < uPC.N && idx < n_owned;
          ja += SOFTMAX_WG * SOFTMAX_COLS) {
-        float r0 = exp(owned[idx] - row_max) / row_sum;
+        float r0 = exp(owned[idx] - row_max) * inv_sum;
         idx++;
         if (ja + 1 < uPC.N && idx < n_owned) {
-            float r1 = exp(owned[idx] - row_max) / row_sum;
+            float r1 = exp(owned[idx] - row_max) * inv_sum;
             idx++;
             uOutput.data[(n * uPC.M * uPC.N + i * uPC.N + ja) >> 1] =
                 ENC2(vec2(r0, r1));
