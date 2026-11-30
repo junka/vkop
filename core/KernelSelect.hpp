@@ -150,6 +150,33 @@ struct DeviceProfile {
     // Weight bytes (K * row bytes) that still fit the cache the GEMV re-reads
     // through. Above this the tile's single weight pass wins earlier.
     uint64_t cache_resident_bytes = 32ull << 20;
+
+    // Split-K GEMV launch shape for quantized weights. All 0/false = the
+    // shipped behaviour; a device turns one on only with a bench_route
+    // measurement behind it (benchmark/bench_route.cpp).
+    //
+    // Default the 512-lane builds on for byte (int8/fp8) weights. The
+    // VKOP_KSPLIT512 knob still decides when set (1 = on for every dtype the
+    // knob covered before, 0 = off).
+    bool ksplit512_byte = false;
+    // Byte WIDE GEMV with a deep K: from K >= byte_wide_deep_k, raise the
+    // column groups per block to byte_wide_deep_q (fewer K slices per column,
+    // longer contiguous runs per lane), as long as that still leaves >= 2
+    // blocks. 0 = off.
+    int byte_wide_deep_k = 0;
+    int byte_wide_deep_q = 0;
+    // Upper bound on the auto-chosen column groups per block for the byte and
+    // 4-bit WIDE GEMVs (the q search otherwise starts at 256 for a large N).
+    // 0 = no bound.
+    int quant_wide_q_max = 0;
+
+    // Attention (ops/Attention.hpp), 0 = the op's built-in default. The
+    // attributes and VKOP_ATTN_* variables of the same name still win.
+    // Split-KV decode: the workgroup count the split aims for (op default 512).
+    int attn_split_target_wgs = 0;
+    // Query rows from which the tiled flash kernel replaces the row kernel
+    // (op default 48).
+    int attn_flash_min_rows = 0;
 };
 
 // First matching row wins; the last row is the generic default.
@@ -355,8 +382,10 @@ struct MatmulKnobs {
     int wide_threshold_fp16 = 0;
     int wide_threshold_byte = 0;
     int wide_threshold_w4 = 0;
-    // VKOP_KSPLIT512: opt into the 512-lane split-K builds.
+    // VKOP_KSPLIT512: opt into the 512-lane split-K builds (=1), or keep them
+    // off even where the device profile defaults them on (=0).
     bool ksplit512_enabled = false;
+    bool ksplit512_disabled = false;
     // VKOP_DP4A: opt into the int8 x int8 packed-dot-product GEMV. Default
     // OFF: the kernel is a bandwidth play, and on a device whose weights fit
     // VRAM it loses to the weight-only byte GEMV (which reads the same bytes
@@ -399,6 +428,15 @@ MatmulKnobs matmul_knobs_from_env();
 // thing to the selector and another to the code that builds the modules behind
 // it.
 const MatmulKnobs &matmul_knobs();
+
+// Route-tuning harnesses only (benchmark/bench_route.cpp): make matmul_knobs()
+// return *k instead of the environment's knobs until called again with
+// nullptr. The pointee must outlive its use. A MatMul op resolves its route
+// and builds the modules behind it when it RECORDS, so set this before the
+// first onExecute of a fresh op and leave it set while that op records; an op
+// already recorded keeps the route it took. Not thread-safe and not for
+// production paths -- a deployment's knobs come from the environment alone.
+void set_matmul_knobs_override(const MatmulKnobs *k);
 
 struct MatmulPlan {
     MatmulRoute route = MatmulRoute::kReduce;

@@ -46,6 +46,9 @@
 //      plus a global fp32 scale). GB/s counts the nibble payload only.
 //      BENCH_W4_GROUP=<g> overrides the int4/nf4/uint4 group (default 64).
 //      BENCH_GPU_MED=1 adds a median-of-reps per-replay GPU span row.
+//      BENCH_CHAIN=<n> adds a row timed over n back-to-back dispatches in one
+//      command buffer (the GPU stays clocked up; see bench_route.cpp, which
+//      is the tool for comparing routes).
 //      BENCH_PATTERN=1 times the column-ramp weight instead of refilling it
 //      with incompressible bytes after the correctness probe. The A/B against
 //      the default; on a part that does not compress storage-buffer reads the
@@ -611,6 +614,53 @@ int main(int argc, char **argv) {
                 printf("%-9s K=%-6d N=%-6d : %8.4f ms  %7.1f GB/s  (gpu-med, "
                        "min %.4f)\n",
                        s.name, s.K, s.N, med, wb / med / 1e6, spans.front());
+            }
+        }
+        // BENCH_CHAIN=<n>: record the op n times back to back into ONE command
+        // buffer (a pipeline barrier between copies, as the graph runtime's
+        // levels have) and time the whole chain with one timestamp pair. The
+        // GPU never idles between dispatches, which is the state a decode step
+        // runs in; an isolated replay on the 560X measured a ~0.38 ms floor
+        // for a kernel the model runs in 0.12 ms.
+        if (const char *ce = std::getenv("BENCH_CHAIN")) {
+            const int chain = std::max(1, std::atoi(ce));
+            auto op2 = ops::create_from_type(ops::OpType::MATMUL,
+                                             act_bf16 ? 2 : 1, 0, true);
+            op2->set_name(s.name);
+            op2->set_runtime_device(dev, cmdpool);
+            if (bf16_mode && std::getenv("BENCH_BF16_WIDE") != nullptr) {
+                op2->setAttribute({{"bf16_wide", "1"}});
+            }
+            auto gcmd = std::make_shared<VulkanCommandBuffer>(cmdpool, 0);
+            VulkanQueryPool ts2(dev->getLogicalDevice(), 2);
+            std::vector<double> per;
+            for (int trial = 0; trial < 4; ++trial) {
+                gcmd->begin();
+                ts2.begin(gcmd->get());
+                op2->set_graph_cmd(gcmd);
+                for (int i = 0; i < chain; ++i) {
+                    op2->onExecute(in, out, 0);
+                    gcmd->pipelineBarrier();
+                }
+                op2->set_graph_cmd(nullptr);
+                ts2.end(gcmd->get());
+                gcmd->end();
+                gcmd->submit(queue);
+                dev->wait_all_done();
+                auto tk = ts2.getResults();
+                if (trial > 0 && tk[1] > tk[0]) {
+                    per.push_back(static_cast<double>(tk[1] - tk[0]) *
+                                  static_cast<double>(dev->getTimestampPeriod()) *
+                                  1e-6 / chain);
+                }
+            }
+            if (!per.empty()) {
+                std::sort(per.begin(), per.end());
+                const double med = per[per.size() / 2];
+                const double wb = static_cast<double>(s.K) * s.N *
+                                  (w4_mode ? 0.5 : int8_mode ? 1 : 2);
+                printf("%-9s K=%-6d N=%-6d : %8.4f ms  %7.1f GB/s  (chain x%d)\n",
+                       s.name, s.K, s.N, med, wb / med / 1e6, chain);
             }
         }
         ts.reset();

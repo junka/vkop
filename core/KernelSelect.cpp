@@ -90,8 +90,39 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // batch*m <= 8 window (m=8 ties the tile, m=8/N=151936 wins 1.8x), so the
     // tile starts at 9. fp16 pays 2x the row bytes and crosses at m=4 (N=6144)
     // / m=6 (N=151936); 16 CUs saturate the tile at ~32 blocks.
-    make_profile(DeviceClass::kMoltenVkAmd, "moltenvk-amd", 9, 4, 65536, 9, 6,
-                 32),
+    //
+    // Decode GEMV launch, from bench_route (2026-11-30, Qwen3-VL-2B shapes,
+    // chain-timed, CPU-checked; logs in tools/perf/logs/bench_route/):
+    //   - 512-lane byte WIDE: k/v (K=2048 N=1024) 69 -> 59 us, q/o (N=2048)
+    //     130 -> 96 us; gate_up (N=12288) unchanged.
+    //   - deep K (>= 4096) wants q = 64 on that build: down (K=6144 N=2048)
+    //     336 -> 272 us; K=4096 N=4096 382 -> 185 us; K=8192 N=2048 383 ->
+    //     306 us. At K <= 2048 the floor's q stays best; at N=1024 q=64
+    //     would leave one block and loses.
+    //   - q capped at 64: lm_head (K=2048 N=151936) int8 picked q=256
+    //     (4.16 ms); 512-lane q=64 is 4.04 ms. int4 lm_head q=256 2.47 ms ->
+    //     q=64 2.21 ms.
+    //   - 4-bit WIDE from N >= 1024: int4 k/v (N=1024) took the 4-column
+    //     matmul16_w4_ksplit at 107 us in the model; WIDE runs it in 61 us.
+    // Attention (KV-cache decode, 16 q / 8 kv heads, D=128): the default
+    // 512-workgroup split target splits a 4k context 17 ways and 16k 32 ways
+    // where 4-8 slices win by 12-19% (1k: 5 -> 4, 4%); 64 workgroups gives 4
+    // slices for one query row x 16 heads. The tiled flash kernel beats the
+    // row kernel from S = 8 against a 1k history (S=8 1.14 vs 1.36 ms, S=16
+    // 1.15 vs 2.27 ms); at S=4 the split route is still faster than flash.
+    [] {
+        DeviceProfile p = with_w4_wide_threshold(
+            make_profile(DeviceClass::kMoltenVkAmd, "moltenvk-amd", 9, 4,
+                         65536, 9, 6, 32),
+            1024);
+        p.ksplit512_byte = true;
+        p.byte_wide_deep_k = 4096;
+        p.byte_wide_deep_q = 64;
+        p.quant_wide_q_max = 64;
+        p.attn_split_target_wgs = 64;
+        p.attn_flash_min_rows = 8;
+        return p;
+    }(),
     // kMoltenVkIntel (UHD 630 behind MVK): both crossovers land past the
     // split-K window, so the GEMV keeps every row its gate admits. 24 EUs
     // saturate near 32 blocks.
@@ -348,7 +379,8 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
                     : prof.wide_threshold_w4 > 0 ? prof.wide_threshold_w4
                                                  : c.wide_thr_fp16;
     c.ksplit_floor = kn.ksplit_floor > 0 ? kn.ksplit_floor : prof.ksplit_floor;
-    c.ks512 = kn.ksplit512_enabled && !c.weight_4bit;
+    c.ks512 = !c.weight_4bit && !kn.ksplit512_disabled &&
+              (kn.ksplit512_enabled || (prof.ksplit512_byte && c.weight_byte));
     return c;
 }
 
@@ -799,6 +831,11 @@ void q_fp16_wide(Ctx &c) {
     if (q <= 0) {
         // Shallow K is the one exception: K < 1024 regressed 23% at q=256.
         q = (c.s->k >= 1024) ? 256 : 16;
+        // The 4-bit WIDE GEMV shares this launch; a device may cap it (see
+        // DeviceProfile::quant_wide_q_max).
+        if (c.weight_4bit && c.prof->quant_wide_q_max > 0) {
+            q = std::min(q, c.prof->quant_wide_q_max);
+        }
     }
     while (q > 4 && up_div(c.s->n / 8, q) < 32) {
         q /= 2;
@@ -815,6 +852,16 @@ void q_byte_wide(Ctx &c) {
         q = 256;
         while (q > 4 && up_div(c.s->n / 16, q) < c.ksplit_floor) {
             q /= 2;
+        }
+        // Deep K: fewer, longer K slices per column (DeviceProfile).
+        const DeviceProfile &p = *c.prof;
+        if (p.byte_wide_deep_k > 0 && c.s->k >= p.byte_wide_deep_k &&
+            q < p.byte_wide_deep_q &&
+            up_div(c.s->n / 16, p.byte_wide_deep_q) >= 2) {
+            q = p.byte_wide_deep_q;
+        }
+        if (p.quant_wide_q_max > 0) {
+            q = std::min(q, p.quant_wide_q_max);
         }
     }
     c.q = q;
@@ -1284,6 +1331,7 @@ MatmulKnobs matmul_knobs_from_env() {
     }
     if (const char *e = std::getenv("VKOP_KSPLIT512")) {
         k.ksplit512_enabled = (e[0] == '1');
+        k.ksplit512_disabled = (e[0] == '0');
     }
     if (const char *e = std::getenv("VKOP_KS_N")) {
         k.ks_n_pin = std::atoi(e);
@@ -1351,7 +1399,16 @@ MatmulKnobs matmul_knobs_from_env() {
     return k;
 }
 
+namespace {
+const MatmulKnobs *g_knobs_override = nullptr;
+} // namespace
+
+void set_matmul_knobs_override(const MatmulKnobs *k) { g_knobs_override = k; }
+
 const MatmulKnobs &matmul_knobs() {
+    if (g_knobs_override != nullptr) {
+        return *g_knobs_override;
+    }
     static const MatmulKnobs knobs = matmul_knobs_from_env();
     return knobs;
 }

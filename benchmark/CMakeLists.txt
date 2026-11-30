@@ -74,3 +74,11 @@ target_compile_options(bench_attention PRIVATE -Wno-division-by-zero)
 target_link_libraries(bench_attention PRIVATE vkop vload)
 target_compile_definitions(bench_attention PRIVATE
     VKOP_DEV_SHADER_ARCHIVE="${CMAKE_BINARY_DIR}/vkop_shaders.bin")
+
+# MatMul route sweep: every route the knobs can steer a shape to, chain-timed
+# (GPU kept busy, working set past L2), CPU-checked, against the selector's
+# pick. See the header of bench_route.cpp.
+add_executable(bench_route bench_route.cpp)
+target_link_libraries(bench_route PRIVATE vkop vload)
+target_compile_definitions(bench_route PRIVATE
+    VKOP_DEV_SHADER_ARCHIVE="${CMAKE_BINARY_DIR}/vkop_shaders.bin")

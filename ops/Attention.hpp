@@ -248,9 +248,25 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_SPLIT")) {
             split_enabled_ = e[0] != '0';
         }
+        // `kv_split_wgs=<n>` is the per-op form of VKOP_ATTN_SPLIT_WGS (the
+        // env still wins, like every knob here); benchmark/bench_route.cpp
+        // steers each candidate op through it.
+        if (attributes.find("kv_split_wgs") != attributes.end()) {
+            const int v = static_cast<int>(std::stol(attributes.at("kv_split_wgs")));
+            if (v > 0) split_target_wgs_ = v;
+        }
         if (const char *e = getenv("VKOP_ATTN_SPLIT_WGS")) {
             const int v = std::atoi(e);
             if (v > 0) split_target_wgs_ = v;
+        }
+        // Per-op forms of the two flash thresholds below (env still wins).
+        if (attributes.find("flash_min_rows") != attributes.end()) {
+            const int v = static_cast<int>(std::stol(attributes.at("flash_min_rows")));
+            if (v > 0) flash_min_rows_ = v;
+        }
+        if (attributes.find("flash_min_wgs") != attributes.end()) {
+            const int v = static_cast<int>(std::stol(attributes.at("flash_min_wgs")));
+            if (v > 0) flash_min_wgs_ = v;
         }
         if (const char *e = getenv("VKOP_ATTN_FLASH_MIN")) {
             const int v = std::atoi(e);
@@ -266,6 +282,12 @@ class AttentionBuffer : public BufferFactory {
     // "split_kv" (its -DKV_SPLIT pair), "flash" (attention_flash.comp) or
     // "flash_coop8" (attention_flash_coop8.comp). For tests and route logs.
     std::string route_tag() const override { return route_tag_; }
+    // The tag plus the split count (0 off the split route): two split_kv
+    // recordings with different splits are different kernels to time.
+    std::string route_info() const override {
+        return std::string(route_tag_) + " splits=" +
+               std::to_string(splits_last_);
+    }
     // The INSTANCE answer. The only host work execute() does is the ring head
     // readback (a 1-element int32) — and once the dynamic form is live that
     // readback has moved to refresh_dynamic_params(), which the runtime calls
@@ -790,6 +812,7 @@ class AttentionBuffer : public BufferFactory {
                      : use_split ? "split_kv"
                                  : "row";
         const int splits = use_split ? kv_splits_for(rows, kv_len) : 0;
+        splits_last_ = splits;
         if (use_split) {
             grid = rows * splits;
             pc.kv_splits = splits;
@@ -1053,7 +1076,7 @@ class AttentionBuffer : public BufferFactory {
     // refusal latches the row kernel for good.
     bool flash_route(int batch, int heads, int seq, int head_dim, bool fp16,
                      bool cache_fp8) {
-        if (!flash_enabled_ || !fp16 || cache_fp8 || seq < flash_min_rows_ ||
+        if (!flash_enabled_ || !fp16 || cache_fp8 || seq < flash_min_rows() ||
             head_dim <= 0 || head_dim > 128 || (head_dim % 16) != 0 ||
             static_cast<int64_t>(batch) * heads * flash_row_tiles(seq) <
                 flash_min_wgs_) {
@@ -1362,6 +1385,7 @@ class AttentionBuffer : public BufferFactory {
         // assumes it is in the Vulkan recording (did_host_work_last_round).
         metal_last_ = true;
         route_tag_ = "metal4";
+        splits_last_ = 0;
         return true;
     }
 
@@ -1503,7 +1527,7 @@ class AttentionBuffer : public BufferFactory {
 
     int kv_splits_for(int rows, int kv_len) const {
         const int n_tiles = (kv_len + kTileKv - 1) / kTileKv;
-        int ks = split_target_wgs_ / (rows > 0 ? rows : 1);
+        int ks = split_target_wgs() / (rows > 0 ? rows : 1);
         if (ks > n_tiles) ks = n_tiles;
         if (ks > kMaxSplits) ks = kMaxSplits;
         return ks < 1 ? 1 : ks;
@@ -1708,7 +1732,9 @@ class AttentionBuffer : public BufferFactory {
     // Query rows from which the tiled kernel takes over, and the fewest
     // 64-row blocks worth a grid (both measured on the 32-core M5 Max, see
     // flash_route).
-    int flash_min_rows_ = 48;
+    // 0 = not set by an attribute or VKOP_ATTN_FLASH_MIN: take the device
+    // profile's value (core::DeviceProfile::attn_flash_min_rows), else 48.
+    int flash_min_rows_ = 0;
     int flash_min_wgs_ = 16;
     bool flash_unavailable_ = false;
     // flash_pipe_ is the coopmat build (attention_flash_coop8.comp).
@@ -1741,10 +1767,28 @@ class AttentionBuffer : public BufferFactory {
     // count the slice count aims for.
     bool split_enabled_ = true;
     int split_max_rows_ = 64;
-    int split_target_wgs_ = 512;
+    // 0 = not set by an attribute or VKOP_ATTN_SPLIT_WGS: the device
+    // profile's attn_split_target_wgs, else 512.
+    int split_target_wgs_ = 0;
+
+    int flash_min_rows() const {
+        if (flash_min_rows_ > 0) return flash_min_rows_;
+        const int p = m_dev_ ? core::device_profile_for(m_dev_->device_traits())
+                                   .attn_flash_min_rows
+                             : 0;
+        return p > 0 ? p : 48;
+    }
+    int split_target_wgs() const {
+        if (split_target_wgs_ > 0) return split_target_wgs_;
+        const int p = m_dev_ ? core::device_profile_for(m_dev_->device_traits())
+                                   .attn_split_target_wgs
+                             : 0;
+        return p > 0 ? p : 512;
+    }
     // present aliased the cache on the last execute(); with split_last_ that
     // makes the copy half fresh-rows-only, which refresh_dynamic_params mirrors.
     bool inplace_last_ = false;
+    int splits_last_ = 0; // route_info()
     bool split_unavailable_ = false;
     bool split_last_ = false;
     std::shared_ptr<VulkanBuffer> split_buf_;

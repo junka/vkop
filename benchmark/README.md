@@ -68,6 +68,23 @@ build/benchmark/vkop-bench <model.vkopbin> [options]
 
 Shader 只从模型内嵌归档来，**运行期没有替换 shader 的开关**：profile 跑的就是部署跑的 kernel，换 shader 必须重转。`Model.kernel_plans` 把 per-op kernel 选择写进文件，Python 筛归档、C++ 查 key 共用一张表，漂移即硬失败。
 
+## bench_route — MatMul / Attention route 扫描（route 调优用这个）
+
+对每个 shape 枚举 knob 能引导到的所有 route（`VKOP_KSPLIT_Q` × `VKOP_KSPLIT_WIDE` auto/off/on × `VKOP_KSPLIT512`，m>1 再加 `VKOP_NO_TILE`），按实际录下的 route（tag/q/wide/grid）去重，和 selector 自己的选择对比：
+
+```bash
+VKOP_NO_COOP=1 build/benchmark/bench_route --weight int8            # 默认 qwen3-2b 五个 decode shape
+VKOP_NO_COOP=1 build/benchmark/bench_route --weight int4 --m 4 --shapes 2048x2048,6144x2048 --csv out.csv
+```
+
+- 起点是当前环境的 knob，所以 `*` 行就是这个环境下真实运行会选的 route；`+` 是最快且结果正确的 route；summary 里收益 >5% 的标 `<- retune`。
+- **计时用 chain**：同一个 op 在一个 command buffer 里背靠背录 n 次（中间 pipeline barrier，和 graph runtime 的 level 一样），一对 timestamp 包住整段。n 自适应到每个样本 ≥ `--target-ms`（默认 40 ms）。原因：560X 上单次 dispatch 有约 0.38 ms 的地板（GPU 空闲降频），chain 太短（32 次、约 5 ms）也测不准。chain 轮流使用多份权重（独立 op，相当于不同的图节点），让工作集 ≥ `--ws-mb`（默认 64 MB），避免从 L2 读。
+- 候选按轮交错采样（奇数轮倒序），先跑一轮丢弃的热身，报中位数和 spread。
+- 每个候选的输出都和 fp32 CPU 参考对比，误差超过 2e-2 标 `WRONG`，不参与选最优。
+- 实测和模型 `VKOP_SUBMIT_PROF` 的 per-op 时间对得上：bench 偏慢 5–10%，ranking 不受影响。
+- **Attention 子命令**：`bench_route attention [--shapes qwen3-2b|S:PAST,...] [--heads H:Hkv:D] [--wgs auto,64,...]`。用的是 LLM driver 的 KV-cache 形态：cache 预分配到 kv_len，present 通过 `alias_gpu_buffer` 和 cache 共用同一块 buffer（in-place）。候选通过 op attribute 引导：`flash`（`flash=1` 同时把 `flash_min_rows`/`flash_min_wgs` 降到 1，是真正的强制）、`kv_split`、`kv_split_wgs`；按 `route_info()`（tag + split 数）去重。默认 preset 覆盖 decode 256..16k、S=16/64 小块、256 行 prefill chunk。校准：dec@32 的 row 为 46–51 µs，模型内约 44 µs/层。
+- 笔记本长时间满载会降频（`pmset -g therm` 的 `CPU_Speed_Limit` 降到 36–58 时，560X 的绝对时间整体慢约 1.7 倍，长 shape 的 spread 会到 50% 以上）。交错采样能保住排序，但绝对值要在 `CPU_Speed_Limit = 100` 时再读。
+
 ## bench_matmul — MatMul GEMV 微基准
 
 decode 形状 fp16 buffer 后端（Qwen3-2B 投影权重形状），走真实 MatMul op + replay cache。

@@ -694,6 +694,61 @@ void test_mvk_routes() {
                 kTiled);
 }
 
+// moltenvk-amd decode GEMV launch, as measured with benchmark/bench_route on
+// the 560X (see the profile row in core/KernelSelect.cpp for the numbers).
+void test_mvk_amd_decode() {
+    const DeviceTraits amd = traits_mvk_amd();
+    MatmulAvailability av = int8_modules();
+    av.w8_wide512 = true;
+    av.ksplit512 = true;
+    struct Row { int k, n, q; } rows[] = {
+        {2048, 1024, 8},    // k/v: the floor's q
+        {2048, 2048, 16},   // q/o
+        {2048, 12288, 64},  // fused gate/up
+        {6144, 2048, 64},   // down: deep K
+        {4096, 4096, 64},   // deep K, wider N
+        {6144, 1024, 8},    // deep K, but q=64 would leave one block
+        {2048, 151936, 64}, // lm_head: capped from 256
+    };
+    for (const Row &r : rows) {
+        MatmulPlan p = select_matmul(amd, sh(1, 1, r.k, r.n), weight8(), av);
+        CHECK_ROUTE(p, kKsplitW8Wide512);
+        if (p.ksplit_q != r.q) {
+            std::printf("  amd int8 K=%d N=%d: q=%d, want %d\n", r.k, r.n,
+                        p.ksplit_q, r.q);
+        }
+        CHECK(p.ksplit_q == r.q);
+    }
+    // VKOP_KSPLIT512=0 still turns the profile default off.
+    MatmulKnobs off;
+    off.ksplit512_disabled = true;
+    CHECK_ROUTE(select_matmul(amd, sh(1, 1, 2048, 2048), weight8(), av, off),
+                kKsplitW8Wide);
+    // fp16 weights keep the 512-lane builds opt-in on this part.
+    CHECK(select_matmul(amd, sh(1, 1, 2048, 2048), fp16_w(), av).route !=
+          MatmulRoute::kKsplitWide512);
+    // Other profiles are untouched: no 512-lane default, q from the floor.
+    MatmulPlan nd = select_matmul(traits_native_discrete(),
+                                  sh(1, 1, 6144, 2048), weight8(), av);
+    CHECK_ROUTE(nd, kKsplitW8Wide);
+    CHECK(nd.ksplit_q == 16);
+
+    // 4-bit: WIDE from N = 1024, lm_head q capped at 64.
+    MatmulFeatures w4 = fp16_w();
+    w4.weight = WeightKind::kInt4;
+    w4.group_size = 64;
+    CHECK_ROUTE(select_matmul(amd, sh(1, 1, 2048, 1024), w4, av), kKsplitW4Wide);
+    MatmulPlan lm = select_matmul(amd, sh(1, 1, 2048, 151936), w4, av);
+    CHECK_ROUTE(lm, kKsplitW4Wide);
+    CHECK(lm.ksplit_q == 64);
+    CHECK(select_matmul(amd, sh(1, 1, 2048, 12288), w4, av).ksplit_q == 32);
+
+    const DeviceProfile &prof = device_profile_for(amd);
+    CHECK(prof.attn_split_target_wgs == 64);
+    CHECK(prof.attn_flash_min_rows == 8);
+    CHECK(device_profile_for(traits_native_discrete()).attn_split_target_wgs == 0);
+}
+
 void print_native_decode_table() {
     const DeviceTraits dev = traits_native_discrete();
     const MatmulAvailability av = int8_modules();
@@ -955,6 +1010,7 @@ int main() {
     test_fallthrough_bits();
     test_dp4a_routes();
     test_mvk_routes();
+    test_mvk_amd_decode();
     print_native_decode_table();
 
     if (g_fail != 0) {
