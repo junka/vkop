@@ -40,9 +40,9 @@
 // 乘回 2 才是「一段 KV 有几个值」，否则 feedback() 算出的 kv_len 会少一半。
 // 图侧同样在 cache 边界插 Q/DQ（fmt 4/5），scale 是每张量一个 fp32 标量。
 //
-// 前缀续用（跨轮跳过已算 KV）的接口留在这里：需要 feedback() 之外再加一个
-// 「保留前缀、只补后面」的入口，并先有 token 前缀校验（Conversation::prefixMatch）。
-// 目前图是单段连续 buffer、无 block table，所以还没接。
+// 前缀续用（跨轮跳过已算 KV）：resume_from(prefix_len) 只改逻辑 kv_len、不动
+// buffer 里的字节；哪些行可以续用由调用方判定（llm_engine.hpp 的
+// reusable_prefix / ring_resume_）。
 
 #pragma once
 
@@ -50,6 +50,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/DType.hpp"
@@ -202,12 +203,27 @@ private:
     core::ElemKind cache_kind_;
 
     // fp16 and bf16 (an --act bf16 artifact's cache) share the 2-byte
-    // uint16_t container; the cache only moves their bytes, never decodes.
+    // uint16_t container; every other kind rides int8_t. The cache only moves
+    // their bytes, never decodes.
     bool u16_() const {
         return cache_kind_ == core::ElemKind::kFloat16 ||
                cache_kind_ == core::ElemKind::kBFloat16;
     }
-
+    // 4-bit: two values per int8_t slot.
+    bool packed4_() const {
+        return cache_kind_ == core::ElemKind::kInt4 ||
+               cache_kind_ == core::ElemKind::kNF4;
+    }
+    // f(tag) with tag a null T* for the cache's container type T -- the one
+    // place the container is chosen, so past and present can never be handed
+    // different widths (alias_gpu_buffer only moves the buffer identity).
+    template <typename F>
+    void with_container_(F &&f) const {
+        if (u16_())
+            f(static_cast<uint16_t *>(nullptr));
+        else
+            f(static_cast<int8_t *>(nullptr));
+    }
     // past 的逻辑长度跟上写出的历史。ResizeInput 会把 converted_ 置回 false
     // （buffer 走 prealloc_keep_ 复用，不重分配），所以最后要把 past 标回「数据
     // 在 GPU 上」——那块 buffer 里装的正是本轮的历史，不需要任何上传。
@@ -216,70 +232,50 @@ private:
         rt_->ResizeInput(name, {1u, 2u, static_cast<uint32_t>(nkv_),
                                 static_cast<uint32_t>(kv_len),
                                 static_cast<uint32_t>(hd_)});
-        mark_gpu_(rt_->GetInput(name));
+        auto t = rt_->GetInput(name);
+        with_container_([&](auto tag) {
+            core::as_tensor<std::remove_pointer_t<decltype(tag)>>(t)->toGPU();
+        });
     }
 
-    // 按 cache_kind 分派到对应容器的预分配。fp16 走 uint16_t，fp8 走 int8_t
-    // （和 bool/int8 同一容器，elem_kind() 记录 fp8 语义）。4-bit 也走 int8_t，
-    // 但一个字节装两个值：kv_elems 是逻辑值数，容器槽位（字节）是它的一半
-    // （kv_elems 含因子 2，必为偶数）。
+    // kv_elems 是逻辑值数；4-bit 的容器槽位（字节）是它的一半（kv_elems 含
+    // 因子 2，必为偶数）。
     void preallocate_kv_(const std::shared_ptr<core::ITensor>& t,
                          std::shared_ptr<VulkanDevice>& dev,
                          std::size_t kv_elems) {
-        if (u16_()) {
-            core::as_tensor<uint16_t>(t)->preallocate_buffer(dev, kv_elems);
-        } else if (cache_kind_ == core::ElemKind::kInt4 ||
-                   cache_kind_ == core::ElemKind::kNF4) {
-            core::as_tensor<int8_t>(t)->preallocate_buffer(dev, kv_elems / 2);
-        } else {
-            core::as_tensor<int8_t>(t)->preallocate_buffer(dev, kv_elems);
-        }
+        const std::size_t slots = packed4_() ? kv_elems / 2 : kv_elems;
+        with_container_([&](auto tag) {
+            core::as_tensor<std::remove_pointer_t<decltype(tag)>>(t)
+                ->preallocate_buffer(dev, slots);
+        });
     }
     void upload_kv_(const std::shared_ptr<core::ITensor>& t) {
-        if (u16_()) {
-            core::as_tensor<uint16_t>(t)->copyToGPU(cmdpool_);
-        } else {
-            core::as_tensor<int8_t>(t)->copyToGPU(cmdpool_);
-        }
+        with_container_([&](auto tag) {
+            core::as_tensor<std::remove_pointer_t<decltype(tag)>>(t)
+                ->copyToGPU(cmdpool_);
+        });
     }
-    // 一段 KV 的逻辑值数。fp16/fp8 的 num_elements() 就是值数；4-bit 的
-    // num_elements() 是字节数（容器槽位），要乘 2 才是值数 —— 否则 feedback()
-    // 会把 kv_len 算成一半，下一轮的 attention_bias/位置就全错位。
-    int num_kv_elems_(const std::shared_ptr<core::ITensor>& t) {
-        if (u16_()) {
-            return core::as_tensor<uint16_t>(t)->num_elements();
-        }
-        const int slots = core::as_tensor<int8_t>(t)->num_elements();
-        if (cache_kind_ == core::ElemKind::kInt4 ||
-            cache_kind_ == core::ElemKind::kNF4) {
-            return slots * 2;
-        }
-        return slots;
+    // 一段 KV 的逻辑值数。4-bit 的 num_elements() 是字节数（容器槽位），要乘
+    // 2 才是值数 —— 否则 feedback() 会把 kv_len 算成一半，下一轮的
+    // attention_bias/位置就全错位。
+    int num_kv_elems_(const std::shared_ptr<core::ITensor>& t) const {
+        int slots = 0;
+        with_container_([&](auto tag) {
+            slots = core::as_tensor<std::remove_pointer_t<decltype(tag)>>(t)
+                        ->num_elements();
+        });
+        return packed4_() ? slots * 2 : slots;
     }
     // dst 变成 src 那块 buffer 的第二个句柄，src 原地不动。src 必须是已经
     // preallocate 过的（形状大小的 buffer 装不下按 max_kv 长起来的历史，
     // 见 Tensor::alias_gpu_buffer）。dst 自己可能带着 LoadModel 时开的
     // buffer（present 是图输出）—— 被这里替换掉，由 shared_ptr 释放。
-    //
-    // 两边的容器类型必须一致：alias 只搬 buffer 身份、不看元素类型，如果
-    // cache_kind 把 past 和 present 分到不同容器上，绑定时才会发现宽窄不对。
-    // 事实上不会 —— preallocate_kv_ 按同一个 cache_kind_ 分派。
     void share_kv_(const std::shared_ptr<core::ITensor>& dst,
                    const std::shared_ptr<core::ITensor>& src) {
-        if (u16_()) {
-            core::as_tensor<uint16_t>(dst)->alias_gpu_buffer(
-                *core::as_tensor<uint16_t>(src));
-        } else {
-            core::as_tensor<int8_t>(dst)->alias_gpu_buffer(
-                *core::as_tensor<int8_t>(src));
-        }
-    }
-    void mark_gpu_(const std::shared_ptr<core::ITensor>& t) {
-        if (u16_()) {
-            core::as_tensor<uint16_t>(t)->toGPU();
-        } else {
-            core::as_tensor<int8_t>(t)->toGPU();
-        }
+        with_container_([&](auto tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            core::as_tensor<T>(dst)->alias_gpu_buffer(*core::as_tensor<T>(src));
+        });
     }
 };
 
@@ -321,19 +317,19 @@ public:
                 const std::shared_ptr<VulkanCommandPool>& cmdpool)
         : rt_(rt), cmdpool_(cmdpool) {
         const std::string prefix = "conv_state_";
+        std::vector<int> layers;
         for (const auto& name : rt_->ListInputNames()) {
             if (name.rfind(prefix, 0) != 0) continue;
             const std::string digits = name.substr(prefix.size());
             if (digits.empty() ||
                 digits.find_first_not_of("0123456789") != std::string::npos)
                 continue;
-            layers_.push_back(std::atoi(digits.c_str()));
+            layers.push_back(std::atoi(digits.c_str()));
         }
-        if (layers_.empty()) return;  // a dense decoder has no linear layers
-        auto dev = cmdpool->getVulkanDevice();
-        for (int layer : layers_) {
-            add_pair_("conv_state_", "conv_state_out_", layer, dev);
-            add_pair_("recurrent_state_", "recurrent_state_out_", layer, dev);
+        // A dense decoder has no linear layers: pairs_ stays empty.
+        for (int layer : layers) {
+            add_pair_("conv_state_", "conv_state_out_", layer);
+            add_pair_("recurrent_state_", "recurrent_state_out_", layer);
         }
     }
 
@@ -356,19 +352,42 @@ public:
         return true;
     }
 
-    // Zero every state, in preparation for a fresh conversation.
+    // Zero every state, in preparation for a fresh conversation: one
+    // vkCmdFillBuffer per state, ONE submit + wait. Uploading a host zero
+    // vector per state was a submit + wait each (2 per linear layer).
+    // A state with no GPU buffer yet (before its first upload) takes the
+    // host path, which allocates it.
     void reset() {
-        for (auto &p : pairs_) zero_(p.in);
+        if (pairs_.empty()) return;
+        wait_pending();
+        std::vector<CopyWindow> fills;   // dst/dst_off/bytes; src unused
+        for (auto &p : pairs_) {
+            auto t = core::as_tensor<float>(p.in);
+            if (!t->gpu_buffer()) {
+                zero_host_(t);
+                continue;
+            }
+            auto [buf, off] = resolve_buffer_(t, "reset");
+            fills.push_back({VK_NULL_HANDLE, 0, buf->getBuffer(), off,
+                             static_cast<VkDeviceSize>(t->num_elements()) *
+                                 sizeof(float)});
+        }
+        if (!fills.empty()) {
+            VulkanCommandBuffer cmd(cmdpool_);
+            cmd.begin();
+            global_barrier_(cmd.get(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT);
+            for (const auto &f : fills)
+                vkCmdFillBuffer(cmd.get(), f.dst, f.dst_off, f.bytes, 0u);
+            global_barrier_(cmd.get(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            cmd.end();
+            cmd.submit(cmdpool_->getVulkanDevice()->getComputeQueue());
+            cmd.wait();
+        }
+        // The device bytes are authoritative now; the host copies are stale.
+        for (auto &p : pairs_) core::as_tensor<float>(p.in)->toGPU();
     }
-
-    // reset() already uploaded the zeros; kept so the driver's startup sequence
-    // reads the same as the KV cache's.
-    void upload() {}
-
-    // Nothing to do before Run: the graph reads `conv_state_<L>` /
-    // `recurrent_state_<L>` as ordinary inputs, and those tensors ARE the state.
-    // Kept as an explicit no-op so the driver's round shape stays visible.
-    void bind_for_round() {}
 
     // After Run (and after the GPU is done reading): make this round's output
     // next round's input.
@@ -441,6 +460,9 @@ public:
     // speculative loop folds that wait into its next input upload's.
     void advance(int keep = 0, int seq = 0, bool wait = true) {
         if (pairs_.empty()) return;
+        // A recording still in flight may be the one evicted below, or be
+        // resubmitted while its copies run.
+        wait_pending();
         auto dev = cmdpool_->getVulkanDevice();
         const bool partial = keep > 0 && keep < seq;
         std::vector<CopyWindow> windows;
@@ -494,18 +516,8 @@ public:
             auto &adv_cmd_ = rec->cmd;
             adv_cmd_->set_replayable(true);  // begin() resets; SIMULTANEOUS_USE
             adv_cmd_->begin();
-            VkMemoryBarrier pre{};
-            pre.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            pre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
-                                VK_ACCESS_SHADER_READ_BIT |
-                                VK_ACCESS_TRANSFER_WRITE_BIT |
-                                VK_ACCESS_TRANSFER_READ_BIT;
-            pre.dstAccessMask =
-                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(adv_cmd_->get(),
-                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0,
-                                 nullptr, 0, nullptr);
+            global_barrier_(adv_cmd_->get(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT);
             for (const auto &w : windows) {
                 VkBufferCopy region{};
                 region.srcOffset = w.src_off;
@@ -513,18 +525,8 @@ public:
                 region.size = w.bytes;
                 vkCmdCopyBuffer(adv_cmd_->get(), w.src, w.dst, 1, &region);
             }
-            VkMemoryBarrier post{};
-            post.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            post.srcAccessMask =
-                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
-                                 VK_ACCESS_SHADER_WRITE_BIT |
-                                 VK_ACCESS_TRANSFER_READ_BIT |
-                                 VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(adv_cmd_->get(),
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
-                                 &post, 0, nullptr, 0, nullptr);
+            global_barrier_(adv_cmd_->get(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             adv_cmd_->end();
             rec->windows = std::move(windows);
         }
@@ -581,37 +583,6 @@ public:
             " is neither a buffer nor a buffer view");
     }
 
-    // Diagnostic: is the state non-zero, i.e. did the last round actually
-    // produce something the next one will read?
-    void dump_debug(const char *label) {
-        if (pairs_.empty()) {
-            std::printf("[state] %s: no linear-attention state\n", label);
-            std::fflush(stdout);
-            return;
-        }
-        for (const auto &named : {
-                 std::pair<const char *, std::shared_ptr<core::ITensor>>{
-                     "in", pairs_[0].in},
-                 {"out", pairs_[0].out}}) {
-            auto f = core::as_tensor<float>(named.second);
-            if (!f) continue;
-            f->copyToCPU(cmdpool_);
-            const auto &d = f->data();
-            double sum = 0.0;
-            size_t nz = 0;
-            for (float v : d) {
-                sum += v < 0 ? -static_cast<double>(v) : static_cast<double>(v);
-                if (v != 0.0f) ++nz;
-            }
-            std::printf("[state] %-22s %-3s %zu elem(s), nonzero %zu, "
-                        "mean|v| %.6g\n",
-                        label, named.first, d.size(), nz,
-                        d.empty() ? 0.0 : sum / d.size());
-            std::fflush(stdout);
-            f->toGPU();
-        }
-    }
-
 private:
     struct Pair {
         std::shared_ptr<core::ITensor> in;   // graph input:  the state the graph reads
@@ -619,8 +590,7 @@ private:
         std::string out_name;                // its graph output name
     };
 
-    void add_pair_(const char *in_prefix, const char *out_prefix, int layer,
-                   std::shared_ptr<VulkanDevice>& dev) {
+    void add_pair_(const char *in_prefix, const char *out_prefix, int layer) {
         const std::string in_name = in_prefix + std::to_string(layer);
         const std::string out_name = out_prefix + std::to_string(layer);
         auto tin = rt_->GetInput(in_name);
@@ -636,24 +606,29 @@ private:
                 "LinearState: " + in_name + " must be float32, got " +
                 std::string(core::elem_name(tin->elem_kind())));
         }
-        size_t elems = 1;
-        for (auto d : tin->getShape()) elems *= static_cast<size_t>(d);
-        if (elems == 0) {
+        // The graph's own tensors ARE the state; nothing extra is allocated.
+        if (core::as_tensor<float>(tin)->num_elements() <= 0) {
             throw std::runtime_error("LinearState: " + in_name + " is empty");
         }
-        // The graph's own tensors ARE the state; nothing extra is allocated.
-        // `elems` is kept only for the emptiness check above.
-        (void)elems;
-        (void)dev;
-        Pair p;
-        p.in = tin;
-        p.out = tout;
-        p.out_name = out_name;
-        pairs_.push_back(std::move(p));
+        pairs_.push_back({tin, tout, out_name});
     }
 
-    void zero_(const std::shared_ptr<core::ITensor>& t) {
-        auto f = core::as_tensor<float>(t);
+    // Barrier on all memory between `src` and `dst` stages: the recordings
+    // here are replayed rounds later, so they must not go through (or
+    // update) the per-buffer access tracking.
+    static void global_barrier_(VkCommandBuffer cmd,
+                                VkPipelineStageFlags src,
+                                VkPipelineStageFlags dst) {
+        VkMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                          VK_ACCESS_TRANSFER_WRITE_BIT |
+                          VK_ACCESS_TRANSFER_READ_BIT;
+        b.dstAccessMask = b.srcAccessMask;
+        vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
+    }
+
+    void zero_host_(const std::shared_ptr<core::Tensor<float>>& f) {
         // toCPU() before the upload is load-bearing: copyToGPU returns
         // immediately when the tensor is already resident, so without it this
         // is a NO-OP from the second round onward -- the host vector is zeroed
@@ -684,7 +659,6 @@ private:
 
     std::shared_ptr<core::Runtime> rt_;
     std::shared_ptr<VulkanCommandPool> cmdpool_;
-    std::vector<int> layers_;
     std::vector<Pair> pairs_;
     struct AdvRec {
         std::unique_ptr<VulkanCommandBuffer> cmd;

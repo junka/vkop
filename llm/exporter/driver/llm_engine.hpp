@@ -230,7 +230,6 @@ class Engine {
                 throw std::runtime_error(
                     "linear-attention state + KV ring is unsupported");
             lin_->reset();
-            lin_->upload();
             log("linear-attention state: %zu pair(s)", lin_->pair_count());
         }
         if (ring_)
@@ -1134,10 +1133,7 @@ class Engine {
             } else if (blk == 0) {
                 kv_->reset_for_prefill();
                 kv_->upload();
-                if (lin_->present()) {
-                    lin_->reset();
-                    lin_->upload();
-                }
+                lin_->reset();
             } else {
                 kv_->resume_from(0);
             }

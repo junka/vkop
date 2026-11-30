@@ -520,7 +520,8 @@ int main(int argc, char** argv) {
 
         vkop::llm::GenHooks hooks;
         hooks.on_prefill = [&](const vkop::llm::PrefillInfo& pi) {
-            std::printf("[prefill] %.1fms  → token %d  %s\n", pi.run_ms, pi.first,
+            std::printf("[prefill] %.1fms (wall %.1f)  → token %d  %s\n",
+                        pi.run_ms, pi.wall_ms, pi.first,
                         tok.decode({static_cast<uint32_t>(pi.first)}).c_str());
             std::fflush(stdout);
             if (profile_mode) {
