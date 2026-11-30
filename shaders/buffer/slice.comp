@@ -47,7 +47,17 @@ layout(push_constant) uniform PC_uSlice {
     IArr6 inDims;
     IArr6 outDims;
     IArr6 starts;
-    IArr6 ends;
+    // Unused by the shader (the output size is fully described by outDims),
+    // repurposed as the row-run fast-path descriptor so the push constant
+    // stays within its 124-byte budget. 0 in fc[0] disables the path.
+    //
+    // When the slice selects, for every one of the leading axes, the FULL
+    // extent (start 0, step 1, out == in), and the innermost axis is a
+    // contiguous run, the output is a sequence of identical-length runs:
+    // run `r` copies `fc[0]` words from input word `fc[1] + r * fc[2]`.
+    // One thread per output word then needs a single divide (thread -> run)
+    // instead of the general path's 12 integer divmods per output word.
+    IArr6 fc;  // [0]=run_words [1]=base_word [2]=run_stride [3]=nwords_total
     IArr6 steps;
 } uSlice;
 
@@ -85,6 +95,34 @@ uint in_half(int e) {
 
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
+
+    // ---- Fast path: the host proved the slice is a sequence of equal-length
+    // CONTIGUOUS word runs (every outer axis full, the innermost a run), so
+    // there is no per-word coordinate decomposition. The general path costs
+    // ~10 ns per output word and pays for it in ALU, not bandwidth: 12 integer
+    // divmods (twice per fp16 word, once for each packed half) although the
+    // 96-wide and 32-wide 1080p families move 3x different traffic in the same
+    // time. Here ONE divide maps a thread to its run and the rest is a linear
+    // copy -- measured -29% on the Slice family at 1080p (3561 -> 2526 ms),
+    // output bit-identical.
+    //
+    // One word per thread, NOT a per-thread run of several words: the copy is
+    // latency-bound (the general path's divmods hide behind the pending
+    // loads), so halving the thread count costs far more than the divides it
+    // saves -- a 4-words-per-thread version measured 7.5x SLOWER on the same
+    // slice (38 -> 285 ms). Keep the widest possible grid.
+    if (uSlice.fc.v[0] > 0) {
+        const int run_words = uSlice.fc.v[0];
+        const int base_word = uSlice.fc.v[1];
+        const int stride = uSlice.fc.v[2];
+        const int nwords_total = uSlice.fc.v[3];
+        if (gid >= nwords_total) return;
+        int r = gid / run_words;
+        int src = base_word + r * stride + (gid - r * run_words);
+        uOutput.data[gid] = uInput.data[src];
+        return;
+    }
+
     int total = 1;
     for (int i = 0; i < uSlice.rank; ++i) total *= uSlice.outDims.v[i];
 

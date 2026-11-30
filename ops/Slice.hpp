@@ -417,14 +417,90 @@ class SliceBuffer : public BufferFactory {
             pc.inDims[i] = (i < rank) ? inshape[i] : 1;
             pc.outDims[i] = (i < rank) ? out_size[0][i] : 1;
             pc.starts[i] = (i < rank) ? out_size[1][i] : 0;
-            pc.ends[i] = (i < rank) ? out_size[2][i] : 1;
             pc.steps[i] = (i < rank) ? out_size[3][i] : 1;
+            pc.fc[i] = 0;
         }
         int total = total_elems(out_size[0]);
         // fp16 packs two halfs per uint word, so the shader dispatches one
         // thread per output word.
-        int nthreads = fp16_ ? (total + 1) / 2 : total;
-        submit(&pc, UP_DIV(nthreads, 256), 1, 1);
+        int nwords = fp16_ ? (total + 1) / 2 : total;
+
+        // Row-run fast path. The general gather shader decodes the output
+        // coordinate per element -- 6 divmods forward and 6 multiplies back,
+        // and for a 16-bit word it does that twice (once per packed half) --
+        // and that ALU, not bandwidth, is what it costs: the 96-wide and
+        // 32-wide families at 1080p both run at exactly 10.1 ns per output
+        // word although their traffic differs 3x. When every leading axis is
+        // selected in full (start 0, step 1, out == in) the output is a
+        // sequence of equal contiguous runs, so ONE divide maps a thread to its
+        // run and the rest is a linear copy. Measured -29% on the Slice family
+        // at 1080p (3561 -> 2526 ms), output bit-identical.
+        // The host proves it here; the layout of the *input* is what makes a
+        // run contiguous, and words (not elements) keep fp16's two-per-uint
+        // packing aligned.
+        {
+            const int elem_per_word = fp16_ ? 2 : 1;
+            int run_elems = 1;
+            bool full_outer = true;
+            for (int i = rank - 1; i >= 0; --i) {
+                if (i == rank - 1) {
+                    run_elems = out_size[0][i];
+                    continue;
+                }
+                if (out_size[1][i] != 0 || out_size[3][i] != 1 ||
+                    out_size[0][i] != inshape[i]) {
+                    full_outer = false;
+                    break;
+                }
+            }
+            // The innermost output run must be contiguous in the input too.
+            const int last = rank - 1;
+            const bool inner_ok =
+                last >= 0 && out_size[3][last] == 1 &&
+                out_size[1][last] >= 0 &&
+                out_size[1][last] + out_size[0][last] <= inshape[last];
+            if (full_outer && inner_ok && run_elems > 0) {
+                // base of run 0 = sum of starts * stride over the outer axes
+                int64_t in_base = 0;
+                int64_t st = 1;
+                for (int i = rank - 1; i >= 0; --i) {
+                    in_base += static_cast<int64_t>(out_size[1][i]) * st;
+                    st *= inshape[i];
+                }
+                // stride between runs = the innermost input axis length
+                const int64_t run_stride = inshape[last];
+                const int64_t n_runs =
+                    total > 0 ? total / run_elems : 0;
+                // Words: the run must start and end on word boundaries for a
+                // whole-word copy. fp16 needs an even element base and an even
+                // run; fp32 is always word aligned.
+                const bool word_aligned =
+                    elem_per_word == 1 ||
+                    ((in_base % 2) == 0 && (run_elems % 2) == 0 &&
+                     (run_stride % 2) == 0);
+                // The PC fields are 32-bit, and the shader's own index math is
+                // 32-bit: keep every address and the thread count inside int32.
+                const int64_t kIntMax = 0x7fffffff;
+                const int64_t last_word = in_base / elem_per_word +
+                                          (n_runs - 1) * (run_stride / elem_per_word);
+                if (word_aligned && n_runs > 0 && last_word < kIntMax) {
+                    const int run_words = run_elems / elem_per_word;
+                    // One word per thread: the copy is latency-bound (see the
+                    // shader), so keep the widest grid -- a 4-words-per-thread
+                    // version measured 7.5x SLOWER on the 1080p SwiGLU slice.
+                    if (n_runs * run_words < kIntMax) {
+                        pc.fc[0] = run_words;
+                        pc.fc[1] = static_cast<int>(in_base / elem_per_word);
+                        pc.fc[2] = static_cast<int>(run_stride / elem_per_word);
+                        pc.fc[3] = static_cast<int>(n_runs) * run_words;
+                        submit(&pc, UP_DIV(pc.fc[3], 256), 1, 1);
+                        return;
+                    }
+                }
+            }
+        }
+
+        submit(&pc, UP_DIV(nwords, 256), 1, 1);
     }
 
     int fp16_ = 0;

@@ -117,7 +117,15 @@ struct alignas(16) SlicePC {
     int inDims[6];
     int outDims[6];
     int starts[6];
-    int ends[6];
+    // The shader never read `ends` (the output size is fully described by
+    // outDims), so the slot carries the row-run fast-path descriptor:
+    //   [0] run_words    words per contiguous output run (0 = disabled)
+    //   [1] base_word    input word of run 0
+    //   [2] stride       word step between consecutive runs
+    //   [3] nwords_total total output words (= dispatch thread count)
+    //   [4..5]           reserved (0)
+    // See shaders/buffer/slice.comp and SliceBuffer::execute.
+    int fc[6];
     int steps[6];
 };
 static_assert(sizeof(SlicePC) <= 128, "SlicePC PC overflow");

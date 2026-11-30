@@ -289,6 +289,66 @@ TEST(SliceTest, SliceOuterAxisContiguousBuffer) {
         {fp16.output}));
 }
 
+// Row-run fast path (SlicePC::fc): when every leading axis is selected in
+// full and the innermost axis is a contiguous run, SliceBuffer emits a copy
+// loop keyed by (run length, run stride) instead of a per-element coordinate
+// decomposition. The three shapes below are the 1080p DiT's actual expensive
+// slice families (scaled down so the test stays fast): a 3-D inner slice of
+// the SwiGLU gate/up split, and the two 4-D rotary head slices. Each must
+// still match the reference exactly -- the fast path only changes HOW the
+// bytes move.
+TEST(SliceTest, SliceInnerAxisRowRunBuffer) {
+    vkop::tests::ScopedBufferBackend buffer;
+    struct Case {
+        std::vector<int> shape;
+        std::vector<int64_t> starts, ends, axes, steps;
+    };
+    // [S,28672] -> [S,14336]: the gate half of the SwiGLU pair (rank 3 in the
+    // graph, with a leading 1). Run = 14336 elems, stride = 28672.
+    // [S,H,128] -> [S,H,96] and -> [S,H,32]: the rotary [.., :96] and [.., 96:]
+    // head splits. Run = 96 / 32 elems, stride = 128.
+    const std::vector<Case> cases = {
+        {{2, 3, 32}, {0}, {16}, {2}, {1}},
+        {{2, 3, 4, 16}, {0}, {12}, {3}, {1}},
+        {{2, 3, 4, 16}, {12}, {16}, {3}, {1}},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        auto shape = cases[ci].shape;
+        auto starts = cases[ci].starts;
+        auto ends = cases[ci].ends;
+        auto axes = cases[ci].axes;
+        auto steps = cases[ci].steps;
+        SCOPED_TRACE(::testing::Message() << "row-run case " << ci);
+        LOG_INFO("Testing Slice row-run fast path fp32");
+        SliceTest<float> fp32(shape, starts, ends, steps, axes);
+        EXPECT_TRUE(fp32.run_test(
+            {fp32.input, fp32.starts_, fp32.ends_, fp32.axes_, fp32.steps_},
+            {fp32.output}));
+        LOG_INFO("Testing Slice row-run fast path fp16");
+        SliceTest<uint16_t> fp16(shape, starts, ends, steps, axes);
+        EXPECT_TRUE(fp16.run_test(
+            {fp16.input, fp16.starts_, fp16.ends_, fp16.axes_, fp16.steps_},
+            {fp16.output}));
+    }
+}
+
+// Negative: an outer axis that is NOT selected in full must fall back to the
+// general gather (a row-run assumption there would copy between the wrong
+// rows). [4,6,16] slicing axis 1 to [6:9] breaks the "full outer axis" rule.
+TEST(SliceTest, SlicePartialOuterAxisStillCorrect) {
+    vkop::tests::ScopedBufferBackend buffer;
+    std::vector<int> shape{4, 6, 16};
+    std::vector<int64_t> starts{1}, ends{4}, axes{1}, steps{1};
+    SliceTest<float> fp32(shape, starts, ends, steps, axes);
+    EXPECT_TRUE(fp32.run_test(
+        {fp32.input, fp32.starts_, fp32.ends_, fp32.axes_, fp32.steps_},
+        {fp32.output}));
+    SliceTest<uint16_t> fp16(shape, starts, ends, steps, axes);
+    EXPECT_TRUE(fp16.run_test(
+        {fp16.input, fp16.starts_, fp16.ends_, fp16.axes_, fp16.steps_},
+        {fp16.output}));
+}
+
 // A view whose input is itself a view (a contiguous Slice of a Split block, say)
 // must bind at the offset within the ROOT allocation, because getBuffer()
 // recurses to the root VkBuffer while range_offset_ is only parent-relative.
