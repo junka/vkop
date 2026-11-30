@@ -19,6 +19,8 @@
 //   STOP <id>                          → （无独立响应；本轮以 DONE 收尾）
 //     生成期间唯一可发的行：客户端已从流里解析出可用的 tool call，
 //     不必再为剩下的 max_new 付 GPU 时间。decode 每步之间轮询一次。
+//     只认本轮 id（或不带 id）的 STOP；轮次已结束后才到的 STOP 静默丢弃，
+//     不回 ERROR —— 否则那条 ERROR 会被客户端当成下一个请求的回复。
 //   RESET                              → OK
 //   BYE                                → BYE
 //
@@ -186,20 +188,23 @@ class LineReader {
         }
     }
 
-    // True once a STOP line has arrived, without blocking. Any other line is
-    // left buffered for getline(): the main loop still has to see it. Called
-    // between decode steps, where a blocking read would stall the round until
-    // the client sent something it has no reason to send.
-    bool poll_stop() {
+    // True once a STOP for request `id` (or a bare STOP) has arrived, without
+    // blocking. A STOP naming another request is stale -- the client sent it
+    // as that round was already finishing -- and is dropped. Any other line
+    // is left buffered for getline(): the main loop still has to see it.
+    // Called between decode steps, where a blocking read would stall the
+    // round until the client sent something it has no reason to send.
+    bool poll_stop(const std::string &id) {
         for (;;) {
             const std::size_t nl = buf_.find('\n', pos_);
             if (nl != std::string::npos) {
                 std::string line(buf_, pos_, nl - pos_);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line != "STOP" && line.compare(0, 5, "STOP ") != 0)
-                    return false;
+                if (!is_stop_line(line)) return false;
                 pos_ = nl + 1;
-                return true;
+                if (line == "STOP" || line.compare(5, std::string::npos, id) == 0)
+                    return true;
+                continue;   // a stale STOP for an earlier request
             }
             if (pos_ > 0) {
                 buf_.erase(0, pos_);
@@ -211,6 +216,10 @@ class LineReader {
             if (n <= 0) return false;
             buf_.append(tmp, static_cast<std::size_t>(n));
         }
+    }
+
+    static bool is_stop_line(const std::string &line) {
+        return line == "STOP" || line.compare(0, 5, "STOP ") == 0;
     }
 
   private:
@@ -356,12 +365,21 @@ class InferenceServer {
     // the stop token. Appending the terminator's ids therefore reproduces the
     // template's rendering of this turn exactly (both sides are special-token
     // boundaries, so no BPE merge can cross the seam).
-    void record_turn(const std::string &assistant_text) {
+    //
+    // covered_ids() ends one token short of the reply: the round's last
+    // token was never fed back. When that token is a stop token the
+    // terminator below stands in for it; when the round ended on the length
+    // cap or a client STOP it is ordinary reply text the client saw and will
+    // echo back, so it goes into the id stream here.
+    void record_turn(const std::string &assistant_text,
+                     const std::vector<uint32_t> &out_ids) {
         if (last_render_turns_.empty()) return;
         prev_turns_ = last_render_turns_;
         prev_turns_.push_back(
             {"assistant", {{/*type=*/"text", assistant_text}}});
         prev_prefix_ids_ = eng_.covered_ids();
+        if (!out_ids.empty() && !eng_.is_stop(out_ids.back()))
+            prev_prefix_ids_.push_back(out_ids.back());
         const std::vector<uint32_t> tail = tok().encode(tok().turn_tail_literal());
         prev_prefix_ids_.insert(prev_prefix_ids_.end(), tail.begin(),
                                 tail.end());
@@ -645,6 +663,11 @@ int main(int argc, char **argv) {
             break;
         }
         if (cmd == "HELLO") { emit(rpc_out, ready); continue; }
+        // STOP has no response of its own. One read here arrived after its
+        // round had already ended (the client's stop() raced the DONE):
+        // answering it with an ERROR would be read as the reply to the
+        // client's NEXT request and fail that one instead.
+        if (cmd == "STOP") continue;
         if (cmd == "RESET") {
             try { srv->reset(); emit(rpc_out, "OK"); }
             catch (const std::exception &e) {
@@ -742,7 +765,7 @@ int main(int argc, char **argv) {
             if (req_top_p >= 0.0f) sp.top_p = req_top_p;
             const std::string reason =
                 srv->generate(ids, max_new, out_ids, cb, sp,
-                              [&in]() { return in.poll_stop(); });
+                              [&in, &id]() { return in.poll_stop(id); });
             const std::string tail = srv->tok().emit_delta_flush(st);
             if (!tail.empty()) {
                 streamed += tail;
@@ -750,7 +773,7 @@ int main(int argc, char **argv) {
             }
             // Only a completed round leaves a spliceable state: the client
             // will echo this text back as the assistant turn.
-            srv->record_turn(streamed);
+            srv->record_turn(streamed, out_ids);
             emit(rpc_out, "DONE " + id + " " + reason + " " +
                               std::to_string(out_ids.size()));
             // The expensive stable prefix is now in the KV buffer, so this is
