@@ -708,8 +708,11 @@ class DAGBasedModel:
         unified_names = {m["_name"] for m in self.unified_meta}
 
         external = False
+        # Bound before the try: the deferred-weight error below reports both,
+        # and a failure inside the try must not turn it into a NameError.
+        total_blob = 0
+        threshold_mb = 800
         try:
-            total_blob = 0
             for _name, arr in self.initializers.items():
                 if _name in unified_names:
                     continue
@@ -733,13 +736,18 @@ class DAGBasedModel:
             # smaller value forces external mode on models that would
             # otherwise inline (useful for testing the trailer path without
             # a multi-GB file). onnx2vkop --external-blob-mb writes this env.
-            threshold_mb = 800
             _e = os.environ.get("VKOP_EXTERNAL_BLOB_MB")
             if _e and _e.isdigit():
                 threshold_mb = int(_e)
             if total_blob > (threshold_mb << 20):
                 external = True
-        except Exception:
+        except Exception as e:
+            # Sizing reads only dtype/dims; a failure means an initializer the
+            # size tables do not know. Fall back to the inline layout, but say
+            # so: a multi-GB model written inline can exceed the FlatBuffer
+            # limit, and the cause would otherwise be invisible.
+            print(f"[save] warning: blob size estimate failed "
+                  f"({type(e).__name__}: {e}); using the inline layout")
             external = False
         # A stacked expert pool (weight_stream.stack_sources) cannot be read
         # into memory at all -- no single file holds it -- so even a small

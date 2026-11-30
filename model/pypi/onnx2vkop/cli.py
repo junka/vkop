@@ -123,26 +123,6 @@ def report_missing_keys(missing, master_path):
     )
 
 
-def emit_shader_archive(dag_model, master_path, out_path, backend="auto"):
-    """Write a per-model vkop_shaders.bin subset at out_path.
-
-    Not part of conversion: a model always carries its own copy (see
-    embed_shader_archive). Kept for tooling that wants to inspect or diff the
-    subset the converter would pick, e.g. a size report.
-    """
-    subset, missing, master_count = build_shader_subset(
-        dag_model, master_path, backend)
-    report_missing_keys(missing, master_path)
-    filter_shaders.write_subset(subset, out_path)
-    out_size = Path(out_path).stat().st_size
-    master_size = Path(master_path).stat().st_size
-    print(
-        f"[shaders] wrote {out_path}: {len(subset)} of {master_count} "
-        f"shaders, {out_size:,} / {master_size:,} bytes "
-        f"({100.0 * out_size / max(1, master_size):.1f}%)"
-    )
-
-
 def resolve_master_archive(explicit=None):
     """Find the full vkop_shaders.bin to filter the per-model subset from.
 

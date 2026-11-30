@@ -748,9 +748,11 @@ class ModelConverter:
             try:
                 onnx.checker.check_model(model, full_check=True)
                 print("ONNX model passed full validation.")
-            except Exception:
-                print("ONNX model full validation skipped (model too large for "
-                      "full_check).")
+            except Exception as e:
+                # Not a size problem (that case is gated above): say what the
+                # checker objected to, so a malformed graph is diagnosable.
+                print(f"ONNX model full validation failed "
+                      f"({type(e).__name__}: {e}); continuing.")
 
         if not self.optimizer.is_topologically_sortable(graph):
             print("Graph is not topologically sorted. Please sort it before proceeding.")

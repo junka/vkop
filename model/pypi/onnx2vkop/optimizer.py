@@ -467,8 +467,13 @@ class ConstantFolder:
                 # 不开 data_prop 的话 Reshape/Concat 等读不到值，形状推断
                 # 会把刚折出来的具体形状又丢回 unknown。
                 model = shape_inference.infer_shapes(model, data_prop=True)
-            except Exception:
-                pass
+            except Exception as e:
+                # Not fatal (the folded graph is still valid), but the
+                # dead-code cleanup did not run, so leftover chains cost ops.
+                # An initializer type onnxoptimizer has no case for (fp8 /
+                # int4 / fp4: "no supported data type: N") is the usual cause.
+                print(f"[ConstantFolder] warning: post-fold cleanup skipped "
+                      f"({type(e).__name__}: {e}); dead nodes may remain")
 
         if verbose:
             print(f"[ConstantFolder] folded {total_folded} nodes "
@@ -622,14 +627,6 @@ def _reattach_initializers(model, demoted, added_inputs, raw_map):
         keep = [inp for inp in graph.input if inp.name not in added_inputs]
         del graph.input[:]
         graph.input.extend(keep)
-
-
-def _find_initializer(graph, name):
-    """The graph's initializer called `name`, or None."""
-    for init in graph.initializer:
-        if init.name == name:
-            return init
-    return None
 
 
 def _demote_external_initializers(model):
@@ -974,23 +971,45 @@ class ONNXOptimizer:
                                 for init in optimized_model.graph.initializer
                                 if init.HasField("raw_data"))
         if _onnxsim_simplify is not None and _total_init_bytes < (1 << 30):
-            # onnxsim 同样会在内部序列化整个 model（>2GB 直接崩），先剥离权重
-            # 字节（形状信息足够它做折叠），跑完再按名字还原。
-            stripped = {init.name: init.raw_data for init in optimized_model.graph.initializer}
-            for init in optimized_model.graph.initializer:
-                if init.raw_data:
-                    init.raw_data = b""
+            # onnxsim 同样会在内部序列化整个 model（>2GB 直接崩），所以权重不进它
+            # 的视图。
+            #
+            # The weights are DEMOTED to graph inputs for the run, not blanked
+            # in place. A blanked initializer is still a constant to onnxsim:
+            # its fuse passes (BN->Conv, Add->bias, ...) and the duplicate-
+            # initializer pass read the empty payload as the tensor's value,
+            # and a node they rewrite gets a NEW initializer computed from
+            # nothing, which the name-keyed restore below can never repair.
+            # As an input the tensor has a dtype and a shape and no value, so
+            # onnxsim can neither fold nor fuse it -- the same reason the
+            # onnxoptimizer passes get a value-free view
+            # (_demote_large_initializers). The view is a copy, so a failed
+            # run leaves optimized_model exactly as it was.
+            weighted = {init.name for init in optimized_model.graph.initializer
+                        if init.HasField("raw_data")
+                        and _init_byte_len(init) > 0}
+            view = onnx.ModelProto()
+            view.CopyFrom(optimized_model)
+            sim_demoted, sim_added = _demote_large_initializers(
+                view, pinned=weighted, by_size=False)
             try:
                 simplified, check = _onnxsim_simplify(
-                    optimized_model, overwrite_input_shapes=input_shapes)
+                    view, overwrite_input_shapes=input_shapes)
                 if check:
+                    _reattach_initializers(
+                        simplified, sim_demoted, sim_added,
+                        {init.name: init
+                         for init in optimized_model.graph.initializer
+                         if init.name in weighted})
                     optimized_model = simplified
                     print("[optimize] onnxsim enhancement OK")
-            except Exception:
-                pass  # ConstantFolder 已是主路径，onnxsim 失败不影响
-            for init in optimized_model.graph.initializer:
-                if init.name in stripped and stripped[init.name]:
-                    init.raw_data = stripped[init.name]
+                else:
+                    print("[optimize] onnxsim check failed; result discarded")
+            except Exception as e:
+                # ConstantFolder 已是主路径，onnxsim 失败不影响 -- but say why.
+                print(f"[optimize] onnxsim skipped "
+                      f"({type(e).__name__}: {e})")
+            del view
         elif _onnxsim_simplify is not None:
             print(f"[optimize] onnxsim skipped (large model, "
                   f"{_total_init_bytes >> 20} MB initializers)")
