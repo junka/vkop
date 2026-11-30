@@ -838,9 +838,14 @@ inline int sample_last_token(const std::shared_ptr<Runtime> &rt,
     if (auto l = rt->GetOutput("logits")) lk = l->elem_kind();
     sampler.set_logits_kind(lk);
     auto idx_out = topk_k > 0 ? rt->GetOutput("post_TopK1") : nullptr;
+    // Called right after Run() returned (the round is complete), so the ids
+    // can be read through the mapping once the buffer is host-visible: the
+    // first round allocates it that way (set_host_readable), later rounds
+    // skip the staging copy, its submit and the multi-queue drain.
     if (idx_out && !logit_top && greedy) {
         auto ti = as_tensor<int>(idx_out);
-        ti->copyToCPU(cp);
+        ti->set_host_readable();
+        ti->copyToCPUCompleted(cp);
         // (rows, k) sorted descending: the last row's first entry. With k == 1
         // that is the last element, as before.
         const auto shape = ti->getShape();
@@ -872,8 +877,10 @@ inline int sample_last_token(const std::shared_ptr<Runtime> &rt,
     if (idx_out && topk_k > 1 && !logit_top) {
         auto vt = as_tensor<uint16_t>(rt->GetOutput("post_TopK0"));
         auto ti = as_tensor<int>(idx_out);
-        vt->copyToCPU(cp);
-        ti->copyToCPU(cp);
+        vt->set_host_readable();
+        ti->set_host_readable();
+        vt->copyToCPUCompleted(cp);
+        ti->copyToCPUCompleted(cp);
         const auto shape = ti->getShape();
         const int k = shape.empty() ? 1 : shape.back();
         const size_t off = static_cast<size_t>(ti->num_elements() - k);

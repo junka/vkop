@@ -91,7 +91,7 @@ class alignas(128) ITensor {
         : read_only_leaf_(false), transpose_(false), pack_(false),
           converted_(false), prealloc_keep_(false),
           activation_storage_retired_(false), host_authoritative_(false),
-          host_copy_valid_(false) {}
+          host_copy_valid_(false), host_readable_(false) {}
     virtual ~ITensor() = default;
 
     virtual const std::type_info &dtype() const = 0;
@@ -148,6 +148,14 @@ class alignas(128) ITensor {
     // loader sets both (see Runtime::LoadModel), and read-only-ness also has
     // to survive a view: a byte-preserving alias of a leaf is still a leaf.
     bool is_read_only_leaf() const { return read_only_leaf_; }
+
+    // A tensor the host reads back every round (the LLM driver's TopK ids):
+    // on a unified-memory device its buffer is allocated HOST_VISIBLE |
+    // HOST_COHERENT, so copyToCPUCompleted() reads it through the mapping
+    // instead of a staging copy + submit + wait. Takes effect the next time
+    // the buffer is (re)allocated, i.e. the next Run() that writes it.
+    void set_host_readable() { host_readable_ = true; }
+    bool host_readable() const { return host_readable_; }
     void set_read_only_leaf() { read_only_leaf_ = true; }
 
     // UMA in-place weight upload. While an InitializerUploadScope is alive on
@@ -604,6 +612,8 @@ class alignas(128) ITensor {
     // not a host-chain member, so path selection must ignore this flag. See
     // setter doc.
     bool host_copy_valid_ : 1;
+    // See set_host_readable().
+    bool host_readable_ : 1;
 
     // ---- cold: allocated on first use -----------------------------------
     struct ColdState {
@@ -959,7 +969,7 @@ template <typename T> class Tensor : public ITensor {
         const std::shared_ptr<VulkanCommandBuffer> &cmd = nullptr) {
         make_vkbuff(vd, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         if (cmd) {
             buff->readBarrier(cmd->get());
         }
@@ -995,7 +1005,7 @@ template <typename T> class Tensor : public ITensor {
                              shape_to_string(dims_, n_dims_).c_str(), size_);
             }
         }
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         if (cmd && buff) {
             buff->readBarrier(cmd->get());
         }
@@ -1047,7 +1057,7 @@ template <typename T> class Tensor : public ITensor {
                          shape_to_string(dims_, n_dims_).c_str(), size_,
                          static_cast<unsigned long long>(byte_offset));
         }
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         if (cmd && buff) {
             buff->readBarrier(cmd->get());
         }
@@ -1058,15 +1068,15 @@ template <typename T> class Tensor : public ITensor {
     // are no-ops for a tensor with no GPU buffer, and for an image-backed one
     // (VulkanBuffer is the only resource that can be aliased out).
     bool gpu_buffer_view_shared() const override {
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         return buff && buff->view_aliased();
     }
     int gpu_buffer_view_writer() const override {
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         return buff ? (int)buff->view_writer() : -1;
     }
     void set_gpu_buffer_view_writer(int node_idx) override {
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         if (buff) {
             buff->set_view_writer((int32_t)node_idx);
         }
@@ -1100,7 +1110,7 @@ template <typename T> class Tensor : public ITensor {
             }
             return;
         }
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         if (!buff) {
             return;
         }
@@ -1144,7 +1154,7 @@ template <typename T> class Tensor : public ITensor {
         // short import while the shader writes to the logical size would run
         // past the end of the imported memory.
         auto buff =
-            vkobj_ ? std::dynamic_pointer_cast<VulkanBuffer>(vkobj_) : nullptr;
+            vkobj_ ? as_vk_buffer(vkobj_) : nullptr;
         if (buff && buff->is_host_imported()) {
             // Same alignment make_vkbuff applies: kernels address the buffer in
             // whole uint words, so the capacity test must allow for the padded
@@ -1185,7 +1195,7 @@ template <typename T> class Tensor : public ITensor {
         if (aligned == 0)
             aligned = 16;
         if (vkobj_) {
-            auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            auto buff = as_vk_buffer(vkobj_);
             if (buff && buff->getSize() >= aligned) {
                 return;
             }
@@ -1297,7 +1307,7 @@ template <typename T> class Tensor : public ITensor {
         // buffer that had bound it. The host pointer and the mapping are still
         // valid, so only the caller's memsets need to run again.
         if (auto cur = vkobj_
-                           ? std::dynamic_pointer_cast<VulkanBuffer>(vkobj_)
+                           ? as_vk_buffer(vkobj_)
                            : nullptr) {
             if (cur->is_host_imported() && cur->getSize() >= bytes) {
                 prealloc_keep_ = true;
@@ -1338,7 +1348,7 @@ template <typename T> class Tensor : public ITensor {
             STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             p, host_bytes);
-        return std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        return as_vk_buffer(vkobj_);
     }
 
     // The aligned host block backing a host-imported tensor (null until
@@ -1353,24 +1363,24 @@ template <typename T> class Tensor : public ITensor {
     // True when this tensor's current storage is a host-imported buffer and
     // the CPU should write host_import_ptr() instead of calling copyToGPU().
     bool is_host_imported() const {
-        auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto buff = as_vk_buffer(vkobj_);
         return buff && buff->is_host_imported();
     }
     // True when the current storage is any VulkanBuffer (device-local or
     // host-imported): the plain copyToGPU() upload is the right path. False
     // (image-backed or no GPU storage yet) means copyToGPUImage() territory.
     bool is_buffer_backed() const {
-        return std::dynamic_pointer_cast<VulkanBuffer>(vkobj_) != nullptr;
+        return as_vk_buffer(vkobj_) != nullptr;
     }
 
     std::shared_ptr<VulkanBuffer>
     as_uniform_buffer(std::shared_ptr<VulkanDevice> &vd) {
         if (vkobj_) {
-            auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            auto buff = as_vk_buffer(vkobj_);
             return buff;
         }
         make_vkbuff(vd, UNIFORM | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        auto vkbuffer = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+        auto vkbuffer = as_vk_buffer(vkobj_);
         return vkbuffer;
     }
 
@@ -1671,6 +1681,53 @@ template <typename T> class Tensor : public ITensor {
         }
     }
 
+    // copyToCPU for a caller that knows every GPU write to this tensor has
+    // completed (e.g. right after Runtime::Run returned, which waits for the
+    // round). A host-visible, unpadded buffer is read through its mapping:
+    // no command buffer, no staging, no submit and no wait -- the copy path
+    // also drains every queue first on a multi-queue device. Anything else
+    // takes copyToCPU.
+    void copyToCPUCompleted(const std::shared_ptr<VulkanCommandPool> &cmdpool) {
+        VulkanBuffer *buff =
+            (vkobj_ && vkobj_->getResourceType() == ResourceType::VK_BUFFER)
+                ? static_cast<VulkanBuffer *>(vkobj_.get())
+                : nullptr;
+        // Per-row GPU padding (TopK pads k to even for packed fp16 writes):
+        // rows of (cols + pad) elements on the device, compacted on the host
+        // exactly as copyBufferToCPU does.
+        const int row_pad = get_gpu_row_pad();
+        const size_t rows = row_pad > 0 ? static_cast<size_t>(dims_[0]) : 1;
+        const size_t cols = row_pad > 0 ? static_cast<size_t>(dims_[1]) : 0;
+        const size_t dev_bytes =
+            row_pad > 0 ? rows * (cols + static_cast<size_t>(row_pad)) * sizeof(T)
+                        : size_;
+        if (!buff || !buff->is_host_visible() || host_authoritative_ ||
+            host_copy_valid_ || size_ == 0 || buff->getSize() < dev_bytes ||
+            (row_pad > 0 && (n_dims_ != 2 || rows * cols * sizeof(T) != size_))) {
+            copyToCPU(cmdpool);
+            return;
+        }
+        const char *base = static_cast<const char *>(buff->getMappedMemory());
+        if (!base) {
+            copyToCPU(cmdpool);
+            return;
+        }
+        reserveOnCPU();
+        // The mapping starts at the root allocation; a sub-range view's bytes
+        // start abs_offset() into it. HOST_COHERENT: no invalidate needed.
+        const char *src = base + buff->abs_offset();
+        char *dst = reinterpret_cast<char *>(data_->data());
+        if (row_pad == 0) {
+            std::memcpy(dst, src, size_);
+        } else {
+            const size_t src_stride = (cols + static_cast<size_t>(row_pad)) * sizeof(T);
+            const size_t dst_stride = cols * sizeof(T);
+            for (size_t r = 0; r < rows; ++r)
+                std::memcpy(dst + r * dst_stride, src + r * src_stride, dst_stride);
+        }
+        toCPU();
+    }
+
     void fillToCPU(const std::vector<T> &data) {
         reserveOnCPU();
         // size_ may be 0 (empty slice/shape result) and data.data() is then
@@ -1882,7 +1939,7 @@ template <typename T> class Tensor : public ITensor {
         // at the write site instead, where Runtime::Run knows which node is
         // about to write (see the view-writer check there).
         if (vkobj_) {
-            auto buff = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            auto buff = as_vk_buffer(vkobj_);
             // A borrowed sub-range view is kept only while its window still
             // COVERS this round's payload. "Must NEVER be reallocated" held
             // only while the same op re-took the same view every round (the
@@ -1903,7 +1960,12 @@ template <typename T> class Tensor : public ITensor {
                 vkobj_.reset();
                 drop_view_range();
             }
-            if (buff) {
+            // A host-readable tensor still on a device-only buffer is
+            // reallocated mapped (see set_host_readable).
+            const bool want_mapped = buff && host_readable_ &&
+                                     vd->is_unified_memory() &&
+                                     !buff->is_host_visible();
+            if (buff && !want_mapped) {
                 if (prealloc_keep_ ? (buff->getSize() >= aligned)
                                    : (buff->getSize() == aligned)) {
                     return;
@@ -1913,7 +1975,8 @@ template <typename T> class Tensor : public ITensor {
             drop_view_range();
         }
         VkMemoryPropertyFlags props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (upload_in_place_eligible(vd)) {
+        if (upload_in_place_eligible(vd) ||
+            (host_readable_ && vd->is_unified_memory())) {
             props |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
@@ -1922,7 +1985,7 @@ template <typename T> class Tensor : public ITensor {
         // a weight pager evicting a band expects the bytes to go away.
         auto *pool = ActivationBufferPool::active();
         if (pool && !read_only_leaf_ && !prealloc_keep_ &&
-            !host_authoritative_ &&
+            !host_authoritative_ && !host_readable_ &&
             (std::is_same<T, float>::value ||
              std::is_same<T, uint16_t>::value)) {
             vkobj_ = pool->acquire(vd, aligned, flags, props,
@@ -2012,7 +2075,7 @@ template <typename T> class Tensor : public ITensor {
         std::shared_ptr<VulkanBuffer> buffer;
         size_t offset = 0;
         if (vkobj_->getResourceType() == ResourceType::VK_BUFFER) {
-            buffer = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            buffer = as_vk_buffer(vkobj_);
         } else {
             auto view = std::dynamic_pointer_cast<VulkanBufferView>(vkobj_);
             buffer = view->getBuffer();
@@ -2137,7 +2200,7 @@ template <typename T> class Tensor : public ITensor {
         std::shared_ptr<VulkanBuffer> buffer;
         size_t base_offset = 0;
         if (vkobj_->getResourceType() == ResourceType::VK_BUFFER) {
-            buffer = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            buffer = as_vk_buffer(vkobj_);
         } else {
             auto view = std::dynamic_pointer_cast<VulkanBufferView>(vkobj_);
             buffer = view->getBuffer();
@@ -2209,7 +2272,7 @@ template <typename T> class Tensor : public ITensor {
         std::shared_ptr<VulkanBuffer> buffer;
         size_t offset = 0;
         if (vkobj_->getResourceType() == ResourceType::VK_BUFFER) {
-            buffer = std::dynamic_pointer_cast<VulkanBuffer>(vkobj_);
+            buffer = as_vk_buffer(vkobj_);
         } else {
             auto view = std::dynamic_pointer_cast<VulkanBufferView>(vkobj_);
             buffer = view->getBuffer();

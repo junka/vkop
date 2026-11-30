@@ -330,5 +330,15 @@ class VulkanBuffer : public VulkanResource {
                                            VkDeviceSize size) const;
 #endif
 };
+
+// dynamic_pointer_cast<VulkanBuffer> without the RTTI walk: VulkanBuffer has
+// no subclasses, so the resource-type tag identifies it exactly.
+template <typename R>
+inline std::shared_ptr<VulkanBuffer>
+as_vk_buffer(const std::shared_ptr<R> &r) {
+    if (r && r->getResourceType() == ResourceType::VK_BUFFER)
+        return std::static_pointer_cast<VulkanBuffer>(r);
+    return nullptr;
+}
 } // namespace vkop
 #endif // SRC_VULKANBUFFER_HPP_

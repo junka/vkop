@@ -291,7 +291,7 @@ bool Operator::fill_bda_table() {
         if (i >= objs_.size() || !objs_[i]) {
             return false;
         }
-        auto buf = std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        auto buf = as_vk_buffer(objs_[i]);
         if (!buf || !buf->hasDeviceAddress()) {
             return false;
         }
@@ -388,7 +388,7 @@ bool Operator::fill_bda_table_module(
         if (i >= bufs.size() || !bufs[i]) {
             return false;
         }
-        auto buf = std::dynamic_pointer_cast<VulkanBuffer>(bufs[i]);
+        auto buf = as_vk_buffer(bufs[i]);
         if (!buf || !buf->hasDeviceAddress()) {
             return false;
         }

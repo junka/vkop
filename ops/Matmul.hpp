@@ -2745,7 +2745,7 @@ class MatMulBuffer : public BufferFactory {
                     if (!r) return nullptr;
                     if (auto v = std::dynamic_pointer_cast<VulkanBufferView>(r))
                         return v->getBuffer();
-                    return std::dynamic_pointer_cast<VulkanBuffer>(r);
+                    return as_vk_buffer(r);
                 };
                 auto a_root = as_root(objs_[1]);
                 auto o_root = as_root(objs_[0]);
@@ -4229,7 +4229,7 @@ class MatMulBuffer : public BufferFactory {
                     using T = decltype(dummy);
                     bind_ssbo<T>(inputs[i], /*is_output=*/false);
                 });
-                return std::dynamic_pointer_cast<VulkanBuffer>(objs_.back());
+                return as_vk_buffer(objs_.back());
             };
             g.s = bind(scale_index);
             if (col_bias_) {
@@ -4245,9 +4245,9 @@ class MatMulBuffer : public BufferFactory {
             g.fmt = fmt;
             g.group = group_size;
         }
-        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
-        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
+        g.c = as_vk_buffer(objs_[0]);
+        g.a = as_vk_buffer(objs_[1]);
+        g.b = as_vk_buffer(objs_[2]);
         if (!g.a || !g.b || !g.c) return false;
         VulkanDevice *dev = m_dev_.get();
         VulkanCommandBuffer::foreign_queue_hook(
@@ -4526,14 +4526,19 @@ class MatMulBuffer : public BufferFactory {
 
     bool try_lowbit_coop(int bits, int rows, int n, int k, int group, int act,
                          bool swiglu) {
-        const bool env_on = lowbit_env("VKOP_LOWBIT_COOP", 1) != 0;
-        const int min_rows = lowbit_env("VKOP_LOWBIT_COOP_MIN_ROWS", 12);
-        const int env_s = lowbit_env("VKOP_LOWBIT_COOP_KSPLIT", 0);
-        const bool env_m32 = lowbit_env("VKOP_LOWBIT_COOP_M32", 1) != 0;
-        if (!env_on || rows < min_rows || (act != 1 && act != 2) ||
-            k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
+        // Shape gates first, then the row floor, then the tuning knobs: a
+        // decode GEMV (rows below the floor) reads two env vars, not four.
+        if ((act != 1 && act != 2) || k % 32 != 0 || n % 8 != 0 ||
+            group % 32 != 0) {
             return false;
         }
+        const bool env_on = lowbit_env("VKOP_LOWBIT_COOP", 1) != 0;
+        const int min_rows = lowbit_env("VKOP_LOWBIT_COOP_MIN_ROWS", 12);
+        if (!env_on || rows < min_rows) {
+            return false;
+        }
+        const int env_s = lowbit_env("VKOP_LOWBIT_COOP_KSPLIT", 0);
+        const bool env_m32 = lowbit_env("VKOP_LOWBIT_COOP_M32", 1) != 0;
         const int flavor = lowbit_coop_flavor();
         if (flavor == 0) return false;
         const int bf = act == 2 ? 1 : 0;
@@ -4726,16 +4731,19 @@ class MatMulBuffer : public BufferFactory {
     // pins the split (1 = never).
     bool try_lowbit_tiled(int bits, int rows, int n, int k, int group, int act,
                           bool swiglu) {
+        if (act < 0 || act > 2 || k % 32 != 0 || n % 8 != 0 ||
+            group % 32 != 0) {
+            return false;
+        }
         const bool env_on = lowbit_env("VKOP_LOWBIT_TILED", 1) != 0;
         const int env_min_rows = lowbit_env("VKOP_LOWBIT_TILED_MIN_ROWS", 0);
+        const int min_rows = env_min_rows > 0 ? env_min_rows : 20;
+        if (!env_on || rows < min_rows) {
+            return false;
+        }
         const int env_cfg = lowbit_env("VKOP_LOWBIT_TILED_CFG", 0);
         const int env_s = lowbit_env("VKOP_LOWBIT_TILED_KSPLIT", 0);
         const int target = std::max(1, lowbit_env("VKOP_LOWBIT_TILED_WG", 640));
-        const int min_rows = env_min_rows > 0 ? env_min_rows : 20;
-        if (!env_on || rows < min_rows || act < 0 || act > 2 ||
-            k % 32 != 0 || n % 8 != 0 || group % 32 != 0) {
-            return false;
-        }
         int cfg = rows > 32 ? 0 : 1;  // 0: 64x64, 1: m32s
         if (env_cfg == 64) cfg = 0;
         if (env_cfg == 32) cfg = 1;
@@ -4846,10 +4854,10 @@ class MatMulBuffer : public BufferFactory {
         g.kq = bits;
         g.swiglu = swiglu_;
         g.half = half16;
-        g.c = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
-        g.a = std::dynamic_pointer_cast<VulkanBuffer>(objs_[1]);
-        g.b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[2]);
-        g.s = std::dynamic_pointer_cast<VulkanBuffer>(objs_[3]);
+        g.c = as_vk_buffer(objs_[0]);
+        g.a = as_vk_buffer(objs_[1]);
+        g.b = as_vk_buffer(objs_[2]);
+        g.s = as_vk_buffer(objs_[3]);
         if (!g.a || !g.b || !g.c || !g.s) return false;
         if (col_bias_) {
             g.bias = core::as_tensor<float>(inputs[2])->as_storage_buffer(
@@ -5348,7 +5356,7 @@ class MatMulBuffer : public BufferFactory {
         if (i >= objs_.size() || !objs_[i]) {
             return 0;
         }
-        auto b = std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        auto b = as_vk_buffer(objs_[i]);
         if (!b || !b->hasDeviceAddress()) {
             return 0;
         }

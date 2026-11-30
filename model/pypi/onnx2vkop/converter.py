@@ -848,6 +848,21 @@ class ModelConverter:
             graph_input_shape[inp.name] = dims
         initializer_names = {init.name for init in graph.initializer}
 
+        # Name -> proto lookups, built once (the node loop below used to scan
+        # value_info/input/output/initializer per node input and output:
+        # O(nodes x tensors)). setdefault keeps the FIRST match of each list,
+        # as the old break-on-first-hit scans did.
+        vi_any = {}  # value_info, then graph.input, then graph.output
+        for vi in list(graph.value_info) + list(graph.input) + list(graph.output):
+            vi_any.setdefault(vi.name, vi)
+        vi_out = {}  # value_info, then graph.output (node outputs)
+        for vi in list(graph.value_info) + list(graph.output):
+            vi_out.setdefault(vi.name, vi)
+        init_by_name = {}
+        for init in graph.initializer:
+            init_by_name.setdefault(init.name, init)
+        verbose = bool(os.environ.get("VKOP_CONVERT_VERBOSE"))
+
         # value_dynamic cache: tensor_name -> bool. Memoized recursion.
         value_dynamic_cache = {}
 
@@ -876,15 +891,14 @@ class ModelConverter:
                         iname = node.input[0]
                         # x's shape: look up value_info/graph_input
                         xdims = None
-                        for vi in list(graph.value_info) + list(graph.input) + list(graph.output):
-                            if vi.name == iname:
-                                tt = vi.type.tensor_type
-                                xdims = [
-                                    dim.dim_value if dim.HasField("dim_value") and not dim.dim_param
-                                    else -1
-                                    for dim in tt.shape.dim
-                                ]
-                                break
+                        vi = vi_any.get(iname)
+                        if vi is not None:
+                            tt = vi.type.tensor_type
+                            xdims = [
+                                dim.dim_value if dim.HasField("dim_value") and not dim.dim_param
+                                else -1
+                                for dim in tt.shape.dim
+                            ]
                         if xdims is None and iname in graph_input_shape:
                             xdims = graph_input_shape[iname]
                         if xdims is None and iname in initializer_names:
@@ -912,7 +926,8 @@ class ModelConverter:
             return result
 
         for node in graph.node:
-            print("Processing node:", node.name, "of type:", node.op_type)
+            if verbose:
+                print("Processing node:", node.name, "of type:", node.op_type)
             attributes = {}
             if node.op_type == "TopK" and len(node.input) >= 2:
                 # ONNX TopK carries k as a scalar int64 INPUT (node.input[1]),
@@ -928,10 +943,8 @@ class ModelConverter:
                 # conversion that refuses.
                 k_name = node.input[1]
                 k_arr = None
-                for init in graph.initializer:
-                    if init.name == k_name:
-                        k_arr = numpy_helper.to_array(init)
-                        break
+                if k_name in init_by_name:
+                    k_arr = numpy_helper.to_array(init_by_name[k_name])
                 if k_arr is None:
                     for n2 in graph.node:
                         if n2.op_type == "Constant" and n2.output and \
@@ -1002,18 +1015,9 @@ class ModelConverter:
 
             outputs_with_shape = []
             for output_name in node.output:
-                print("  Output:", output_name)
-                # Find the output tensor to get its shape
-                output_tensor = None
-                for value_info in graph.value_info:
-                    if value_info.name == output_name:
-                        output_tensor = value_info
-                        break
-                if output_tensor is None:
-                    for out in graph.output:
-                        if out.name == output_name:
-                            output_tensor = out
-                            break
+                if verbose:
+                    print("  Output:", output_name)
+                output_tensor = vi_out.get(output_name)
                 if output_tensor is None:
                     print(f"Warning: Output tensor {output_name} not found in graph.")
                     outputs_with_shape.append({"name": output_name, "shape": []})
@@ -1049,51 +1053,36 @@ class ModelConverter:
 
             inputs_with_shape = []
             for input_name in node.input:
-                print("  Input:", input_name)
-                # Find the input tensor to get its shape
-                input_tensor = None
-                for value_info in graph.value_info:
-                    if value_info.name == input_name:
-                        input_tensor = value_info
-                        break
+                if verbose:
+                    print("  Input:", input_name)
+                input_tensor = vi_any.get(input_name)
                 if input_tensor is None:
-                    for inp in graph.input:
-                        if inp.name == input_name:
-                            input_tensor = inp
-                            break
-                if input_tensor is None:
-                    for out in graph.output:
-                        if out.name == input_name:
-                            input_tensor = out
-                            break
-                if input_tensor is None:
-                    for initializer in graph.initializer:
-                        if initializer.name == input_name:
-                            data_type_map = {
-                                1: onnx.TensorProto.FLOAT,
-                                2: onnx.TensorProto.UINT8,
-                                3: onnx.TensorProto.INT8,
-                                4: onnx.TensorProto.UINT16,
-                                5: onnx.TensorProto.INT16,
-                                6: onnx.TensorProto.INT32,
-                                7: onnx.TensorProto.INT64,
-                                8: onnx.TensorProto.STRING,
-                                9: onnx.TensorProto.BOOL,
-                                10: onnx.TensorProto.FLOAT16,
-                                11: onnx.TensorProto.DOUBLE,
-                                12: onnx.TensorProto.UINT32,
-                                13: onnx.TensorProto.UINT64,
-                                14: onnx.TensorProto.COMPLEX64,
-                                15: onnx.TensorProto.COMPLEX128,
-                                16: onnx.TensorProto.BFLOAT16,
-                            }
-                            data_type = data_type_map.get(
-                                initializer.data_type, onnx.TensorProto.UNDEFINED
-                            )
-                            input_tensor = onnx.helper.make_tensor_value_info(
-                                initializer.name, data_type, initializer.dims
-                            )
-                            break
+                    initializer = init_by_name.get(input_name)
+                    if initializer is not None:
+                        data_type_map = {
+                            1: onnx.TensorProto.FLOAT,
+                            2: onnx.TensorProto.UINT8,
+                            3: onnx.TensorProto.INT8,
+                            4: onnx.TensorProto.UINT16,
+                            5: onnx.TensorProto.INT16,
+                            6: onnx.TensorProto.INT32,
+                            7: onnx.TensorProto.INT64,
+                            8: onnx.TensorProto.STRING,
+                            9: onnx.TensorProto.BOOL,
+                            10: onnx.TensorProto.FLOAT16,
+                            11: onnx.TensorProto.DOUBLE,
+                            12: onnx.TensorProto.UINT32,
+                            13: onnx.TensorProto.UINT64,
+                            14: onnx.TensorProto.COMPLEX64,
+                            15: onnx.TensorProto.COMPLEX128,
+                            16: onnx.TensorProto.BFLOAT16,
+                        }
+                        data_type = data_type_map.get(
+                            initializer.data_type, onnx.TensorProto.UNDEFINED
+                        )
+                        input_tensor = onnx.helper.make_tensor_value_info(
+                            initializer.name, data_type, initializer.dims
+                        )
 
                 if input_tensor is None:
                     print(f'Warning: Input tensor "{input_name}" not found in graph.')

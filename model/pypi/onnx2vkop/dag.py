@@ -878,11 +878,8 @@ class DAGBasedModel:
             # 布局与加载器行为见 save_to_binary 注释。
             blob_vec = 0
         else:
-            Model.StartInitializerBlobVector(builder, len(blob))
-            # FlatBuffers writes vectors back-to-front; emit bytes in reverse.
-            for b in reversed(blob):
-                builder.PrependByte(b)
-            blob_vec = builder.EndVector()
+            # One slice copy; same layout as StartVector(1, n, 1) + PrependByte.
+            blob_vec = builder.CreateByteVector(bytes(blob))
 
         # --- embedded SPIR-V archive (VKSP) ---
         # 单文件部署：C++ 的 Runtime::LoadModel 只从这里取 shader（默认构建
@@ -1063,10 +1060,7 @@ class DAGBasedModel:
                         builder.PrependUint32(int(d))
                     t_dims_off = builder.EndVector()
                     t_data = np.ascontiguousarray(numpy_helper.to_array(t_arr)).tobytes()
-                    TensorData.StartDataVector(builder, len(t_data))
-                    for b in reversed(t_data):
-                        builder.PrependByte(b)
-                    t_data_off = builder.EndVector()
+                    t_data_off = builder.CreateByteVector(t_data)
                     TensorData.Start(builder)
                     TensorData.AddDtype(builder, t_dtype)
                     TensorData.AddDims(builder, t_dims_off)

@@ -429,8 +429,8 @@ class BufferBinaryFactory : public BufferFactory {
         // dispatch sizing). The total is CPU-known when at least one input has
         // a trustworthy getShape() (the real-data side); the shape-meta side
         // broadcasts toward it.
-        if (std::getenv("VKOP_GPU_SHAPE") &&
-            (inputs[0]->has_shape_ssbo() || inputs[1]->has_shape_ssbo())) {
+        if ((inputs[0]->has_shape_ssbo() || inputs[1]->has_shape_ssbo()) &&
+            std::getenv("VKOP_GPU_SHAPE")) {
             execute_gpu_shape(inputs, outputs);
             return;
         }

@@ -254,23 +254,30 @@ bool check_bf16_activation(
     if (!has_bf16_activation(type, inputs, outputs)) {
         return false;
     }
+    // Messages are built only on the throw paths: this check runs on every
+    // onExecute of a bf16 op.
+    auto where_of = [&]() {
+        return op_name + " '" + (node_name.empty() ? op_name : node_name) +
+               "'";
+    };
     // Name the first bf16 tensor, so the message says which edge carried it.
-    std::string role;
-    for (size_t i = 0; i < inputs.size() && role.empty(); ++i) {
-        if (is_bf16(inputs[i]) && !bf16_weight_slot(type, i)) {
-            role = "input " + std::to_string(i);
+    auto role_of = [&]() {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (is_bf16(inputs[i]) && !bf16_weight_slot(type, i)) {
+                return "input " + std::to_string(i);
+            }
         }
-    }
-    for (size_t i = 0; i < outputs.size() && role.empty(); ++i) {
-        if (is_bf16(outputs[i])) {
-            role = "output " + std::to_string(i);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            if (is_bf16(outputs[i])) {
+                return "output " + std::to_string(i);
+            }
         }
-    }
-    const std::string where =
-        op_name + " '" + (node_name.empty() ? op_name : node_name) + "'";
+        return std::string();
+    };
     if (!bf16_activation_op(type)) {
         throw std::runtime_error(
-            "vkop: no bf16 activation kernel for " + where + " (" + role +
+            "vkop: no bf16 activation kernel for " + where_of() + " (" +
+            role_of() +
             " is bfloat16). bf16 activations run only on Add/Sub/Mul/Div/Pow/"
             "Min/Max/Mod, Split, LayerNorm, RMSNorm, Softmax, MatMul, "
             "Attention, the unary family (Sin/Cos/Sigmoid/Tanh/Erf/Sqrt/Relu/"
@@ -284,7 +291,7 @@ bool check_bf16_activation(
     }
     if (!buffer_backend) {
         throw std::runtime_error("vkop: no bf16 activation kernel for " +
-                                 where +
+                                 where_of() +
                                  " on the image backend (bf16 is buffer-only)");
     }
     auto mixed = [&](const std::shared_ptr<ITensor> &t, const char *side,
@@ -299,7 +306,7 @@ bool check_bf16_activation(
             return;
         }
         throw std::runtime_error(
-            "vkop: " + where + " mixes bfloat16 activations with a " +
+            "vkop: " + where_of() + " mixes bfloat16 activations with a " +
             elem_name(t->elem_kind()) + " " + side + " " + std::to_string(i) +
             ": its _bf16 module decodes that operand as bf16, so every float "
             "operand of a bf16 node outside the own-format slots (Cast, "
