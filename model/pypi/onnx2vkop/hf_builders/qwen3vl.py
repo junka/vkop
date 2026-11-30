@@ -28,7 +28,6 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from ..hf_import import GraphSpec, HFImportError
 from . import common
@@ -65,22 +64,12 @@ def scatter_add_visual(hidden, embed, mask):
 
 
 def mrope_matrix(inv_freq: torch.Tensor, section) -> torch.Tensor:
-    inv_freq = inv_freq.float().cpu()
     half = inv_freq.shape[0]
     if not (len(section) == 3 and 3 * section[1] <= half
             and 3 * section[2] <= half):
         raise HFImportError(f"unexpected mrope_section {section} for "
                             f"{half} frequencies")
-    s1, s2 = section[1], section[2]
-    sel = torch.zeros(half, dtype=torch.long)
-    for j in range(half):
-        if j % 3 == 1 and j < 3 * s1:
-            sel[j] = 1
-        elif j % 3 == 2 and j < 3 * s2:
-            sel[j] = 2
-    M = torch.zeros(3, half, dtype=torch.float32)
-    M[sel, torch.arange(half)] = inv_freq
-    return M
+    return common.interleaved_mrope_table(inv_freq, section[1], section[2])
 
 
 class StaticInterleavedMrope(nn.Module):
@@ -140,10 +129,9 @@ class Qwen3VLLM(nn.Module):
 
     def __init__(self, full_model):
         super().__init__()
-        from transformers.models.qwen3_vl.modeling_qwen3_vl import (
-            apply_rotary_pos_emb, repeat_kv)
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import \
+            apply_rotary_pos_emb
         self._apply_rope = apply_rotary_pos_emb
-        self._repeat_kv = repeat_kv
         lm = full_model.model.language_model
         tcfg = full_model.config.text_config
         vcfg = full_model.config.vision_config
@@ -175,13 +163,9 @@ class Qwen3VLLM(nn.Module):
         q, k = self._apply_rope(q, k, cos, sin)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
-        k_r = self._repeat_kv(k_new, self.num_kv_groups)
-        v_r = self._repeat_kv(v_new, self.num_kv_groups)
-        attn_w = torch.matmul(q, k_r.transpose(2, 3)) * self.scaling
-        attn_w = attn_w + attention_bias
-        attn_w = F.softmax(attn_w, dim=-1, dtype=torch.float32).to(q.dtype)
-        out = torch.matmul(attn_w, v_r)
-        out = out.transpose(1, 2).reshape(B, q_len, self.hidden)
+        out = common.attention_core(q, k_new, v_new, attention_bias,
+                                    self.scaling, self.num_kv_groups,
+                                    (B, q_len, self.hidden))
         hidden = residual + attn.o_proj(out)
         residual = hidden
         h = layer.post_attention_layernorm(hidden)

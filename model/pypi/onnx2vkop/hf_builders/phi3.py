@@ -25,23 +25,21 @@ differences from the Llama block, each op-for-op against HF modeling_phi3:
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
 
 from ..hf_import import GraphSpec, HFImportError
 from . import common
 
 
-class Phi3LM(nn.Module):
+class Phi3LM(common.KVDecoderLM):
     """Explicit KV tensors + additive attention bias, around HF's submodules
     (bypasses DynamicCache and create_sliding_window_causal_mask, whose
     torch.diff does not trace at opset 17)."""
 
     def __init__(self, model):
         super().__init__()
-        from transformers.models.phi3.modeling_phi3 import (
-            apply_rotary_pos_emb, repeat_kv)
+        from transformers.models.phi3.modeling_phi3 import \
+            apply_rotary_pos_emb
         self._apply_rope = apply_rotary_pos_emb
-        self._repeat_kv = repeat_kv
         cfg = model.config
         lm = model.model
         self.layers = lm.layers
@@ -75,15 +73,9 @@ class Phi3LM(nn.Module):
         q, k = self._apply_rope(q, k, cos, sin)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
-        k_r = self._repeat_kv(k_new, self.groups)
-        v_r = self._repeat_kv(v_new, self.groups)
-        w = torch.matmul(q, k_r.transpose(2, 3)) * self.scaling
-        w = w + attention_bias
-        w = torch.nn.functional.softmax(w, dim=-1,
-                                        dtype=torch.float32).to(q.dtype)
-        out = torch.matmul(w, v_r)
-        out = out.transpose(1, 2).reshape(B, q_len,
-                                          self.num_heads * self.head_dim)
+        out = common.attention_core(
+            q, k_new, v_new, attention_bias, self.scaling, self.groups,
+            (B, q_len, self.num_heads * self.head_dim))
         # resid_attn_dropout is the identity in eval
         hidden = residual + attn.o_proj(out)
         residual = hidden
@@ -94,17 +86,6 @@ class Phi3LM(nn.Module):
         up = up[..., self.inter:]
         hidden = residual + mlp.down_proj(up * mlp.activation_fn(gate))
         return hidden, torch.stack([k_new, v_new], dim=1)
-
-    def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
-        hidden = inputs_embeds
-        cos, sin = self.rope(position_ids, hidden.dtype)
-        presents = []
-        for i, layer in enumerate(self.layers):
-            hidden, pk = self.block(layer, hidden, cos, sin, attention_bias,
-                                    past_kvs[i])
-            presents.append(pk)
-        hidden = self.norm(hidden)
-        return (self.lm_head(hidden), *presents)
 
 
 def rope_info(cfg) -> dict:

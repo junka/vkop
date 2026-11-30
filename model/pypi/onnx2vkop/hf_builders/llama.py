@@ -9,8 +9,6 @@ this block; projection biases (Qwen2) ride along in nn.Linear.
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 from ..hf_import import GraphSpec, HFImportError
 from . import common
@@ -19,13 +17,7 @@ TESTED = {"llama", "mistral", "qwen2", "qwen3"}
 QKV = ("q_proj", "k_proj", "v_proj")
 
 
-def _rotate_half(x):
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2:]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-class DecoderLM(nn.Module):
+class DecoderLM(common.KVDecoderLM):
     def __init__(self, model, cfg):
         super().__init__()
         lm = model.model
@@ -62,24 +54,14 @@ class DecoderLM(nn.Module):
         v = v.reshape(B, q_len, nkv, hd).transpose(1, 2)
         c = cos.unsqueeze(1)
         s = sin.unsqueeze(1)
-        q = (q * c) + (_rotate_half(q) * s)
-        k = (k * c) + (_rotate_half(k) * s)
+        q = (q * c) + (common.rotate_half(q) * s)
+        k = (k * c) + (common.rotate_half(k) * s)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
-        groups = nh // nkv
-        if groups > 1:
-            b, n, slen, d = k_new.shape
-            k_r = k_new[:, :, None].expand(b, n, groups, slen, d).reshape(
-                b, n * groups, slen, d)
-            v_r = v_new[:, :, None].expand(b, n, groups, slen, d).reshape(
-                b, n * groups, slen, d)
-        else:
-            k_r, v_r = k_new, v_new
-        w = torch.matmul(q, k_r.transpose(2, 3)) * self.scaling
-        w = w + attention_bias
-        w = F.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
-        out = torch.matmul(w, v_r)
-        out = out.transpose(1, 2).reshape(B, q_len, nh * hd)
+        out = common.attention_core(q, k_new, v_new, attention_bias,
+                                    self.scaling, nh // nkv,
+                                    (B, q_len, nh * hd),
+                                    shared_kv_shape=True)
         hidden = residual + attn.o_proj(out)
         residual = hidden
         h = layer.post_attention_layernorm(hidden)
@@ -87,17 +69,6 @@ class DecoderLM(nn.Module):
         h = mlp.down_proj(mlp.act_fn(mlp.gate_proj(h)) * mlp.up_proj(h))
         hidden = residual + h
         return hidden, torch.stack([k_new, v_new], dim=1)
-
-    def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
-        hidden = inputs_embeds
-        cos, sin = self.rope(position_ids, hidden.dtype)
-        presents = []
-        for i, layer in enumerate(self.layers):
-            hidden, pk = self.block(layer, hidden, cos, sin, attention_bias,
-                                    past_kvs[i])
-            presents.append(pk)
-        hidden = self.norm(hidden)
-        return (self.lm_head(hidden), *presents)
 
 
 def check(model, cfg) -> None:

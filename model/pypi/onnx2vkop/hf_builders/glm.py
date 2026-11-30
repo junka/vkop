@@ -23,7 +23,6 @@ and runs on the meta path too):
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
 
 from ..hf_import import GraphSpec, HFImportError
 from . import common
@@ -44,20 +43,14 @@ def _from_halfsplit_basis(y):
     return y.reshape(*lead, 2, d // 2).transpose(-1, -2).reshape(*lead, d)
 
 
-def _rotate_half(x):
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2:]
-    return torch.cat((-x2, x1), dim=-1)
-
-
 def rope_halfsplit_equivalent(q, k, cos, sin):
     """Bit-identical to modeling_glm.apply_rotary_pos_emb, in half-split form."""
     c = cos.unsqueeze(1)
     s = sin.unsqueeze(1)
     qp = _to_halfsplit_basis(q)
     kp = _to_halfsplit_basis(k)
-    qr = qp * c + _rotate_half(qp) * s
-    kr = kp * c + _rotate_half(kp) * s
+    qr = qp * c + common.rotate_half(qp) * s
+    kr = kp * c + common.rotate_half(kp) * s
     return _from_halfsplit_basis(qr), _from_halfsplit_basis(kr)
 
 
@@ -73,18 +66,9 @@ def attention_repeat_kv(q, k, v, attention_bias, scaling, groups):
     after the first step (Attention: "got 48 elements, expected 52").
     """
     B, nq, q_len, hd = q.shape
-    if groups > 1:
-        b, n, slen, d = k.shape
-        k = k[:, :, None].expand(b, n, groups, slen, d).reshape(
-            b, n * groups, slen, d)
-        v = v[:, :, None].expand(b, n, groups, slen, d).reshape(
-            b, n * groups, slen, d)
-    w = torch.matmul(q, k.transpose(2, 3)) * scaling
-    w = w + attention_bias
-    w = torch.nn.functional.softmax(w, dim=-1,
-                                    dtype=torch.float32).to(q.dtype)
-    out = torch.matmul(w, v)
-    return out.transpose(1, 2).reshape(B, q_len, nq * hd)
+    return common.attention_core(q, k, v, attention_bias, scaling, groups,
+                                 lambda: (B, q_len, nq * hd),
+                                 shared_kv_shape=True)
 
 
 def attention_gqa(q, k, v, attention_bias, scaling, groups):
@@ -109,7 +93,7 @@ def attention_gqa(q, k, v, attention_bias, scaling, groups):
     return out.permute(0, 3, 1, 2, 4).reshape(B, q_len, nq * hd)
 
 
-class GlmLM(nn.Module):
+class GlmLM(common.KVDecoderLM):
     """Explicit KV tensors + additive attention bias around HF's submodules."""
 
     def __init__(self, model):
@@ -155,17 +139,6 @@ class GlmLM(nn.Module):
         up = up[..., self.inter:]
         hidden = residual + mlp.down_proj(up * mlp.activation_fn(gate))
         return hidden, torch.stack([k_new, v_new], dim=1)
-
-    def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
-        hidden = inputs_embeds
-        cos, sin = self.rope(position_ids, hidden.dtype)
-        presents = []
-        for i, layer in enumerate(self.layers):
-            hidden, pk = self.block(layer, hidden, cos, sin, attention_bias,
-                                    past_kvs[i])
-            presents.append(pk)
-        hidden = self.norm(hidden)
-        return (self.lm_head(hidden), *presents)
 
 
 def check(model) -> None:

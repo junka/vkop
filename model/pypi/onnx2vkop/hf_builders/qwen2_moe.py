@@ -124,15 +124,14 @@ class SparseMoeOnnx(nn.Module):
         return y.reshape(B, S, self.hidden)
 
 
-class Qwen2MoeLM(nn.Module):
+class Qwen2MoeLM(common.KVDecoderLM):
     """Decoder wrapper: dense-Qwen2 attention, MLP = SparseMoeOnnx."""
 
     def __init__(self, model):
         super().__init__()
-        from transformers.models.qwen2_moe.modeling_qwen2_moe import (
-            apply_rotary_pos_emb, repeat_kv)
+        from transformers.models.qwen2_moe.modeling_qwen2_moe import \
+            apply_rotary_pos_emb
         self._apply_rope = apply_rotary_pos_emb
-        self._repeat_kv = repeat_kv
         cfg = model.config
         lm = model.model
         self.layers = lm.layers
@@ -161,30 +160,14 @@ class Qwen2MoeLM(nn.Module):
         q, k = self._apply_rope(q, k, cos, sin)
         k_new = torch.cat([past_kv[:, 0], k], dim=2)
         v_new = torch.cat([past_kv[:, 1], v], dim=2)
-        k_r = self._repeat_kv(k_new, self.groups)
-        v_r = self._repeat_kv(v_new, self.groups)
-        w = torch.matmul(q, k_r.transpose(2, 3)) * self.scaling
-        w = w + attention_bias
-        w = F.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
-        out = torch.matmul(w, v_r)
-        out = out.transpose(1, 2).reshape(B, q_len,
-                                          self.num_heads * self.head_dim)
+        out = common.attention_core(
+            q, k_new, v_new, attention_bias, self.scaling, self.groups,
+            (B, q_len, self.num_heads * self.head_dim))
         hidden = residual + attn.o_proj(out)
         residual = hidden
         h = layer.post_attention_layernorm(hidden)
         hidden = layer.mlp(h, residual)
         return hidden, torch.stack([k_new, v_new], dim=1)
-
-    def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
-        hidden = inputs_embeds
-        cos, sin = self.rope(position_ids, hidden.dtype)
-        presents = []
-        for i, layer in enumerate(self.layers):
-            hidden, pk = self.block(layer, hidden, cos, sin, attention_bias,
-                                    past_kvs[i])
-            presents.append(pk)
-        hidden = self.norm(hidden)
-        return (self.lm_head(hidden), *presents)
 
 
 

@@ -160,21 +160,10 @@ def fold_zero_centered_norms(module) -> Dict[str, float]:
 def mrope_table(inv_freq: torch.Tensor, section) -> torch.Tensor:
     """(3, half): column j takes inv_freq[j] from row t/h/w per HF's
     interleave -- a static selection, so the whole HF chain is one matmul."""
-    inv = inv_freq.float().cpu()
-    half = inv.shape[0]
     section = list(section)
     if len(section) != 3:
         raise HFImportError(f"mrope_section {section}: expected 3 entries")
-    s1, s2 = section[1], section[2]
-    sel = torch.zeros(half, dtype=torch.long)
-    for j in range(half):
-        if j % 3 == 1 and j < 3 * s1:
-            sel[j] = 1
-        elif j % 3 == 2 and j < 3 * s2:
-            sel[j] = 2
-    M = torch.zeros(3, half, dtype=torch.float32)
-    M[sel, torch.arange(half)] = inv
-    return M
+    return common.interleaved_mrope_table(inv_freq, section[1], section[2])
 
 
 class StaticInterleavedMrope(nn.Module):
@@ -419,7 +408,7 @@ def linear_attention_forward(layer, x, conv_state, rec_state, d: Dims,
 
 
 def full_attention_forward(layer, x, cos, sin, attention_bias, past_kv,
-                           d: Dims, repeat_kv):
+                           d: Dims):
     attn = layer.self_attn
     B, S, _ = x.shape
 
@@ -437,20 +426,15 @@ def full_attention_forward(layer, x, cos, sin, attention_bias, past_kv,
 
     k_new = torch.cat([past_kv[:, 0], k], dim=2)
     v_new = torch.cat([past_kv[:, 1], v], dim=2)
-    k_r = repeat_kv(k_new, d.groups)
-    v_r = repeat_kv(v_new, d.groups)
-
-    w = torch.matmul(q, k_r.transpose(2, 3)) * d.scaling
-    w = w + attention_bias
-    w = F.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
-    out = torch.matmul(w, v_r).to(q.dtype)
-    out = out.transpose(1, 2).reshape(B, S, d.num_heads * d.head_dim)
+    out = common.attention_core(q, k_new, v_new, attention_bias, d.scaling,
+                                d.groups, (B, S, d.num_heads * d.head_dim),
+                                recast=True)
     out = out * torch.sigmoid(gate)                  # attn_output_gate
     return attn.o_proj(out), torch.stack([k_new, v_new], dim=1)
 
 
-def mtp_next_attention(layer, x, cos, sin, attention_bias, present, d: Dims,
-                       repeat_kv):
+def mtp_next_attention(layer, x, cos, sin, attention_bias, present,
+                       d: Dims):
     """The MTP layer's attention for a SECOND, chained draft (VKOP_MTP_DEPTH=2).
 
     Row r sits one position after the verify row r: it sees the MTP cache as
@@ -500,8 +484,6 @@ class Qwen3_5LM(nn.Module):
 
     def __init__(self, model, mtp: bool = False):
         super().__init__()
-        from transformers.models.qwen3_5.modeling_qwen3_5 import repeat_kv
-        self._repeat_kv = repeat_kv
         full_cfg = model.config
         tcfg = getattr(full_cfg, "text_config", full_cfg)
         self.d = Dims.from_config(tcfg)
@@ -613,8 +595,7 @@ class Qwen3_5LM(nn.Module):
             h = layer.input_layernorm(h)
             if d.layer_types[idx] == "full_attention":
                 a, pk = full_attention_forward(
-                    layer, h, cos, sin, attention_bias, past_kvs[fi], d,
-                    self._repeat_kv)
+                    layer, h, cos, sin, attention_bias, past_kvs[fi], d)
                 fi += 1
                 presents.append(pk)
             else:
@@ -646,7 +627,7 @@ class Qwen3_5LM(nn.Module):
         residual = x
         x = layer.input_layernorm(x)
         a, mtp_present = full_attention_forward(
-            layer, x, cos, sin, attention_bias, mtp_past, d, self._repeat_kv)
+            layer, x, cos, sin, attention_bias, mtp_past, d)
         x = residual + a
         residual = x
         x = layer.post_attention_layernorm(x)
@@ -677,8 +658,7 @@ class Qwen3_5LM(nn.Module):
         residual = x2
         x2 = layer.input_layernorm(x2)
         x2 = residual + mtp_next_attention(layer, x2, cos2, sin2,
-                                           attention_bias, mtp_present, d,
-                                           self._repeat_kv)
+                                           attention_bias, mtp_present, d)
         residual = x2
         x2 = layer.post_attention_layernorm(x2)
         x2 = residual + mlp.down_proj(mlp.act_fn(mlp.gate_proj(x2)) *

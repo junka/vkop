@@ -320,3 +320,100 @@ def fused_linear(module, fused: str, x):
     y = F.linear(x, getattr(module, f"{fused}_weight"),
                  getattr(module, f"{fused}_bias"))
     return y.split(module.__dict__[f"{fused}_split"], dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# decoder pieces several builders trace op-for-op the same
+# ---------------------------------------------------------------------------
+
+def rotate_half(x):
+    """HF's rotate_half: [x1 || x2] -> [-x2 || x1] (half-split RoPE)."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2:]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def repeat_kv(x, groups: int):
+    """HF's repeat_kv: (B, nkv, L, hd) -> (B, nkv*groups, L, hd), head
+    h = kv*groups + j. The converter fuses it into a GQA Attention node that
+    reads the cache directly, so the repeat is never materialized."""
+    if groups == 1:
+        return x
+    b, n, slen, d = x.shape
+    return x[:, :, None].expand(b, n, groups, slen, d).reshape(
+        b, n * groups, slen, d)
+
+
+def attention_core(q, k, v, attention_bias, scaling: float, groups: int,
+                   out_shape, *, shared_kv_shape: bool = False,
+                   recast: bool = False):
+    """softmax(q k^T * scaling + attention_bias) v with repeat_kv GQA;
+    q (B, nq, q, hd), k/v (B, nkv, kv, hd) -> out_shape, i.e. (B, q, nq*hd).
+
+    The form the converter's Attention fusion matches: fp32 softmax, cast
+    back to q's dtype, additive bias read as given. The knobs only keep each
+    builder's graph exactly what it traced before the helpers were shared:
+
+      * `out_shape` is the caller's: where its B / q / width come from (the
+        block input's shape, q's, a config int) is what the trace records.
+        A callable is evaluated last, so size arithmetic on traced shapes
+        (glm's nq * hd) lands after P @ V as it always did.
+      * `shared_kv_shape`: expand v with k's shape (llama/glm) instead of
+        reading v's own (HF repeat_kv: phi3, qwen2_moe, qwen3vl, qwen3_5) --
+        one Shape chain per layer fewer.
+      * `recast`: an extra `.to(q.dtype)` after P @ V (qwen3_5); it traces
+        as a Cast even when the dtype already matches.
+    """
+    if shared_kv_shape and groups > 1:
+        b, n, slen, d = k.shape
+        k = k[:, :, None].expand(b, n, groups, slen, d).reshape(
+            b, n * groups, slen, d)
+        v = v[:, :, None].expand(b, n, groups, slen, d).reshape(
+            b, n * groups, slen, d)
+    else:
+        k = repeat_kv(k, groups)
+        v = repeat_kv(v, groups)
+    w = torch.matmul(q, k.transpose(2, 3)) * scaling
+    w = w + attention_bias
+    w = F.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
+    out = torch.matmul(w, v)
+    if recast:
+        out = out.to(q.dtype)
+    out = out.transpose(1, 2)
+    return out.reshape(out_shape() if callable(out_shape) else out_shape)
+
+
+def interleaved_mrope_table(inv_freq: torch.Tensor, s1: int, s2: int
+                            ) -> torch.Tensor:
+    """(3, half) selection for HF's interleaved MRoPE: column j takes
+    inv_freq[j] from row h (j % 3 == 1, j < 3*s1), w (j % 3 == 2, j < 3*s2),
+    else t -- a static table, so the whole HF chain is one matmul. Callers
+    validate `mrope_section` themselves (their rules differ)."""
+    inv = inv_freq.float().cpu()
+    half = inv.shape[0]
+    sel = torch.zeros(half, dtype=torch.long)
+    for j in range(half):
+        if j % 3 == 1 and j < 3 * s1:
+            sel[j] = 1
+        elif j % 3 == 2 and j < 3 * s2:
+            sel[j] = 2
+    M = torch.zeros(3, half, dtype=torch.float32)
+    M[sel, torch.arange(half)] = inv
+    return M
+
+
+class KVDecoderLM(nn.Module):
+    """The in-tree LLM loop around a builder's `block()`: RoPE once, every
+    layer with its explicit past/present KV, final norm, lm_head. Subclasses
+    set `layers`, `norm`, `lm_head`, `rope` and define `block`."""
+
+    def forward(self, inputs_embeds, position_ids, attention_bias, *past_kvs):
+        hidden = inputs_embeds
+        cos, sin = self.rope(position_ids, hidden.dtype)
+        presents = []
+        for i, layer in enumerate(self.layers):
+            hidden, pk = self.block(layer, hidden, cos, sin, attention_bias,
+                                    past_kvs[i])
+            presents.append(pk)
+        hidden = self.norm(hidden)
+        return (self.lm_head(hidden), *presents)
