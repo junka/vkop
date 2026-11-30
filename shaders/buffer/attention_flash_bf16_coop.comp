@@ -1,0 +1,393 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_bfloat16 : require
+
+// attention_flash.comp on 16x16x16 BF16 cooperative matrices, for NVIDIA
+// (VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16 + GL_EXT_bfloat16).
+// Same op, bindings, push constant, grid and host gates as attention_flash.comp
+// and attention_flash_coop8.comp, so AttentionBuffer swaps the module without
+// touching the dispatch: one workgroup per BR = 64 query rows of one (b, h),
+// walking the KV axis in BC = 32-position tiles.
+//
+// Workgroup: 128 lanes = 4 subgroups of 32 (Ada's subgroup is 32 wide). A
+// subgroup owns 16 query rows, so BR = 4 * 16 = 64 -- exactly the host's
+// flash_row_tiles tile. Per KV tile of BC = 32 positions:
+//
+//   S  = Q . K^T   16 x 32 per subgroup: two 16x16 accumulators, inner D in
+//                  16-element blocks (nd = D/16 <= 8).
+//   softmax        S is spilled to the subgroup's own fp32 scratch; lane
+//                  (row = lane/2, half = lane%2) reads 16 contiguous columns
+//                  of one row, so the row reduction is one shuffle.
+//   O += P . V     16 x D per subgroup: nd 16x16 accumulators, the 16x32 P as
+//                  two 16x16 A fragments times two 16-row V B fragments.
+//
+// Why BF16 and not fp16 cooperative matrices: the H3 activation domain is bf16
+// and its values legitimately exceed fp16's 65504 (see the -DBF16 SIMT build
+// and the -DACT_BF16 range scaling in attention_flash_coop8.comp). A BF16 x
+// BF16 -> FP32 MMA carries fp32's exponent range, so Q/K/V stage with NO range
+// scan and NO per-block power-of-two rescale -- the kernel is direct. P (the
+// softmax probabilities) is staged as BF16 because the P.V MMA needs bf16
+// operands; it is in [0, 1] and the row sum l is accumulated from the SAME
+// rounded words, so the normalization matches what P.V multiplied. BF16 keeps
+// 8 significant bits against fp16's 11, ~3 bits off every attention weight.
+//
+// Because a cooperative-matrix element-to-lane mapping is opaque, every step
+// that needs a specific matrix element (softmax, the lazy O rescale, the Y
+// store) goes through shared memory and reads by index -- the same discipline
+// attention_flash_coop8.comp uses.
+//
+// The softmax reference is LAZY, as in attention_flash_coop8.comp: P =
+// exp2(x - m_ref), and m_ref (with l and O) only moves when a tile's row max
+// exceeds it by more than 2^RESCALE_LOG2; O is then rescaled through the
+// scratch one fragment at a time.
+//
+// Shared memory (one uvec4 pool, 28.25 KiB at the D=128 ceiling):
+//   [0, 512)      K tile [32 rows][16 uvec4 pitch]   (row = 128 bf16 = D ceiling)
+//   [512, 1024)   V tile, same shape
+//   [1024, 1536)  per-subgroup fp32 scratch, 4 x 128 uvec4 (two 16x16 tiles)
+//   [1536, 1792)  per-subgroup P tile, 4 x 64 uvec4  ([16 rows][32 bf16])
+//   [1792, 1808)  per-subgroup row alpha, 4 x 4 uvec4 (16 floats)
+// The Q block [64 rows] reuses [0, 1024) before the tile loop: it is folded to
+// A fragments once, and the barrier after the fragment load retires those
+// shared reads before the K/V staging below it overwrites the same words.
+//
+// Host-gated: bf16 activation (fp16_ == 2), no KV cache, head_dim % 16 == 0
+// and <= 128, and at least flash_min_rows rows. Decode (S == 1) and every other
+// form stay on the row / split-KV / SIMT flash kernels.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Output {
+    uint data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer Q {
+    uint data[];
+} uQ;
+layout(set = 0, binding = 2) readonly buffer K {
+    uint data[];
+} uK;
+layout(set = 0, binding = 3) readonly buffer V {
+    uint data[];
+} uV;
+layout(set = 0, binding = 4) readonly buffer Mask {
+    uint data[];
+} uMask;
+layout(set = 0, binding = 5) readonly buffer CacheIn {
+    uint data[];
+} uCacheIn;
+layout(set = 0, binding = 6) buffer CacheOut {
+    uint data[];
+} uCacheOut;
+layout(set = 0, binding = 7) readonly buffer DynParamsBuf {
+    ivec4 p;
+    uvec3 dispatch;
+    uint _pad;
+} uDyn;
+
+// 128-bit views for the staging loads (8 bf16 per uvec4). Every staged row
+// starts on a multiple of head_dim (% 16 == 0) elements, so it is aligned.
+layout(set = 0, binding = 1) readonly buffer Q4 {
+    uvec4 data[];
+} uQ4;
+layout(set = 0, binding = 2) readonly buffer K4 {
+    uvec4 data[];
+} uK4;
+layout(set = 0, binding = 3) readonly buffer V4 {
+    uvec4 data[];
+} uV4;
+
+// Identical to attention.comp's PC_ATTN plus the flash tail (one AttentionPC on
+// the host). The fields past wg_base are declared so every earlier field's
+// offset matches attention_flash.comp; this build never sets them.
+layout(push_constant) uniform PC_ATTN {
+    float scale;
+    int batch;
+    int heads;
+    int kv_heads;
+    int seq;
+    int kv_len;
+    int head_dim;
+    int rep;
+    int causal;
+    int has_mask;
+    int mask_causal;
+    int kv_past;
+    int has_cache;
+    int src_stride;
+    int dst_stride;
+    int inplace;
+    int ring;
+    int ring_head;
+    float cache_scale;
+    int cache_fp8;
+    int seq_major;
+    int v_base_extra;
+    int v_step_extra;
+    int dyn_ssbo;
+    int split_phase;
+    int kv_splits;
+    int wg_base;  // first workgroup of this (chunked) dispatch
+    int kv16;
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
+} uA;
+
+#include "../common/bf16.comp"
+
+int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
+
+#define BR 64        // query rows per workgroup (4 subgroups x 16)
+#define BC 32        // KV positions per tile
+#define LOG2E 1.4426950408889634
+#define RESCALE_LOG2 8.0
+#define STR 16       // uvec4 per staged row: 128 bf16, the D ceiling
+
+#define FRA coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FRB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// The 16 possible D/16 blocks, unrolled; block i exists when i < nd (uniform).
+#define FOR16(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) \
+                 M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
+
+// Pool layout, uvec4 units (see the header comment).
+#define K_O 0
+#define V_O (BC * STR)                 // 512
+#define SCR_O (2 * BC * STR)           // 1024
+#define P_O (SCR_O + 4 * 128)          // 1536
+#define A_O (P_O + 4 * 64)             // 1792
+#define POOL (A_O + 4 * 4)             // 1808 uvec4 = 28.25 KiB
+shared uvec4 sPool[POOL];
+
+void main() {
+    const int lid = int(gl_LocalInvocationIndex);
+    const int sg = int(gl_SubgroupID);
+    const int lane = int(gl_SubgroupInvocationID);
+    const int S = uA.seq;
+    const int H = uA.heads;
+    const int D = uA.head_dim;
+    const int nd = D >> 4;      // D/16
+    const int HQ = D >> 3;      // uvec4 per staged row
+    const int kv = dyn_kv_len();
+
+    const int ntr = (S + BR - 1) / BR;
+    const int wg = int(gl_WorkGroupID.x) + uA.wg_base;
+    // Heaviest row blocks first (same order as attention_flash.comp).
+    const int rt = ntr - 1 - (wg % ntr);
+    const int bh = wg / ntr;
+    const int h = bh % H;
+    const int b = bh / H;
+    const int h_kv = h / uA.rep;
+    const int r0 = rt * BR;
+    const bool smaj = uA.seq_major != 0;
+
+    const int q_rstep = smaj ? H * D : D;
+    const int q_base0 = smaj ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = smaj ? (b * kv * uA.kv_heads + h_kv) * D
+                            : ((b * uA.kv_heads + h_kv) * kv) * D;
+    const int v_base = k_base + uA.v_base_extra;
+    const int kv_step = smaj ? uA.kv_heads * D : D;
+    const int v_step = kv_step + uA.v_step_extra;
+    const int past = kv - S;
+
+    // ---- Q block -> shared -> A fragments ----
+    for (int e = lid; e < BR * HQ; e += 128) {
+        int rr = e / HQ;
+        int w = e - rr * HQ;
+        uvec4 v = uvec4(0u);
+        if (r0 + rr < S) v = uQ4.data[((q_base0 + rr * q_rstep) >> 3) + w];
+        sPool[rr * STR + w] = v;
+    }
+    barrier();
+    FRA q0; FRA q1; FRA q2; FRA q3; FRA q4; FRA q5; FRA q6; FRA q7;
+    FRA q8; FRA q9; FRA q10; FRA q11; FRA q12; FRA q13; FRA q14; FRA q15;
+#define LOADQ(i) if (i < nd) { \
+        coopMatLoad(q##i, sPool, uint((sg * 16) * STR + i * 2), uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); }
+    FOR16(LOADQ)
+    barrier();  // Q shared reads retired; K/V may overwrite [0, 1024)
+
+    ACC o0 = ACC(0.0); ACC o1 = ACC(0.0); ACC o2 = ACC(0.0); ACC o3 = ACC(0.0);
+    ACC o4 = ACC(0.0); ACC o5 = ACC(0.0); ACC o6 = ACC(0.0); ACC o7 = ACC(0.0);
+    ACC o8 = ACC(0.0); ACC o9 = ACC(0.0); ACC o10 = ACC(0.0); ACC o11 = ACC(0.0);
+    ACC o12 = ACC(0.0); ACC o13 = ACC(0.0); ACC o14 = ACC(0.0); ACC o15 = ACC(0.0);
+
+    // Lane's softmax row / half within the subgroup's 16 x 32 tile.
+    const int lr = lane >> 1;   // 0..15
+    const int lh = lane & 1;    // 0: columns 0..15 (s0), 1: 16..31 (s1)
+    const int srow = r0 + sg * 16 + lr;  // query row
+    const int scr = SCR_O + sg * 128;
+    const int pb = P_O + sg * 64;
+    const int al = A_O + sg * 4;
+    float m_ref = -3.402823466e38;
+    float l = 0.0;
+
+    int t_end = kv;
+    if (uA.causal != 0 || uA.mask_causal != 0) {
+        int r_last = min(r0 + BR - 1, S - 1);
+        t_end = min(kv, past + r_last + 1);
+    }
+    const int lim = (uA.causal != 0) ? (past + srow) : 0x7fffffff;
+    const bool mrow_ok = uA.has_mask != 0 && srow < S;
+
+    for (int t0 = 0; t0 < t_end; t0 += BC) {
+        barrier();  // previous tile's readers are done
+        // ---- stage K and V tiles ----
+        for (int e = lid; e < BC * HQ; e += 128) {
+            int rr = e / HQ;
+            int w = e - rr * HQ;
+            int j = t0 + rr;
+            uvec4 kw = uvec4(0u);
+            uvec4 vw = uvec4(0u);
+            if (j < kv) {
+                kw = uK4.data[((k_base + j * kv_step) >> 3) + w];
+                vw = uV4.data[((v_base + j * v_step) >> 3) + w];
+            }
+            sPool[K_O + rr * STR + w] = kw;
+            sPool[V_O + rr * STR + w] = vw;
+        }
+        barrier();
+
+        // ---- S = Q . K^T : columns 0..15 (s0) and 16..31 (s1) ----
+        ACC s0 = ACC(0.0); ACC s1 = ACC(0.0);
+#define QK(i) if (i < nd) { \
+        FRB ka; FRB kb; \
+        coopMatLoad(ka, sPool, uint(K_O + 0 * STR + i * 2), uint(STR), \
+                    gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(kb, sPool, uint(K_O + 16 * STR + i * 2), uint(STR), \
+                    gl_CooperativeMatrixLayoutColumnMajor); \
+        s0 = coopMatMulAdd(q##i, ka, s0); \
+        s1 = coopMatMulAdd(q##i, kb, s1); }
+        FOR16(QK)
+        coopMatStore(s0, sPool, uint(scr), 4u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(s1, sPool, uint(scr + 64), 4u,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // ---- scores (log2 domain) + mask / causal / bounds ----
+        int sb = scr + lh * 64 + lr * 4;  // the lane's row, 4 vec4 = 16 floats
+        float x[16];
+        [[unroll]] for (int c4 = 0; c4 < 4; ++c4) {
+            vec4 a = uintBitsToFloat(sPool[sb + c4]);
+            x[c4 * 4 + 0] = a.x; x[c4 * 4 + 1] = a.y;
+            x[c4 * 4 + 2] = a.z; x[c4 * 4 + 3] = a.w;
+        }
+        const int j0 = t0 + lh * 16;
+        const int mrow = mrow_ok ? (b * S + srow) * kv : 0;
+        const float s_scale = uA.scale;
+        float tmax = -3.402823466e38;
+        [[unroll]] for (int c = 0; c < 16; ++c) {
+            int j = j0 + c;
+            float mk = 0.0;
+            if (mrow_ok && j < kv) {
+                int e = mrow + j;
+                mk = unpackBF16x2(uMask.data[e >> 1])[e & 1];
+            }
+            float v = (x[c] * s_scale + mk) * LOG2E;
+            // a finite mask (finfo(bf16).min) that overflowed: clamp, not -inf
+            if (isinf(v) && !isinf(mk)) v = -3.4e38;
+            if (j > lim || j >= kv) v = -1.0 / 0.0;
+            x[c] = v;
+            tmax = max(tmax, v);
+        }
+        // Row max across the two halves of the row (lh pairs).
+        tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
+
+        // Lazy reference (same scheme as attention_flash_coop8.comp).
+        const bool need = tmax > m_ref + RESCALE_LOG2;
+        float alpha = 1.0;
+        if (need) {
+            alpha = exp2(m_ref - tmax);
+            m_ref = tmax;
+            l *= alpha;
+        }
+
+        // ---- P (bf16) into the subgroup's P tile, l from the rounded words ----
+        {
+            uint pw[8];
+            float ps = 0.0;
+            [[unroll]] for (int c2 = 0; c2 < 8; ++c2) {
+                uint w = packBF16x2(vec2(exp2(x[2 * c2] - m_ref),
+                                         exp2(x[2 * c2 + 1] - m_ref)));
+                vec2 r = unpackBF16x2(w);
+                ps += r.x + r.y;
+                pw[c2] = w;
+            }
+            l += ps;
+            // Lane writes columns lh*16..+15 (8 bf16 words = 2 uvec4) of row lr.
+            sPool[pb + lr * 4 + lh * 2 + 0] =
+                uvec4(pw[0], pw[1], pw[2], pw[3]);
+            sPool[pb + lr * 4 + lh * 2 + 1] =
+                uvec4(pw[4], pw[5], pw[6], pw[7]);
+        }
+
+        // ---- rescale O where a row's reference moved ----
+        if (subgroupAny(need)) {
+            // Publish this row's alpha, then rescale every O element by its
+            // row's alpha through the scratch (one fragment at a time).
+            sPool[al + (lr >> 2)][lr & 3] = floatBitsToUint(alpha);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+#define RESC(i) if (i < nd) { \
+            coopMatStore(o##i, sPool, uint(scr), 4u, \
+                         gl_CooperativeMatrixLayoutRowMajor); \
+            subgroupMemoryBarrierShared(); subgroupBarrier(); \
+            for (int u = lane; u < 64; u += 32) { \
+                int row = u >> 2; \
+                float a = uintBitsToFloat(sPool[al + (row >> 2)][row & 3]); \
+                vec4 c = uintBitsToFloat(sPool[scr + u]) * a; \
+                sPool[scr + u] = floatBitsToUint(c); } \
+            subgroupMemoryBarrierShared(); subgroupBarrier(); \
+            coopMatLoad(o##i, sPool, uint(scr), 4u, \
+                        gl_CooperativeMatrixLayoutRowMajor); }
+            FOR16(RESC)
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // ---- O += P . V : two 16-row KV blocks, nd d-blocks ----
+        FRA p0; FRA p1;
+        coopMatLoad(p0, sPool, uint(pb + 0), 4u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(p1, sPool, uint(pb + 2), 4u,
+                    gl_CooperativeMatrixLayoutRowMajor);
+#define PV(i) if (i < nd) { \
+        FRB v0; FRB v1; \
+        coopMatLoad(v0, sPool, uint(V_O + 0 * STR + i * 2), uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatLoad(v1, sPool, uint(V_O + 16 * STR + i * 2), uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+        o##i = coopMatMulAdd(p0, v0, o##i); \
+        o##i = coopMatMulAdd(p1, v1, o##i); }
+        FOR16(PV)
+    }
+
+    // ---- row sums and the Y store, one O fragment at a time ----
+    l += subgroupShuffleXor(l, 1u);
+    const float inv = 1.0 / (l + 1e-30);
+    const bool row_ok = srow < S;
+    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+#define OUT(i) if (i < nd) { \
+        coopMatStore(o##i, sPool, uint(scr), 4u, \
+                     gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); \
+        if (row_ok) { \
+            vec4 y0 = uintBitsToFloat(sPool[scr + lr * 4 + lh * 2 + 0]) * inv; \
+            vec4 y1 = uintBitsToFloat(sPool[scr + lr * 4 + lh * 2 + 1]) * inv; \
+            int w = yw + i * 8 + lh * 4; \
+            uOutput.data[w + 0] = packBF16x2(y0.xy); \
+            uOutput.data[w + 1] = packBF16x2(y0.zw); \
+            uOutput.data[w + 2] = packBF16x2(y1.xy); \
+            uOutput.data[w + 3] = packBF16x2(y1.zw); } \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); }
+    FOR16(OUT)
+}

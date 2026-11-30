@@ -228,6 +228,16 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_COOP8")) {
             flash_coop8_ = e[0] != '0';
         }
+        // Native BF16 16x16x16 coopmat flash attention (NVIDIA). `bf16_coop=0`
+        // or VKOP_ATTN_BF16_COOP=0 pins the SIMT tiled kernel for an A/B; the
+        // device/protocol gate is bf16_coop_device_ok + the archive key.
+        if (attributes.find("bf16_coop") != attributes.end()) {
+            flash_bf16_coop_ =
+                static_cast<int>(std::stol(attributes.at("bf16_coop"))) != 0;
+        }
+        if (const char *e = getenv("VKOP_ATTN_BF16_COOP")) {
+            flash_bf16_coop_ = e[0] != '0';
+        }
         // Split-KV decode (see split_route). `kv_split=0` or
         // VKOP_ATTN_SPLIT=0 keeps the one-workgroup-per-row kernel;
         // VKOP_ATTN_SPLIT_WGS=<n> sets the workgroup count it aims for.
@@ -774,7 +784,9 @@ class AttentionBuffer : public BufferFactory {
             !use_flash && split_route(rows, head_dim, has_cache,
                                       half_q(inputs[0]));
         split_last_ = use_split;
-        route_tag_ = use_flash ? (flash_is_coop8_ ? "flash_coop8" : "flash")
+        route_tag_ = use_flash ? (flash_is_bf16_coop_ ? "flash_bf16_coop"
+                                  : flash_is_coop8_  ? "flash_coop8"
+                                                     : "flash")
                      : use_split ? "split_kv"
                                  : "row";
         const int splits = use_split ? kv_splits_for(rows, kv_len) : 0;
@@ -1050,11 +1062,68 @@ class AttentionBuffer : public BufferFactory {
         return flash_pipeline() != nullptr;
     }
 
+    // Whether this device can run the BF16 16x16x16 cooperative-matrix flash
+    // build: the exact capability set MatmulBuffer::try_bf16_w4_coop checks, so
+    // the two native-BF16-coopmat routes light up on the same devices (Ada and
+    // newer NVIDIA). Read once, like that one's per-device probe.
+    bool bf16_coop_device_ok() {
+        if (bf16_coop_caps_ != 0) return bf16_coop_caps_ > 0;
+        bool ok = false;
+        if (m_dev_->is_support_cooperate_matrix()) {
+            const auto &caps = m_dev_->shader_caps();
+            ok = caps.shader_bfloat16.enabled &&
+                 caps.shader_bfloat16_coopmat.enabled &&
+                 caps.vulkan_memory_model.enabled &&
+                 m_dev_->device_traits().subgroup_size == 32 &&
+                 m_dev_->supports_coopmat_bf16_tile(16, 16, 16);
+        }
+        bf16_coop_caps_ = ok ? 1 : -1;
+        return ok;
+    }
+
+    // The BF16 16x16x16 cooperative-matrix flash build (attention_flash_bf16_
+    // coop.comp) serves the cache-less prefill form only: that is the whole DiT
+    // Attention of MiniMax-H3 (52 calls at 1080p, no KV cache). The cache form
+    // keeps whatever kernel it had (the SIMT flash / row kernel), because the
+    // new module does not implement copy_cache.
+
     VulkanPipeline *flash_pipeline() {
         if (flash_pipe_) return flash_pipe_.get();
         if (flash_unavailable_ || m_dev_ == nullptr) return nullptr;
         const bool use_uab = update_after_bind_ &&
                              m_dev_->is_support_descriptor_update_after_bind();
+        // NVIDIA's native BF16 cooperative-matrix flash attention. Gated on the
+        // same capability set matmul_bf16_w4_coop uses (VK_KHR_cooperative_
+        // matrix, VK_KHR_shader_bfloat16 + its coopmat feature, the 16x16x16
+        // BF16 x BF16 -> FP32 tile, vulkanMemoryModel, a 32-wide subgroup) plus
+        // a bf16 activation (fp16_ == 2) and the archive's key. A missing key
+        // or a refused pipeline falls through to the Apple coop8 build and then
+        // the SIMT tiled kernel, so a non-supporting device is unaffected.
+        if (flash_bf16_coop_ && fp16_ == 2 && !has_cache_ &&
+            bf16_coop_device_ok()) {
+            std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
+            try {
+                bc = resolve_spv("buffer_attention_flash_bf16_coop");
+            } catch (const std::exception &) {
+                // Archive built by an older glslc: no key, keep SIMT.
+            }
+            if (bc.first != nullptr) try {
+                flash_wg_base_ = spv_names(bc, "wg_base");
+                flash_pipe_ = std::make_unique<VulkanPipeline>(
+                    m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
+                    bc.first, static_cast<int>(bc.second), use_uab, 0,
+                    pipeline_cache_);
+                flash_is_bf16_coop_ = true;
+                return flash_pipe_.get();
+            } catch (const std::exception &e) {
+                flash_pipe_.reset();
+                std::fprintf(stderr,
+                             "[vkop] BF16 coopmat tiled Attention rejected "
+                             "(%s); using the SIMT tiled kernel\n",
+                             e.what());
+                flash_is_bf16_coop_ = false;
+            }
+        }
         // MoltenVK does not advertise VK_KHR_cooperative_matrix but lowers an
         // 8x8 coopmat to simdgroup_matrix (see matmul_coop8.comp). That is an
         // Apple-GPU capability, so the coopmat build is chosen by device
@@ -1644,6 +1713,13 @@ class AttentionBuffer : public BufferFactory {
     bool flash_unavailable_ = false;
     // flash_pipe_ is the coopmat build (attention_flash_coop8.comp).
     bool flash_is_coop8_ = false;
+    // The tiled route's module is the native BF16 16x16x16 coopmat build
+    // (attention_flash_bf16_coop.comp); the route tag names it.
+    bool flash_is_bf16_coop_ = false;
+    // VKOP_ATTN_BF16_COOP=0 pins the SIMT tiled kernel; `bf16_coop=0` per op.
+    bool flash_bf16_coop_ = true;
+    // Per-instance memo of bf16_coop_device_ok(): 0 unknown, 1 yes, -1 no.
+    int bf16_coop_caps_ = 0;
     // kv16 (prepare_kv16): the resolved bf16 coop8 module has the fields,
     // the converter pipeline, and this op's handle on the shared scratch.
     bool flash_kv16_ = false;

@@ -1331,7 +1331,23 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
         const AttnRun f16 = run(false);
         const AttnRun r = run(true);
         if (!c.big_qk) {
-            EXPECT_EQ(r.route, f16.route) << c.why;
+            // A bf16 activation takes the same route as fp16 EXCEPT on a device
+            // that resolves the native BF16 coopmat flash build, where bf16
+            // diverges to "flash_bf16_coop" (fp16 keeps the SIMT tile). Both
+            // are bf16-correct; only the route name differs.
+            const auto &sc = e.dev->shader_caps();
+            const bool coop_ok =
+                e.dev->is_support_cooperate_matrix() &&
+                sc.shader_bfloat16.enabled && sc.shader_bfloat16_coopmat.enabled &&
+                sc.vulkan_memory_model.enabled &&
+                e.dev->device_traits().subgroup_size == 32 &&
+                e.dev->supports_coopmat_bf16_tile(16, 16, 16) &&
+                f16.route == "flash";
+            if (coop_ok) {
+                EXPECT_EQ(r.route, std::string("flash_bf16_coop")) << c.why;
+            } else {
+                EXPECT_EQ(r.route, f16.route) << c.why;
+            }
         }
         const auto ref = attn_ref(c.H, c.Hkv, c.S, c.D, c.kv, q, k, v,
                                   c.mask ? &mask : nullptr, scale, c.causal);
@@ -1484,6 +1500,246 @@ TEST(Bf16ActivationTest, H3AttentionMatchesUnfusedBf16) {
         EXPECT_EQ(nonfinite, 0u);
         EXPECT_EQ(baseline_bad, 0);
         EXPECT_EQ(fused_bad, 0);
+    }
+}
+
+// Native BF16 cooperative-matrix flash attention (attention_flash_bf16_coop.
+// comp, NVIDIA). Where the device passes the same gate matmul_bf16_w4_coop
+// uses, the tiled route resolves the new module (route tag "flash_bf16_coop");
+// its output is compared against the SIMT flash kernel (VKOP_ATTN_BF16_COOP=0
+// pins it) at H3's 56-head shape and at 4x its query length. L2 is checked
+// relative to the SIMT result (the numerics reference the task names) and both
+// are checked against an fp32 CPU reference on sampled rows. On a device that
+// does not support the tile the route stays "flash" and the A/B is a no-op.
+TEST(Bf16ActivationTest, H3AttentionBf16CoopMatchesSimt) {
+    Env e;
+    // The gate the host uses (ops/Attention.hpp bf16_coop_device_ok).
+    const auto &caps = e.dev->shader_caps();
+    const bool coop_ok =
+        e.dev->is_support_cooperate_matrix() &&
+        caps.shader_bfloat16.enabled && caps.shader_bfloat16_coopmat.enabled &&
+        caps.vulkan_memory_model.enabled &&
+        e.dev->device_traits().subgroup_size == 32 &&
+        e.dev->supports_coopmat_bf16_tile(16, 16, 16);
+    struct Case {
+        int H, S;
+        const char *why;
+    } cases[] = {
+        {56, 1018, "H3 canvas (56 heads)"},
+        {56, 4072, "4x query length"},
+    };
+    const int D = 128;
+    for (const Case &c : cases) {
+        const int H = c.H, S = c.S;
+        const std::vector<int> shape{1, H, S, D};
+        const size_t n = static_cast<size_t>(H) * S * D;
+        // Values past fp16's 65504 (a couple of channels), the whole point of
+        // the bf16 domain: a range-scaled fp16 stage would clamp them.
+        auto qv = bf16_values(n, 301);
+        auto kv = bf16_values(n, 302);
+        auto vv = bf16_values(n, 303);
+        for (size_t i = 5; i < vv.size(); i += static_cast<size_t>(D) * 997)
+            vv[i] = bf16_to_float(float_to_bf16(2.0e5F));
+        for (size_t i = 3; i < qv.size(); i += static_cast<size_t>(D) * 811)
+            qv[i] = bf16_to_float(float_to_bf16(-1.4e5F));
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        char scale_s[32];
+        std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+        auto run = [&](bool coop) {
+            auto q = bf16_in(e, shape, qv);
+            auto k = bf16_in(e, shape, kv);
+            auto v = bf16_in(e, shape, vv);
+            auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"num_heads", std::to_string(H)},
+                    {"num_kv_heads", std::to_string(H)},
+                    {"causal", "0"},
+                    {"flash", "1"},
+                    {"bf16_coop", coop ? "1" : "0"}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute({q, k, v}, {y}, 0);
+            submit(e, op.get());
+            return std::make_pair(read_bf16(e, y), op->route_tag());
+        };
+        const auto ref = run(/*coop=*/false);
+        const auto got = run(/*coop=*/true);
+        if (coop_ok) {
+            EXPECT_EQ(ref.second, std::string("flash")) << c.why;
+            EXPECT_EQ(got.second, std::string("flash_bf16_coop")) << c.why;
+        } else {
+            EXPECT_EQ(got.second, ref.second) << c.why;
+        }
+        // Relative L2 against the SIMT result: the two kernels differ only in
+        // accumulation order and the unavoidably bf16 P stage, so a few %.
+        double num = 0.0, den = 0.0, max_rel = 0.0;
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < ref.first.size(); ++i) {
+            const double a = ref.first[i], b = got.first[i];
+            if (!std::isfinite(a) || !std::isfinite(b)) {
+                ++nonfinite;
+                continue;
+            }
+            num += (a - b) * (a - b);
+            den += a * a;
+            if (std::fabs(a) > 1e-3)
+                max_rel = std::max(max_rel, std::fabs(a - b) / std::fabs(a));
+        }
+        EXPECT_EQ(nonfinite, 0u) << c.why;
+        const double rel_l2 = std::sqrt(num / std::max(den, 1.0));
+        EXPECT_LT(rel_l2, 0.03) << c.why << " rel L2 " << rel_l2;
+        // And an independent fp32 CPU reference on a few sampled rows, so both
+        // kernels are anchored to the truth and not merely to each other. The
+        // full S^2 reference is O(S^2 D) per row: at 4072 rows one head, one
+        // row is already 2 GFLOP, so sample one head and two rows.
+        auto row_ref = [&](int h, int s) {
+            const int rep = H / H;
+            (void)rep;
+            std::vector<double> sc(S);
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int j = 0; j < S; ++j) {
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d)
+                    dot += static_cast<double>(qv[(static_cast<size_t>(h) * S + s) * D + d]) *
+                           kv[(static_cast<size_t>(h) * S + j) * D + d];
+                sc[j] = dot * static_cast<double>(scale);
+                mx = std::max(mx, sc[j]);
+            }
+            double l = 0.0;
+            for (int j = 0; j < S; ++j) l += std::exp(sc[j] - mx);
+            std::vector<double> y(D, 0.0);
+            for (int j = 0; j < S; ++j) {
+                const double p = std::exp(sc[j] - mx) / l;
+                for (int d = 0; d < D; ++d)
+                    y[d] += p * static_cast<double>(
+                                    vv[(static_cast<size_t>(h) * S + j) * D + d]);
+            }
+            return y;
+        };
+        double coop_cpu = 0.0, simt_cpu = 0.0;
+        for (int h : {0, H - 1}) {
+            for (int s : {0, S - 1}) {
+                const auto y = row_ref(h, s);
+                const size_t base = (static_cast<size_t>(h) * S + s) * D;
+                for (int d = 0; d < D; ++d) {
+                    coop_cpu = std::max(coop_cpu,
+                                        std::fabs(got.first[base + d] - y[d]));
+                    simt_cpu = std::max(simt_cpu,
+                                        std::fabs(ref.first[base + d] - y[d]));
+                }
+            }
+        }
+        std::fprintf(stderr,
+                     "bf16 coop attention H=%d S=%d routes %s/%s rel_l2=%g "
+                     "max_rel=%g coop_cpu_max=%g simt_cpu_max=%g\n",
+                     H, S, ref.second.c_str(), got.second.c_str(), rel_l2,
+                     max_rel, coop_cpu, simt_cpu);
+        // Both are anchored to the fp32 truth, and the coop kernel may sit
+        // somewhat further because it stages P as BF16 (8 significand bits vs
+        // fp16's 11) -- that is the measured trade the rel-L2 bar above prices
+        // in. The absolute error here is dominated by the outlier channels, so
+        // the tolerance is a small multiple of the SIMT arm's own error.
+        EXPECT_LT(coop_cpu, 5.0 * simt_cpu + 0.05)
+            << c.why << " (coop " << coop_cpu << " vs SIMT " << simt_cpu << ")";
+    }
+}
+
+// The new module also serves the causal and additive-mask forms (flash_route
+// does not exclude them), so pin those against the SIMT flash too: a causal
+// block bound and a mask with finfo(bf16).min / -inf columns exercise the
+// score-side masking and the tile skipping the DiT path never takes.
+TEST(Bf16ActivationTest, H3AttentionBf16CoopCausalMasked) {
+    Env e;
+    const auto &caps = e.dev->shader_caps();
+    const bool coop_ok =
+        e.dev->is_support_cooperate_matrix() &&
+        caps.shader_bfloat16.enabled && caps.shader_bfloat16_coopmat.enabled &&
+        caps.vulkan_memory_model.enabled &&
+        e.dev->device_traits().subgroup_size == 32 &&
+        e.dev->supports_coopmat_bf16_tile(16, 16, 16);
+    const int H = 16, S = 320, D = 128;
+    const std::vector<int> shape{1, H, S, D};
+    const size_t n = static_cast<size_t>(H) * S * D;
+    auto qv = bf16_values(n, 401);
+    auto kv = bf16_values(n, 402);
+    auto vv = bf16_values(n, 403);
+    auto mask = attn_mask(S, S, /*neg_inf_row=*/true);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool causal = mode == 1;
+        auto run = [&](bool coop) {
+            std::vector<std::shared_ptr<ITensor>> ins{
+                bf16_in(e, shape, qv), bf16_in(e, shape, kv),
+                bf16_in(e, shape, vv),
+                bf16_in(e, {1, 1, S, S}, mask)};
+            auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"num_heads", std::to_string(H)},
+                    {"num_kv_heads", std::to_string(H)},
+                    {"causal", "0"},
+                    {"flash", "1"},
+                    {"bf16_coop", coop ? "1" : "0"}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute(ins, {y}, 0);
+            submit(e, op.get());
+            return std::make_pair(read_bf16(e, y), op->route_tag());
+        };
+        (void)causal;  // the mask itself carries the causal shape here
+        const auto ref = run(false);
+        const auto got = run(true);
+        if (coop_ok) {
+            EXPECT_EQ(got.second, std::string("flash_bf16_coop"))
+                << "mode " << mode;
+        }
+        double num = 0.0, den = 0.0;
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < ref.first.size(); ++i) {
+            const double a = ref.first[i], b = got.first[i];
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++nonfinite; continue; }
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        EXPECT_EQ(nonfinite, 0u) << "mode " << mode;
+        const double rel_l2 = std::sqrt(num / std::max(den, 1.0));
+        std::fprintf(stderr, "bf16 coop attention masked mode=%d rel_l2=%g\n",
+                     mode, rel_l2);
+        EXPECT_LT(rel_l2, 0.03) << "mode " << mode << " rel L2 " << rel_l2;
+    }
+    // Pure-causal form (the causal attribute, no mask tensor) as its own case,
+    // since it drives the block-level tile skip.
+    auto run_causal = [&](bool coop) {
+        std::vector<std::shared_ptr<ITensor>> ins{
+            bf16_in(e, shape, qv), bf16_in(e, shape, kv),
+            bf16_in(e, shape, vv)};
+        auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"causal", "1"},
+                {"flash", "1"},
+                {"bf16_coop", coop ? "1" : "0"}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        op->onExecute(ins, {y}, 0);
+        submit(e, op.get());
+        return std::make_pair(read_bf16(e, y), op->route_tag());
+    };
+    const auto cref = run_causal(false);
+    const auto cgot = run_causal(true);
+    if (coop_ok) EXPECT_EQ(cgot.second, std::string("flash_bf16_coop"));
+    {
+        double num = 0.0, den = 0.0;
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < cref.first.size(); ++i) {
+            const double a = cref.first[i], b = cgot.first[i];
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++nonfinite; continue; }
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        EXPECT_EQ(nonfinite, 0u);
+        const double rel_l2 = std::sqrt(num / std::max(den, 1.0));
+        std::fprintf(stderr, "bf16 coop attention causal rel_l2=%g\n", rel_l2);
+        EXPECT_LT(rel_l2, 0.03) << "causal rel L2 " << rel_l2;
     }
 }
 

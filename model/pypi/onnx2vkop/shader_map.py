@@ -597,6 +597,12 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_attention_kv_f16",
         "buffer_attention_split_bf16",
         "buffer_attention_split_bf16_sg",
+        # Native BF16 16x16x16 cooperative-matrix flash build (NVIDIA). Gated
+        # at RUN time on VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16 and
+        # its coopmat 16x16x16 tile, so the key ships optionally with the op
+        # (it is compiled only when the build's glslc can emit it; see
+        # BF16_COOP_KEYS and CMakeLists).
+        "buffer_attention_flash_bf16_coop",
     ],
     ("FusedElemwise", "buffer"): [
         "buffer_fused_elemwise_bda",
@@ -762,8 +768,12 @@ DP4A_KEYS: tuple = ("buffer_matmul_ksplit_w8a8_dp4a",)
 # rather than a gap. The route is additionally gated at RUN time on
 # VK_KHR_shader_bfloat16, its coopmat feature, the 16x16x16 BF16 tile and
 # vulkanMemoryModel, so a model that carries the key on a device that lacks
-# them simply keeps the software BF16 MatMul.
-BF16_COOP_KEYS: tuple = ("buffer_matmul_bf16_w4_coop",)
+# them simply keeps the software BF16 MatMul (and, for the flash Attention key,
+# the SIMT tiled kernel).
+BF16_COOP_KEYS: tuple = (
+    "buffer_matmul_bf16_w4_coop",
+    "buffer_attention_flash_bf16_coop",
+)
 
 
 def _primary_keys(op: str, backend: str, emit_fp16: bool) -> Iterable[str]:

@@ -238,6 +238,10 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_coop\\.comp$")
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_tile\\.comp$")
 # Native BF16 coopmat requires a newer compiler and is built conditionally.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_bf16_w4_coop\\.comp$")
+# The BF16 16x16x16 cooperative-matrix flash Attention: every build is an
+# explicit key (the file has one entry point), and it needs the same newer
+# compiler as matmul_bf16_w4_coop, so it is built by its own probed rule below.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_bf16_coop\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -723,8 +727,22 @@ execute_process(
             --target-env=vulkan1.3 -o ${_bf16_coop_probe}
     RESULT_VARIABLE _bf16_coop_result OUTPUT_QUIET ERROR_QUIET)
 if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
+    # The BF16 x int4 MatMul kernel. Its original 32x32 workgroup block (SG 2x2
+    # ACC 1x1) is the shipped build: a larger 64x64 block (SG 2x2 ACC 2x2) was
+    # measured and is SLOWER in-graph on the 1080p DiT shapes (141.0 s vs
+    # 133.5-134.4 s over the 318 MatMuls, two interleaved rounds), and a
+    # rewritten 64-deep-K kernel with the same 32x32 footprint was slower still
+    # (168.8 s). So the block size is not the lever here that the traffic model
+    # suggested: A and B are served from L2, not DRAM.
     vkop_shader_variant(buffer_matmul_bf16_w4_coop
                         buffer/matmul_bf16_w4_coop --target-env=vulkan1.3 -O)
+    # The BF16 cooperative-matrix flash Attention shares the compiler gate (it
+    # needs the same BFloat16CooperativeMatrixKHR emission and GL_EXT_bfloat16
+    # inside a coopmat). Its own probe reuses the verdict above, since it would
+    # fail for exactly the same reason an older shaderc fails the MatMul.
+    vkop_shader_variant(buffer_attention_flash_bf16_coop
+                        buffer/attention_flash_bf16_coop
+                        --target-env=vulkan1.3 -O)
 endif()
 
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
