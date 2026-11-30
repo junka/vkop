@@ -414,7 +414,7 @@ class MatMulBuffer : public BufferFactory {
     // Kernel-route readout for VKOP_MATMUL_ROUTE. Set at each dispatch site in
     // execute(); the tags are the shader family, not the SPIR-V entry name.
     std::string route_tag() const override { return route_tag_; }
-    std::string route_info() const override { return route_info_; }
+    std::string route_info() const override { return format_route_info(); }
     bool has_host_side_effects() const override { return true; }
     void set_runtime_device(const std::shared_ptr<VulkanDevice> &dev,
                             const std::shared_ptr<VulkanCommandPool> &cmdpool,
@@ -2318,7 +2318,7 @@ class MatMulBuffer : public BufferFactory {
                     batch, m, n, k, transB_ ? 1 : 0, rep,
                     para_.ksplit, para_.epi_bias,
                     para_.weight_int8, para_.wide);
-                route_info_ = buf;
+                route_override_ = buf;
             }
             bool coop_bda_used = false;
             VkDescriptorSet *bda_ds = nullptr;
@@ -3955,6 +3955,20 @@ class MatMulBuffer : public BufferFactory {
     // recording round's value for Runtime to read back.
     void set_route(const char *tag, int batch, int m, int n, int k, int rep) {
         route_tag_ = tag;
+        // Snapshot only; route_info() formats on demand (this runs on every
+        // record of every MatMul, the string is read only by
+        // VKOP_MATMUL_ROUTE and tests).
+        route_snap_ = {batch, m, n, k, rep, m_id_, route_q_, route_wide_,
+                       transB_, true};
+        route_snap_tag_ = route_tag_;
+        route_override_.clear();
+    }
+
+    std::string format_route_info() const {
+        if (!route_override_.empty()) return route_override_;
+        if (!route_snap_.valid) return std::string();
+        const auto &r = route_snap_;
+        const int batch = r.batch, m = r.m, n = r.n, k = r.k, rep = r.rep;
         char buf[224];
         // q and wide are what the split-K GEMV's occupancy actually turns on
         // (grid.x = UP_DIV(n/4|8|16, q)), so a route log without them cannot
@@ -3962,18 +3976,18 @@ class MatMulBuffer : public BufferFactory {
         // out too: it is the number a 48-SM device is judged against, and
         // recomputing it by hand from q is how a 21%-occupancy launch looked
         // busy for weeks.
-        const int per_block_cols = route_wide_ ? 16 : 4;
+        const int per_block_cols = r.wide ? 16 : 4;
         const int gx =
-            route_q_ > 0
+            r.q > 0
                 ? UP_DIV((n / per_block_cols) + (n % per_block_cols != 0),
-                         route_q_)
+                         r.q)
                 : 0;
         snprintf(buf, sizeof(buf),
                  "%s batch=%d m=%d n=%d k=%d transB=%d rep=%d mid=%d q=%d "
                  "wide=%d gx=%d gy=%d",
-                 tag, batch, m, n, k, transB_ ? 1 : 0, rep, m_id_, route_q_,
-                 route_wide_ ? 1 : 0, gx, batch * m);
-        route_info_ = buf;
+                 route_snap_tag_.c_str(), batch, m, n, k, r.transB ? 1 : 0,
+                 rep, r.mid, r.q, r.wide ? 1 : 0, gx, batch * m);
+        return buf;
     }
 
     // The two tile-split-K modules (buffer_matmul_tiled_ks_split_fp16,
@@ -5282,7 +5296,12 @@ class MatMulBuffer : public BufferFactory {
     // CACHED replay round: Runtime reads these back per round behind
     // VKOP_MATMUL_ROUTE. See Operator::route_tag.
     std::string route_tag_;
-    std::string route_info_;
+    struct RouteSnap {
+        int batch = 0, m = 0, n = 0, k = 0, rep = 0, mid = 0, q = 0;
+        bool wide = false, transB = false, valid = false;
+    } route_snap_;
+    std::string route_snap_tag_;
+    std::string route_override_;  // coopmat route: full dispatch context
 
     // BDA address table (one storage descriptor). Stable across rounds; its
     // 80 bytes are rewritten per recording with the data buffers' addresses.

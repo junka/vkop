@@ -111,6 +111,10 @@ public:
         // dim 1 叠在一起）；字节宽由容器类型决定，preallocate_buffer 内部按
         // sizeof(T) 对齐。4-bit 的两个值挤一字节，所以给它的「容器槽位数」是
         // 逻辑元素数的一半（见 preallocate_kv_）。
+        for (int l : layers_) {
+            past_names_.push_back("past_key_values_" + std::to_string(l));
+            present_names_.push_back("present_key_values_" + std::to_string(l));
+        }
         const std::size_t kv_elems = static_cast<std::size_t>(2) * nkv * max_kv * hd;
         auto dev = cmdpool->getVulkanDevice();
         for (int i = 0; i < nlayers; ++i) {
@@ -127,13 +131,10 @@ public:
 
     // Graph names for cache slot `i` (0-based SLOT index, not the layer
     // number). Named rather than inlined so the three places that build these
-    // strings cannot drift apart.
-    std::string past_name(int i) const {
-        return "past_key_values_" + std::to_string(layers_[i]);
-    }
-    std::string present_name(int i) const {
-        return "present_key_values_" + std::to_string(layers_[i]);
-    }
+    // strings cannot drift apart. Built once in the constructor: feedback()
+    // and resume_from() use them for every layer of every round.
+    const std::string &past_name(int i) const { return past_names_[i]; }
+    const std::string &present_name(int i) const { return present_names_[i]; }
 
     // 每层 past 的逻辑形状成 kv_len=0（buffer 复用，不重新分配）。必须在填其它
     // 输入之前调用，且之后要 upload()。
@@ -197,6 +198,7 @@ private:
     int nlayers_, nkv_, hd_, max_kv_;
     // Layer number per cache slot; 0..nlayers-1 unless the model is hybrid.
     std::vector<int> layers_;
+    std::vector<std::string> past_names_, present_names_;
     core::ElemKind cache_kind_;
 
     // fp16 and bf16 (an --act bf16 artifact's cache) share the 2-byte
@@ -210,7 +212,7 @@ private:
     // （buffer 走 prealloc_keep_ 复用，不重分配），所以最后要把 past 标回「数据
     // 在 GPU 上」——那块 buffer 里装的正是本轮的历史，不需要任何上传。
     void set_past_len_(int layer, int kv_len) {
-        const std::string name = past_name(layer);
+        const std::string &name = past_name(layer);
         rt_->ResizeInput(name, {1u, 2u, static_cast<uint32_t>(nkv_),
                                 static_cast<uint32_t>(kv_len),
                                 static_cast<uint32_t>(hd_)});
