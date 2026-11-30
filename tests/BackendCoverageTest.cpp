@@ -59,6 +59,7 @@ std::vector<Row> collect_capability_rows() {
 TEST(BackendCoverageTest, CapabilityTable) {
     const auto rows = collect_capability_rows();
     int both = 0, image_only = 0, buffer_only = 0, neither = 0;
+    (void)image_only;  // read only by LOG_INFO (compiled out in Release)
     LOG_INFO("=== op backend capability (image = image2DArray, "
              "buffer = SSBO; fp32 probe) ===");
     for (const auto &r : rows) {

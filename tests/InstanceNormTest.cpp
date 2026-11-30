@@ -127,6 +127,7 @@ bool in_close(const std::shared_ptr<Tensor<T>> &out, const torch::Tensor &ref,
     }
     float worst_err = 0.0f;
     int worst_i = -1;
+    (void)worst_i;  // read only by LOG_* (compiled out in Release)
     for (int i = 0; i < n; ++i) {
         float got;
         if constexpr (std::is_same_v<T, uint16_t>) {

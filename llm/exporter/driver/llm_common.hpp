@@ -452,37 +452,6 @@ inline bool register_gpu_argmax(const std::shared_ptr<Runtime> &rt,
     return register_gpu_topk(rt, tag, 1) > 0;
 }
 
-// ------------------------------------------------------------- sampling ----
-struct SampleParams {
-    float temperature = 0.0f;         // <= 0: greedy
-    int top_k = 0;                    // <= 0: keep the whole vocabulary
-    float top_p = 1.0f;               // >= 1: no nucleus cut
-    float repetition_penalty = 1.0f;  // 1: off
-};
-
-// Two entry points with the same distribution:
-//
-//   pick()      -- the whole fp16 logits row on the host.
-//   pick_topk() -- only the K largest logits (GPU TopK post-process), which
-//                  is what makes non-greedy decode cheap: K values instead of
-//                  a 151936-wide row read back and scanned every step.
-//
-// pick_topk() is exact, not a truncation. Every token outside the K
-// candidates has a logit <= the K-th candidate's (`bound`), and neither the
-// repetition penalty nor the temperature can lift it above that. So:
-//   - top_k = k: the k-th candidate strictly above `bound` proves the top-k
-//     set is the first k candidates; both paths then run the same float ops
-//     in the same order, so the token is bit-identical to pick().
-//   - top_p only: nucleus over the whole vocabulary. The unseen tail weighs
-//     at most (V-K)*exp(bound-max); when the cut lands on the same candidate
-//     with tail mass 0 and with the bound, the cut is known and the draw is
-//     the same as pick()'s.
-//   - temperature only: rejection. Draw over candidates + the tail's bound;
-//     a hit in the candidates is final. A hit in the tail reads the full row,
-//     and lands in the real tail or (for the slack between the bound and the
-//     real tail) redraws over the full row. The result has exactly the
-//     softmax distribution; only the RNG stream differs from pick().
-// Anything else falls back to pick() on the full row (`full_row`).
 // ------------------------------------------------------------ SegmentTuner --
 // Picks Runtime::set_graph_segment per row count q by measuring. Graph-mode
 // segments are recorded and submitted progressively, so the segment length
@@ -565,6 +534,38 @@ class SegmentTuner {
     std::map<int, State> state_;
 };
 
+// ------------------------------------------------------------- sampling ----
+struct SampleParams {
+    float temperature = 0.0f;         // <= 0: greedy
+    int top_k = 0;                    // <= 0: keep the whole vocabulary
+    float top_p = 1.0f;               // >= 1: no nucleus cut
+    float repetition_penalty = 1.0f;  // 1: off
+};
+
+// Two entry points with the same distribution:
+//
+//   pick()      -- the whole fp16 logits row on the host.
+//   pick_topk() -- only the K largest logits (GPU TopK post-process), which
+//                  is what makes non-greedy decode cheap: K values instead of
+//                  a 151936-wide row read back and scanned every step.
+//
+// pick_topk() is exact, not a truncation. Every token outside the K
+// candidates has a logit <= the K-th candidate's (`bound`); the temperature
+// keeps that order, and a repetition penalty below 1 (which raises a
+// positive logit) moves the bound to penalised(bound). So:
+//   - top_k = k: the k-th candidate strictly above `bound` proves the top-k
+//     set is the first k candidates; both paths then run the same float ops
+//     in the same order, so the token is bit-identical to pick().
+//   - top_p only: nucleus over the whole vocabulary. The unseen tail weighs
+//     at most (V-K)*exp(bound-max); when the cut lands on the same candidate
+//     with tail mass 0 and with the bound, the cut is known and the draw is
+//     the same as pick()'s.
+//   - temperature only: rejection. Draw over candidates + the tail's bound;
+//     a hit in the candidates is final. A hit in the tail reads the full row,
+//     and lands in the real tail or (for the slack between the bound and the
+//     real tail) redraws over the full row. The result has exactly the
+//     softmax distribution; only the RNG stream differs from pick().
+// Anything else falls back to pick() on the full row (`full_row`).
 class Sampler {
   public:
     explicit Sampler(uint64_t seed = 0) : rng_(seed) {}
@@ -643,12 +644,16 @@ class Sampler {
             bound = std::min(bound, cand_[i].v);
             if (idx[i] < 0 || idx[i] >= vocab) return fallback();
         }
-        if (sp.repetition_penalty != 1.0f)
+        if (sp.repetition_penalty != 1.0f && !history.empty()) {
             for (const uint32_t id : history)
                 for (auto &c : cand_)
                     if (static_cast<uint32_t>(c.id) == id)
-                        c.v = c.v > 0.0f ? c.v / sp.repetition_penalty
-                                         : c.v * sp.repetition_penalty;
+                        c.v = penalised_(c.v, sp.repetition_penalty);
+            // A penalty below 1 RAISES a logit: a history token outside the
+            // candidates may now sit above them, up to penalised(bound)
+            // (penalised() is increasing in v). Above 1 it only lowers.
+            bound = std::max(bound, penalised_(bound, sp.repetition_penalty));
+        }
         const auto better = [](const Cand &a, const Cand &b) {
             return a.v > b.v || (a.v == b.v && a.id < b.id);
         };
@@ -727,14 +732,17 @@ class Sampler {
         return sp.top_p > 0.0f && sp.top_p < 1.0f;
     }
 
+    // HF's rule: divide a positive logit, multiply a negative one.
+    static float penalised_(float v, float penalty) {
+        return v > 0.0f ? v / penalty : v * penalty;
+    }
+
     void apply_penalty_(const std::vector<uint32_t> &history, int vocab,
                         const SampleParams &sp) {
         if (sp.repetition_penalty == 1.0f) return;
         for (const uint32_t id : history) {
             if (id >= static_cast<uint32_t>(vocab)) continue;
-            float &v = logits_[id];
-            v = v > 0.0f ? v / sp.repetition_penalty
-                         : v * sp.repetition_penalty;
+            logits_[id] = penalised_(logits_[id], sp.repetition_penalty);
         }
     }
 
@@ -834,8 +842,8 @@ inline int sample_last_token(const std::shared_ptr<Runtime> &rt,
     const bool greedy = sp.temperature <= 0.0f && sp.repetition_penalty == 1.0f;
     // The full row decodes by the output's kind: fp16, or bf16 when the
     // artifact left `logits` bf16 (onnx2vkop --act bf16 keeps it fp16).
-    ElemKind lk = ElemKind::kFloat16;
-    if (auto l = rt->GetOutput("logits")) lk = l->elem_kind();
+    auto logits = rt->GetOutput("logits");
+    const ElemKind lk = logits ? logits->elem_kind() : ElemKind::kFloat16;
     sampler.set_logits_kind(lk);
     auto idx_out = topk_k > 0 ? rt->GetOutput("post_TopK1") : nullptr;
     // Called right after Run() returned (the round is complete), so the ids
@@ -853,22 +861,27 @@ inline int sample_last_token(const std::shared_ptr<Runtime> &rt,
         return ti->at(ti->num_elements() - k);
     }
 
-    // The full row, read lazily: the candidate path below may not need it.
-    std::shared_ptr<vkop::core::Tensor<uint16_t>> lg;
+    // The row width is the logits output's own (the embedding table's
+    // vocabulary is only a fallback for a shapeless output): the candidate
+    // path's tail bound and every full-row scan use the same width.
+    if (!logits) throw std::runtime_error("no 'logits' output");
+    auto lg = as_tensor<uint16_t>(logits);
     int vocab = 0, q = 1;
+    {
+        const auto shape = lg->getShape();
+        vocab = shape.empty() ? 0 : shape.back();
+        q = shape.size() >= 2 ? shape[shape.size() - 2] : 1;
+        if (vocab <= 0 || q <= 0) {
+            vocab = fallback_vocab;
+            q = vocab > 0 ? lg->num_elements() / vocab : 1;
+        }
+    }
+    // The full row, read lazily: the candidate path below may not need it.
+    bool row_read = false;
     auto full_row = [&]() -> const uint16_t * {
-        if (!lg) {
-            auto logits = rt->GetOutput("logits");
-            if (!logits) throw std::runtime_error("no 'logits' output");
-            lg = as_tensor<uint16_t>(logits);
+        if (!row_read) {
             lg->copyToCPU(cp);
-            const auto shape = lg->getShape();
-            vocab = shape.empty() ? 0 : shape.back();
-            q = shape.size() >= 2 ? shape[shape.size() - 2] : 1;
-            if (vocab <= 0 || q <= 0) {
-                vocab = fallback_vocab;
-                q = vocab > 0 ? lg->num_elements() / vocab : 1;
-            }
+            row_read = true;
         }
         return reinterpret_cast<const uint16_t *>(lg->data().data()) +
                static_cast<std::ptrdiff_t>(q - 1) * vocab;
@@ -887,8 +900,7 @@ inline int sample_last_token(const std::shared_ptr<Runtime> &rt,
         const uint16_t *vals =
             reinterpret_cast<const uint16_t *>(vt->data().data()) + off;
         const int *ids = ti->data().data() + off;
-        const int v = fallback_vocab;
-        const int tok = sampler.pick_topk(vals, ids, k, v, history, sp,
+        const int tok = sampler.pick_topk(vals, ids, k, vocab, history, sp,
                                           full_row);
         // VKOP_TOPK_VERIFY: the candidates must be exactly the row's k
         // largest values (as a multiset) -- the premise the exactness
@@ -958,6 +970,9 @@ class DecodeInputs {
           arch_(arch) {
         ds_zero_.assign(static_cast<size_t>(arch_.hidden), 0);
         ds_shape_ = {1u, static_cast<uint32_t>(arch_.hidden)};
+        for (int d = 0; d < 3; ++d)
+            ds_names_[d] = "deepstack_embeds_" + std::to_string(d);
+        upload_too_ = std::getenv("VKOP_ZC_UPLOAD") != nullptr;
     }
 
     const std::vector<uint32_t> &ds_shape() const { return ds_shape_; }
@@ -998,8 +1013,7 @@ class DecodeInputs {
             if (arch_.has_deepstack && want("deepstack")) {
                 size_t ne = 1;
                 for (auto d : ds_shape_) ne *= d;
-                for (int d = 0; d < 3; ++d)
-                    zero_import("deepstack_embeds_" + std::to_string(d), ne);
+                for (const auto &nm : ds_names_) zero_import(nm, ne);
             }
             if (arch_.has_image_pad_mask) {
                 auto t = rt_->GetInput("image_pad_mask");
@@ -1037,8 +1051,7 @@ class DecodeInputs {
     // absolute position (rope delta included); `kv_len` the attention_bias
     // length (cache rows read this step + 1).
     void step(const uint16_t *emb, int64_t pos, int kv_len) {
-        const bool upload_too =
-            zerocopy_ && std::getenv("VKOP_ZC_UPLOAD") != nullptr;
+        const bool upload_too = zerocopy_ && upload_too_;
         bool ie_imp, pid_imp, ab_imp, ds_imp[3] = {true, true, true},
                                       pm_imp = true;
         {
@@ -1087,9 +1100,8 @@ class DecodeInputs {
         }
         if (arch_.has_deepstack) {
             for (int d = 0; d < 3; ++d) {
-                const std::string nm = "deepstack_embeds_" + std::to_string(d);
-                rt_->ResizeInput(nm, ds_shape_);
-                auto t = as_tensor<uint16_t>(rt_->GetInput(nm));
+                rt_->ResizeInput(ds_names_[d], ds_shape_);
+                auto t = as_tensor<uint16_t>(rt_->GetInput(ds_names_[d]));
                 ds_imp[d] = t->is_host_imported();
                 if (!ds_imp[d]) t->fillToCPU(ds_zero_.data());
             }
@@ -1122,10 +1134,7 @@ class DecodeInputs {
         if (arch_.has_deepstack)
             for (int d = 0; d < 3; ++d)
                 if (upload_too || !ds_imp[d])
-                    upload_input(cp_,
-                                 rt_->GetInput("deepstack_embeds_" +
-                                               std::to_string(d)),
-                                 batch);
+                    upload_input(cp_, rt_->GetInput(ds_names_[d]), batch);
         if (arch_.has_image_pad_mask && (upload_too || !pm_imp))
             upload_input(cp_, rt_->GetInput("image_pad_mask"), batch);
         batch->end();
@@ -1146,9 +1155,11 @@ class DecodeInputs {
     ModelArch arch_;
     std::vector<uint16_t> ds_zero_;
     std::vector<uint32_t> ds_shape_;
+    std::string ds_names_[3];
     std::vector<uint16_t> zeros_;
     std::vector<uint16_t> emb_bits_;  // the bf16 copy of a decode row
     bool zerocopy_ = false;
+    bool upload_too_ = false;   // VKOP_ZC_UPLOAD (bisection aid)
     bool reported_ok_ = false;
     bool reported_unavailable_ = false;
 };

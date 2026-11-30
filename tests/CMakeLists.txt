@@ -93,6 +93,7 @@ set(TEST_SOURCES
     ConvWeightLayoutTest.cpp
     ConvTransposeTest.cpp
     Bf16ActivationTest.cpp
+    SamplerTest.cpp
     Bf16ElementwiseTest.cpp
     Bf16DataMoveTest.cpp
     WeightPagerBf16Test.cpp
