@@ -1324,7 +1324,9 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
         };
         const AttnRun f16 = run(false);
         const AttnRun r = run(true);
-        if (!c.big_qk) EXPECT_EQ(r.route, f16.route) << c.why;
+        if (!c.big_qk) {
+            EXPECT_EQ(r.route, f16.route) << c.why;
+        }
         const auto ref = attn_ref(c.H, c.Hkv, c.S, c.D, c.kv, q, k, v,
                                   c.mask ? &mask : nullptr, scale, c.causal);
         double worst = 0;
@@ -1341,6 +1343,14 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
 // fold transposes its already-scaled K back and uses online attention instead.
 TEST(Bf16ActivationTest, H3AttentionMatchesUnfusedBf16) {
     Env e;
+    // The coop8 flash kernel is Apple-only (attention_flash_coop8.comp); every
+    // other device falls back to the SIMT -DBF16 flash kernel by design (see
+    // ops/Attention.hpp flash_route). The route assertion below only holds
+    // where coop8 exists; the numeric checks run everywhere.
+    const char *c8env = std::getenv("VKOP_COOP8");
+    const bool apple = vkop::core::device_supports_apple_coop8(
+                           e.dev->device_traits()) &&
+                       (c8env == nullptr || std::atoi(c8env) != 0);
     for (const auto &c : std::vector<std::pair<int, int>>{{56, 1018}, {2, 1019}}) {
         const int H = c.first, S = c.second, D = 128;
         const std::vector<int> shape{1, H, S, D};
@@ -1381,7 +1391,14 @@ TEST(Bf16ActivationTest, H3AttentionMatchesUnfusedBf16) {
                                  {{"h3_self_attention", "1"}});
         attention->onExecute({q, k, v}, {fused}, 0);
         submit(e, attention.get());
-        EXPECT_EQ(attention->route_tag(), "flash_coop8");
+        // Apple takes the coop8 flash kernel; every other device the SIMT
+        // flash kernel. Both are bf16-correct, so only pin the route where the
+        // coop8 module exists.
+        if (apple) {
+            EXPECT_EQ(attention->route_tag(), "flash_coop8");
+        } else {
+            EXPECT_FALSE(attention->route_tag().empty());
+        }
 
         const auto ref = read_bf16(e, baseline);
         const auto got = read_bf16(e, fused);

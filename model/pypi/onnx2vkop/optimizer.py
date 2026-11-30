@@ -805,11 +805,23 @@ class ONNXOptimizer:
             dim = tensor_type.shape.dim
             # assert len(dim) == 4, "Input shape must be 4D"
             fixed_shape = []
-            for d in dim:
+            for _axis, d in enumerate(dim):
                 if d.HasField("dim_value"):
                     fixed_shape.append(d.dim_value)
                 elif d.HasField("dim_param"):
-                    fixed_shape.append(batch_size)
+                    # Only the BATCH axis (0) gets the concrete batch_size; any
+                    # other symbolic dim stays dynamic (-1). Substituting
+                    # batch_size for EVERY dim_param fabricated seq=1 (and
+                    # kv_len=1) on a dynamic graph, and onnxsim's shape
+                    # inference then believed the fabricated size: the
+                    # unit-axis Transpose pass saw [1,1,4,128] for an H3 K
+                    # transpose whose real shape is [1,seq,4,128], "proved" it
+                    # moved only size-1 axes, and rewrote a real transpose into
+                    # a Reshape -- breaking the opt-in H3 attention fusion
+                    # (test_h3_attention::test_cli_opt_in_runs_after_bf16_domain).
+                    # A concrete dim the model never declared is a wrong answer
+                    # waiting to happen; -1 keeps onnxsim from folding on a lie.
+                    fixed_shape.append(batch_size if _axis == 0 else -1)
                 else:
                     fixed_shape.append(1)
             input_shapes[name] = fixed_shape

@@ -177,6 +177,14 @@ float buffer_erf(float x) {
     const float a4 = -1.453152027;
     const float a5 =  1.061405429;
     const float p  =  0.3275911;
+    // NaN in -> NaN out (torch.erf / the std::erf reference). Without this the
+    // polynomial's `sign(x)` is implementation-defined for NaN (Intel returns
+    // 0) and the `0 * NaN` product then folds to 0 under the driver's
+    // contraction, so erf(NaN) came back 0 instead of NaN. Checked first, like
+    // clip.comp's bounds guard, so no later op can turn it into a number.
+    if (isnan(x)) {
+        return x;
+    }
     float sign = sign(x);
     x = abs(x);
     float t = 1.0 / (1.0 + p * x);

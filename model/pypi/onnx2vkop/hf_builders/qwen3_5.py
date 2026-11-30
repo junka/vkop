@@ -890,12 +890,23 @@ def build(config, dtype, index) -> GraphSpec:
         # Attention boundary then rejects the bias dtype.
         common.warn("qwen3_5 traces at fp16 regardless of --hf-trace-dtype")
         dtype = torch.float16
+    # `export_graph_onnx` hands the FULL checkpoint config (`Qwen3_5Config`,
+    # with a nested text_config + vision_config). AutoModelForCausalLM maps
+    # that to Qwen3_5ForCausalLM, whose __init__ passes the config straight to
+    # Qwen3_5TextModel -- which reads config.vocab_size/hidden_size, absent on
+    # the full config (transformers 5.3.0). The TEXT sub-config is the right
+    # argument; the wrapper already resolves model.model.language_model /
+    # model.model for either the conditional-generation or the text-only class
+    # (Qwen3_5LM.__init__ getattr fallback). A bare text config has no
+    # `text_config`, so it falls through to itself.
+    model_cfg = getattr(config, "text_config", config)
     with torch.device("meta"):
         # dtype is REQUIRED: from_config defaults to fp32 (see above).
         try:
-            model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+            model = AutoModelForCausalLM.from_config(model_cfg, dtype=dtype)
         except TypeError:
-            model = AutoModelForCausalLM.from_config(config, torch_dtype=dtype)
+            model = AutoModelForCausalLM.from_config(model_cfg,
+                                                     torch_dtype=dtype)
     model.eval()
     import os
     mtp = os.environ.get("VKOP_MTP", "0") == "1"
