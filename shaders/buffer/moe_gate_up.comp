@@ -25,6 +25,10 @@
 // as float16_t.
 
 #include "../common/buffer_common.comp"
+#ifdef SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #define LANES 32
 #define BAND 8
@@ -102,19 +106,32 @@ void gemv() {
         g = moe_row_dot(xbase, gbase, H, lane);
         u = moe_row_dot(xbase, ubase, H, lane);
     }
-    red_g[lid] = g;
-    red_u[lid] = u;
-    barrier();
-    for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
-        if (lane < off) {
-            red_g[lid] += red_g[lid + off];
-            red_u[lid] += red_u[lid + off];
-        }
+#ifdef SUBGROUP
+    // A 32-wide subgroup is exactly one output's lane team (lid / LANES):
+    // fold it in registers, no shared round trip and no barrier. The size
+    // test is uniform, so the shared tree below stays legal as the fallback.
+    if (gl_SubgroupSize == uint(LANES)) {
+        g = subgroupAdd(g);
+        u = subgroupAdd(u);
+    } else
+#endif
+    {
+        red_g[lid] = g;
+        red_u[lid] = u;
         barrier();
+        for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
+            if (lane < off) {
+                red_g[lid] += red_g[lid + off];
+                red_u[lid] += red_u[lid + off];
+            }
+            barrier();
+        }
+        g = red_g[lid];
+        u = red_u[lid];
     }
     if (lane == 0u && live) {
-        float gs = red_g[lid];
-        float us = red_u[lid];
+        float gs = g;
+        float us = u;
         if (uP.w_fmt == MOE_FMT_INT8) {
             gs *= uScale.data[e * 2u * I + row];
             us *= uScale.data[e * 2u * I + I + row];

@@ -61,10 +61,17 @@ uint kq_code(uint row, uint k, uint C) {
     return q;
 }
 
+// x / uP.group without an integer divide when the group is a power of two
+// (every real kq group so far: 32/64/128); the host only promises % 32 == 0.
+uint moe_div_group(uint x) {
+    const uint g = uint(uP.group);
+    return (g & (g - 1u)) == 0u ? x >> uint(findLSB(g)) : x / g;
+}
+
 vec2 kq_scale_zero(uint row, uint k, uint C) {
-    const uint ngr = C / uint(uP.group);
+    const uint ngr = moe_div_group(C);
     return unpackHalf2x16(
-        floatBitsToUint(uScale.data[row * ngr + k / uint(uP.group)]));
+        floatBitsToUint(uScale.data[row * ngr + moe_div_group(k)]));
 }
 
 // One dequantized kq weight (the grouped SIMT tile's per-element read).
@@ -109,7 +116,7 @@ float kq_block_dot(uint wb, vec4 av[8]) {
 // sum a s (q - z) = s (sum a q - z sum a).
 float moe_kq_block(uint xb, uint row, uint C, uint kb) {
     const uint nb = C >> 5;
-    const uint ngr = C / uint(uP.group);
+    const uint ngr = moe_div_group(C);
     vec4 av[8];
     moe_act_block(xb + kb * 32u, av);
     const vec4 a4 = av[0] + av[1] + av[2] + av[3] + av[4] + av[5] + av[6] +
@@ -117,7 +124,7 @@ float moe_kq_block(uint xb, uint row, uint C, uint kb) {
     const float asum = a4.x + a4.y + a4.z + a4.w;
     const float d = kq_block_dot((row * nb + kb) * uint(uP.w_fmt), av);
     const vec2 sz = unpackHalf2x16(floatBitsToUint(
-        uScale.data[row * ngr + kb / (uint(uP.group) >> 5)]));
+        uScale.data[row * ngr + moe_div_group(kb * 32u)]));
     return sz.x * (d * 255.0 - sz.y * asum);
 }
 

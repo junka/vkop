@@ -143,14 +143,21 @@ _SECONDARY: Dict[tuple, List[str]] = {
     # Keyed by (op, backend). Buffer and image paths never share a shader,
     # so listing them under the wrong backend just ships dead bytes.
     # MoE prefill on Apple: the coop8 GEMM's grouped build (MoeFFN.hpp).
+    # The _sg builds fold the decode GEMV's 32-lane team with subgroupAdd; the
+    # runtime swaps the primary key for <key>_sg when the device advertises
+    # subgroup arithmetic, so they ship with the op.
     ("MoeGateUp", "buffer"): ["buffer_matmul_coop8_moe",
                               "buffer_matmul_coop8_moe32",
                               "buffer_matmul_coop8_moe16",
-                              "buffer_matmul_coop8_moe8"],
+                              "buffer_matmul_coop8_moe8",
+                              "buffer_moe_gate_up_sg",
+                              "buffer_moe_gate_up_fp16_sg"],
     ("MoeDown", "buffer"): ["buffer_matmul_coop8_moe",
                             "buffer_matmul_coop8_moe32",
                             "buffer_matmul_coop8_moe16",
-                            "buffer_matmul_coop8_moe8"],
+                            "buffer_matmul_coop8_moe8",
+                            "buffer_moe_down_sg",
+                            "buffer_moe_down_fp16_sg"],
     ("MatMul", "buffer"): [
         # MatMul hadamard=256 (tag_hadamard_matmul): the fast transform that
         # replaces a GEMM against the normalized regular Hadamard of order 256.

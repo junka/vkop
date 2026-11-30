@@ -1148,6 +1148,12 @@ vkop_shader_variant(buffer_rmsnorm_sg buffer/rmsnorm -DSUBGROUP)
 vkop_shader_variant(buffer_rmsnorm_fp16_sg buffer/rmsnorm -DFP16 -DSUBGROUP)
 vkop_shader_variant(buffer_softmax_sg buffer/softmax -DSUBGROUP)
 vkop_shader_variant(buffer_softmax_fp16_sg buffer/softmax -DFP16 -DSUBGROUP)
+# MoE decode GEMV (mode 0): a 32-lane team per output row folds with one
+# subgroupAdd when the subgroup is 32 wide instead of a 6-barrier shared tree.
+vkop_shader_variant(buffer_moe_gate_up_sg buffer/moe_gate_up -DSUBGROUP)
+vkop_shader_variant(buffer_moe_gate_up_fp16_sg buffer/moe_gate_up -DFP16 -DSUBGROUP)
+vkop_shader_variant(buffer_moe_down_sg buffer/moe_down -DSUBGROUP)
+vkop_shader_variant(buffer_moe_down_fp16_sg buffer/moe_down -DFP16 -DSUBGROUP)
 # MatMul's fused attention row softmax (matmul16_softmax) reduces each row with
 # the same two trees; the -DSUBGROUP build is the base module with only that
 # function's reduce swapped, so the host may prefer it for every MatMul.

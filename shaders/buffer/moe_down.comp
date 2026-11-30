@@ -25,6 +25,10 @@
 // fp32 accumulation in both builds.
 
 #include "../common/buffer_common.comp"
+#ifdef SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #define LANES 32
 #define BAND 8
@@ -98,12 +102,18 @@ void gemv() {
         // (Qwen1.5-MoE: I = 1408 -> 44 blocks = two rounds with 12 of 32 lanes
         // busy in the second); flattened, top_k * 44 = 176 -> 5.5 rounds.
         const uint nb = I >> 5;
+        // (s, kb) = (j / nb, j % nb), stepped instead of divided per block.
+        uint s = lane / nb;
+        uint kb = lane - s * nb;
         for (uint j = lane; j < K * nb; j += LANES) {
-            const uint s = j / nb;
             const uint ts = t * K + s;
             const uint e = moe_expert_of(ts);
-            acc += float(uRW.data[ts]) *
-                   moe_kq_block(ts * I, e * H + row, I, j - s * nb);
+            acc += float(uRW.data[ts]) * moe_kq_block(ts * I, e * H + row, I, kb);
+            kb += LANES;
+            while (kb >= nb) {
+                kb -= nb;
+                ++s;
+            }
         }
     } else if (live) {
         for (uint s = 0u; s < K; ++s) {
@@ -117,14 +127,23 @@ void gemv() {
             acc += wt * part;
         }
     }
-    red[lid] = acc;
-    barrier();
-    for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
-        if (lane < off) red[lid] += red[lid + off];
+#ifdef SUBGROUP
+    // One 32-wide subgroup per output row (see moe_gate_up.comp).
+    if (gl_SubgroupSize == uint(LANES)) {
+        acc = subgroupAdd(acc);
+    } else
+#endif
+    {
+        red[lid] = acc;
         barrier();
+        for (uint off = LANES / 2u; off > 0u; off >>= 1u) {
+            if (lane < off) red[lid] += red[lid + off];
+            barrier();
+        }
+        acc = red[lid];
     }
     if (lane == 0u && live) {
-        uOut.data[t * H + row] = ELEM(red[lid]);
+        uOut.data[t * H + row] = ELEM(acc);
     }
 }
 
