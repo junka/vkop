@@ -339,20 +339,15 @@ class Engine {
         };
         emit(static_cast<uint32_t>(next_id));
 
-        std::string reason = "length";
-        if (is_stop(static_cast<uint32_t>(next_id))) {
-            reason = "stop";
-        } else {
-            if (mtp_usable_(sp)) {
-                mtp_decode_(next_id, out_ids, max_new, hooks, st, reason, emit);
-            }
-            if (reason == "length" &&
-                !is_stop(static_cast<uint32_t>(next_id)))
-                plain_decode_(next_id, out_ids, max_new, sp, hooks, reason,
-                              emit);
-            else if (is_stop(static_cast<uint32_t>(next_id)))
-                reason = "stop";
-        }
+        // Each decoder returns with reason "stop" once it emits a stop token
+        // or should_stop fires; MTP hands whatever budget is left (it bails
+        // out early on a graph it cannot drive) to the plain loop.
+        std::string reason =
+            is_stop(static_cast<uint32_t>(next_id)) ? "stop" : "length";
+        if (reason == "length" && mtp_usable_(sp))
+            mtp_decode_(next_id, out_ids, max_new, hooks, st, reason, emit);
+        if (reason == "length")
+            plain_decode_(next_id, out_ids, max_new, sp, hooks, reason, emit);
         if (ring_) kv_base_ = dec_base_;
         if (sampler_.fast_picks + sampler_.full_picks > 0 &&
             (sp.temperature > 0.0f || sp.repetition_penalty != 1.0f)) {
@@ -418,6 +413,17 @@ class Engine {
         if (rows == 0)
             throw std::runtime_error(
                 "--kv-dump: the KV window holds nothing yet");
+        // load_kv refuses both: don't write a file nobody can read back.
+        if (lin_->present())
+            throw std::runtime_error(
+                "--kv-dump: a linear-attention model's state is not in the "
+                "file; the prefix cache is unsupported for it");
+        // The file stores rows from position 0 in physical order; a ring
+        // that has slid holds a rotated suffix instead.
+        if (ring_ && (kv_base_ != 0 || kv_head_ != 0))
+            throw std::runtime_error(
+                "--kv-dump: the KV ring has slid past position 0 (base " +
+                std::to_string(kv_base_) + ")");
         const auto t0 = std::chrono::steady_clock::now();
         const std::string tmp = path + ".tmp";
         TmpFile guard{tmp, opt_.tag};
@@ -555,6 +561,14 @@ class Engine {
         covered_mm_.assign(covered_ids_.size(), 0);
         covered_spans_.clear();
         kv_->resume_from(static_cast<int>(rows));
+        if (ring_) {
+            // The rows landed in physical slots 0..rows-1: logical row j at
+            // slot j. Without this the ring prefill sees an empty window and
+            // recomputes everything the file just restored.
+            kv_base_ = 0;
+            kv_head_ = 0;
+            kv_resident_ = static_cast<int>(rows);
+        }
         kv_file_rows_ = rows;
         log("--kv-warm: %u rows (%.0f MB) resumed in %.0f ms", rows,
             static_cast<double>(layer_bytes) * nlayers / 1048576.0,
@@ -576,28 +590,12 @@ class Engine {
         for (int q : qs) {
             if (q <= 0) continue;
             rt_->invalidate_replay();
-            const uint32_t uq = static_cast<uint32_t>(q);
-            std::vector<uint32_t> qids(uq, tok_id);
-            auto emb = embed_lookup(embed_table_, qids, vocab_, arch_.hidden);
-            const bool three = arch_.position_ids_dims == 3;
-            std::vector<int64_t> pos(static_cast<size_t>(q) * (three ? 3 : 1));
-            for (size_t i = 0; i < pos.size(); ++i)
-                pos[i] = past + rope_delta_ + static_cast<int64_t>(i % q);
-            auto ab = causal_bias(q, past + q);
+            const std::vector<uint32_t> qids(static_cast<size_t>(q), tok_id);
             std::vector<double> run_v, wall_v;
             const int warm = 3 + seg_tuner_.trials();
             for (int r = 0; r < reps + warm; ++r) {
                 auto tw = std::chrono::steady_clock::now();
-                fill_fp16_input(rt_, "inputs_embeds",
-                                {1u, uq, static_cast<uint32_t>(arch_.hidden)},
-                                emb.data());
-                fill_i64_input(rt_, "position_ids",
-                               three ? std::vector<uint32_t>{3u, 1u, uq}
-                                     : std::vector<uint32_t>{1u, uq},
-                               pos.data());
-                fill_fp16_input(rt_, "attention_bias",
-                                {1u, 1u, uq, static_cast<uint32_t>(past + q)},
-                                ab.data());
+                fill_rows_(qids, past + rope_delta_, past);
                 kv_->resume_from(past);
                 fill_mtp_ids(rt_, cmdpool_,
                              std::vector<int64_t>(static_cast<size_t>(q), -1));
@@ -860,18 +858,11 @@ class Engine {
     // The kernel addresses cache rows at the bound buffer's pitch (its
     // allocated rows), so a layer's live rows are 2*nkv blocks `pitch` apart.
     int kv_pitch_(int layer) {
-        const std::string name = arch_.kv_in(layer);
-        auto t = rt_->GetInput(name);
-        if (!t) throw std::runtime_error("--kv-cache: no " + name);
-        size_t bytes = 0;
-        if (is_half16(arch_.cache_kind))
-            bytes = core::as_tensor<uint16_t>(t)->as_storage_buffer(dev_)->getSize();
-        else
-            bytes = core::as_tensor<int8_t>(t)->as_storage_buffer(dev_)->getSize();
+        const size_t bytes = kv_buffer_(layer)->getSize();
         const int pitch =
             static_cast<int>(bytes / (kv_row_vals_() * kv_elem_bytes_()));
         if (pitch < 1)
-            throw std::runtime_error("--kv-cache: " + name +
+            throw std::runtime_error("--kv-cache: " + arch_.kv_in(layer) +
                                      " has no cache buffer");
         return pitch;
     }
@@ -958,61 +949,7 @@ class Engine {
         // 0 and they are equal.
         int P = 0, P_abs = 0;
         if (ring_) {
-            // Move the window to where the round will end: tokens older than
-            // L-W are never in the ring nor seen by any query, so they are not
-            // computed at all. An image is kept or dropped whole.
-            int nb = std::max(kv_base_, L - W);
-            for (const auto &s : p.spans)
-                if (s.start < nb && nb < s.start + s.count)
-                    nb = s.start + s.count;
-            if (nb > kv_base_ + kv_resident_) {
-                kv_resident_ = 0;
-                kv_head_ = 0;
-            } else {
-                const int drop = nb - kv_base_;
-                kv_head_ = (kv_head_ + drop) % W;
-                kv_resident_ -= drop;
-            }
-            kv_base_ = nb;
-            // The resident rows must be exactly ids[kv_base ...) (types and
-            // image spans included).
-            bool ok = !no_reuse && kv_resident_ > 0 &&
-                      kv_resident_ <= L - kv_base_ &&
-                      covered_ids_.size() >=
-                          static_cast<size_t>(kv_base_ + kv_resident_) &&
-                      covered_mm_.size() >=
-                          static_cast<size_t>(kv_base_ + kv_resident_);
-            for (int i = 0; ok && i < kv_resident_; ++i)
-                ok = covered_ids_[kv_base_ + i] == ids[kv_base_ + i] &&
-                     covered_mm_[kv_base_ + i] == mtt[kv_base_ + i];
-            size_t j = 0;
-            for (const auto &s : covered_spans_) {
-                if (!ok) break;
-                if (j >= p.spans.size()) {
-                    ok = false;
-                    break;
-                }
-                if (s.start + s.count <= kv_base_) {
-                    ++j;
-                    continue;
-                }
-                if (s.start >= kv_base_ + kv_resident_) break;
-                ok = p.spans[j].start == s.start &&
-                     p.spans[j].count == s.count && p.spans[j].block == s.block;
-                ++j;
-            }
-            for (; ok && j < p.spans.size(); ++j)
-                ok = p.spans[j].start >= kv_base_ + kv_resident_;
-            if (ok) {
-                P = kv_resident_;
-            } else {
-                if (kv_resident_ > 0)
-                    std::printf("[prefill] ring prefix mismatch (KV covered "
-                                "%d..%d) -- full recompute\n", kv_base_,
-                                kv_base_ + kv_resident_);
-                kv_resident_ = 0;
-                P = 0;
-            }
+            P = ring_resume_(p, mtt, no_reuse);
             P_abs = kv_base_ + kv_resident_;
         } else if (!no_reuse && !covered_ids_.empty()) {
             // Longest common prefix; image spans may not be cut and must be the
@@ -1253,6 +1190,53 @@ class Engine {
                            std::chrono::steady_clock::now() - t_wall).count();
     }
 
+    // KV ring: place this round's window and keep what the ring still holds
+    // of it. Returns the rows reused (the graph's kv_past); kv_base_,
+    // kv_head_ and kv_resident_ describe the window afterwards.
+    //
+    // A resident row is reusable only when the prompt repeats the WHOLE
+    // sequence it was computed from -- its K/V depends on every earlier
+    // token, those that already gave way included -- so the test is the
+    // plain longest common prefix against covered_ids_. Without one the
+    // window re-anchors from position 0: the old kv_base_ belongs to another
+    // sequence, and keeping it would skip computing in-window rows.
+    int ring_resume_(const Prompt &p, const std::vector<int32_t> &mtt,
+                     bool no_reuse) {
+        const int L = static_cast<int>(p.ids.size());
+        const int W = max_kv_;
+        // Tokens older than L-W are never in the ring nor seen by any query,
+        // so they are not computed at all. An image is kept or dropped whole.
+        auto window_start = [&](int floor) {
+            int nb = std::max(floor, L - W);
+            for (const auto &s : p.spans)
+                if (s.start < nb && nb < s.start + s.count)
+                    nb = s.start + s.count;
+            return nb;
+        };
+        int match = 0;
+        if (!no_reuse && kv_resident_ > 0)
+            match = reusable_prefix(covered_ids_, p.ids, &covered_mm_, &mtt,
+                                    &covered_spans_, &p.spans);
+        const int keep_end = std::min(kv_base_ + kv_resident_, match);
+        // Rows before kv_base_ are gone: a window that reuses cannot start
+        // before it.
+        const int nb = window_start(keep_end > kv_base_ ? kv_base_ : 0);
+        if (keep_end > nb) {
+            kv_head_ = (kv_head_ + (nb - kv_base_)) % W;
+            kv_resident_ = keep_end - nb;
+            kv_base_ = nb;
+            return kv_resident_;
+        }
+        if (kv_resident_ > 0 && !no_reuse)
+            std::printf("[prefill] ring prefix mismatch (KV covered %d..%d, "
+                        "common prefix %d) -- full recompute\n", kv_base_,
+                        kv_base_ + kv_resident_, match);
+        kv_resident_ = 0;
+        kv_head_ = 0;
+        kv_base_ = window_start(0);
+        return 0;
+    }
+
     void dump_prefix_debug_(const std::vector<uint32_t> &ids, size_t match) {
         const size_t lo = match > 40 ? match - 40 : 0;
         const size_t hi =
@@ -1269,6 +1253,30 @@ class Engine {
                          pb.c_str(), i == match ? " <-- diverges" : "");
         }
         std::fflush(stderr);
+    }
+
+    // inputs_embeds / position_ids / attention_bias for q = ids.size() rows
+    // at positions pos0, pos0+1, ... (every MRoPE axis alike: text rows),
+    // attending to `past` cached rows plus themselves.
+    void fill_rows_(const std::vector<uint32_t> &ids, int64_t pos0, int past) {
+        const int q = static_cast<int>(ids.size());
+        const uint32_t uq = static_cast<uint32_t>(q);
+        const auto emb = embed_lookup(embed_table_, ids, vocab_, arch_.hidden);
+        fill_fp16_input(rt_, "inputs_embeds",
+                        {1u, uq, static_cast<uint32_t>(arch_.hidden)},
+                        emb.data());
+        const bool three = arch_.position_ids_dims == 3;
+        std::vector<int64_t> pos(static_cast<size_t>(q) * (three ? 3 : 1));
+        for (size_t i = 0; i < pos.size(); ++i)
+            pos[i] = pos0 + static_cast<int64_t>(i % ids.size());
+        fill_i64_input(rt_, "position_ids",
+                       three ? std::vector<uint32_t>{3u, 1u, uq}
+                             : std::vector<uint32_t>{1u, uq},
+                       pos.data());
+        const auto ab = causal_bias(q, past + q);
+        fill_fp16_input(rt_, "attention_bias",
+                        {1u, 1u, uq, static_cast<uint32_t>(past + q)},
+                        ab.data());
     }
 
     static void fill_i32_input_(const std::shared_ptr<core::Runtime> &rt,
@@ -1326,7 +1334,7 @@ class Engine {
         const int K = 1 + D;
         const uint32_t uK = static_cast<uint32_t>(K);
         const int kk = std::max(1, topk_k_);   // top-k entries per row
-        const bool three = arch_.position_ids_dims == 3;
+        const std::vector<int64_t> neg(static_cast<size_t>(K), -1);
         std::vector<std::shared_ptr<core::ITensor>> outs = {
             rt_->GetOutput("post_TopK1"), o1};
         if (D == 2) outs.push_back(o2);
@@ -1362,23 +1370,7 @@ class Engine {
             std::vector<uint32_t> rows = {static_cast<uint32_t>(next_id)};
             for (int j = 0; j < D; ++j)
                 rows.push_back(static_cast<uint32_t>(draft[j]));
-            auto emb = embed_lookup(embed_table_, rows, vocab_, arch_.hidden);
-            std::vector<int64_t> pos(static_cast<size_t>(K) * (three ? 3 : 1));
-            for (size_t i = 0; i < pos.size(); ++i)
-                pos[i] = dec_base_ + past + rope_delta_ +
-                         static_cast<int64_t>(i % K);
-            auto ab = causal_bias(K, past + K);
-            fill_fp16_input(rt_, "inputs_embeds",
-                            {1u, uK, static_cast<uint32_t>(arch_.hidden)},
-                            emb.data());
-            fill_i64_input(rt_, "position_ids",
-                           three ? std::vector<uint32_t>{3u, 1u, uK}
-                                 : std::vector<uint32_t>{1u, uK},
-                           pos.data());
-            fill_fp16_input(rt_, "attention_bias",
-                            {1u, 1u, uK, static_cast<uint32_t>(past + K)},
-                            ab.data());
-            const std::vector<int64_t> neg(static_cast<size_t>(K), -1);
+            fill_rows_(rows, dec_base_ + past + rope_delta_, past);
             fill_i64_input(rt_, "mtp_ids", {1u, uK}, neg.data());
             kv_->resume_from(past);
             {
