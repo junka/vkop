@@ -159,6 +159,7 @@ _SECONDARY: Dict[tuple, List[str]] = {
                             "buffer_moe_down_sg",
                             "buffer_moe_down_fp16_sg"],
     ("MatMul", "buffer"): [
+        "buffer_matmul_bf16_w4_coop",
         # MatMul hadamard=256 (tag_hadamard_matmul): the fast transform that
         # replaces a GEMM against the normalized regular Hadamard of order 256.
         "buffer_hadamard256",
@@ -753,6 +754,16 @@ FP8_HW_KEYS: tuple = (
 # gated at RUN time on VKOP_DP4A, so a model that carries it and a device that
 # lacks the feature are both harmless: the route simply is not selected.
 DP4A_KEYS: tuple = ("buffer_matmul_ksplit_w8a8_dp4a",)
+# Compiled only when glslc supports native BF16 cooperative matrices
+# (BFloat16CooperativeMatrixKHR), which needs Vulkan headers that declare
+# VK_KHR_shader_bfloat16 and a shaderc that accepts GL_EXT_bfloat16 inside a
+# coopmat. Same conditional group treatment as FP8_HW_KEYS and DP4A_KEYS: a
+# master built with an older toolchain has none, which is a configuration
+# rather than a gap. The route is additionally gated at RUN time on
+# VK_KHR_shader_bfloat16, its coopmat feature, the 16x16x16 BF16 tile and
+# vulkanMemoryModel, so a model that carries the key on a device that lacks
+# them simply keeps the software BF16 MatMul.
+BF16_COOP_KEYS: tuple = ("buffer_matmul_bf16_w4_coop",)
 
 
 def _primary_keys(op: str, backend: str, emit_fp16: bool) -> Iterable[str]:

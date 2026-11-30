@@ -289,6 +289,14 @@ the runtime reads shaders only from there — `libvkop` links no SPIR-V of its
 own. So editing a shader and rebuilding `vkop_shaders.bin` changes nothing for
 an artifact that is already on disk: the model must be **reconverted**.
 
+An exception, when the model only needs a shader it did not carry: a patch
+that adds keys needs no reconversion. `tools/patch_model_shaders.py
+--add-keys buffer_matmul_bf16_w4_coop <model> <build/vkop_shaders.bin> --out
+<new>` copies the new module into the model's 4 MiB archive slack and leaves
+the weights untouched, which takes seconds on an 11 GB DiT instead of the
+~10 minutes a streamed reconversion costs. It refuses if the key set shrinks
+or the archive no longer fits.
+
 While auditing a bf16 build, `cmp`-ing the `-DFP16` and `-DFP16 -DBF16` SPIR-V
 is the right first move, but the verdict depends on how the shader dispatches:
 
@@ -318,6 +326,38 @@ produced NaN and the passing ones clustered on `seq % 8 == 0`, which read like a
 alignment or shared-memory race. It was not — different `seq` simply made the
 already-wrong rotation overflow to inf with different probability. A statistical
 pattern in a numeric failure is not evidence about the mechanism.
+
+### Native BF16 cooperative-matrix MatMul (NVIDIA Ada and later)
+
+`shaders/buffer/matmul_bf16_w4_coop.comp` runs a bf16 activation against a
+signed int4 weight on the GPU's BF16 tensor cores (`VK_KHR_shader_bfloat16` +
+`VK_KHR_cooperative_matrix`, 16x16x16 tile, fp32 accumulate). It is selected
+automatically per MatMul once the device gate passes; there is no env switch.
+The route requires `[M, K]` bf16 A, a `[K, N]` signed-int4 B with one fp32
+scale per 64 K and column, a bf16 output, `M > 8`, `N % 8 == 0`, `K` a multiple
+of 64, and no epilogue (SwiGLU, column/add bias, attention softmax, down
+activation). Anything else keeps the software route it had, so an older device
+or a differently shaped model is unaffected.
+
+The integer codes are exact in BF16 (a 4-bit value is representable), and the
+group scale is applied in fp32 after the MMA, so the accumulation order is the
+only difference from the SIMT tiled kernel: per-MatMul error is identical on
+the `Bf16ActivationTest.MatMulInt4WeightMatchesFp32` cases, while a full H3
+step drifts ~4% relative L2 against the unfused SIMT path — bf16 chaos
+amplified across 50 layers, the same order as the attention fusion above.
+
+b3 (RTX 4000 Ada), 48x84, int4 weights, bf16 activations, `--steps 1`,
+`VKOP_ACTIVATION_REUSE=1 VKOP_REUSE_ALAP=0`, alternating A/B, three runs each:
+
+```
+unfused SIMT tiled  7.74-7.87 s/step
+native BF16 coop    5.29-5.35 s/step     (~32% faster; 315 MatMuls on the route)
+```
+
+Each mode is bit-identical run to run. The `matmul_bf16_w4_coop` shader is
+BUILT ONLY when the configure-time `glslc` can emit
+`BFloat16CooperativeMatrixKHR` (see the probe in `CMakeLists.txt`), so a master
+archive from an older SDK lacks the key and `--add-keys` will not find it.
 
 ### Measured on b3 (RTX 4000 Ada, 2026-11-23/24)
 

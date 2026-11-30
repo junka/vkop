@@ -1,0 +1,94 @@
+#version 460
+// BF16 x signed INT4, with a float scale per 64 K values and column.
+// Each subgroup owns a 16x16 output tile. Integer codes are exact in BF16;
+// applying the scale after each group avoids rounding scaled weights to BF16.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_bfloat16 : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) writeonly buffer Out { uint out_words[]; };
+layout(set = 0, binding = 1) readonly buffer Act { uint act_words[]; };
+layout(set = 0, binding = 2) readonly buffer Weight { uint weight_words[]; };
+layout(set = 0, binding = 4) readonly buffer Scale { float scales[]; };
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int batch;
+} pc;
+
+#include "../common/bf16.comp"
+
+// coopMatLoad consumes packed words as pairs of BF16 values.
+shared uint a_tile[32 * 16 / 2];
+shared uint b_tile[16 * 32 / 2];
+shared float c_tile[4][16 * 16];
+
+uint code_bf16(uint v) {
+    int q = int(v & 15u);
+    q = (q >= 8) ? q - 16 : q;
+    return float_to_bf16(float(q));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    int row0 = int(gl_WorkGroupID.y) * 32;
+    int col0 = int(gl_WorkGroupID.x) * 32;
+    int sg_row = int(sg / 2u) * 16;
+    int sg_col = int(sg % 2u) * 16;
+    float sums[8];
+    for (int i = 0; i < 8; ++i) sums[i] = 0.0;
+
+    for (int group = 0; group < pc.K / 64; ++group) {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (int step = 0; step < 4; ++step) {
+            int kb = group * 64 + step * 16;
+            for (uint i = tid; i < 256u; i += 128u) {
+                int r = row0 + int(i / 8u);
+                int k = kb + int(i % 8u) * 2;
+                a_tile[i] = r < pc.M ? act_words[(r * pc.K + k) / 2] : 0u;
+
+                int bk = kb + int(i / 16u);
+                int col = col0 + int(i % 16u) * 2;
+                uint w = col < pc.N
+                             ? weight_words[(bk * pc.N + col) / 8]
+                             : 0u;
+                uint shift = uint(col & 7) * 4u;
+                b_tile[i] = code_bf16(w >> shift) |
+                            (code_bf16(w >> (shift + 4u)) << 16);
+            }
+            barrier();
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, a_tile, uint(sg_row * 8), 8u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, b_tile, uint(sg_col / 2), 16u,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            c = coopMatMulAdd(a, b, c);
+            barrier();
+        }
+        coopMatStore(c, c_tile[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (int i = 0; i < 8; ++i) {
+            int idx = int(lane) * 8 + i;
+            int col = col0 + sg_col + idx % 16;
+            if (col < pc.N)
+                sums[i] += c_tile[sg][idx] * scales[group * pc.N + col];
+        }
+        barrier();
+    }
+
+    for (int i = 0; i < 8; i += 2) {
+        int idx = int(lane) * 8 + i;
+        int row = row0 + sg_row + idx / 16;
+        int col = col0 + sg_col + idx % 16;
+        if (row < pc.M && col < pc.N)
+            out_words[(row * pc.N + col) / 2] =
+                packBF16x2(vec2(sums[i], sums[i + 1]));
+    }
+}

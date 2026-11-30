@@ -1345,6 +1345,29 @@ class MatMulBuffer : public BufferFactory {
             return;
         }
 
+        // Native BF16 coopmat is independently gated from the software BF16
+        // routes. The first implementation handles the common H3 W4 layout --
+        // [M, K] bf16 A, signed int4 [K, N] B, one fp32 scale per 64 K and
+        // column, bf16 out -- and leaves every other geometry and epilogue on
+        // the route it already took. Both A and the output are read/written as
+        // packed bf16 word pairs, so K must be even for A's row stride and N a
+        // multiple of 8 for B's /8 word index and the output's /2 one. K also
+        // fills whole scale groups, which is what the table indexes, and that
+        // group being 64 makes the evenness check redundant -- it stays as the
+        // one requirement the shader's A load leans on directly. The scale
+        // table is read as fp32, so an fp16/bf16 one keeps the old route
+        // rather than being reinterpreted.
+        if (act_bf16 && weight_int4 && rank_b == 2 && batch == 1 &&
+            m > 8 && n >= 8 && (n % 8) == 0 && k > 0 && (k % 2) == 0 &&
+            (k % group_size) == 0 && group_size == 64 && !transB_ &&
+            outputs[0]->elem_kind() == core::ElemKind::kBFloat16 &&
+            inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32 &&
+            !swiglu_ && !col_bias_ && !epi_bias_ && !attn_softmax_ &&
+            !down_act_ &&
+            try_bf16_w4_coop(inputs[scale_index], m, n, k)) {
+            return;
+        }
+
         // fp16 needs a scratch fp32 buffer (binding 3) only for the odd-N
         // reduce->pack fallback; even N packs in the reduce shader itself.
         // int8 weights use that same even-N single pass: the fused path's word
@@ -3885,6 +3908,59 @@ class MatMulBuffer : public BufferFactory {
         return cached.get();
     }
 
+    bool try_bf16_w4_coop(const std::shared_ptr<core::ITensor> &scale,
+                          int m, int n, int k) {
+        const auto &caps = m_dev_->shader_caps();
+        if (coop_env_off() || !m_dev_->is_support_cooperate_matrix() ||
+            !caps.shader_bfloat16.enabled ||
+            !caps.shader_bfloat16_coopmat.enabled ||
+            !caps.vulkan_memory_model.enabled ||
+            m_dev_->device_traits().subgroup_size != 32 ||
+            !m_dev_->supports_coopmat_bf16_tile(16, 16, 16) ||
+            bf16_w4_coop_state_ < 0) {
+            return false;
+        }
+        if (!bf16_w4_coop_pipeline_) {
+            try {
+                const auto spv = resolve_spv("buffer_matmul_bf16_w4_coop");
+                const bool uab = update_after_bind_ &&
+                                 m_dev_->is_support_descriptor_update_after_bind();
+                bf16_w4_coop_pipeline_ = std::make_unique<VulkanPipeline>(
+                    m_dev_->getLogicalDevice(),
+                    std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
+                    sizeof(matmul::GpuMatMulParam), spv.first,
+                    static_cast<int>(spv.second), uab, 0, pipeline_cache_);
+                for (int i = 0; i < vkop::kInflight; ++i)
+                    bf16_w4_coop_ds_[i] =
+                        bf16_w4_coop_pipeline_->allocDescriptorSets();
+            } catch (const std::exception &) {
+                bf16_w4_coop_pipeline_.reset();
+                bf16_w4_coop_state_ = -1;
+                return false;
+            }
+        }
+        objs_.emplace_back(dummy_buffer_);
+        dispatch_by_dtype(scale->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            bind_ssbo<T>(scale, /*is_output=*/false);
+        });
+        objs_.emplace_back(dummy_buffer_);
+        objs_.emplace_back(dummy_buffer_);
+        para_.M = m;
+        para_.N = n;
+        para_.K = k;
+        para_.C = 1;
+        set_route("bf16_w4_coop", 1, m, n, k, 1);
+        VkDescriptorSet ds = bf16_w4_coop_ds_[m_id_];
+        fillDescriptorWrites(ds);
+        bf16_w4_coop_pipeline_->updateDescriptorSets(ds_writes_);
+        m_cmd_->bind(*bf16_w4_coop_pipeline_, ds);
+        m_cmd_->push_constants(*bf16_w4_coop_pipeline_,
+                               sizeof(matmul::GpuMatMulParam), &para_);
+        dispatch_and_record(UP_DIV(n, 32), UP_DIV(m, 32), 1, &para_);
+        return true;
+    }
+
     // Shared probe/build for the two 512-lane keys. id pins the process-wide
     // verdict (0 = ksplit-only module, 1 = int8 WIDE module) so a device
     // refusal or a missing-archive-bytes answer is reached once per process,
@@ -5064,6 +5140,9 @@ class MatMulBuffer : public BufferFactory {
     // from the same objs_ vector.
     std::unique_ptr<VulkanPipeline> coop_pipeline_;
     VkDescriptorSet coop_ds_[vkop::kInflight] = {nullptr};
+    std::unique_ptr<VulkanPipeline> bf16_w4_coop_pipeline_;
+    VkDescriptorSet bf16_w4_coop_ds_[vkop::kInflight] = {};
+    int bf16_w4_coop_state_ = 0;
     // Apple 8x8x8 coopmat GEMM (matmul_coop8.comp), built on first use. 0 =
     // not tried, 1 = built, -1 = unavailable (not MoltenVK, disabled, no
     // archive bytes, or the driver refused the pipeline).

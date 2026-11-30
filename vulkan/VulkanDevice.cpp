@@ -657,17 +657,20 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
         sc.uniform_storage_8bit.available = true;
         sc.descriptor_indexing.available = true;
         sc.descriptor_partially_bound.available = true;
+        sc.vulkan_memory_model.available = true;
         fc.add<VkPhysicalDeviceVulkan12Features>(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, nullptr,
             [this](const auto &q, auto &e) {
                 auto &c = shader_caps_;
                 recordCap(c.shader_float16, q.shaderFloat16);
                 recordCap(c.shader_int8, q.shaderInt8);
+                recordCap(c.vulkan_memory_model, q.vulkanMemoryModel);
                 recordCap(c.storage_buffer_8bit, q.storageBuffer8BitAccess);
                 recordCap(c.uniform_storage_8bit,
                           q.uniformAndStorageBuffer8BitAccess);
                 e.shaderFloat16 = q.shaderFloat16;
                 e.shaderInt8 = q.shaderInt8;
+                e.vulkanMemoryModel = q.vulkanMemoryModel;
                 // Only the storage-buffer 8-bit forms: storagePushConstant8
                 // would widen the push constant range nothing uses.
                 e.storageBuffer8BitAccess = q.storageBuffer8BitAccess;
@@ -682,7 +685,7 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
                     q.bufferDeviceAddress && !buffer_device_address_disabled();
                 m_support_buffer_device_address_ = e.bufferDeviceAddress;
                 pickDescriptorIndexing(q, e);
-                return any(e.shaderFloat16, e.shaderInt8,
+                return any(e.shaderFloat16, e.shaderInt8, e.vulkanMemoryModel,
                            e.storageBuffer8BitAccess,
                            e.uniformAndStorageBuffer8BitAccess,
                            e.timelineSemaphore, e.bufferDeviceAddress,
@@ -1049,6 +1052,24 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
             });
     }
 #endif
+#ifdef VK_KHR_shader_bfloat16
+    if (has(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME)) {
+        sc.shader_bfloat16.available = true;
+        sc.shader_bfloat16_coopmat.available = true;
+        fc.add<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+            VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
+                recordCap(shader_caps_.shader_bfloat16, q.shaderBFloat16Type);
+                recordCap(shader_caps_.shader_bfloat16_coopmat,
+                          q.shaderBFloat16CooperativeMatrix);
+                e.shaderBFloat16Type = q.shaderBFloat16Type;
+                e.shaderBFloat16CooperativeMatrix =
+                    q.shaderBFloat16CooperativeMatrix;
+                return any(e.shaderBFloat16Type, e.shaderBFloat16CooperativeMatrix);
+            });
+    }
+#endif
 #ifdef VK_AMD_device_coherent_memory
     if (has(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)) {
         fc.add<VkPhysicalDeviceCoherentMemoryFeaturesAMD>(
@@ -1223,6 +1244,9 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("descriptor_buffer", c.descriptor_buffer);
     pr("shader_float8", c.shader_float8);
     pr("shader_float8_coopmat", c.shader_float8_coopmat);
+    pr("shader_bfloat16", c.shader_bfloat16);
+    pr("shader_bfloat16_coopmat", c.shader_bfloat16_coopmat);
+    pr("vulkan_memory_model", c.vulkan_memory_model);
     pr("integer_dot_product", c.integer_dot_product);
     // The packed 4x8 answer is a property, and it is the one that decides
     // whether a dot() route is worth taking -- a feature bit alone would say

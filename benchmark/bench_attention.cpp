@@ -15,6 +15,7 @@
 //   VK_ICD_FILENAMES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
 //   ./build/benchmark/bench_attention [samples]
 // Env: BENCH_SHAPES=dit,llm,small (comma list; default all).
+//      BENCH_SHAPES=canvas48: H3 48x84 canvas with 10 text tokens.
 //      BENCH_ACT_BF16=1: arm 0 is the fp16 op on fp16 tensors, arm 1 the
 //      _bf16 op on the same values as bf16 tensors (--act bf16), both on the
 //      tiled route the op picks (fp16: the coop8 build on Apple, bf16: the
@@ -120,6 +121,9 @@ int main(int argc, char **argv) {
          0, false},
         {"dit_seqmaj", "dit", 1, 32, 32, 1024, 1088, 128, false, true, false,
          24, true},
+        // H3 T2VA: 10 text tokens + 1008 packed video rows at 48x84.
+        {"h3_1018", "canvas48", 1, 56, 56, 1018, 1018, 128, false, false,
+         false, 0, false},
         // MiniMax-H3 FL2VA DiT at 512x288x56f: 2687 joint rows, 56 heads,
         // no mask (BENCH_SHAPES=h3).
         {"h3_2687", "h3", 1, 56, 56, 2687, 2687, 128, false, false, false, 0,

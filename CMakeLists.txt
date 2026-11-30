@@ -236,6 +236,8 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit\\.comp$")
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_coop\\.comp$")
 # matmul_lowbit_tile.comp (SIMT kq GEMM): every key is a BITS/tile variant.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_lowbit_tile\\.comp$")
+# Native BF16 coopmat requires a newer compiler and is built conditionally.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_bf16_w4_coop\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -710,6 +712,20 @@ macro(vkop_shader_variant KEY SOURCE)
     list(APPEND VARIANT_SPV_KEYS ${KEY})
     list(APPEND VARIANT_SPV_FILES ${SPIRV_FILE_VARIANT})
 endmacro()
+
+# Probe the actual shader, not just the extension directive: older glslc can
+# accept a directive yet cannot emit BFloat16CooperativeMatrixKHR.
+set(_bf16_coop_probe ${CMAKE_CURRENT_BINARY_DIR}/bf16_coop_probe.spv)
+file(REMOVE ${_bf16_coop_probe})
+execute_process(
+    COMMAND ${GLSLC_EXECUTABLE} -c
+            ${SHADER_DIR}/buffer/matmul_bf16_w4_coop.comp
+            --target-env=vulkan1.3 -o ${_bf16_coop_probe}
+    RESULT_VARIABLE _bf16_coop_result OUTPUT_QUIET ERROR_QUIET)
+if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
+    vkop_shader_variant(buffer_matmul_bf16_w4_coop
+                        buffer/matmul_bf16_w4_coop --target-env=vulkan1.3 -O)
+endif()
 
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
 # be compared on a real device:

@@ -184,11 +184,24 @@ def test_secondary_keys_exist_in_master_archive():
         "means a stale or hand-edited archive — rebuild it."
     )
     dp4a_absent_ok = not dp4a_present
+    # The native BF16 coopmat key is conditional on the configure-time glslc
+    # accepting BFloat16CooperativeMatrixKHR, so it can be absent for the same
+    # class of reason. Group check, same shape as the two above.
+    bf16_coop_present = [k for k in shader_map.BF16_COOP_KEYS if k in master]
+    assert len(bf16_coop_present) in (0, len(shader_map.BF16_COOP_KEYS)), (
+        "the native BF16 coopmat group is partly present in "
+        f"{master_path}: found {bf16_coop_present}. CMake emits those keys "
+        "under one glslc probe, so a partial group means a stale or "
+        "hand-edited archive — rebuild it."
+    )
+    bf16_coop_absent_ok = not bf16_coop_present
     for (op, backend), keys in shader_map._SECONDARY.items():
         for k in keys:
             if f8_absent_ok and k in shader_map.FP8_HW_KEYS:
                 continue
             if dp4a_absent_ok and k in shader_map.DP4A_KEYS:
+                continue
+            if bf16_coop_absent_ok and k in shader_map.BF16_COOP_KEYS:
                 continue
             assert k in master, (
                 f"secondary key {k!r} declared for ({op}, {backend}) is not "

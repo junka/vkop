@@ -77,6 +77,16 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
     # for the key unless the operator opted in.
     absent_dp4a = [k for k in shader_map.DP4A_KEYS if k not in master]
     dp4a_group_absent = len(absent_dp4a) == len(shader_map.DP4A_KEYS)
+    # And the native BF16 coopmat key: CMake's probe only emits it when the
+    # build's glslc can generate BFloat16CooperativeMatrixKHR, so an old SDK
+    # master legitimately lacks it. The runtime gate requires the extension,
+    # the feature, the 16x16x16 tile and vulkanMemoryModel on top, so a device
+    # that could use the route never sees a missing key, and one that cannot
+    # never asks for it. A one-key group, spelled as one for the same reason
+    # as DP4A_KEYS.
+    absent_bf16_coop = [k for k in shader_map.BF16_COOP_KEYS if k not in master]
+    bf16_coop_group_absent = (
+        len(absent_bf16_coop) == len(shader_map.BF16_COOP_KEYS))
     # The keys above come from the graph's kernel plan, which records the
     # post-fallback spelling per (backend, precision) -- the exact string the
     # runtime will look up. So an absent one is a genuine gap, not a phantom:
@@ -89,7 +99,9 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
     missing = sorted(k for k in keys
                      if k not in master
                      and not (f8_group_absent and k in shader_map.FP8_HW_KEYS)
-                     and not (dp4a_group_absent and k in shader_map.DP4A_KEYS))
+                     and not (dp4a_group_absent and k in shader_map.DP4A_KEYS)
+                     and not (bf16_coop_group_absent
+                              and k in shader_map.BF16_COOP_KEYS))
     if absent_f8 and not f8_group_absent:
         print(
             f"[shaders] {master_path} carries only part of the fp8 "
@@ -105,6 +117,14 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
             f"(missing {', '.join(absent_dp4a)}); a partial group means the "
             "archive is inconsistent, and VKOP_DP4A will fall back to the "
             "byte GEMV for those routes. Rebuild the archive.",
+            file=sys.stderr,
+        )
+    if absent_bf16_coop and not bf16_coop_group_absent:
+        print(
+            f"[shaders] {master_path} carries only part of the native BF16 "
+            f"coopmat group (missing {', '.join(absent_bf16_coop)}); a partial "
+            "group means the archive is inconsistent, and those MatMuls will "
+            "keep the software BF16 route. Rebuild the archive.",
             file=sys.stderr,
         )
     return subset, missing, len(master)

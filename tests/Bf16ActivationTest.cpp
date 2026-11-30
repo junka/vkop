@@ -735,6 +735,8 @@ TEST(Bf16ActivationTest, MatMulInt4WeightMatchesFp32) {
         {1, 512, 256, 128, false, "decode GEMV"},
         {1, 1024, 4096, 128, true, "decode WIDE GEMV"},
         {3, 256, 64, 64, false, "few rows"},
+        {9, 64, 40, 64, true, "native coop ragged row and column"},
+        {33, 192, 72, 64, true, "native coop multiple groups and tiles"},
         {32, 512, 256, 128, true, "text rows"},
         {130, 256, 192, 128, true, "M > 128"},
         {512, 512, 1024, 128, true, "GEMM, outliers"},
@@ -754,7 +756,7 @@ TEST(Bf16ActivationTest, MatMulInt4WeightMatchesFp32) {
         uint32_t st = 1234u + static_cast<uint32_t>(c.n);
         for (auto &v : code) {
             st = st * 1664525u + 1013904223u;
-            v = static_cast<int>(st >> 24) % 15 - 7;  // [-7, 7]
+            v = static_cast<int>(st >> 24) % 16 - 8;  // [-8, 7]
         }
         std::vector<float> sc(static_cast<size_t>(ng) * c.n);
         for (size_t i = 0; i < sc.size(); ++i)
@@ -795,6 +797,10 @@ TEST(Bf16ActivationTest, MatMulInt4WeightMatchesFp32) {
                           << " worst/tol " << worst;
         if (apple && !ctl && c.m >= 64 && c.n % 64 == 0 && c.k % 16 == 0) {
             EXPECT_EQ(op->route_tag(), "coop8") << c.why;
+        }
+        if (!ctl && c.group == 64 && c.m > 8 &&
+            std::getenv("VKOP_TEST_BF16_COOP_REQUIRED") != nullptr) {
+            EXPECT_EQ(op->route_tag(), "bf16_w4_coop") << c.why;
         }
         LOG_INFO("bf16 x int4 MatMul %s: route %s, worst err/tol %g", c.why,
                  op->route_tag().c_str(), worst);

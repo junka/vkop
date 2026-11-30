@@ -109,6 +109,9 @@ struct ShaderCapabilities {
     // device can decode fp8 without an fp8 MMA.
     DeviceCap shader_float8;
     DeviceCap shader_float8_coopmat;
+    DeviceCap shader_bfloat16;
+    DeviceCap shader_bfloat16_coopmat;
+    DeviceCap vulkan_memory_model;
     // VK_KHR_shader_integer_dot_product, promoted to Vulkan 1.3 core.
     // Enabling the bit is what lets a module carry `OpCapability DotProduct`;
     // without it the driver rejects the whole module at pipeline creation, so
@@ -422,6 +425,23 @@ class VulkanDevice {
         }
         return false;
     }
+    bool supports_coopmat_bf16_tile(uint32_t M, uint32_t N, uint32_t K) const {
+#ifdef VK_KHR_shader_bfloat16
+        for (const auto &p : coopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                p.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.scope == VK_SCOPE_SUBGROUP_KHR && p.MSize == M &&
+                p.NSize == N && p.KSize == K) return true;
+        }
+#else
+        (void)M;
+        (void)N;
+        (void)K;
+#endif
+        return false;
+    }
 #else
     bool supports_coopmat_sint8_tile(uint32_t, uint32_t, uint32_t) const {
         return false;
@@ -430,6 +450,9 @@ class VulkanDevice {
         return false;
     }
     bool supports_coopmat_fp16_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+    bool supports_coopmat_bf16_tile(uint32_t, uint32_t, uint32_t) const {
         return false;
     }
 #endif
