@@ -426,11 +426,23 @@ def _convert_tensor(entry: dict, target: str,
     else:
         arr = np.frombuffer(_read_all(entry), dtype=src_np)
     if addend:
-        arr = arr.astype(np.float32) + addend
+        if type(addend) in (int, float):
+            # A Python scalar keeps fp32 (NEP 50 / value-based casting alike),
+            # so adding in place into the one widened copy gives the same
+            # values as `astype + addend` without a second tensor-sized array.
+            arr = arr.astype(np.float32)
+            arr += addend
+        else:
+            arr = arr.astype(np.float32) + addend
     if transform is not None:
         shape = [int(d) for d in entry["shape"]]
-        arr = np.asarray(transform(arr.astype(np.float32).reshape(shape)),
-                         dtype=np.float32)
+        # A writable fp32 `arr` is already this function's own temporary (the
+        # bf16 widen or the addend above), so hand it over instead of copying
+        # it again; the read-only shard view is still copied, as before.
+        arr = np.asarray(
+            transform(arr.astype(np.float32, copy=not arr.flags.writeable)
+                      .reshape(shape)),
+            dtype=np.float32)
         if list(arr.shape) != shape:
             raise ValueError(f"{entry['onnx_name']}: transform changed shape "
                              f"{shape} -> {list(arr.shape)}")
@@ -439,7 +451,8 @@ def _convert_tensor(entry: dict, target: str,
         with np.errstate(over="ignore"):
             return np.ascontiguousarray(arr.astype(np.float16)).tobytes()
     if target == "F32":
-        return np.ascontiguousarray(arr.astype(np.float32)).tobytes()
+        return np.ascontiguousarray(
+            arr.astype(np.float32, copy=False)).tobytes()
     if target == "BF16":
         # Round to nearest even, like the F16 branch above (numpy's cast) and
         # every bf16 encode in the converter. `u32 >> 16` truncated instead:
@@ -447,7 +460,8 @@ def _convert_tensor(entry: dict, target: str,
         # A bf16 source is unaffected (its low half is zero, so RNE is exact).
         from .bf16_weights import fp32_to_bf16_bits
         return np.ascontiguousarray(
-            fp32_to_bf16_bits(arr.astype(np.float32))).astype("<u2").tobytes()
+            fp32_to_bf16_bits(arr.astype(np.float32, copy=False))
+        ).astype("<u2", copy=False).tobytes()
     raise ValueError(f"no conversion to {target}")
 
 

@@ -369,6 +369,14 @@ def numeric_audit_mode() -> str:
     return raw
 
 
+def wanted() -> bool:
+    """Whether a row recorded now would ever be seen: something is collecting
+    and the mode is not `off`. A caller whose only reason to build a
+    restored copy (or re-read a streamed source) is the audit checks this
+    first, so an audit that is switched off costs nothing."""
+    return bool(_STACK) and numeric_audit_mode() != "off"
+
+
 def begin() -> NumericAudit:
     """Start collecting rows for one conversion. Idempotent per nesting level."""
     audit = NumericAudit()

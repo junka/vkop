@@ -9895,8 +9895,10 @@ class Quantizer:
             if should_quantize:
                 # fp16 -> fp32 is lossless, so the quantization math and the
                 # error metrics below see exactly what an fp32 source would give.
-                arr = numpy_helper.to_array(initializer).astype(np.float32)
-                original_fp32 = arr.copy()
+                # Read-only from here on (every step below builds a new
+                # array), so the "original" is arr itself, not a second copy.
+                arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
+                original_fp32 = arr
 
                 # Determine quantization axis based on operator type and tensor shape
                 if len(arr.shape) >= 2:
@@ -10577,16 +10579,26 @@ class Quantizer:
         signed = fmt == "int4"
         half = getattr(w3, "dtype", None) == np.float16
         out_dtype = np.float16 if half else np.float32
-        amax = np.max(np.abs(w3.astype(np.float32)), axis=1, keepdims=True)
+        # One fp32 view of the weight, shared by the absmax and the divide: a
+        # float32 input is used as is (no copy), a half one is widened once
+        # instead of once per use.
+        w3f = np.asarray(w3).astype(np.float32, copy=False)
+        amax = np.max(np.abs(w3f), axis=1, keepdims=True)
         if signed:
             scale_keepdims = np.where(amax == 0, 1.0, amax / 7.0)
-            codes = np.clip(
-                np.round(w3.astype(np.float32) / scale_keepdims), -8, 7
-            ).astype(np.int8)
+            q = w3f / scale_keepdims
+            del w3f
+            # round and clip in place: same values, no two extra weight-sized
+            # temporaries.
+            np.round(q, out=q)
+            np.clip(q, -8, 7, out=q)
+            codes = q.astype(np.int8)
+            del q
             return codes, scale_keepdims.astype(out_dtype)
 
         scale_keepdims = np.where(amax == 0, 1.0, amax)
-        normalized = w3.astype(np.float32) / scale_keepdims
+        normalized = w3f / scale_keepdims
+        del w3f
         codes = Quantizer._nf4_encode(normalized)
         return codes, scale_keepdims.astype(out_dtype)
 
@@ -11166,7 +11178,7 @@ class Quantizer:
             dims = gate["dims"]
             k, n = gate["k"], gate["n"]
 
-            arr = numpy_helper.to_array(initializer).astype(np.float32)
+            arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
             n_groups = k // group_size
             w3 = arr.reshape(n_groups, group_size, n)
 
@@ -11363,7 +11375,7 @@ class Quantizer:
             # is transB's answer, the same one INT8 takes.
             axis = gate["axis"]
 
-            arr = numpy_helper.to_array(initializer).astype(np.float32)
+            arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
             amax = np.amax(np.abs(arr), axis=axis, keepdims=False)
             scale = np.where(amax == 0, 1.0, amax / max_finite).astype(np.float32)
             broadcast = np.expand_dims(scale, axis=axis)
@@ -11659,7 +11671,7 @@ class Quantizer:
                 continue
             dims, k, n = gate["dims"], gate["k"], gate["n"]
             n_groups = gate["n_groups"]
-            arr = numpy_helper.to_array(initializer).astype(np.float32)
+            arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
             w3 = arr.reshape(n_groups, group_size, n)
             codes, scale_keepdims = Quantizer._quantize_w3(w3, fmt)
             scale = scale_keepdims.reshape(n_groups, n).astype(np.float32)
@@ -11772,7 +11784,7 @@ class Quantizer:
             dims = gate["dims"]
             k, n = gate["k"], gate["n"]
 
-            arr = numpy_helper.to_array(initializer).astype(np.float32)
+            arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
             n_blocks = k // block
             w3 = arr.reshape(n_blocks, block, n)
             del arr

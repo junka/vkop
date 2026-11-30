@@ -1,12 +1,14 @@
 """DAG-based model representation."""
 
 import os
+import sys
 from collections import deque
 from typing import Any, Dict, List, Set, Tuple
 
 import numpy as np
 import flatbuffers
-from onnx import numpy_helper
+from onnx import helper as onnx_helper, numpy_helper
+from onnx.external_data_helper import uses_external_data
 
 from . import weight_stream
 
@@ -177,6 +179,24 @@ def _init_bytes(arr) -> bytes:
                 f"but its dims declare {expected}"
             )
         return data
+    if (sys.byteorder == "little" and arr.HasField("raw_data")
+            and not uses_external_data(arr)):
+        # On a little-endian host to_array is np.frombuffer(raw_data)
+        # reshaped, so its tobytes() is raw_data byte for byte -- serializing
+        # it through numpy only made one more full copy of every weight.
+        # Same size check frombuffer().reshape() would make; a mismatch falls
+        # through to the general path, which raises as before.
+        data = arr.raw_data
+        try:
+            itemsize = np.dtype(
+                onnx_helper.tensor_dtype_to_np_dtype(arr.data_type)).itemsize
+        except Exception:
+            itemsize = 0
+        n = 1
+        for d in arr.dims:
+            n *= int(d)
+        if itemsize and len(data) == n * itemsize:
+            return data
     return np.ascontiguousarray(numpy_helper.to_array(arr)).tobytes()
 
 

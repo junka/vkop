@@ -872,7 +872,8 @@ class GraphFp16:
         """
         bits = np.ascontiguousarray(
             bf16_weights.fp32_to_bf16_bits(
-                np.asarray(arr, dtype=np.float32)).astype(np.uint16))
+                np.asarray(arr, dtype=np.float32)).astype(np.uint16,
+                                                          copy=False))
         packed = numpy_helper.from_array(bits, name)
         packed.data_type = _BFLOAT16
         return packed
@@ -1284,10 +1285,11 @@ class GraphFp16:
                     summary["converted"] += 1
                     # The audit row the in-memory branch below records,
                     # accumulated from the source band by band.
-                    numeric_audit.record(
-                        target, "bf16",
-                        weight_stream.bf16_payload_roundtrip(
-                            deferred[target]))
+                    if numeric_audit.wanted():
+                        numeric_audit.record(
+                            target, "bf16",
+                            weight_stream.bf16_payload_roundtrip(
+                                deferred[target]))
                     if verbose:
                         print(f"{tag} '{target}' is streamed; its bf16 "
                               "payload is written at trailer time")
@@ -1307,17 +1309,26 @@ class GraphFp16:
             if int(init.data_type) not in (_FLOAT, _FLOAT16):
                 continue
             raw = numpy_helper.to_array(init)
-            src = raw.astype(np.float32)
+            src = raw.astype(np.float32, copy=False)
             packed = GraphFp16._bf16_payload(target, src)
             dag_model.initializers[target] = packed
             summary["bytes_before"] += raw.nbytes
             summary["bytes_after"] += len(packed.raw_data)
             summary["converted"] += 1
-            numeric_audit.record_roundtrip(
-                target, "bf16", src,
-                bf16_weights.bf16_bits_to_fp32(
-                    np.frombuffer(packed.raw_data, dtype=np.uint16)
-                ).reshape(src.shape))
+            if numeric_audit.wanted():
+                # Decoded a chunk at a time, on the chunk boundaries
+                # pair_stats would use, so the row is the same without a
+                # whole-weight fp32 copy of the payload.
+                bits = np.frombuffer(packed.raw_data, dtype=np.uint16)
+                flat = src.reshape(-1)
+                step = numeric_audit._CHUNK_ELEMS
+                rt = numeric_audit.RoundTrip("bf16")
+                for i in range(0, flat.size, step):
+                    rt.add(flat[i:i + step],
+                           bf16_weights.bf16_bits_to_fp32(bits[i:i + step]))
+                if flat.size == 0:
+                    rt.add(flat, bits)
+                numeric_audit.record(target, "bf16", rt)
         if renamed_init:
             for node in dag_model.nodes.values():
                 if part["kinds"][node.name] != "bf16":
@@ -1584,8 +1595,10 @@ class GraphFp16:
             # The kernel reads `halves` widened back to fp32, so that is the
             # pair the numeric audit compares (numeric_audit.py). A weight the
             # pass left FP32 has no row: nothing was costed against a format.
-            numeric_audit.record_roundtrip(name, "fp16", arr,
-                                           halves.astype(np.float32))
+            # `halves` as is: RoundTrip widens each chunk to float64, and
+            # fp16 -> fp64 is exact, so no whole-weight fp32 copy is needed.
+            if numeric_audit.wanted():
+                numeric_audit.record_roundtrip(name, "fp16", arr, halves)
 
         if verbose:
             # The tag says the DOMAIN pass, not the width: under
