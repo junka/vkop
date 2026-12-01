@@ -30,10 +30,23 @@ and misleads. Measured on gong device 3 with a consumed result:
 | `f32.e4m3.e4m3.m16n16k32` | ok | no (Cannot select) |
 | `sat.i32.i8.i8.m16n8k32`  | ok | no (Cannot select) |
 
-Note `f16.f16.m16n16k16` and the int8 `sat.i32` shapes are selectable but the
-ICD does not yet lower them (only fp16->fp32 is wired). The emitter's shape
-table currently enables the two `f32.f16` entries above (m16n16k16 + m8n16k16),
-both verified numerically end to end (max abs error 0 against a CPU reference).
+Note `f16.f16.m16n16k16`, the int8 `sat.i32` shapes, and the fp8 `f16.e4m3`
+shapes are selectable-vs-not as shown. The emitter's shape table enables:
+- `f32.f16.m16n16k16` and `f32.f16.m8n16k16` (fp16 -> fp32)
+- `i32.i8.i8.m16n16k16` (int8 -> int32)
+
+all three verified numerically end to end on device (max abs error 0). fp8 is
+NOT advertised: every fp8 shape (e4m3/e5m2, k16/k32, f16 or f32 accumulator)
+is rejected by the selector with "Cannot select" even though the verifier
+accepts the intrinsic and llc carries the `v.mma.f16.f8.e4m3...` asm names.
+
+## int8 fragment layout (m16n16k16, verified on device)
+
+Each A/B i32 word packs 4 int8 bytes. With r0=l/4, t=l%4, r8=r0+8:
+- A word w (w=0,1): row = r0 + 8*w, cols = 4t .. 4t+3 (K-contiguous, one row).
+- B word w: rows = 4t .. 4t+3, col = r0 + 8*w (K strided one per row).
+- C (i32) m16n16: same as the fp16 m16n16 accumulator map:
+  j0..3=(r0, cg+4j), j4..7=(r0+8, cg+4(j-4)).
 
 ## Float accumulators (f32 result)
 

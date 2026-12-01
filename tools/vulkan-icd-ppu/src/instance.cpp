@@ -1058,10 +1058,23 @@ vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     VkCooperativeMatrixPropertiesKHR *pProperties) {
   (void)physicalDevice;
   if (pPropertyCount == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
-  struct Shape { uint32_t m, n, k; };
+  struct Shape {
+    uint32_t m, n, k;
+    VkComponentTypeKHR a, b, c, r;  // A/B inputs, C, Result
+  };
+  // Each entry was lowered by the emitter and run on device against a CPU
+  // reference (max abs error 0). fp8 is NOT listed: the PPU backend accepts
+  // the fp8 intrinsic through the verifier but has no instruction-selection
+  // pattern for it ("Cannot select"), so it cannot actually run.
   static const Shape kShapes[] = {
-      {16, 16, 16},  // v.mma.f32.f16.m16n16k16
-      {8, 16, 16},   // v.mma.f32.f16.m8n16k16
+      // v.mma.f32.f16.m16n16k16 / m8n16k16
+      {16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+       VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+      {8, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+       VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+      // v.mma.i32.i8.i8.m16n16k16
+      {16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+       VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
   };
   constexpr uint32_t kCount = sizeof(kShapes) / sizeof(kShapes[0]);
   if (pProperties == nullptr) {
@@ -1079,10 +1092,10 @@ vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     p.MSize = kShapes[i].m;
     p.NSize = kShapes[i].n;
     p.KSize = kShapes[i].k;
-    p.AType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-    p.BType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-    p.CType = VK_COMPONENT_TYPE_FLOAT32_KHR;
-    p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+    p.AType = kShapes[i].a;
+    p.BType = kShapes[i].b;
+    p.CType = kShapes[i].c;
+    p.ResultType = kShapes[i].r;
     p.saturatingAccumulation = VK_FALSE;
     p.scope = VK_SCOPE_SUBGROUP_KHR;
   }

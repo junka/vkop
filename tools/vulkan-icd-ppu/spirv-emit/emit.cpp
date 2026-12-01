@@ -158,14 +158,22 @@ std::string llvm_type(const Module &m, uint32_t id) {
     case SpvOpTypeStruct:
         return "%s" + std::to_string(id);  // named, so GEP can spell it
     case SpvOpTypeCooperativeMatrixKHR: {
-        // A cooperative matrix is an SSA value held in per-lane registers. The
-        // register count follows the tile: rows*cols elements over 32 lanes.
-        // A/B hold fp16, two halves per i32 word (slots/2 words); the
-        // accumulator holds one fp32 per slot. For A, rows=M cols=K; for B,
-        // rows=K cols=N; for the accumulator, rows=M cols=N.
+        // A cooperative matrix is an SSA value held in per-lane registers. For
+        // an accumulator it is one element per slot: <slots x float> (fp16
+        // input) or <slots x i32> (int8 input). For A/B it is packed input
+        // words: fp16 puts 2 halves per i32 (slots/2 words), int8 puts 4 bytes
+        // per i32 (slots/4 words).
         const uint32_t slots = t.rows * t.cols / 32;
-        if (t.use == 2) return "<" + std::to_string(slots) + " x float>";
-        return "<" + std::to_string(slots / 2) + " x i32>";
+        if (t.use == 2) {
+            auto e = m.types.find(t.elem);
+            const bool int_acc = e != m.types.end() && e->second.op == SpvOpTypeInt;
+            return "<" + std::to_string(slots) + " x " +
+                   (int_acc ? "i32" : "float") + ">";
+        }
+        auto e = m.types.find(t.elem);
+        const bool int_in = e != m.types.end() && e->second.op == SpvOpTypeInt;
+        const uint32_t per_word = int_in ? 4 : 2;
+        return "<" + std::to_string(slots / per_word) + " x i32>";
     }
     case SpvOpTypePointer:
         return llvm_type(m, t.elem) + " addrspace(" + addrspace_of(t.storage) + ")*";
@@ -421,11 +429,15 @@ spv_result_t on_inst(void *ud, const spv_parsed_instruction_t *ins) {
             tt->second.op == SpvOpTypeCooperativeMatrixKHR) {
             std::string ety, eval;
             const uint32_t n = tt->second.rows * tt->second.cols / 32;
+            auto ce = m.types.find(tt->second.elem);
+            const bool int_acc =
+                ce != m.types.end() && ce->second.op == SpvOpTypeInt;
             if (ins->num_operands == 3 && inner(w(2), ety, eval)) {
                 // k.set prepends the LLVM type, so the literal here omits it.
+                const char *ety_s = int_acc ? "i32" : "float";
                 std::string lit = "<";
                 for (uint32_t i = 0; i < n; i++)
-                    lit += (i ? ", float " : "float ") + eval;
+                    lit += std::string(i ? ", " : "") + ety_s + " " + eval;
                 lit += ">";
                 k.set(ty, lit);
                 m.consts[ins->result_id] = k;
@@ -1540,19 +1552,32 @@ class Emitter {
         int rows, cols;      // shared matrix dims (16x16 / 16x8 / 8x16)
         int aWords, bWords;  // i32 fragment words
         int cElems;          // float/i32 accumulator registers
-        const char *intr;    // llvm.ppu.mma.* (fp16 in / fp32 acc)
+        // Input element kind: 'h' fp16 (2 halves/word, fp32 accumulator),
+        // 'b' int8 (4 bytes/word, i32 accumulator).
+        char ink;
+        const char *intr;    // llvm.ppu.mma.* name
     };
 
-    // Keyed by (rows, cols). K is implied by aWords/bWords for fp16 (each
-    // word is 2 halves). fp32 accumulator throughout.
-    const CoopShape *coop_shape_for(int rows, int cols) const {
+    // Keyed by (rows, cols, input kind). K is implied by the word count and
+    // element width. Only shapes whose fragment layout was verified on device
+    // are listed.
+    const CoopShape *coop_shape_for(int rows, int cols, char ink) const {
         static const CoopShape kShapes[] = {
-            {16, 16, 4, 4, 8, "llvm.ppu.mma.f32.f16.m16n16k16"},
-            {8, 16, 2, 4, 4, "llvm.ppu.mma.f32.f16.m8n16k16"},
+            {16, 16, 4, 4, 8, 'h', "llvm.ppu.mma.f32.f16.m16n16k16"},
+            {8, 16, 2, 4, 4, 'h', "llvm.ppu.mma.f32.f16.m8n16k16"},
+            // int8: m16n16k16, 2 words (8 bytes) per fragment, i32 accumulator.
+            {16, 16, 2, 2, 8, 'b', "llvm.ppu.mma.i32.i8.i8.m16n16k16"},
         };
         for (const CoopShape &s : kShapes)
-            if (s.rows == rows && s.cols == cols) return &s;
+            if (s.rows == rows && s.cols == cols && s.ink == ink) return &s;
         return nullptr;
+    }
+
+    // Map an LLVM component type name to the shape-table input kind, or 0.
+    static char coop_input_kind(const std::string &comp) {
+        if (comp == "half") return 'h';
+        if (comp == "i8") return 'b';
+        return 0;
     }
 
     CoopType coop_of(uint32_t type_id) {
@@ -1574,17 +1599,27 @@ class Emitter {
     // component type too: only fp16 input / fp32 accumulation is lowered so
     // far (the only family verified on device).
     const CoopShape &coop_shape_of(const CoopType &c) {
-        const CoopShape *s = coop_shape_for(c.rows, c.cols);
+        // The accumulator's component type selects the input kind too: fp32
+        // accumulator pairs with fp16 inputs, i32 with int8.
+        char ink = 0;
+        if (c.use == 2) {
+            if (c.comp == "float") ink = 'h';
+            else if (c.comp == "i32") ink = 'b';
+            else
+                throw Unsupported{"cooperative matrix accumulator type " +
+                                  c.comp + " has no lowering"};
+        } else {
+            ink = coop_input_kind(c.comp);
+            if (ink == 0)
+                throw Unsupported{"cooperative matrix input type " + c.comp +
+                                  " has no lowering"};
+        }
+        const CoopShape *s = coop_shape_for(c.rows, c.cols, ink);
         if (s == nullptr)
             throw Unsupported{"cooperative matrix shape " +
                               std::to_string(c.rows) + "x" +
-                              std::to_string(c.cols) + " has no lowering"};
-        if (c.use != 2 && c.comp != "half")
-            throw Unsupported{"cooperative matrix input type " + c.comp +
-                              " has no lowering (only fp16)"};
-        if (c.use == 2 && c.comp != "float")
-            throw Unsupported{"cooperative matrix accumulator type " + c.comp +
-                              " has no lowering (only fp32)"};
+                              std::to_string(c.cols) + " with input kind '" +
+                              std::string(1, ink) + "' has no lowering"};
         return *s;
     }
 
@@ -1633,9 +1668,42 @@ class Emitter {
         return e64;
     }
 
+    // Load 4 consecutive int8 elements starting at flat index `e64`, stepping
+    // by `step` elements between them (1 for a contiguous row, `stride` for a
+    // column). Packs them low->high into one i32 word, sign-extending each.
+    std::string coop_load_4bytes(const PtrRef &p, const std::string &e64,
+                                 uint32_t step) {
+        std::string word = "0";
+        for (int b = 0; b < 4; b++) {
+            std::string e = e64;
+            if (b) {
+                const std::string off = tmp();
+                body_ += "  " + off + " = add i64 " + e64 + ", " +
+                         std::to_string(static_cast<uint64_t>(b) * step) + "\n";
+                e = off;
+            }
+            const std::string ep = tmp();
+            body_ += "  " + ep + " = getelementptr i8, " + p.render() +
+                     ", i64 " + e + "\n";
+            const std::string by = tmp();
+            body_ += "  " + by + " = load i8, i8 addrspace(" + p.as + ")* " +
+                     ep + "\n";
+            // Zero-extend to i32, mask to 8 bits, place at bit 8*b. MMA reads
+            // the four bytes as signed int8 lanes, so the raw bits suffice.
+            const std::string z = tmp();
+            body_ += "  " + z + " = zext i8 " + by + " to i32\n";
+            const std::string sh = tmp();
+            body_ += "  " + sh + " = shl i32 " + z + ", " + std::to_string(8 * b) +
+                     "\n";
+            const std::string nr = tmp();
+            body_ += "  " + nr + " = or i32 " + word + ", " + sh + "\n";
+            word = nr;
+        }
+        return word;
+    }
+
     // Load one half from flat element index `e64` into a slot value.
-    std::string coop_load_half(const PtrRef &p, const std::string &e64) {
-        const std::string ep = tmp();
+    std::string coop_load_half(const PtrRef &p, const std::string &e64) {        const std::string ep = tmp();
         body_ += "  " + ep + " = getelementptr " + p.elem + ", " + p.render() +
                  ", i64 " + e64 + "\n";
         const std::string h = tmp();
@@ -1645,8 +1713,7 @@ class Emitter {
     }
 
     // Pack two half values into one i32 word (low = first).
-    std::string coop_pack2(const std::string &lo, const std::string &hi) {
-        const std::string v0 = tmp();
+    std::string coop_pack2(const std::string &lo, const std::string &hi) {        const std::string v0 = tmp();
         body_ += "  " + v0 + " = insertelement <2 x half> undef, half " + lo +
                  ", i32 0\n";
         const std::string v1 = tmp();
@@ -1699,16 +1766,55 @@ class Emitter {
                               " (only RowMajor = 0)"};
         const uint32_t stride = cval(stride_id);
         PtrRef p = coop_ptr(ptr_id);
-        if (p.elem != "half")
+        const bool int8 = (p.elem == "i8");
+        if (!int8 && p.elem != "half")
             throw Unsupported{"cooperative matrix load from element type " +
                               p.elem};
+        if (int8 && s.ink != 'b')
+            throw Unsupported{"int8 coop load of a non-int8 shape"};
+        if (!int8 && s.ink != 'h')
+            throw Unsupported{"fp16 coop load of a non-fp16 shape"};
 
         const std::string lane = coop_lane();
         const std::string r0 = tmp(), tt = tmp(), t2 = tmp(), r8 = tmp();
         body_ += "  " + r0 + " = sdiv i32 " + lane + ", 4\n";
         body_ += "  " + tt + " = and i32 " + lane + ", 3\n";  // t = l % 4
-        body_ += "  " + t2 + " = mul i32 " + tt + ", 2\n";
+        // r8 = r0 + 8 is shared by both paths; emit it up front.
         body_ += "  " + r8 + " = add i32 " + r0 + ", 8\n";
+        const int nWords = (c.use == 0) ? s.aWords : s.bWords;
+        std::string words = "undef";
+
+        if (int8) {
+            // int8 fragment: 4 consecutive bytes per word. A word w covers
+            // cols 4t..4t+3 of row r0+8w (K contiguous); B word w covers rows
+            // 4t..4t+3 of col r0+8w (K strided one per row). The four bytes
+            // pack low->high in memory order, matching the fragment register.
+            const std::string t4 = tmp();
+            body_ += "  " + t4 + " = mul i32 " + tt + ", 4\n";  // 4t
+            for (int w = 0; w < nWords; w++) {
+                std::string wv;
+                if (c.use == 0) {  // A: K-contiguous, one row
+                    const std::string brow = w ? r8 : r0;
+                    const std::string e = coop_elem_index(brow, t4, stride);
+                    wv = coop_load_4bytes(p, e, 1);  // 4 adjacent bytes
+                } else {           // B: 4 rows of one column
+                    const std::string brow = t4;     // base row = 4t
+                    std::string bc = (w ? r8 : r0);
+                    const std::string e = coop_elem_index(brow, bc, stride);
+                    wv = coop_load_4bytes(p, e, stride);  // +row each byte
+                }
+                const std::string d = tmp();
+                body_ += "  " + d + " = insertelement <" + std::to_string(nWords) +
+                         " x i32> " + words + ", i32 " + wv + ", i32 " +
+                         std::to_string(w) + "\n";
+                words = d;
+            }
+            val_[ins.result_id] = words;
+            vtype_[ins.result_id] = ins.type_id;
+            return;
+        }
+
+        body_ += "  " + t2 + " = mul i32 " + tt + ", 2\n";
 
         const int slots = (c.use == 0 ? s.aWords : s.bWords) * 2;
         std::vector<std::string> sv(slots);
@@ -1718,8 +1824,6 @@ class Emitter {
             const std::string e = coop_elem_index(brow, bcol, stride);
             sv[j] = coop_load_half(p, e);
         }
-        const int nWords = (c.use == 0) ? s.aWords : s.bWords;
-        std::string words = "undef";
         for (int w = 0; w < nWords; w++) {
             const std::string wv = coop_pack2(sv[2 * w], sv[2 * w + 1]);
             const std::string d = tmp();
@@ -1758,10 +1862,15 @@ class Emitter {
         // N=8  -> j0..3=(r0/r0+8, cg*2 + {0,1}) laid out as
         //         j0=(r0,cg*2) j1=(r0,cg*2+1) j2=(r0+8,cg*2) j3=(r0+8,cg*2+1).
         const int nC = s.cElems;
+        // Accumulator element type in the emitted IR: float for fp32 shapes,
+        // i32 for int8. The store element type follows the pointer.
+        const bool acc_int = (s.ink == 'b');
+        const char *rty = acc_int ? "i32" : "float";
         for (int j = 0; j < nC; j++) {
             const std::string v = tmp();
             body_ += "  " + v + " = extractelement <" + std::to_string(nC) +
-                     " x float> " + objv + ", i32 " + std::to_string(j) + "\n";
+                     " x " + rty + "> " + objv + ", i32 " + std::to_string(j) +
+                     "\n";
             std::string brow, bcol;
             if (s.cols == 16) {
                 brow = (j < 4) ? r0 : l8;
@@ -1770,7 +1879,6 @@ class Emitter {
                          std::to_string(4 * (j % 4)) + "\n";
             } else {  // N == 8
                 brow = (j / 2) ? l8 : r0;
-                // cg*2 + (j%2)
                 const std::string c2 = tmp();
                 body_ += "  " + c2 + " = mul i32 " + cg + ", 2\n";
                 bcol = tmp();
@@ -1787,8 +1895,9 @@ class Emitter {
             const std::string ept = tmp();
             body_ += "  " + ept + " = getelementptr " + p.elem + ", " +
                      p.render() + ", i64 " + e64 + "\n";
-            body_ += "  store float " + v + ", float addrspace(" + p.as +
-                     ")* " + ept + "\n";
+            body_ += "  store " + std::string(rty) + " " + v + ", " +
+                     std::string(rty) + " addrspace(" + p.as + ")* " + ept +
+                     "\n";
         }
     }
 
@@ -1814,20 +1923,28 @@ class Emitter {
         CoopType at = coop_of(type_of_value_id(a_id));
         CoopType bt = coop_of(type_of_value_id(b_id));
         const CoopShape &s = coop_shape_of(ct);
-        if (at.comp != "half" || bt.comp != "half")
-            throw Unsupported{"cooperative matrix mul-add with input types " +
-                              at.comp + "/" + bt.comp +
-                              " has no PPU intrinsic"};
+        if (s.ink == 'h') {
+            if (at.comp != "half" || bt.comp != "half")
+                throw Unsupported{"fp16 coop mul-add with input types " +
+                                  at.comp + "/" + bt.comp};
+        } else {  // int8
+            if (at.comp != "i8" || bt.comp != "i8")
+                throw Unsupported{"int8 coop mul-add with input types " +
+                                  at.comp + "/" + bt.comp};
+        }
         const std::string r = "%r" + std::to_string(ins.result_id);
         val_[ins.result_id] = r;
         vtype_[ins.result_id] = ins.type_id;
         const std::string aw = std::to_string(s.aWords);
         const std::string bw = std::to_string(s.bWords);
         const std::string ce = std::to_string(s.cElems);
-        body_ += "  " + r + " = call <" + ce + " x float> @" + s.intr + "(<" +
-                 aw + " x i32> " + bare_value(a_id) + ", <" + bw + " x i32> " +
-                 bare_value(b_id) + ", <" + ce + " x float> " +
-                 bare_value(c_id) + ", i32 0)\n";
+        const char *rty = s.ink == 'b' ? "i32" : "float";
+        // int8 MMA has no trailing flags word (3-operand form).
+        const std::string tail = s.ink == 'b' ? "" : ", i32 0";
+        body_ += "  " + r + " = call <" + ce + " x " + rty + "> @" + s.intr +
+                 "(<" + aw + " x i32> " + bare_value(a_id) + ", <" + bw +
+                 " x i32> " + bare_value(b_id) + ", <" + ce + " x " + rty +
+                 "> " + bare_value(c_id) + tail + ")\n";
     }
     void emit_unop(const Inst &ins, const char *op) {
         const std::string ty = llvm_type(m_, ins.type_id);
@@ -2981,7 +3098,8 @@ const char *kDeclares =
     // row-major memory (measured on device; see those functions).
     "declare <8 x float> @llvm.ppu.mma.f32.f16.m16n16k16(<4 x i32>, <4 x i32>, <8 x float>, i32) convergent nounwind\n"
     "declare <4 x float> @llvm.ppu.mma.f32.f16.m8n16k16(<2 x i32>, <4 x i32>, <4 x float>, i32) convergent nounwind\n"
-    "declare <8 x float> @llvm.ppu.mma.f32.bf16.m16n16k16(<4 x i32>, <4 x i32>, <8 x float>, i32) convergent nounwind\n\n";
+    "declare <8 x float> @llvm.ppu.mma.f32.bf16.m16n16k16(<4 x i32>, <4 x i32>, <8 x float>, i32) convergent nounwind\n"
+    "declare <8 x i32> @llvm.ppu.mma.i32.i8.i8.m16n16k16(<2 x i32>, <2 x i32>, <8 x i32>) convergent nounwind\n\n";
 
 }  // namespace
 

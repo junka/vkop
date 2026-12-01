@@ -406,7 +406,8 @@ uint64_t spirv_cache_key(const uint32_t *spirv, size_t word_count, const char *e
   //   5  cooperative fragment lane = LocalInvocationIndex & 31 (not tid.x)
   //   6  A fragment words load as one aligned i32 (halves are row-adjacent)
   //   7  shape-driven coop lowering: m16n16k16 + m8n16k16 fp16->fp32
-  constexpr uint64_t kFormatVersion = 7;
+  //   8  int8 coop (mma.i32.i8.i8.m16n16k16), 4 bytes/word fragments
+  constexpr uint64_t kFormatVersion = 8;
   uint64_t h = fnv1a(spirv, word_count * sizeof(uint32_t),
                      1469598103934665603ull ^ kFormatVersion);
   if (entry_point != nullptr)
