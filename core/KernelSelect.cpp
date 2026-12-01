@@ -38,6 +38,16 @@ bool match_native_discrete(const DeviceTraits &t) {
     return !is_moltenvk(t) && !t.unified_memory;
 }
 
+// ... and the same part WITH a 16x16x16 MMA tile (RTX 4000 Ada). Split out
+// because the split-K GEMV launch parameters are block-count limited there and
+// the GTX 1070's are bandwidth limited: sharing one row left 40-57% of every
+// int8 decode projection on the table (bench_route, 2026-12-01). Behavioural
+// again -- an AMD or Intel dGPU exposing the same tile would take the same row
+// until it measures differently.
+bool match_native_mma16(const DeviceTraits &t) {
+    return match_native_discrete(t) && t.coopmat && t.coopmat_fp16_16x16x16;
+}
+
 struct ClassRule {
     const char *name;
     bool (*match)(const DeviceTraits &);
@@ -49,6 +59,7 @@ const ClassRule kClassRules[] = {
     {"moltenvk-amd", match_mvk_amd, DeviceClass::kMoltenVkAmd},
     {"moltenvk-intel", match_mvk_intel, DeviceClass::kMoltenVkIntel},
     {"moltenvk-apple", match_mvk_apple, DeviceClass::kMoltenVkApple},
+    {"native-mma16", match_native_mma16, DeviceClass::kNativeMma16},
     {"native-discrete", match_native_discrete, DeviceClass::kNativeDiscrete},
 };
 
@@ -137,6 +148,56 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // point.
     make_profile(DeviceClass::kNativeDiscrete, "native-discrete", 9, 9, 6144, 9,
                  7, 128),
+    // kNativeMma16 (RTX 4000 Ada, 48 SMs, ~350 GB/s sustained, 16x16x16 MMA).
+    // Same split-K-GEMV-first decode as native-discrete -- the tile still owns
+    // m >= 9 -- but the quantized launch parameters differ, because here the
+    // GEMV is block-count limited rather than bandwidth limited: 48 SMs want
+    // several blocks each, where the GTX 1070 row saturates at 8 blocks.
+    //
+    // From bench_route 2026-12-01 (Qwen3-VL-2B decode projections, chain-timed,
+    // CPU-checked) and the same tree's in-model VKOP_SUBMIT_PROF:
+    //   - wide_threshold_byte 32768 (was 896) is the whole int8 fix. The WIDE
+    //     build launches UP_DIV(n/16, q) blocks and q is capped by the shape, so
+    //     below a few thousand columns it runs 8-12 blocks on a 48-SM part while
+    //     the plain byte GEMV splits K to a hardcoded 32-block floor per slice.
+    //     Measured K=2048: N=1024 16.4 -> 7.4 us, N=2048 33.4 -> 16.6, N=4096
+    //     51.7 -> 27.9, N=6144 53.8 -> 39.7, N=12288 86.6 -> 74.6; K=6144 N=2048
+    //     85.8 -> 41.2. WIDE only ties from ~N=65536 and wins at 151936 (893 us
+    //     both there, so the cutover is placement, not a loss). fp16 keeps 2048:
+    //     its WIDE build ties the plain GEMV at every N measured.
+    //   - ksplit_floor is left at the shared 8. q_plain carries its own literal
+    //     32-block floor, so this knob only ever moved the byte WIDE launch --
+    //     which the threshold above takes out of the decode band anyway. Raising
+    //     it to 48 measured +0.4% (it re-splits the 256-lane lm_head launch).
+    //   - ksplit512_byte stays off, on +0.4% in-model: on the block-starved
+    //     shapes the 512-lane build keeps one more block per K slice (q=8: gx 32
+    //     at 256 lanes, 16 at 512) and wins about 10% at m>1 N=6144/12288, but
+    //     ties lm_head and loses the narrow shapes. Revisit if the m>1 band
+    //     starts to matter.
+    //   - wide_threshold_w4 512 (was fp16's 2048): the 4-bit WIDE GEMV is 3.5x
+    //     the plain w4 kernel at N=512 (11.5 vs 40.4 us), 3.3x at N=1024
+    //     (12.0 vs 39.0) -- the plain w4 splits K over 16 lanes and cannot fill
+    //     48 SMs. In-model this is the int4 k/v pair: 1.96 -> 0.51 ms per layer,
+    //     decode MatMul 9.74 -> 6.80 ms.
+    //   - attention: split-KV targets 64 workgroups (4 slices for a 1-row x
+    //     16-head decode) instead of 512, which gave 5/9/13/17/32/33 slices at
+    //     kv 1k..32k; 16 slices (wgs 256) wins from kv 4k up (4k 123 -> 114 us,
+    //     8k 180 -> 168, 32k 542 -> 499) and 64 keeps the narrow lengths.
+    //     flash from 32 query rows instead of 48 (its grid floor, 16 row
+    //     blocks, is reached anyway at S=32): the row kernel wins through
+    //     S=24 and flash takes over at S=32 (32@1k 884 -> 686 us, 32@4k
+    //     2933 -> 2315, 32@8k 4725 -> 3795, 32@256 258 -> 205); at S=16 the
+    //     split route is still faster than flash.
+    [] {
+        DeviceProfile p = with_w4_wide_threshold(
+            make_profile(DeviceClass::kNativeMma16, "native-mma16", 9, 9,
+                         6144, 9, 7, 128),
+            512);
+        p.wide_threshold_byte = 32768;
+        p.attn_split_target_wgs = 64;
+        p.attn_flash_min_rows = 32;
+        return p;
+    }(),
     // kMoltenVkApple (M5 Max, 40 cores, ~438 GB/s read, bench_matmul
     // 2026-11-21). The MSL tile's time is flat in m up to 64 (~135 GB/s of
     // fp16 weight read, far below the GEMV's ~435), so the split-K GEMV wins the whole
@@ -1183,6 +1244,8 @@ const char *device_class_name(DeviceClass cls) {
         return "moltenvk-intel";
     case DeviceClass::kNativeDiscrete:
         return "native-discrete";
+    case DeviceClass::kNativeMma16:
+        return "native-mma16";
     case DeviceClass::kMoltenVkApple:
         return "moltenvk-apple";
     case DeviceClass::kGeneric:

@@ -186,6 +186,24 @@ void test_profiles() {
     CHECK(native.wide_threshold_fp16 == 2048);
     CHECK(native.wide_threshold_byte == 896);
 
+    // The same part WITH a 16x16x16 MMA takes the Ada row instead: its GEMV
+    // launch is block-count limited, so the floor rises, the byte WIDE band
+    // moves out past the decode projections and the 4-bit WIDE band opens.
+    const DeviceTraits ada_traits = traits_ada();
+    const DeviceProfile &ada = device_profile_for(ada_traits);
+    CHECK(ada.device_class == DeviceClass::kNativeMma16);
+    CHECK(ada.ksplit_floor == 8); // q_plain has its own 32-block floor
+    CHECK(ada.wide_threshold_byte == 32768);
+    CHECK(ada.wide_threshold_fp16 == 2048);
+    CHECK(ada.wide_threshold_w4 == 512);
+    CHECK(ada.byte_min_m == 9);
+    CHECK(ada.fp16_min_m == 9);
+    CHECK(ada.wide_n == 6144);
+    CHECK(ada.attn_split_target_wgs == 64);
+    CHECK(ada.attn_flash_min_rows == 32);
+    CHECK(std::string(device_class_name(ada.device_class)) ==
+          "native-mma16");
+
     const DeviceProfile &amd = device_profile_for(amd_traits);
     CHECK(amd.device_class == DeviceClass::kMoltenVkAmd);
     CHECK(amd.byte_min_m == 9);
@@ -995,6 +1013,60 @@ void test_bf16_wide_routes() {
     CHECK(p.tiled);
 }
 
+// The Ada row, pinned from bench_route 2026-12-01 (RTX 4000 Ada, Qwen3-VL-2B
+// decode shapes, chain-timed and CPU-checked). Each expectation is the route
+// that sweep measured fastest for that shape.
+void test_native_mma16_decode() {
+    const DeviceTraits dev = traits_ada();
+    const MatmulAvailability av = int8_modules();
+
+    // Narrow byte shapes: the plain GEMV, not the WIDE build the 896-column
+    // band would have taken (int8 K=2048 N=2048 33.4 -> 16.6 us).
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 1024), weight8(), av),
+                kKsplit);
+    MatmulPlan p = select_matmul(dev, sh(1, 1, 2048, 2048), weight8(), av);
+    CHECK_ROUTE(p, kKsplit);
+    CHECK(p.ksplit_q == 16); // 2048/4 = 512 quads; 512/16 = 32 blocks
+
+    // Decode down_proj, K deep: same plain byte GEMV (85.8 -> 41.2 us).
+    p = select_matmul(dev, sh(1, 1, 6144, 2048), weight8(), av);
+    CHECK_ROUTE(p, kKsplit);
+    // gate/up (N = 12288) is still below the byte WIDE threshold of 32768.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 12288), weight8(), av),
+                kKsplit);
+    // lm_head keeps the WIDE build.
+    p = select_matmul(dev, sh(1, 1, 2048, 151936), weight8(), av);
+    CHECK_ROUTE(p, kKsplitW8Wide);
+    CHECK(p.ksplit_q == 256);
+
+    // 4-bit WIDE from N = 512: the plain w4 kernel splits K over 16 lanes and
+    // cannot fill 48 SMs (2048x512 11.5 vs 40.4 us, 2048x1024 12.0 vs 39.0).
+    MatmulFeatures w4 = fp16_w();
+    w4.weight = WeightKind::kInt4;
+    w4.group_size = 64;
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 512), w4, av),
+                kKsplitW4Wide);
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 1024), w4, av),
+                kKsplitW4Wide);
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 12288), w4, av),
+                kKsplitW4Wide);
+    // Below 512 it stays on the 4-column kernel.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 256), w4, av), kKsplit);
+
+    // fp16 is untouched by the byte/w4 bands: WIDE from 2048 as on every
+    // other profile.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 1024), fp16_w(), fp16_only()),
+                kKsplit);
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 2048), fp16_w(), fp16_only()),
+                kKsplitWide);
+
+    // m > 8 leaves the split-K window exactly as on native-discrete: the tile
+    // owns it.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 9, 2048, 2048), fp16_w(),
+                              fp16_splitk()),
+                kTiledKs);
+}
+
 int main() {
     test_profiles();
     test_bf16_wide_routes();
@@ -1011,6 +1083,7 @@ int main() {
     test_dp4a_routes();
     test_mvk_routes();
     test_mvk_amd_decode();
+    test_native_mma16_decode();
     print_native_decode_table();
 
     if (g_fail != 0) {

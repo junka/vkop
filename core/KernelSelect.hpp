@@ -108,6 +108,7 @@ enum class DeviceClass {
     kMoltenVkAmd,     // AMD dGPU behind MoltenVK
     kMoltenVkIntel,   // Intel iGPU behind MoltenVK
     kNativeDiscrete,  // native driver + VRAM-backed dGPU (GTX 1070 class)
+    kNativeMma16,     // native discrete with a 16x16x16 MMA tile (Ada class)
     kMoltenVkApple,   // Apple GPU behind MoltenVK (M-series, unified memory)
     kCount
 };
