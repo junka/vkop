@@ -77,3 +77,31 @@ m16n16k8), int8→int32 has several k32/k64 selectable shapes (1 reported).
 The largest single gap is **fp8**: the hardware instruction + verifier accept
 it, but instruction selection is unimplemented in this PPU LLVM build, so no
 fp8 GEMM can run through the Vulkan path at all.
+
+## Kernel-tile coverage (does reporting a shape actually help bench_route?)
+
+vkop's coop kernels need specific tiles. A reported shape only helps if a
+`kFp16Modules` / `kI8Modules` entry uses it AND the backend can select it:
+
+| vkop kernel tile | key(s) | backend | reported | bench_route |
+|---|---|---|---|---|
+| 16x16x16 fp16 | matmul_coop16 | selectable | yes | **in use** |
+| 16x8x16 fp16 | coop16_16x8x16 | Cannot select | - | unreachable |
+| 8x8x16 fp16 | matmul_coop* (4 variants) | m8n8k16 SEGFAULT | - | unreachable |
+| 16x16x32 int8 | coop_i8_16x16x32 | selectable | **yes** | **in use (2.4-2.9x)** |
+| 16x8x32 int8 | coop_i8_16x8x32 | sat form selectable | no (layout TBD) | candidate |
+| 8x8x32 int8 | coop_i8 | m8n8k32 SEGFAULT | - | unreachable |
+| 8x8x32 u8 | coop_u8 | not selectable (non-sat) | - | unreachable |
+| 16x16x32 u8 | coop_u8_16x16x32 | sat form selectable | no (u8 input unsupported) | candidate |
+| 16x8x32 u8 | coop_u8_16x8x32 | sat form selectable | no | candidate |
+
+Measured int8 m=64 (qwen3-2b, VKOP_COOP_I8=1) with the reported 16x16x32 tile:
+k/v 360us vs 1056 tiled (2.9x), q/o 447 vs 1073 (2.4x), down 1237 vs 3232
+(2.6x), lm_head 18574 vs 21050 (1.13x); gate_up 2115 vs 1960 (0.93x, slightly
+slower). So unlocking the int8 tile is a broad 2-3x win on the quantized decode
+projections except gate_up.
+
+Remaining reachable-but-not-reported: int8 16x8x32 and u8 16x16x32 / 16x8x32
+(the sat intrinsic selects, glslc emits the SPIR-V). Each needs its own
+fragment-layout derivation + numeric check before reporting; u8 additionally
+needs the emitter to accept unsigned 8-bit inputs.
