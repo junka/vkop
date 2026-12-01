@@ -1726,7 +1726,11 @@ TEST(Bf16ActivationTest, H3AttentionBf16CoopCausalMasked) {
     };
     const auto cref = run_causal(false);
     const auto cgot = run_causal(true);
-    if (coop_ok) EXPECT_EQ(cgot.second, std::string("flash_bf16_coop"));
+    // Braced so a following `else` could not bind to this EXPECT's own
+    // implicit statement: -Werror=dangling-else rejects the bare form.
+    if (coop_ok) {
+        EXPECT_EQ(cgot.second, std::string("flash_bf16_coop"));
+    }
     {
         double num = 0.0, den = 0.0;
         size_t nonfinite = 0;
