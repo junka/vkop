@@ -438,10 +438,16 @@ struct CommandBuffer_T {
   std::vector<uint8_t> push_constants;
 
   // Host-mapped scratch used for push constants and indirect group counts.
+  // Grown in chunks while recording: one long replayable chain records a
+  // dispatch per graph level (bench_route records thousands for one sample),
+  // and each dispatch needs its own 256-byte-aligned slot that must stay
+  // valid until the submit. Every block is kept until the command buffer is
+  // reset or destroyed; `scratch_used` walks the current (last) block.
   ppu::CUdeviceptr scratch_dev = 0;
   void *scratch_host = nullptr;
   VkDeviceSize scratch_size = 0;
   VkDeviceSize scratch_used = 0;
+  std::vector<void *> scratch_blocks;  // every host allocation, freed on reset
 };
 
 struct CommandPool_T {

@@ -578,6 +578,19 @@ void fill_features_pnext(void *pNext, bool usable) {
         f->shaderZeroInitializeWorkgroupMemory = VK_FALSE;
         break;
       }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+        // The KHR cooperative-matrix path is real: the emitter lowers
+        // Load/MulAdd/Store (RowMajor, subgroup scope, m16n16k16) to
+        // llvm.ppu.mma, which the hardware runs as v.mma (verified against a
+        // CPU reference on device). Robust buffer access for cooperative
+        // matrices is NOT implemented (the emitter does no bounds clamping),
+        // so that bit stays false.
+        auto *f =
+            reinterpret_cast<VkPhysicalDeviceCooperativeMatrixFeaturesKHR *>(s);
+        f->cooperativeMatrix = usable ? VK_TRUE : VK_FALSE;
+        f->cooperativeMatrixRobustBufferAccess = VK_FALSE;
+        break;
+      }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
         auto *f = reinterpret_cast<VkPhysicalDeviceVulkan12Features *>(s);
         f->bufferDeviceAddress = usable ? VK_TRUE : VK_FALSE;
@@ -711,6 +724,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
         sg->supportedStages = kSubgroupFacts.stages;
         sg->supportedOperations = kSubgroupFacts.operations;
         sg->quadOperationsInAllStages = kSubgroupFacts.quad_in_all_stages;
+        break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+        // The KHR cooperative-matrix info struct carried by
+        // VkPhysicalDeviceProperties2. Compute stage only: this ICD has no
+        // other stage.
+        auto *cm =
+            reinterpret_cast<VkPhysicalDeviceCooperativeMatrixPropertiesKHR *>(s);
+        cm->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
         break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
@@ -951,10 +973,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
   // (where the extension defines one) is served from dispatch_table.cpp.
   //
   // Deliberately absent, and why:
-  //   VK_KHR_cooperative_matrix / VK_NV_cooperative_matrix -- the paired
-  //     SPIR-V emitter does not implement cooperative matrix and fails loud on
-  //     every matmul_coop* shader, so advertising it would route a consumer to
-  //     a path that cannot compile.
   //   VK_KHR_shader_subgroup_rotate -- the device has shuffle.idx/down/up but
   //     no rotate, and nothing lowers rotate to three shuffles.
   //   VK_EXT_shader_atomic_float / VK_NV_shader_atomic_float16_vector -- not
@@ -985,6 +1003,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
       // wait rather than a fence: the single-stream replay model makes the
       // counter exact (see Semaphore_T).
       {"VK_KHR_timeline_semaphore", VK_KHR_TIMELINE_SEMAPHORE_SPEC_VERSION},
+      // Cooperative matrix: the emitter lowers the KHR form
+      // (OpTypeCooperativeMatrixKHR + Load/MulAdd/Store, RowMajor, subgroup
+      // scope, m16n16k16) to llvm.ppu.mma, which the hardware runs as a real
+      // v.mma instruction (verified numerically end to end). Only the KHR
+      // spelling is advertised; the NV / NV2 forms are not implemented.
+      {"VK_KHR_cooperative_matrix", VK_KHR_COOPERATIVE_MATRIX_SPEC_VERSION},
   };
   constexpr uint32_t kCount = sizeof(kExtensions) / sizeof(kExtensions[0]);
   if (pPropertyCount == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
@@ -1020,6 +1044,40 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProper
   (void)pProperties;
   (void)physicalDevice;
   if (pPropertyCount) *pPropertyCount = 0;
+}
+
+// The one cooperative-matrix configuration the emitter lowers and the hardware
+// runs: 16x16x16, fp16 A/B into an fp32 accumulator, subgroup scope, no
+// saturating accumulation. That is the `v.mma.f32.f16.m16n16k16` instruction.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR *pProperties) {
+  (void)physicalDevice;
+  if (pPropertyCount == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  constexpr uint32_t kCount = 1;
+  if (pProperties == nullptr) {
+    *pPropertyCount = kCount;
+    return VK_SUCCESS;
+  }
+  if (*pPropertyCount < kCount) {
+    *pPropertyCount = kCount;
+    return VK_INCOMPLETE;
+  }
+  VkCooperativeMatrixPropertiesKHR &p = pProperties[0];
+  p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+  p.pNext = nullptr;
+  p.MSize = 16;
+  p.NSize = 16;
+  p.KSize = 16;
+  p.AType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+  p.BType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+  p.CType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+  p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+  p.saturatingAccumulation = VK_FALSE;
+  p.scope = VK_SCOPE_SUBGROUP_KHR;
+  *pPropertyCount = kCount;
+  return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(

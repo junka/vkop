@@ -7,10 +7,44 @@
 
 namespace ppu {
 
+namespace {
+
+// One host-mapped, device-addressable block. Returns false when the driver
+// refuses; the caller then reports the failure at the dispatch site.
+bool map_block(CommandBuffer_T *cb, VkDeviceSize bytes) {
+  ppu::Driver &d = driver();
+  if (!d.cuMemHostAlloc || !d.cuMemHostGetDevicePointer_v2) return false;
+  void *host = nullptr;
+  if (d.cuMemHostAlloc(&host, bytes, ppu::CU_MEMHOSTALLOC_DEVICEMAP) != ppu::CUDA_SUCCESS ||
+      host == nullptr)
+    return false;
+  ppu::CUdeviceptr dptr = 0;
+  if (d.cuMemHostGetDevicePointer_v2(&dptr, host, 0) != ppu::CUDA_SUCCESS) {
+    d.cuMemFreeHost(host);
+    return false;
+  }
+  cb->scratch_blocks.push_back(host);
+  cb->scratch_host = host;
+  cb->scratch_dev = dptr;
+  cb->scratch_size = bytes;
+  cb->scratch_used = 0;
+  return true;
+}
+
+}  // namespace
+
 bool alloc_scratch(CommandBuffer_T *cb, VkDeviceSize bytes, ppu::CUdeviceptr *dev, void **host) {
-  if (cb == nullptr || cb->scratch_host == nullptr) return false;
+  if (cb == nullptr) return false;
   VkDeviceSize aligned = (bytes + 255) & ~static_cast<VkDeviceSize>(255);
-  if (cb->scratch_used + aligned > cb->scratch_size) return false;
+  // A recorded chain has no dispatch-count bound, so grow the scratch instead
+  // of failing the dispatch: the earlier blocks are still named by ops already
+  // in cb->ops and stay mapped until reset. Doubling keeps the number of
+  // allocations logarithmic in the chain length.
+  if (cb->scratch_host == nullptr || cb->scratch_used + aligned > cb->scratch_size) {
+    VkDeviceSize want = cb->scratch_size > 0 ? cb->scratch_size : (64 * 1024);
+    while (want < aligned) want *= 2;
+    if (!map_block(cb, want)) return false;
+  }
   *dev = cb->scratch_dev + cb->scratch_used;
   *host = static_cast<uint8_t *>(cb->scratch_host) + cb->scratch_used;
   cb->scratch_used += aligned;
@@ -20,7 +54,10 @@ bool alloc_scratch(CommandBuffer_T *cb, VkDeviceSize bytes, ppu::CUdeviceptr *de
 void free_scratch(CommandBuffer_T *cb) {
   if (cb == nullptr) return;
   ppu::Driver &d = driver();
-  if (cb->scratch_host != nullptr && d.cuMemFreeHost) d.cuMemFreeHost(cb->scratch_host);
+  for (void *host : cb->scratch_blocks) {
+    if (d.cuMemFreeHost) d.cuMemFreeHost(host);
+  }
+  cb->scratch_blocks.clear();
   cb->scratch_host = nullptr;
   cb->scratch_dev = 0;
   cb->scratch_size = 0;
@@ -107,27 +144,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
     return VK_ERROR_FEATURE_NOT_PRESENT;
   }
 
-  ppu::Driver &d = ppu::driver();
-  constexpr VkDeviceSize kScratch = 64 * 1024;
   for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i) {
     auto *cb = new CommandBuffer_T();
     ppu::stamp(&cb->loader_data);
     cb->device = dev;
     cb->pool = pAllocateInfo->commandPool;
-    // Pre-allocate the host-mapped scratch once per command buffer.
-    void *host = nullptr;
-    if (d.cuMemHostAlloc &&
-        d.cuMemHostAlloc(&host, kScratch, ppu::CU_MEMHOSTALLOC_DEVICEMAP) == ppu::CUDA_SUCCESS &&
-        host != nullptr) {
-      ppu::CUdeviceptr dptr = 0;
-      if (d.cuMemHostGetDevicePointer_v2(&dptr, host, 0) == ppu::CUDA_SUCCESS) {
-        cb->scratch_host = host;
-        cb->scratch_dev = dptr;
-        cb->scratch_size = kScratch;
-      } else {
-        d.cuMemFreeHost(host);
-      }
-    }
+    // The host-mapped scratch is allocated lazily by the first dispatch that
+    // needs one and grown in doubling blocks if a long replayable chain runs
+    // past it (see alloc_scratch); nothing to do at allocation time.
     pool->buffers.push_back(cb);
     pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(cb);
   }

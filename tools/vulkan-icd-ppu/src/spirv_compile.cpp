@@ -401,7 +401,10 @@ uint64_t spirv_cache_key(const uint32_t *spirv, size_t word_count, const char *e
   //   1  initial
   //   2  OpVectorShuffle, OpCompositeInsert, runtime vector indices in
   //      OpAccessChain, sin/cos quarter-turn scaling
-  constexpr uint64_t kFormatVersion = 2;
+  //   3  OpDot (lane-wise fmul/fadd; half lanes widen through float)
+  //   4  KHR cooperative matrix Load/MulAdd/Store -> llvm.ppu.mma fragments
+  //   5  cooperative fragment lane = LocalInvocationIndex & 31 (not tid.x)
+  constexpr uint64_t kFormatVersion = 5;
   uint64_t h = fnv1a(spirv, word_count * sizeof(uint32_t),
                      1469598103934665603ull ^ kFormatVersion);
   if (entry_point != nullptr)

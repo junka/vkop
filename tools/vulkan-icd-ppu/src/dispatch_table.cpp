@@ -38,6 +38,7 @@
   X(vkGetPhysicalDeviceExternalFenceProperties)                                \
   X(vkGetPhysicalDeviceExternalSemaphoreProperties)                            \
   X(vkGetPhysicalDeviceToolProperties)                                         \
+  X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)                         \
   X(vkCreateDevice)                                                            \
   X(vkDestroyDevice)                                                           \
   X(vkGetDeviceQueue)                                                          \
