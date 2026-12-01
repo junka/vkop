@@ -1307,6 +1307,12 @@ int main(int argc, char **argv) {
             auto rt = std::make_shared<Runtime>(pool, opt.vae_path,
                                                 /*precision=*/1);
             rt->set_backend_buffer(true);
+            // The decoder's intermediates scale with the token count (one
+            // 3*4*16*16 pixel tile per token), so at 1080p they dwarf the
+            // 1.3-2.4 GB of weights: without reuse a 24x24 latent already
+            // peaks at 15 GB and 1080p cannot allocate. With it the same
+            // decode peaks at ~2.8 GB and 1080p fits in 20 GB.
+            rt->enable_activation_reuse();
             rt->LoadModel();
 
             // `MiniMaxH3VideoDecodeStep`: the sampler produces NORMALIZED

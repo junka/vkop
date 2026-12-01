@@ -3645,10 +3645,13 @@ double Runtime::Run() {
         const char *value = std::getenv(name);
         return value && value[0] != '\0' && value[0] != '0';
     };
-    // Opt-in: it saves activation memory, which only matters for models whose
-    // intermediates are large (video/image DiT, VAE); an LLM decode round's
-    // activations are well under 1 MiB.
-    const bool activation_reuse = enabled("VKOP_ACTIVATION_REUSE");
+    // Opt-in, by env var or by enable_activation_reuse(). It saves activation
+    // memory, which only matters for models whose intermediates are large
+    // (video/image DiT, VAE); an LLM decode round's activations are well under
+    // 1 MiB. A driver that knows its graph needs it sets it in code, so the
+    // run does not depend on the caller exporting a variable.
+    const bool activation_reuse =
+        enabled("VKOP_ACTIVATION_REUSE") || act_reuse_requested_;
     const char *reuse_level_stat = std::getenv("VKOP_LEVEL_STAT");
     const bool reuse_compatible =
         backend_buffer_ && !replay_mode_ && !enabled("VKOP_REPLAY") &&

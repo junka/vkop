@@ -189,6 +189,12 @@ class Runtime {
     std::vector<std::vector<std::shared_ptr<ITensor>>> node_output_tensors_;
     // VKOP_ACTIVATION_REUSE owns its buffers per Runtime, not per device.
     std::unique_ptr<ActivationBufferPool> activation_buffer_pool_;
+    // enable_activation_reuse() -- the programmatic form of the env var. A
+    // driver that knows its graph has large intermediates (a video/image DiT
+    // or VAE decoder) turns reuse on here instead of depending on the caller
+    // to export an environment variable: without it every intermediate keeps
+    // its own buffer and the round fails on allocation at high resolution.
+    bool act_reuse_requested_ = false;
     // Per-node recorded input shapes (from the vkopbin ShapeRef dims). Applied
     // as a pure-logical reshape_view at execute time so each consumer sees the
     // view the converter recorded for IT (e.g. an Unsqueeze fold records a 5-D
@@ -678,6 +684,14 @@ class Runtime {
     // results, so a consumer can read timings from any run.
     void enable_submit_profiling() { submit_prof_ = true; }
     bool submit_profiling_enabled() const { return submit_prof_; }
+    // Turn on activation buffer reuse programmatically. Same path
+    // VKOP_ACTIVATION_REUSE=1 takes, for a driver whose graph has
+    // large intermediates (a video/image DiT or VAE decoder): without reuse
+    // every intermediate keeps its own buffer, so a high-resolution decode
+    // runs out of memory even though most of those buffers are dead at any
+    // given moment. Read at Run() entry, so call it before the first Run().
+    void enable_activation_reuse() { act_reuse_requested_ = true; }
+    bool activation_reuse_enabled() const { return act_reuse_requested_; }
     const std::vector<NodeTiming> &last_run_timings() const {
         return last_run_timings_;
     }

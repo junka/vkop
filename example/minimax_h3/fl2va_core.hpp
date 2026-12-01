@@ -1342,6 +1342,10 @@ inline int decode_and_write(const Options &o, const std::shared_ptr<VulkanComman
         vae.pool = pool;
         vae.rt = std::make_shared<Runtime>(pool, o.vae, /*precision=*/0);
         vae.rt->set_backend_buffer(true);
+        // Per decoder call the intermediates scale with the tile's token
+        // count, not with the whole clip, but the tile is still 16x16 px per
+        // token; reuse is what keeps one call under the weight budget.
+        vae.rt->enable_activation_reuse();
         vae.rt->LoadModel();
         const Video video = vae_decode(vae, xv, latent_t, lat_h, lat_w);
         const Stats sv2 = stats(video.v);
