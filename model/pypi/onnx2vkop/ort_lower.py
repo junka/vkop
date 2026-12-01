@@ -575,6 +575,11 @@ class _Lowerer:
 
     def _lower_RMSNorm(self, node, attrs):
         x, w = _tname(node.inputs[0]), _tname(node.inputs[1])
+        if attrs.get("residual"):
+            # fuse_residual_rmsnorm: inputs [a, weight, b], outputs
+            # [RMSNorm(a + b), a + b] -- the sum keeps the folded Add's name.
+            x = self.emit("Add", [x, _tname(node.inputs[2])],
+                          _tname(node.outputs[1]))
         eps = float(attrs.get("eps", 1e-6))
         axis = attrs.get("axis", -1)
         axes = list(axis) if isinstance(axis, (list, tuple)) else [int(axis)]
@@ -979,6 +984,10 @@ class _Lowerer:
             arr = b_arr if b_arr is not None else self.init_array(b)
             if arr is None:
                 raise LoweringError("swiglu needs an initializer weight")
+            if trans_b:
+                # [2N, K] with rows interleaved four at a time is the
+                # transpose of the [K, 2N] column interleave split below.
+                arr = arr.T
             k_dim, n2 = arr.shape
             grp = arr.reshape(k_dim, n2 // 8, 8)
             g = self.const(np.ascontiguousarray(grp[:, :, :4].reshape(k_dim, -1)),

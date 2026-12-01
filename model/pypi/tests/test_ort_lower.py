@@ -79,6 +79,23 @@ def test_rmsnorm():
     close(y, ref)
 
 
+def test_rmsnorm_residual_adds_and_exposes_the_sum():
+    # fuse_residual_rmsnorm: [a, w, b] -> [RMSNorm(a + b), a + b]. The sum keeps
+    # the folded Add's name and is read by the next residual add, so both the
+    # add and the second output must survive lowering.
+    a, b, w = rnd(2, 5, 16), rnd(2, 5, 16), rnd(16)
+    dag = make_dag([Node("RMSNorm", "rn", {"eps": 1e-6, "axis": -1,
+                                            "residual": 1},
+                         [td("a", a.shape), td("w", w.shape), td("b", b.shape)],
+                         [td("y", a.shape), td("h", a.shape)])],
+                   [td("a", a.shape), td("b", b.shape)],
+                   [td("y", a.shape), td("h", a.shape)], {"w": w})
+    out = run_lowered(dag, {"a": a, "b": b})
+    h = a + b
+    close(out["h"], h)
+    close(out["y"], h / np.sqrt((h * h).mean(-1, keepdims=True) + 1e-6) * w)
+
+
 def test_reduce():
     x = rnd(3, 4, 5)
     dag = make_dag([Node("Reduce", "r", {"reduce_op": "sum_square",
@@ -287,6 +304,22 @@ def test_matmul_swiglu_interleaved_weight():
                    [td("x", x.shape)], [td("y", [2, N])], {"w": gu})
     xg = x @ g
     close(run_lowered(dag, {"x": x})["y"], xg / (1 + np.exp(-xg)) * (x @ u), 1e-4)
+
+
+def test_matmul_swiglu_interleaved_weight_trans_b():
+    # transB=1 stores the fold as [2N, K] with ROWS interleaved four at a time
+    # (fold_swiglu_gate_up's trans_b branch), the transpose of the [K, 2N] case.
+    K, N = 8, 12
+    x, g, u = rnd(2, K), rnd(N, K), rnd(N, K)
+    gu = np.concatenate([g.reshape(N // 4, 4, K), u.reshape(N // 4, 4, K)],
+                        axis=1).reshape(2 * N, K)
+    dag = make_dag([Node("MatMul", "mm", {"swiglu": [1], "transB": 1},
+                         [td("x", x.shape), td("w", gu.shape)],
+                         [td("y", [2, N])])],
+                   [td("x", x.shape)], [td("y", [2, N])], {"w": gu})
+    xg = x @ g.T
+    close(run_lowered(dag, {"x": x})["y"],
+          xg / (1 + np.exp(-xg)) * (x @ u.T), 1e-4)
 
 
 def test_matmul_down_act_lane_major():
