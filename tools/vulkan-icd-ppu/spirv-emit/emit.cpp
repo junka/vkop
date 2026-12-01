@@ -1600,6 +1600,7 @@ class Emitter {
             {16, 16, 16, 'h', 'f', "llvm.ppu.mma.f32.f16.m16n16k16"},
             {8, 16, 16, 'h', 'f', "llvm.ppu.mma.f32.f16.m8n16k16"},
             {16, 16, 16, 'b', 'i', "llvm.ppu.mma.i32.i8.i8.m16n16k16"},
+            {16, 16, 32, 'b', 'i', "llvm.ppu.mma.i32.i8.i8.m16n16k32"},
         };
         const char comp_kind = comp == "half" ? 'h'
                              : comp == "float" ? 'f'
@@ -1824,20 +1825,52 @@ class Emitter {
         body_ += "  " + tt + " = and i32 " + lanes_l + ", 3\n";  // t = l % 4
         body_ += "  " + r8 + " = add i32 " + r0 + ", 8\n";
 
+        // Per-lane slot -> (row, col). Two element widths:
+        //   fp16 (2 halves/word): the t-axis offsets are 2t+{0,1,8,9}; a slot
+        //     j maps to word j/2 and half j%2, and the 8-slot fragments split
+        //     into a low row group (r0, slots 0..3) and a high one (r8, 4..7).
+        //   int8 (4 bytes/word): the four bytes of a word are 4t+{0,1,2,3};
+        //     slot j -> word j/4, byte j%4. For k16 (8 slots) word 0 = row r0,
+        //     word 1 = row r8. For k32 (16 slots) the extra K half adds a
+        //     +16 column block: word w -> row (w>>1 ? r8 : r0), col
+        //     (w&1 ? 16 : 0) + 4t + byte.
+        const bool wide = (el == "i8");
+        const int E = wide ? 4 : 2;                 // elements per word
         auto slot_ab = [&](int j, std::string &brow, std::string &bcol) {
-            // A/B share the 2t+{0,1,8,9} inner-axis pattern. The "+8" group
-            // only exists for an 8-slot fragment (slots 4..7); a 4-slot
-            // fragment (m8n16's A, 2 words) has no second group, so every
-            // slot stays in the base row/col.
-            static const int kOff[4] = {0, 1, 8, 9};
-            const std::string t2 = tmp();
-            body_ += "  " + t2 + " = mul i32 " + tt + ", 2\n";
-            const std::string inner = tmp();
-            body_ += "  " + inner + " = add i32 " + t2 + ", " +
-                     std::to_string(kOff[j % 4]) + "\n";
-            const bool hi = (slots == 8) && (j >= 4);
-            if (isA) { brow = hi ? r8 : r0; bcol = inner; }
-            else     { brow = inner; bcol = hi ? r8 : r0; }
+            if (!wide) {
+                static const int kOff[4] = {0, 1, 8, 9};
+                const std::string t2 = tmp();
+                body_ += "  " + t2 + " = mul i32 " + tt + ", 2\n";
+                std::string inner = tmp();
+                body_ += "  " + inner + " = add i32 " + t2 + ", " +
+                         std::to_string(kOff[j % 4]) + "\n";
+                const bool hi = (slots == 8) && (j >= 4);
+                if (isA) { brow = hi ? r8 : r0; bcol = inner; }
+                else     { brow = inner; bcol = hi ? r8 : r0; }
+                return;
+            }
+            // int8
+            const int word = j / E, byte = j % E;
+            const std::string t4 = tmp();
+            body_ += "  " + t4 + " = mul i32 " + tt + ", 4\n";
+            std::string pos = t4;                   // 4t
+            int kblock = 0, rblk = 0;
+            if (slots == 16) {                       // k32: 4 words
+                kblock = word & 1;                   // K half (0 / +16)
+                rblk = word >> 1;                     // row group
+            } else {                                  // k16: 2 words
+                rblk = word;                          // word 0 row r0, 1 row r8
+            }
+            if (kblock) {
+                const std::string p2 = tmp();
+                body_ += "  " + p2 + " = add i32 " + pos + ", 16\n";
+                pos = p2;
+            }
+            const std::string col = tmp();
+            body_ += "  " + col + " = add i32 " + pos + ", " +
+                     std::to_string(byte) + "\n";
+            if (isA) { brow = rblk ? r8 : r0; bcol = col; }
+            else     { brow = col; bcol = rblk ? r8 : r0; }
         };
 
         val_[ins.result_id] = "undef";

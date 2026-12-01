@@ -1075,6 +1075,10 @@ vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       // v.mma.i32.i8.i8.m16n16k16
       {16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
        VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
+      // v.mma.i32.i8.i8.m16n16k32 -- the K=32 tile vkop's int8 coop kernel
+      // (matmul_coop_i8_16x16x32) needs.
+      {16, 16, 32, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+       VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
   };
   constexpr uint32_t kCount = sizeof(kShapes) / sizeof(kShapes[0]);
   if (pProperties == nullptr) {

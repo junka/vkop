@@ -23,6 +23,7 @@ must clear **all three** to be usable from Vulkan, and only those are reported.
 | 16x16x16 | fp16 | fp32 | `mma.f32.f16.m16n16k16` | reported, max abs err 0 |
 | 8x16x16  | fp16 | fp32 | `mma.f32.f16.m8n16k16`  | reported, max abs err 0 |
 | 16x16x16 | int8 | int32 | `mma.i32.i8.i8.m16n16k16` | reported, max abs err 0 |
+| 16x16x32 | int8 | int32 | `mma.i32.i8.i8.m16n16k32` | reported, max abs err 0; unlocks vkop int8 coop kernel |
 
 ## Declared + lowerable + SELECTABLE, but not yet reported
 
