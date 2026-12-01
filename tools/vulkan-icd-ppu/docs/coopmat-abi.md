@@ -40,6 +40,18 @@ NOT advertised: every fp8 shape (e4m3/e5m2, k16/k32, f16 or f32 accumulator)
 is rejected by the selector with "Cannot select" even though the verifier
 accepts the intrinsic and llc carries the `v.mma.f16.f8.e4m3...` asm names.
 
+Shapes that are selectable but NOT reachable / not yet verified for reporting:
+- `m16n16k8` (fp16/fp32 k8): glslc's coopmat emits only K=16 (fp16) / K=32
+  (int8) tiles; the k8 intrinsic is the hardware splitting a K=16 tile, so no
+  SPIR-V expresses it.
+- `f16.f16.m16n16k16` (fp16 accumulator): selectable, but its per-lane
+  accumulator layout is the A/B column pattern, and the store map produced
+  column-permuted output on the random-data check (all-ones passed). Needs a
+  verified per-element store path before reporting.
+- int8 `m16n16k32`: glslc can express it, but the 4-word fragment's per-slot
+  (row,col) grouping differs from k16; a slot-driven load gave wrong results
+  (272 vs 528 on an all-ones probe, i.e. only half of K summed). Deferred.
+
 ## int8 fragment layout (m16n16k16, verified on device)
 
 Each A/B i32 word packs 4 int8 bytes. With r0=l/4, t=l%4, r8=r0+8:
