@@ -1,9 +1,11 @@
 """Opt-in H3 BF16 attention fold, after activation dtype propagation.
 
-Keep the already-rounded Q/K Mul outputs. K is transposed back into the
-existing Attention kernel's [B,H,S,D] layout rather than changing its shader.
-The fused kernel does not round the score and softmax intermediates to BF16,
-so this is an approximate transformation and must be validated on the model.
+Keep the already-rounded Q/K Mul outputs. K reaches the existing Attention
+kernel in its [B,H,S,D] layout by collapsing the two transposes around the K
+scale into the one that was already there (see the retarget below), rather than
+by inserting a new one. The fused kernel does not round the score and softmax
+intermediates to BF16, so the *fusion* is an approximate transformation and
+must be validated on the model; the transpose collapse itself is exact.
 """
 
 from .dag import Node
@@ -102,13 +104,40 @@ def apply(dag):
                                 set(dag.nodes))
         attention_name = unique(f"H3_Attention_{pv.name}",
                                 set(dag.nodes) | {transpose_name})
-        k = dict(kt, name=k_name, shape=[ks[0], ks[1], ks[3], ks[2]])
-        dag.nodes[transpose_name] = Node(
-            "Transpose", transpose_name, {"perm": [0, 1, 3, 2]}, [kt], [k])
-        dag.nodes[attention_name] = Node(
-            "Attention", attention_name,
-            {"causal": 0, "h3_self_attention": 1},
-            [q, k, v], pv.outputs[:])
+        # K arrives here as the Mul's output in [B,H,D,S], produced by
+        # Transpose([0,2,3,1]) from [B,S,H,D]. The chain
+        #     Transpose([0,2,3,1]) -> Mul(scalar) -> Transpose([0,1,3,2])
+        # collapses to a single Transpose([0,2,1,3]) followed by the same Mul:
+        # permutations and a scalar multiply commute. Retargeting the existing
+        # Transpose instead of appending one leaves the Mul to produce
+        # [B,H,S,D] directly, so the kernel keeps reading the native pitch --
+        # one full-tensor permutation fewer per block, and no seq-major read
+        # (which would space consecutive KV rows H*D apart, and K is re-read by
+        # every query block).
+        kt_perm_src = next(
+            (p for p in (producer.get(t["name"]) for t in k_mul.inputs)
+             if p is not None and p.op_type == "Transpose"
+             and [int(x) for x in p.attributes.get("perm", [])] == [0, 2, 3, 1]),
+            None)
+        retargeted = (kt_perm_src is not None
+                      and only_consumer(kt_perm_src.outputs[0], k_mul, 0))
+        if retargeted:
+            kt_perm_src.attributes = dict(kt_perm_src.attributes)
+            kt_perm_src.attributes["perm"] = [0, 2, 1, 3]
+            kt_perm_src.outputs = [dict(kt_perm_src.outputs[0],
+                                        shape=[ks[0], ks[1], ks[2], ks[3]])]
+            dag.nodes[attention_name] = Node(
+                "Attention", attention_name,
+                {"causal": 0, "h3_self_attention": 1},
+                [q, kt, v], pv.outputs[:])
+        else:
+            k = dict(kt, name=k_name, shape=[ks[0], ks[1], ks[3], ks[2]])
+            dag.nodes[transpose_name] = Node(
+                "Transpose", transpose_name, {"perm": [0, 1, 3, 2]}, [kt], [k])
+            dag.nodes[attention_name] = Node(
+                "Attention", attention_name,
+                {"causal": 0, "h3_self_attention": 1},
+                [q, k, v], pv.outputs[:])
         for node in (qk, softmax, pv):
             del dag.nodes[node.name]
         count += 1

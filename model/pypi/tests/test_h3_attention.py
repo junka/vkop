@@ -44,18 +44,16 @@ def build():
 def test_fold_keeps_scaled_inputs_and_builds_dependencies():
     dag = build()
     assert apply(dag) == 1
-    assert set(dag.nodes) == {"qt", "kt", "qm", "km",
-                              "H3_Attention_K_Transpose_pv", "H3_Attention_pv"}
-    tp = dag.nodes["H3_Attention_K_Transpose_pv"]
+    # The pre-Mul [0,2,3,1] Transpose is retargeted to [0,2,1,3], so the Mul
+    # now produces [B,H,S,D] itself and the op reads it directly: no
+    # H3_Attention_K_Transpose is inserted.
+    assert set(dag.nodes) == {"qt", "kt", "qm", "km", "H3_Attention_pv"}
+    assert dag.nodes["kt"].attributes["perm"] == [0, 2, 1, 3]
     fused = dag.nodes["H3_Attention_pv"]
-    assert tp.attributes == {"perm": [0, 1, 3, 2]}
-    assert tp.inputs[0]["name"] == "kt"
-    assert tp.outputs[0]["shape"] == [-1, -1, -1, 128]
-    assert [x["name"] for x in fused.inputs] == ["q", tp.outputs[0]["name"], "v"]
+    assert [x["name"] for x in fused.inputs] == ["q", "kt", "v"]
     assert fused.outputs[0]["name"] == "out"
     assert fused.attributes == {"causal": 0, "h3_self_attention": 1}
-    assert fused.dependencies == {"qm", tp.name}
-    assert tp.dependencies == {"km"}
+    assert fused.dependencies == {"qm", "km"}
     assert len(dag.topological_sort()) == len(dag.nodes)
     assert apply(dag) == 0
 
@@ -112,13 +110,33 @@ def test_unsafe_patterns_are_not_folded(change):
 
 
 def test_unique_names_do_not_overwrite_graph_values():
+    # The retargeted path adds no node, so the graph needs a *different*
+    # collision to exercise unique(): a pre-existing node already named
+    # H3_Attention_pv. The fallback path (a consumed-twice K Transpose) keeps
+    # its unique-name behaviour and is covered below.
     dag = build()
-    dag.inputs.append(tensor("kt__h3_attention_k", [1]))
+    dag.inputs.append(tensor("other_in", [1]))
     dag.nodes["H3_Attention_pv"] = Node("Identity", "H3_Attention_pv", {},
-                                       [dag.inputs[-1]], [tensor("other", [1])])
+                                        [dag.inputs[-1]], [tensor("other", [1])])
     assert apply(dag) == 1
     fused = dag.nodes["H3_Attention_pv_1"]
-    assert fused.inputs[1]["name"] == "kt__h3_attention_k_1"
+    # K is the retargeted Transpose's output, still named "kt".
+    assert [x["name"] for x in fused.inputs] == ["q", "kt", "v"]
+
+
+def test_shared_k_transpose_falls_back_to_the_inserted_transpose():
+    """A K Transpose read by more than one consumer cannot be retargeted
+    in place (that would change the other reader's layout), so the fold must
+    keep the old inserted [0,1,3,2] form."""
+    dag = build()
+    dag.nodes["side"] = Node("Identity", "side", {},
+                             [dag.nodes["kt"].outputs[0]], [tensor("side", [-1] * 4)])
+    assert apply(dag) == 1
+    assert dag.nodes["kt"].attributes["perm"] == [0, 2, 3, 1]
+    tp = dag.nodes["H3_Attention_K_Transpose_pv"]
+    assert tp.attributes == {"perm": [0, 1, 3, 2]}
+    fused = dag.nodes["H3_Attention_pv"]
+    assert [x["name"] for x in fused.inputs] == ["q", tp.outputs[0]["name"], "v"]
 
 
 def test_cli_opt_in_runs_after_bf16_domain(tmp_path):
