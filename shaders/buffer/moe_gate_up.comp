@@ -25,6 +25,7 @@
 // as float16_t.
 
 #include "../common/buffer_common.comp"
+#include "../common/subgroup_reduce.comp"
 #ifdef SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -107,10 +108,11 @@ void gemv() {
         u = moe_row_dot(xbase, ubase, H, lane);
     }
 #ifdef SUBGROUP
-    // A 32-wide subgroup is exactly one output's lane team (lid / LANES):
+    // A subgroup folding exactly 32 lanes is one output's lane team (lid /
+    // LANES; tested on the fold, not gl_SubgroupSize -- VKOP_SUBGROUP_FOLDS):
     // fold it in registers, no shared round trip and no barrier. The size
     // test is uniform, so the shared tree below stays legal as the fallback.
-    if (gl_SubgroupSize == uint(LANES)) {
+    if (VKOP_SUBGROUP_FOLDS(LANES)) {
         g = subgroupAdd(g);
         u = subgroupAdd(u);
     } else

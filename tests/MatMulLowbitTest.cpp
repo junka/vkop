@@ -55,6 +55,11 @@ float half_round(float f) {
 template <typename T>
 class MatMulLowbitTest : public TestCase<T> {
   public:
+    // kq2/kq3/kq4 weights have kernels only on the buffer (SSBO) backend; the
+    // image MatMul refuses them ("does not read that format"). Held for the
+    // case's lifetime so every run_test on it takes the buffer path on a
+    // device with image support too, not only under VKOP_BUFFER_BACKEND=1.
+    vkop::tests::ScopedBufferBackend buffer_backend_;
     std::shared_ptr<Tensor<T>> inputa;
     std::shared_ptr<Tensor<int8_t>> weight;
     std::shared_ptr<Tensor<uint16_t>> scale_min;

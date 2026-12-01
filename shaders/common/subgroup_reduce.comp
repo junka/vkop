@@ -25,6 +25,18 @@
 #ifndef VKOP_SUBGROUP_REDUCE_COMP
 #define VKOP_SUBGROUP_REDUCE_COMP
 
+// True when one subgroupAdd folds exactly N invocations -- the test a kernel
+// needs before it lets a subgroupAdd stand in for an N-lane team's reduction.
+// gl_SubgroupSize is NOT that test: MoltenVK on AMD GCN (Radeon Pro 560X)
+// reports 32 while subgroupAdd folds the whole 64-wide wavefront, so a
+// "32-lane team == one subgroup" shortcut summed two teams together (q/k head
+// RMSNorm normalized each pair of heads by their joint RMS). subgroupAdd(1u)
+// measures the fold itself. Needs the subgroup ops' usual contract (every lane
+// active), and is workgroup-uniform when the workgroup is a whole number of
+// subgroups, so it can gate a barrier()-based fallback. Defined outside
+// #ifdef SUBGROUP for kernels that enable the subgroup extensions themselves.
+#define VKOP_SUBGROUP_FOLDS(N) (subgroupAdd(1u) == uint(N))
+
 #ifdef SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require

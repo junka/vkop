@@ -177,9 +177,11 @@ void main() {
         // workgroup reaches each barrier).
         const uint g0 = gl_LocalInvocationID.x & ~(RMSN_LANES - 1u);
 #ifdef SUBGROUP
-        // A 32-wide subgroup is exactly one row group: fold it in registers.
-        // (Uniform test; every lane is still here, row_live or not.)
-        if (gl_SubgroupSize == RMSN_LANES) {
+        // A subgroup that folds exactly 32 lanes IS one row group: fold it in
+        // registers. Tested on the fold itself, not gl_SubgroupSize (see
+        // VKOP_SUBGROUP_FOLDS: on MoltenVK/AMD a "32-wide" add spans two rows,
+        // i.e. two q/k heads). Uniform test; every lane is still here.
+        if (VKOP_SUBGROUP_FOLDS(RMSN_LANES)) {
             total_sq = subgroupAdd(lsq);
         } else
 #endif

@@ -25,6 +25,7 @@
 // fp32 accumulation in both builds.
 
 #include "../common/buffer_common.comp"
+#include "../common/subgroup_reduce.comp"
 #ifdef SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -128,8 +129,8 @@ void gemv() {
         }
     }
 #ifdef SUBGROUP
-    // One 32-wide subgroup per output row (see moe_gate_up.comp).
-    if (gl_SubgroupSize == uint(LANES)) {
+    // One 32-lane subgroup fold per output row (see moe_gate_up.comp).
+    if (VKOP_SUBGROUP_FOLDS(LANES)) {
         acc = subgroupAdd(acc);
     } else
 #endif

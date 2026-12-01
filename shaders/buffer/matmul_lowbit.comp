@@ -87,6 +87,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 #include "../common/bf16.comp"
+#include "../common/subgroup_reduce.comp"
 
 shared float red[256 * R * RM];
 shared float res[KS][RM][WGC];
@@ -229,7 +230,9 @@ void main() {
 
     // Reduce each team's 32 lanes. subgroupAdd when a subgroup IS a team
     // (Apple, NVIDIA); the shared-memory sum otherwise (wave64 / SIMD16).
-    if (gl_SubgroupSize == 32u) {
+    // Measured on the fold, not gl_SubgroupSize, which MoltenVK/AMD reports
+    // as 32 for a 64-wide add (VKOP_SUBGROUP_FOLDS).
+    if (VKOP_SUBGROUP_FOLDS(32u)) {
         [[unroll]] for (int r = 0; r < RM; ++r)
             [[unroll]] for (int c = 0; c < R; ++c) colv[r][c] = subgroupAdd(colv[r][c]);
     } else {
