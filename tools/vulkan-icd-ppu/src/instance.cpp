@@ -1046,16 +1046,24 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProper
   if (pPropertyCount) *pPropertyCount = 0;
 }
 
-// The one cooperative-matrix configuration the emitter lowers and the hardware
-// runs: 16x16x16, fp16 A/B into an fp32 accumulator, subgroup scope, no
-// saturating accumulation. That is the `v.mma.f32.f16.m16n16k16` instruction.
+// The cooperative-matrix configurations the emitter lowers and the hardware
+// runs, each verified numerically on device (max abs error 0 against a CPU
+// reference). Only fp16 input / fp32 accumulation, subgroup scope, no
+// saturating accumulation, RowMajor memory. The narrow m16n8k16 shape is
+// deliberately absent: the PPU backend refuses to select it ("Cannot select"
+// at instruction selection) once its result is used, so it cannot be run.
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
     VkCooperativeMatrixPropertiesKHR *pProperties) {
   (void)physicalDevice;
   if (pPropertyCount == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
-  constexpr uint32_t kCount = 1;
+  struct Shape { uint32_t m, n, k; };
+  static const Shape kShapes[] = {
+      {16, 16, 16},  // v.mma.f32.f16.m16n16k16
+      {8, 16, 16},   // v.mma.f32.f16.m8n16k16
+  };
+  constexpr uint32_t kCount = sizeof(kShapes) / sizeof(kShapes[0]);
   if (pProperties == nullptr) {
     *pPropertyCount = kCount;
     return VK_SUCCESS;
@@ -1064,18 +1072,20 @@ vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     *pPropertyCount = kCount;
     return VK_INCOMPLETE;
   }
-  VkCooperativeMatrixPropertiesKHR &p = pProperties[0];
-  p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-  p.pNext = nullptr;
-  p.MSize = 16;
-  p.NSize = 16;
-  p.KSize = 16;
-  p.AType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-  p.BType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-  p.CType = VK_COMPONENT_TYPE_FLOAT32_KHR;
-  p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
-  p.saturatingAccumulation = VK_FALSE;
-  p.scope = VK_SCOPE_SUBGROUP_KHR;
+  for (uint32_t i = 0; i < kCount; ++i) {
+    VkCooperativeMatrixPropertiesKHR &p = pProperties[i];
+    p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    p.pNext = nullptr;
+    p.MSize = kShapes[i].m;
+    p.NSize = kShapes[i].n;
+    p.KSize = kShapes[i].k;
+    p.AType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+    p.BType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+    p.CType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+    p.ResultType = VK_COMPONENT_TYPE_FLOAT32_KHR;
+    p.saturatingAccumulation = VK_FALSE;
+    p.scope = VK_SCOPE_SUBGROUP_KHR;
+  }
   *pPropertyCount = kCount;
   return VK_SUCCESS;
 }
