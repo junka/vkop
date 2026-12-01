@@ -154,26 +154,28 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // GEMV is block-count limited rather than bandwidth limited: 48 SMs want
     // several blocks each, where the GTX 1070 row saturates at 8 blocks.
     //
-    // From bench_route 2026-12-01 (Qwen3-VL-2B decode projections, chain-timed,
-    // CPU-checked) and the same tree's in-model VKOP_SUBMIT_PROF:
-    //   - wide_threshold_byte 32768 (was 896) is the whole int8 fix. The WIDE
-    //     build launches UP_DIV(n/16, q) blocks and q is capped by the shape, so
-    //     below a few thousand columns it runs 8-12 blocks on a 48-SM part while
-    //     the plain byte GEMV splits K to a hardcoded 32-block floor per slice.
-    //     Measured K=2048: N=1024 16.4 -> 7.4 us, N=2048 33.4 -> 16.6, N=4096
-    //     51.7 -> 27.9, N=6144 53.8 -> 39.7, N=12288 86.6 -> 74.6; K=6144 N=2048
-    //     85.8 -> 41.2. WIDE only ties from ~N=65536 and wins at 151936 (893 us
-    //     both there, so the cutover is placement, not a loss). fp16 keeps 2048:
-    //     its WIDE build ties the plain GEMV at every N measured.
-    //   - ksplit_floor is left at the shared 8. q_plain carries its own literal
-    //     32-block floor, so this knob only ever moved the byte WIDE launch --
-    //     which the threshold above takes out of the decode band anyway. Raising
-    //     it to 48 measured +0.4% (it re-splits the 256-lane lm_head launch).
-    //   - ksplit512_byte stays off, on +0.4% in-model: on the block-starved
-    //     shapes the 512-lane build keeps one more block per K slice (q=8: gx 32
-    //     at 256 lanes, 16 at 512) and wins about 10% at m>1 N=6144/12288, but
-    //     ties lm_head and loses the narrow shapes. Revisit if the m>1 band
-    //     starts to matter.
+    // From bench_route 2026-12-01 (chain-timed, CPU-checked) plus in-model
+    // VKOP_SUBMIT_PROF on Qwen3-VL-2B and on H3's int8 text encoder:
+    //   - ksplit_floor 32 (was 8) is the int8 fix, and it is the *only* knob
+    //     that helps both models. q_byte_wide walks q down until the WIDE launch
+    //     clears this floor, so at 8 the small decode projections ran 8-12
+    //     blocks on a 48-SM part; at 32 they split K further. The plain byte
+    //     GEMV already carries a literal 32-block floor in q_plain, which is
+    //     why raising this one closes the gap. K=2048: N=1024 16.4 -> 7.4 us,
+    //     N=2048 33.4 -> 16.6, N=4096 51.7 -> 27.9, N=6144 53.8 -> 39.7; K=6144
+    //     N=2048 85.8 -> 41.2. In model: 2B int8 decode MatMul 17.2 -> 8.65 ms
+    //     (floor 48 measured the same as 32 within noise), and H3's int8 text
+    //     encoder 689 -> 623 ms (K 5120-25600, N 1024-25600, m=2).
+    //   - wide_threshold_byte stays 896. Raising it to 32768 buys nothing on
+    //     top of the floor above (8.50 vs 8.65 ms, inside the noise) and
+    //     *costs* 23% on the H3 text encoder (623 -> 769 ms): that graph's
+    //     deep-K large-N GEMVs really do want the 16-column WIDE form. A
+    //     threshold that is right for a 2B decode model is wrong for a 32B
+    //     text tower, so the profile keys on the launch floor, not on N.
+    //   - ksplit512_byte stays off: +0.4% in-model. On the block-starved shapes
+    //     the 512-lane build keeps one more block per K slice (q=8: gx 32 at
+    //     256 lanes, 16 at 512) and wins about 10% at m>1 N=6144/12288, but it
+    //     ties lm_head and loses the narrow shapes. Revisit if that band grows.
     //   - wide_threshold_w4 512 (was fp16's 2048): the 4-bit WIDE GEMV is 3.5x
     //     the plain w4 kernel at N=512 (11.5 vs 40.4 us), 3.3x at N=1024
     //     (12.0 vs 39.0) -- the plain w4 splits K over 16 lanes and cannot fill
@@ -189,11 +191,12 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     //     2933 -> 2315, 32@8k 4725 -> 3795, 32@256 258 -> 205); at S=16 the
     //     split route is still faster than flash.
     [] {
-        DeviceProfile p = with_w4_wide_threshold(
-            make_profile(DeviceClass::kNativeMma16, "native-mma16", 9, 9,
-                         6144, 9, 7, 128),
-            512);
-        p.wide_threshold_byte = 32768;
+        DeviceProfile p = with_ksplit_floor(
+            with_w4_wide_threshold(
+                make_profile(DeviceClass::kNativeMma16, "native-mma16", 9, 9,
+                             6144, 9, 7, 128),
+                512),
+            32);
         p.attn_split_target_wgs = 64;
         p.attn_flash_min_rows = 32;
         return p;

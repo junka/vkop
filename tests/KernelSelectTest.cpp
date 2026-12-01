@@ -187,13 +187,13 @@ void test_profiles() {
     CHECK(native.wide_threshold_byte == 896);
 
     // The same part WITH a 16x16x16 MMA takes the Ada row instead: its GEMV
-    // launch is block-count limited, so the floor rises, the byte WIDE band
-    // moves out past the decode projections and the 4-bit WIDE band opens.
+    // launch is block-count limited, so the WIDE launch floor rises (which is
+    // what re-splits the decode GEMVs) and the 4-bit WIDE band opens.
     const DeviceTraits ada_traits = traits_ada();
     const DeviceProfile &ada = device_profile_for(ada_traits);
     CHECK(ada.device_class == DeviceClass::kNativeMma16);
-    CHECK(ada.ksplit_floor == 8); // q_plain has its own 32-block floor
-    CHECK(ada.wide_threshold_byte == 32768);
+    CHECK(ada.ksplit_floor == 32);
+    CHECK(ada.wide_threshold_byte == 896); // unchanged: the floor is the fix
     CHECK(ada.wide_threshold_fp16 == 2048);
     CHECK(ada.wide_threshold_w4 == 512);
     CHECK(ada.byte_min_m == 9);
@@ -1013,28 +1013,33 @@ void test_bf16_wide_routes() {
     CHECK(p.tiled);
 }
 
-// The Ada row, pinned from bench_route 2026-12-01 (RTX 4000 Ada, Qwen3-VL-2B
-// decode shapes, chain-timed and CPU-checked). Each expectation is the route
-// that sweep measured fastest for that shape.
+// The Ada row, pinned from bench_route 2026-12-01 (RTX 4000 Ada, chain-timed
+// and CPU-checked) plus in-model VKOP_SUBMIT_PROF on Qwen3-VL-2B and on H3's
+// int8 text encoder. Each expectation is the route that sweep measured fastest.
 void test_native_mma16_decode() {
     const DeviceTraits dev = traits_ada();
     const MatmulAvailability av = int8_modules();
 
-    // Narrow byte shapes: the plain GEMV, not the WIDE build the 896-column
-    // band would have taken (int8 K=2048 N=2048 33.4 -> 16.6 us).
-    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 1024), weight8(), av),
-                kKsplit);
-    MatmulPlan p = select_matmul(dev, sh(1, 1, 2048, 2048), weight8(), av);
-    CHECK_ROUTE(p, kKsplit);
-    CHECK(p.ksplit_q == 16); // 2048/4 = 512 quads; 512/16 = 32 blocks
+    // Narrow byte shapes stay on the WIDE build (the threshold is still 896),
+    // but the raised launch floor pulls q down so the grid clears 32 blocks
+    // per slice: q=4 at N=1024/2048, 8 at 6144, 16 at 12288. That re-split is
+    // the whole int8 win (int8 K=2048 N=2048 33.4 -> 16.6 us).
+    MatmulPlan p = select_matmul(dev, sh(1, 1, 2048, 1024), weight8(), av);
+    CHECK_ROUTE(p, kKsplitW8Wide);
+    CHECK(p.ksplit_q == 4);
+    p = select_matmul(dev, sh(1, 1, 2048, 2048), weight8(), av);
+    CHECK_ROUTE(p, kKsplitW8Wide);
+    CHECK(p.ksplit_q == 4);
 
-    // Decode down_proj, K deep: same plain byte GEMV (85.8 -> 41.2 us).
+    // Decode down_proj, K deep: same WIDE build at q=4.
     p = select_matmul(dev, sh(1, 1, 6144, 2048), weight8(), av);
-    CHECK_ROUTE(p, kKsplit);
-    // gate/up (N = 12288) is still below the byte WIDE threshold of 32768.
-    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 12288), weight8(), av),
-                kKsplit);
-    // lm_head keeps the WIDE build.
+    CHECK_ROUTE(p, kKsplitW8Wide);
+    CHECK(p.ksplit_q == 4);
+    // gate/up (N = 12288) walks q to 16.
+    p = select_matmul(dev, sh(1, 1, 2048, 12288), weight8(), av);
+    CHECK_ROUTE(p, kKsplitW8Wide);
+    CHECK(p.ksplit_q == 16);
+    // lm_head: q=256 already clears the floor, unchanged by it.
     p = select_matmul(dev, sh(1, 1, 2048, 151936), weight8(), av);
     CHECK_ROUTE(p, kKsplitW8Wide);
     CHECK(p.ksplit_q == 256);
