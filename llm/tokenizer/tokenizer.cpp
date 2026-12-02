@@ -951,15 +951,19 @@ std::string Tokenizer::turn_tail_literal() const {
             if (base.size() < head.size()) return "";
             base.erase(base.size() - head.size());
         }
-        // 剩下的形如 [系统段] + 引导串 + 收尾：从后往前剥，先剥掉与引导串等长的那段，
-        // 再在其中以 prefix 开头的位置切开。
-        if (base.size() < head.size()) return "";
-        const std::string tail_of_base = base.substr(base.size() - head.size());
-        if (tail_of_base != head) return "";
-        const std::string body = base.substr(0, base.size() - head.size());
-        const std::size_t at = body.rfind(head);
+        // 此刻 base 形如 [系统段] + head + 收尾。角色正文是空串，所以 head 之后
+        // 剩下的就是这套模板给一轮「封口」的串。
+        //
+        // 这里必须从 *开头* 找 head，不能从末尾：上一版要求 base 的末尾也是
+        // head，而 base 的末尾实际是收尾串本身（ChatML 的 "<|im_end|>\n"），
+        // 于是对每一套「prefix 在开头、suffix 在正文后」的模板（ChatML 就是）
+        // 都返回空串。Qwen3.5-27B 因此拿不到轮末标记：llm_serve 的
+        // record_turn 少了 "<|im_end|>\n" 两个 token，第二轮拼接出来的 prompt
+        // 停在 assistant 正文里，模型把它当成「继续说」，第一个 token 就复现
+        // 了上一轮的首 token，随后立刻 EOS —— 表现就是多轮对话第二轮空回复。
+        const std::size_t at = base.rfind(head);
         if (at == std::string::npos) return "";
-        return body.substr(at + head.size());
+        return base.substr(at + head.size());
     };
     const std::string with_gen = peel(/*add_gen=*/true);
     if (with_gen.empty()) return "";
