@@ -5946,35 +5946,104 @@ class FusionOptimizer:
             return None
 
         matches = []
+        # VKOP_RMSNORM_DEBUG: one line per reduction arm, so a real conversion
+        # can say WHY its norms did not fuse. Off by default (it allocates a
+        # Counter per call and the matcher runs once per optimization round).
+        _dbg = bool(os.environ.get("VKOP_RMSNORM_DEBUG"))
+        _why = {}
+        def _miss(reason, node=None):
+            if _dbg:
+                _why[reason] = _why.get(reason, 0) + 1
+                if _why[reason] == 1 and node is not None:
+                    print(f"[rmsnorm-debug] first '{reason}': {node.name}")
+            return None
         for rm_node in list(dag_model.nodes.values()):
             if rm_node.op_type != "ReduceMean":
                 continue
             pow_node = producer.get(rm_node.inputs[0]["name"])
             if pow_node is None or pow_node.op_type != "Pow":
+                if _dbg:
+                    _miss(f"pow is {pow_node.op_type if pow_node else None}")
                 continue
             cast0 = producer.get(pow_node.inputs[0]["name"])
-            if cast0 is None or cast0.op_type != "Cast":
+            if cast0 is None:
+                # No producer at all: `Pow` reads a graph input or a constant,
+                # which is not a norm of an activation. Keep the old refusal.
                 continue
-            # Walk the exact forward chain: Add -> Sqrt -> Div -> Mul -> Cast -> Mul
+            # The fp32-promotion Cast is OPTIONAL. It is only how the export
+            # spells `x.float() ** 2`; an optimizer pass that proves it a
+            # no-op (onnxoptimizer's eliminate_nop_cast does exactly that once
+            # the residual Add feeding it is fp32) leaves `Pow` reading the
+            # activation through a Reshape/Add/Gather instead. Requiring the
+            # Cast by shape silently dropped EVERY norm in the graph --
+            # measured on the MiniMax-H3 DiT (bf16): 210 of 210, at 268 ms per
+            # denoising step, while the same model's fp16 text tower kept all
+            # 200 of its fusions. So: a Cast here means x is its input, and
+            # anything else means x is `Pow`'s input itself.
+            if cast0.op_type != "Cast":
+                cast0 = None
+            # x is the activation the norm scales: the promotion Cast's input
+            # when that Cast survived, else whatever `Pow` reads directly.
+            x_input = (cast0.inputs[0] if cast0 is not None
+                       else pow_node.inputs[0])
+            # ... and the tensor the inverse-RMS multiply sees is the Cast's
+            # OUTPUT when there is one (the promotion happens before the
+            # multiply), else that same direct input.
+            mul1_x = (cast0.outputs[0]["name"] if cast0 is not None
+                      else pow_node.inputs[0]["name"])
+            # Walk the forward chain. The head is fixed --
+            #     ReduceMean -> Add(eps) -> Sqrt -> Div(1/x) -> Mul(x * inv)
+            # -- and so is the tail's weight multiply, but BOTH Casts in the
+            # export's spelling are optional:
+            #
+            #   Cast(x -> fp32) Pow ReduceMean Add Sqrt Div Mul[1]
+            #   [Cast(narrow to act width)] Mul[2](weight)
+            #
+            # `Mul1` produces fp32 (or whatever width the promotion made it).
+            # The narrowing Cast back to the activation width is what Mul2
+            # consumes. Which of the two Casts survive is up to the exporter's
+            # and the optimizer's dtype inference, and requiring either one by
+            # shape silently drops norms: on the MiniMax-H3 DiT (bf16) every
+            # one of its 210 norms inferred Mul1's output as bf16 already, the
+            # narrowing Cast folded away, and the chain walk broke exactly
+            # there ("chain broke at Cast (got Mul)"), while the same model's
+            # fp16 text tower kept all 200. So the walk takes the fixed
+            # skeleton and treats a Cast as an optional narrowing step.
             chain = []
             cur = rm_node
-            expected = ["Add", "Sqrt", "Div", "Mul", "Cast", "Mul"]
-            ok = True
-            for op_type in expected:
+            broken = None
+            for op_type in ["Add", "Sqrt", "Div", "Mul"]:
                 nxt = _single_consumer(cur.outputs[0]["name"])
                 if nxt is None or nxt.op_type != op_type:
-                    ok = False
+                    broken = (f"{op_type} (got "
+                              f"{nxt.op_type if nxt is not None else 'none'})")
                     break
                 chain.append(nxt)
                 cur = nxt
-            # Weightless (q/k norm, `rms(x, None)`): the chain ends at Cast1
-            # and the fused node gets a ones weight of the normalized axis.
-            weightless = (not ok and len(chain) == 5)
-            if not ok and not weightless:
+            if broken is not None:
+                if _dbg:
+                    _miss(f"chain broke at {broken}", rm_node)
                 continue
-            if weightless:
-                chain.append(None)
-            add_node, sqrt_node, div_node, mul1_node, cast1_node, mul2_node = chain
+            add_node, sqrt_node, div_node, mul1_node = chain
+
+            # Optional narrowing Cast, then the weight multiply.
+            nxt = _single_consumer(mul1_node.outputs[0]["name"])
+            cast1_node = None
+            if nxt is not None and nxt.op_type == "Cast":
+                cast1_node = nxt
+                nxt = _single_consumer(cast1_node.outputs[0]["name"])
+            mul2_node = nxt if (nxt is not None and nxt.op_type == "Mul") \
+                else None
+            # Weightless (q/k norm, `rms(x, None)`): the chain ends at the
+            # narrowing Cast and the fused node gets a ones weight of the
+            # normalized axis. A `Mul1` with no consumer at all is NOT that --
+            # its result is dead, and fusing it would resurrect the norm.
+            weightless = cast1_node is not None and mul2_node is None
+            if mul2_node is None and not weightless:
+                if _dbg:
+                    _miss(f"tail is {nxt.op_type if nxt is not None else 'none'}"
+                          f" after mul1", rm_node)
+                continue
 
             # eps: Add's non-ReduceMean input.
             eps_val = None
@@ -5985,32 +6054,48 @@ class FusionOptimizer:
                 if eps_val is not None:
                     break
             if eps_val is None:
+                if _dbg:
+                    _miss("eps unresolved", rm_node)
                 continue
 
             # Div must be 1/sqrt (numerator is a scalar Constant, denom is Sqrt).
-            # Mul1 must multiply Cast0 (the x) by Div (inv_rms): one input is
-            # Cast0's output, the other is Div's output.
-            cast0_out = cast0.outputs[0]["name"]
+            # Mul1 must multiply x (the norm's input, through the promotion Cast
+            # when there is one) by Div (inv_rms): one input is x's output, the
+            # other is Div's output.
+            cast0_out = mul1_x
             div_out = div_node.outputs[0]["name"]
             mul1_ins = {i["name"] for i in mul1_node.inputs}
             if cast0_out not in mul1_ins or div_out not in mul1_ins:
+                if _dbg:
+                    _miss(f"mul1 missing x({mul1_x in mul1_ins}) "
+                          f"or div({div_out in mul1_ins})", rm_node)
                 continue
 
-            # Mul2 (final): one input is Cast1's output (x_norm fp16), the other
-            # is the weight. Identify the weight input (not Cast1's output).
-            cast1_out = cast1_node.outputs[0]["name"]
+            # Mul2 (final): one input is the normalized x (through the
+            # narrowing Cast when it survived), the other is the weight. A
+            # weightless norm has no Mul2 at all -- its result is the cast
+            # output, or Mul1's when even the Cast folded away.
+            norm_out = (cast1_node.outputs[0]["name"] if cast1_node is not None
+                        else mul1_node.outputs[0]["name"])
             weight_input = None
             ones_dim = None
             if mul2_node is not None:
                 for inp in mul2_node.inputs:
-                    if inp["name"] != cast1_out:
+                    if inp["name"] != norm_out:
                         weight_input = inp
                         break
                 if weight_input is None:
+                    if _dbg:
+                        _miss("mul2 has no weight input", rm_node)
                     continue
+            elif not weightless:
+                # A Mul1 that feeds something else entirely: not a norm.
+                if _dbg:
+                    _miss("mul1 does not end the norm", rm_node)
+                continue
 
-            # x_input = Cast0's input (the fp16 activation).
-            x_input = cast0.inputs[0]
+            # x_input is the activation the norm scales (assigned above, next
+            # to the optional-Cast handling).
 
             # axis from ReduceMean.axes (default [-1]).
             axis = -1
@@ -6022,6 +6107,10 @@ class FusionOptimizer:
                 if (not xs or axis not in (-1, len(xs) - 1)
                         or not isinstance(xs[-1], int) or xs[-1] <= 0
                         or rm_node.attributes.get("keepdims", 1) in (0, [0])):
+                    if _dbg:
+                        _miss(f"weightless shape axis={axis} xs={xs} "
+                              f"keepdims={rm_node.attributes.get('keepdims', 1)}",
+                              rm_node)
                     continue
                 ones_dim = int(xs[-1])
 
@@ -6031,12 +6120,15 @@ class FusionOptimizer:
                 "ones_dim": ones_dim,
                 "eps_val": eps_val,
                 "axis": axis,
-                "mul2_node": mul2_node if mul2_node is not None else cast1_node,
+                "mul2_node": mul2_node if mul2_node is not None else (
+                    cast1_node if cast1_node is not None else mul1_node),
                 "nodes_to_delete": [
                     cast0, pow_node, rm_node, add_node, sqrt_node,
                     div_node, mul1_node, cast1_node, mul2_node,
                 ],
             })
+        if _dbg and _why:
+            print(f"[rmsnorm-debug] missed: {_why}")
         print(f"Found {len(matches)} RMSNorm patterns for potential fusion")
         return matches
 

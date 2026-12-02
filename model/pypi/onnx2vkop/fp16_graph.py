@@ -1175,9 +1175,20 @@ class GraphFp16:
                       else None)
             int8_w = (len(node.inputs) == 3
                       and w_elem in _BF16_QUANT_FORMATS.values())
-            cb_w = (len(node.inputs) == 4 and node.op_type == "MatMul"
-                    and _set(node.attributes.get("col_bias"))
-                    and w_elem in _BF16_QUANT_FORMATS.values())
+            # `col_bias` marks a MatMul whose bias (input 2, plus the optional
+            # per-column scale at input 3) the kernel adds in its epilogue, and
+            # core/Bf16Gate.cpp always reads those two at fp32 -- the exemption
+            # is about the SLOTS, not about what the weight holds. Requiring the
+            # weight to be a quantized format here was wrong for the one case
+            # the fold actually produces on a bf16 graph: fuse_col_bias creates
+            # an fp32 bias beside a weight that is streamed and quantized later,
+            # so at this point w_elem is still the SOURCE float. The conflict
+            # check then saw a bf16 activation beside that bias and refused the
+            # whole conversion ("mixes fp16 and bf16 ... beside
+            # MatMul_5280_col_bias" on the H3 DiT, whose context_embedder bias
+            # is bf16 in the checkpoint).
+            cb_w = (len(node.inputs) >= 3 and node.op_type == "MatMul"
+                    and _set(node.attributes.get("col_bias")))
             # NVFP4's fp32 global (input 3) is read at fp32 the same way.
             nvfp4_w = len(node.inputs) == 4 and w_elem == _FLOAT4E2M1
             bf, other = [], []
