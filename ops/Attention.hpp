@@ -468,7 +468,7 @@ class AttentionBuffer : public BufferFactory {
         const int head_dim = dim(q_shape, q_shape.size() - 1);
         const bool flash = flash_route(
             batch, heads, seq, head_dim,
-            half_q(inputs[0]), /*cache_fp8=*/false);
+            half_q(inputs[0]), /*cache_quant=*/false);
         return publish_dyn(kv_len, /*kv_past=*/0, /*ring_head=*/0,
                            flash ? batch * heads * flash_row_tiles(seq)
                                  : batch * heads * seq);
@@ -1124,8 +1124,11 @@ class AttentionBuffer : public BufferFactory {
     //   - fp16 storage only (the module is the packed-half2 build);
     //   - head_dim % 16 == 0 and <= 128 (16-element Q·Kᵀ stages, at most four
     //     packed output words per lane);
-    //   - no fp8 cache (the fp16 cache form, ring and in-place included, is
-    //     served);
+    //   - any cache form (fp16, fp8, NVFP4; ring and in-place included) on
+    //     the SIMT module; a quantized cache additionally needs that module
+    //     to carry the decode (kvq_word: converted with this source) and is
+    //     never served by the coop8 / bf16-coop builds, which read fp16 rows.
+    //     VKOP_ATTN_FLASH_KVQ=0 keeps quantized caches on the row kernel;
     //   - at least flash_min_rows_ query rows: below that a 64-row block is
     //     mostly padding and the row kernel's one-workgroup-per-row wins
     //     (M5 Max, GQA 16/8, D=128 against a ~1k history: S=32 0.85-0.93x,
@@ -1137,14 +1140,23 @@ class AttentionBuffer : public BufferFactory {
     // The pipeline is built lazily here; a missing archive key or a driver
     // refusal latches the row kernel for good.
     bool flash_route(int batch, int heads, int seq, int head_dim, bool fp16,
-                     bool cache_fp8) {
-        if (!flash_enabled_ || !fp16 || cache_fp8 || seq < flash_min_rows() ||
+                     bool cache_quant) {
+        if (!flash_enabled_ || !fp16 || seq < flash_min_rows() ||
             head_dim <= 0 || head_dim > 128 || (head_dim % 16) != 0 ||
             static_cast<int64_t>(batch) * heads * flash_row_tiles(seq) <
                 flash_min_wgs_) {
             return false;
         }
-        return flash_pipeline() != nullptr;
+        if (cache_quant) {
+            static const bool kvq_on = [] {
+                const char *e = std::getenv("VKOP_ATTN_FLASH_KVQ");
+                return !(e && e[0] == '0');
+            }();
+            if (!kvq_on) return false;
+        }
+        if (flash_pipeline() == nullptr) return false;
+        return !cache_quant ||
+               (flash_kvq_ && !flash_is_coop8_ && !flash_is_bf16_coop_);
     }
 
     // Whether this device can run the BF16 16x16x16 cooperative-matrix flash
@@ -1261,6 +1273,7 @@ class AttentionBuffer : public BufferFactory {
         }
         try {
             flash_wg_base_ = spv_names(spv, "wg_base");
+            flash_kvq_ = spv_names(spv, "kvq_word");
             flash_pipe_ = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                 spv.first, static_cast<int>(spv.second), use_uab, 0,
@@ -1782,6 +1795,9 @@ class AttentionBuffer : public BufferFactory {
     bool flash_coop8_ = true;
     // The resolved flash module declares the wg_base PC field (chunkable).
     bool flash_wg_base_ = false;
+    // The resolved SIMT flash module decodes fp8 / NVFP4 cache rows
+    // (attention_flash.comp kvq_word); an older archive's module does not.
+    bool flash_kvq_ = false;
     // Whether a SPIR-V module carries `name` (an OpName / OpMemberName
     // string). The archive's modules keep their debug names.
     static bool spv_names(std::pair<const uint32_t *, uint32_t> spv,

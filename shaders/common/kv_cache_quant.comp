@@ -1,0 +1,256 @@
+// Quantized KV-cache formats shared by attention.comp (row / split-KV) and
+// attention_flash.comp (tiled prefill): the E4M3 / E2M1 codecs, the NVFP4
+// row layout and the two cache writers (copy_cache_f8, copy_cache_nv).
+// The includer declares, before this file: the PC block `uA`, the K/V
+// bindings `uK` / `uV`, `uCacheIn` / `uCacheOut`, dyn_kv_len(),
+// dyn_kv_past(), kv_slot() and fresh_rows_only().
+
+// ---- fp8 (E4M3) cache ------------------------------------------------------
+// The cache may hold one byte per element instead of the compute dtype: the
+// driver stores past/present as E4M3 and this op decodes on read and encodes on
+// write. That is what an fp8 cache needs to be appendable in place (past ==
+// present): the graph's Q/DQ pair would otherwise force the present through an
+// fp16 intermediate, and the whole history would be re-quantized every round.
+//
+// Four bytes per uint word, so a row is D/4 words (the host requires
+// D % 4 == 0 for this cache, which every real head_dim satisfies). The scale is
+// one per-tensor fp32, applied on read (multiply) and write (divide).
+//
+// Decode mirrors matmul.comp's e4m3_val and quantize_linear.comp's
+// e4m3_decode — with the sign stripped, a normal E4M3 byte's [exp|mant] is
+// already the top of an fp32's once the biases agree (bias 7, mantissa lsb
+// 2^-3); only exponent 0 (a subnormal) needs its own term. There is no
+// VK_EXT_shader_float8 on this stack.
+float e4m3_decode(uint b) {
+    uint m = b & 0x7Fu;
+    float v =
+        m > 7u ? uintBitsToFloat((m + 960u) << 20u) : float(m) * 0.001953125;
+    return (b & 0x80u) != 0u ? -v : v;
+}
+
+// fp32 -> E4M3 byte, round-to-nearest-even, saturating at 0x7e (0x7f is
+// Inf/NaN). Input is already divided by the scale. Mirrors
+// quantize_linear.comp's e4m3_encode.
+uint e4m3_encode(float x) {
+    uint sign = (x < 0.0) ? 0x80u : 0x00u;
+    float a = abs(x);
+    uint code;
+    if (a >= 0.015625) {
+        uint bits = floatBitsToUint(a);
+        int e32 = int((bits >> 23u) & 0xFFu) - 127;
+        float frac = a / uintBitsToFloat(uint(e32 + 127) << 23u) - 1.0;
+        int m_i = int(roundEven(frac * 8.0));
+        if (m_i >= 8) {
+            m_i = 0;
+            e32 += 1;
+        }
+        int e_code = e32 + 7;
+        code = (e_code > 15) ? 0x7Eu : ((uint(e_code) << 3u) | uint(m_i));
+    } else {
+        code = uint(roundEven(a / 0.001953125));
+    }
+    return sign | min(code, 0x7Eu);
+}
+
+// ---- NVFP4 cache (uA.cache_fp8 == CACHE_NVFP4) -----------------------------
+// Each head-row of D values is stored as D/2 bytes of E2M1 nibbles (element 2i
+// in the low nibble of byte i, ONNX's FLOAT4E2M1 packing) followed by D/16
+// E4M3 block scales, one per 16 consecutive values: 9*D/16 bytes, i.e.
+// NV_ROW_WORDS(D) words, contiguous. The cache is therefore an ordinary
+// row-major [1,2,nkv,cap,9D/8] tensor of 4-bit slots, which is what keeps the
+// driver's pitch / --kv-cache arithmetic format-blind. Value =
+// e2m1(q) * e4m3(block scale) * cache_scale (the per-tensor fp32 factor).
+// The host requires D % 64 == 0, so a head-row is a whole number of words and
+// one writer lane owns four blocks: 8 nibble words plus 1 whole scale word,
+// never a shared word.
+#define CACHE_FP8 1
+#define CACHE_NVFP4 2
+#define NV_ROW_WORDS(D) (((D) >> 3) + ((D) >> 6))
+
+// E2M1 nibble -> float. For codes >= 2 the magnitude's fp32 bits are
+// (m + 252) << 22 (exponent and the one mantissa bit line up with fp32's once
+// the bias is added); 1 is the lone subnormal 0.5. Same values as
+// quantize_linear.comp's e2m1_code table.
+float e2m1_dec(uint q) {
+    uint m = q & 7u;
+    float v = m >= 2u ? uintBitsToFloat((m + 252u) << 22u) : 0.5 * float(m);
+    return (q & 8u) != 0u ? -v : v;
+}
+
+// x -> E2M1 code for decoded block scale s (> 0), round-half-even on the grid
+// s * {0, .5, 1, 1.5, 2, 3, 4, 6}, saturating at 6s: the same boundaries as
+// quantize_linear.comp's e2m1_encode applied to x / s, but compared as
+// |x| against boundary * s instead of dividing. x / s goes through a
+// reciprocal that is not correctly rounded here (MoltenVK/AMD), which turned
+// exact ties such as x = 3.5 s into 3.4999 and the code one step down; a
+// product of two floats is correctly rounded everywhere, so these compares
+// give the same code on every device and on the CPU reference.
+uint e2m1_enc(float x, float s) {
+    uint sign = (floatBitsToUint(x) >> 31u) << 3u;
+    float a = abs(x);
+    uint m;
+    if (a <= 0.25 * s) m = 0u;
+    else if (a < 0.75 * s) m = 1u;
+    else if (a <= 1.25 * s) m = 2u;
+    else if (a < 1.75 * s) m = 3u;
+    else if (a <= 2.5 * s) m = 4u;
+    else if (a < 3.5 * s) m = 5u;
+    else if (a <= 5.0 * s) m = 6u;
+    else m = 7u;
+    return sign | m;
+}
+
+// Decoded E4M3 block scale `blk` of head-row `row` in cache_in (not yet times
+// cache_scale).
+float nv_block_scale(int row, int blk, int D) {
+    uint sw = uCacheIn.data[row * NV_ROW_WORDS(D) + (D >> 3) + (blk >> 2)];
+    return e4m3_decode((sw >> (uint(blk & 3) << 3u)) & 0xFFu);
+}
+
+// The fp8 twin of copy_cache: same position mapping (including the ring slot),
+// but one byte-word per lane and an encode on the fresh rows, whose source is
+// the fp16 compute domain. A lane writes 4 bytes, so it reads two packed half2
+// words there; the history is a straight byte-word copy.
+#ifdef BF16
+#define F8_SRC2(w) unpackBF16x2(w)
+#else
+#define F8_SRC2(w) unpackHalf2x16(w)
+#endif
+void copy_cache_f8(int cwg) {
+    int D = uA.head_dim;
+    int nkv = uA.kv_heads;
+    int R = D >> 2; // fp8: 4 bytes per uint word
+    int nrows = fresh_rows_only() ? (dyn_kv_len() - dyn_kv_past()) : dyn_kv_len();
+    int j0 = fresh_rows_only() ? dyn_kv_past() : 0;
+    int total_words = 2 * nkv * nrows * R;
+    int gid = cwg * 256 + int(gl_LocalInvocationID.x);
+    if (gid >= total_words) {
+        return;
+    }
+    int w = gid % R;
+    int row = gid / R;
+    int j = j0 + row % nrows;
+    int h = (row / nrows) % nkv;
+    int c = row / (nrows * nkv); // 0 = K, 1 = V
+
+    uint word;
+    if (j < dyn_kv_past()) {
+        if (uA.inplace != 0) {
+            return; // cache_out IS cache_in: the history is already in place
+        }
+        word = uCacheIn
+                   .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
+    } else {
+        // Fresh rows, batch 0 (the host requires B == 1 with a cache). They are
+        // fp16 rows of D/2 words; this lane owns elements [4w, 4w+4), i.e. half2
+        // words 2w and 2w+1.
+        int krow = (h * uA.seq + (j - dyn_kv_past())) * (D >> 1) + (w << 1);
+        // Two packed half2 words unpacked into scalars rather than vec2: the
+        // branch-assigned vec2 form makes MoltenVK's MSL compile fail with an
+        // ICE on GCN (VK_ERROR_INITIALIZATION_FAILED, "Compiler encountered an
+        // internal error"), and it takes the whole attention pipeline down with
+        // it. Scalars compile clean on the same path.
+        float a0, a1, b0, b1;
+        // This is the fp8 KV-cache requantise path: K/V here are the incoming
+        // rows in the compute dtype. They are decoded with that dtype's own
+        // unpack (F8_SRC2): the _bf16 build used to read them with
+        // unpackHalf2x16, which turns a bf16 word into an unrelated half.
+        if (c == 0) {
+            a0 = F8_SRC2(uK.data[krow]).x;
+            a1 = F8_SRC2(uK.data[krow]).y;
+            b0 = F8_SRC2(uK.data[krow + 1]).x;
+            b1 = F8_SRC2(uK.data[krow + 1]).y;
+        } else {
+            a0 = F8_SRC2(uV.data[krow]).x;
+            a1 = F8_SRC2(uV.data[krow]).y;
+            b0 = F8_SRC2(uV.data[krow + 1]).x;
+            b1 = F8_SRC2(uV.data[krow + 1]).y;
+        }
+        float inv = 1.0 / uA.cache_scale;
+        word = e4m3_encode(a0 * inv) | (e4m3_encode(a1 * inv) << 8u) |
+               (e4m3_encode(b0 * inv) << 16u) |
+               (e4m3_encode(b1 * inv) << 24u);
+    }
+    uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
+}
+
+// One fp16 (or bf16) source word of fresh K (c == 0) or V row data. A plain
+// select rather than a branch-assigned vec2 (see the MoltenVK ICE note in
+// copy_cache_f8).
+uint kv_src_word(int c, int idx) {
+    return (c == 0) ? uK.data[idx] : uV.data[idx];
+}
+
+// The NVFP4 twin of copy_cache. One lane per 64-value quad of a head-row
+// (four 16-value blocks): it writes that quad's 8 nibble words and the one
+// scale word holding its four block scales, so no word is shared between
+// lanes. History rows are copied word for word (unless in place); fresh rows
+// are encoded from the compute dtype:
+//   block scale = e4m3(amax / (6 * cache_scale)),  q = e2m1(x / (scale_dec *
+//   cache_scale)),
+// with the DECODED scale as the grid (see e2m1_enc), so a scale that rounded
+// down only saturates the block's largest value at 6 rather than skewing every
+// code.
+void copy_cache_nv(int cwg) {
+    int D = uA.head_dim;
+    int nkv = uA.kv_heads;
+    int RW = NV_ROW_WORDS(D);
+    int NQ = D >> 6; // quads per head-row
+    int nrows = fresh_rows_only() ? (dyn_kv_len() - dyn_kv_past()) : dyn_kv_len();
+    int j0 = fresh_rows_only() ? dyn_kv_past() : 0;
+    int total = 2 * nkv * nrows * NQ;
+    int gid = cwg * 256 + int(gl_LocalInvocationID.x);
+    if (gid >= total) {
+        return;
+    }
+    int qd = gid % NQ;
+    int row = gid / NQ;
+    int j = j0 + row % nrows;
+    int h = (row / nrows) % nkv;
+    int c = row / (nrows * nkv); // 0 = K, 1 = V
+    int dst = ((c * nkv + h) * uA.dst_stride + kv_slot(j)) * RW;
+
+    if (j < dyn_kv_past()) {
+        if (uA.inplace != 0) {
+            return; // cache_out IS cache_in: the history is already in place
+        }
+        int src = ((c * nkv + h) * uA.src_stride + kv_slot(j)) * RW;
+        for (int k = 0; k < 8; ++k) {
+            uCacheOut.data[dst + qd * 8 + k] = uCacheIn.data[src + qd * 8 + k];
+        }
+        uCacheOut.data[dst + (D >> 3) + qd] = uCacheIn.data[src + (D >> 3) + qd];
+        return;
+    }
+
+    // Fresh row, batch 0: D/2 half2 words; this quad is words [32*qd, +32).
+    int hrow = (h * uA.seq + (j - dyn_kv_past())) * (D >> 1) + qd * 32;
+    float gs = uA.cache_scale;
+    uint scale_word = 0u;
+    for (int b = 0; b < 4; ++b) {
+        int wb = hrow + b * 8; // this block's 8 source words (16 values)
+        float amax = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            uint sw = kv_src_word(c, wb + k);
+            amax = max(amax, max(abs(F8_SRC2(sw).x), abs(F8_SRC2(sw).y)));
+        }
+        uint sc = e4m3_encode(amax / (6.0 * gs));
+        float sdec = e4m3_decode(sc) * gs;
+        // A block whose scale underflowed E4M3 (sdec == 0) decodes to zeros
+        // whatever its nibbles say; write 0 codes rather than saturate.
+        float sq = sdec > 0.0 ? sdec : 1e30;
+        scale_word |= sc << (uint(b) << 3u);
+        // Two nibble words: values 0..7 and 8..15 of the block.
+        for (int half_ = 0; half_ < 2; ++half_) {
+            uint nib = 0u;
+            for (int k = 0; k < 4; ++k) {
+                uint sw = kv_src_word(c, wb + half_ * 4 + k);
+                float x0 = F8_SRC2(sw).x;
+                float x1 = F8_SRC2(sw).y;
+                nib |= e2m1_enc(x0, sq) << (uint(k) << 3u);
+                nib |= e2m1_enc(x1, sq) << ((uint(k) << 3u) + 4u);
+            }
+            uCacheOut.data[dst + qd * 8 + b * 2 + half_] = nib;
+        }
+    }
+    uCacheOut.data[dst + (D >> 3) + qd] = scale_word;
+}

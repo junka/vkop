@@ -104,7 +104,11 @@ bool flash_is_inf(float x) {
 // (v_base_extra / v_step_extra), GQA, causal / mask_causal tile skipping, an
 // additive [B,S,kv] mask, and the fp16 KV-cache form including the ring and the
 // in-place / copying `present` write (the copy workgroups are appended after
-// the attention tiles exactly as in attention.comp). Not served: an fp8 cache.
+// the attention tiles exactly as in attention.comp), and the fp8 / NVFP4
+// cache formats: their rows are decoded to the compute dtype while being
+// staged into shared memory (kvq_word), so one decode serves a 64-row block
+// instead of every query row re-decoding the whole history as the row kernel
+// does, and the fresh rows are encoded by attention.comp's own writers.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -179,6 +183,34 @@ int kv_slot(int j) {
     return (dyn_ring_head() + j) % uA.src_stride;
 }
 
+// The copy half writes only the fresh rows under the ring (no split build
+// here), the same rule as copy_cache below and the host's grid.
+bool fresh_rows_only() { return uA.ring != 0; }
+
+#include "../common/kv_cache_quant.comp"
+
+// Packed compute-dtype word `w` (elements 2w, 2w+1) of cache head-row CROW,
+// CROW = (c * kv_heads + h_kv) * src_stride + slot, decoded from whatever
+// format the cache holds. The fp16 form is the plain word, so that path's
+// loads are unchanged.
+uint kvq_word(int crow, int w) {
+    const int D = uA.head_dim;
+    if (uA.cache_fp8 == CACHE_NVFP4) {
+        uint nw = uCacheIn.data[crow * NV_ROW_WORDS(D) + (w >> 2)];
+        uint byte = nw >> (uint(w & 3) << 3u);
+        float s = nv_block_scale(crow, w >> 3, D) * uA.cache_scale;
+        return enc2(vec2(e2m1_dec(byte), e2m1_dec(byte >> 4u)) * s);
+    }
+    if (uA.cache_fp8 == CACHE_FP8) {
+        uint bw = uCacheIn.data[((crow * D) >> 2) + (w >> 1)];
+        uint sh = uint(w & 1) << 4u;
+        return enc2(vec2(e4m3_decode((bw >> sh) & 0xFFu),
+                         e4m3_decode((bw >> (sh + 8u)) & 0xFFu)) *
+                    uA.cache_scale);
+    }
+    return uCacheIn.data[crow * (D >> 1) + w];
+}
+
 #define BR 64       // query rows per workgroup
 #define BC 64       // KV positions per tile
 #define VROWS 32    // KV rows per P·V stage
@@ -249,7 +281,13 @@ void main() {
     const int attn_wgs = uA.batch * H * ntr;
     const int wg = int(gl_WorkGroupID.x) + uA.wg_base;
     if (uA.has_cache != 0 && wg >= attn_wgs) {
-        copy_cache(wg - attn_wgs);
+        if (uA.cache_fp8 == CACHE_NVFP4) {
+            copy_cache_nv(wg - attn_wgs);
+        } else if (uA.cache_fp8 == CACHE_FP8) {
+            copy_cache_f8(wg - attn_wgs);
+        } else {
+            copy_cache(wg - attn_wgs);
+        }
         return;
     }
     // Heaviest row blocks first: under a causal bound the last block of a
@@ -272,8 +310,9 @@ void main() {
     const int v_base = k_base + uA.v_base_extra;
     const int kv_step = sm ? uA.kv_heads * D : D;
     const int v_step = kv_step + uA.v_step_extra;
-    const int c_base = (h_kv * uA.src_stride) * D;
-    const int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
+    // Cache head-rows (kvq_word's CROW) of this kv head's K and V.
+    const int c_row = h_kv * uA.src_stride;
+    const int c_v_row = c_row + uA.kv_heads * uA.src_stride;
     const int past = kv - S;
 
     // Staging lanes: Q/K chunk rows lr8 and lr8+32, word lw8 of the 8.
@@ -308,7 +347,7 @@ void main() {
     }
 
     for (int t0 = 0; t0 < t_end; t0 += BC) {
-        // Source word index of K row j = t0 + rr (cache or fresh rows).
+        // K row j = t0 + rr: a cache head-row (kc) or a fresh-row word index.
         int kj0 = t0 + lr8;
         int kj1 = t0 + lr8 + 32;
         int kw0 = -1;
@@ -317,12 +356,12 @@ void main() {
         bool kc1 = false;
         if (kj0 < kv) {
             kc0 = kj0 < kv_past;
-            kw0 = kc0 ? ((c_base + kv_slot(kj0) * D) >> 1)
+            kw0 = kc0 ? (c_row + kv_slot(kj0))
                       : ((k_base + (kj0 - kv_past) * kv_step) >> 1);
         }
         if (kj1 < kv) {
             kc1 = kj1 < kv_past;
-            kw1 = kc1 ? ((c_base + kv_slot(kj1) * D) >> 1)
+            kw1 = kc1 ? (c_row + kv_slot(kj1))
                       : ((k_base + (kj1 - kv_past) * kv_step) >> 1);
         }
 
@@ -338,10 +377,10 @@ void main() {
         uint wk0 = 0u;
         uint wk1 = 0u;
         if (kw0 >= 0) {
-            wk0 = kc0 ? uCacheIn.data[kw0 + lw8] : uK.data[kw0 + lw8];
+            wk0 = kc0 ? kvq_word(kw0, lw8) : uK.data[kw0 + lw8];
         }
         if (kw1 >= 0) {
-            wk1 = kc1 ? uCacheIn.data[kw1 + lw8] : uK.data[kw1 + lw8];
+            wk1 = kc1 ? kvq_word(kw1, lw8) : uK.data[kw1 + lw8];
         }
         for (int dw = 0; dw < HW; dw += 8) {
             barrier(); // the previous stage's readers are done
@@ -359,11 +398,11 @@ void main() {
                 wq0 = q_ok0 ? uQ.data[q_w0 + dn + lw8] : 0u;
                 wq1 = q_ok1 ? uQ.data[q_w1 + dn + lw8] : 0u;
                 if (kw0 >= 0) {
-                    wk0 = kc0 ? uCacheIn.data[kw0 + dn + lw8]
+                    wk0 = kc0 ? kvq_word(kw0, dn + lw8)
                               : uK.data[kw0 + dn + lw8];
                 }
                 if (kw1 >= 0) {
-                    wk1 = kc1 ? uCacheIn.data[kw1 + dn + lw8]
+                    wk1 = kc1 ? kvq_word(kw1, dn + lw8)
                               : uK.data[kw1 + dn + lw8];
                 }
             }
@@ -505,15 +544,15 @@ void main() {
                 bool vcache = false;
                 if (j < kv) {
                     vcache = j < kv_past;
-                    vw = vcache ? ((c_v_base + kv_slot(j) * D) >> 1)
+                    vw = vcache ? (c_v_row + kv_slot(j))
                                 : ((v_base + (j - kv_past) * v_step) >> 1);
                 }
                 [[unroll]] for (int c2 = 0; c2 < 2; ++c2) {
                     int w = 2 * tx + 32 * c2;
                     uvec2 word = uvec2(0u);
                     if (vw >= 0 && w < HW) {
-                        word = vcache ? uvec2(uCacheIn.data[vw + w],
-                                              uCacheIn.data[vw + w + 1])
+                        word = vcache ? uvec2(kvq_word(vw, w),
+                                              kvq_word(vw, w + 1))
                                       : uvec2(uV.data[vw + w],
                                               uV.data[vw + w + 1]);
                     }

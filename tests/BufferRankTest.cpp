@@ -2938,20 +2938,27 @@ void dequant_row(const uint8_t *bytes, int D, float g, float *out) {
 }
 } // namespace brt_nv
 
-// Two rounds of the cache form over an NVFP4 cache, fp16 activations.
+// Two rounds of the cache form over an NVFP4 (or, `fp8`, E4M3) cache, fp16
+// activations.
 // Round r's history (rows < past) is read back from the bytes round r-1
 // appended, so the reference scores it against the CPU-quantized history and
 // against the fresh fp16 rows for the rows of this round. `inplace` runs the
 // driver's layout (one preallocated buffer for past and present); otherwise
 // each round's present is sized to its kv_len and its bytes are checked
-// against the CPU encoder too.
+// against the CPU encoder too. `route1`, when set, is the route_tag()
+// round 1 must have taken (the tiled "flash" kernel for a tall round over a
+// quantized history, "row" / "split_kv" otherwise).
 bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
-                              bool causal, bool inplace, float g = 0.1f) {
+                              bool causal, bool inplace, float g = 0.1f,
+                              bool fp8 = false,
+                              const char *route1 = nullptr) {
     using T = uint16_t;
     using torch::indexing::Slice;
     Dev d;
     const int Hkv = H / rep;
-    const int W = D * 9 / 8; // 4-bit slots per head-row
+    const int W = fp8 ? D : D * 9 / 8; // container slots per head-row
+    const int RB = fp8 ? D : D * 9 / 16; // bytes per head-row
+    const char *fmt = fp8 ? "fp8" : "nvfp4";
     const int kv_total = S0 + S1;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     auto opt = brt_torch_opt<T>();
@@ -2964,7 +2971,7 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
                   .to(torch::kFloat16).to(torch::kFloat32);
     // CPU-quantized history: kq/vq values, and the bytes per [c][h][row].
     auto kq = torch::zeros_like(kf), vq = torch::zeros_like(vf);
-    std::vector<uint8_t> want_bytes(size_t(2) * Hkv * kv_total * (W / 2));
+    std::vector<uint8_t> want_bytes(size_t(2) * Hkv * kv_total * RB);
     for (int c = 0; c < 2; ++c) {
         auto src = (c == 0 ? kf : vf).contiguous();
         auto dst = (c == 0 ? kq : vq);
@@ -2974,8 +2981,15 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
                 for (int i = 0; i < D; ++i)
                     row[i] = src.index({0, h, j, i}).item<float>();
                 uint8_t *b = &want_bytes[((size_t(c) * Hkv + h) * kv_total + j) *
-                                         (W / 2)];
-                brt_nv::quant_row(row.data(), D, g, b, deq.data());
+                                         RB];
+                if (fp8) {
+                    for (int i = 0; i < D; ++i) {
+                        b[i] = uint8_t(brt_nv::e4m3_enc(row[i] / g));
+                        deq[i] = brt_nv::e4m3_dec(b[i]) * g;
+                    }
+                } else {
+                    brt_nv::quant_row(row.data(), D, g, b, deq.data());
+                }
                 dst.index_put_({0, h, j},
                                torch::from_blob(deq.data(), {D}).clone());
             }
@@ -2984,10 +2998,10 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
 
     auto make_cache = [&](int rows, bool pre) {
         auto t = std::make_shared<Tensor<int8_t>>(std::vector<int>{1, 2, Hkv, 0, W});
-        t->set_elem_kind(vkop::core::ElemKind::kFloat4E2M1);
+        if (!fp8) t->set_elem_kind(vkop::core::ElemKind::kFloat4E2M1);
         t->resize(std::vector<int>{1, 2, Hkv, rows, W});
         if (pre) {
-            t->preallocate_buffer(d.dev, size_t(2) * Hkv * kv_total * W / 2);
+            t->preallocate_buffer(d.dev, size_t(2) * Hkv * kv_total * RB);
         } else {
             t->as_storage_buffer(d.dev);
         }
@@ -3049,12 +3063,17 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
         brt_run_op(op.get(), d);
         Y->copyToCPU(d.cmdpool);
         if (!brt_close_to_torch(Y, ref.to(opt.dtype()), 0.03f, 0.03f)) {
-            LOG_ERROR("nvfp4 Y mismatch, round %d (H=%d D=%d S=%d kv=%d)", r,
-                      H, D, S, kv);
+            LOG_ERROR("%s Y mismatch, round %d (H=%d D=%d S=%d kv=%d, %s)",
+                      fmt, r, H, D, S, kv, op->route_tag().c_str());
+            return false;
+        }
+        if (r == 1 && route1 && op->route_tag() != route1) {
+            LOG_ERROR("%s round 1 took route %s, expected %s", fmt,
+                      op->route_tag().c_str(), route1);
             return false;
         }
         if (pres->getShape() != std::vector<int>{1, 2, Hkv, kv, W}) {
-            LOG_ERROR("nvfp4 present shape is not [1,2,Hkv,kv,9D/8]");
+            LOG_ERROR("%s present shape is not [1,2,Hkv,kv,W]", fmt);
             return false;
         }
         if (!inplace) {
@@ -3066,15 +3085,15 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
                     for (int j = 0; j < kv; ++j) {
                         const uint8_t *got = reinterpret_cast<const uint8_t *>(
                             pres->data().data()) +
-                            ((size_t(c) * Hkv + h) * kv + j) * (W / 2);
+                            ((size_t(c) * Hkv + h) * kv + j) * RB;
                         const uint8_t *exp = &want_bytes[
-                            ((size_t(c) * Hkv + h) * kv_total + j) * (W / 2)];
-                        n += W / 2;
-                        for (int i = 0; i < W / 2; ++i) bad += got[i] != exp[i];
+                            ((size_t(c) * Hkv + h) * kv_total + j) * RB];
+                        n += RB;
+                        for (int i = 0; i < RB; ++i) bad += got[i] != exp[i];
                     }
             if (bad != 0) {
-                LOG_ERROR("nvfp4 cache bytes: %zu of %zu differ from the CPU "
-                          "encoder", bad, n);
+                LOG_ERROR("%s cache bytes: %zu of %zu differ from the CPU "
+                          "encoder", fmt, bad, n);
                 return false;
             }
             std::swap(past, pres);
@@ -3094,6 +3113,32 @@ TEST(BufferRankTest, AttentionNvfp4Cache) {
     EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, true));
     EXPECT_TRUE(brt_attention_nvfp4_case(4, 128, 300, 1, 2, true, true));
     EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 4000, 1, 2, true, true));
+}
+
+// Chunked prefill over a quantized history on the tiled kernel
+// (attention_flash.comp kvq_word decodes the staged rows, its cache
+// workgroups run the same encoders). Round 1 is 128 rows x 16 heads, well
+// above the flash thresholds; round 0 writes the history the same way.
+// The fp8 cases' scale (0.004) puts many values in the E4M3 top binade
+// (256..448 after the scale) and saturates the outlier channels, so the
+// encoder's last exponent is exercised end to end.
+TEST(BufferRankTest, AttentionQuantCacheFlash) {
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 300, 128, 2, true, false,
+                                         0.1f, false, "flash"));
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 64, 200, 100, 1, true, true,
+                                         0.1f, false, "flash"));
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 300, 128, 2, true, false,
+                                         0.004f, true, "flash"));
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 64, 200, 100, 1, true, true,
+                                         0.004f, true, "flash"));
+}
+
+// The fp8 cache form on the row / split-KV kernels (decode rounds).
+TEST(BufferRankTest, AttentionFp8Cache) {
+    EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, false, 0.004f,
+                                         true));
+    EXPECT_TRUE(brt_attention_nvfp4_case(4, 128, 300, 1, 2, true, true, 0.004f,
+                                         true));
 }
 
 // The NVFP4 cache's format contract: head_dim a multiple of 64 and a positive
