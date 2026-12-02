@@ -105,3 +105,20 @@ Remaining reachable-but-not-reported: int8 16x8x32 and u8 16x16x32 / 16x8x32
 (the sat intrinsic selects, glslc emits the SPIR-V). Each needs its own
 fragment-layout derivation + numeric check before reporting; u8 additionally
 needs the emitter to accept unsigned 8-bit inputs.
+
+## Reported set vs. what vkop's kernels use
+
+The ICD reports exactly what the hardware can run through this emitter, not
+just what vkop currently uses. Of the four reported tiles, two have a matching
+vkop kernel:
+
+- fp16 16x16x16  -> `matmul_coop16` (used)
+- int8 16x16x32  -> `coop_i8_16x16x32` (used)
+- fp16 8x16x16   -> **no vkop kernel entry** (kFp16Modules has 16x8x16 and
+  8x8x16, not 8x16x16); reported for any other consumer, unused by vkop
+- int8 16x16x16  -> **no vkop kernel entry** (kI8Modules is all K=32); reported
+  for generality, unused by vkop
+
+This is deliberate: the report reflects hardware capability, so a consumer with
+a different kernel set (or a future vkop kernel) can use the extra tiles. It is
+not trimmed to vkop's current kernels.
