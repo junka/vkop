@@ -26,10 +26,20 @@ shared uint a_tile[32 * 16 / 2];
 shared uint b_tile[16 * 32 / 2];
 shared float c_tile[4][16 * 16];
 
+// One signed int4 code (the caller already shifted it into the low nibble),
+// as the 16 bits of its bf16.
+//
+// This is a truncating shift, NOT float_to_bf16: the code is an integer in
+// [-8, 7], which fp32 represents exactly and whose fp32 mantissa is at most
+// three bits wide, so bits 0-15 are already zero. There is nothing to round
+// and no NaN to canonicalize, which is the whole of what float_to_bf16
+// spends its compare/branch and its +0x7FFF tie-to-even add on. Same bits
+// out, for every one of the 16 inputs (tests/Bf16ActivationTest pins the
+// kernel against an fp32 reference).
 uint code_bf16(uint v) {
     int q = int(v & 15u);
     q = (q >= 8) ? q - 16 : q;
-    return float_to_bf16(float(q));
+    return floatBitsToUint(float(q)) >> 16;
 }
 
 void main() {
