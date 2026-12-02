@@ -198,6 +198,30 @@ class Engine {
                                               /*precision=*/1);
         rt_->set_backend_buffer(true);
         plan_paging_();
+        // Activation reuse: one shared buffer pool for intermediates so a
+        // round's temporaries overlay instead of each allocating its own.
+        // Session-wide, so it is set before LoadModel sizes the plan.
+        //
+        // It CANNOT be combined with layer paging, and that is a hard runtime
+        // check rather than a preference: Runtime::Run rejects it because
+        // `reuse_compatible` requires an empty level hook, and paging IS the
+        // level hook. Paging also needs the device settled before each page-in,
+        // which a pool that hands out the same bytes across levels would make
+        // meaningless. So when the caller asked for both, paging wins and this
+        // is skipped with a line saying so -- silently dropping it would leave
+        // whoever reads a slow run guessing.
+        //
+        // What it buys here is small by construction: an LLM decode round's
+        // activations are well under 1 MiB (core/runtime.cpp's note says as
+        // much), so this is close to free rather than transformative -- the
+        // large-intermediate models it was written for are video/VAE. It is
+        // still on by default because "close to free" is the right default.
+        if (!pager_) {
+            rt_->enable_activation_reuse();
+            log("activation reuse on");
+        } else {
+            log("activation reuse off: --page-weights owns the level hook");
+        }
         log("=== LoadModel ===");
         rt_->LoadModel();
         log("=== LoadModel done ===");

@@ -6,6 +6,20 @@ llm/exporter/make_kv_variant.py（从已经导出的 canonical llm.onnx 上离�
 """
 
 from onnx import TensorProto, helper
+import re
+
+# Layer indices, in ascending order, that this graph actually carries a KV
+# cache for. Not range(n) from 0: a hybrid decoder (Qwen3.5-27B) interleaves
+# 48 linear-attention layers with 16 full-attention ones and exports only the
+# latter, so the names are past_key_values_3/7/11/…/63. Counting up from 0
+# stopped at the first gap and rewrote nothing -- silently, because nlayers==0
+# is also how "this model has no KV at all" is spelled.
+_KV_OUT = re.compile(r"^present_key_values_(\d+)$")
+
+
+def kv_layer_indices(g):
+    return sorted(int(m.group(1)) for m in
+                  (_KV_OUT.match(o.name) for o in g.output) if m)
 
 
 def insert_fp8_kv_cache(model, scale=0.1, elem_type=TensorProto.FLOAT8E4M3FN):
@@ -32,9 +46,8 @@ def insert_fp8_kv_cache(model, scale=0.1, elem_type=TensorProto.FLOAT8E4M3FN):
     int8_t container for the fp8 bytes (llm/exporter/driver/kv_cache.hpp).
     """
     g = model.graph
-    nlayers = 0
-    while any(o.name == f"present_key_values_{nlayers}" for o in g.output):
-        nlayers += 1
+    layer_ids = kv_layer_indices(g)
+    nlayers = len(layer_ids)
     if nlayers == 0:
         print("[kv-fp8] no present_key_values_* outputs found, skipping")
         return
@@ -47,7 +60,7 @@ def insert_fp8_kv_cache(model, scale=0.1, elem_type=TensorProto.FLOAT8E4M3FN):
     scale_init = helper.make_tensor(scale_name, TensorProto.FLOAT, [], [scale])
     g.initializer.append(scale_init)
 
-    for i in range(nlayers):
+    for i in layer_ids:
         past_name = f"past_key_values_{i}"
         pres_name = f"present_key_values_{i}"
 

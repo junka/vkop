@@ -24,6 +24,7 @@ external_data（location/offset/length 指向 llm.weights.bin）本来就是 pro
 
 import argparse
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,6 +99,10 @@ def check_kv_pattern(model, fp8):
                 producer[o] = node.name
     outputs = {o.name for o in g.output}
     graph_inputs = {vi.name for vi in g.input}
+    # KV layer indices present in this graph (sparse for a hybrid decoder).
+    kv_ids = sorted(int(m.group(1)) for m in
+                    (re.match(r"^past_key_values_(\d+)$", n) for n in graph_inputs)
+                    if m)
 
     def cons(t):
         return consumers.get(t, [])
@@ -138,14 +143,17 @@ def check_kv_pattern(model, fp8):
             return default
 
     problems = []
-    nlayers = 0
-    while f"past_key_values_{nlayers}" in graph_inputs:
-        nlayers += 1
+    # Actual layer indices, not range(n) from 0: a hybrid decoder (Qwen3.5-27B)
+    # exports only its full-attention layers, so the names are
+    # past_key_values_3/7/11/…/63 and counting from 0 stops at the first gap --
+    # which is also how "no KV at all" is spelled, so the check silently
+    # declared there was nothing to verify.
+    nlayers = len(kv_ids)
     if nlayers == 0:
         raise SystemExit("[precheck] no past_key_values_* graph inputs found")
 
     n_ok = 0
-    for i in range(nlayers):
+    for i in kv_ids:
         past_name = f"past_key_values_{i}"
         pres_name = f"present_key_values_{i}"
         where = f"layer {i}"
