@@ -511,7 +511,7 @@ void emit(int fd, const std::string &line) {
 
 const char *kUsage =
     "usage: %s <llm.vkopbin> <embed_tokens.bin> <tokenizer.bin> "
-    "[--max-kv N|auto] [--context-length N] [--kv-budget-mb MB] [--kv-kind {auto,fp16,fp8e4m3,fp8e5m2,int4,nf4}] "
+    "[--max-kv N|auto] [--context-length N] [--kv-budget-mb MB] [--kv-kind {auto,fp16,fp8e4m3,fp8e5m2,int4,nf4,nvfp4}] "
     "[--prefill-chunk N] [--kv-warm FILE] [--kv-dump FILE] "
     "[--page-weights {all|float:MiB|none}] "
     "[--repetition-penalty F] [--seed N] [--sample-topk K] "

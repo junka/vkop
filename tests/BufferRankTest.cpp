@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -2855,6 +2856,278 @@ TEST(BufferRankTest, AttentionSplitKvDecode) {
     // slices; 600 positions -> 3 tiles caps it at 3).
     EXPECT_TRUE(brt_attention_cache_case<uint16_t>(4, 64, 600, 1, 1, false,
                                                    true, true, true));
+}
+
+// ---- NVFP4 KV cache (attention.comp CACHE_NVFP4) ----------------------------
+// The op stores each K/V head-row of D values as D/2 bytes of E2M1 nibbles
+// followed by D/16 E4M3 block scales (one per 16 values), and the cache tensor
+// is a 4-bit [1,2,Hkv,cap,9*D/8] slot array. This CPU model is the reference
+// for both the bytes the encoder writes and the values the readers decode:
+// block scale = e4m3(amax / (6 * g)), q = e2m1(x / (e4m3_dec(scale) * g)).
+namespace brt_nv {
+float e4m3_dec(uint32_t b) {
+    uint32_t m = b & 0x7Fu;
+    float v;
+    if (m > 7u) {
+        uint32_t bits = (m + 960u) << 20u;
+        std::memcpy(&v, &bits, 4);
+    } else {
+        v = float(m) * 0.001953125f;
+    }
+    return (b & 0x80u) ? -v : v;
+}
+// Mirrors attention.comp's e4m3_encode (RNE, saturating at 0x7e).
+uint32_t e4m3_enc(float x) {
+    uint32_t sign = (x < 0.0f) ? 0x80u : 0u;
+    float a = std::fabs(x);
+    uint32_t code;
+    if (a >= 0.015625f) {
+        uint32_t bits;
+        std::memcpy(&bits, &a, 4);
+        int e32 = int((bits >> 23u) & 0xFFu) - 127;
+        float p2 = std::ldexp(1.0f, e32);
+        float frac = a / p2 - 1.0f;
+        int m_i = int(std::nearbyint(frac * 8.0f));
+        if (m_i >= 8) { m_i = 0; e32 += 1; }
+        int e_code = e32 + 7;
+        code = (e_code >= 15) ? 0x7Eu : ((uint32_t(e_code) << 3u) | uint32_t(m_i));
+    } else {
+        code = uint32_t(std::nearbyint(a / 0.001953125f));
+    }
+    return sign | std::min(code, 0x7Eu);
+}
+float e2m1_dec(uint32_t q) {
+    static const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    float v = mag[q & 7u];
+    return (q & 8u) ? -v : v;
+}
+// Mirrors attention.comp's e2m1_enc: boundaries scaled by s, not x / s.
+uint32_t e2m1_enc(float x, float s) {
+    uint32_t sign = std::signbit(x) ? 8u : 0u;
+    float a = std::fabs(x);
+    uint32_t m = a <= .25f * s ? 0 : a < .75f * s ? 1 : a <= 1.25f * s ? 2
+               : a < 1.75f * s ? 3 : a <= 2.5f * s ? 4 : a < 3.5f * s ? 5
+               : a <= 5.f * s ? 6 : 7;
+    return sign | m;
+}
+// One head-row of D (fp16-representable) values -> its 9*D/16 bytes, and the
+// values those bytes decode to.
+void quant_row(const float *x, int D, float g, uint8_t *bytes, float *deq) {
+    for (int b = 0; b < D / 16; ++b) {
+        float amax = 0.f;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(x[b * 16 + i]));
+        uint32_t sc = e4m3_enc(amax / (6.0f * g));
+        float sdec = e4m3_dec(sc) * g;
+        float sq = sdec > 0.f ? sdec : 1e30f;
+        bytes[D / 2 + b] = uint8_t(sc);
+        for (int i = 0; i < 16; i += 2) {
+            uint32_t q0 = e2m1_enc(x[b * 16 + i], sq);
+            uint32_t q1 = e2m1_enc(x[b * 16 + i + 1], sq);
+            bytes[(b * 16 + i) / 2] = uint8_t(q0 | (q1 << 4u));
+            deq[b * 16 + i] = e2m1_dec(q0) * sdec;
+            deq[b * 16 + i + 1] = e2m1_dec(q1) * sdec;
+        }
+    }
+}
+// What the GPU's readers see for those bytes (decode only).
+void dequant_row(const uint8_t *bytes, int D, float g, float *out) {
+    for (int d = 0; d < D; ++d) {
+        uint32_t q = (bytes[d / 2] >> ((d & 1) * 4)) & 0xFu;
+        out[d] = e2m1_dec(q) * e4m3_dec(bytes[D / 2 + d / 16]) * g;
+    }
+}
+} // namespace brt_nv
+
+// Two rounds of the cache form over an NVFP4 cache, fp16 activations.
+// Round r's history (rows < past) is read back from the bytes round r-1
+// appended, so the reference scores it against the CPU-quantized history and
+// against the fresh fp16 rows for the rows of this round. `inplace` runs the
+// driver's layout (one preallocated buffer for past and present); otherwise
+// each round's present is sized to its kv_len and its bytes are checked
+// against the CPU encoder too.
+bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
+                              bool causal, bool inplace, float g = 0.1f) {
+    using T = uint16_t;
+    using torch::indexing::Slice;
+    Dev d;
+    const int Hkv = H / rep;
+    const int W = D * 9 / 8; // 4-bit slots per head-row
+    const int kv_total = S0 + S1;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto opt = brt_torch_opt<T>();
+    // K/V at fp16 precision (the encoder quantizes the fp16 rows it reads),
+    // with a few large channels so blocks see a real dynamic range.
+    auto kf = (torch::randn({1, Hkv, kv_total, D}) *
+               (1 + 8 * (torch::rand({1, 1, 1, D}) > 0.9).to(torch::kFloat32)))
+                  .to(torch::kFloat16).to(torch::kFloat32);
+    auto vf = torch::randn({1, Hkv, kv_total, D})
+                  .to(torch::kFloat16).to(torch::kFloat32);
+    // CPU-quantized history: kq/vq values, and the bytes per [c][h][row].
+    auto kq = torch::zeros_like(kf), vq = torch::zeros_like(vf);
+    std::vector<uint8_t> want_bytes(size_t(2) * Hkv * kv_total * (W / 2));
+    for (int c = 0; c < 2; ++c) {
+        auto src = (c == 0 ? kf : vf).contiguous();
+        auto dst = (c == 0 ? kq : vq);
+        for (int h = 0; h < Hkv; ++h) {
+            for (int j = 0; j < kv_total; ++j) {
+                std::vector<float> row(D), deq(D);
+                for (int i = 0; i < D; ++i)
+                    row[i] = src.index({0, h, j, i}).item<float>();
+                uint8_t *b = &want_bytes[((size_t(c) * Hkv + h) * kv_total + j) *
+                                         (W / 2)];
+                brt_nv::quant_row(row.data(), D, g, b, deq.data());
+                dst.index_put_({0, h, j},
+                               torch::from_blob(deq.data(), {D}).clone());
+            }
+        }
+    }
+
+    auto make_cache = [&](int rows, bool pre) {
+        auto t = std::make_shared<Tensor<int8_t>>(std::vector<int>{1, 2, Hkv, 0, W});
+        t->set_elem_kind(vkop::core::ElemKind::kFloat4E2M1);
+        t->resize(std::vector<int>{1, 2, Hkv, rows, W});
+        if (pre) {
+            t->preallocate_buffer(d.dev, size_t(2) * Hkv * kv_total * W / 2);
+        } else {
+            t->as_storage_buffer(d.dev);
+        }
+        t->toGPU();
+        return t;
+    };
+    auto past = make_cache(0, inplace);
+    auto pres = make_cache(0, inplace);
+    if (inplace) pres->alias_gpu_buffer(*past);
+
+    for (int r = 0; r < 2; ++r) {
+        const int S = r == 0 ? S0 : S1;
+        const int past_len = r == 0 ? 0 : S0;
+        const int kv = past_len + S;
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv)}).contiguous();
+        auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv)}).contiguous();
+        auto Qi = std::make_shared<Tensor<T>>(std::vector<int>{1, H, S, D});
+        brt_fill(Qi, q);
+        brt_upload(Qi, d);
+        auto Ki = std::make_shared<Tensor<T>>(std::vector<int>{1, Hkv, S, D});
+        brt_fill(Ki, kn.to(opt.dtype()));
+        brt_upload(Ki, d);
+        auto Vi = std::make_shared<Tensor<T>>(std::vector<int>{1, Hkv, S, D});
+        brt_fill(Vi, vn.to(opt.dtype()));
+        brt_upload(Vi, d);
+
+        // Reference over [quantized history | fresh fp16 rows].
+        auto Ke = torch::cat({kq.index({Slice(), Slice(), Slice(0, past_len)}), kn}, 2);
+        auto Ve = torch::cat({vq.index({Slice(), Slice(), Slice(0, past_len)}), vn}, 2);
+        auto qf = q.to(torch::kFloat32);
+        auto ref = torch::zeros({1, H, S, D});
+        for (int gk = 0; gk < Hkv; ++gk) {
+            auto Qg = qf.index({Slice(), Slice(gk * rep, (gk + 1) * rep)});
+            auto sc = torch::matmul(Qg, Ke.index({Slice(), gk}).unsqueeze(1)
+                                            .transpose(-1, -2)) * scale;
+            if (causal) {
+                auto j = torch::arange(kv, torch::kFloat32);
+                auto pos = torch::arange(S, torch::kFloat32) + float(past_len);
+                auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+                sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+            }
+            ref.index_put_({Slice(), Slice(gk * rep, (gk + 1) * rep)},
+                           torch::matmul(torch::softmax(sc, -1),
+                                         Ve.index({Slice(), gk}).unsqueeze(1)));
+        }
+
+        auto Y = brt_make_out<T>({1, H, S, D}, d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, true,
+                              {{"scale", std::to_string(scale)},
+                               {"num_heads", std::to_string(H)},
+                               {"num_kv_heads", std::to_string(Hkv)},
+                               {"causal", causal ? "1" : "0"},
+                               {"has_cache", "1"},
+                               {"cache_scale", std::to_string(g)}},
+                              d);
+        if (!op) return false;
+        op->onExecute({Qi, Ki, Vi, past}, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        Y->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(Y, ref.to(opt.dtype()), 0.03f, 0.03f)) {
+            LOG_ERROR("nvfp4 Y mismatch, round %d (H=%d D=%d S=%d kv=%d)", r,
+                      H, D, S, kv);
+            return false;
+        }
+        if (pres->getShape() != std::vector<int>{1, 2, Hkv, kv, W}) {
+            LOG_ERROR("nvfp4 present shape is not [1,2,Hkv,kv,9D/8]");
+            return false;
+        }
+        if (!inplace) {
+            // Pitch == kv here, so the bytes read back are [c][h][row][9D/16].
+            pres->copyToCPU(d.cmdpool);
+            size_t bad = 0, n = 0;
+            for (int c = 0; c < 2; ++c)
+                for (int h = 0; h < Hkv; ++h)
+                    for (int j = 0; j < kv; ++j) {
+                        const uint8_t *got = reinterpret_cast<const uint8_t *>(
+                            pres->data().data()) +
+                            ((size_t(c) * Hkv + h) * kv + j) * (W / 2);
+                        const uint8_t *exp = &want_bytes[
+                            ((size_t(c) * Hkv + h) * kv_total + j) * (W / 2)];
+                        n += W / 2;
+                        for (int i = 0; i < W / 2; ++i) bad += got[i] != exp[i];
+                    }
+            if (bad != 0) {
+                LOG_ERROR("nvfp4 cache bytes: %zu of %zu differ from the CPU "
+                          "encoder", bad, n);
+                return false;
+            }
+            std::swap(past, pres);
+        }
+        past->resize(std::vector<int>{1, 2, Hkv, kv, W});
+    }
+    return true;
+}
+
+// The NVFP4 cache form: encoder bytes, prefill + decode rounds, GQA, causal,
+// multi-tile history, head_dim 64 and 128, and the driver's in-place layout.
+// The long-history decode is the split-KV route (same shader, -DKV_SPLIT).
+TEST(BufferRankTest, AttentionNvfp4Cache) {
+    EXPECT_TRUE(brt_attention_nvfp4_case(4, 64, 5, 3, 1, false, false));
+    EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, false));
+    EXPECT_TRUE(brt_attention_nvfp4_case(4, 64, 256, 44, 1, true, false));
+    EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, true));
+    EXPECT_TRUE(brt_attention_nvfp4_case(4, 128, 300, 1, 2, true, true));
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 4000, 1, 2, true, true));
+}
+
+// The NVFP4 cache's format contract: head_dim a multiple of 64 and a positive
+// per-tensor scale are refused, not served wrong.
+TEST(BufferRankTest, AttentionNvfp4CacheRejects) {
+    Dev d;
+    auto run = [&](int D, const std::string &g) {
+        auto Qi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, 2, 1, D});
+        auto Ki = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, 2, 1, D});
+        auto Vi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, 2, 1, D});
+        for (auto *t : {&Qi, &Ki, &Vi}) {
+            brt_fill(*t, torch::randn({1, 2, 1, D}, brt_torch_opt<uint16_t>()));
+            brt_upload(*t, d);
+        }
+        auto mk = [&] {
+            auto t = std::make_shared<Tensor<int8_t>>(std::vector<int>{1, 2, 2, 0, D * 9 / 8});
+            t->set_elem_kind(vkop::core::ElemKind::kFloat4E2M1);
+            t->resize(std::vector<int>{1, 2, 2, 0, D * 9 / 8});
+            t->as_storage_buffer(d.dev);
+            t->toGPU();
+            return t;
+        };
+        auto past = mk(), pres = mk();
+        auto Y = brt_make_out<uint16_t>({1, 2, 1, D}, d);
+        std::unordered_map<std::string, std::string> a{
+            {"scale", "0.125"}, {"num_heads", "2"}, {"num_kv_heads", "2"},
+            {"has_cache", "1"}};
+        if (!g.empty()) a["cache_scale"] = g;
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, true, a, d);
+        op->onExecute({Qi, Ki, Vi, past}, {Y, pres}, 0);
+    };
+    EXPECT_THROW(run(32, "0.1"), std::runtime_error); // D % 64 != 0
+    EXPECT_THROW(run(64, ""), std::runtime_error);    // no cache_scale
+    EXPECT_NO_THROW(run(64, "0.1"));
 }
 
 // The same kernel with `seq_major`: Q/K/V/Y are [B,S,H,D]. Every case above

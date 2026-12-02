@@ -316,3 +316,95 @@ def test_written_artifact_carries_the_cache_form():
     assert attrs["has_cache"] == 1, attrs
     assert attrs["num_heads"] == 16 and attrs["num_kv_heads"] == 8, attrs
     assert abs(attrs["scale"] - 0.08837890625) < 1e-9, attrs
+
+
+# ------------------------------------------------- quantized cache Q/DQ pair
+
+def build_quantized(dtype, head_dim=128, scale=0.2):
+    """build() with the cache boundary rewritten the way make_kv_variant.py
+    does it: past is a `dtype` graph input read through a DequantizeLinear, and
+    present is the QuantizeLinear of the fp16 Concat, both with one per-tensor
+    scale. The fragment's dims are rewritten to `head_dim`."""
+    m = build()
+
+    def redim(t):
+        s = list(t.get("shape") or [])
+        if s and s[-1] == 128:
+            s[-1] = head_dim
+            t["shape"] = s
+
+    for n in m.nodes.values():
+        for t in list(n.inputs) + list(n.outputs):
+            redim(t)
+    for t in m.inputs + m.outputs:
+        redim(t)
+    from onnx import numpy_helper
+    m.initializers["kv_scale"] = numpy_helper.from_array(
+        np.array(scale, dtype=np.float32), "kv_scale")
+    past_dims = [1, 2, 8, 1, head_dim]
+    pres_dims = [-1, 2, 8, -1, head_dim]
+    # past -> DQ -> past_fp16 -> both Gathers
+    m.nodes["DQ"] = Node("DequantizeLinear", "DQ", {},
+                         [tdict("past_key_values_0", past_dims, dtype),
+                          tdict("kv_scale", [], 1)],
+                         [tdict("past_fp16", past_dims)])
+    for g in ("G_K", "G_V"):
+        m.nodes[g].inputs[0] = tdict("past_fp16", past_dims)
+    for t in m.inputs:
+        if t["name"] == "past_key_values_0":
+            t["dtype"] = dtype
+    # present Concat -> Q -> present graph output
+    m.nodes["C_PRESENT"].outputs = [tdict("present_fp16", pres_dims)]
+    m.nodes["Q"] = Node("QuantizeLinear", "Q", {},
+                        [tdict("present_fp16", pres_dims),
+                         tdict("kv_scale", [], 1)],
+                        [tdict("present_key_values_0", pres_dims, dtype)])
+    for t in m.outputs:
+        if t["name"] == "present_key_values_0":
+            t["dtype"] = dtype
+    return m
+
+
+def _io(m, coll, name):
+    return next(t for t in getattr(m, coll) if t["name"] == name)
+
+
+def test_fp8_cache_pair_folds_with_its_scale():
+    m = build_quantized(17)  # FLOAT8E4M3FN
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert FusionOptimizer.fold_kv_cache_append(m, ms[0])
+    att = m.nodes["ATT"]
+    assert "DQ" not in m.nodes and "Q" not in m.nodes
+    assert att.attributes["cache_scale"] == pytest.approx(0.2)
+    # one E4M3 byte per value: the cache keeps its head_dim width
+    assert _io(m, "inputs", "past_key_values_0")["shape"][4] == 128
+    assert att.inputs[3]["shape"][4] == 128
+
+
+def test_nvfp4_cache_pair_folds_and_widens_to_the_row_slots():
+    """NVFP4 rows are D/2 nibble bytes + D/16 E4M3 block scales, i.e. 9*D/8
+    4-bit slots, so the fold declares that width on every handle the runtime
+    sizes the cache from: the graph input, the graph output and the op's own
+    I/O entries (ops/Attention.hpp cache_width)."""
+    m = build_quantized(23)  # FLOAT4E2M1
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert FusionOptimizer.fold_kv_cache_append(m, ms[0])
+    att = m.nodes["ATT"]
+    assert att.attributes["cache_scale"] == pytest.approx(0.2)
+    assert _io(m, "inputs", "past_key_values_0")["shape"] == [1, 2, 8, 1, 144]
+    assert _io(m, "outputs", "present_key_values_0")["shape"] == \
+        [-1, 2, 8, -1, 144]
+    assert att.inputs[3]["shape"][4] == 144
+    assert att.outputs[1]["shape"][4] == 144
+    # Q/K/V keep the real head dim
+    assert att.inputs[1]["shape"][-1] == 128
+
+
+def test_nvfp4_cache_needs_a_head_dim_multiple_of_64():
+    m = build_quantized(23, head_dim=96)
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    with pytest.raises(ValueError, match="multiple of 64"):
+        FusionOptimizer.fold_kv_cache_append(m, ms[0])

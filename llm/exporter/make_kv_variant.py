@@ -350,15 +350,21 @@ def main():
                     help="declare the kv_ring_head graph input (sliding window)")
     ap.add_argument("--fp8", action="store_true",
                     help="rewrite the KV cache I/O to E4M3 fp8")
+    ap.add_argument("--nvfp4", action="store_true",
+                    help="rewrite the KV cache I/O to NVFP4 (E2M1 + per-16 E4M3 "
+                         "block scales computed by the attention op; vkop-only)")
     ap.add_argument("--scale", type=float, default=0.1,
-                    help="per-tensor fp8 KV scale (default 0.1)")
+                    help="per-tensor KV scale: fp8's scale, or NVFP4's fp32 "
+                         "factor (default 0.1)")
     ap.add_argument("--no-causal-mask", action="store_true",
                     help="do NOT add the vkop_causal_mask:attention_bias declaration "
                          "when the canonical model lacks it")
     args = ap.parse_args()
 
-    if not args.ring and not args.fp8:
-        raise SystemExit("nothing to do: pass --ring and/or --fp8")
+    if args.fp8 and args.nvfp4:
+        raise SystemExit("--fp8 and --nvfp4 are two cache formats; pick one")
+    if not args.ring and not args.fp8 and not args.nvfp4:
+        raise SystemExit("nothing to do: pass --ring and/or --fp8/--nvfp4")
 
     print(f"[load] {args.input} (external data NOT loaded)")
     model = onnx.load(args.input, load_external_data=False)
@@ -398,10 +404,13 @@ def main():
         add_ring_input(model)
     if args.fp8:
         insert_fp8_kv_cache(model, scale=args.scale)
+    if args.nvfp4:
+        insert_fp8_kv_cache(model, scale=args.scale,
+                            elem_type=TensorProto.FLOAT4E2M1)
 
     # 语义预检放在结构自检前面：它先按转换器的前提条件逐层核对，报错信息是「哪一层
-    # 长得不对」，比拓扑序报错有用。
-    check_kv_pattern(model, fp8=args.fp8)
+    # 长得不对」，比拓扑序报错有用。NVFP4 的 Q/DQ 结构与 fp8 完全相同。
+    check_kv_pattern(model, fp8=args.fp8 or args.nvfp4)
     check_wiring(model)
 
     # 关键：不用 onnx.save_model（它按 save_as_external_data 走，会把权重又写

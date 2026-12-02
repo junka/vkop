@@ -393,20 +393,19 @@ class AttentionBuffer : public BufferFactory {
         const int splits = split_last_ ? kv_splits_for(heads * seq, kv_len) : 0;
         const int attn_wgs =
             1 * heads * seq * (splits > 0 ? splits : 1); // batch is 1 with a cache
-        const int row_elems = 2 * kv_heads * head_dim;
         const auto &cache_dtype = inputs[3]->dtype();
         const int elem_bytes =
             cache_dtype == typeid(int8_t)
                 ? 1
                 : (cache_dtype == typeid(uint16_t) ? 2 : 4);
-        const int elems_per_word = 4 / elem_bytes;
+        const int cmode = cache_mode(inputs[3]);
         // Mirrors execute(): fresh rows only under the ring, or on the split
         // route when present aliases the cache.
         const bool fresh_only =
             ring_ != 0 || (split_last_ && inplace_last_);
         const int64_t copy_rows = fresh_only ? kv_new : kv_len;
-        const int64_t words = static_cast<int64_t>(row_elems) * copy_rows /
-                              elems_per_word;
+        const int64_t words = cache_copy_lanes(cmode, kv_heads, head_dim,
+                                               elem_bytes, copy_rows);
         const int grid = attn_wgs + static_cast<int>((words + 255) / 256);
         // Publish `present`'s logical shape too. execute() does that
         // (pres->resize(p_shape)) and a replayed segment skips it — without
@@ -414,12 +413,13 @@ class AttentionBuffer : public BufferFactory {
         // the output shape, so past_len never advances and decode repeats one
         // token forever (measured: "the capital of the capital of ...").
         if (outputs.size() > 1 && outputs[1]) {
-            const std::vector<int> p_shape{1, 2, kv_heads, kv_len, head_dim};
+            const std::vector<int> p_shape{1, 2, kv_heads, kv_len,
+                                           cache_width(cmode, head_dim)};
             dispatch_by_dtype(outputs[1]->dtype(), [&](auto tag) {
                 using TT = decltype(tag);
                 auto pres = core::as_tensor<TT>(outputs[1]);
                 if (!pres) return;
-                if (pres->num_elements() != total_elems(p_shape)) {
+                if (pres->num_elements() != cache_slots(outputs[1], p_shape)) {
                     pres->resize(p_shape);
                 } else if (pres->getShape() != p_shape) {
                     pres->reshape_view(p_shape);
@@ -484,6 +484,49 @@ class AttentionBuffer : public BufferFactory {
     // does not have. `elem_bytes` is the element width the shader binds (2 for
     // the fp16 half2 SSBO, 4 for fp32); anything else means the cache is not
     // the same dtype as Q, which the caller rejects before we get here.
+    // ---- cache storage formats ----
+    // kCacheF8: one E4M3 byte per value. kCacheNv: NVFP4 head-rows, D/2 bytes
+    // of E2M1 nibbles + D/16 E4M3 block scales (attention.comp NV_ROW_WORDS),
+    // so the tensor's last axis is the 4-bit slot width 9*D/8, not D.
+    static constexpr int kCacheF8 = 1;
+    static constexpr int kCacheNv = 2;
+    static int cache_mode(const std::shared_ptr<core::ITensor> &c) {
+        if (!c) return 0;
+        if (c->elem_kind() == core::ElemKind::kFloat4E2M1) return kCacheNv;
+        return c->dtype() == typeid(int8_t) ? kCacheF8 : 0;
+    }
+    // The cache tensor's last-axis width for head_dim D.
+    static int cache_width(int mode, int head_dim) {
+        return mode == kCacheNv ? head_dim * 9 / 8 : head_dim;
+    }
+    // Bytes of one cache row across both K/V and every kv head.
+    static int64_t cache_row_bytes(int mode, int kv_heads, int head_dim,
+                                   int elem_bytes) {
+        const int64_t vals = 2LL * kv_heads * head_dim;
+        return mode == kCacheNv ? vals * 9 / 16 : vals * elem_bytes;
+    }
+    // Lanes of the copy half for `rows` rows: one uint word per lane for the
+    // byte/half/float caches, one 64-value quad (8 nibble words + 1 scale
+    // word) per lane for NVFP4 (attention.comp copy_cache_nv).
+    static int64_t cache_copy_lanes(int mode, int kv_heads, int head_dim,
+                                    int elem_bytes, int64_t rows) {
+        if (mode == kCacheNv) {
+            return 2LL * kv_heads * rows * (head_dim / 64);
+        }
+        const int elems_per_word = std::max(1, 4 / elem_bytes);
+        return 2LL * kv_heads * head_dim * rows / elems_per_word;
+    }
+    // `present`'s container slot count for its logical shape: 4-bit kinds
+    // hold two values per slot (Tensor::resize sizes them by elem_bytes).
+    static int64_t cache_slots(const std::shared_ptr<core::ITensor> &t,
+                               const std::vector<int> &shape) {
+        const int64_t n = total_elems(shape);
+        return core::elem_kind_packed(t->elem_kind())
+                   ? static_cast<int64_t>(core::elem_bytes(
+                         t->elem_kind(), static_cast<size_t>(n)))
+                   : n;
+    }
+
     static int row_capacity(const std::shared_ptr<VulkanBuffer> &buf,
                             int elem_bytes, int row_elems, int at_least) {
         if (!buf || elem_bytes <= 0 || row_elems <= 0) {
@@ -623,7 +666,9 @@ class AttentionBuffer : public BufferFactory {
                 throw std::runtime_error(
                     "Attention: cache must be rank-5 [1,2,Hkv,kv,D]");
             }
-            if (dim(c_shape, 2) != kv_heads || dim(c_shape, 4) != head_dim) {
+            if (dim(c_shape, 2) != kv_heads ||
+                dim(c_shape, 4) !=
+                    cache_width(cache_mode(inputs[3]), head_dim)) {
                 throw std::runtime_error(
                     "Attention: cache head/dim axes disagree with K");
             }
@@ -708,17 +753,28 @@ class AttentionBuffer : public BufferFactory {
         // one exception is the fp8 cache this op now serves itself (see
         // cache_scale_): there the cache IS E4M3 bytes and the op does the
         // decode/encode inline, so a byte container is what it expects.
-        const bool cache_fp8 =
-            has_cache && inputs[3]->dtype() == typeid(int8_t);
-        if (has_cache && !cache_fp8 &&
+        // NVFP4 is the other format this op serves itself: 4-bit E2M1 slots
+        // in an int8_t container, told apart from fp8 by the element kind.
+        const int cmode = has_cache ? cache_mode(inputs[3]) : 0;
+        const bool cache_fp8 = cmode == kCacheF8;
+        const bool cache_nv = cmode == kCacheNv;
+        if (has_cache && cmode == 0 &&
             inputs[3]->dtype() != inputs[0]->dtype()) {
             throw std::runtime_error(
                 "Attention: cache dtype must match Q (quantized caches are "
                 "served by the graph's Quantize/Dequantize pair)");
         }
-        if (cache_fp8 && !(cache_scale_ > 0.0f)) {
+        if ((cache_fp8 || cache_nv) && !(cache_scale_ > 0.0f)) {
             throw std::runtime_error(
-                "Attention: an fp8 cache needs a positive `cache_scale`");
+                std::string("Attention: an ") + (cache_nv ? "nvfp4" : "fp8") +
+                " cache needs a positive `cache_scale`");
+        }
+        // NVFP4 head-rows are 9*D/16 bytes and a writer lane owns 64 values,
+        // so D must be a multiple of 64; the encoder reads 16-bit K/V rows.
+        if (cache_nv && ((head_dim % 64) != 0 || !half_q(inputs[0]))) {
+            throw std::runtime_error(
+                "Attention: an nvfp4 cache needs head_dim % 64 == 0 and a "
+                "16-bit (fp16/bf16) activation");
         }
         // The fp8 kernel copies four cache bytes per lane, so a row has to be
         // a whole number of words. Every real head_dim is a multiple of 16.
@@ -782,8 +838,8 @@ class AttentionBuffer : public BufferFactory {
         pc.has_cache = has_cache ? 1 : 0;
         pc.ring = ring;
         pc.ring_head = ring_head;
-        pc.cache_scale = cache_fp8 ? cache_scale_ : 1.0f;
-        pc.cache_fp8 = cache_fp8 ? 1 : 0;
+        pc.cache_scale = (cache_fp8 || cache_nv) ? cache_scale_ : 1.0f;
+        pc.cache_fp8 = cmode; // 0, kCacheF8 or kCacheNv (attention.comp)
         pc.seq_major = seq_major ? 1 : 0;
         // V's component addressing (0/0 when v_component is off, which leaves
         // the shader's V base and step exactly as they were).
@@ -796,7 +852,7 @@ class AttentionBuffer : public BufferFactory {
         // instead of one per query row (see flash_route for what it serves).
         const bool use_flash =
             flash_route(batch, heads, seq, head_dim,
-                        half_q(inputs[0]), cache_fp8);
+                        half_q(inputs[0]), cmode != 0);
         int grid = use_flash ? batch * heads * flash_row_tiles(seq)
                              : batch * heads * seq;
         flash_cache_last_ = use_flash && has_cache;
@@ -894,17 +950,25 @@ class AttentionBuffer : public BufferFactory {
                 // that.
                 auto cbuf =
                     bind_ssbo<C>(inputs[cache_idx], /*is_output=*/false);
-                pc.src_stride =
-                    row_capacity(cbuf, elem_bytes, row_elems, kv_past);
-                // cache_out: present, logical shape [1,2,Hkv,kv_len,D].
+                // Capacity in rows: bytes per row over the buffer. NVFP4 rows
+                // are not a whole element count of the container, so they go
+                // through the byte form (elem_bytes 1, row = its bytes).
+                const int cap_eb = cache_nv ? 1 : elem_bytes;
+                const int cap_row =
+                    cache_nv ? static_cast<int>(cache_row_bytes(
+                                   cmode, kv_heads, head_dim, elem_bytes))
+                             : row_elems;
+                pc.src_stride = row_capacity(cbuf, cap_eb, cap_row, kv_past);
+                // cache_out: present, logical shape [1,2,Hkv,kv_len,W] with W
+                // the format's slot width (D, or 9*D/8 for NVFP4).
                 auto pres = core::as_tensor<C>(outputs[1]);
-                std::vector<int> p_shape{1, 2, kv_heads, kv_len, head_dim};
-                if (pres->num_elements() != total_elems(p_shape)) {
+                std::vector<int> p_shape{1, 2, kv_heads, kv_len,
+                                         cache_width(cmode, head_dim)};
+                if (pres->num_elements() != cache_slots(outputs[1], p_shape)) {
                     pres->resize(p_shape);
                 }
                 auto pbuf = bind_ssbo<C>(outputs[1], /*is_output=*/true);
-                pc.dst_stride =
-                    row_capacity(pbuf, elem_bytes, row_elems, kv_len);
+                pc.dst_stride = row_capacity(pbuf, cap_eb, cap_row, kv_len);
                 // `present` may BE the cache: the driver hands past and present
                 // one preallocated buffer (Tensor::alias_gpu_buffer), so the
                 // history is already where the next round will read it and the
@@ -935,19 +999,17 @@ class AttentionBuffer : public BufferFactory {
                     }
                     if (!ring_logged_) {
                         std::fprintf(stderr, "[attn] kv ring active (W=%d%s)\n",
-                                     pc.src_stride, cache_fp8 ? ", fp8" : "");
+                                     pc.src_stride,
+                                     cache_nv ? ", nvfp4" : cache_fp8 ? ", fp8" : "");
                         ring_logged_ = true;
                     }
                 }
-                // The copy half of the dispatch: one uint word per lane, and a
-                // word holds 4/sizeof(C) elements (2 for the packed fp16 cache,
-                // 4 for the fp8 one, 1 for fp32). Dividing by elem_bytes here
-                // instead would under-dispatch fp32 fourfold and leave
-                // `present` half-written — and over-dispatch fp8 just as badly.
-                // max(1, ...): clang folds 4 / sizeof(int64_t) to 0 in that
-                // (unreachable, thrown above) instantiation and -Werror
-                // rejects the division below.
-                const int elems_per_word = std::max(1, 4 / elem_bytes);
+                // The copy half of the dispatch (cache_copy_lanes): one uint
+                // word per lane, and a word holds 4/sizeof(C) elements (2 for
+                // the packed fp16 cache, 4 for the fp8 one, 1 for fp32) --
+                // dividing by elem_bytes instead would under-dispatch fp32
+                // fourfold and over-dispatch fp8 -- or one 64-value quad per
+                // lane for NVFP4.
                 // Under the ring the history is already in place and only the
                 // fresh rows are written — the same rows the kernel's copy
                 // covers — so the dispatch is sized to them rather than to the
@@ -958,8 +1020,8 @@ class AttentionBuffer : public BufferFactory {
                     ring || (use_split && pc.inplace != 0);
                 inplace_last_ = pc.inplace != 0;
                 const int64_t copy_rows = fresh_only ? kv_new : kv_len;
-                const int64_t words = static_cast<int64_t>(row_elems) *
-                                      copy_rows / elems_per_word;
+                const int64_t words = cache_copy_lanes(
+                    cmode, kv_heads, head_dim, elem_bytes, copy_rows);
                 grid += static_cast<int>((words + 255) / 256);
 
                 // Dynamic form: publish this round's numbers and dispatch

@@ -8,8 +8,15 @@ llm/exporter/make_kv_variant.py（从已经导出的 canonical llm.onnx 上离�
 from onnx import TensorProto, helper
 
 
-def insert_fp8_kv_cache(model, scale=0.1):
-    """Rewrite the KV cache I/O to fp8.
+def insert_fp8_kv_cache(model, scale=0.1, elem_type=TensorProto.FLOAT8E4M3FN):
+    """Rewrite the KV cache I/O to fp8 (or, with elem_type FLOAT4E2M1, NVFP4).
+
+    NVFP4 uses the same Q/DQ pair with the per-tensor scale as NVFP4's fp32
+    factor. The pair only *declares* the format: standard ONNX cannot express
+    NVFP4's per-16-value block scales, which the attention op computes when it
+    appends a row (onnx2vkop's fuse_kv_cache_append folds the pair into the op
+    and widens the cache's last axis to the 9*D/8 slots a row occupies). So the
+    rewritten graph is a converter input, not something to run in ONNX Runtime.
 
     For each layer i:
       - present side: the node that produces present_key_values_i now feeds a
@@ -32,10 +39,11 @@ def insert_fp8_kv_cache(model, scale=0.1):
         print("[kv-fp8] no present_key_values_* outputs found, skipping")
         return
 
-    fp8_dt = TensorProto.FLOAT8E4M3FN
+    fp8_dt = elem_type
+    tag = "nvfp4" if elem_type == TensorProto.FLOAT4E2M1 else "fp8"
     # One per-tensor scale initializer, reused by every layer (same scale for
     # K and V; a single fp32 scalar).
-    scale_name = "kv_cache_fp8_scale"
+    scale_name = f"kv_cache_{tag}_scale"
     scale_init = helper.make_tensor(scale_name, TensorProto.FLOAT, [], [scale])
     g.initializer.append(scale_init)
 
@@ -68,13 +76,16 @@ def insert_fp8_kv_cache(model, scale=0.1):
         # repeated field yields fresh Python wrappers, so an `is`-identity skip
         # of the new node does NOT work and the DQ would rewrite its own input
         # into a self-loop (the converter then reports a dependency cycle).
+        # (`ni`, not `i`: reusing the layer index here renamed every layer's
+        # DQ/Q after the last node position, so all layers' nodes collided on
+        # one name.)
         first_consumer = None
-        for i, node in enumerate(g.node):
+        for ni, node in enumerate(g.node):
             for k in range(len(node.input)):
                 if node.input[k] == past_name:
                     node.input[k] = past_fp16
                     if first_consumer is None:
-                        first_consumer = i
+                        first_consumer = ni
         dq = helper.make_node(
             "DequantizeLinear",
             inputs=[past_name, scale_name],
@@ -114,5 +125,6 @@ def insert_fp8_kv_cache(model, scale=0.1):
                 o.type.tensor_type.elem_type = fp8_dt
                 break
 
-    print(f"[kv-fp8] rewrote {nlayers} layer(s): past/present_key_values "
-          f"now E4M3 fp8 (per-tensor scale={scale})")
+    print(f"[kv-{tag}] rewrote {nlayers} layer(s): past/present_key_values "
+          f"now {'NVFP4' if tag == 'nvfp4' else 'E4M3 fp8'} "
+          f"(per-tensor scale={scale})")

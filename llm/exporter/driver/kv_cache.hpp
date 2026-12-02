@@ -102,7 +102,8 @@ public:
             cache_kind != core::ElemKind::kFloat8E4M3FN &&
             cache_kind != core::ElemKind::kFloat8E5M2 &&
             cache_kind != core::ElemKind::kInt4 &&
-            cache_kind != core::ElemKind::kNF4) {
+            cache_kind != core::ElemKind::kNF4 &&
+            cache_kind != core::ElemKind::kFloat4E2M1) {
             throw std::runtime_error(
                 "KVCache: unsupported cache element format " +
                 std::string(core::elem_name(cache_kind)));
@@ -209,10 +210,12 @@ private:
         return cache_kind_ == core::ElemKind::kFloat16 ||
                cache_kind_ == core::ElemKind::kBFloat16;
     }
-    // 4-bit: two values per int8_t slot.
+    // 4-bit: two values per int8_t slot. NVFP4 (kFloat4E2M1) too: its hd is
+    // the 9*D/8 slot width (nibbles + block scales), so slots/2 is its bytes.
     bool packed4_() const {
         return cache_kind_ == core::ElemKind::kInt4 ||
-               cache_kind_ == core::ElemKind::kNF4;
+               cache_kind_ == core::ElemKind::kNF4 ||
+               cache_kind_ == core::ElemKind::kFloat4E2M1;
     }
     // f(tag) with tag a null T* for the cache's container type T -- the one
     // place the container is chosen, so past and present can never be handed

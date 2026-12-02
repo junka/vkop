@@ -5148,6 +5148,41 @@ class FusionOptimizer:
         return matches
 
     @staticmethod
+    def _widen_nvfp4_cache(dag_model, att, match):
+        """Rewrite an NVFP4 cache's last axis from D to 9*D/8 (see the
+        caller). A no-op for any other cache dtype. D must be a static multiple
+        of 64 -- the op's writer lanes own 64-value quads -- or the cache cannot
+        be laid out and the conversion fails here rather than at run time."""
+        past_name = match["past"]["name"]
+        pres_name = match["present"]["name"]
+        entry = next((i for i in dag_model.inputs if i["name"] == past_name),
+                     None)
+        dt = (entry or {}).get("dtype", match["past"].get("dtype"))
+        if dt not in ("float4e2m1fn", 23):
+            return
+        shape = list((entry or match["past"]).get("shape") or [])
+        if len(shape) != 5 or not isinstance(shape[4], int) or \
+                shape[4] <= 0 or shape[4] % 64 != 0:
+            raise ValueError(
+                f"nvfp4 KV cache {past_name}: head_dim must be a static "
+                f"multiple of 64, got shape {shape}")
+        width = shape[4] * 9 // 8
+
+        def widen(t):
+            s = list(t.get("shape") or [])
+            if len(s) == 5:
+                s[4] = width
+                t["shape"] = s
+
+        for coll, name in ((dag_model.inputs, past_name),
+                           (dag_model.outputs, pres_name)):
+            for t in coll:
+                if t["name"] == name:
+                    widen(t)
+        widen(att.inputs[3])
+        widen(att.outputs[1])
+
+    @staticmethod
     def fold_kv_cache_append(dag_model, match) -> bool:
         """Rewire an Attention to the cache form and drop the rotation.
 
@@ -5182,6 +5217,13 @@ class FusionOptimizer:
         # unaffected.
         if match.get("cache_scale") is not None:
             att.attributes["cache_scale"] = float(match["cache_scale"])
+            # NVFP4 cache: the op stores each D-value head-row as D/2 nibble
+            # bytes plus D/16 E4M3 block scales (attention.comp NV_ROW_WORDS),
+            # so past/present are 4-bit slot arrays whose last axis is 9*D/8,
+            # not D. Declared here, where the format stops being a graph Q/DQ
+            # pair and becomes the op's storage, so the runtime allocates and
+            # the driver pitches the cache at the real row size.
+            FusionOptimizer._widen_nvfp4_cache(dag_model, att, match)
         for n in match["nodes_to_delete"]:
             del dag_model.nodes[n.name]
         print(f"Fused KV-cache append into '{att.name}' "

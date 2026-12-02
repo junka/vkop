@@ -153,7 +153,7 @@ layout(push_constant) uniform PC_ATTN {
     int ring;         // 0/1: sliding-window ring over the cache rows
     int ring_head;    // physical slot of logical row 0 (0 when ring == 0)
     float cache_scale; // fp8 cache scale (dequant multiplies, quant divides)
-    int cache_fp8;    // 0/1: the cache holds E4M3 bytes, not compute-dtype elems
+    int cache_fp8;    // 0 compute-dtype cache, 1 E4M3 bytes, 2 NVFP4 rows
     int seq_major;    // 0/1: Q/K/V are [B,S,H,D] and Y is written the same way
     int v_base_extra; // elements added to V's row base: comp*Hkv*D for a
                       // component read of the vision tower's [S,C,Hkv,D] qkv
@@ -313,6 +313,61 @@ float cache_elem(int e) {
     return e4m3_decode(b);
 }
 
+// ---- NVFP4 cache (uA.cache_fp8 == CACHE_NVFP4) -----------------------------
+// Each head-row of D values is stored as D/2 bytes of E2M1 nibbles (element 2i
+// in the low nibble of byte i, ONNX's FLOAT4E2M1 packing) followed by D/16
+// E4M3 block scales, one per 16 consecutive values: 9*D/16 bytes, i.e.
+// NV_ROW_WORDS(D) words, contiguous. The cache is therefore an ordinary
+// row-major [1,2,nkv,cap,9D/8] tensor of 4-bit slots, which is what keeps the
+// driver's pitch / --kv-cache arithmetic format-blind. Value =
+// e2m1(q) * e4m3(block scale) * cache_scale (the per-tensor fp32 factor).
+// The host requires D % 64 == 0, so a head-row is a whole number of words and
+// one writer lane owns four blocks: 8 nibble words plus 1 whole scale word,
+// never a shared word.
+#define CACHE_FP8 1
+#define CACHE_NVFP4 2
+#define NV_ROW_WORDS(D) (((D) >> 3) + ((D) >> 6))
+
+// E2M1 nibble -> float. For codes >= 2 the magnitude's fp32 bits are
+// (m + 252) << 22 (exponent and the one mantissa bit line up with fp32's once
+// the bias is added); 1 is the lone subnormal 0.5. Same values as
+// quantize_linear.comp's e2m1_code table.
+float e2m1_dec(uint q) {
+    uint m = q & 7u;
+    float v = m >= 2u ? uintBitsToFloat((m + 252u) << 22u) : 0.5 * float(m);
+    return (q & 8u) != 0u ? -v : v;
+}
+
+// x -> E2M1 code for decoded block scale s (> 0), round-half-even on the grid
+// s * {0, .5, 1, 1.5, 2, 3, 4, 6}, saturating at 6s: the same boundaries as
+// quantize_linear.comp's e2m1_encode applied to x / s, but compared as
+// |x| against boundary * s instead of dividing. x / s goes through a
+// reciprocal that is not correctly rounded here (MoltenVK/AMD), which turned
+// exact ties such as x = 3.5 s into 3.4999 and the code one step down; a
+// product of two floats is correctly rounded everywhere, so these compares
+// give the same code on every device and on the CPU reference.
+uint e2m1_enc(float x, float s) {
+    uint sign = (floatBitsToUint(x) >> 31u) << 3u;
+    float a = abs(x);
+    uint m;
+    if (a <= 0.25 * s) m = 0u;
+    else if (a < 0.75 * s) m = 1u;
+    else if (a <= 1.25 * s) m = 2u;
+    else if (a < 1.75 * s) m = 3u;
+    else if (a <= 2.5 * s) m = 4u;
+    else if (a < 3.5 * s) m = 5u;
+    else if (a <= 5.0 * s) m = 6u;
+    else m = 7u;
+    return sign | m;
+}
+
+// Decoded E4M3 block scale `blk` of head-row `row` in cache_in (not yet times
+// cache_scale).
+float nv_block_scale(int row, int blk, int D) {
+    uint sw = uCacheIn.data[row * NV_ROW_WORDS(D) + (D >> 3) + (blk >> 2)];
+    return e4m3_decode((sw >> (uint(blk & 3) << 3u)) & 0xFFu);
+}
+
 // Element-loaded float: fp16 reads packed half2 (2 elements/word), fp32 one
 // element per word.
 #ifdef FP16
@@ -442,6 +497,44 @@ shared float sAcc[4][MAX_HD];
             a0 += sQ[d] * cache_elem((OFF) + d);                                \
         }                                                                       \
         (DOT) = ((a0 + a1) + (a2 + a3)) * uA.cache_scale;                       \
+    } while (false)
+
+// Q·K[:,j] over an NVFP4 cache head-row ROW (a row index, not an element
+// offset), into DOT. Per 16-value block: one scale word read, two nibble
+// words, sixteen decodes; the block scale multiplies the block's partial once
+// and cache_scale the whole dot once.
+#define SCORE_DOT_NV(ROW, DOT)                                                  \
+    do {                                                                        \
+        const int wb_ = (ROW) * NV_ROW_WORDS(D);                                \
+        float acc_ = 0.0;                                                       \
+        for (int b_ = 0; b_ < (D >> 4); ++b_) {                                 \
+            uint w0_ = uCacheIn.data[wb_ + 2 * b_];                             \
+            uint w1_ = uCacheIn.data[wb_ + 2 * b_ + 1];                         \
+            const int q0_ = b_ << 4;                                            \
+            float p0_ = 0.0, p1_ = 0.0;                                         \
+            for (uint i_ = 0u; i_ < 8u; i_ += 2u) {                             \
+                p0_ += sQ[q0_ + int(i_)] * e2m1_dec(w0_ >> (i_ << 2u));         \
+                p1_ += sQ[q0_ + int(i_) + 1] *                                  \
+                       e2m1_dec(w0_ >> ((i_ + 1u) << 2u));                      \
+                p0_ += sQ[q0_ + 8 + int(i_)] * e2m1_dec(w1_ >> (i_ << 2u));     \
+                p1_ += sQ[q0_ + 9 + int(i_)] *                                  \
+                       e2m1_dec(w1_ >> ((i_ + 1u) << 2u));                      \
+            }                                                                   \
+            acc_ += (p0_ + p1_) * nv_block_scale((ROW), b_, D);                 \
+        }                                                                       \
+        (DOT) = acc_ * uA.cache_scale;                                          \
+    } while (false)
+
+// One V dim-pair (D0, D0+1) of NVFP4 head-row ROW, scaled by P, folded into
+// (A0, A1). D0 is even, so the pair is one byte of one nibble word, and both
+// values share the block scale of D0 >> 4.
+#define ACC_PAIR_NV(ROW, D0, P, A0, A1)                                         \
+    do {                                                                        \
+        uint w_ = uCacheIn.data[(ROW) * NV_ROW_WORDS(D) + ((D0) >> 3)];         \
+        uint sh_ = uint((D0) & 7) << 2u;                                        \
+        float ps_ = (P) * uA.cache_scale * nv_block_scale((ROW), (D0) >> 4, D); \
+        (A0) += ps_ * e2m1_dec(w_ >> sh_);                                      \
+        (A1) += ps_ * e2m1_dec(w_ >> (sh_ + 4u));                               \
     } while (false)
 
 // Tree-reduce `s_red` (256 lanes) with `op`, leaving the result in s_red[0].
@@ -624,6 +717,87 @@ void copy_cache_f8(int cwg) {
     uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
 }
 
+// One fp16 (or bf16) source word of fresh K (c == 0) or V row data. A plain
+// select rather than a branch-assigned vec2 (see the MoltenVK ICE note in
+// copy_cache_f8).
+uint kv_src_word(int c, int idx) {
+    return (c == 0) ? uK.data[idx] : uV.data[idx];
+}
+
+// The NVFP4 twin of copy_cache. One lane per 64-value quad of a head-row
+// (four 16-value blocks): it writes that quad's 8 nibble words and the one
+// scale word holding its four block scales, so no word is shared between
+// lanes. History rows are copied word for word (unless in place); fresh rows
+// are encoded from the compute dtype:
+//   block scale = e4m3(amax / (6 * cache_scale)),  q = e2m1(x / (scale_dec *
+//   cache_scale)),
+// with the DECODED scale as the grid (see e2m1_enc), so a scale that rounded
+// down only saturates the block's largest value at 6 rather than skewing every
+// code.
+void copy_cache_nv(int cwg) {
+    int D = uA.head_dim;
+    int nkv = uA.kv_heads;
+    int RW = NV_ROW_WORDS(D);
+    int NQ = D >> 6; // quads per head-row
+    int nrows = fresh_rows_only() ? (dyn_kv_len() - dyn_kv_past()) : dyn_kv_len();
+    int j0 = fresh_rows_only() ? dyn_kv_past() : 0;
+    int total = 2 * nkv * nrows * NQ;
+    int gid = cwg * 256 + int(gl_LocalInvocationID.x);
+    if (gid >= total) {
+        return;
+    }
+    int qd = gid % NQ;
+    int row = gid / NQ;
+    int j = j0 + row % nrows;
+    int h = (row / nrows) % nkv;
+    int c = row / (nrows * nkv); // 0 = K, 1 = V
+    int dst = ((c * nkv + h) * uA.dst_stride + kv_slot(j)) * RW;
+
+    if (j < dyn_kv_past()) {
+        if (uA.inplace != 0) {
+            return; // cache_out IS cache_in: the history is already in place
+        }
+        int src = ((c * nkv + h) * uA.src_stride + kv_slot(j)) * RW;
+        for (int k = 0; k < 8; ++k) {
+            uCacheOut.data[dst + qd * 8 + k] = uCacheIn.data[src + qd * 8 + k];
+        }
+        uCacheOut.data[dst + (D >> 3) + qd] = uCacheIn.data[src + (D >> 3) + qd];
+        return;
+    }
+
+    // Fresh row, batch 0: D/2 half2 words; this quad is words [32*qd, +32).
+    int hrow = (h * uA.seq + (j - dyn_kv_past())) * (D >> 1) + qd * 32;
+    float gs = uA.cache_scale;
+    uint scale_word = 0u;
+    for (int b = 0; b < 4; ++b) {
+        int wb = hrow + b * 8; // this block's 8 source words (16 values)
+        float amax = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            uint sw = kv_src_word(c, wb + k);
+            amax = max(amax, max(abs(F8_SRC2(sw).x), abs(F8_SRC2(sw).y)));
+        }
+        uint sc = e4m3_encode(amax / (6.0 * gs));
+        float sdec = e4m3_decode(sc) * gs;
+        // A block whose scale underflowed E4M3 (sdec == 0) decodes to zeros
+        // whatever its nibbles say; write 0 codes rather than saturate.
+        float sq = sdec > 0.0 ? sdec : 1e30;
+        scale_word |= sc << (uint(b) << 3u);
+        // Two nibble words: values 0..7 and 8..15 of the block.
+        for (int half_ = 0; half_ < 2; ++half_) {
+            uint nib = 0u;
+            for (int k = 0; k < 4; ++k) {
+                uint sw = kv_src_word(c, wb + half_ * 4 + k);
+                float x0 = F8_SRC2(sw).x;
+                float x1 = F8_SRC2(sw).y;
+                nib |= e2m1_enc(x0, sq) << (uint(k) << 3u);
+                nib |= e2m1_enc(x1, sq) << ((uint(k) << 3u) + 4u);
+            }
+            uCacheOut.data[dst + qd * 8 + b * 2 + half_] = nib;
+        }
+    }
+    uCacheOut.data[dst + (D >> 3) + qd] = scale_word;
+}
+
 #ifdef KV_SPLIT
 // Phase 2: one workgroup per query row folds that row's KS partials into Y.
 // Lane t owns dims (2t, 2t+1), the same ownership as the row kernel's store.
@@ -693,7 +867,9 @@ void attend() {
     int attn_wgs = uA.batch * H * S;
 #endif
     if (uA.has_cache != 0 && wg >= attn_wgs) {
-        if (uA.cache_fp8 != 0) {
+        if (uA.cache_fp8 == CACHE_NVFP4) {
+            copy_cache_nv(wg - attn_wgs);
+        } else if (uA.cache_fp8 == CACHE_FP8) {
             copy_cache_f8(wg - attn_wgs);
         } else {
             copy_cache(wg - attn_wgs);
@@ -802,7 +978,9 @@ void attend() {
             float dot;
             if (from_cache) {
                 off = c_base + kv_slot(j) * D;
-                if (uA.cache_fp8 != 0) {
+                if (uA.cache_fp8 == CACHE_NVFP4) {
+                    SCORE_DOT_NV(h_kv * uA.src_stride + kv_slot(j), dot);
+                } else if (uA.cache_fp8 == CACHE_FP8) {
                     SCORE_DOT_F8(off, dot);
                 } else {
                     SCORE_DOT(uCacheIn, off, dot);
@@ -865,7 +1043,10 @@ void attend() {
             float p1 = 0.0;
             int hi = min(jhi, kv_past);
             for (int j = jlo; j < hi; ++j) {
-                if (uA.cache_fp8 != 0) {
+                if (uA.cache_fp8 == CACHE_NVFP4) {
+                    ACC_PAIR_NV((uA.kv_heads + h_kv) * uA.src_stride + kv_slot(j),
+                                d0, sS[j - t0], p0, p1);
+                } else if (uA.cache_fp8 == CACHE_FP8) {
                     ACC_PAIR_F8(c_v_base + kv_slot(j) * D, d0, sS[j - t0], p0, p1);
                 } else {
                     ACC_PAIR(uCacheIn, c_v_base + kv_slot(j) * D, d0, sS[j - t0],

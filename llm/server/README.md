@@ -156,6 +156,33 @@ python3 llm/server/anthropic_server.py --model llm/exporter/llm_fp8_kv.vkopbin \
 两边输出等价（后者都是 17 token、`end_turn`）。它不改变宽 prefill 的那堵墙 ——
 墙是每派发的工作量，见「已知问题」。
 
+### NVFP4 KV（实验性）
+
+`make_kv_variant.py --nvfp4 --scale 0.2` 把缓存换成 NVFP4：每个 head 行是 D/2 字节
+E2M1 半字节（偶数元素在低半字节）+ D/16 个 E4M3 块 scale（16 元素一块），
+再乘一个 per-tensor 全局 scale（`--scale`，即 `cache_scale`）。每行 9D/16 字节，
+约 fp16 的 28%、fp8 的 56%；要求 head_dim 是 64 的倍数、Q 是 16 bit。
+转换器把 past/present 的最后一维展宽成 `D*9/8` 个 4 bit 槽（`_widen_nvfp4_cache`），
+kernel 在 `attention.comp` 的 `copy_cache_nv` / `SCORE_DOT_NV` / `ACC_PAIR_NV`。
+`--scale` 取 0.2：0.1 时第 0 层 K 有约 2% 的块 scale 饱和（>448），0.2 时无饱和无下溢；
+K、V 的往返相对 RMS 误差都约 9%。
+
+实测（本机 560X，int4 权重，同一批探针，贪心）：
+
+| | fp16 KV | fp8 KV | NVFP4 KV |
+|---|---|---|---|
+| 12 道短问答 | 12/12 | — | 12/12（10 条逐字相同） |
+| 大海捞针 3.5k / 11.5k token × 3 深度 | 6/6 | — | 6/6 |
+| ~4.5k 上下文写 150 token，6-gram 最大重复 | 1,1,1,1 | 1,2,1,1 | **6,2,3,1**（复读） |
+| 4.9k prefill TTFT | 44 s | 108 s | 84 s |
+| 11.5k prefill TTFT | 111 s | — | 381 s |
+| decode TPOT | 相同 | 相同 | 相同 |
+
+结论：检索、短答没问题，**长输出会复读**，暂不推荐用于服务。CPU 上用 bf16 原模型
+模拟（只量化 KV）不复读，单独量化 V 到 NVFP4 输出与 fp16 逐字一致，量化 K 会改写措辞
+—— 复读是 int4 权重误差和 K 的 4 bit 误差叠加的结果，K 是敏感的那一半。
+量化缓存的 prefill 慢是因为每个 chunk 都要逐行解码全部历史；decode 不受影响。
+
 ## KV 前缀落盘（`--kv-cache`）
 
 Claude Code 第一条消息里约 11k token 是系统提示 + 固定工具 schema，每轮都原样重发。

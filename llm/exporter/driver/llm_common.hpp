@@ -133,7 +133,8 @@ inline ModelArch infer_arch(const std::shared_ptr<Runtime> &rt,
         a.cache_kind != ElemKind::kBFloat16 &&
         a.cache_kind != ElemKind::kFloat8E4M3FN &&
         a.cache_kind != ElemKind::kFloat8E5M2 &&
-        a.cache_kind != ElemKind::kInt4 && a.cache_kind != ElemKind::kNF4) {
+        a.cache_kind != ElemKind::kInt4 && a.cache_kind != ElemKind::kNF4 &&
+        a.cache_kind != ElemKind::kFloat4E2M1) {
         std::fprintf(stderr, "[%s] cache dtype %s unsupported, using fp16\n",
                      tag, core::elem_name(a.cache_kind));
         a.cache_kind = ElemKind::kFloat16;

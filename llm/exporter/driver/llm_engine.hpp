@@ -726,6 +726,7 @@ class Engine {
         if (s == "fp8e5m2") return ElemKind::kFloat8E5M2;
         if (s == "int4") return ElemKind::kInt4;
         if (s == "nf4") return ElemKind::kNF4;
+        if (s == "nvfp4") return ElemKind::kFloat4E2M1;
         if (s == "auto") return fallback;
         throw std::runtime_error("unknown --kv-kind " + s);
     }
@@ -775,22 +776,29 @@ class Engine {
     // the cache may take of device memory (--kv-budget-mb, else 25% of the
     // device-local heap left after the model loaded, or 30% of the heap). An
     // explicit size is clamped to the native context. Multiples of 1024 rows.
+    // `hd` is the cache tensor's last axis, i.e. slots per head-row: the head
+    // dim for fp16/bf16/fp8, 9*D/8 4-bit slots for an NVFP4 cache (nibbles
+    // plus block scales, see ops/Attention.hpp cache_width).
     size_t kv_row_vals_() const { return 2ull * arch_.nkv * arch_.hd; }
-    size_t kv_elem_bytes_() const {
-        return is_half16(arch_.cache_kind) ? 2 : 1;
+    // Bytes of `vals` cache slots: two per byte for the 4-bit kinds.
+    size_t kv_bytes_(size_t vals) const {
+        return is_half16(arch_.cache_kind)
+                   ? vals * 2
+                   : core::elem_bytes(arch_.cache_kind, vals);
     }
     size_t kv_row_bytes_() const {
         if (is_half16(arch_.cache_kind) ||
             arch_.cache_kind == core::ElemKind::kFloat8E4M3FN ||
-            arch_.cache_kind == core::ElemKind::kFloat8E5M2)
-            return kv_row_vals_() * kv_elem_bytes_();
+            arch_.cache_kind == core::ElemKind::kFloat8E5M2 ||
+            arch_.cache_kind == core::ElemKind::kFloat4E2M1)
+            return kv_bytes_(kv_row_vals_());
         return 0;
     }
     size_t kv_bytes_per_row_all_layers_() const {
         const size_t layers = arch_.kv_layers.empty()
                                   ? static_cast<size_t>(arch_.nlayers)
                                   : arch_.kv_layers.size();
-        return kv_row_vals_() * kv_elem_bytes_() * layers;
+        return kv_bytes_(kv_row_vals_()) * layers;
     }
     double kv_memory_budget_bytes_(double budget_mb) const {
         if (budget_mb > 0) return budget_mb * 1048576.0;
@@ -859,7 +867,7 @@ class Engine {
     int kv_pitch_(int layer) {
         const size_t bytes = kv_buffer_(layer)->getSize();
         const int pitch =
-            static_cast<int>(bytes / (kv_row_vals_() * kv_elem_bytes_()));
+            static_cast<int>(bytes / kv_bytes_(kv_row_vals_()));
         if (pitch < 1)
             throw std::runtime_error("--kv-cache: " + arch_.kv_in(layer) +
                                      " has no cache buffer");
@@ -888,11 +896,10 @@ class Engine {
                         const std::shared_ptr<VulkanBuffer> &staging,
                         bool to_device) {
         auto buf = kv_buffer_(layer);
-        const VkDeviceSize eb = static_cast<VkDeviceSize>(kv_elem_bytes_());
-        const VkDeviceSize dev_blk =
-            static_cast<VkDeviceSize>(pitch) * arch_.hd * eb;
-        const VkDeviceSize file_blk =
-            static_cast<VkDeviceSize>(rows) * arch_.hd * eb;
+        const VkDeviceSize dev_blk = static_cast<VkDeviceSize>(
+            kv_bytes_(static_cast<size_t>(pitch) * arch_.hd));
+        const VkDeviceSize file_blk = static_cast<VkDeviceSize>(
+            kv_bytes_(static_cast<size_t>(rows) * arch_.hd));
         auto cmd = std::make_shared<VulkanCommandBuffer>(cmdpool_);
         cmd->begin();
         if (!to_device) buf->shaderWriteBarrier(cmd->get());

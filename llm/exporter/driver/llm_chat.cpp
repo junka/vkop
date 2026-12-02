@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "usage: %s <llm.vkopbin> <embed_tokens.bin> <tokenizer.bin> [max_new] "
             "[--image <img>]... --visual <visual.vkopbin> [--max-kv N] "
-            "[--kv-kind {auto,fp16,bf16,fp8e4m3,fp8e5m2,int4,nf4}]\n",
+            "[--kv-kind {auto,fp16,bf16,fp8e4m3,fp8e5m2,int4,nf4,nvfp4}]\n",
             argv[0]);
         return 1;
     }
@@ -322,7 +322,7 @@ int main(int argc, char** argv) {
                 "unknown arg: %s\n"
                 "usage: %s <llm.vkopbin> <embed_tokens.bin> <tokenizer.bin> "
                 "[max_new] [--image <img>]... --visual <visual.vkopbin> "
-                "[--max-kv N] [--kv-kind {auto,fp16,bf16,fp8e4m3,fp8e5m2,int4,nf4}] "
+                "[--max-kv N] [--kv-kind {auto,fp16,bf16,fp8e4m3,fp8e5m2,int4,nf4,nvfp4}] "
                 "[--temp T] [--top-k K] [--top-p P] [--rep-pen R] [--seed S]\n",
                 argv[i], argv[0]);
             return 1;
