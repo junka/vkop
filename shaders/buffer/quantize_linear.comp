@@ -116,7 +116,7 @@ uint e4m3_encode(float x) {
         int m_i = int(roundEven(frac * 8.0));
         if (m_i >= 8) { m_i = 0; e32 += 1; }
         int e_code = e32 + 7;
-        if (e_code >= 15) {
+        if (e_code > 15) {
             code = 0x7Eu;
         } else {
             code = (uint(e_code) << 3u) | uint(m_i);

@@ -2890,7 +2890,7 @@ uint32_t e4m3_enc(float x) {
         int m_i = int(std::nearbyint(frac * 8.0f));
         if (m_i >= 8) { m_i = 0; e32 += 1; }
         int e_code = e32 + 7;
-        code = (e_code >= 15) ? 0x7Eu : ((uint32_t(e_code) << 3u) | uint32_t(m_i));
+        code = (e_code > 15) ? 0x7Eu : ((uint32_t(e_code) << 3u) | uint32_t(m_i));
     } else {
         code = uint32_t(std::nearbyint(a / 0.001953125f));
     }

@@ -298,7 +298,7 @@ uint e4m3_encode(float x) {
             e32 += 1;
         }
         int e_code = e32 + 7;
-        code = (e_code >= 15) ? 0x7Eu : ((uint(e_code) << 3u) | uint(m_i));
+        code = (e_code > 15) ? 0x7Eu : ((uint(e_code) << 3u) | uint(m_i));
     } else {
         code = uint(roundEven(a / 0.001953125));
     }
