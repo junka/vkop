@@ -89,11 +89,11 @@ vkop's coop kernels need specific tiles. A reported shape only helps if a
 | 16x8x16 fp16 | coop16_16x8x16 | Cannot select | - | unreachable |
 | 8x8x16 fp16 | matmul_coop* (4 variants) | m8n8k16 SEGFAULT | - | unreachable |
 | 16x16x32 int8 | coop_i8_16x16x32 | selectable | **yes** | **in use (2.4-2.9x)** |
-| 16x8x32 int8 | coop_i8_16x8x32 | sat form selectable | no (layout TBD) | candidate |
+| 16x8x32 int8 | coop_i8_16x8x32 | **Cannot select (live result)** | - | unreachable |
 | 8x8x32 int8 | coop_i8 | m8n8k32 SEGFAULT | - | unreachable |
 | 8x8x32 u8 | coop_u8 | not selectable (non-sat) | - | unreachable |
 | 16x16x32 u8 | coop_u8_16x16x32 | sat form selectable | no (u8 input unsupported) | candidate |
-| 16x8x32 u8 | coop_u8_16x8x32 | sat form selectable | no | candidate |
+| 16x8x32 u8 | coop_u8_16x8x32 | m16n8 live result likely Cannot select | - | unreachable |
 
 Measured int8 m=64 (qwen3-2b, VKOP_COOP_I8=1) with the reported 16x16x32 tile:
 k/v 360us vs 1056 tiled (2.9x), q/o 447 vs 1073 (2.4x), down 1237 vs 3232

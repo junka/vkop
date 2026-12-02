@@ -1620,6 +1620,24 @@ class Emitter {
         return nullptr;
     }
 
+    // Look up a shape by the full GEMM tile (M,N,K) and element kinds. Used
+    // by mul-add, where the (M,K)/(K,N) A/B dims alone cannot tell the k32
+    // 16x16 from the k32 16x8 (both have A=(16,32)).
+    const CoopShape *coop_shape_mnk(int M, int N, int K, char ink,
+                                    char acck) const {
+        static const CoopShape kShapes[] = {
+            {16, 16, 16, 'h', 'f', "llvm.ppu.mma.f32.f16.m16n16k16"},
+            {8, 16, 16, 'h', 'f', "llvm.ppu.mma.f32.f16.m8n16k16"},
+            {16, 16, 16, 'b', 'i', "llvm.ppu.mma.i32.i8.i8.m16n16k16"},
+            {16, 16, 32, 'b', 'i', "llvm.ppu.mma.i32.i8.i8.m16n16k32"},
+        };
+        for (const CoopShape &s : kShapes)
+            if (s.M == M && s.N == N && s.K == K && s.ink == ink &&
+                s.acck == acck)
+                return &s;
+        return nullptr;
+    }
+
     // Map an LLVM component type name to the shape-table input kind, or 0.
     static char coop_input_kind(const std::string &comp) {
         if (comp == "half") return 'h';
@@ -1849,28 +1867,33 @@ class Emitter {
                 else     { brow = inner; bcol = hi ? r8 : r0; }
                 return;
             }
-            // int8
+            // int8. Decompose the word index into (K-16 block, other-axis
+            // group). K = A's cols / B's rows; the "other" axis is A's M /
+            // B's N, which spans (dim/8) groups (8 lane-rows r0, plus r8 when
+            // the dim reaches 16). Each word is 4 bytes = 4 consecutive
+            // elements along the 4t axis within one K-16 block.
+            const int Kdim = isA ? c.cols : c.rows;
+            const int otherDim = isA ? c.rows : c.cols;
+            const int kblocks = Kdim / 16;           // 1 (k16) or 2 (k32)
+
             const int word = j / E, byte = j % E;
+            const int kIdx = (kblocks > 0) ? (word % kblocks) : 0;
+            const int otherIdx = (kblocks > 0) ? (word / kblocks) : 0;
             const std::string t4 = tmp();
-            body_ += "  " + t4 + " = mul i32 " + tt + ", 4\n";
-            std::string pos = t4;                   // 4t
-            int kblock = 0, rblk = 0;
-            if (slots == 16) {                       // k32: 4 words
-                kblock = word & 1;                   // K half (0 / +16)
-                rblk = word >> 1;                     // row group
-            } else {                                  // k16: 2 words
-                rblk = word;                          // word 0 row r0, 1 row r8
-            }
-            if (kblock) {
+            body_ += "  " + t4 + " = mul i32 " + tt + ", 4\n";   // 4t
+            std::string pos = t4;
+            if (kIdx) {
                 const std::string p2 = tmp();
-                body_ += "  " + p2 + " = add i32 " + pos + ", 16\n";
+                body_ += "  " + p2 + " = add i32 " + pos + ", " +
+                         std::to_string(kIdx * 16) + "\n";
                 pos = p2;
             }
-            const std::string col = tmp();
-            body_ += "  " + col + " = add i32 " + pos + ", " +
+            const std::string posb = tmp();
+            body_ += "  " + posb + " = add i32 " + pos + ", " +
                      std::to_string(byte) + "\n";
-            if (isA) { brow = rblk ? r8 : r0; bcol = col; }
-            else     { brow = col; bcol = rblk ? r8 : r0; }
+            const std::string other = (otherIdx && otherDim >= 16) ? r8 : r0;
+            if (isA) { brow = other; bcol = posb; }      // row=other, col=K axis
+            else     { brow = posb; bcol = other; }      // row=K axis, col=other
         };
 
         val_[ins.result_id] = "undef";
@@ -2087,10 +2110,21 @@ class Emitter {
             throw Unsupported{"OpCooperativeMatrixMulAddKHR result is not an "
                               "accumulator"};
         CoopType at = coop_of(type_of_value_id(a_id));
-        // Look the shape up by A's (M,K) and type — the C tile (M,N) is shared
-        // by the k16 and k32 int8 entries, so keying on C alone would pick the
-        // wrong K. A uniquely identifies the shape.
-        const CoopShape &s = coop_shape_of(at);
+        CoopType bt = coop_of(type_of_value_id(b_id));
+        // Identify the shape by the full (M,N,K): A=(M,K), B=(K,N), C=(M,N).
+        // Neither A alone (the k32 16x16 and 16x8 share A=(16,32)) nor C alone
+        // (k16/k32 16x16 share C=(16,16)) is unique, so use all three.
+        const int M = at.rows, K = at.cols, N = ct.cols;
+        char ink = at.comp == "half" ? 'h' : at.comp == "float" ? 'f' : 'b';
+        char acck = ct.comp == "float" ? 'f' : ct.comp == "half" ? 'h' : 'i';
+        const CoopShape *sp = coop_shape_mnk(M, N, K, ink, acck);
+        if (sp == nullptr)
+            throw Unsupported{"cooperative matrix mul-add " +
+                              std::to_string(M) + "x" + std::to_string(N) +
+                              "x" + std::to_string(K) + " type " + at.comp +
+                              "/" + ct.comp + " has no lowering"};
+        const CoopShape &s = *sp;
+        (void)bt;
         // Input kind must match the shape.
         const char in_need = s.ink;
         const std::string want = in_need == 'h' ? "half"
@@ -3271,6 +3305,7 @@ const char *kDeclares =
     "declare <8 x float> @llvm.ppu.mma.f32.bf16.m16n16k16(<4 x i32>, <4 x i32>, <8 x float>, i32) convergent nounwind\n"
     "declare <8 x i32> @llvm.ppu.mma.i32.i8.i8.m16n16k16(<2 x i32>, <2 x i32>, <8 x i32>) convergent nounwind\n"
     "declare <8 x i32> @llvm.ppu.mma.i32.i8.i8.m16n16k32(<4 x i32>, <4 x i32>, <8 x i32>) convergent nounwind\n"
+
     "declare <8 x float> @llvm.ppu.mma.f32.f16.m16n16k8(<2 x i32>, <2 x i32>, <8 x float>, i32) convergent nounwind\n"
     "declare <4 x i32> @llvm.ppu.mma.f16.f16.m16n16k16(<4 x i32>, <4 x i32>, <4 x i32>, i32) convergent nounwind\n\n";
 
