@@ -348,11 +348,12 @@ void VulkanBuffer::transitionBuffer(VkCommandBuffer commandBuffer,
                                     VkDeviceSize size, VkDeviceSize offset) {
     // A borrowed sub-range view forwards barriers to the parent: the access
     // state that matters belongs to the one real allocation, so the producer's
-    // next transition sees the prior read/write. Over-wide (whole parent) is
-    // safe.
+    // next transition sees the prior read/write. The range is shifted into
+    // the parent's coordinates (offset + range_offset_): a caller's
+    // (size, offset) is relative to the view's own window.
     if (parent_) {
         parent_->transitionBuffer(commandBuffer, dstAccessMask, src_stage,
-                                  dst_stage, size, offset);
+                                  dst_stage, size, offset + range_offset_);
         return;
     }
     VkBuffer buff = getBuffer();
@@ -382,7 +383,7 @@ void VulkanBuffer::transitionBuffer(VkCommandBuffer commandBuffer,
 void VulkanBuffer::shaderWriteBarrier(VkCommandBuffer commandBuffer,
                                       VkDeviceSize size, VkDeviceSize offset) {
     if (parent_) {
-        parent_->shaderWriteBarrier(commandBuffer, size, offset);
+        parent_->shaderWriteBarrier(commandBuffer, size, offset + range_offset_);
         return;
     }
     // Explicitly set srcAccess=SHADER_WRITE (prior compute-shader writes),
@@ -408,7 +409,7 @@ void VulkanBuffer::shaderWriteBarrier(VkCommandBuffer commandBuffer,
 void VulkanBuffer::indirectReadBarrier(VkCommandBuffer commandBuffer,
                                        VkDeviceSize size, VkDeviceSize offset) {
     if (parent_) {
-        parent_->indirectReadBarrier(commandBuffer, size, offset);
+        parent_->indirectReadBarrier(commandBuffer, size, offset + range_offset_);
         return;
     }
     // shader-write -> indirect-command-read. The dispatch_from_shape pre-pass

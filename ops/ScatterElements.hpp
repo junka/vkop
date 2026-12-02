@@ -179,6 +179,12 @@ class ScatterElements : public BufferFactory {
                                                        data->num_elements())) *
                     sizeof(T);
                 if (region.size > 0 && src_buf && out_buf) {
+                    // getBuffer() is the ROOT VkBuffer of a sub-range view
+                    // (a Reshape alias, an activation-plan arena slot), so
+                    // the copy has to name each window's offset in it; with
+                    // 0 it read and overwrote the start of the arena instead.
+                    region.srcOffset = src_buf->abs_offset();
+                    region.dstOffset = out_buf->abs_offset();
                     // src is in SHADER_READ/WRITE from a prior op; transition
                     // to TRANSFER_READ for the copy. out_buf was just created
                     // and readBarrier'd by as_storage_buffer; transition it to
