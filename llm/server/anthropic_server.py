@@ -55,6 +55,17 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
 
+# Qwen3.5 writes its reasoning between these two markers. The model emits the
+# opener itself (the generation prompt only ends at the assistant turn header),
+# so the reply text is exactly OPEN + reasoning + CLOSE + answer. That
+# reasoning is meant for the client's thinking area, not its text: emitted as
+# a text block it reads as the assistant talking to itself before answering.
+# Spelled from character codes because an editor/harness may eat tag-shaped
+# literals.
+_LT, _GT = chr(60), chr(62)
+THINK_OPEN = _LT + "think" + _GT
+THINK_CLOSE = _LT + "/think" + _GT
+
 # Client telemetry lines that ride inside the system prompt. Claude Code sends
 # its build identity as the FIRST system block:
 #
@@ -349,10 +360,16 @@ def _tool_result_text(block):
 
 
 def _assistant_text(message):
-    """Render an assistant turn the way the Qwen template would: the text
+    """Render an assistant turn the way the Qwen template would: the thinking
+    block (with the markers the client never saw as text), then the text
     blocks concatenated, then one <tool_call> per tool_use, newline-separated
-    exactly as the ChatML template does."""
+    exactly as the ChatML template does.
+
+    This string is the key llm_serve compares against its previous round to
+    decide whether the token ids it already holds are a prefix of the new
+    prompt -- every byte counts, so the thinking markers come back too."""
     content = message.get("content")
+    head = ""
     text = ""
     tool_calls = []
     if isinstance(content, str):
@@ -361,13 +378,21 @@ def _assistant_text(message):
         for block in content or []:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "text":
+            kind = block.get("type")
+            if kind == "text":
                 text += block.get("text", "")
-            elif block.get("type") == "tool_use":
+            elif kind == "thinking":
+                # The opener belongs to this block's signature: it is either
+                # the marker the model wrote or, for an empty reasoning span,
+                # still part of the text it produced.
+                o, c = _think_markers(block.get("signature") or "")
+                head += o + block.get("thinking", "") + c
+            elif kind == "tool_use":
                 tool_calls.append(block)
-    parts = [text] if text else []
+    body = head + text
+    parts = [body] if body else []
     for i, tc in enumerate(tool_calls):
-        if (i == 0 and text) or i > 0:
+        if (i == 0 and body) or i > 0:
             parts.append("\n")
         args = tc.get("input", {})
         if not isinstance(args, str):
@@ -565,6 +590,59 @@ def trim_to_window(msgs, max_tokens, budget, count=None):
 # --------------------------------------------------------------------------
 # Model output -> Anthropic content blocks
 # --------------------------------------------------------------------------
+def _think_signature(open_marker, close_marker):
+    """Opaque signature for a thinking block, carrying the exact markers.
+
+    Anthropic's signature is a client-opaque blob the client echoes back with
+    the block. This backend has no real one to hand out, so it stores what the
+    next request's assistant turn must be rendered back into: llm_serve splices
+    the previous round's token ids back into the prompt when the turn text is
+    byte-identical, and dropping the markers would break that on every round
+    (a full 15k-token re-prefill). The client never looks inside.
+    """
+    raw = json.dumps({"o": open_marker, "c": close_marker},
+                     separators=(",", ":"))
+    return base64.b64encode(raw.encode()).decode()
+
+
+def _think_markers(signature):
+    """(open, close) markers recorded in a thinking block, with a default for
+    clients that dropped the block or rewrote its signature."""
+    try:
+        obj = json.loads(base64.b64decode(signature.encode()).decode())
+        o, c = obj.get("o"), obj.get("c")
+        if isinstance(o, str) and isinstance(c, str):
+            return o, c
+    except Exception:
+        pass
+    return THINK_OPEN, THINK_CLOSE
+
+
+def _split_thinking(text):
+    """Pull a leading thinking block off `text`.
+
+    Returns (blocks, rest): `blocks` holds the thinking block (possibly empty
+    reasoning, as when the model opens and closes at once) and `rest` is the
+    answer. A reply that does not start with the opener is not thinking -- the
+    markers then stay in the text, because this backend cannot invent a block
+    the model did not write.
+    """
+    if text.startswith(THINK_OPEN):
+        rest = text[len(THINK_OPEN):]
+        j = rest.find(THINK_CLOSE)
+        if j < 0:
+            inner = rest
+            rest = ""
+            close = ""
+        else:
+            inner = rest[:j]
+            rest = rest[j + len(THINK_CLOSE):]
+            close = THINK_CLOSE
+        return [{"type": "thinking", "thinking": inner,
+                 "signature": _think_signature(THINK_OPEN, close)}], rest
+    return [], text
+
+
 def _tool_block(inner):
     name, args = _parse_tool_call(inner)
     return {
@@ -576,13 +654,13 @@ def _tool_block(inner):
 
 
 def parse_output(text):
-    """Split generated text into text / tool_use blocks.
+    """Split generated text into thinking / text / tool_use blocks.
 
     A call is delimited by its balanced JSON object or by the closing marker,
     whichever comes first: the model sometimes skips the marker and rambles on,
     and requiring it would turn a usable call into one unusable raw blob.
     """
-    blocks = []
+    blocks, text = _split_thinking(text)
     rest = text
     while True:
         i = rest.find(TOOL_OPEN)
@@ -741,6 +819,10 @@ class StreamWriter:
         self.holdback = max([len(TOOL_OPEN) - 1] +
                             [max(0, len(s) - 1) for s in self.stop_sequences])
         self.buf = ""
+        # "decide" until the first bytes say whether the reply opens with
+        #  thinking; then "think" until the closing marker; then "answer".
+        self.phase = "decide"
+        self.think_open = False
         self.in_tool = False
         self.after_tool = False
         self.text_buf = ""
@@ -776,6 +858,46 @@ class StreamWriter:
         })
 
     # -- content blocks ----------------------------------------------------
+    def _open_thinking(self):
+        if not self.think_open:
+            self.think_open = True
+            self.blocks.append({"type": "thinking", "thinking": "",
+                                "signature": ""})
+            self.event("content_block_start", {
+                "type": "content_block_start",
+                "index": self.index,
+                "content_block": {"type": "thinking", "thinking": ""},
+            })
+
+    def _close_thinking(self, close_marker=""):
+        if not self.think_open:
+            return
+        self.think_open = False
+        sig = _think_signature(THINK_OPEN, close_marker)
+        self.blocks[-1]["signature"] = sig
+        # Anthropic ends a thinking block with its signature; the client keeps
+        # it and hands it back, which is where _assistant_text() gets the
+        # markers it must reproduce for the next round's prompt splice.
+        self.event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": self.index,
+            "delta": {"type": "signature_delta", "signature": sig},
+        })
+        self.event("content_block_stop",
+                   {"type": "content_block_stop", "index": self.index})
+        self.index += 1
+
+    def _emit_thinking(self, chunk):
+        if not chunk or self.stopped:
+            return
+        self._open_thinking()
+        self.blocks[-1]["thinking"] += chunk
+        self.event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": self.index,
+            "delta": {"type": "thinking_delta", "thinking": chunk},
+        })
+
     def _open_text(self):
         if not self.text_open:
             self.text_open = True
@@ -844,8 +966,55 @@ class StreamWriter:
         else:
             self._pump()
 
+    def _find_stop(self):
+        """(index, sequence) of the earliest stop sequence in `buf`, or
+        (-1, None)."""
+        k, hit = -1, None
+        for s in self.stop_sequences:
+            p = self.buf.find(s)
+            if p >= 0 and (k < 0 or p < k):
+                k, hit = p, s
+        return k, hit
+
     def _pump(self):
         while not self.stopped:
+            if self.phase == "decide":
+                # The opener is the first thing the model writes, so at most
+                # one short delta is held while the buffer is still a prefix of
+                # it. A reply that never matches goes straight to the answer
+                # path and its text is emitted unchanged.
+                if (len(self.buf) < len(THINK_OPEN)
+                        and THINK_OPEN.startswith(self.buf)):
+                    return
+                if self.buf.startswith(THINK_OPEN):
+                    self.buf = self.buf[len(THINK_OPEN):]
+                    self.phase = "think"
+                    self._open_thinking()
+                    continue
+                self.phase = "answer"
+                continue
+            if self.phase == "think":
+                k, hit = self._find_stop()
+                if k >= 0:
+                    self._emit_thinking(self.buf[:k])
+                    self.buf = ""
+                    self.stopped = True
+                    self.stop_reason = "stop_sequence"
+                    self.stop_sequence = hit
+                    return
+                j = self.buf.find(THINK_CLOSE)
+                if j >= 0:
+                    self._emit_thinking(self.buf[:j])
+                    self.buf = self.buf[j + len(THINK_CLOSE):]
+                    self._close_thinking(THINK_CLOSE)
+                    self.phase = "answer"
+                    continue
+                # Hold the tail back for a closing marker split across tokens.
+                keep = len(THINK_CLOSE) - 1
+                if len(self.buf) > keep:
+                    self._emit_thinking(self.buf[:len(self.buf) - keep])
+                    self.buf = self.buf[len(self.buf) - keep:]
+                return
             if not self.in_tool:
                 i = self.buf.find(TOOL_OPEN)
                 if i < 0:
@@ -854,11 +1023,7 @@ class StreamWriter:
                     # for in the whole buffer -- cutting a fixed tail off and
                     # then looking only at the emitted part splits a sequence
                     # across the boundary, and neither half ever matches again.
-                    k, hit = -1, None
-                    for s in self.stop_sequences:
-                        p = self.buf.find(s)
-                        if p >= 0 and (k < 0 or p < k):
-                            k, hit = p, s
+                    k, hit = self._find_stop()
                     if k >= 0:
                         self._emit_text(self.buf[:k])
                         self.stopped = True
@@ -942,7 +1107,16 @@ class StreamWriter:
         if not self.stopped:
             tail = self.buf
             self.buf = ""
-            if self.in_tool:
+            if self.phase == "think":
+                # The cap (or a client STOP) cut the reasoning off before the
+                # closing marker. What was generated is still reasoning, so it
+                # stays in the thinking block; the signature records that no
+                # close marker was written.
+                self._emit_thinking(tail)
+            elif self.phase == "decide":
+                # A reply shorter than the opener itself is not thinking.
+                self._emit_safe(tail)
+            elif self.in_tool:
                 if not truncated_in_call:
                     # Generation ended inside a tool call for some other
                     # reason (client STOP, a stop token): the call is still
@@ -950,6 +1124,7 @@ class StreamWriter:
                     self._emit_tool(tail)
             elif not self.after_tool:
                 self._emit_safe(tail)
+        self._close_thinking()
         self._close_text()
         if self.stop_reason is None:
             if truncated_in_call:

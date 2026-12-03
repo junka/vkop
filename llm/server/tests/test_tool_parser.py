@@ -186,5 +186,87 @@ check("unclosed call kept when not truncated",
       kinds(bl) == ["tool_use"] and rs == "tool_use",
       "kinds=%s reason=%s" % (kinds(bl), rs))
 
+# --------------------------------------------------------------- thinking --
+# The model writes its reasoning between THINK_OPEN and THINK_CLOSE, then the
+# answer. The reasoning is a thinking block, not the assistant's spoken text;
+# and the markers must come back when the client's assistant turn is rendered
+# for the next request, or llm_serve stops recognising its own token prefix
+# and re-prefills everything.
+REASON = "The user asks for 17*23.\n17*20=340, 17*3=51, so 391.\n"
+ANSWER = "\n\n17 * 23 = **391**"
+THOUGHT = m.THINK_OPEN + REASON + m.THINK_CLOSE + ANSWER
+
+blocks = m.parse_output(THOUGHT)
+check("thinking parsed before the answer",
+      kinds(blocks) == ["thinking", "text"]
+      and blocks[0]["thinking"] == REASON
+      and blocks[1]["text"] == ANSWER,
+      json.dumps(blocks)[:200])
+
+for cl, ch in ([("one shot", [THOUGHT]), ("char by char", list(THOUGHT))]
+               + [("random %d cuts" % n, cuts(THOUGHT, n, rng))
+                  for n in (2, 5, 13)]):
+    sb, reason, over = stream(THOUGHT, ch)
+    check("stream %-14s thinking" % cl, same(sb, blocks) and over == 0,
+          "blocks=%s over=%d" % (kinds(sb), over))
+
+# The assistant turn the client echoes back must re-render to the exact bytes
+# the model produced: that string is the splice key.
+for label, text in [("thinking + answer", THOUGHT),
+                    ("no thinking", "plain answer")]:
+    bs = m.parse_output(text)
+    back = m._assistant_text({"role": "assistant", "content": bs})
+    check("splice round-trip: " + label, back == text,
+          "\n  want %r\n  got  %r" % (text, back))
+
+# A tool call after the answer still parses, with the thinking kept in front.
+CALLED = THOUGHT + "\n" + OPEN + "\n" + '{"name": "Read", "arguments": ' \
+    + json.dumps(ARGS) + "}\n" + CLOSE
+bs = m.parse_output(CALLED)
+check("thinking + tool call keeps both",
+      kinds(bs) == ["thinking", "text", "tool_use"]
+      and bs[0]["thinking"] == REASON and bs[2]["name"] == "Read",
+      json.dumps(bs)[:200])
+
+# The thinking head must be a pure prefix: whatever the text/tool rendering
+# produced before, it still does, one thinking block in front.
+plain = [b for b in bs if b["type"] != "thinking"]
+with_think = m._assistant_text({"content": bs})
+without = m._assistant_text({"content": plain})
+head = m.THINK_OPEN + REASON + m.THINK_CLOSE
+check("thinking head is a prefix of the assistant turn",
+      with_think == head + without,
+      "\n  want %r\n  got  %r" % (head + without, with_think))
+
+# A reply that never opens a thinking block is plain text, unchanged.
+bs, _, _ = stream("plain answer", list("plain answer"))
+check("no opener -> no thinking block", kinds(bs) == ["text"], kinds(bs))
+
+# Cut off inside the reasoning: what was written is still a thinking block,
+# and it says no closing marker was written.
+def finish_cut2(text, reason):
+    w = m.StreamWriter(None, "test-model", 16, [], lambda b: None)
+    w.feed(text)
+    w.finish(reason, 16)
+    return w.blocks, w.stop_reason
+
+
+bl, rs = finish_cut2(m.THINK_OPEN + "half a thought", "length")
+check("unterminated thinking kept as thinking",
+      kinds(bl) == ["thinking"] and bl[0]["thinking"] == "half a thought"
+      and rs == "max_tokens", "blocks=%s reason=%s" % (bl, rs))
+check("unterminated thinking round-trips",
+      m._assistant_text({"content": bl}) == m.THINK_OPEN + "half a thought",
+      m._assistant_text({"content": bl}))
+
+# A stop sequence fires inside the reasoning like anywhere else.
+sb, reason, over = stream(m.THINK_OPEN + "thinking STOP" + "HERE answer",
+                          [m.THINK_OPEN[:3], m.THINK_OPEN[3:] + "thinking STOP",
+                           "HERE answer"], stop=["STOPHERE"])
+check("stop sequence inside thinking",
+      reason == "stop_sequence" and over == 0
+      and kinds(sb) == ["thinking"] and sb[0]["thinking"] == "thinking ",
+      "reason=%s blocks=%s" % (reason, sb))
+
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)

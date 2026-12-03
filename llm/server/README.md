@@ -526,7 +526,16 @@ curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
   text block。现在两条规则：轮边界（`<|im_start|>`、`<|endoftext|>`、`<tool_response>`、
   Phi 的 `<|user|>`/`<|system|>`）和模板自带的停止符一样结束本轮 —— 写新轮头或自己编工具
   结果，都说明这一轮已经说完了；其余特殊 token 只有 `<tool_call>`、`</tool_call>`、`<think>`、
-  `</think>` 进正文，别的一律丢掉（`InferenceServer::emits_text`）。
+  `</think>` 进正文（HTTP 层再把推理内容包成 `thinking` block，见下），别的一律丢掉
+  （`InferenceServer::emits_text`）。
+- **思考内容**：Qwen3.5 自己写出 think 开标记（`THINK_OPEN`），回复形如
+  `开标记 + 推理 + 闭标记 + 答案`。推理部分流成 `{"type":"thinking"}` block
+  （`thinking_delta`），不再当正文 —— 否则客户端就看着助手先把心里话讲一遍再回答；
+  闭标记之后才是 `text`。thinking block 的 `signature_delta` 里藏的是这对标记本身：
+  客户端把 block 原样回传时，`_assistant_text()` 要把它拼回逐字节相同的 assistant 轮
+  文本，llm_serve 的 KV 前缀拼接（`turn_eq`）才认得出上一轮的 token 流；少一个标记就是
+  每轮全量 re-prefill。生成在闭标记前被截断时，已经写出的推理照样进 thinking block，
+  signature 记下「没有闭标记」。
 - **工具结果**：`tool_result` block 渲染成 `<tool_response>...</tool_response>`，连续几个
   合并进同一个 user 轮 —— 和 Qwen 的 chat template 一致。
 - **工具定义**：转成 Qwen 的 `# Tools` 系统前缀，schema 按 OpenAI function 形式重排
