@@ -582,6 +582,12 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # which the converter cannot know, so it ships with every Attention;
         # an archive without it keeps the row kernel.
         "buffer_attention_flash_fp16",
+        # Its wide head-dim envelope (-DATTN_HD_MAX=256): the output tile and
+        # V stage are compile-time sized, so head_dim 256 (Qwen3.5-27B) needs
+        # this build. The host picks it by D; a model converted before it
+        # shipped keeps the row kernel for that shape.
+        "buffer_attention_flash_fp16_hd256",
+        "buffer_attention_flash_bf16_hd256",
         # Its 8x8x8 coopmat build; only the MoltenVK driver builds it.
         "buffer_attention_flash_coop8",
         # Split-KV decode (attention.comp -DKV_SPLIT): routed by

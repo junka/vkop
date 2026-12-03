@@ -745,6 +745,17 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
                         --target-env=vulkan1.3 -O)
 endif()
 
+# The tiled Attention's wide head-dim envelope (-DATTN_HD_MAX=256). Qwen3.5-27B
+# has head_dim 256, and both the register output tile (o[][]) and the V stage
+# (sV) are sized at compile time, so a wider head needs its own module rather
+# than a runtime knob. The <=128 build above is left exactly as it was, so it
+# keeps its smaller register and shared-memory footprint; a 128-wide model
+# never loads this one. AttentionBuffer::flash_pipeline picks by head_dim.
+vkop_shader_variant(buffer_attention_flash_fp16_hd256
+                    buffer/attention_flash -DFP16 -DATTN_HD_MAX=256)
+vkop_shader_variant(buffer_attention_flash_bf16_hd256
+                    buffer/attention_flash -DFP16 -DBF16 -DATTN_HD_MAX=256)
+
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
 # be compared on a real device:
 #   <base>_fp16         float16_t storage (native half loads/stores)

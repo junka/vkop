@@ -214,8 +214,22 @@ uint kvq_word(int crow, int w) {
 #define BR 64       // query rows per workgroup
 #define BC 64       // KV positions per tile
 #define VROWS 32    // KV rows per P·V stage
-#define VSTRIDE 64  // words per staged V row (D <= 128)
 #define LOG2E 1.4426950408889634
+
+// Head-dim envelope. The Q·Kᵀ stage sweeps D in arbitrary 8-word steps, so
+// that half of the kernel is D-agnostic; what is NOT is the output
+// accumulator: o[][] is a compile-time register tile and sV is sized by the
+// row width, so the kernel is built per envelope. 128 is the default and
+// stays byte-for-byte what the old constant said; -DATTN_HD_MAX=256 is the
+// Qwen3.5-27B build (head_dim 256), which costs 8 KiB more shared memory and
+// twice the accumulator registers. Both are dispatched to by host D, so a
+// 128-wide model never pays for the 256 build's footprint.
+#ifndef ATTN_HD_MAX
+#define ATTN_HD_MAX 128
+#endif
+#define VSTRIDE (ATTN_HD_MAX >> 1) // words per staged V row
+// 32-word groups the output tile covers per lane: 2 at D<=128, 4 at D<=256.
+#define NC2 (ATTN_HD_MAX >> 6)
 
 // Shared tiles, typed by the width they are READ at (GLSL cannot alias a
 // uint array as uvec2/uvec4); single words are written by component.
@@ -223,7 +237,7 @@ uint kvq_word(int crow, int w) {
 //   sKt [8 d-pairs][68 cols]  K stage stored transposed, so a lane's two
 //       adjacent columns are one uvec2 read; the 68-word pitch makes the
 //       transposing store (8 d-pairs x 4 rows per SIMD) hit 32 distinct banks
-//   sV  [32 rows][64 words]   uvec2 reads, words 2tx + {0,1} (+32)
+//   sV  [32 rows][VSTRIDE]    uvec2 reads, words 2tx + {0,1} (+32 per group)
 //   sP  [64 rows][32 words]   P as fp16 pairs, uvec2 reads (4 columns)
 #define KT_PITCH 68
 shared uvec4 sQ[BR * 2];
@@ -325,11 +339,14 @@ void main() {
 
     float m[4];
     float l[4];
-    vec2 o[4][4];
+    // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1): c indexes the
+    // 32-word group (c >> 1) and the half of a uvec2 pair (c & 1), so the
+    // tile is 2 vec2 per group and NC2 groups wide.
+    vec2 o[4][2 * NC2];
     [[unroll]] for (int r = 0; r < 4; ++r) {
         m[r] = FLASH_M_INIT;
         l[r] = 0.0;
-        [[unroll]] for (int c = 0; c < 4; ++c) {
+        [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
             o[r][c] = vec2(0.0);
         }
     }
@@ -522,7 +539,7 @@ void main() {
             vec2 q01 = decP(w01);
             vec2 q23 = decP(w23);
             l[r] = l[r] * alpha + ((q01.x + q01.y) + (q23.x + q23.y));
-            [[unroll]] for (int c = 0; c < 4; ++c) {
+            [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
                 o[r][c] *= alpha;
             }
             // Row word tx holds columns (2tx, 2tx+1), word 16+tx (32+2tx, ..).
@@ -547,7 +564,7 @@ void main() {
                     vw = vcache ? (c_v_row + kv_slot(j))
                                 : ((v_base + (j - kv_past) * v_step) >> 1);
                 }
-                [[unroll]] for (int c2 = 0; c2 < 2; ++c2) {
+                [[unroll]] for (int c2 = 0; c2 < NC2; ++c2) {
                     int w = 2 * tx + 32 * c2;
                     uvec2 word = uvec2(0u);
                     if (vw >= 0 && w < HW) {
@@ -573,7 +590,7 @@ void main() {
                     vec2 p2 = decP(pq2[jh]);
                     vec2 p3 = decP(pq3[jh]);
                     int jj = j4 + 2 * jh;
-                    [[unroll]] for (int c2 = 0; c2 < 2; ++c2) {
+                    [[unroll]] for (int c2 = 0; c2 < NC2; ++c2) {
                         int w = 2 * tx + 32 * c2;
                         uvec2 va = sV[(jj * VSTRIDE + w) >> 1];
                         uvec2 vb = sV[((jj + 1) * VSTRIDE + w) >> 1];
@@ -612,7 +629,7 @@ void main() {
         if (s < S) {
             int yw = (q_base0 + (ty * 4 + r) * q_rstep) >> 1;
             // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1).
-            [[unroll]] for (int c = 0; c < 4; ++c) {
+            [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
                 int w = 2 * tx + (c & 1) + 32 * (c >> 1);
                 if (w < HW) {
                     uOutput.data[yw + w] = enc2(o[r][c] * inv);

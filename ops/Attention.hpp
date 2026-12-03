@@ -1122,8 +1122,10 @@ class AttentionBuffer : public BufferFactory {
     // shape and the op's attributes once the pipeline question is settled, so
     // execute() and refresh_dynamic_params() always agree on the grid.
     //   - fp16 storage only (the module is the packed-half2 build);
-    //   - head_dim % 16 == 0 and <= 128 (16-element Q·Kᵀ stages, at most four
-    //     packed output words per lane);
+    //   - head_dim % 16 == 0 and <= 256, built per envelope: the <= 128 module
+    //     covers the 16-element Q·Kᵀ stages and a four-word output tile, and
+    //     head_dim > 128 takes the -DATTN_HD_MAX=256 module (Qwen3.5-27B's
+    //     256) whose output tile and V stage are twice as wide;
     //   - any cache form (fp16, fp8, NVFP4; ring and in-place included) on
     //     the SIMT module; a quantized cache additionally needs that module
     //     to carry the decode (kvq_word: converted with this source) and is
@@ -1142,7 +1144,7 @@ class AttentionBuffer : public BufferFactory {
     bool flash_route(int batch, int heads, int seq, int head_dim, bool fp16,
                      bool cache_quant) {
         if (!flash_enabled_ || !fp16 || seq < flash_min_rows() ||
-            head_dim <= 0 || head_dim > 128 || (head_dim % 16) != 0 ||
+            head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0 ||
             static_cast<int64_t>(batch) * heads * flash_row_tiles(seq) <
                 flash_min_wgs_) {
             return false;
@@ -1154,7 +1156,7 @@ class AttentionBuffer : public BufferFactory {
             }();
             if (!kvq_on) return false;
         }
-        if (flash_pipeline() == nullptr) return false;
+        if (flash_pipeline(head_dim) == nullptr) return false;
         return !cache_quant ||
                (flash_kvq_ && !flash_is_coop8_ && !flash_is_bf16_coop_);
     }
@@ -1184,9 +1186,30 @@ class AttentionBuffer : public BufferFactory {
     // keeps whatever kernel it had (the SIMT flash / row kernel), because the
     // new module does not implement copy_cache.
 
-    VulkanPipeline *flash_pipeline() {
-        if (flash_pipe_) return flash_pipe_.get();
+    // The SIMT tiled kernel is built per head-dim envelope (see ATTN_HD_MAX in
+    // attention_flash.comp): the output accumulator is a compile-time register
+    // tile and sV is sized by the row width, so the <=128 build stays as lean
+    // as it was and a 256-wide model (Qwen3.5-27B) takes its own. The coop8 /
+    // bf16-coop builds below have a single fixed envelope and serve only
+    // head_dim <= 128, so a wider head_dim skips straight to the SIMT pair.
+    // One op instance normally has one head_dim for the life of the graph, but
+    // the cache is keyed on the envelope anyway: if a second shape ever asked
+    // for the other build, reusing this module would read past its V stage and
+    // output tile. flash_pipe_wide_ says which envelope flash_pipe_ is.
+    static const char *flash_simt_key(bool bf16_act, int head_dim) {
+        if (head_dim > 128) return bf16_act ? "buffer_attention_flash_bf16_hd256"
+                                            : "buffer_attention_flash_fp16_hd256";
+        return bf16_act ? "buffer_attention_flash_bf16"
+                        : "buffer_attention_flash_fp16";
+    }
+
+    VulkanPipeline *flash_pipeline(int head_dim = 128) {
+        const bool wide = head_dim > 128;
+        if (flash_pipe_)
+            return flash_pipe_wide_ == wide ? flash_pipe_.get() : nullptr;
         if (flash_unavailable_ || m_dev_ == nullptr) return nullptr;
+        // A wide head_dim cannot use the coop8 / bf16-coop builds (they assume
+        // the <=128 envelope), so it goes directly to the SIMT pair below.
         const bool use_uab = update_after_bind_ &&
                              m_dev_->is_support_descriptor_update_after_bind();
         // NVIDIA's native BF16 cooperative-matrix flash attention. Gated on the
@@ -1196,7 +1219,7 @@ class AttentionBuffer : public BufferFactory {
         // a bf16 activation (fp16_ == 2) and the archive's key. A missing key
         // or a refused pipeline falls through to the Apple coop8 build and then
         // the SIMT tiled kernel, so a non-supporting device is unaffected.
-        if (flash_bf16_coop_ && fp16_ == 2 && !has_cache_ &&
+        if (!wide && flash_bf16_coop_ && fp16_ == 2 && !has_cache_ &&
             bf16_coop_device_ok()) {
             std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
             try {
@@ -1231,7 +1254,7 @@ class AttentionBuffer : public BufferFactory {
         // per Q block / K,V tile (undone on the fp32 scores and on O), so
         // bf16 values past 65504 stay exact to fp16 precision. A model
         // converted before that key existed keeps the SIMT -DBF16 kernel.
-        if (flash_coop8_ &&
+        if (!wide && flash_coop8_ &&
             core::device_supports_apple_coop8(m_dev_->device_traits())) {
             std::pair<const uint32_t *, uint32_t> c8{nullptr, 0};
             try {
@@ -1261,9 +1284,12 @@ class AttentionBuffer : public BufferFactory {
         }
         std::pair<const uint32_t *, uint32_t> spv;
         try {
-            spv = resolve_spv(fp16_ == 2 ? "buffer_attention_flash_bf16"
-                                         : "buffer_attention_flash_fp16");
+            spv = resolve_spv(flash_simt_key(fp16_ == 2, head_dim));
         } catch (const std::exception &e) {
+            // The key for this head_dim envelope is missing from the archive
+            // (a model converted before that build shipped). head_dim is fixed
+            // for the life of the op, so this really is the row kernel for
+            // this shape; latch it off rather than retry per round.
             flash_unavailable_ = true;
             std::fprintf(stderr,
                          "[vkop] %s\n[vkop] Attention keeps the row kernel for "
@@ -1278,6 +1304,7 @@ class AttentionBuffer : public BufferFactory {
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                 spv.first, static_cast<int>(spv.second), use_uab, 0,
                 pipeline_cache_);
+            flash_pipe_wide_ = wide;
         } catch (const std::exception &e) {
             flash_unavailable_ = true;
             flash_pipe_.reset();
@@ -1798,6 +1825,10 @@ class AttentionBuffer : public BufferFactory {
     // The resolved SIMT flash module decodes fp8 / NVFP4 cache rows
     // (attention_flash.comp kvq_word); an older archive's module does not.
     bool flash_kvq_ = false;
+    // Which head-dim envelope flash_pipe_ is the module for: false = the
+    // <=128 build, true = the -DATTN_HD_MAX=256 one. Guards against serving a
+    // later wide shape with the narrow module (see flash_pipeline).
+    bool flash_pipe_wide_ = false;
     // Whether a SPIR-V module carries `name` (an OpName / OpMemberName
     // string). The archive's modules keep their debug names.
     static bool spv_names(std::pair<const uint32_t *, uint32_t> spv,

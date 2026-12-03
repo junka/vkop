@@ -3133,6 +3133,20 @@ TEST(BufferRankTest, AttentionQuantCacheFlash) {
                                          0.004f, true, "flash"));
 }
 
+// head_dim 256, the wide envelope (-DATTN_HD_MAX=256): the output tile and V
+// stage are compile-time sized, so a 256-wide head takes a different module
+// than the <=128 cases above. Qwen3.5-27B is this shape (D=256, GQA 4 kv
+// heads, NVFP4 cache), and the failure mode if the envelope is wrong is not a
+// crash but a silently truncated D: the 128 build's c2 loop stops after word
+// 63 and the second half of every output row stays zero. So this is compared
+// against the CPU-quantized reference exactly like the narrow cases.
+TEST(BufferRankTest, AttentionFlashHeadDim256) {
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 256, 300, 128, 4, true, false,
+                                         0.1f, false, "flash"));
+    EXPECT_TRUE(brt_attention_nvfp4_case(8, 256, 200, 100, 1, true, true, 0.1f,
+                                         false, "flash"));
+}
+
 // The fp8 cache form on the row / split-KV kernels (decode rounds).
 TEST(BufferRankTest, AttentionFp8Cache) {
     EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, false, 0.004f,
