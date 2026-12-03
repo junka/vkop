@@ -1722,10 +1722,9 @@ class Emitter {
     // Address of element (row, col): flat = row*stride + col, widened to i64
     // (PPU GEP indices are i64).
     std::string coop_elem_index(const std::string &brow, const std::string &bcol,
-                                uint32_t stride) {
+                                const std::string &stride) {
         const std::string rs = tmp();
-        body_ += "  " + rs + " = mul i32 " + brow + ", " +
-                 std::to_string(stride) + "\n";
+        body_ += "  " + rs + " = mul i32 " + brow + ", " + stride + "\n";
         const std::string e = tmp();
         body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
         const std::string e64 = tmp();
@@ -1820,6 +1819,71 @@ class Emitter {
     // Number of per-lane register slots for a fragment (rows*cols/32).
     static int coop_slots(int rows, int cols) { return rows * cols / 32; }
 
+    // One-instruction 16x16x16 b16 fragment gather (`tsm.ld.ncom[.mt1616]`).
+    //
+    // The hardware instruction takes ONE per-lane shared address and gathers
+    // the 16x16 tile: lanes 0-7 give the row bases of block R0, 8-15 R1,
+    // 16-23 R2, 24-31 R3, with the 4x4 grid of 8x8 blocks in row-major order.
+    // `ncom` returns the A-fragment layout, `.trans` the B-fragment layout --
+    // both checked lane-for-lane against the wmma loader. Returns the
+    // <4 x i32> fragment, or "" when the shape/type/stride is not eligible and
+    // the caller must fall back to the scalar gather.
+    //
+    // Eligible: fp16 16x16x16, workgroup or storage-buffer source, any pitch
+    // that is a constant (verified on 16 and 32; the instruction itself takes
+    // only the base address, so a non-constant stride cannot be expressed).
+    std::string emit_coop_load_gather(const CoopType &c, const PtrRef &p,
+                                      uint32_t stride) {
+        if (p.elem != "half") return "";
+        if (c.rows != 16 || c.cols != 16) return "";
+        if (p.as != "3" && p.as != "1") return "";
+        const std::string lane = coop_lane();
+        const std::string blk = tmp(), row = tmp(), hr = tmp(), brow = tmp();
+        body_ += "  " + blk + " = lshr i32 " + lane + ", 3\n";   // block 0..3
+        body_ += "  " + row + " = and i32 " + lane + ", 7\n";    // row in block
+        // block row (blk>>1)*8, block col (blk&1)*8
+        body_ += "  " + hr + " = lshr i32 " + blk + ", 1\n";
+        body_ += "  " + brow + " = shl i32 " + hr + ", 3\n";     // 0,0,8,8
+        const std::string orow = tmp();
+        body_ += "  " + orow + " = or i32 " + brow + ", " + row + "\n";
+        const std::string bcol = tmp(), bc1 = tmp();
+        body_ += "  " + bc1 + " = and i32 " + blk + ", 1\n";     // 0,1,0,1
+        body_ += "  " + bcol + " = shl i32 " + bc1 + ", 3\n";    // 0,8,0,8
+        const std::string rs = tmp();
+        body_ += "  " + rs + " = mul i32 " + orow + ", " +
+                 std::to_string(stride) + "\n";
+        const std::string e = tmp();
+        body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
+        const std::string e64 = tmp();
+        body_ += "  " + e64 + " = sext i32 " + e + " to i64\n";
+        const std::string ept = tmp();
+        body_ += "  " + ept + " = getelementptr " + p.elem + ", " + p.render() +
+                 ", i64 " + e64 + "\n";
+        const std::string vp = tmp();
+        body_ += "  " + vp + " = bitcast half addrspace(" + p.as + ")* " + ept +
+                 " to <4 x i32> addrspace(" + p.as + ")*\n";
+        const std::string r = tmp();
+        // A -> ncom, B -> trans. (Accumulator loads are rejected earlier.)
+        const std::string op = (c.use == 0) ? ".ncom." : ".ncom.trans.";
+        body_ += "  " + r + " = call <4 x i32> @llvm.ppu.load" + op +
+                 "v4i32.p" + p.as + "v4i32(<4 x i32> addrspace(" + p.as +
+                 ")* " + vp + ")\n";
+        return r;
+    }
+
+    // Row pitch of a coop load/store. The SPIR-V stride operand is usually an
+    // OpLoad of a value the shader computed (glslc emits `OpLoad %N` even for
+    // `int N = 1024;`), so it is NOT always an m_.consts entry. cval() silently
+    // returns 0 for those and the scalar gather then packs every row onto row
+    // 0; return the value's own IR operand in that case so the multiply uses
+    // the real runtime pitch.
+    std::string coop_stride(uint32_t id) {
+        auto c = m_.consts.find(id);
+        if (c != m_.consts.end())
+            return std::to_string(static_cast<uint32_t>(c->second.ival));
+        return bare_value(id);
+    }
+
     void emit_coop_load(const Inst &ins) {
         CoopType c = coop_of(ins.type_id);
         if (c.use == 2)
@@ -1832,8 +1896,20 @@ class Emitter {
             throw Unsupported{"cooperative matrix memory layout " +
                               std::to_string(cval(layout_id)) +
                               " (only RowMajor = 0)"};
-        const uint32_t stride = cval(stride_id);
+        const bool stride_const = m_.consts.count(stride_id) != 0;
+        const uint32_t stride = stride_const ? cval(stride_id) : 0;
+        const std::string stride_s = coop_stride(stride_id);
         PtrRef p = coop_ptr(ptr_id);
+        // Escape hatch for A/B benchmarks: force the pre-AIU scalar gather.
+        // The gather folds the pitch into its per-lane base address, so it
+        // needs the pitch known at emission time.
+        static const bool no_ncom = std::getenv("VK_PPU_NO_NCOM") != nullptr;
+        if (!no_ncom && stride_const)
+            if (std::string g = emit_coop_load_gather(c, p, stride); !g.empty()) {
+                val_[ins.result_id] = g;
+                vtype_[ins.result_id] = ins.type_id;
+                return;
+            }
         const std::string &el = p.elem;
         const bool isA = (c.use == 0);
         const int slots = coop_slots(c.rows, c.cols);
@@ -1905,7 +1981,7 @@ class Emitter {
             for (int j = 0; j < slots; j++) {
                 std::string brow, bcol;
                 slot_ab(j, brow, bcol);
-                const std::string e = coop_elem_index(brow, bcol, stride);
+                const std::string e = coop_elem_index(brow, bcol, stride_s);
                 const std::string ep = tmp();
                 body_ += "  " + ep + " = getelementptr float, " + p.render() +
                          ", i64 " + e + "\n";
@@ -1931,7 +2007,7 @@ class Emitter {
             for (int j = 0; j < slots; j++) {
                 std::string brow, bcol;
                 slot_ab(j, brow, bcol);
-                const std::string e = coop_elem_index(brow, bcol, stride);
+                const std::string e = coop_elem_index(brow, bcol, stride_s);
                 const std::string ep = tmp();
                 body_ += "  " + ep + " = getelementptr i8, " + p.render() +
                          ", i64 " + e + "\n";
@@ -1971,7 +2047,7 @@ class Emitter {
         for (int j = 0; j < slots; j++) {
             std::string brow, bcol;
             slot_ab(j, brow, bcol);
-            const std::string e = coop_elem_index(brow, bcol, stride);
+            const std::string e = coop_elem_index(brow, bcol, stride_s);
             sv[j] = coop_load_half(p, e);
         }
         for (int w = 0; w < nW; w++) {
@@ -1995,7 +2071,7 @@ class Emitter {
             throw Unsupported{"cooperative matrix memory layout " +
                               std::to_string(cval(layout_id)) +
                               " (only RowMajor = 0)"};
-        const uint32_t stride = cval(stride_id);
+        const std::string stride_s = coop_stride(stride_id);
         CoopType c = coop_of(type_of_value_id(obj));
         if (c.use != 2)
             throw Unsupported{"OpCooperativeMatrixStoreKHR of a non-accumulator"};
@@ -2026,8 +2102,8 @@ class Emitter {
                 body_ += "  " + bcol + " = add i32 " + t2 + ", " +
                          std::to_string(kOff[j % 4]) + "\n";
                 const std::string rs = tmp();
-                body_ += "  " + rs + " = mul i32 " + brow + ", " +
-                         std::to_string(stride) + "\n";
+                body_ += "  " + rs + " = mul i32 " + brow + ", " + stride_s +
+                         "\n";
                 const std::string e = tmp();
                 body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
                 const std::string e64 = tmp();
@@ -2068,8 +2144,8 @@ class Emitter {
                          std::to_string(j % 2) + "\n";
             }
             const std::string rs = tmp();
-            body_ += "  " + rs + " = mul i32 " + brow + ", " +
-                     std::to_string(stride) + "\n";
+            body_ += "  " + rs + " = mul i32 " + brow + ", " + stride_s +
+                     "\n";
             const std::string e = tmp();
             body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
             const std::string e64 = tmp();
@@ -3307,7 +3383,19 @@ const char *kDeclares =
     "declare <8 x i32> @llvm.ppu.mma.i32.i8.i8.m16n16k32(<4 x i32>, <4 x i32>, <8 x i32>) convergent nounwind\n"
 
     "declare <8 x float> @llvm.ppu.mma.f32.f16.m16n16k8(<2 x i32>, <2 x i32>, <8 x float>, i32) convergent nounwind\n"
-    "declare <4 x i32> @llvm.ppu.mma.f16.f16.m16n16k16(<4 x i32>, <4 x i32>, <4 x i32>, i32) convergent nounwind\n\n";
+    "declare <4 x i32> @llvm.ppu.mma.f16.f16.m16n16k16(<4 x i32>, <4 x i32>, <4 x i32>, i32) convergent nounwind\n"
+    // One-instruction 16x16x16b16 fragment gather from shared memory. This is
+    // the PPU's ldmatrix: `ncom` (no-transpose) lands the exact A-fragment
+    // register layout, `.trans` lands the exact B-fragment layout, both
+    // verified against the wmma loader lane-for-lane on device. Lowering a
+    // coopMatLoad to these replaces 8 scalar half loads + 4 packs with one
+    // `tsm.ld.ncom[.mt1616].b32x4`. The pointer is the per-lane 8x8 block
+    // address (see emit_coop_load_gather); the intrinsic reads a 16x16 tile
+    // whose rows are `stride` elements apart (pitch 16 and 32 both verified).
+    "declare <4 x i32> @llvm.ppu.load.ncom.v4i32.p3v4i32(<4 x i32> addrspace(3)*) convergent nounwind\n"
+    "declare <4 x i32> @llvm.ppu.load.ncom.trans.v4i32.p3v4i32(<4 x i32> addrspace(3)*) convergent nounwind\n"
+    "declare <4 x i32> @llvm.ppu.load.ncom.v4i32.p1v4i32(<4 x i32> addrspace(1)*) convergent nounwind\n"
+    "declare <4 x i32> @llvm.ppu.load.ncom.trans.v4i32.p1v4i32(<4 x i32> addrspace(1)*) convergent nounwind\n\n";
 
 }  // namespace
 

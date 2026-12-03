@@ -106,3 +106,65 @@ Each A/B i32 word packs 4 int8 bytes. With r0=l/4, t=l%4, r8=r0+8:
 - The older 16x16x16 fp16 shape is the ONLY one the vkop ICD emitter currently
   lowers (see ppu-icd-coopmat-khr-lowering); the rest need their own fragment
   lane maps and lowering branches.
+
+## Shared->fragment gather: the `ncom` path (tsm.ld.ncom, verified 2026-12-03)
+
+The scalar gather above loads every half one at a time (`OpLoad half` x 8 per
+fragment) and packs them with insertelement/bitcast. PPU has a single
+instruction that does the whole 16x16x16b16 gather, and plain `llc -march=ppu`
+selects it with **no `opt -ppu-link-bitcode` step**:
+
+    llvm.ppu.load.ncom.v4i32.p{1,3}v4i32(<4 x i32> addrspace(N)*)        -> tsm.ld.ncom.b32x4
+    llvm.ppu.load.ncom.trans.v4i32.p{1,3}v4i32(<4 x i32> addrspace(N)*)  -> tsm.ld.ncom.mt1616.b32x4
+
+(`addrspace 3` = Workgroup/shared, `addrspace 1` = StorageBuffer/global; the
+global form lowers to `vmem.ld.ncom.b32x4`.)
+
+**Per-lane address.** One address per lane, PTX-ldmatrix style: lane = 8*blk+r
+selects row `(blk>>1)*8 + r` and column `(blk&1)*8` of the 16x16 tile, blk in
+0..3. The pitch (row stride) is implicit in the tile the instruction reads; it
+takes only the base address. Verified for pitch 16 and 32.
+
+**Layout.** `ncom` (no transpose) lands exactly the A-fragment register map and
+`.trans`/mt1616 lands exactly the B-fragment map, checked lane-for-lane against
+the wmma `load_matrix_sync` output on device (32/32 lanes byte-identical for
+both). One difference from the scalar map: the 16x16 tile is indexed with the
+same PTX block addressing above, so a *non-constant* pitch cannot be expressed
+and the emitter keeps the scalar gather for that case.
+
+**Eligibility in the emitter** (`emit_coop_load_gather`): elem == half, the
+fragment is 16x16, an A or B use, and the stride operand resolves to a constant
+atom. Everything else (other shapes, int8/fp32 inputs, runtime stride) falls
+through to the scalar gather unchanged.
+
+**Effect** (gong device 3, idle, bench_route m=64, fp16, rounds 20, three
+interleaved runs; err unchanged at 2.9e-04 / 3.3e-04):
+
+| shape | scalar gather | ncom gather | gain |
+|---|---|---|---|
+| k/v    | 346.9 us | 317.2 us | -8.5% |
+| q/o    | 410.7 us | 361.6 us | -12.0% |
+| down   | 1106.4 us| 982.4 us | -11.2% |
+| gate_up| 1268.4 us| 1142.5 us| -9.9% |
+| lm_head| 9397.3 us| 7841.8 us| -16.6% |
+
+fp16 fragment loads drop from 8x `tsm.ld.b16` + 8x `tsm.ld.b32` + 4x `bfi` to
+3x `tsm.ld.ncom`; `s.wait` falls from 13 to 9. That instruction reduction buys
+8-17%, not 10x -- consistent with the earlier finding that instruction count is
+not the GEMM bottleneck (see ppu-gemm-utilization-and-staging). `VK_PPU_NO_NCOM`
+forces the scalar path for A/B.
+
+The store direction has no hardware equivalent: nvcc's own `store_matrix_sync`
+compiles to 8 scalar `vmem.st.b32`, so the emitter's per-slot store stays.
+
+## Store stride must be a resolved constant (bug fixed 2026-12-03)
+
+`OpCooperativeMatrixLoad/StoreKHR`'s stride operand is usually an `OpLoad` of a
+shader-computed value -- glslc emits `OpLoad %N` even for `int N = 1024;`. The
+emitter used `cval()`, which returns 0 for anything not in its constant table,
+so every coop store with a runtime pitch packed all rows onto row 0 and every
+coop load with a runtime pitch read row 0's data 16 times. Silent: the many
+16x16 (stride 16) shaders and the cooperative-matrix unit tests all happened to
+use a literal stride and were correct. The fix reads the operand's own IR value
+(`coop_stride`) so the multiply uses the real runtime pitch; the ncom gather
+still requires a constant pitch and falls back otherwise.
