@@ -1538,6 +1538,30 @@ class MatMulBuffer : public BufferFactory {
                     retry = true;
                 }
                 break;
+            case core::MatmulRoute::kKsplitW4Wide512:
+                // The 4-bit kernel in the -DKSPLIT512 build. It is the SAME
+                // archive entry the int8 WIDE 512 route resolves
+                // (buffer_matmul_ksplit512_w8_wide_fp16), because that
+                // module's main() branches on uPC.w4 -- so one pipeline here
+                // serves both weight kinds. A missing key or refusal withdraws
+                // w8_wide512 and re-runs the table, landing on the 256-lane
+                // W4 WIDE route rather than on a grid it cannot serve.
+                sel_wide = w8_wide_pipeline();
+                if (sel_wide == nullptr) {
+                    sel_av.w4_wide = false;
+                    sel_av.w8_wide = false;
+                    retry = true;
+                    break;
+                }
+                if (VulkanPipeline *p512 = secondary_pipeline(
+                        1, "buffer_matmul_ksplit512_w8_wide_fp16",
+                        w8_wide512_pipeline_, w8_wide512_ds_)) {
+                    sel_wide = p512;
+                } else {
+                    sel_av.w8_wide512 = false;
+                    retry = true;
+                }
+                break;
             case core::MatmulRoute::kKsplitW8Wide512:
                 sel_wide = w8_wide_pipeline();
                 if (sel_wide == nullptr) {
@@ -1708,6 +1732,7 @@ class MatMulBuffer : public BufferFactory {
             plan.route == core::MatmulRoute::kKsplit512 ||
             plan.route == core::MatmulRoute::kKsplitWide ||
             plan.route == core::MatmulRoute::kKsplitW4Wide ||
+            plan.route == core::MatmulRoute::kKsplitW4Wide512 ||
             plan.route == core::MatmulRoute::kKsplitWide512 ||
             plan.route == core::MatmulRoute::kKsplitW8Wide ||
             plan.route == core::MatmulRoute::kKsplitW8Wide512;
@@ -2016,6 +2041,7 @@ class MatMulBuffer : public BufferFactory {
             const bool gemv = plan.route == core::MatmulRoute::kKsplitWide ||
                               plan.route == core::MatmulRoute::kKsplitWide512 ||
                               plan.route == core::MatmulRoute::kKsplitW4Wide ||
+                              plan.route == core::MatmulRoute::kKsplitW4Wide512 ||
                               plan.route == core::MatmulRoute::kKsplitW8Wide ||
                               plan.route ==
                                   core::MatmulRoute::kKsplitW8Wide512;
@@ -3115,6 +3141,16 @@ class MatMulBuffer : public BufferFactory {
                 // three quarters of the output columns unwritten.
                 set_route(plan.tag, batch, m, n, k, rep);
                 dispatch_on(sel_wide, w8_wide_ds_[m_id_], UP_DIV(n / 8, q),
+                            batch * m);
+                return;
+            }
+            case core::MatmulRoute::kKsplitW4Wide512: {
+                // Same kernel and grid as the 256-lane 4-bit WIDE route; only
+                // the module (and therefore the descriptor set) is the 512-lane
+                // build, whose KS_LANES doubles what q and n_slice can be. No
+                // BDA arm for the same reason as above.
+                set_route(plan.tag, batch, m, n, k, rep);
+                dispatch_on(sel_wide, w8_wide512_ds_[m_id_], UP_DIV(n / 8, q),
                             batch * m);
                 return;
             }

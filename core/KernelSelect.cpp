@@ -443,7 +443,13 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
                     : prof.wide_threshold_w4 > 0 ? prof.wide_threshold_w4
                                                  : c.wide_thr_fp16;
     c.ksplit_floor = kn.ksplit_floor > 0 ? kn.ksplit_floor : prof.ksplit_floor;
-    c.ks512 = !c.weight_4bit && !kn.ksplit512_disabled &&
+    // ks512 covers 4-bit as well: the -DW8_WIDE module's main() already
+    // branches to matmul16_w4_ksplit_wide, and the -DKSPLIT512 build of it
+    // carries the same branch, so the 512-lane int4 kernel is the same archive
+    // entry the int8 WIDE route resolves. Only the fp16 WIDE *predicate*
+    // (fp16_wide_ok) excludes 4-bit -- that one must keep excluding it, since
+    // its kernel reads B with unpackHalf2x16.
+    c.ks512 = !kn.ksplit512_disabled &&
               (kn.ksplit512_enabled || (prof.ksplit512_byte && c.weight_byte));
     return c;
 }
@@ -803,6 +809,20 @@ bool ksplit_w4_wide_applies(const Ctx &c) {
            (c.wide_forced || c.s->n >= c.wide_thr_w4);
 }
 
+// The 512-lane 4-bit WIDE GEMV. Same module as the 256-lane one
+// (-DW8_WIDE's main() branches on uPC.w4), just built with -DKSPLIT512, which
+// doubles KS_LANES and therefore everything q and n_slice can be.
+//
+// The lever is the q * n_slice == KS_LANES identity: at 256 lanes a wide-N
+// projection can have a deep per-lane K walk (large q) or many blocks (many
+// n_slice), never both. Measured on b3 with the 256-lane build, N=34816
+// K=5120: q=128 / 34 blocks is the balance point found by the 32-block floor,
+// q=64 / 68 blocks is 13% slower and q=256 / 9 blocks is 50% slower. 512 lanes
+// lifts that constraint rather than moving along it.
+bool ksplit_w4_wide512_applies(const Ctx &c) {
+    return ksplit_w4_wide_applies(c) && c.ks512 && c.av->ksplit512;
+}
+
 bool ksplit_512_applies(const Ctx &c) {
     return c.ksplit_ok && c.ks512 && c.av->ksplit512;
 }
@@ -994,6 +1014,8 @@ const MatmulRule kMatmulRules[] = {
     // module and both use an 8-column launch, so the 4-bit predicate has to be
     // reached first. fp16_wide_ok excludes weight_4bit, which keeps the two
     // from overlapping either way.
+    {MatmulRoute::kKsplitW4Wide512, "ksplit_w4wide512",
+     ksplit_w4_wide512_applies, q_fp16_wide},
     {MatmulRoute::kKsplitW4Wide, "ksplit_w4wide", ksplit_w4_wide_applies,
      q_fp16_wide},
     {MatmulRoute::kKsplitWide512, "ksplit_wide512", ksplit_wide512_applies,
@@ -1332,6 +1354,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "ksplit_wide";
     case MatmulRoute::kKsplitW4Wide:
         return "ksplit_w4wide";
+    case MatmulRoute::kKsplitW4Wide512:
+        return "ksplit_w4wide512";
     case MatmulRoute::kKsplitWide512:
         return "ksplit_wide512";
     case MatmulRoute::kKsplitW8Wide:

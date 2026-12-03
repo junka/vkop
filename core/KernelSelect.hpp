@@ -225,6 +225,10 @@ enum class MatmulRoute {
     // silently ran the 4-column matmul16_w4_ksplit with a quarter of the
     // needed grid.
     kKsplitW4Wide,
+    // The same 4-bit kernel in the -DKSPLIT512 build: KS_LANES 256 -> 512, so
+    // q * n_slice has twice the headroom and a wide-N projection can keep a
+    // deep per-lane K walk AND a wide launch at the same time.
+    kKsplitW4Wide512,
     kKsplitW8Wide,
     kKsplitW8Wide512,
     // int8 x int8 split-K GEMV whose inner loop is the packed 4x8 integer dot
