@@ -1004,7 +1004,7 @@ class Metrics:
         self._total = 0
 
     def record(self, msg_id, stream, t0, t_first, input_tokens, out_tokens,
-               stop_reason, trimmed, error=None, t_end=None):
+               stop_reason, trimmed, error=None, t_end=None, t_last=None):
         """t_end is for tests: production passes None and the clock is read
         here, so callers cannot accidentally measure the wrong span."""
         t_end = time.time() if t_end is None else t_end
@@ -1015,9 +1015,13 @@ class Metrics:
         n_dec = max(0, n_out - 1)
         dec_s = 0.0
         if ttft is not None and n_dec > 0:
-            # Decode span is wall minus the prefill+first-token part. It can
-            # round to <= 0 on a timer-granularity edge, hence the clamp.
-            dec_s = max(0.0, wall - ttft)
+            # Decode span runs from the first delta to the LAST one, not to
+            # `wall`: the tail after the last token (finish event, socket
+            # teardown, a client that hung up) is not decode, and including it
+            # made a multi-minute reply report 0.0 ms/tok whenever that tail
+            # happened to be short. See _log_req for the same change.
+            end = t_last if t_last is not None else t_end
+            dec_s = max(0.0, end - t_first)
         row = {
             "id": msg_id,
             "at": t_end,
@@ -1393,7 +1397,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"input_tokens": n})
 
     def _log_req(self, msg_id, stream, t0, t_first, input_tokens, out_tokens,
-                 stop_reason, trimmed, error=None):
+                 stop_reason, trimmed, error=None, t_last=None):
         """One line per request: the numbers a client actually feels.
 
         The backend's own log answers a different question and cannot answer
@@ -1401,6 +1405,14 @@ class Handler(BaseHTTPRequestHandler):
         multi-chunk prompt is under-reported there (see llm_serve.cpp), and it
         never sees the HTTP round trip or the token counts together. Wall time
         and time-to-first-token only exist at this layer.
+
+        `tpot` is the DECODE span divided by the tokens after the first, and
+        the span is measured between the first and the LAST delta rather than
+        as `wall - ttft`. The latter folds the response's tail (finish event,
+        socket teardown, a client that hung up) into the same bucket, and on a
+        round where that tail is short it reads as 0.0 ms/tok for a reply that
+        took minutes -- which is worse than no number, because it looks like a
+        decode that cost nothing.
         """
         wall = time.time() - t0
         ttft = (t_first - t0) if t_first is not None else 0.0
@@ -1410,7 +1422,12 @@ class Handler(BaseHTTPRequestHandler):
         # no decode span to average and the field is left out.
         dec = ""
         n_dec = n_out - 1
-        if n_dec > 0:
+        if n_dec > 0 and t_first is not None and t_last is not None:
+            span = max(0.0, t_last - t_first)
+            dec = f" tpot={1000.0 * span / n_dec:.1f}ms/tok"
+        elif n_dec > 0:
+            # No delta timestamps (a caller that predates t_last): fall back to
+            # the old bound rather than dropping the field.
             span = max(1e-6, wall - ttft)
             dec = f" tpot={1000.0 * span / n_dec:.1f}ms/tok"
         tag = "req" if error is None else "req!"
@@ -1426,7 +1443,8 @@ class Handler(BaseHTTPRequestHandler):
         # so an error appears in the counters rather than vanishing from them.
         if self.metrics is not None:
             self.metrics.record(msg_id, stream, t0, t_first, input_tokens,
-                                out_tokens, stop_reason, trimmed, error)
+                                out_tokens, stop_reason, trimmed, error,
+                                t_last=t_last)
 
     def _messages(self, req):
         stream = bool(req.get("stream"))
@@ -1481,6 +1499,13 @@ class Handler(BaseHTTPRequestHandler):
         out_tokens = 0
         input_tokens = 0
         t_first = None
+        # Last delta's arrival. TTFT is prefill's product and `wall` also
+        # carries the tail of the response, so neither alone measures decode:
+        # tpot is (t_last - t_first) / (out - 1). Leaving it as (wall - ttft)
+        # reported 0.0 ms/tok whenever the client hung up right after the last
+        # token -- the whole decode span then collapses into a rounding error
+        # even though the round took minutes.
+        t_last = None
         started = False
         done_reason = "stop"
         err = None
@@ -1496,8 +1521,10 @@ class Handler(BaseHTTPRequestHandler):
                     writer.message_start(input_tokens, msg_id)
                     started = True
                 elif frame[0] == "delta":
+                    now = time.time()
                     if t_first is None:
-                        t_first = time.time()
+                        t_first = now
+                    t_last = now
                     if not started:
                         writer.message_start(0, msg_id)
                         started = True
@@ -1520,7 +1547,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         finally:
             self._log_req(msg_id, stream, t0, t_first, input_tokens,
-                          out_tokens, writer.stop_reason, trimmed, err)
+                          out_tokens, writer.stop_reason, trimmed, err,
+                          t_last=t_last)
             try:
                 self._sse_close()
             except OSError:
@@ -1538,26 +1566,29 @@ class Handler(BaseHTTPRequestHandler):
         out_tokens = 0
         input_tokens = 0
         t_first = None
+        t_last = None
         try:
             for frame in self.backend.generate(msgs, max_tokens, rid=msg_id,
                                                sample=_sampling(req, self.sampling)):
                 if frame[0] == "tokens_in":
                     input_tokens = frame[1]
                 elif frame[0] == "delta":
+                    now = time.time()
                     if t_first is None:
-                        t_first = time.time()
+                        t_first = now
+                    t_last = now
                     writer.feed(frame[1])
                 elif frame[0] == "done":
                     reason, out_tokens = frame[1], frame[2]
         except Exception as e:
             self._log_req(msg_id, False, t0, t_first, input_tokens, out_tokens,
-                          None, trimmed, error=str(e))
+                          None, trimmed, error=str(e), t_last=t_last)
             self._error(500, "api_error", str(e))
             return
 
         writer.finish(reason, out_tokens)
         self._log_req(msg_id, False, t0, t_first, input_tokens, out_tokens,
-                      writer.stop_reason, trimmed)
+                      writer.stop_reason, trimmed, t_last=t_last)
         self._json(200, {
             "id": msg_id,
             "type": "message",

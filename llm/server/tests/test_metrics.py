@@ -36,14 +36,19 @@ def check(name, cond, detail=""):
         fails.append(name)
 
 
-def _rec(met, t0, ttft, wall, n_in, n_out, err=None):
+def _rec(met, t0, ttft, wall, n_in, n_out, err=None, t_last=None):
     """A request that started at t0, first token at t0+ttft, ended at t0+wall.
 
     t_end is passed explicitly so the test pins the span rather than racing the
     wall clock; production leaves it None and record() reads the clock itself.
+
+    `t_last` is the LAST delta's arrival. Omitted in most tests, where it falls
+    back to t_end (the old wall-minus-ttft behaviour); test_tpot_* below pins it
+    to show the decode span no longer includes the response's tail.
     """
     return met.record("msg", True, t0, t0 + ttft if ttft is not None else None,
-                      n_in, n_out, "end_turn", False, err, t_end=t0 + wall)
+                      n_in, n_out, "end_turn", False, err, t_end=t0 + wall,
+                      t_last=None if t_last is None else t0 + t_last)
 
 
 def test_ttft_is_arrival_to_first_token():
@@ -63,6 +68,23 @@ def test_tpot_excludes_the_first_token():
           row["decode_tokens"])
     check("tpot = decode span / decode tokens",
           abs(row["tpot_s"] - 1.5 / 4) < 1e-6, row["tpot_s"])
+
+
+def test_tpot_ignores_the_response_tail():
+    """The decode span ends at the LAST delta, not at the response's end.
+
+    Regression: a reply that took minutes reported 0.0 ms/tok whenever the
+    client hung up right after the final token, because the span was
+    `wall - ttft` and that tail collapsed to nothing. Here the request runs to
+    10 s but the last delta lands at 4 s, so decode is 4.0 - 1.0 = 3 s over
+    four steps even though the socket stayed open for another six.
+    """
+    met = m.Metrics()
+    row = _rec(met, 100.0, 1.0, 10.0, 10, 5, t_last=4.0)
+    check("decode span ends at the last delta",
+          abs(row["tpot_s"] - 3.0 / 4) < 1e-6, row["tpot_s"])
+    check("wall still spans the whole request",
+          abs(row["wall_s"] - 10.0) < 1e-9, row["wall_s"])
 
 
 def test_single_token_has_no_tpot():
@@ -148,6 +170,7 @@ def test_percentile_is_nearest_rank():
 
 for fn in [test_ttft_is_arrival_to_first_token,
            test_tpot_excludes_the_first_token,
+           test_tpot_ignores_the_response_tail,
            test_single_token_has_no_tpot,
            test_error_request_is_counted_not_dropped,
            test_aggregate_rate_weights_by_tokens,
