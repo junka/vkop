@@ -170,6 +170,18 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     // 139/162/788/473. 17 (not 16) keeps a hypothetical 1x16 batch*m on the
     // GEMV. In model, prefill 311 -> 544 tok/s at 1826 rows, decode unchanged
     // at 23.4 tok/s, tokens identical.
+    //   - ksplit512_byte 17: the 512-lane byte WIDE build wins every decode
+    //     shape on this part, unlike on Ada (+0.4%) or MoltenVK-AMD (where it
+    //     lost narrow shapes). bench_route 2026-12-04, m=1, min of 3:
+    //     k/v 21.9 -> 19.4 us, q/o 37.0 -> 30.1, gate_up 132.4 -> 108.3,
+    //     down 98.5 -> 74.1 (11-25%). Both columns also agree on q for the
+    //     shapes where the build changes the best launching: q/o walks 4 -> 16,
+    //     down 4 -> 16. In model: decode MatMul 21.2 -> 19.2 ms per round,
+    //     steady-state wall 22.1 -> 20.3 ms/token (an earlier A/B that
+    //     averaged over the prefill round and its stragglers read this as a
+    //     regression; the per-round series is the trustworthy one).
+    //     Prefill is untouched (528 -> 526 tok/s, inside noise): above the
+    //     16-row crossover this shape class routes to coopmat_i8 instead.
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/1,
       /*coopmat=*/1, /*fp16_8x8x16=*/-1, /*fp16_16x16x16=*/-1,
       /*sint8_8x8x32=*/-1, /*sint8_16x16x32=*/-1, /*sint8_any=*/1},
@@ -178,6 +190,7 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         "native-um-sint8-mma", 2, 3, 0, 2, 3,
                                         128);
          p.coop_i8_min_m = 17;
+         p.ksplit512_byte = true;
          return p;
      }()},
     // kMoltenVkApple (M5 Max, 40 cores, ~438 GB/s read, bench_matmul

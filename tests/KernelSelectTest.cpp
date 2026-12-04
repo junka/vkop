@@ -237,6 +237,20 @@ void test_coop_i8_auto_route() {
         thor_traits, sh(1, 16, 2048, 2048), weight8(), av).route;
     CHECK(row16 != MatmulRoute::kCoopmatI8);
 
+    // Thor's row also turns the 512-lane byte WIDE GEMV on for decode: it
+    // beat the 256-lane build on all four projections there (11-25%), which
+    // is not true on Ada (+0.4%) or MoltenVK-AMD (lost the narrow shapes).
+    CHECK(device_profile_for(thor_traits).ksplit512_byte);
+    CHECK(!device_profile_for(generic_traits).ksplit512_byte);
+    MatmulAvailability av512 = av;
+    av512.w8_wide512 = true;
+    CHECK_ROUTE(select_matmul(thor_traits, sh(1, 1, 2048, 2048), weight8(),
+                              av512),
+                kKsplitW8Wide512);
+    CHECK_ROUTE(select_matmul(generic_traits, sh(1, 1, 2048, 2048), weight8(),
+                              av512),
+                kKsplitW8Wide);
+
     // kGeneric keeps the shipped default (opt-in), however capable the device
     // looks: no class that has not measured a crossover gets one.
     CHECK(device_profile_for(generic_traits).coop_i8_min_m == 0);
