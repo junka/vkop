@@ -77,6 +77,33 @@ DeviceTraits traits_ada() {
     return t;
 }
 
+// Thor-class: native driver, unified memory, and a SINT8 MMA tile the driver
+// DOES list -- 16x16x32, not ARL's 8x8x32. This is the shape that makes the
+// class distinguishable from kGeneric, and the one an earlier reading of
+// VKOP_DEVCAPS (which only printed sint8_8x8x32) missed.
+DeviceTraits traits_thor() {
+    DeviceTraits t;
+    t.vendor_id = 0x10de;
+    t.driver_id = 4; // VK_DRIVER_ID_NVIDIA_PROPRIETARY
+    t.unified_memory = true;
+    t.coopmat = true;
+    t.coopmat_fp16_16x16x16 = true;
+    t.coopmat_sint8_16x16x32 = true;
+    return t;
+}
+
+// A native unified-memory iGPU with coopmat but NO SINT8 tile: must stay
+// kGeneric, i.e. keep the W8A8 route opt-in.
+DeviceTraits traits_native_um_no_sint8() {
+    DeviceTraits t;
+    t.vendor_id = 0x8086;
+    t.driver_id = 3; // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+    t.unified_memory = true;
+    t.coopmat = true;
+    t.coopmat_fp16_8x8x16 = true;
+    return t;
+}
+
 MatmulAvailability fp16_only() {
     MatmulAvailability a; // no optional modules
     return a;
@@ -96,6 +123,17 @@ MatmulAvailability int8_modules() {
     a.w8_wide = true;
     a.tile_ks_split = true;
     a.tile_ks_fold = true;
+    return a;
+}
+
+// The W8A8 SINT8 cooperative-matrix module plus everything the byte cascade
+// needs, so a selector run can reach kCoopmatI8 as well as the tile/GEMV.
+MatmulAvailability int8_coop_modules() {
+    MatmulAvailability a = int8_modules();
+    a.coopmat = true;
+    a.coop_bm = 32;
+    a.coop_bn = 64;
+    a.coopmat_i8 = true;
     return a;
 }
 
@@ -165,6 +203,61 @@ void test_apple_coop8_gate() {
     DeviceTraits native_apple = traits_mvk_apple();
     native_apple.driver_id = 0;
     CHECK(!device_supports_apple_coop8(native_apple));
+}
+
+// The W8A8 crossover is a per-class number, not a property of the route: the
+// same int8 shape must reach coopmat_i8 only on the class that measured it.
+void test_coop_i8_auto_route() {
+    const DeviceTraits thor_traits = traits_thor();
+    const DeviceTraits generic_traits = traits_native_um_no_sint8();
+    const MatmulAvailability av = int8_coop_modules();
+
+    // Thor: above the MMA's 16-row tile the W8A8 kernel wins every prefill
+    // projection (bench_route 2026-12-04, 1.7-2.0x over the 64x64 tile).
+    CHECK(device_profile_for(thor_traits).coop_i8_min_m == 17);
+    CHECK(device_profile_for(thor_traits).device_class ==
+          DeviceClass::kNativeUmSint8Mma);
+    CHECK_ROUTE(select_matmul(thor_traits, sh(1, 17, 2048, 2048), weight8(),
+                              av),
+                kCoopmatI8);
+    CHECK_ROUTE(select_matmul(thor_traits, sh(1, 256, 2048, 6144), weight8(),
+                              av),
+                kCoopmatI8);
+    CHECK_ROUTE(select_matmul(thor_traits, sh(1, 1826, 6144, 2048), weight8(),
+                              av),
+                kCoopmatI8);
+
+    // At or below it the decode row keeps whatever the byte cascade picks
+    // (the WIDE GEMV), which bench_route measured 2-6x faster at m=1.
+    const MatmulRoute decode = select_matmul(
+        thor_traits, sh(1, 1, 2048, 2048), weight8(), av).route;
+    CHECK(decode != MatmulRoute::kCoopmatI8);
+    const MatmulRoute row16 = select_matmul(
+        thor_traits, sh(1, 16, 2048, 2048), weight8(), av).route;
+    CHECK(row16 != MatmulRoute::kCoopmatI8);
+
+    // kGeneric keeps the shipped default (opt-in), however capable the device
+    // looks: no class that has not measured a crossover gets one.
+    CHECK(device_profile_for(generic_traits).coop_i8_min_m == 0);
+    CHECK(device_profile_for(generic_traits).device_class ==
+          DeviceClass::kGeneric);
+    const MatmulRoute gen = select_matmul(
+        generic_traits, sh(1, 256, 2048, 2048), weight8(), av).route;
+    CHECK(gen != MatmulRoute::kCoopmatI8);
+
+    // The opt-in knob still reaches the route on a class without a number.
+    MatmulKnobs forced;
+    forced.coop_i8_enabled = true;
+    CHECK_ROUTE(select_matmul(generic_traits, sh(1, 1, 2048, 2048),
+                              weight8(), av, forced),
+                kCoopmatI8);
+
+    // VKOP_NO_COOP outranks the class number.
+    MatmulKnobs off;
+    off.coop_disabled = true;
+    const MatmulRoute off_route = select_matmul(
+        thor_traits, sh(1, 256, 2048, 2048), weight8(), av, off).route;
+    CHECK(off_route != MatmulRoute::kCoopmatI8);
 }
 
 void test_profiles() {
@@ -1089,6 +1182,7 @@ int main() {
     test_mvk_routes();
     test_mvk_amd_decode();
     test_native_mma16_decode();
+    test_coop_i8_auto_route();
     print_native_decode_table();
 
     if (g_fail != 0) {

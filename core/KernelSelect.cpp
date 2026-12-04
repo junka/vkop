@@ -48,6 +48,18 @@ bool match_native_mma16(const DeviceTraits &t) {
     return match_native_discrete(t) && t.coopmat && t.coopmat_fp16_16x16x16;
 }
 
+// A native unified-memory iGPU that lists a SINT8 MMA tile (NVIDIA Thor /
+// GB10B). Split out from kGeneric because its int8 crossover was measured and
+// differs from the ARL defaults: the W8A8 cooperative-matrix route wins every
+// prefill projection by 1.7-2.0x there, while kGeneric has no such number and
+// must keep the route opt-in. Behavioural, not vendor-keyed: any native
+// driver + unified memory + SINT8 MMA part takes the same row until it
+// measures differently.
+bool match_native_um_sint8_mma(const DeviceTraits &t) {
+    return !is_moltenvk(t) && t.unified_memory && t.coopmat &&
+           (t.coopmat_sint8_8x8x32 || t.coopmat_sint8_16x16x32);
+}
+
 struct ClassRule {
     const char *name;
     bool (*match)(const DeviceTraits &);
@@ -60,6 +72,8 @@ const ClassRule kClassRules[] = {
     {"moltenvk-intel", match_mvk_intel, DeviceClass::kMoltenVkIntel},
     {"moltenvk-apple", match_mvk_apple, DeviceClass::kMoltenVkApple},
     {"native-mma16", match_native_mma16, DeviceClass::kNativeMma16},
+    {"native-um-sint8-mma", match_native_um_sint8_mma,
+     DeviceClass::kNativeUmSint8Mma},
     {"native-discrete", match_native_discrete, DeviceClass::kNativeDiscrete},
 };
 
@@ -199,6 +213,29 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
             32);
         p.attn_split_target_wgs = 64;
         p.attn_flash_min_rows = 32;
+        return p;
+    }(),
+    // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists
+    // the SINT8 16x16x32 tile and NOT 8x8x32). Starts from the kGeneric numbers
+    // because this part has not been swept for the decode GEMV launch yet --
+    // only the int8 crossover below is measured.
+    //
+    // coop_i8_min_m 17: bench_route 2026-12-04 on Qwen3-VL-2B's int8 shapes
+    // (chain-timed, CPU-checked, min of 3). Above the MMA's 16-row tile the
+    // W8A8 cooperative-matrix route beats the 64x64 tile on every prefill
+    // projection: k/v (K=2048 N=1024) 737 vs 1266 us, q/o (N=2048) 1338 vs
+    // 2513, gate_up (N=12288) 7994 vs 16006, down (K=6144 N=2048) 4018 vs
+    // 7652 -- 1.7-2.0x. Below it the ranking inverts just as sharply, because
+    // a decode row reads the weight once either way and the WIDE byte GEMV's
+    // launch is better: m=1 is 22/37/133/98 us against coopmat_i8's
+    // 139/162/788/473. 17 (not 16) keeps a hypothetical 1x16 batch*m on the
+    // GEMV. In model, prefill 311 -> 544 tok/s at 1826 rows, decode unchanged
+    // at 23.4 tok/s, tokens identical.
+    [] {
+        DeviceProfile p = make_profile(DeviceClass::kNativeUmSint8Mma,
+                                       "native-um-sint8-mma", 2, 3, 0, 2, 3,
+                                       128);
+        p.coop_i8_min_m = 17;
         return p;
     }(),
     // kMoltenVkApple (M5 Max, 40 cores, ~438 GB/s read, bench_matmul
@@ -488,8 +525,18 @@ bool coopmat_i8_applies(const Ctx &c) {
     // UP_DIV(batch*m, 16) -- 16 of 256 lanes at decode. With transB gated out
     // here, the earlier "VKOP_COOP_I8 measured no gain" result was a false
     // negative: this route never ran.
-    return c.kn->coop_i8_enabled && f.fp16 && f.weight == WeightKind::kInt8 &&
-           !f.down_act && (c.s->n % 8 == 0) && c.av->coopmat_i8;
+    if (!f.fp16 || f.weight != WeightKind::kInt8 || f.down_act ||
+        (c.s->n % 8) != 0 || !c.av->coopmat_i8) {
+        return false;
+    }
+    if (c.kn->coop_i8_enabled) return true;
+    // Auto form is per-device policy, not a property of the route: the
+    // tile-vs-GEMV crossover is a number in DeviceProfile, like every other
+    // crossover in this table. 0 = never auto (the shipped default for every
+    // class that has not measured one), which is why the test is `> 0` and
+    // not merely `>= min_m`: at min_m 0 the latter would fire on every shape.
+    if (c.kn->coop_disabled || c.prof->coop_i8_min_m <= 0) return false;
+    return static_cast<long long>(c.s->batch) * c.s->m >= c.prof->coop_i8_min_m;
 }
 
 bool coopmat_gate(const Ctx &c) {
@@ -958,8 +1005,10 @@ const MatmulRule kMatmulRules[] = {
     // 1. The fused QK^T+Softmax epilogue owns the dispatch; it pre-empts
     //    coopmat (which cannot reduce a row) and the split-K GEMV.
     {MatmulRoute::kAttnSoftmax, "attn_softmax", attn_softmax_applies, nullptr},
-    // 2. W8A8 SINT8 MMA, opt-in: the MMA saves no weight bandwidth and loses
-    //    to the weight-only GEMV at decode.
+    // 2. W8A8 SINT8 MMA. Opt-in with VKOP_COOP_I8 on any device; otherwise
+    //    auto above 16 rows, where it beats the 64x64 tile on Thor by 1.7-2.0x
+    //    and below which the WIDE byte GEMV wins by 2-6x. See
+    //    coopmat_i8_applies for the measured table and the crossover.
     {MatmulRoute::kCoopmatI8, "coopmat_i8", coopmat_i8_applies, nullptr},
     // 3. SwiGLU down fold: a different module and a different shape mapping,
     //    so it must pre-empt coopmat. A folded node's MatMul carries Wg/Wu as
@@ -1271,6 +1320,8 @@ const char *device_class_name(DeviceClass cls) {
         return "native-discrete";
     case DeviceClass::kNativeMma16:
         return "native-mma16";
+    case DeviceClass::kNativeUmSint8Mma:
+        return "native-um-sint8-mma";
     case DeviceClass::kMoltenVkApple:
         return "moltenvk-apple";
     case DeviceClass::kGeneric:
@@ -1317,6 +1368,7 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.coopmat_fp16_8x8x16 = dev.supports_coopmat_fp16_tile(8, 8, 16);
     t.coopmat_fp16_16x16x16 = dev.supports_coopmat_fp16_tile(16, 16, 16);
     t.coopmat_sint8_8x8x32 = dev.supports_coopmat_sint8_tile(8, 8, 32);
+    t.coopmat_sint8_16x16x32 = dev.supports_coopmat_sint8_tile(16, 16, 32);
     t.subgroup_arithmetic = dev.supportsSubgroupArithmetic();
     t.subgroup_size = subgroup.subgroupSize;
     t.max_storage_buffer_range = props.properties.limits.maxStorageBufferRange;

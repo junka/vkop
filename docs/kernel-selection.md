@@ -40,7 +40,7 @@ dtype, transB, epilogue flags, device profile, env)` and dispatch against them:
 | 950 | `tiled` |
 | 961-981 | tile-split-K depth `ks_n` |
 | 996-1051 | `coopmat` gate (depends on `tiled`, `l2_resident`, built tile geometry) |
-| 1070 | `coopmat_i8` (opt-in) |
+| 1070 | `coopmat_i8` (auto from DeviceProfile::coop_i8_min_m rows; W8A8 MMA) |
 | 1087-1105 | `ksplit_ok`, `w8_quad`, `w4_quad` |
 | 1563-1839 | dispatch: tiled / tiled_ks / ksplit{,_wide,_512,_w8wide} / quad4 / fused / reduce |
 
@@ -125,11 +125,14 @@ Adding a thing:
 - the same q-search / ks-depth arithmetic as the op
 - `matmul_knobs_from_env()` for every `VKOP_*` override the op reads today
 
-`tests/KernelSelectTest.cpp` — standalone, no GPU, no torch. Covers the four
-profile rows, the four Qwen3-2B decode shapes for fp16 and int8, the tile
+`tests/KernelSelectTest.cpp` — standalone, no GPU, no torch. Covers every
+profile row, the four Qwen3-2B decode shapes for fp16 and int8, the tile
 crossovers, the power-of-two stride override, the coopmat gate incl. the
 cache-resident exception, WIDE fallback, 512-lane opt-in, down fold, attention
-softmax, 4-bit and both reduce fallbacks.
+softmax, 4-bit and both reduce fallbacks, and the per-class W8A8 crossover
+(`test_coop_i8_auto_route`: Thor reaches `coopmat_i8` above its 17-row number,
+a class with `coop_i8_min_m == 0` never does, and the knob / `VKOP_NO_COOP`
+still outrank both).
 
 ## 4. Wiring (phase 2, done)
 

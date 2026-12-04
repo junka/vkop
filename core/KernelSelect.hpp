@@ -62,6 +62,7 @@ struct DeviceTraits {
     bool coopmat_fp16_8x8x16 = false;
     bool coopmat_fp16_16x16x16 = false;
     bool coopmat_sint8_8x8x32 = false;
+    bool coopmat_sint8_16x16x32 = false;
     bool subgroup_arithmetic = false;
     uint32_t subgroup_size = 32;
     uint64_t max_storage_buffer_range = 0;
@@ -109,6 +110,7 @@ enum class DeviceClass {
     kMoltenVkIntel,   // Intel iGPU behind MoltenVK
     kNativeDiscrete,  // native driver + VRAM-backed dGPU (GTX 1070 class)
     kNativeMma16,     // native discrete with a 16x16x16 MMA tile (Ada class)
+    kNativeUmSint8Mma, // native unified-memory iGPU with a SINT8 MMA (Thor)
     kMoltenVkApple,   // Apple GPU behind MoltenVK (M-series, unified memory)
     kCount
 };
@@ -170,6 +172,22 @@ struct DeviceProfile {
     // 4-bit WIDE GEMVs (the q search otherwise starts at 256 for a large N).
     // 0 = no bound.
     int quant_wide_q_max = 0;
+
+    // Output rows (batch * m) from which the W8A8 SINT8 cooperative-matrix
+    // route replaces whatever the byte GEMV / tile cascade would pick. 0 = off.
+    // It is a row count because that is what the crossover is: the MMA runs a
+    // 16-row tile, so below it a decode row buys one weight pass either way and
+    // the WIDE GEMV's better launch wins by 2-6x, while above it the MMA's
+    // shared-memory B tile stops re-reading the weight per row. Measured on
+    // Thor GB10B (native iGPU, lists sint8 16x16x32; bench_route 2026-12-04,
+    // m=256, min of 3): coopmat_i8 vs the 64x64 tile -- k/v 737 vs 1266 us,
+    // q/o 1338 vs 2513, gate_up 7994 vs 16006, down 4018 vs 7652 (1.7-2.0x).
+    // At m=1 the same kernel is 139-788 us against the WIDE GEMV's 22-133.
+    // A class leaves this 0 until it has that measurement: on a device whose
+    // SINT8 tile is a different shape (Ada's 16x16x32 dGPU, ARL's 8x8x32) the
+    // crossover is a different number, and the opt-in VKOP_COOP_I8 still
+    // reaches the route there.
+    int coop_i8_min_m = 0;
 
     // Attention (ops/Attention.hpp), 0 = the op's built-in default. The
     // attributes and VKOP_ATTN_* variables of the same name still win.

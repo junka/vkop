@@ -227,7 +227,7 @@ layer4 整层留在原 dtype，relL2 只从 3.923e-02 走到 3.785e-02（越带 
 
 ##### MatMul 优化经验（实测）
 
-host 选路按 `attn_softmax → coopmat_i8(默认关) → coopmat → tiled → ksplit(+WIDE) → fused → reduce`
+host 选路按 `attn_softmax → coopmat_i8(设备档位自动，见 DeviceProfile.coop_i8_min_m) → coopmat → tiled → ksplit(+WIDE) → fused → reduce`
 第一个命中即返回（`ops/Matmul.hpp`）：prefill 走 coopmat，decode GEMV 走 ksplit+WIDE。
 以下结论在 Intel ARL + Qwen2.5-0.5B 上实测得出，完整实验记录见 git 历史（原 `MATMUL_OPTIMIZATION.md`）：
 
@@ -539,7 +539,7 @@ format.
 ##### MatMul optimization notes (measured)
 
 Host path selection returns on first match in
-`attn_softmax → coopmat_i8 (off by default) → coopmat → tiled → ksplit(+WIDE) → fused → reduce`
+`attn_softmax → coopmat_i8 (auto per device profile) → coopmat → tiled → ksplit(+WIDE) → fused → reduce`
 (`ops/Matmul.hpp`): prefill goes coopmat, decode GEMV goes ksplit+WIDE.
 Conclusions below were measured on Intel ARL + Qwen2.5-0.5B; the full
 experiment log lives in git history (the former `MATMUL_OPTIMIZATION.md`):

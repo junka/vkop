@@ -1219,11 +1219,25 @@ void VulkanDevice::dumpShaderCapabilities() const {
                  t.vendor_id, t.device_id, t.driver_id);
     std::fprintf(stderr,
                  "[devcaps] coopmat=%s fp16_8x8x16=%s fp16_16x16x16=%s "
-                 "sint8_8x8x32=%s subgroup_arith=%s subgroup_size=%u\n",
+                 "sint8_8x8x32=%s sint8_16x16x32=%s subgroup_arith=%s "
+                 "subgroup_size=%u\n",
                  yes_no(t.coopmat), yes_no(t.coopmat_fp16_8x8x16),
                  yes_no(t.coopmat_fp16_16x16x16),
-                 yes_no(t.coopmat_sint8_8x8x32), yes_no(t.subgroup_arithmetic),
-                 t.subgroup_size);
+                 yes_no(t.coopmat_sint8_8x8x32),
+                 yes_no(t.coopmat_sint8_16x16x32),
+                 yes_no(t.subgroup_arithmetic), t.subgroup_size);
+    // The resolved class, next to the facts it is derived from: the W8A8
+    // crossover (coop_i8_min_m) and every other profile number are chosen
+    // per class, so "which row did this device take" is the first thing a
+    // surprising route needs answered. Reading only the sint8_8x8x32 bit is
+    // how a device that lists 16x16x32 instead was once misread as having no
+    // SINT8 MMA at all.
+    const core::DeviceProfile &prof = core::device_profile_for(t);
+    std::fprintf(stderr,
+                 "[devcaps] matmul_profile=%s coop_i8_min_m=%d "
+                 "byte_min_m=%d fp16_min_m=%d ksplit_floor=%d\n",
+                 prof.name, prof.coop_i8_min_m, prof.byte_min_m,
+                 prof.fp16_min_m, prof.ksplit_floor);
     pr("shader_float16", c.shader_float16);
     pr("shader_int8", c.shader_int8);
     pr("storage_buffer_16bit", c.storage_buffer_16bit);
