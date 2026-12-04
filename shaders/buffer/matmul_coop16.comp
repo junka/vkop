@@ -196,9 +196,21 @@ float16_t loadB(int elem) {
     return float16_t(unpackHalf2x16(uInputB.data[elem >> 1])[elem & 1]);
 }
 
-// Shared tiles laid out as float16_t, row-major, two buffers.
-shared float16_t shA[2][BM * K_BLOCK]; // [BM x 16]
-shared float16_t shB[2][K_BLOCK * BN]; // [16 x BN]
+// Shared tiles, two buffers, held as f16vec2 WORDS.
+//
+// The staged value is already a packed half2, and a float16_t tile forces the
+// store path to split it back into two scalars that the compiler routes through
+// float and re-packs (v.mov + 2x v.cnvt.f32.f16 + v.shrl + v.pcnvt.f16x2 per
+// word, 68 tsm.st per K tile against 24 in the hand-written PPU kernel). One
+// f16vec2 element per word takes a single 32-bit shared store instead.
+//
+// Halves per element (2). coopMatLoad's offset operand is an element index, so
+// A_OFF/B_OFF below divide the half-unit offsets by this to address the same
+// half -- the row pitch stays in halves, which is what glslc reports for both
+// declarations (16 for the B tile, 128 for the A tile).
+const int SH_ELEMS = 2;
+shared f16vec2 shA[2][(BM * K_BLOCK) / SH_ELEMS];
+shared f16vec2 shB[2][(K_BLOCK * BN) / SH_ELEMS];
 // Each subgroup stores its 16x16 fp32 result tile here before scattering.
 // [sg][256] — one private 256-fp32 region per subgroup (no races). Reused by
 // every accumulator tile in turn, so it does not scale with ACC_M*ACC_N.
@@ -207,50 +219,192 @@ shared float shC[SG_M * SG_N][M_BLOCK * N_BLOCK];
 // Stage the workgroup's A slice for K tile t into registers. The flat
 // thread-major walk keeps each thread's elements contiguous, so a warp reads
 // contiguous 32-byte runs of a row instead of one strided element per lane.
-void fetch_a(int a_base, int m0, int k_base, int M, int K,
-             out float16_t va[A_ELEMS]) {
+//
+// WORDS, not halves: the SSBO already holds packed half2 words, and two
+// adjacent columns of one row share a word, so each staged element is one
+// 32-bit load instead of a half-width load plus an unpack. The per-half form
+// emitted 36 vmem.ld.b16 for a 128x128 tile against 4 when staged by word;
+// measured 7.48 vs 4.18 ms on a real PPU dispatch (m=1024, n=k=4096).
+// A_ELEMS/B_ELEMS are even (see the #error above), so the pairing is exact.
+const int A_WORDS = A_ELEMS / 2;
+const int B_WORDS = B_ELEMS / 2;
+
+// One thread's staged elements all sit in a single row of the tile, and are
+// consecutive words from there on. A_ELEMS = 2*ACC_M and B_ELEMS = 4*ACC_N for
+// every geometry the host builds, so both divide the tile width (K_BLOCK = 16
+// and BN, see the #error below). That is what lets the fast path compute the
+// address ONCE and then index by an immediate, the way the hand-written PPU
+// kernel's `[0x10 + vreg48 * 0x4]` loads do.
+//
+// Written this way on purpose: the previous form walked a runtime `for` over
+// `i < A_WORDS`, and because `e = e0 + i * 2` fed a signed `/ K_BLOCK` and
+// `% K_BLOCK` the backend could not strength-reduce it. Per staged word it
+// emitted the full signed-division sequence (v.shra + v.shrl + v.madl + v.and,
+// ~8 instructions), a `s.wait vldcnt(0)` drain, and a dynamic-register move
+// (`v.mov.b32 ivreg, ...`) because the `out uint va[]` array was indexed at
+// runtime and stayed in private memory: 1384 static instructions against 545
+// in the hand-written kernel, 35 full-drain waits against 2, and 196 bytes of
+// stack spill at 8x2.
+#define A_ELEMS_PP (((SG_M * ACC_M * CM) * CK) / (SG_M * SG_N * 32))
+#define B_ELEMS_PP ((CK * SG_N * ACC_N * CN) / (SG_M * SG_N * 32))
+#define A_WORDS_PP (A_ELEMS_PP / 2)
+#define B_WORDS_PP (B_ELEMS_PP / 2)
+#if ((CK % A_ELEMS_PP) != 0) || ((SG_N * ACC_N * CN) % B_ELEMS_PP) != 0
+#error "matmul_coop16: a thread's staging must stay inside one tile row"
+#endif
+
+#define FETCH1(S, D, i) (D)[i] = u##S.data[w0 + (i)];
+#if A_WORDS_PP == 1
+#define FETCH_A_BODY FETCH1(InputA, va, 0)
+#elif A_WORDS_PP == 2
+#define FETCH_A_BODY FETCH1(InputA, va, 0) FETCH1(InputA, va, 1)
+#elif A_WORDS_PP == 4
+#define FETCH_A_BODY FETCH1(InputA, va, 0) FETCH1(InputA, va, 1) \
+                     FETCH1(InputA, va, 2) FETCH1(InputA, va, 3)
+#elif A_WORDS_PP == 8
+#define FETCH_A_BODY FETCH1(InputA, va, 0) FETCH1(InputA, va, 1) \
+                     FETCH1(InputA, va, 2) FETCH1(InputA, va, 3) \
+                     FETCH1(InputA, va, 4) FETCH1(InputA, va, 5) \
+                     FETCH1(InputA, va, 6) FETCH1(InputA, va, 7)
+#else
+#error "matmul_coop16: unsupported A_WORDS"
+#endif
+#if B_WORDS_PP == 1
+#define FETCH_B_BODY FETCH1(InputB, vb, 0)
+#elif B_WORDS_PP == 2
+#define FETCH_B_BODY FETCH1(InputB, vb, 0) FETCH1(InputB, vb, 1)
+#elif B_WORDS_PP == 4
+#define FETCH_B_BODY FETCH1(InputB, vb, 0) FETCH1(InputB, vb, 1) \
+                     FETCH1(InputB, vb, 2) FETCH1(InputB, vb, 3)
+#elif B_WORDS_PP == 8
+#define FETCH_B_BODY FETCH1(InputB, vb, 0) FETCH1(InputB, vb, 1) \
+                     FETCH1(InputB, vb, 2) FETCH1(InputB, vb, 3) \
+                     FETCH1(InputB, vb, 4) FETCH1(InputB, vb, 5) \
+                     FETCH1(InputB, vb, 6) FETCH1(InputB, vb, 7)
+#else
+#error "matmul_coop16: unsupported B_WORDS"
+#endif
+
+// The tile fully inside [0,M) x [0,K) needs no bounds test: every row and
+// every K column of this workgroup's slab is in range. The guarded form costs
+// a compare and a select per staged word -- 144 in the 128x128 build against
+// 8 in the hand-written PPU kernel, which never needed a guard because its
+// tile always fit. main() picks one entry per dispatch, so the loop body has
+// only the branch-free path in the common (exact-tiling) case.
+//
+// transB == 0 is part of that condition: a [N, K] weight puts the two halves
+// of a word K apart, so only the guarded path can assemble it.
+void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
+                  out uint va[A_WORDS]) {
     int e0 = int(gl_LocalInvocationIndex) * A_ELEMS;
-    for (int i = 0; i < A_ELEMS; ++i) {
-        int e = e0 + i;
+    int h = m0 + e0 / K_BLOCK;            // this thread's one row
+    int w0 = (a_base + h * K + k_base + e0 % K_BLOCK) >> 1;
+    FETCH_A_BODY
+}
+
+void fetch_a(int a_base, int m0, int k_base, int M, int K,
+             out uint va[A_WORDS]) {
+    int e0 = int(gl_LocalInvocationIndex) * A_ELEMS;
+    for (int i = 0; i < A_WORDS; ++i) {
+        int e = e0 + i * 2;
         int h = m0 + e / K_BLOCK;
         int kk = k_base + e % K_BLOCK;
-        va[i] = (h < M && kk < K) ? loadA(a_base + h * K + kk) : float16_t(0.0);
+        uint v = 0u;
+        if (h < M) {
+            if (kk + 1 < K) {
+                v = uInputA.data[(a_base + h * K + kk) >> 1];
+            } else if (kk < K) {
+                v = uInputA.data[(a_base + h * K + kk) >> 1] & 0xffffu;
+            }
+        }
+        va[i] = v;
     }
 }
 
-void fetch_b(int b_base, int n0, int k_base, int N, int K,
-             out float16_t vb[B_ELEMS]) {
+void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
+                  out uint vb[B_WORDS]) {
     int e0 = int(gl_LocalInvocationIndex) * B_ELEMS;
-    for (int i = 0; i < B_ELEMS; ++i) {
-        int e = e0 + i;
+    int kk = k_base + e0 / BN;            // this thread's one row
+    int w0 = (b_base + kk * N + n0 + e0 % BN) >> 1;
+    FETCH_B_BODY
+}
+
+void fetch_b(int b_base, int n0, int k_base, int N, int K,
+             out uint vb[B_WORDS]) {
+    int e0 = int(gl_LocalInvocationIndex) * B_ELEMS;
+    for (int i = 0; i < B_WORDS; ++i) {
+        int e = e0 + i * 2;
         int kk = k_base + e / BN;
         int w = n0 + e % BN;
-        float16_t v = float16_t(0.0);
-        if (kk < K && w < N) {
-            if (uPC.transB != 0) {
-                // B is [batch, N, K]: element (b, w, kk) at b_base + w*K + kk
-                v = loadB(b_base + w * K + kk);
-            } else {
-                // B is [batch, K, N]: element (b, kk, w) at b_base + kk*N + w
-                v = loadB(b_base + kk * N + w);
+        uint v = 0u;
+        if (kk < K) {
+            // Row-major K x N: (kk, w) and (kk, w+1) are adjacent, so one word
+            // carries both. The transposed weight layout [batch, N, K] puts
+            // them K apart, so the pair must be assembled half by half.
+            if (uPC.transB == 0 && w + 1 < N) {
+                v = uInputB.data[(b_base + kk * N + w) >> 1];
+            } else if (w < N) {
+                uint lo = uInputB.data[(b_base + (uPC.transB != 0 ? w * K + kk
+                                                               : kk * N + w)) >> 1];
+                if (uPC.transB != 0 && w + 1 < N) {
+                    uint hi = uInputB.data[(b_base + (w + 1) * K + kk) >> 1];
+                    v = (lo & 0xffffu) | (hi << 16);
+                } else {
+                    v = lo & 0xffffu;
+                }
             }
         }
         vb[i] = v;
     }
 }
 
-void store_a(in float16_t va[A_ELEMS], int buf) {
-    int e0 = int(gl_LocalInvocationIndex) * A_ELEMS;
-    for (int i = 0; i < A_ELEMS; ++i) {
-        shA[buf][e0 + i] = va[i];
-    }
+// One word per element: index by WORDS now that the tile is f16vec2.
+//
+// Unrolled by hand. A `for (i < A_WORDS)` over an `in uint va[]` parameter
+// keeps `i` dynamic (the array is an OpTypeArray in Function storage), so the
+// backend emits a real loop: per word an address add, a bound clamp, a branch
+// and a register-file move on top of the store. A_WORDS/B_WORDS are
+// compile-time constants, so spelling the walk out leaves a straight run of
+// tsm.st.b32 with no loop bookkeeping.
+#define STORE_1(T, A, i) (T)[e0 + (i)] = unpackFloat2x16((A)[i]);
+#define STORE_2(T, A) STORE_1(T, A, 0) STORE_1(T, A, 1)
+#define STORE_4(T, A) STORE_2(T, A) STORE_1(T, A, 2) STORE_1(T, A, 3)
+#define STORE_8(T, A) STORE_4(T, A) STORE_1(T, A, 4) STORE_1(T, A, 5) \
+                      STORE_1(T, A, 6) STORE_1(T, A, 7)
+// Word counts as preprocessor constants: the #if below runs before GLSL
+// evaluates `const int A_WORDS`, so the counts have to be macro-visible.
+// (A_WORDS_PP/B_WORDS_PP are defined next to the fetch macros above.)
+#if A_WORDS_PP == 1
+#define STORE_A_BODY STORE_1(shA[buf], va, 0)
+#elif A_WORDS_PP == 2
+#define STORE_A_BODY STORE_2(shA[buf], va)
+#elif A_WORDS_PP == 4
+#define STORE_A_BODY STORE_4(shA[buf], va)
+#elif A_WORDS_PP == 8
+#define STORE_A_BODY STORE_8(shA[buf], va)
+#else
+#error "matmul_coop16: unsupported A_WORDS"
+#endif
+#if B_WORDS_PP == 1
+#define STORE_B_BODY STORE_1(shB[buf], vb, 0)
+#elif B_WORDS_PP == 2
+#define STORE_B_BODY STORE_2(shB[buf], vb)
+#elif B_WORDS_PP == 4
+#define STORE_B_BODY STORE_4(shB[buf], vb)
+#elif B_WORDS_PP == 8
+#define STORE_B_BODY STORE_8(shB[buf], vb)
+#else
+#error "matmul_coop16: unsupported B_WORDS"
+#endif
+
+void store_a(in uint va[A_WORDS], int buf) {
+    int e0 = int(gl_LocalInvocationIndex) * A_WORDS;
+    STORE_A_BODY
 }
 
-void store_b(in float16_t vb[B_ELEMS], int buf) {
-    int e0 = int(gl_LocalInvocationIndex) * B_ELEMS;
-    for (int i = 0; i < B_ELEMS; ++i) {
-        shB[buf][e0 + i] = vb[i];
-    }
+void store_b(in uint vb[B_WORDS], int buf) {
+    int e0 = int(gl_LocalInvocationIndex) * B_WORDS;
+    STORE_B_BODY
 }
 
 // Scatter one accumulator tile from the subgroup's private shC slot to the flat
@@ -286,6 +440,25 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #define ACC_TILES(F) F(0, 0) F(0, 1)
 #elif ACC_M == 2 && ACC_N == 2
 #define ACC_TILES(F) F(0, 0) F(0, 1) F(1, 0) F(1, 1)
+#elif ACC_M == 4 && ACC_N == 1
+#define ACC_TILES(F) F(0, 0) F(1, 0) F(2, 0) F(3, 0)
+#elif ACC_M == 4 && ACC_N == 2
+// 128x128 workgroup tile: the widest geometry that stays inside the PPU's 256
+// vector registers (120 used, no stack spill, where 8x2 needs 210 and spills
+// 196 bytes). Measured 1.8x faster than the 64x128 2x2 build on a real PPU
+// dispatch (4.18 vs 7.53 ms at m=1024, n=k=4096), and correct on every shape
+// probed. See ops/Matmul.hpp pick_coop_geo.
+#define ACC_TILES(F) \
+    F(0, 0) F(0, 1) F(1, 0) F(1, 1) F(2, 0) F(2, 1) F(3, 0) F(3, 1)
+#elif ACC_M == 8 && ACC_N == 1
+#define ACC_TILES(F)                                     \
+    F(0, 0) F(1, 0) F(2, 0) F(3, 0) F(4, 0) F(5, 0) F(6, 0) F(7, 0)
+#elif ACC_M == 8 && ACC_N == 2
+// 256x128. NOT selected by default: 16 live accumulators (128 of the 256
+// vector registers) plus the in-flight fragment reads need 210, which spills.
+#define ACC_TILES(F)                                                          \
+    F(0, 0) F(0, 1) F(1, 0) F(1, 1) F(2, 0) F(2, 1) F(3, 0) F(3, 1)          \
+    F(4, 0) F(4, 1) F(5, 0) F(5, 1) F(6, 0) F(6, 1) F(7, 0) F(7, 1)
 #else
 #error "matmul_coop16: unsupported ACC_M/ACC_N"
 #endif
@@ -300,15 +473,21 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #define DECL_A(ai)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA>   \
         matA##ai;
+// coopMatLoad's byte offset is an ELEMENT index of the array it is given.
+// With an f16vec2 tile one element is two halves, so the half-unit offset
+// (sgy*ACC_M+ai)*M_BLOCK*K_BLOCK must be halved to address the same half.
+// K_BLOCK is the row pitch in halves either way: glslc reports 16 (resp. 128)
+// for both the float16_t and the f16vec2 declaration of the same tile.
+#define A_OFF(ai) (((sgy * ACC_M + ai) * M_BLOCK * K_BLOCK) / SH_ELEMS)
 #define LOAD_A(ai)                                                          \
-    coopMatLoad(matA##ai, shA[buf],                                         \
-                (sgy * ACC_M + ai) * M_BLOCK * K_BLOCK, K_BLOCK,            \
+    coopMatLoad(matA##ai, shA[buf], A_OFF(ai), K_BLOCK,                     \
                 gl_CooperativeMatrixLayoutRowMajor);
 #define DECL_B(aj)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>   \
         matB##aj;
+#define B_OFF(aj) (((sgx * ACC_N + aj) * N_BLOCK) / SH_ELEMS)
 #define LOAD_B(aj)                                                          \
-    coopMatLoad(matB##aj, shB[buf], (sgx * ACC_N + aj) * N_BLOCK, BN,       \
+    coopMatLoad(matB##aj, shB[buf], B_OFF(aj), BN,                          \
                 gl_CooperativeMatrixLayoutRowMajor);
 #define MMA(ai, aj)                                                         \
     matC##ai##aj = coopMatMulAdd(matA##ai, matB##aj, matC##ai##aj);
@@ -318,6 +497,49 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
     barrier();                                                              \
     scatter_tile(sg, lane, sgy, sgx, ai, aj, m0, n0, M, N, c_base);         \
     barrier();
+
+// A fragment per accumulator row, B fragment per accumulator column. Written
+// out per count: a GLSL array of cooperative matrices keeps a dynamic index in
+// memory (see ACC_TILES), so this cannot be a loop.
+#define A_ONE(i) DECL_A(i) LOAD_A(i)
+#define B_ONE(j) DECL_B(j) LOAD_B(j)
+#if ACC_M == 1
+#define LOAD_AS A_ONE(0)
+#elif ACC_M == 2
+#define LOAD_AS A_ONE(0) A_ONE(1)
+#elif ACC_M == 4
+#define LOAD_AS A_ONE(0) A_ONE(1) A_ONE(2) A_ONE(3)
+#elif ACC_M == 8
+#define LOAD_AS A_ONE(0) A_ONE(1) A_ONE(2) A_ONE(3) A_ONE(4) A_ONE(5) \
+                 A_ONE(6) A_ONE(7)
+#else
+#error "matmul_coop16: unsupported ACC_M"
+#endif
+#if ACC_N == 1
+#define LOAD_BS B_ONE(0)
+#elif ACC_N == 2
+#define LOAD_BS B_ONE(0) B_ONE(1)
+#else
+#error "matmul_coop16: unsupported ACC_N"
+#endif
+
+// One accumulator row: its A fragment, then every MMA that reads it.
+#if ACC_N == 1
+#define ROW(i) A_ONE(i) MMA(i, 0)
+#else
+#define ROW(i) A_ONE(i) MMA(i, 0) MMA(i, 1)
+#endif
+#if ACC_M == 1
+#define LOAD_ROWS ROW(0)
+#elif ACC_M == 2
+#define LOAD_ROWS ROW(0) ROW(1)
+#elif ACC_M == 4
+#define LOAD_ROWS ROW(0) ROW(1) ROW(2) ROW(3)
+#elif ACC_M == 8
+#define LOAD_ROWS ROW(0) ROW(1) ROW(2) ROW(3) ROW(4) ROW(5) ROW(6) ROW(7)
+#else
+#error "matmul_coop16: unsupported ACC_M"
+#endif
 
 void main() {
     int  b    = int(gl_WorkGroupID.z);     // batch index
@@ -340,12 +562,26 @@ void main() {
 
     int k_tiles = (K + K_BLOCK - 1) / K_BLOCK;
 
-    float16_t va[A_ELEMS];
-    float16_t vb[B_ELEMS];
+    uint va[A_WORDS];
+    uint vb[B_WORDS];
+
+    // The whole tile fits when every row and every K column of this
+    // workgroup's slab is in range. A shape that tiles M/N/K exactly -- every
+    // prefill shape vkop dispatches -- takes the unguarded path, which is the
+    // difference between 144 compare/select pairs and 8 in the inner loop.
+    // transB == 0 is required by fetch_b_fast: a [N, K] weight splits each
+    // word into two K-apart halves, so only the guarded path can build one.
+    const bool fast = (m0 + BM <= M) && (n0 + BN <= N) &&
+                      (K % K_BLOCK == 0) && (uPC.transB == 0);
 
     // Prologue: tile 0 straight into buffer 0, then start rotating.
-    fetch_a(a_base, m0, 0, M, K, va);
-    fetch_b(b_base, n0, 0, N, K, vb);
+    if (fast) {
+        fetch_a_fast(a_base, m0, 0, M, K, va);
+        fetch_b_fast(b_base, n0, 0, N, K, vb);
+    } else {
+        fetch_a(a_base, m0, 0, M, K, va);
+        fetch_b(b_base, n0, 0, N, K, vb);
+    }
     store_a(va, 0);
     store_b(vb, 0);
     barrier();
@@ -354,21 +590,21 @@ void main() {
     for (int t = 0; t < k_tiles; t++) {
         if (t + 1 < k_tiles) {
             // In flight while this tile's fragments load and MMAs run.
-            fetch_a(a_base, m0, (t + 1) * K_BLOCK, M, K, va);
-            fetch_b(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);
+            if (fast) {
+                fetch_a_fast(a_base, m0, (t + 1) * K_BLOCK, M, K, va);
+                fetch_b_fast(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);
+            } else {
+                fetch_a(a_base, m0, (t + 1) * K_BLOCK, M, K, va);
+                fetch_b(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);
+            }
         }
 
-#if ACC_M == 1
-        DECL_A(0) LOAD_A(0)
-#else
-        DECL_A(0) LOAD_A(0) DECL_A(1) LOAD_A(1)
-#endif
-#if ACC_N == 1
-        DECL_B(0) LOAD_B(0)
-#else
-        DECL_B(0) LOAD_B(0) DECL_B(1) LOAD_B(1)
-#endif
-        ACC_TILES(MMA)
+        // B fragments are narrow (ACC_N of them) and reused by every row, so
+        // they stay hoisted. Each A row's fragment is loaded immediately
+        // before the MMAs that consume it: with 4 rows, hoisting all four on
+        // top of 8 accumulators pushed the kernel to 132 bytes of stack spill.
+        LOAD_BS
+        LOAD_ROWS
 
         if (t + 1 < k_tiles) {
             store_a(va, buf ^ 1);

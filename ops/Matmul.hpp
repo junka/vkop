@@ -3416,7 +3416,7 @@ class MatMulBuffer : public BufferFactory {
         return core::matmul_knobs().coop_disabled;
     }
 
-    // VKOP_COOP_ACC=1x1|2x1|2x2 pins the coopmat geometry for an A/B;
+    // VKOP_COOP_ACC=1x1|2x1|2x2|8x2 pins the coopmat geometry for an A/B;
     // unset (0) picks it from the shape. Diagnostic only, like VKOP_NO_COOP:
     // every geometry computes the same output.
     static int coop_acc_mode() {
@@ -3434,6 +3434,12 @@ class MatMulBuffer : public BufferFactory {
             }
             if (s == "2x2") {
                 return 22;
+            }
+            if (s == "8x2") {
+                return 23;
+            }
+            if (s == "4x2") {
+                return 24;
             }
             return 0;
         }();
@@ -3462,7 +3468,9 @@ class MatMulBuffer : public BufferFactory {
         bool no_bytes = false; // this op's archive lacks the key
         bool refused = false;  // driver rejected the module
     };
-    CoopGeo coop_geos_[2] = {
+    CoopGeo coop_geos_[4] = {
+        {"buffer_matmul_coop16_8x2", 256, 128, 23},
+        {"buffer_matmul_coop16_4x2", 128, 128, 24},
         {"buffer_matmul_coop16_2x2", 64, 128, 22},
         {"buffer_matmul_coop16_2x1", 64, 64, 21},
     };
@@ -3652,8 +3660,37 @@ class MatMulBuffer : public BufferFactory {
         auto waves = [&](const CoopGeo &g) {
             return UP_DIV(m, g.bm) * UP_DIV(n, g.bn) * batch;
         };
-        CoopGeo &wide = coop_geos_[0];
-        CoopGeo &square = coop_geos_[1];
+        CoopGeo &big = coop_geos_[0];
+        CoopGeo &mid = coop_geos_[1];
+        CoopGeo &wide = coop_geos_[2];
+        CoopGeo &square = coop_geos_[3];
+        // 256x128 (8x2 accumulator tiles per subgroup) is the best geometry
+        // for a hand-written PPU kernel (41.6 TFLOPS at 2048 cubed against
+        // 25-26 for 64x128). The emitter reproduces its MMA schedule, and the
+        // staging loop's runtime signed `/ K_BLOCK` + `% K_BLOCK` is gone (see
+        // matmul_coop16.comp's fetch macros), so what is left is a 100-byte
+        // spill on 202 vector registers -- not the 210/196 the first attempt
+        // had. Measured on a real PPU dispatch, 4096 cubed, min of 20:
+        //   m=1024: 8x2 1740 us vs 4x2 2061  (1.18x)
+        //   m=2048: 8x2 3125 us vs 4x2 3722  (1.19x)
+        // VKOP_COOP_BIG=0 disables it again, VKOP_COOP_ACC=4x2 pins the other.
+        static const bool big_off = [] {
+            const char *v = std::getenv("VKOP_COOP_BIG");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (!big_off && m >= big.bm && n >= big.bn &&
+            waves(big) >= kBigMinWaves256 &&
+            coop_geo_pipeline(big) != nullptr) {
+            return &big;
+        }
+        // 128x128 (4x2): the fallback when the 256-wide tile's grid is too
+        // narrow or its extra accumulator pressure costs more than its halved
+        // traffic. Correct on every shape probed (bad=0 via coop_probe and
+        // bench_route's per-route err).
+        if (m >= mid.bm && waves(mid) >= kBigMinWaves &&
+            coop_geo_pipeline(mid) != nullptr) {
+            return &mid;
+        }
         if (m >= 128 && n >= kWideN && waves(wide) >= kWideMinWaves &&
             coop_geo_pipeline(wide) != nullptr) {
             return &wide;
@@ -5290,6 +5327,15 @@ class MatMulBuffer : public BufferFactory {
     static constexpr int kCoopMinWaves = 96;
     static constexpr int kWideMinWaves = 128;
     static constexpr int kWideN = 6144;
+    // 256x128 is only 8 N-tiles wide, so it needs enough rows to keep both
+    // grid dimensions busy: at m=512/n=4096 it is 2 x 32 = 64 workgroups and
+    // still measures 34.6 TFLOPS, so 48 is the floor (m=256/n=4096: 32
+    // workgroups, where 64x128 has more parallelism to trade).
+    static constexpr int kBigMinWaves = 48;
+    // The 256x128 tile needs a coarser grid than 48 workgroups before its
+    // halved traffic pays for the 100-byte spill it still carries; below that
+    // there are not enough blocks to hide the staging, and 4x2 wins.
+    static constexpr int kBigMinWaves256 = 96;
     // Shape band where the half-width 16x8x16 tile beats the 32x64 one, see
     // coop_alt_pipeline. Above either bound the 32x64 tile's lower traffic per
     // FLOP takes over.

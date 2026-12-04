@@ -1767,9 +1767,20 @@ class Emitter {
     }
 
     // Load one half from flat element index `e64` into a slot value.
-    std::string coop_load_half(const PtrRef &p, const std::string &e64) {        const std::string ep = tmp();
-        body_ += "  " + ep + " = getelementptr " + p.elem + ", " + p.render() +
-                 ", i64 " + e64 + "\n";
+    std::string coop_load_half(const PtrRef &p, const std::string &e64) {
+        const std::string ep = tmp();
+        // The load below is a half, so the GEP must step in halves too. Using
+        // p.elem here was only correct while every cooperative-matrix load
+        // source was declared float16_t: a tile declared f16vec2 (the natural
+        // type for a shared block that stages packed half2 words) produced a
+        // `<2 x half>*` GEP feeding a `load half`, which llc rejects with
+        // "defined with type '<2 x half> addrspace(3)*' but expected
+        // 'half addrspace(3)*'". Bitcast the base down to half and index that.
+        const std::string base = tmp();
+        body_ += "  " + base + " = bitcast " + p.render() + " to half addrspace(" +
+                 p.as + ")*\n";
+        body_ += "  " + ep + " = getelementptr half, half addrspace(" + p.as +
+                 ")* " + base + ", i64 " + e64 + "\n";
         const std::string h = tmp();
         body_ += "  " + h + " = load half, half addrspace(" + p.as + ")* " +
                  ep + "\n";
@@ -1834,7 +1845,14 @@ class Emitter {
     // only the base address, so a non-constant stride cannot be expressed).
     std::string emit_coop_load_gather(const CoopType &c, const PtrRef &p,
                                       uint32_t stride) {
-        if (p.elem != "half") return "";
+        // The tile may be declared with any 16-bit element type: float16_t, or
+        // f16vec2 (the natural type for a shared block that stages packed
+        // half2 words). `stride` is the row pitch in HALVES either way --
+        // glslc emits 128 both for a [128 x 16] float16_t tile and for the
+        // [64 x 16] f16vec2 tile holding the same halves -- and the gather
+        // below bitcasts the base to half before indexing, so the element
+        // type only decides how much memory the declaration reserves.
+        if (p.elem != "half" && p.elem != "<2 x half>") return "";
         if (c.rows != 16 || c.cols != 16) return "";
         if (p.as != "3" && p.as != "1") return "";
         const std::string lane = coop_lane();
@@ -1856,9 +1874,15 @@ class Emitter {
         body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
         const std::string e64 = tmp();
         body_ += "  " + e64 + " = sext i32 " + e + " to i64\n";
+        // Index in halves: the bitcast right below assumes the GEP produced a
+        // half pointer, which only held while every source tile was declared
+        // float16_t (see coop_load_half).
+        const std::string hbase = tmp();
+        body_ += "  " + hbase + " = bitcast " + p.render() + " to half addrspace(" +
+                 p.as + ")*\n";
         const std::string ept = tmp();
-        body_ += "  " + ept + " = getelementptr " + p.elem + ", " + p.render() +
-                 ", i64 " + e64 + "\n";
+        body_ += "  " + ept + " = getelementptr half, half addrspace(" + p.as +
+                 ")* " + hbase + ", i64 " + e64 + "\n";
         const std::string vp = tmp();
         body_ += "  " + vp + " = bitcast half addrspace(" + p.as + ")* " + ept +
                  " to <4 x i32> addrspace(" + p.as + ")*\n";

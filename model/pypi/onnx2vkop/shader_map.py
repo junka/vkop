@@ -218,6 +218,10 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # must carry both.
         "buffer_matmul_coop16_2x1",
         "buffer_matmul_coop16_2x2",
+        # 256x128 footprint (8 accumulator rows x 2 columns per subgroup), the
+        # PPU optimum: 16 MMAs per K tile amortize the staging.
+        "buffer_matmul_coop16_8x2",
+        "buffer_matmul_coop16_4x2",
         # BDA table builds of the two ACC geometries.
         "buffer_matmul_coop16_2x1_bda",
         "buffer_matmul_coop16_2x2_bda",

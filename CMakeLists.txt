@@ -1035,6 +1035,18 @@ vkop_shader_variant(buffer_matmul_coop16_2x1 buffer/matmul_coop16
                     -DACC_M=2 -DACC_N=1)
 vkop_shader_variant(buffer_matmul_coop16_2x2 buffer/matmul_coop16
                     -DACC_M=2 -DACC_N=2)
+# 256x128 (8 accumulator rows x 2 columns per subgroup). 16 MMAs per K tile
+# amortize the staging and halve the traffic per FLOP against 4x2's 128x128.
+# The hand-written PPU kernel of this geometry measures 37.6/41.6/38.5 TFLOPS
+# at 1024/2048/4096 cubed; this build reaches 19.3/21.5 on the same PPU
+# (bench_route, N=K=4096, m=1024/2048). It spills 100 bytes on 202 vector
+# registers, which is why VKOP_COOP_BIG=0 exists.
+vkop_shader_variant(buffer_matmul_coop16_8x2 buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2)
+# 128x128 (4 accumulator rows x 2 columns): the fallback when the 256-wide
+# tile's grid is too narrow. 118 vector registers, no spill.
+vkop_shader_variant(buffer_matmul_coop16_4x2 buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=2)
 # BDA table builds of the two ACC geometries.
 vkop_shader_variant(buffer_matmul_coop16_2x1_bda buffer/matmul_coop16
                     -DACC_M=2 -DACC_N=1 -DBDA)
