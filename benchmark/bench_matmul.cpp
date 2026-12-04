@@ -31,6 +31,12 @@
 //      BENCH_INT8=1 swaps B for a byte int8 weight + a per-column fp32 scale,
 //      which is the only way to exercise the byte WIDE (16 cols/lane) GEMV
 //      without a whole quantized model on disk.
+//      BENCH_TRANSB=1 stores the same weight as [N, K] and sets transB=1, the
+//      layout whose split-K GEMV walks K contiguously (a warp reads one
+//      cache line per issue instead of q strided column octets). The A/B
+//      against the default [K, N] row says what the decode stripe width costs.
+//      Unsupported with BENCH_W4 (the nibble kernels have no transB form) and
+//      ignored for it.
 //      BENCH_BF16=1 marks the same [K, N] weight as bfloat16 (raw bf16 bits,
 //      elem_kind kBFloat16): same bytes and routes as fp16, only the B unpack
 //      differs, so the pair is the A/B for the bf16 read.
@@ -250,6 +256,7 @@ int main(int argc, char **argv) {
 
     const int reps = (argc > 3) ? std::atoi(argv[3]) : 30;
     const bool int8_mode = std::getenv("BENCH_INT8") != nullptr;
+    const bool transb_mode = std::getenv("BENCH_TRANSB") != nullptr;
     const bool act_bf16 = std::getenv("BENCH_ACT_BF16") != nullptr;
     // A bf16 activation implies a bf16 B (the bf16 gate admits no fp16 or
     // quantized operand beside it).
@@ -263,9 +270,15 @@ int main(int argc, char **argv) {
     if (w4_mode) {
         printf("weight: %s (4-bit, group %d)\n", w4_fmt,
                strcmp(w4_fmt, "nvfp4") ? w4_group : 16);
+        if (transb_mode) {
+            printf("weight: BENCH_TRANSB ignored (no 4-bit transB kernel)\n");
+        }
     }
     if (int8_mode) {
         printf("weight: int8 (byte WIDE path)\n");
+    }
+    if (transb_mode && !w4_mode) {
+        printf("weight: transposed [N, K] (transB=1, K-contiguous GEMV)\n");
     }
     printf("weight fill: %s\n",
            std::getenv("BENCH_PATTERN") != nullptr
@@ -420,7 +433,8 @@ int main(int argc, char **argv) {
             }
         } else if (int8_mode) {
             auto B8 = std::make_shared<core::Tensor<int8_t>>(
-                std::vector<int>{s.K, s.N});
+                std::vector<int>{transb_mode ? s.N : s.K,
+                                 transb_mode ? s.K : s.N});
             B8->reserveOnCPU();
             // wpat(j) is column-only, so every row of B is identical and the
             // whole weight cycles through seven byte values. That is exactly
@@ -430,7 +444,8 @@ int main(int argc, char **argv) {
             // it after the probe (see the refill below the probe).
             for (int j = 0; j < s.N; ++j) {
                 for (int k = 0; k < s.K; ++k) {
-                    B8->data()[k * s.N + j] = static_cast<int8_t>(wpat(j));
+                    B8->data()[transb_mode ? j * s.K + k : k * s.N + j] =
+                        static_cast<int8_t>(wpat(j));
                 }
             }
             auto S = std::make_shared<core::Tensor<float>>(
@@ -446,14 +461,15 @@ int main(int argc, char **argv) {
             in = {A, B8, S};
         } else {
             auto B = std::make_shared<core::Tensor<uint16_t>>(
-                std::vector<int>{s.K, s.N});
+                std::vector<int>{transb_mode ? s.N : s.K,
+                                 transb_mode ? s.K : s.N});
             B->reserveOnCPU();
             for (int j = 0; j < s.N; ++j) {
                 const float wv = static_cast<float>(wpat(j));
                 uint16_t v = bf16_mode ? core::float_to_bf16(wv)
                                        : core::ITensor::fp32_to_fp16(wv);
                 for (int k = 0; k < s.K; ++k) {
-                    B->data()[k * s.N + j] = v;
+                    B->data()[transb_mode ? j * s.K + k : k * s.N + j] = v;
                 }
             }
             if (bf16_mode) {
@@ -477,6 +493,9 @@ int main(int argc, char **argv) {
         // are off. The A/B for what that costs at a prefill BENCH_M.
         if (bf16_mode && std::getenv("BENCH_BF16_WIDE") != nullptr) {
             op->setAttribute({{"bf16_wide", "1"}});
+        }
+        if (transb_mode && !w4_mode) {
+            op->setAttribute({{"transB", "1"}});
         }
         op->enable_replay(true);
         // GPU time comes from a timestamp pair recorded INSIDE the op's own
@@ -630,6 +649,9 @@ int main(int argc, char **argv) {
             op2->set_runtime_device(dev, cmdpool);
             if (bf16_mode && std::getenv("BENCH_BF16_WIDE") != nullptr) {
                 op2->setAttribute({{"bf16_wide", "1"}});
+            }
+            if (transb_mode && !w4_mode) {
+                op2->setAttribute({{"transB", "1"}});
             }
             auto gcmd = std::make_shared<VulkanCommandBuffer>(cmdpool, 0);
             VulkanQueryPool ts2(dev->getLogicalDevice(), 2);

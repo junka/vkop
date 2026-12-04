@@ -408,7 +408,10 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
         f.weight == WeightKind::kBf16 && f.bf16_wide && !f.act_bf16;
     c.tiled = c.fused && !kn.tile_disabled && w4_tile_ok && !bf16_wide &&
               (s.k % 16 == 0) && (s.m >= c.tiled_min_m) && !f.epi_bias &&
-              tiled_ok_n && (!c.weight_byte || (!f.transB && (s.n % 4 == 0)));
+              tiled_ok_n &&
+              (!c.weight_byte ||
+               (!f.transB && (s.n % 4 == 0)) ||
+               (f.transB && (s.k % 4 == 0)));
     // The 128x128 / 8x8-per-thread tile (MatMul's uPC.tile == 2) is worth about
     // 1.7x over the 64x64 tile once a block is not mostly padding. MatMul
     // enables it under these same conditions; mirror them here so the coopmat
@@ -422,13 +425,12 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
                            : (s.n >= 3072) ? 192
                            : (s.n >= 2048) ? 256
                                            : 1 << 30; // N<=1536: never
-    c.tile128 = c.tiled && c.fused && !c.weight_byte && !f.transB &&
+    c.tile128 = c.tiled && c.fused && !c.weight_byte &&
                 !f.epi_bias && (s.n % 8 == 0) && (s.k % 16 == 0) &&
                 !c.weight_4bit && (s.m >= t128_min_m) && (s.n >= 128);
 
     // The tile-split-K pair (TILED_KS_SPLIT/FOLD) has no quantized-B loader.
-    if (c.tiled && !c.weight_byte && !c.weight_4bit && !f.transB &&
-        s.k >= 256) {
+    if (c.tiled && !c.weight_byte && !c.weight_4bit && s.k >= 256) {
         const long blocks = static_cast<long>(s.batch) * up_div(s.n, 64) *
                             up_div(s.m, 64);
         const int want = ks_depth_for(c, blocks);

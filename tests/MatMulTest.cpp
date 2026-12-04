@@ -196,6 +196,11 @@ TEST(MatMulTest, MatMulBatchBroadcastWeight) {
         {2, 1, 256, 64, false},  // decode; batch*m <= 8 -> split-K GEMV
         {2, 16, 512, 96, false}, // batch*m > 8 -> coop, or the tile on non-coop
         {2, 3, 256, 64, true},   // transposed [N,K] weight
+        // transB weights now reach the tiled prefill kernels too: the 64-row
+        // tile's pipelined [column][k-pair] staging and the 128x128 tile's
+        // [k-pair][column] staging both feed the same FMA nest as the row form.
+        {1, 64, 256, 1024, true},   // 64-tile transB, several k-tiles
+        {1, 512, 256, 1024, true},  // 128x128 tile transB
     };
     for (const auto &c : cases) {
         MatMulBroadcastWeightTest<uint16_t> t(c.batch, c.m, c.k, c.n,
@@ -1972,6 +1977,12 @@ TEST(MatMulTest, MatMulInt8WeightOnlyBuffer) {
         {1, 13, 32, 16, false, false},   // one A row past a 64-row tile
         {1, 70, 64, 136, false, false},  // K over several k-tiles, partial block
         {2, 16, 32, 24, false, true},    // batched, so the tile grid's z matters
+        // Byte transB: the tile stages four consecutive K of ONE column per
+        // 32-bit word, so the column's byte stream has to be K-aligned and the
+        // epilogue still applies the per-output-column scale.
+        {1, 12, 16, 8, true, false},     // the m >= 12 gate exactly
+        {1, 70, 64, 136, true, false},   // several k-tiles, partial column block
+        {2, 16, 32, 24, true, true},     // batched byte transB
     };
     LOG_INFO("int8 MatMul, FP32");
     run_matmul_int8<float>(cases);

@@ -12389,6 +12389,142 @@ class KnWeightLayout:
                 inp["shape"] = list(dims)
 
 
+class DecodeTransbLayout:
+    """Opt-in: re-lay small/mid-N linears as [N, K] with transB=1.
+
+    KnWeightLayout deliberately lands every byte weight in [K, N] because the
+    WIDE split-K GEMV reads 16 columns per lane there. That wins whenever a
+    block covers a wide enough column stripe, but at decode (M=1) the small
+    projections (hidden-sized N) cover only 128-256 B of each K row and the
+    DRAM row buffer is mostly wasted. The same weight stored [N, K] lets the
+    transB GEMV walk K contiguously instead: measured on the 560X, 1.4-2x
+    faster for fp16 N>=2048 and int8 N in [2048, 6144].
+
+    This pass is the reverse of KnWeightLayout: it takes an exported [K, N]
+    weight that the kernels read with transB=0, transposes the payload to
+    [N, K] and sets transB=1. It is OFF by default and device-tuned through
+    the N band, because the crossover moves with the memory system (Apple's
+    much wider bus prefers the WIDE form at large N).
+
+    Only plain Linears qualify: one B consumer, no epilogue/fold attributes,
+    a statically known K, and A's K leading the payload (the check that the
+    matrix is really [K, N] and not a mis-declared transB=0). Deferred payloads
+    are re-laid band-wise by weight_stream at write time, so a 1.6 GB artifact
+    never enters RAM.
+    """
+
+    @staticmethod
+    def apply(dag_model, min_n=2048, max_n_fp16=12288, max_n_byte=6144,
+              verbose=True) -> int:
+        producer = {}
+        for n in dag_model.nodes.values():
+            for o in n.outputs:
+                producer[o["name"]] = n
+        uses = defaultdict(list)
+        for n in dag_model.nodes.values():
+            for i, inp in enumerate(n.inputs):
+                uses[inp["name"]].append((n, i))
+
+        deferred = getattr(dag_model, "deferred_weights", {}) or {}
+        moved = 0
+        kept = 0
+        skipped = Counter()
+        from . import weight_stream as _ws
+        for name, init in list(dag_model.initializers.items()):
+            dtype = init.data_type
+            entry = deferred.get(name)
+            if entry is not None and entry.get("quant"):
+                dtype = entry.get("data_type", dtype)
+            byte = KnWeightLayout.is_byte_value_type(dtype)
+            if not (byte or dtype == onnx.TensorProto.FLOAT16):
+                continue
+            if entry is not None:
+                if entry.get("transposed") is True:
+                    skipped["deferred source is already [N, K]"] += 1
+                    continue
+                if entry.get("out_bf16") or entry.get("keep_bf16"):
+                    # The fp16 reverse writer re-lays raw 2-byte elements and
+                    # has no bf16 rounding step; mixing the two would silently
+                    # store fp16 bits where the reader expects bf16.
+                    skipped["payload is re-encoded as bf16"] += 1
+                    continue
+                if any(entry.get(k) for k in
+                       ("lane_major", "interleave", "stack", "kq_group",
+                        "transpose_payload")):
+                    skipped["deferred entry already re-laid"] += 1
+                    continue
+            readers = uses.get(name, [])
+            if not readers:
+                continue
+            chain = _ws.view_chain_to_weight(uses, name)
+            if chain is None:
+                ops = {n.op_type for n, _ in readers}
+                skipped[f"consumed by {sorted(ops - {'MatMul'})}"] += 1
+                continue
+            node, operand = chain[-1]
+            if node.op_type != "MatMul":
+                skipped[f"consumed by {node.op_type}"] += 1
+                continue
+            if operand != 1:
+                skipped["shared or not the B operand"] += 1
+                continue
+            attrs = node.attributes or {}
+            if set(attrs) - {"transB"}:
+                # Anything else (epilogue, col_bias, down_act, ...) selects a
+                # kernel path this pass has no measurements for.
+                skipped[f"has attributes {sorted(set(attrs) - {'transB'})}"] += 1
+                continue
+            dims = [int(d) for d in init.dims]
+            if len(dims) != 2:
+                skipped[f"{dims} is not a plain 2-D matrix"] += 1
+                continue
+            kk, n = dims
+            if int(attrs.get("transB", 0) or 0) == 1:
+                kept += 1
+                continue
+            k = KnWeightLayout._activation_k(dag_model, node, producer)
+            if k is None:
+                skipped["A's K is not statically known"] += 1
+                continue
+            if kk != k:
+                skipped[f"{dims} does not have K={k} leading"] += 1
+                continue
+            if not (min_n <= n <= (max_n_byte if byte else max_n_fp16)):
+                skipped[f"N={n} outside the measured band"] += 1
+                continue
+            if byte and (kk % 4 or n % 4):
+                skipped["byte payload needs K%4==0 and N%4==0"] += 1
+                continue
+            if not byte and (kk % 16 or n % 8):
+                skipped["fp16 payload needs K%16==0 and N%8==0"] += 1
+                continue
+
+            new_dims = [n, kk]
+            if entry is not None:
+                entry["src_dims"] = (kk, n)
+                entry["dims"] = (n, kk)
+                entry["transpose_payload_to_nk"] = True
+            else:
+                arr = numpy_helper.to_array(init)
+                if arr.ndim != 2 or arr.shape != (kk, n):
+                    skipped["payload does not match its declared dims"] += 1
+                    continue
+                new_init = numpy_helper.from_array(
+                    np.ascontiguousarray(arr.T), name)
+                new_init.data_type = dtype
+                dag_model.initializers[name] = new_init
+            node.attributes["transB"] = 1
+            KnWeightLayout._retag_input(dag_model, node, name, new_dims)
+            moved += 1
+
+        if verbose:
+            print(f"[transb] {moved} weight(s) re-laid as [N, K] with transB=1; "
+                  f"{kept} already [N, K]")
+            for reason, count in sorted(skipped.items(), key=lambda kv: -kv[1]):
+                print(f"[transb]   {count} left as exported: {reason}")
+        return moved
+
+
 class PreQuantizedWeights:
     """Import weights that arrive ALREADY quantized, as ONNX DequantizeLinear.
 

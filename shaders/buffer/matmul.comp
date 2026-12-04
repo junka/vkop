@@ -2573,6 +2573,30 @@ void store_b_n(uint vb0, uint vb1) {
     sB[(kr + 8) * SBROW + cp] = TILE_STB2(vb1);
 }
 
+// transB register-staged twin of fetch_b_n/store_b_n: same [col][k-pair]
+// packing as tile_load_b_t, but the global words sit in registers while the
+// FMA nest on the previous tile runs. Without the split each warp stalls on
+// its own load before it can reach the FMA, which is what made the transB
+// tiled nest measurably slower than the row-major one.
+void fetch_b_t(int b, int col0, int kw, int halfK, out uint vb0, out uint vb1) {
+    int l = tile_tid();
+    int row = l >> 3;
+    int kt = l & 7;
+    vb0 = (col0 + row < uPC.N)
+              ? uInputB.data[(b * uPC.N + col0 + row) * halfK + kw + kt] : 0u;
+    int row2 = row + 32;
+    vb1 = (col0 + row2 < uPC.N)
+              ? uInputB.data[(b * uPC.N + col0 + row2) * halfK + kw + kt] : 0u;
+}
+
+void store_b_t(uint vb0, uint vb1) {
+    int l = tile_tid();
+    int row = l >> 3;
+    int kt = l & 7;
+    sB[row * SROW + kt] = TILE_STB2(vb0);
+    sB[(row + 32) * SROW + kt] = TILE_STB2(vb1);
+}
+
 // Byte-quantized weight, B is [batch, K, N] (the only layout a quantizer can
 // emit). One thread stages the four columns of one K row that a single 32-bit
 // weight word holds, decodes them, and writes the two half2 words the tile's
@@ -2597,6 +2621,27 @@ void tile_load_b_w8(int b, int col0, int kk) {
     }
     sB[kr * SBROW + 2 * quad] = (col + 1 < uPC.N) ? TILE_PK2(w.xy) : 0u;
     sB[kr * SBROW + 2 * quad + 1] = (col + 3 < uPC.N) ? TILE_PK2(w.zw) : 0u;
+}
+
+// Byte transB twin of tile_load_b_w8: B is [batch, N, K] and one 32-bit word
+// holds four consecutive K values of ONE column, so no transposition is
+// needed -- unpack_w8 already hands back the four taps in K order. The tile
+// is staged in the same [column][k-pair] packing tile_fma_t reads, and the
+// per-column dequant scale stays in the epilogue exactly as in the row form.
+void tile_load_b_w8_t(int b, int col0, int kk) {
+    int l = tile_tid();
+    int col = l & 63;       // 64 columns of the tile
+    int kg = l >> 6;        // 4 four-K groups per column
+    vec4 w = vec4(0.0);
+    int gc = col0 + col;
+    if (gc < uPC.N) {
+        // K % 4 == 0 (host-checked) aligns each column's byte stream, so the
+        // 4-K word never straddles a column boundary.
+        w = unpack_w8(uInputB.data[((b * uPC.N + gc) * (uPC.K >> 2)) +
+                                  (kk >> 2) + kg]);
+    }
+    sB[col * SROW + 2 * kg] = TILE_PK2(w.xy);
+    sB[col * SROW + 2 * kg + 1] = TILE_PK2(w.zw);
 }
 
 // 4-bit weight (int4 / uint4 / nf4 / nvfp4), B is [batch, K, N] nibble-packed.
@@ -2788,12 +2833,44 @@ void matmul16_tiled() {
     // dispatch is the whole [0, K). Under the tile-split-K dispatch it is one
     // slice, and a nest that walked [0, K) instead would deposit a partial over
     // the wrong K for every block above rk = 0.
-    if (uPC.transB != 0) {
+    if (uPC.transB != 0 && uPC.weight_int8 != 0) {
+        // Byte transB: the staged tile is already in the [column][k-pair]
+        // packing tile_fma_t reads, so this nest only swaps the loader.
         for (int kk = k0; kk < kstop; kk += TILE_K) {
             tile_load_a(b, row0, kk >> 1, halfK);
-            tile_load_b_t(bb, col0, kk >> 1, halfK);
+            tile_load_b_w8_t(bb, col0, kk);
             barrier();
             tile_fma_t(acc, lr, lc);
+            barrier();
+        }
+    } else if (uPC.transB != 0) {
+        // Same two-deep split as the row-major nest below: fetch tile t+1
+        // before the FMA nest of tile t, store it after the barrier that
+        // retires tile t's readers. The K walk is [k0, kstop) so a tile-split
+        // slice never prefetches past its own cut.
+        const int klo_t = k0;
+        int ntile_t = (kstop - k0) / TILE_K;
+        uint va0, va1, vb0, vb1;
+        if (ntile_t > 0) {
+            fetch_a(b, row0, klo_t >> 1, halfK, va0, va1);
+            fetch_b_t(bb, col0, klo_t >> 1, halfK, vb0, vb1);
+            store_a(va0, va1);
+            store_b_t(vb0, vb1);
+        }
+        barrier();
+        for (int t = 0; t < ntile_t; ++t) {
+            if (t + 1 < ntile_t) {
+                fetch_a(b, row0, (klo_t + (t + 1) * TILE_K) >> 1, halfK,
+                        va0, va1);
+                fetch_b_t(bb, col0, (klo_t + (t + 1) * TILE_K) >> 1, halfK,
+                          vb0, vb1);
+            }
+            tile_fma_t(acc, lr, lc);
+            barrier();
+            if (t + 1 < ntile_t) {
+                store_a(va0, va1);
+                store_b_t(vb0, vb1);
+            }
             barrier();
         }
     } else if (uPC.w4 != 0) {
@@ -2915,6 +2992,17 @@ void matmul16_tiled128() {
     bool b_ok = col0 + bo * 8 + 7 < uPC.N;
     int b_base = ((bb * uPC.K + bk) * uPC.N + col0 + bo * 8) >> 3;
     int b_step = (16 * uPC.N) >> 3;
+    // transB twin of the staging above: a [N, K] column contributes one word
+    // per k-pair, so the block stages 128 columns x 8 k-pairs = 1024 words,
+    // exactly the B window used by the row layout. Thread t takes 4
+    // consecutive k-pairs (16 B, uvec4) of column t>>1; a warp therefore
+    // covers 16 columns x 32 B, the widest contiguous run this layout can
+    // issue per column. The FMA below unpacks the (k even, k odd) halves.
+    const bool TB = uPC.transB != 0;
+    int tcol = tid >> 1;
+    int tkh = tid & 1;
+    bool t_ok = TB && (col0 + tcol < uPC.N);
+    int tb_base = TB ? (((bb * uPC.N + col0 + tcol) * halfK + tkh * 4) >> 2) : 0;
     uvec4 wb = uvec4(0u);
     vec4 acc[8][2];
     acc[0][0] = vec4(0.0);
@@ -2942,19 +3030,32 @@ void matmul16_tiled128() {
     if (a_ok1) wa1 = uInputA.data[a_base + 1 * a_rs];
     if (a_ok2) wa2 = uInputA.data[a_base + 2 * a_rs];
     if (a_ok3) wa3 = uInputA.data[a_base + 3 * a_rs];
-    if (b_ok) wb = uInputB4.data4[b_base + 0];
+    if (TB) {
+        if (t_ok) wb = uInputB4.data4[tb_base];
+    } else if (b_ok) {
+        wb = uInputB4.data4[b_base + 0];
+    }
     for (int t = 0; t < ntile; ++t) {
         barrier();
         sB[(ar + 0) * 8 + akt] = wa0;
         sB[(ar + 32) * 8 + akt] = wa1;
         sB[(ar + 64) * 8 + akt] = wa2;
         sB[(ar + 96) * 8 + akt] = wa3;
-        int bw = 1024 + bk * 64 + bo * 4;
         uvec4 wbs = TILE_STB8(wb);
-        sB[bw + 0] = wbs.x;
-        sB[bw + 1] = wbs.y;
-        sB[bw + 2] = wbs.z;
-        sB[bw + 3] = wbs.w;
+        if (TB) {
+            if (t_ok) {
+                sB[1024 + (tkh * 4 + 0) * 128 + tcol] = wbs.x;
+                sB[1024 + (tkh * 4 + 1) * 128 + tcol] = wbs.y;
+                sB[1024 + (tkh * 4 + 2) * 128 + tcol] = wbs.z;
+                sB[1024 + (tkh * 4 + 3) * 128 + tcol] = wbs.w;
+            }
+        } else {
+            int bw = 1024 + bk * 64 + bo * 4;
+            sB[bw + 0] = wbs.x;
+            sB[bw + 1] = wbs.y;
+            sB[bw + 2] = wbs.z;
+            sB[bw + 3] = wbs.w;
+        }
         barrier();
         if (t + 1 < ntile) {
             int ao = a_base + (t + 1) * 8;
@@ -2962,8 +3063,56 @@ void matmul16_tiled128() {
             if (a_ok1) wa1 = uInputA.data[ao + 1 * a_rs];
             if (a_ok2) wa2 = uInputA.data[ao + 2 * a_rs];
             if (a_ok3) wa3 = uInputA.data[ao + 3 * a_rs];
-            if (b_ok) wb = uInputB4.data4[b_base + (t + 1) * b_step];
+            if (TB) {
+                if (t_ok) wb = uInputB4.data4[tb_base + (t + 1) * 2];
+            } else if (b_ok) {
+                wb = uInputB4.data4[b_base + (t + 1) * b_step];
+            }
         }
+        if (TB) {
+#pragma unroll
+            for (int kt = 0; kt < 8; ++kt) {
+                vec2 a00 = TILE_UA2(sB[(0 + ty * 4 + 0) * 8 + kt]);
+                vec2 a01 = TILE_UA2(sB[(0 + ty * 4 + 1) * 8 + kt]);
+                vec2 a02 = TILE_UA2(sB[(0 + ty * 4 + 2) * 8 + kt]);
+                vec2 a03 = TILE_UA2(sB[(0 + ty * 4 + 3) * 8 + kt]);
+                vec2 a10 = TILE_UA2(sB[(64 + ty * 4 + 0) * 8 + kt]);
+                vec2 a11 = TILE_UA2(sB[(64 + ty * 4 + 1) * 8 + kt]);
+                vec2 a12 = TILE_UA2(sB[(64 + ty * 4 + 2) * 8 + kt]);
+                vec2 a13 = TILE_UA2(sB[(64 + ty * 4 + 3) * 8 + kt]);
+                // One word = (k even, k odd) of one column, so the 4-column
+                // vectors are built by picking .x / .y from four neighbours.
+                int bs0 = 1024 + kt * 128 + tx * 4;
+                vec2 b0 = TILE_UB2(sB[bs0 + 0]);
+                vec2 b1 = TILE_UB2(sB[bs0 + 1]);
+                vec2 b2 = TILE_UB2(sB[bs0 + 2]);
+                vec2 b3 = TILE_UB2(sB[bs0 + 3]);
+                vec4 p0 = vec4(b0.x, b1.x, b2.x, b3.x);
+                vec4 q0 = vec4(b0.y, b1.y, b2.y, b3.y);
+                vec2 c0 = TILE_UB2(sB[bs0 + 64]);
+                vec2 c1 = TILE_UB2(sB[bs0 + 65]);
+                vec2 c2 = TILE_UB2(sB[bs0 + 66]);
+                vec2 c3 = TILE_UB2(sB[bs0 + 67]);
+                vec4 p1 = vec4(c0.x, c1.x, c2.x, c3.x);
+                vec4 q1 = vec4(c0.y, c1.y, c2.y, c3.y);
+                acc[0][0] += a00.x * p0 + a00.y * q0;
+                acc[0][1] += a00.x * p1 + a00.y * q1;
+                acc[1][0] += a01.x * p0 + a01.y * q0;
+                acc[1][1] += a01.x * p1 + a01.y * q1;
+                acc[2][0] += a02.x * p0 + a02.y * q0;
+                acc[2][1] += a02.x * p1 + a02.y * q1;
+                acc[3][0] += a03.x * p0 + a03.y * q0;
+                acc[3][1] += a03.x * p1 + a03.y * q1;
+                acc[4][0] += a10.x * p0 + a10.y * q0;
+                acc[4][1] += a10.x * p1 + a10.y * q1;
+                acc[5][0] += a11.x * p0 + a11.y * q0;
+                acc[5][1] += a11.x * p1 + a11.y * q1;
+                acc[6][0] += a12.x * p0 + a12.y * q0;
+                acc[6][1] += a12.x * p1 + a12.y * q1;
+                acc[7][0] += a13.x * p0 + a13.y * q0;
+                acc[7][1] += a13.x * p1 + a13.y * q1;
+            }
+        } else {
 #pragma unroll
         for (int kt = 0; kt < 8; ++kt) {
             vec2 a00 = TILE_UA2(sB[(0 + ty * 4 + 0) * 8 + kt]);
@@ -2996,6 +3145,7 @@ void matmul16_tiled128() {
             acc[6][1] += a12.x * p1 + a12.y * q1;
             acc[7][0] += a13.x * p0 + a13.y * q0;
             acc[7][1] += a13.x * p1 + a13.y * q1;
+        }
         }
     }
     { int grow = row0 + 0 + ty * 4 + 0;

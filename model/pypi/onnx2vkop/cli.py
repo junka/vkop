@@ -383,6 +383,20 @@ Examples:
              "compatible with --unify/--rgba.",
     )
     parser.add_argument(
+        "--transb-decode", action="store_true",
+        help="Re-lay small/mid-N linear weights as [N, K] with transB=1 so the "
+             "decode (M=1) split-K GEMV walks K contiguously instead of reading "
+             "128-256 B of each K row. Measured on a Radeon Pro 560X: fp16 "
+             "N>=2048 1.4-2x, int8 N in [2048, 6144] 1.25-1.57x faster than the "
+             "[K, N] WIDE form; prefill keeps the tiled/coop kernels, whose "
+             "transB staging lands within ~1.15x of the row layout. Off by "
+             "default because the crossover is device-dependent (wide-bus GPUs "
+             "prefer [K, N] at large N). Band: VKOP_TRANSB_MIN_N / "
+             "VKOP_TRANSB_MAX_N (default 2048 / 12288; int8 caps at 6144). "
+             "Plain MatMul B operands only -- folds, epilogues and 4-bit "
+             "weights are left as exported.",
+    )
+    parser.add_argument(
         "--group-size", type=int, default=64,
         help="Values of K sharing one fp32 scale for -q int4/nf4 (and one "
              "fp16 scale/min pair for -q kq2/kq3/kq4, a multiple of 32), and for "

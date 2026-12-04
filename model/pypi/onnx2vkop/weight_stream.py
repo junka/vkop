@@ -502,7 +502,8 @@ def mark_bf16_payload(deferred: Dict[str, dict], name: str, init,
     entry = deferred.get(name)
     if entry is None:
         return False
-    for key in ("quant", "lane_major", "transpose_payload", "src_dims"):
+    for key in ("quant", "lane_major", "transpose_payload",
+                "transpose_payload_to_nk", "src_dims"):
         if entry.get(key) is not None:
             return False
     src = entry.get("src_dtype", entry.get("data_type"))
@@ -1275,6 +1276,11 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
             part.update(location=loc, offset=off, length=n)
             written += write_payload(part, out_f, base_dir, dag_model)
         return written
+    if entry.get("transpose_payload_to_nk"):
+        # Only fp16 pass-through entries carry this: quantized ones dispatch in
+        # _write_quantized. The source is [K, N] and the side table promises
+        # [N, K], so the copy is a banded transpose, not a straight copy.
+        return _write_fp16_transposed_to_nk(entry, out_f, base_dir)
     path = source_read_path(entry, out_f, base_dir)
     remaining = entry["length"]
     # A row bf16_weights flipped (--keep-bf16: the weight lands in a slot the
@@ -1547,6 +1553,9 @@ def _write_quantized(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
     if entry.get("quant") in _KQ_FORMATS:
         return _write_kq(entry, out_f, dag_model, base_dir)
 
+    if entry.get("transpose_payload_to_nk"):
+        return _write_quantized_transposed_to_nk(entry, out_f, base_dir,
+                                                 dag_model)
     if entry.get("transpose_payload"):
         return _write_quantized_transposed(entry, out_f, base_dir, dag_model)
 
@@ -1763,10 +1772,116 @@ def _write_int4_transposed(entry: dict, out_f, reader, codes) -> int:
     return total
 
 
+def _write_quantized_transposed_to_nk(entry: dict, out_f, base_dir: str,
+                                      dag_model=None) -> int:
+    """Write a quantized [K, N] source as the [N, K] payload a transB=1 weight
+    declares.
+
+    This is the inverse of `_write_quantized_transposed` and exists for the
+    converter's opt-in decode layout: the checkpoint/export already stores
+    [K, N] (transB=0), and a small-N GEMV reads it K-contiguously only when the
+    payload is [N, K]. Each band is [rows, N] of K rows, so one transpose in
+    RAM turns it into N contiguous K slices of `rows` bytes -- the writes are
+    still whole bands, just aimed at `n * K + offset` instead of a sequential
+    stream. The per-column scale is unchanged: it indexes the output column
+    in both layouts.
+    """
+    from . import quant_payload
+
+    if entry.get("transposed"):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}' asks for a [N, K] payload but "
+            f"its source is already [N, K]; the reverse re-lay needs a [K, N] "
+            f"source")
+    reader = quant_payload.reader_for(
+        entry, entry["name"],
+        path_for=lambda e: source_read_path(e, out_f, base_dir))
+    scale = (scale_values_for(entry, dag_model) if dag_model is not None
+             else entry.get("scale_values"))
+    if scale is None:
+        scale = quant_payload.scale_for(entry["quant"], reader, False)
+    codes = quant_payload.code_byte(entry["quant"], reader, scale, False)
+
+    src_k, src_n = reader.k, reader.n          # file layout: [K, N]
+    dst_n, dst_k = (int(d) for d in entry["dims"])
+    if (dst_n, dst_k) != (src_n, src_k):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}': the side table promises "
+            f"[{dst_n}, {dst_k}] but the source is [{src_k}, {src_n}]; a "
+            f"reverse re-lay must be the same matrix the other way round")
+
+    out_f.flush()
+    base = out_f.tell()
+    pwrite = _pwrite_for(out_f)
+    done = 0
+    for offset, band in reader.bands(block=_TRANSPOSED_BAND_ROWS):
+        rows = band.shape[0]
+        q = codes(offset, band)
+        if q.shape != (rows, src_n):
+            raise DeferredWeightError(
+                f"deferred weight '{entry['name']}': band {offset} quantized to "
+                f"{q.shape}, expected {(rows, src_n)}")
+        t = np.ascontiguousarray(q.T)  # [N, rows]
+        for n in range(src_n):
+            pwrite(out_f, t[n].tobytes(), base + n * dst_k + offset)
+        done += rows
+    if done != src_k:
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}': source bands covered {done} of "
+            f"{src_k} K rows")
+    total = src_k * src_n
+    out_f.seek(base + total)
+    return total
+
+
+def _write_fp16_transposed_to_nk(entry: dict, out_f, base_dir: str) -> int:
+    """Byte-identical twin of `_write_quantized_transposed_to_nk` for an fp16
+    payload: no scale, no encode, just the [K, N] source re-laid as [N, K]."""
+    from . import quant_payload
+
+    if entry.get("transposed"):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}' asks for a [N, K] payload but "
+            f"its source is already [N, K]; the reverse re-lay needs a [K, N] "
+            f"source")
+    if entry.get("out_bf16") or entry.get("keep_bf16"):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}': the reverse re-lay writes raw "
+            f"fp16 elements and cannot also re-encode the payload as bf16")
+    reader = quant_payload.reader_for(
+        entry, entry["name"],
+        path_for=lambda e: source_read_path(e, out_f, base_dir))
+    src_k, src_n = reader.k, reader.n
+    dst_n, dst_k = (int(d) for d in entry["dims"])
+    if (dst_n, dst_k) != (src_n, src_k):
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}': the side table promises "
+            f"[{dst_n}, {dst_k}] but the source is [{src_k}, {src_n}]")
+    out_f.flush()
+    base = out_f.tell()
+    pwrite = _pwrite_for(out_f)
+    done = 0
+    for offset, band in reader.bands(block=_TRANSPOSED_BAND_ROWS):
+        rows = band.shape[0]
+        # bands() hands back float32; the payload is fp16, and fp16 -> fp32 ->
+        # fp16 is bit-exact, so the cast restores the source bits.
+        t = np.ascontiguousarray(band.T.astype(np.float16))  # [N, rows]
+        for n in range(src_n):
+            pwrite(out_f, t[n].tobytes(),
+                   base + (n * dst_k + offset) * 2)
+        done += rows
+    if done != src_k:
+        raise DeferredWeightError(
+            f"deferred weight '{entry['name']}': source bands covered {done} of "
+            f"{src_k} K rows")
+    total = src_k * src_n * 2
+    out_f.seek(base + total)
+    return total
+
+
 def _write_quantized_transposed(entry: dict, out_f, base_dir: str,
                                dag_model=None) -> int:
     """Write a quantized [N, K] source as the [K, N] payload the side table says.
-
     The source band is [rows, K] with `rows` consecutive output columns, so one
     band fills a `rows`-byte slice of EVERY output row: for k in [0, K) the
     codes of column n at row k land at `k * N + n`. Reading stays sequential

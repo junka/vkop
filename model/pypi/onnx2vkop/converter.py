@@ -32,6 +32,7 @@ try:
         InitializerMerger,
         ONNXOptimizer,
         KnWeightLayout,
+        DecodeTransbLayout,
         PreQuantizedWeights,
         Quantizer,
         RGBAConverter,
@@ -62,6 +63,7 @@ except ImportError:
         InitializerMerger,
         ONNXOptimizer,
         KnWeightLayout,
+        DecodeTransbLayout,
         PreQuantizedWeights,
         Quantizer,
         RGBAConverter,
@@ -1566,6 +1568,20 @@ class ModelConverter:
         # time. KnWeightLayout explains the decision rule and why the transpose
         # follows the quantize rather than preceding it.
         KnWeightLayout.apply(dag_model)
+
+        # Opt-in decode layout: re-lay the small/mid-N linears as [N, K] with
+        # transB=1 so the decode GEMV walks K contiguously. Measured band (see
+        # DecodeTransbLayout): fp16 N>=2048, int8 N in [2048, 6144], and only
+        # for plain B operands -- folds and epilogues choose other kernels.
+        # VKOP_TRANSB_MIN_N / VKOP_TRANSB_MAX_N let a deployment retune the
+        # band per device without a code change; the pass stays off unless
+        # asked for, because the crossover moves with the memory system.
+        if getattr(args, "transb_decode", False):
+            import os as _os
+            DecodeTransbLayout.apply(
+                dag_model,
+                min_n=int(_os.environ.get("VKOP_TRANSB_MIN_N", "2048")),
+                max_n_fp16=int(_os.environ.get("VKOP_TRANSB_MAX_N", "12288")))
 
         # Every consumer-driven weight layout is settled by now: the fusion
         # passes that fold a Transpose or a Q/DQ pair have re-pointed each

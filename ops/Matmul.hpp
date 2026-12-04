@@ -3024,7 +3024,7 @@ class MatMulBuffer : public BufferFactory {
                                                  : (1 << 30);
             // The _bf16 module's 128x128 tile stages raw bf16 words and
             // decodes them to fp32 in the FMA (TILE_UA2/UB2 in matmul.comp).
-            if (t128_on && fp16_ != 0 && para_.transB == 0 &&
+            if (t128_on && fp16_ != 0 &&
                 para_.weight_int8 == 0 && para_.w4 == 0 &&
                 para_.epi_bias == 0 && n % 8 == 0 && k % 16 == 0 &&
                 n >= 128 && m >= t128_min_m) {
