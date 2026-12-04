@@ -222,6 +222,12 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # PPU optimum: 16 MMAs per K tile amortize the staging.
         "buffer_matmul_coop16_8x2",
         "buffer_matmul_coop16_4x2",
+        # SELF_PACK builds of the same two: the epilogue writes packed half2
+        # straight to the output, dropping the flat-scratch deposit and the
+        # separate pack dispatch. The host picks between them per node (N must
+        # be even), so both must travel with every MatMul.
+        "buffer_matmul_coop16_8x2_selfpack",
+        "buffer_matmul_coop16_4x2_selfpack",
         # BDA table builds of the two ACC geometries.
         "buffer_matmul_coop16_2x1_bda",
         "buffer_matmul_coop16_2x2_bda",

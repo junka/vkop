@@ -1076,6 +1076,18 @@ vkop_shader_variant(buffer_matmul_coop16_8x2 buffer/matmul_coop16
 # tile's grid is too narrow. 118 vector registers, no spill.
 vkop_shader_variant(buffer_matmul_coop16_4x2 buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=2)
+# SELF_PACK builds of both: the epilogue packs half2 straight into the output
+# instead of depositing flat fp32 in the scratch buffer for the separate pack
+# pass. That pass is not free -- on PPU it measured 630 us of a 1763 us
+# dispatch at m=1024, n=k=4096 (38 GB/s: one thread per output word re-reading
+# what the GEMM just wrote), so fusing it removes 36% of the route's time and
+# 48 MB of traffic. Only valid when N is even (a lane's output pairs must not
+# straddle a row) and the output is fp16 half2, so the host keeps the scratch
+# build for odd N, bf16 output and the SwiGLU fold.
+vkop_shader_variant(buffer_matmul_coop16_8x2_selfpack buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2 -DSELF_PACK)
+vkop_shader_variant(buffer_matmul_coop16_4x2_selfpack buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=2 -DSELF_PACK)
 # BDA table builds of the two ACC geometries.
 vkop_shader_variant(buffer_matmul_coop16_2x1_bda buffer/matmul_coop16
                     -DACC_M=2 -DACC_N=1 -DBDA)

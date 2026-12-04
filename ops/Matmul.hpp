@@ -2340,6 +2340,16 @@ class MatMulBuffer : public BufferFactory {
                         ds = geo->ds;
                         bm = geo->bm;
                         bn = geo->bn;
+                        // Prefer the SELF_PACK build of the same geometry when
+                        // this node can use it: it writes the packed output
+                        // itself, so the whole scratch + pack dispatch (36% of
+                        // this route's time on PPU) disappears.
+                        if (coop_selfpack_ok(n) &&
+                            coop_geo_selfpack_pipeline(*geo) != nullptr) {
+                            pipe = geo->pipe_sp;
+                            ds = geo->ds_sp;
+                            no_pack = true;
+                        }
                     }
                 }
             }
@@ -3467,6 +3477,14 @@ class MatMulBuffer : public BufferFactory {
         VkDescriptorSet bda_ds = VK_NULL_HANDLE;
         bool no_bytes = false; // this op's archive lacks the key
         bool refused = false;  // driver rejected the module
+        // -DSELF_PACK build of the same geometry: the epilogue packs half2 into
+        // the output itself, so no scratch write and no pack dispatch. Uses
+        // the same descriptor layout and push constants; only the epilogue
+        // differs. Probed on first use like the geometry itself.
+        VulkanPipeline *pipe_sp = nullptr;
+        VkDescriptorSet ds_sp[vkop::kInflight] = {nullptr};
+        bool sp_no_bytes = false;
+        bool sp_refused = false;
     };
     CoopGeo coop_geos_[4] = {
         {"buffer_matmul_coop16_8x2", 256, 128, 23},
@@ -3475,6 +3493,63 @@ class MatMulBuffer : public BufferFactory {
         {"buffer_matmul_coop16_2x1", 64, 64, 21},
     };
     std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_pipes_;
+    std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_sp_pipes_;
+
+    // Whether the SELF_PACK epilogue can stand in for the scratch + pack pass
+    // for this node: it writes packed half2 OUTPUT itself, so the scratch must
+    // not be carrying anything else (the SwiGLU fold and the bf16 activation
+    // output both need the flat fp32 pass) and N must be even so no output
+    // word straddles a row boundary. `n` is the OUTPUT width here.
+    bool coop_selfpack_ok(int n) const {
+        return (n & 1) == 0 && !swiglu_in_pack_ && !down_act_ && fp16_ == 1 &&
+               !swiglu_;
+    }
+
+    VulkanPipeline *coop_geo_selfpack_pipeline(CoopGeo &g) {
+        if (g.pipe_sp != nullptr) {
+            return g.pipe_sp;
+        }
+        if (g.sp_no_bytes || g.sp_refused) {
+            return nullptr;
+        }
+        if (coop_geo_pipeline(g) == nullptr) {
+            return nullptr;
+        }
+        const std::string key = std::string(g.key) + "_selfpack";
+        std::pair<const uint32_t *, uint32_t> spv;
+        try {
+            spv = resolve_spv(key);
+        } catch (const std::exception &) {
+            g.sp_no_bytes = true;
+            return nullptr;
+        }
+        try {
+            bool use_uab = update_after_bind_ &&
+                           m_dev_->is_support_descriptor_update_after_bind();
+            auto pipe = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>{
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE},
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), use_uab, 0, pipeline_cache_);
+            for (auto &d : g.ds_sp) {
+                d = pipe->allocDescriptorSets();
+            }
+            g.pipe_sp = pipe.get();
+            coop_geo_sp_pipes_.push_back(std::move(pipe));
+        } catch (const std::exception &e) {
+            g.sp_refused = true;
+            std::fprintf(stderr,
+                         "[vkop] coopmat %dx%d SELF_PACK MatMul pipeline "
+                         "rejected (%s); the scratch+pack route stays\n",
+                         g.bm, g.bn, e.what());
+            return nullptr;
+        }
+        return g.pipe_sp;
+    }
 
     VulkanPipeline *coop_geo_pipeline(CoopGeo &g) {
         if (g.pipe != nullptr) {

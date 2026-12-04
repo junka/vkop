@@ -294,11 +294,21 @@ const int B_WORDS = B_ELEMS / 2;
 //
 // transB == 0 is part of that condition: a [N, K] weight puts the two halves
 // of a word K apart, so only the guarded path can assemble it.
+//
+// Both fetches stay in UNSIGNED arithmetic until the final address. The walk
+// is non-negative by construction (LocalInvocationIndex * A_ELEMS), but that is
+// a fact about the GLSL types, not something the backend can see after an
+// int(...) cast: with int operands `/ K_BLOCK` and `% K_BLOCK` lower to the
+// full signed sequence -- v.shra sign-extend, v.shrl, v.madl, v.and mask, ~13
+// instructions for one divide and one modulo -- because a negative numerator
+// would need rounding toward zero. As uint they are a shift and a mask, and
+// K_BLOCK / BN are powers of two for every build.
 void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
                   out uint va[A_WORDS]) {
-    int e0 = int(gl_LocalInvocationIndex) * A_ELEMS;
-    int h = m0 + e0 / K_BLOCK;            // this thread's one row
-    int w0 = (a_base + h * K + k_base + e0 % K_BLOCK) >> 1;
+    const uint e0 = gl_LocalInvocationIndex * uint(A_ELEMS);
+    const int h = m0 + int(e0 / uint(K_BLOCK));   // this thread's one row
+    const int w0 =
+        (a_base + h * K + k_base + int(e0 % uint(K_BLOCK))) >> 1;
     FETCH_A_BODY
 }
 
@@ -323,9 +333,10 @@ void fetch_a(int a_base, int m0, int k_base, int M, int K,
 
 void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
                   out uint vb[B_WORDS]) {
-    int e0 = int(gl_LocalInvocationIndex) * B_ELEMS;
-    int kk = k_base + e0 / BN;            // this thread's one row
-    int w0 = (b_base + kk * N + n0 + e0 % BN) >> 1;
+    const uint e0 = gl_LocalInvocationIndex * uint(B_ELEMS);
+    const int kk = k_base + int(e0 / uint(BN));   // this thread's one row
+    const int w0 =
+        (b_base + kk * N + n0 + int(e0 % uint(BN))) >> 1;
     FETCH_B_BODY
 }
 
@@ -410,6 +421,48 @@ void store_b(in uint vb[B_WORDS], int buf) {
 // Scatter one accumulator tile from the subgroup's private shC slot to the flat
 // fp32 scratch buffer. Global element index:
 //   C[batch, m0 + (sgy*ACC_M+ai)*16 + row, n0 + (sgx*ACC_N+aj)*16 + col]
+#ifdef SELF_PACK
+// Pack straight into the output, skipping the flat-scratch round trip.
+//
+// Each lane owns ELEMS consecutive columns of ONE row (ELEMS = M_BLOCK*N_BLOCK
+// / 32 = 8 for a 16x16 tile, and the lane*ELEMS offset is a multiple of ELEMS
+// < N_BLOCK, so it never crosses a row). A lane's start column is therefore
+// always even, and with an EVEN N every fp32 pair it holds falls inside a
+// single output word -- which is exactly what buffer_matmul_pack.comp would
+// have produced from the scratch, minus the 48 MB of extra traffic. That pass
+// measured 630 us of a 1763 us dispatch at m=1024 (n=k=4096): 38 GB/s, because
+// one thread per word re-reads what the GEMM just wrote. See the host's
+// SELF_PACK gating in ops/Matmul.hpp.
+void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
+                  int n0, int M, int N, int c_base) {
+    const int ELEMS = (M_BLOCK * N_BLOCK) / 32;
+    const int NW = ELEMS / 2;
+    const int e0 = int(lane) * ELEMS;
+    const int hg = m0 + (sgy * ACC_M + ai) * M_BLOCK + e0 / N_BLOCK;
+    const int wg = n0 + (sgx * ACC_N + aj) * N_BLOCK + e0 % N_BLOCK;
+    if (hg >= M) {
+        return;
+    }
+    if (wg + ELEMS <= N) {
+        int out_word = (c_base + hg * N + wg) >> 1;
+        for (int e = 0; e < NW; ++e) {
+            uOutput.data[out_word + e] = packHalf2x16(
+                vec2(shC[sg][e0 + 2 * e], shC[sg][e0 + 2 * e + 1]));
+        }
+    } else {
+        // Right edge of a partial workgroup tile. N is even and wg is even, so
+        // a pair that starts inside the row always ends inside it too -- the
+        // guard stays per WORD, never per half.
+        for (int e = 0; e < NW; ++e) {
+            if (wg + 2 * e < N) {
+                uOutput.data[(c_base + hg * N + wg + 2 * e) >> 1] =
+                    packHalf2x16(vec2(shC[sg][e0 + 2 * e],
+                                      shC[sg][e0 + 2 * e + 1]));
+            }
+        }
+    }
+}
+#else
 void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
                   int n0, int M, int N, int c_base) {
     const int ELEMS = (M_BLOCK * N_BLOCK) / 32;
@@ -425,6 +478,7 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
         }
     }
 }
+#endif
 
 // Accumulator tiles are written out by the preprocessor rather than held in an
 // array: a GLSL array of cooperative matrices lowers to an OpTypeArray in
