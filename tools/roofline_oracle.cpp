@@ -336,7 +336,7 @@ int main() {
             qid, plan.tag ? plan.tag : "", plan.ks_n, plan.ksplit_q,
             plan.wide ? "true" : "false", plan.bm, plan.bn,
             plan.tiled ? "true" : "false", plan.tiled_min_m, plan.coop_split,
-            sm, prof.name,
+            sm, prof.name.c_str(),
             plan.route_reason ? jesc(plan.route_reason).c_str() : "",
             err.c_str());
         std::fflush(stdout);

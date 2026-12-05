@@ -1,0 +1,29 @@
+# vkop device profile table.
+#
+# Read once per process, before the built-in table:
+#   VKOP_PROFILE=<path>          explicit path
+#   ./vkop_profile.csv           fallback when the variable is unset
+# A parse error rejects the whole file (one stderr line) and the built-in table
+# is used unchanged. Each row is one device; the first matching row wins, and
+# CSV rows outrank every built-in row.
+#
+# Match columns: an empty cell is a wildcard. `driver` is moltenvk / native
+# (native = any driver other than MoltenVK). vendor_id / device_id accept
+# decimal or 0x hex. Booleans accept 0/1/true/false/yes/no.
+#
+# Value columns: an empty cell keeps the `base` profile's value. `base` is one
+# of generic, moltenvk-amd, moltenvk-intel, moltenvk-apple, native-discrete,
+# native-mma16, native-um-sint8-mma; it defaults to generic. cache_resident_bytes
+# accepts a K/M/G suffix (32M = 32 MiB). `class` only changes the device_class
+# label used in logs.
+#
+name,base,class,driver,vendor_id,device_id,unified_memory,coopmat,coopmat_fp16_8x8x16,coopmat_fp16_16x16x16,coopmat_sint8_8x8x32,coopmat_sint8_16x16x32,coopmat_sint8_any,byte_min_m,fp16_min_m,wide_n,byte_wide_min_m,fp16_wide_min_m,ks_target_blocks,ksplit_floor,wide_threshold_fp16,wide_threshold_byte,wide_threshold_w4,cache_resident_bytes,ksplit512_byte,byte_wide_deep_k,byte_wide_deep_q,quant_wide_q_max,coop_i8_min_m,attn_split_target_wgs,attn_flash_min_rows
+#
+# Example: a MoltenVK AMD part that wants a deeper split-K floor and its own
+# attention tuning. Uncomment and edit the cells to match a measured device.
+#
+# my-mvk-amd,moltenvk-amd,,moltenvk,0x1002,,,,,,,,,9,4,65536,9,6,32,16,2048,896,1024,32M,1,4096,64,64,,64,8
+#
+# Minimal override: an existing class with one value changed.
+#
+# my-nvidia-dgpu,native-discrete,,native,0x10de,,,,,0,,,,9,9,6144,9,7,128,32,,,,,,,,,,,

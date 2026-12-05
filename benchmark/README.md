@@ -375,8 +375,9 @@ split-K 只在 `batch*m <= 8` 时启用，这条窗口决定了阈值的上限�
   必须从 9 接上。UHD630 上 fp16 同样是 tile 更快（26/645 vs 15/360），int8
   N=6144 两者相当（22 vs 21），N=151936 column-parallel 略快（393 vs 500，
   m=9..11 段）——按 dtype 统一取 9，不做第二档。
-- 阈值来自 `core/KernelSelect.cpp` 的 `kProfiles[]`（先由 `kClassRules` 把
-  `DeviceTraits` 归到一个 `DeviceClass`，再取该类的那一行）：`driverID ==
+- 阈值来自 `core/KernelSelect.cpp` 的 `kBuiltinDeviceRows[]`（每行是一个
+  `DeviceMatch` 匹配条件 + 一份 `DeviceProfile`，首个命中生效；也可用
+  `vkop_profile.csv` 覆盖）：`driverID ==
   MOLTENVK` 且
   `vendorID == 0x1002`（AMD）套用上表 560X 值 `byte_min_m=9`、`fp16_min_m=4`、
   `wide_n=65536`（`byte_wide_min_m=9`、`fp16_wide_min_m=6`）；`vendorID ==

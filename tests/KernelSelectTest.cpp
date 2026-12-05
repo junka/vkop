@@ -12,6 +12,7 @@
 #include <string>
 
 #include "core/KernelSelect.hpp"
+#include "core/ProfileFile.hpp"
 
 using namespace vkop::core;
 
@@ -389,8 +390,7 @@ void test_tiled_band_native() {
     const DeviceTraits dev = traits_native_discrete();
     const MatmulAvailability av = fp16_splitk();
 
-    // m = 7 crosses the wide band (N >= 6144) on this device. Tile-split-K
-    // needs transB == 0 (it walks whole K rows), so keep B in [K, N] layout.
+    // m = 7 crosses the wide band (N >= 6144) on this device.
     MatmulPlan p =
         select_matmul(dev, sh(1, 7, 2048, 6144), fp16_w(), av);
     CHECK_ROUTE(p, kTiledKs);
@@ -399,10 +399,12 @@ void test_tiled_band_native() {
     // 6144/64 = 96 blocks already below the 128 target: depth 2.
     CHECK(p.ks_n == 2);
 
-    // transB == 1 forbids the K split but not the tile itself.
+    // transB == 1 now reaches the same split: the tile-split-K pair shares the
+    // transB FMA nest, and the grid (96 blocks) is unchanged, so depth 2.
     p = select_matmul(dev, sh(1, 7, 2048, 6144), fp16_w(true), av);
-    CHECK_ROUTE(p, kTiled);
-    CHECK(p.ks_n == 0);
+    CHECK_ROUTE(p, kTiledKs);
+    CHECK(p.tiled);
+    CHECK(p.ks_n == 2);
 
     // m = 6 is still GEMV territory in the wide band.
     p = select_matmul(dev, sh(1, 6, 2048, 6144), fp16_w(), av);
@@ -451,9 +453,11 @@ void test_byte_weight_native() {
     CHECK_ROUTE(p, kTiled);
     CHECK(p.ks_n == 0);
 
-    // transB = 1 is not the layout the byte tile loader reads: stay fused.
+    // transB = 1 byte weight: the tile loader reads the [N, K] form when
+    // K % 4 == 0, so m = 9 stays on the tile (no K split for byte weights).
     p = select_matmul(dev, sh(1, 9, 2048, 2048), weight8(true), av);
-    CHECK_ROUTE(p, kFusedFp16);
+    CHECK_ROUTE(p, kTiled);
+    CHECK(p.ks_n == 0);
 
     // Decode + transB byte weight: the split-K GEMV's [N, K] form. Its lanes
     // are mapped K-contiguous (slice = lane % n_slice), so q is capped at 8 to
@@ -1165,6 +1169,92 @@ void test_native_mma16_decode() {
                 kTiledKs);
 }
 
+void test_device_profile_csv() {
+    // CSV rows are consulted before the built-in table, in file order.
+    const char *csv =
+        "name,base,driver,vendor_id,coop_i8_min_m,byte_min_m\n"
+        "csv-apple,moltenvk-apple,moltenvk,0x7777,99,\n"
+        "csv-apple-first,moltenvk-apple,moltenvk,0x7777,11,\n"
+        "csv-native,native-discrete,native,0x7777,,5\n";
+    DeviceProfileTable table;
+    std::string err;
+    CHECK(parse_device_profile_csv(csv, &table, &err));
+    CHECK(table.rows.size() == 3);
+    if (table.rows.size() == 3) {
+        CHECK(table.rows[0].profile.name == "csv-apple");
+        CHECK(table.rows[0].profile.coop_i8_min_m == 99);
+        CHECK(table.rows[0].profile.ksplit_floor == 32); // apple base
+        CHECK(table.rows[2].profile.byte_min_m == 5);
+        CHECK(table.rows[2].profile.fp16_min_m == 9); // native-discrete base
+    }
+
+    DeviceTraits mvk;
+    mvk.driver_id = 14; // MoltenVK
+    mvk.vendor_id = 0x7777;
+    mvk.unified_memory = false;
+
+    set_device_profile_table_override(&table);
+    const DeviceProfile &first = device_profile_for(mvk);
+    CHECK(first.name == "csv-apple"); // first matching row wins
+    CHECK(first.coop_i8_min_m == 99);
+    CHECK(first.ksplit_floor == 32); // inherited from base
+
+    DeviceTraits native;
+    native.driver_id = 4; // NVIDIA proprietary
+    native.vendor_id = 0x7777;
+    native.unified_memory = false;
+    const DeviceProfile &nat = device_profile_for(native);
+    CHECK(nat.name == "csv-native");
+    CHECK(nat.byte_min_m == 5);
+    CHECK(nat.fp16_min_m == 9);
+
+    // A device no CSV row matches still resolves through the built-in table.
+    CHECK(device_profile_for(traits_native_discrete()).name ==
+          "native-discrete");
+
+    // Removing the override restores the built-in table.
+    set_device_profile_table_override(nullptr);
+    CHECK(device_profile_for(mvk).name == "generic");
+    CHECK(device_profile_for(traits_native_discrete()).name ==
+          "native-discrete");
+
+    // The class column overrides only the log label.
+    DeviceProfileTable labelled;
+    CHECK(parse_device_profile_csv(
+        "name,base,class,driver,vendor_id\n"
+        "labelled,generic,moltenvk-amd,native,0x7777\n",
+        &labelled, &err));
+    CHECK(labelled.rows.size() == 1);
+    if (labelled.rows.size() == 1) {
+        CHECK(labelled.rows[0].profile.device_class ==
+              DeviceClass::kMoltenVkAmd);
+    }
+
+    // Failure modes reject the whole file and leave the output untouched.
+    DeviceProfileTable rejected;
+    std::string why;
+    CHECK(!parse_device_profile_csv("name,driver,vendor_id\nbad,native\n",
+                                    &rejected, &why)); // missing column
+    CHECK(!why.empty());
+    CHECK(rejected.rows.empty());
+    CHECK(!parse_device_profile_csv("name,bogus\nx,1\n", &rejected,
+                                    &why)); // unknown column
+    CHECK(!why.empty());
+    CHECK(!parse_device_profile_csv(
+        "name,base,driver,vendor_id\nx,no-such-base,native,1\n", &rejected,
+        &why)); // unknown base
+    CHECK(!parse_device_profile_csv(
+        "name,base,driver,vendor_id,class\nx,generic,native,1,nope\n",
+        &rejected, &why)); // unknown class
+    CHECK(!parse_device_profile_csv(
+        "name,base,byte_min_m\nx,generic,not-a-number\n", &rejected, &why));
+    CHECK(!parse_device_profile_csv("name,base,byte_min_m\nx,generic,3\n",
+                                    &rejected, &why)); // no match conditions
+    // A header-only file is a valid empty table.
+    CHECK(parse_device_profile_csv("name,driver,vendor_id\n", &rejected, &why));
+    CHECK(rejected.rows.empty());
+}
+
 int main() {
     test_profiles();
     test_bf16_wide_routes();
@@ -1183,6 +1273,7 @@ int main() {
     test_mvk_amd_decode();
     test_native_mma16_decode();
     test_coop_i8_auto_route();
+    test_device_profile_csv();
     print_native_decode_table();
 
     if (g_fail != 0) {

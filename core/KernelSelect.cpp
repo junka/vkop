@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "core/ProfileFile.hpp"
 #include "vulkan/VulkanDevice.hpp"
 
 namespace vkop {
@@ -19,67 +20,14 @@ bool is_moltenvk(const DeviceTraits &t) {
     return t.driver_id == static_cast<uint32_t>(VK_DRIVER_ID_MOLTENVK);
 }
 
-bool match_mvk_amd(const DeviceTraits &t) {
-    return is_moltenvk(t) && t.vendor_id == 0x1002; // AMD
-}
-
-bool match_mvk_intel(const DeviceTraits &t) {
-    return is_moltenvk(t) && t.vendor_id == 0x8086; // Intel
-}
-
-bool match_mvk_apple(const DeviceTraits &t) {
-    return is_moltenvk(t) && t.vendor_id == 0x106B; // Apple
-}
-
-// A VRAM-backed dGPU on a native driver. Kept behavioural (not vendor-keyed)
-// because the GTX 1070 profile below is a memory-system profile: any native
-// discrete part without coopmat follows the same GEMV-first decode curve.
-bool match_native_discrete(const DeviceTraits &t) {
-    return !is_moltenvk(t) && !t.unified_memory;
-}
-
-// ... and the same part WITH a 16x16x16 MMA tile (RTX 4000 Ada). Split out
-// because the split-K GEMV launch parameters are block-count limited there and
-// the GTX 1070's are bandwidth limited: sharing one row left 40-57% of every
-// int8 decode projection on the table (bench_route, 2026-12-01). Behavioural
-// again -- an AMD or Intel dGPU exposing the same tile would take the same row
-// until it measures differently.
-bool match_native_mma16(const DeviceTraits &t) {
-    return match_native_discrete(t) && t.coopmat && t.coopmat_fp16_16x16x16;
-}
-
-// A native unified-memory iGPU that lists a SINT8 MMA tile (NVIDIA Thor /
-// GB10B). Split out from kGeneric because its int8 crossover was measured and
-// differs from the ARL defaults: the W8A8 cooperative-matrix route wins every
-// prefill projection by 1.7-2.0x there, while kGeneric has no such number and
-// must keep the route opt-in. Behavioural, not vendor-keyed: any native
-// driver + unified memory + SINT8 MMA part takes the same row until it
-// measures differently.
-bool match_native_um_sint8_mma(const DeviceTraits &t) {
-    return !is_moltenvk(t) && t.unified_memory && t.coopmat &&
-           (t.coopmat_sint8_8x8x32 || t.coopmat_sint8_16x16x32);
-}
-
-struct ClassRule {
-    const char *name;
-    bool (*match)(const DeviceTraits &);
-    DeviceClass cls;
-};
-
-// Ordered: first match wins. The generic class is the fallthrough.
-const ClassRule kClassRules[] = {
-    {"moltenvk-amd", match_mvk_amd, DeviceClass::kMoltenVkAmd},
-    {"moltenvk-intel", match_mvk_intel, DeviceClass::kMoltenVkIntel},
-    {"moltenvk-apple", match_mvk_apple, DeviceClass::kMoltenVkApple},
-    {"native-mma16", match_native_mma16, DeviceClass::kNativeMma16},
-    {"native-um-sint8-mma", match_native_um_sint8_mma,
-     DeviceClass::kNativeUmSint8Mma},
-    {"native-discrete", match_native_discrete, DeviceClass::kNativeDiscrete},
-};
+// The matcher itself lives outside this anonymous namespace (device_matches is
+// declared in the header); the per-device predicates it replaced are gone, and
+// each device is now a DeviceMatch row in kBuiltinDeviceRows below.
 
 DeviceProfile make_profile(DeviceClass cls, const char *name, int byte_min_m,
                            int fp16_min_m, int wide_n, int byte_wide_min_m,
-                           int fp16_wide_min_m, int ks_target_blocks) {
+                           int fp16_wide_min_m, int ks_target_blocks,
+                           int ksplit_floor = 8, int wide_threshold_w4 = 0) {
     DeviceProfile p;
     p.device_class = cls;
     p.name = name;
@@ -89,28 +37,27 @@ DeviceProfile make_profile(DeviceClass cls, const char *name, int byte_min_m,
     p.byte_wide_min_m = byte_wide_min_m;
     p.fp16_wide_min_m = fp16_wide_min_m;
     p.ks_target_blocks = ks_target_blocks;
-    // ksplit_floor / wide thresholds / cache_resident_bytes keep the shipped
-    // defaults from the header. A device that measures differently overrides
-    // them here (one more field, one more measurement).
+    p.ksplit_floor = ksplit_floor;
+    p.wide_threshold_w4 = wide_threshold_w4;
+    // wide thresholds / cache_resident_bytes keep the shipped defaults from the
+    // header. A device that measures differently overrides them here (one more
+    // field, one more measurement).
     return p;
 }
 
-DeviceProfile with_ksplit_floor(DeviceProfile p, int floor) {
-    p.ksplit_floor = floor;
-    return p;
-}
+// One row per device class: a data matcher + the measured policy. Ordered,
+// first match wins; the last row's matcher is all-wildcard, i.e. generic.
+//
+// This used to be kClassRules (one predicate function per device) paired with
+// kProfiles (indexed by DeviceClass). Merging them lets a new device be a row
+// -- and lets the CSV loader in core/ProfileFile.cpp insert rows in front of
+// this table without a second code path.
+struct DeviceProfileRow {
+    DeviceMatch match;
+    DeviceProfile profile;
+};
 
-DeviceProfile with_w4_wide_threshold(DeviceProfile p, int n) {
-    p.wide_threshold_w4 = n;
-    return p;
-}
-
-// One row per DeviceClass, indexed by the enum. Values come from the
-// calibration measurements that used to be written three times as if-blocks in
-// VulkanDevice::getProperties() and again as comments in ops/Matmul.hpp.
-const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
-    // kGeneric: native iGPU / unknown. ARL 8x8x16 and RTX 4000 Ada defaults.
-    make_profile(DeviceClass::kGeneric, "generic", 2, 3, 0, 2, 3, 128),
+const DeviceProfileRow kBuiltinDeviceRows[] = {
     // kMoltenVkAmd (RX 560X behind MVK): the byte GEMV wins the whole
     // batch*m <= 8 window (m=8 ties the tile, m=8/N=151936 wins 1.8x), so the
     // tile starts at 9. fp16 pays 2x the row bytes and crosses at m=4 (N=6144)
@@ -135,33 +82,25 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // slices for one query row x 16 heads. The tiled flash kernel beats the
     // row kernel from S = 8 against a 1k history (S=8 1.14 vs 1.36 ms, S=16
     // 1.15 vs 2.27 ms); at S=4 the split route is still faster than flash.
-    [] {
-        DeviceProfile p = with_w4_wide_threshold(
-            make_profile(DeviceClass::kMoltenVkAmd, "moltenvk-amd", 9, 4,
-                         65536, 9, 6, 32),
-            1024);
-        p.ksplit512_byte = true;
-        p.byte_wide_deep_k = 4096;
-        p.byte_wide_deep_q = 64;
-        p.quant_wide_q_max = 64;
-        p.attn_split_target_wgs = 64;
-        p.attn_flash_min_rows = 8;
-        return p;
-    }(),
+    {{DriverKind::kMoltenVk, 0x1002},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kMoltenVkAmd,
+                                        "moltenvk-amd", 9, 4, 65536, 9, 6, 32,
+                                        8, 1024);
+         p.ksplit512_byte = true;
+         p.byte_wide_deep_k = 4096;
+         p.byte_wide_deep_q = 64;
+         p.quant_wide_q_max = 64;
+         p.attn_split_target_wgs = 64;
+         p.attn_flash_min_rows = 8;
+         return p;
+     }()},
     // kMoltenVkIntel (UHD 630 behind MVK): both crossovers land past the
     // split-K window, so the GEMV keeps every row its gate admits. 24 EUs
     // saturate near 32 blocks.
-    make_profile(DeviceClass::kMoltenVkIntel, "moltenvk-intel", 9, 9, 0, 2, 3,
-                 32),
-    // kNativeDiscrete (GTX 1070: 256-bit GDDR5, ~224 GB/s measured read
-    // ceiling, no coopmat). The byte GEMV wins the whole split-K window and
-    // the tile takes over at 9. fp16 crosses at m=9 for narrow N and at m=7
-    // for the wide band (N >= 6144), where the per-row weight re-read is 2x
-    // the bytes. ks_target stays at the ARL/Ada 128: this part is bandwidth
-    // bound, not block bound, and no measurement has shown a lower saturation
-    // point.
-    make_profile(DeviceClass::kNativeDiscrete, "native-discrete", 9, 9, 6144, 9,
-                 7, 128),
+    {{DriverKind::kMoltenVk, 0x8086},
+     make_profile(DeviceClass::kMoltenVkIntel, "moltenvk-intel", 9, 9, 0, 2, 3,
+                  32)},
     // kNativeMma16 (RTX 4000 Ada, 48 SMs, ~350 GB/s sustained, 16x16x16 MMA).
     // Same split-K-GEMV-first decode as native-discrete -- the tile still owns
     // m >= 9 -- but the quantized launch parameters differ, because here the
@@ -204,17 +143,17 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     //     S=24 and flash takes over at S=32 (32@1k 884 -> 686 us, 32@4k
     //     2933 -> 2315, 32@8k 4725 -> 3795, 32@256 258 -> 205); at S=16 the
     //     split route is still faster than flash.
-    [] {
-        DeviceProfile p = with_ksplit_floor(
-            with_w4_wide_threshold(
-                make_profile(DeviceClass::kNativeMma16, "native-mma16", 9, 9,
-                             6144, 9, 7, 128),
-                512),
-            32);
-        p.attn_split_target_wgs = 64;
-        p.attn_flash_min_rows = 32;
-        return p;
-    }(),
+    {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0,
+      /*coopmat=*/1, /*coopmat_fp16_8x8x16=*/-1,
+      /*coopmat_fp16_16x16x16=*/1},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeMma16,
+                                        "native-mma16", 9, 9, 6144, 9, 7, 128,
+                                        32, 512);
+         p.attn_split_target_wgs = 64;
+         p.attn_flash_min_rows = 32;
+         return p;
+     }()},
     // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists
     // the SINT8 16x16x32 tile and NOT 8x8x32). Starts from the kGeneric numbers
     // because this part has not been swept for the decode GEMV launch yet --
@@ -231,13 +170,16 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // 139/162/788/473. 17 (not 16) keeps a hypothetical 1x16 batch*m on the
     // GEMV. In model, prefill 311 -> 544 tok/s at 1826 rows, decode unchanged
     // at 23.4 tok/s, tokens identical.
-    [] {
-        DeviceProfile p = make_profile(DeviceClass::kNativeUmSint8Mma,
-                                       "native-um-sint8-mma", 2, 3, 0, 2, 3,
-                                       128);
-        p.coop_i8_min_m = 17;
-        return p;
-    }(),
+    {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/1,
+      /*coopmat=*/1, /*fp16_8x8x16=*/-1, /*fp16_16x16x16=*/-1,
+      /*sint8_8x8x32=*/-1, /*sint8_16x16x32=*/-1, /*sint8_any=*/1},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeUmSint8Mma,
+                                        "native-um-sint8-mma", 2, 3, 0, 2, 3,
+                                        128);
+         p.coop_i8_min_m = 17;
+         return p;
+     }()},
     // kMoltenVkApple (M5 Max, 40 cores, ~438 GB/s read, bench_matmul
     // 2026-11-21). The MSL tile's time is flat in m up to 64 (~135 GB/s of
     // fp16 weight read, far below the GEMV's ~435), so the split-K GEMV wins the whole
@@ -255,11 +197,21 @@ const DeviceProfile kProfiles[static_cast<int>(DeviceClass::kCount)] = {
     // (K=2048 N=512) on matmul16_w4_ksplit cost 34 us vs 24 us WIDE, and the
     // model's decode went 9.8 -> 8.2 ms/token, tokens identical. The same
     // threshold for fp16 measured 12.6 -> 13.0 ms/token on the fp16 model.
-    with_w4_wide_threshold(
-        with_ksplit_floor(make_profile(DeviceClass::kMoltenVkApple,
-                                       "moltenvk-apple", 9, 9, 0, 9, 9, 128),
-                          32),
-        512),
+    {{DriverKind::kMoltenVk, 0x106B},
+     make_profile(DeviceClass::kMoltenVkApple, "moltenvk-apple", 9, 9, 0, 9, 9,
+                  128, 32, 512)},
+    // kNativeDiscrete (GTX 1070: 256-bit GDDR5, ~224 GB/s measured read
+    // ceiling, no coopmat). The byte GEMV wins the whole split-K window and
+    // the tile takes over at 9. fp16 crosses at m=9 for narrow N and at m=7
+    // for the wide band (N >= 6144), where the per-row weight re-read is 2x
+    // the bytes. ks_target stays at the ARL/Ada 128: this part is bandwidth
+    // bound, not block bound, and no measurement has shown a lower saturation
+    // point.
+    {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
+     make_profile(DeviceClass::kNativeDiscrete, "native-discrete", 9, 9, 6144,
+                  9, 7, 128)},
+    // kGeneric: native iGPU / unknown. ARL 8x8x16 and RTX 4000 Ada defaults.
+    {{}, make_profile(DeviceClass::kGeneric, "generic", 2, 3, 0, 2, 3, 128)},
 };
 
 // ---------------------------------------------------------------------------
@@ -1332,17 +1284,93 @@ const char *device_class_name(DeviceClass cls) {
     }
 }
 
-const DeviceProfile &device_profile_for(const DeviceTraits &traits) {
-    for (const ClassRule &rule : kClassRules) {
-        if (rule.match(traits)) {
-            return kProfiles[static_cast<int>(rule.cls)];
+bool device_matches(const DeviceMatch &m, const DeviceTraits &t) {
+    const bool mvk = is_moltenvk(t);
+    if (m.driver == DriverKind::kMoltenVk && !mvk) {
+        return false;
+    }
+    if (m.driver == DriverKind::kOther && mvk) {
+        return false;
+    }
+    if (m.vendor_id != kAnyId && t.vendor_id != m.vendor_id) {
+        return false;
+    }
+    if (m.device_id != kAnyId && t.device_id != m.device_id) {
+        return false;
+    }
+    // -1 wildcard, 0 requires false, 1 requires true.
+    const auto want = [](int8_t v, bool have) { return v < 0 || (v != 0) == have; };
+    if (!want(m.unified_memory, t.unified_memory)) {
+        return false;
+    }
+    if (!want(m.coopmat, t.coopmat)) {
+        return false;
+    }
+    if (!want(m.coopmat_fp16_8x8x16, t.coopmat_fp16_8x8x16)) {
+        return false;
+    }
+    if (!want(m.coopmat_fp16_16x16x16, t.coopmat_fp16_16x16x16)) {
+        return false;
+    }
+    if (!want(m.coopmat_sint8_8x8x32, t.coopmat_sint8_8x8x32)) {
+        return false;
+    }
+    if (!want(m.coopmat_sint8_16x16x32, t.coopmat_sint8_16x16x32)) {
+        return false;
+    }
+    if (!want(m.coopmat_sint8_any,
+              t.coopmat_sint8_8x8x32 || t.coopmat_sint8_16x16x32)) {
+        return false;
+    }
+    return true;
+}
+
+const DeviceProfile *builtin_device_profile(const std::string &name) {
+    for (const DeviceProfileRow &row : kBuiltinDeviceRows) {
+        if (row.profile.name == name) {
+            return &row.profile;
         }
     }
-    return kProfiles[static_cast<int>(DeviceClass::kGeneric)];
+    return nullptr;
+}
+
+bool device_class_from_name(const std::string &name, DeviceClass *out) {
+    for (int i = 0; i < static_cast<int>(DeviceClass::kCount); ++i) {
+        const DeviceClass cls = static_cast<DeviceClass>(i);
+        if (name == device_class_name(cls)) {
+            if (out != nullptr) {
+                *out = cls;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+const DeviceProfile &device_profile_for(const DeviceTraits &traits) {
+    // CSV rows are consulted first, in file order; the built-in table is the
+    // fallback. Both are ordered, first match wins.
+    if (const DeviceProfileTable *table = active_device_profile_table()) {
+        for (const ProfileDeviceRow &row : table->rows) {
+            if (device_matches(row.match, traits)) {
+                return row.profile;
+            }
+        }
+    }
+    for (const DeviceProfileRow &row : kBuiltinDeviceRows) {
+        if (device_matches(row.match, traits)) {
+            return row.profile;
+        }
+    }
+    // The last built-in row is all-wildcard; this is unreachable.
+    return kBuiltinDeviceRows[sizeof(kBuiltinDeviceRows) /
+                                  sizeof(kBuiltinDeviceRows[0]) -
+                              1]
+        .profile;
 }
 
 bool device_supports_apple_coop8(const DeviceTraits &traits) {
-    return match_mvk_apple(traits);
+    return is_moltenvk(traits) && traits.vendor_id == 0x106B; // Apple
 }
 
 DeviceTraits device_traits_from(VulkanDevice &dev) {

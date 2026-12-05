@@ -758,7 +758,7 @@ int main(int argc, char **argv) {
     const core::MatmulKnobs env_knobs = core::matmul_knobs_from_env();
     std::printf("GPU: %s  profile: %s  weight: %s  m=%d\n",
                 dev->getDeviceName().c_str(),
-                core::device_profile_for(dev->device_traits()).name,
+                core::device_profile_for(dev->device_traits()).name.c_str(),
                 fmt_name(args.fmt), args.m);
 
     FILE *csv = args.csv.empty() ? nullptr : std::fopen(args.csv.c_str(), "w");

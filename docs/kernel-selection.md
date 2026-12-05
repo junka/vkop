@@ -99,12 +99,37 @@ in by value, which is what lets the unit test pin them.
 
 Adding a thing:
 
-- **device**: add a `ClassRule` matcher (or reuse one) and one `make_profile`
-  row with the measured crossovers.
+- **device**: add a row to `kBuiltinDeviceRows` (`DeviceMatch` + profile), or —
+  without rebuilding — add a row to `vkop_profile.csv` (§2.1). `DeviceClass`
+  is only a log label now; a new device does not need a new enum value.
 - **kernel**: add an enum value, a tag, an `applies` function and one row in
   priority order.
 - **op**: add `select_<op>()` plus a rule array in the same file, reusing the
   device tables.
+
+### 2.1 Device profiles from CSV (runtime override)
+
+The device layer is data: `kBuiltinDeviceRows` is an ordered array of
+`{DeviceMatch, DeviceProfile}`, first match wins, last row all-wildcard
+(`generic`). `core/ProfileFile.cpp` parses the same rows from a CSV file and
+inserts them *in front* of the built-in table, so a device can be added or
+retuned without recompiling:
+
+- discovery: `VKOP_PROFILE=<path>`, else `./vkop_profile.csv`; a missing file
+  is silent, a parse error prints one line and falls back to the built-ins;
+- one row per device, header row mandatory, `#` starts a comment line;
+- match columns are wildcards when empty; value columns inherit from `base`
+  (`generic` by default);
+- a row with no match conditions is rejected (it would shadow every device).
+
+The route table (layer 3) is deliberately *not* in the file: its order encodes
+correctness invariants (`down_act_fold` must pre-empt `coopmat`,
+`attn_softmax` first, the bf16 whitelist). Per-device variation belongs in the
+profile numbers these predicates read.
+
+`tests/KernelSelectTest.cpp` pins parsing, first-match ordering, `base`
+inheritance, the class label and every rejection path; it installs tables with
+`set_device_profile_table_override()` and resets to `nullptr` afterwards.
 
 ## 3. Contents
 
@@ -189,9 +214,9 @@ target). The op-level suites are in `all_tests`.
 `VulkanDevice::MatmulTileProfile`, its three `if` blocks in `getProperties()` and
 `matmul_tile_profile()` are deleted. `VulkanDevice` publishes `device_traits()`
 only, and logs the resolved profile once at construction; the policy numbers
-live in `core/KernelSelect.cpp` alone, so tuning one no longer touches the
-Vulkan layer. The measurements behind those numbers stay in
-`benchmark/README.md`.
+live in `core/KernelSelect.cpp` (or a `vkop_profile.csv` override, §2.1) alone,
+so tuning one no longer touches the Vulkan layer. The measurements behind those
+numbers stay in `benchmark/README.md`.
 
 ## 5. Small-shape optimization (next)
 

@@ -234,7 +234,7 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice physicalDevice)
     (void)profile;
     LOG_INFO("MatMul profile: %s (byte_min_m=%d fp16_min_m=%d wide_n=%d "
              "ks_target=%d)",
-             profile.name, profile.byte_min_m, profile.fp16_min_m,
+             profile.name.c_str(), profile.byte_min_m, profile.fp16_min_m,
              profile.wide_n, profile.ks_target_blocks);
     // After device_traits_: the dump wants the resolved facts next to the
     // enabled feature bits. No-op unless VKOP_DEVCAPS=1.
@@ -1236,7 +1236,7 @@ void VulkanDevice::dumpShaderCapabilities() const {
     std::fprintf(stderr,
                  "[devcaps] matmul_profile=%s coop_i8_min_m=%d "
                  "byte_min_m=%d fp16_min_m=%d ksplit_floor=%d\n",
-                 prof.name, prof.coop_i8_min_m, prof.byte_min_m,
+                 prof.name.c_str(), prof.coop_i8_min_m, prof.byte_min_m,
                  prof.fp16_min_m, prof.ksplit_floor);
     pr("shader_float16", c.shader_float16);
     pr("shader_int8", c.shader_int8);

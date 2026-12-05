@@ -3,6 +3,7 @@
 #define CORE_KERNEL_SELECT_HPP_
 
 #include <cstdint>
+#include <string>
 
 namespace vkop {
 class VulkanDevice;
@@ -101,6 +102,39 @@ struct DeviceTraits {
     bool integer_dot_product_packed = false;
 };
 
+// Device matcher: a data description of the traits a profile row claims.
+//
+// This used to be one C++ predicate function per device class. It is a struct
+// now so a row is data: the built-in table and the CSV loader fill the same
+// shape, and a new device is a row rather than a function.
+//
+// Sentinels keep the struct aggregate-initialisable under C++17 (the project
+// has no designated initialisers): kAnyId / -1 mean "wildcard".
+enum class DriverKind : int8_t {
+    kAny = -1,    // any driver
+    kOther = 0,   // any driver other than MoltenVK
+    kMoltenVk = 1 // VK_DRIVER_ID_MOLTENVK
+};
+
+constexpr uint32_t kAnyId = 0xFFFFFFFFu;
+
+struct DeviceMatch {
+    DriverKind driver = DriverKind::kAny;
+    uint32_t vendor_id = kAnyId;
+    uint32_t device_id = kAnyId;
+    // Three-state: -1 wildcard, 0 requires false, 1 requires true.
+    int8_t unified_memory = -1;
+    int8_t coopmat = -1;
+    int8_t coopmat_fp16_8x8x16 = -1;
+    int8_t coopmat_fp16_16x16x16 = -1;
+    int8_t coopmat_sint8_8x8x32 = -1;
+    int8_t coopmat_sint8_16x16x32 = -1;
+    // Either SINT8 tile (the OR the old native-um matcher spelled out).
+    int8_t coopmat_sint8_any = -1;
+};
+
+bool device_matches(const DeviceMatch &match, const DeviceTraits &traits);
+
 // Coarse device classes the tables key on. Keep this list about *behaviour*,
 // not vendors: two vendors behind the same driver stack can share a class when
 // their measured crossovers agree.
@@ -120,7 +154,7 @@ const char *device_class_name(DeviceClass cls);
 // Measured policy for one device class. Every field is a number that a benchmark
 // produced, not a hardware query.
 struct DeviceProfile {
-    const char *name = "generic";
+    std::string name = "generic";
     DeviceClass device_class = DeviceClass::kGeneric;
 
     // MatMul tile-vs-split-K-GEMV crossover, in output rows m. The shared-memory
@@ -200,6 +234,13 @@ struct DeviceProfile {
 
 // First matching row wins; the last row is the generic default.
 const DeviceProfile &device_profile_for(const DeviceTraits &traits);
+
+// Built-in row lookup by profile name, for a CSV row's `base` column.
+// Returns nullptr when the name is not a built-in profile.
+const DeviceProfile *builtin_device_profile(const std::string &name);
+
+// `DeviceClass` name -> enum, the inverse of device_class_name().
+bool device_class_from_name(const std::string &name, DeviceClass *out);
 
 // Narrows a VulkanDevice to the facts above. This is the only bridge between
 // the Vulkan objects and the table, and it belongs at device-init time: cache
