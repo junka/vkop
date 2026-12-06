@@ -773,6 +773,11 @@ vkop_shader_variant(buffer_attention_flash_fp16_sg
 # the same tile size (AttentionBuffer::flash_row_tiles).
 vkop_shader_variant(buffer_attention_flash_fp16_br32
                     buffer/attention_flash -DFP16 -DATTN_BR32)
+# KV-split for the tiled route: the same 32-row kernel takes one KV slice per
+# workgroup and writes (m, l, o[D]) partials; attention.comp's phase 2 combines
+# them. Used when the tiled grid would leave the SMs idle.
+vkop_shader_variant(buffer_attention_flash_fp16_split
+                    buffer/attention_flash -DFP16 -DATTN_BR32 -DFLASH_SPLIT)
 
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
 # be compared on a real device:

@@ -589,6 +589,9 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # The default 32-row tile (2 rows per lane) for head_dim <= 128: it is
         # what AttentionBuffer selects, so a converted model must ship it too.
         "buffer_attention_flash_fp16_br32",
+        # KV-split tiled route: one KV slice per workgroup plus the existing
+        # split-KV combine pass.
+        "buffer_attention_flash_fp16_split",
         # Its wide head-dim envelope (-DATTN_HD_MAX=256): the output tile and
         # V stage are compile-time sized, so head_dim 256 (Qwen3.5-27B) needs
         # this build. The host picks it by D; a model converted before it

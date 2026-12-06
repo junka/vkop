@@ -853,11 +853,24 @@ class AttentionBuffer : public BufferFactory {
         const bool use_flash =
             flash_route(batch, heads, seq, head_dim,
                         half_q(inputs[0]), cmode != 0);
-        int grid = use_flash ? batch * heads * flash_row_tiles(seq, head_dim)
-                             : batch * heads * seq;
+        const int rows = batch * heads * seq;
+        const int flash_base_wgs =
+            use_flash ? batch * heads * flash_row_tiles(seq, head_dim) : 0;
+        // A small tiled grid (16 workgroups on a 15-SM part, say) leaves the
+        // SMs idle, so a cache-attached chunk also cuts each row block's KV
+        // range into slices; attention.comp's phase 2 folds the partials. This
+        // is the same two-phase form as the decode route, on the tiled kernel.
+        const int flash_splits =
+            (use_flash && flash_cache_split_eligible(has_cache, head_dim,
+                                                     flash_base_wgs, kv_len))
+                ? flash_splits_for(flash_base_wgs, kv_len)
+                : 0;
+        const bool use_flash_split = flash_splits > 1;
+        int grid = use_flash
+                       ? flash_base_wgs * (use_flash_split ? flash_splits : 1)
+                       : rows;
         flash_cache_last_ = use_flash && has_cache;
         // Split-KV decode: rows * slices workgroups + a combine pass.
-        const int rows = batch * heads * seq;
         const bool use_split =
             !use_flash && split_route(rows, head_dim, has_cache,
                                       half_q(inputs[0]));
@@ -872,6 +885,10 @@ class AttentionBuffer : public BufferFactory {
         if (use_split) {
             grid = rows * splits;
             pc.kv_splits = splits;
+            ensure_split_buf(rows, head_dim);
+        }
+        if (use_flash_split) {
+            pc.kv_splits = flash_splits;
             ensure_split_buf(rows, head_dim);
         }
         // Y is written in the [B,S,H,D] order under seq_major whatever rank Q
@@ -1050,7 +1067,7 @@ class AttentionBuffer : public BufferFactory {
             });
         });
         // binding 8: the split partials, or a dummy for every other route.
-        if (use_split) {
+        if (use_split || use_flash_split) {
             objs_.emplace_back(
                 std::static_pointer_cast<VulkanResource>(split_buf_));
         } else {
@@ -1065,7 +1082,9 @@ class AttentionBuffer : public BufferFactory {
                        head_dim)) {
             return;
         }
-        if (use_flash) {
+        if (use_flash && use_flash_split) {
+            submit_flash_split(&pc, grid, rows, flash_splits);
+        } else if (use_flash) {
             const bool kv16 =
                 !has_cache && prepare_kv16(&pc, inputs[1], inputs[2], seq);
             const bool chunked = submit_flash(&pc, dyn_this_round_, grid);
@@ -1378,6 +1397,90 @@ class AttentionBuffer : public BufferFactory {
                            ? " (subgroup row reductions)"
                            : " (32-row tile, 2 rows/lane, subgroup reductions)"));
         return flash_pipe_.get();
+    }
+
+    // ---- tiled KV-split (ATTN_BR32 + FLASH_SPLIT) ---------------------------
+    // Phase 1 is the same 32-row kernel, one KV slice per workgroup, writing
+    // (m, l, o[D]) to split_buf_; phase 2 is attention.comp's combine. Used
+    // only when the tiled grid is too small to fill the device, so the extra
+    // pass and the partial traffic stay off the large prefill shapes.
+    static bool flash_split_enabled() {
+        static const bool on = [] {
+            const char *e = std::getenv("VKOP_ATTN_FLASH_SPLIT");
+            return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+        }();
+        return on;
+    }
+
+    VulkanPipeline *flash_split_pipeline() {
+        if (flash_split_pipe_) return flash_split_pipe_.get();
+        if (flash_split_unavailable_ || m_dev_ == nullptr) return nullptr;
+        if (m_dev_->device_traits().subgroup_size < 16) return nullptr;
+        const bool use_uab = update_after_bind_ &&
+                             m_dev_->is_support_descriptor_update_after_bind();
+        try {
+            auto spv = resolve_spv("buffer_attention_flash_fp16_split");
+            flash_split_pipe_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
+                spv.first, static_cast<int>(spv.second), use_uab, 0,
+                pipeline_cache_);
+            return flash_split_pipe_.get();
+        } catch (const std::exception &e) {
+            flash_split_unavailable_ = true;
+            std::fprintf(stderr,
+                         "[vkop] tiled Attention KV-split rejected (%s); the "
+                         "tiled kernel keeps the full KV range\n",
+                         e.what());
+            return nullptr;
+        }
+    }
+
+    bool flash_cache_split_eligible(bool has_cache, int head_dim, int base_wgs,
+                                    int kv_len) {
+        if (!flash_split_enabled() || !has_cache || fp16_ != 1 ||
+            head_dim > 128 || base_wgs <= 0 ||
+            base_wgs * 2 >= split_target_wgs()) {
+            return false;
+        }
+        if ((kv_len + 63) / 64 < 4) return false; // nothing to cut
+        return flash_split_pipeline() != nullptr && split_pipeline() != nullptr;
+    }
+
+    int flash_splits_for(int base_wgs, int kv_len) const {
+        const int total_tiles = (kv_len + 63) / 64;
+        int ks = (split_target_wgs() + base_wgs - 1) / base_wgs;
+        const int max_by_tiles = total_tiles / 2; // >= 2 tiles per slice
+        if (ks > max_by_tiles) ks = max_by_tiles;
+        if (ks > 64) ks = 64;
+        return ks < 2 ? 0 : ks;
+    }
+
+    void submit_flash_split(AttentionPC *pc, int grid, int rows, int ks) {
+        VulkanPipeline *fp = flash_split_pipeline();
+        VulkanPipeline *sp = split_pipeline();
+        if (fp == nullptr || sp == nullptr) return; // gated by eligibility
+        if (!flash_split_ds_[m_id_]) {
+            flash_split_ds_[m_id_] = fp->allocDescriptorSets();
+        }
+        fillWriteDescriptorSets(flash_split_ds_[m_id_]);
+        fp->updateDescriptorSets(writes_);
+        m_cmd_->bind(*fp, flash_split_ds_[m_id_]);
+        pc->split_phase = 1;
+        pc->kv_splits = ks;
+        pc->wg_base = 0;
+        m_cmd_->push_constants(*fp, static_cast<uint32_t>(sizeof(*pc)), pc);
+        dispatch_and_record(grid, 1, 1, pc);
+        split_buf_->shaderWriteBarrier(m_cmd_->get());
+        if (!split_ds_[m_id_]) {
+            split_ds_[m_id_] = sp->allocDescriptorSets();
+        }
+        fillWriteDescriptorSets(split_ds_[m_id_]);
+        sp->updateDescriptorSets(writes_);
+        m_cmd_->bind(*sp, split_ds_[m_id_]);
+        pc->split_phase = 2;
+        pc->kv_splits = ks;
+        m_cmd_->push_constants(*sp, static_cast<uint32_t>(sizeof(*pc)), pc);
+        dispatch_and_record(rows, 1, 1, pc);
     }
 
     // Bind / push / dispatch on the tiled module. Same descriptor layout and
@@ -1934,6 +2037,11 @@ class AttentionBuffer : public BufferFactory {
     bool metal_last_ = false;
     std::unique_ptr<VulkanPipeline> flash_pipe_;
     VkDescriptorSet flash_ds_[vkop::kInflight] = {nullptr};
+    // Tiled KV-split phase 1 (buffer_attention_flash_fp16_split) and its
+    // descriptor sets; phase 2 reuses split_pipe_ / split_ds_.
+    std::unique_ptr<VulkanPipeline> flash_split_pipe_;
+    VkDescriptorSet flash_split_ds_[vkop::kInflight] = {nullptr};
+    bool flash_split_unavailable_ = false;
     // Split-KV decode route state (split_route / split_pipeline /
     // submit_split). Query rows up to which it is taken, and the workgroup
     // count the slice count aims for.

@@ -151,6 +151,13 @@ layout(set = 0, binding = 7) readonly buffer DynParamsBuf {
     uvec3 dispatch;
     uint _pad;
 } uDyn;
+#ifdef FLASH_SPLIT
+// Phase 1 writes (m, l, o[D]) per query row and KV slice; attention.comp's
+// combine_partials (phase 2) folds them. Same layout as the row split route.
+layout(set = 0, binding = 8) buffer Partials {
+    float data[];
+} uPart;
+#endif
 
 // Identical to attention.comp's PC_ATTN (one AttentionPC on the host).
 layout(push_constant) uniform PC_ATTN {
@@ -327,7 +334,12 @@ void main() {
     const int kv_new = kv - kv_past;
 
     const int ntr = (S + BR - 1) / BR;
-    const int attn_wgs = uA.batch * H * ntr;
+#ifdef FLASH_SPLIT
+    const int ks = max(uA.kv_splits, 1);
+#else
+    const int ks = 1;
+#endif
+    const int attn_wgs = uA.batch * H * ntr * ks;
     const int wg = int(gl_WorkGroupID.x) + uA.wg_base;
     if (uA.has_cache != 0 && wg >= attn_wgs) {
         if (uA.cache_fp8 == CACHE_NVFP4) {
@@ -343,7 +355,14 @@ void main() {
     // head sweeps the whole KV axis and the first only its own diagonal, so
     // dispatching them longest-first keeps the tail of the grid short.
     const int rt = ntr - 1 - (wg % ntr);
-    const int bh = wg / ntr;
+    const int rest = wg / ntr;
+#ifdef FLASH_SPLIT
+    const int slice = rest % ks;
+    const int bh = rest / ks;
+#else
+    const int slice = 0;
+    const int bh = rest;
+#endif
     const int h = bh % H;
     const int b = bh / H;
     const int h_kv = h / uA.rep;
@@ -411,13 +430,22 @@ void main() {
     // row -- has made the running max a real score. Rows whose own diagonal
     // ends earlier inside the swept range get -inf per element, exactly the
     // row kernel's treatment (-inf).
+    int t_begin = 0;
     int t_end = kv;
+#ifdef FLASH_SPLIT
+    {
+        const int total_tiles = (kv + BC - 1) / BC;
+        const int per = (total_tiles + ks - 1) / ks;
+        t_begin = slice * per * BC;
+        t_end = min(kv, (slice + 1) * per * BC);
+    }
+#endif
     if (uA.causal != 0 || uA.mask_causal != 0) {
         int r_last = min(r0 + BR - 1, S - 1);
-        t_end = min(kv, past + r_last + 1);
+        t_end = min(t_end, past + r_last + 1);
     }
 
-    for (int t0 = 0; t0 < t_end; t0 += BC) {
+    for (int t0 = t_begin; t0 < t_end; t0 += BC) {
         // K row j = t0 + rr: a cache head-row (kc) or a fresh-row word index.
         int kj0 = t0 + lr8;
         int kj1 = t0 + lr8 + 32;
@@ -821,8 +849,30 @@ void main() {
             lt += sRow[rb + i];
         }
 #endif
-        float inv = 1.0 / (lt + 1e-30);
         if (s < S) {
+#ifdef FLASH_SPLIT
+            // Unnormalised (m, l, o): the combine pass applies the weights, so
+            // one row's slices fold exactly like the row split route's.
+            int prow = (b * H + h) * S + s;
+            int pb = (prow * ks + slice) * (D + 2);
+            if (tx == 0) {
+                // m travels in the natural-log domain that the combine pass
+                // (attention.comp) folds with exp; this kernel's running max is
+                // log2, so a bare write would make the slice weights 2^(m-M)
+                // instead of e^(m-M).
+                uPart.data[pb] = m[r] * 0.6931471805599453;
+                uPart.data[pb + 1] = lt;
+            }
+            [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
+                int w = 2 * tx + (c & 1) + 32 * (c >> 1);
+                if (w < HW) {
+                    int d = pb + 2 + 2 * w;
+                    uPart.data[d] = o[r][c].x;
+                    uPart.data[d + 1] = o[r][c].y;
+                }
+            }
+#else
+            float inv = 1.0 / (lt + 1e-30);
             int yw = (q_base0 + (ty * ATTN_ROWS + r) * q_rstep) >> 1;
             // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1).
             [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
@@ -831,6 +881,7 @@ void main() {
                     uOutput.data[yw + w] = enc2(o[r][c] * inv);
                 }
             }
+#endif
         }
     }
 }
