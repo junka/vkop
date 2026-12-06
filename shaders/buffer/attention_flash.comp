@@ -1,5 +1,18 @@
 #version 450 core
 #extension GL_EXT_control_flow_attributes : enable
+// ATTN_SG is the reduction-only decomposition of ATTN_FAST: the sRow shared
+// tree is replaced by 16-lane shuffles but Q/K staging stays as shipped, so
+// shared drops from 24.1 KB to 20.1 KB (one more workgroup per SM on a 96 KB
+// part) without the fast build's resident-Q footprint. ATTN_BR32 stacks on
+// the same reductions.
+#if defined(ATTN_FAST) || defined(ATTN_SG) || defined(ATTN_BR32)
+#define ATTN_SG_ON 1
+#endif
+#ifdef ATTN_SG_ON
+// The 16 tx lanes of a row group are one half of a SIMD, so XOR distances
+// < 16 never cross a row group. Requires subgroup_size >= 16 (host-gated).
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 // This kernel has no common header: its fp16 decode is inlined at every load
 // site. The helpers below are that decode in ONE place so -DBF16 can swap it
@@ -211,7 +224,15 @@ uint kvq_word(int crow, int w) {
     return uCacheIn.data[crow * (D >> 1) + w];
 }
 
-#define BR 64       // query rows per workgroup
+#if defined(ATTN_FAST) && defined(ATTN_BR32)
+#error "ATTN_FAST and ATTN_BR32 are separate experiments; build one at a time"
+#endif
+#ifdef ATTN_BR32
+#define ATTN_ROWS 2 // query rows per lane, so 32 per workgroup
+#else
+#define ATTN_ROWS 4
+#endif
+#define BR (16 * ATTN_ROWS) // query rows per workgroup
 #define BC 64       // KV positions per tile
 #define VROWS 32    // KV rows per P·V stage
 #define LOG2E 1.4426950408889634
@@ -239,12 +260,26 @@ uint kvq_word(int crow, int w) {
 //       transposing store (8 d-pairs x 4 rows per SIMD) hit 32 distinct banks
 //   sV  [32 rows][VSTRIDE]    uvec2 reads, words 2tx + {0,1} (+32 per group)
 //   sP  [64 rows][32 words]   P as fp16 pairs, uvec2 reads (4 columns)
+// The ATTN_FAST build (opt-in: VKOP_ATTN_FAST=1) trades shared memory for
+// instructions: Q is staged once per workgroup instead of once per 8-word
+// stage of every KV tile, K is double-buffered behind one barrier per stage,
+// and the per-row max/sum reductions are 16-lane subgroup shuffles instead of
+// the sRow shared tree. Shared: sQr 16 KB + sKt2 4.25 KB + sV 8 KB + sP 8 KB
+// = 36.25 KB, which fits the 48 KB per-workgroup limit on discrete drivers
+// but not Apple's 32 KB cap, so the host only selects it when asked.
 #define KT_PITCH 68
+#ifdef ATTN_FAST
+shared uvec4 sQr[BR * (ATTN_HD_MAX / 8)];
+shared uvec2 sKt2[2 * 8 * KT_PITCH / 2];
+#else
 shared uvec4 sQ[BR * 2];
 shared uvec2 sKt[8 * KT_PITCH / 2];
+#endif
 shared uvec2 sV[VROWS * VSTRIDE / 2];
 shared uvec2 sP[BR * (BC / 4)];
+#ifndef ATTN_SG_ON
 shared float sRow[BR * 16];
+#endif
 
 // The cache workgroups (has_cache != 0): write `present` for [0, kv_len) (or
 // only the fresh rows under the ring / in place). Same mapping as
@@ -329,21 +364,40 @@ void main() {
     const int c_v_row = c_row + uA.kv_heads * uA.src_stride;
     const int past = kv - S;
 
+#ifdef ATTN_FAST
+    // Q once per workgroup: words [0, HW) of all BR rows (HW <= 64 in the 128
+    // envelope). Consecutive lanes take consecutive words of one row, so each
+    // 32-lane read is one coalesced 128 B transaction.
+    for (int qi = lid; qi < BR * HW; qi += 256) {
+        int row = qi / HW;
+        int w = qi - row * HW;
+        int s = r0 + row;
+        uint v = 0u;
+        if (s < S) v = uQ.data[((q_base0 + row * q_rstep) >> 1) + w];
+        sQr[(row * (HW >> 2)) + (w >> 2)][w & 3] = v;
+    }
+    barrier();
+#endif
+
     // Staging lanes: Q/K chunk rows lr8 and lr8+32, word lw8 of the 8.
     const int lr8 = lid >> 3;
     const int lw8 = lid & 7;
     const bool q_ok0 = r0 + lr8 < S;
+#if ATTN_ROWS == 4
     const bool q_ok1 = r0 + lr8 + 32 < S;
+#endif
     const int q_w0 = (q_base0 + lr8 * q_rstep) >> 1;
+#if ATTN_ROWS == 4
     const int q_w1 = (q_base0 + (lr8 + 32) * q_rstep) >> 1;
+#endif
 
-    float m[4];
-    float l[4];
+    float m[ATTN_ROWS];
+    float l[ATTN_ROWS];
     // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1): c indexes the
     // 32-word group (c >> 1) and the half of a uvec2 pair (c & 1), so the
     // tile is 2 vec2 per group and NC2 groups wide.
-    vec2 o[4][2 * NC2];
-    [[unroll]] for (int r = 0; r < 4; ++r) {
+    vec2 o[ATTN_ROWS][2 * NC2];
+    [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
         m[r] = FLASH_M_INIT;
         l[r] = 0.0;
         [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
@@ -383,14 +437,16 @@ void main() {
         }
 
         // ---- S = Q · Kᵀ over D in 16-element stages ----
-        float acc[16];
-        [[unroll]] for (int i = 0; i < 16; ++i) {
+        float acc[ATTN_ROWS * 4];
+        [[unroll]] for (int i = 0; i < ATTN_ROWS * 4; ++i) {
             acc[i] = 0.0;
         }
-        // Two-deep: stage dw+8's words are fetched into registers while
-        // stage dw is multiplied out of shared.
-        uint wq0 = q_ok0 ? uQ.data[q_w0 + lw8] : 0u;
-        uint wq1 = q_ok1 ? uQ.data[q_w1 + lw8] : 0u;
+#ifdef ATTN_FAST
+        // K double buffer: stage st+1 is fetched and stored into the other
+        // buffer while stage st is multiplied out of the current one. The
+        // single trailing barrier both publishes the next buffer and retires
+        // the current reads, so this is one barrier per stage (two in the base
+        // build). Q needs no staging here: it is resident in sQr.
         uint wk0 = 0u;
         uint wk1 = 0u;
         if (kw0 >= 0) {
@@ -399,43 +455,49 @@ void main() {
         if (kw1 >= 0) {
             wk1 = kc1 ? kvq_word(kw1, lw8) : uK.data[kw1 + lw8];
         }
-        for (int dw = 0; dw < HW; dw += 8) {
-            barrier(); // the previous stage's readers are done
-            sQ[lr8 * 2 + (lw8 >> 2)][lw8 & 3] = wq0;
-            sQ[(lr8 + 32) * 2 + (lw8 >> 2)][lw8 & 3] = wq1;
-            {
-                int e0 = lw8 * KT_PITCH + lr8;
-                int e1 = e0 + 32;
-                sKt[e0 >> 1][e0 & 1] = wk0;
-                sKt[e1 >> 1][e1 & 1] = wk1;
-            }
-            barrier();
-            int dn = dw + 8;
-            if (dn < HW) {
-                wq0 = q_ok0 ? uQ.data[q_w0 + dn + lw8] : 0u;
-                wq1 = q_ok1 ? uQ.data[q_w1 + dn + lw8] : 0u;
+        {
+            int e0 = lw8 * KT_PITCH + lr8;
+            sKt2[e0 >> 1][e0 & 1] = wk0;
+            sKt2[(e0 + 32) >> 1][(e0 + 32) & 1] = wk1;
+        }
+        barrier();
+        const int nst = HW >> 3;
+        for (int st = 0; st < nst; ++st) {
+            int dw = st << 3;
+            int cur = st & 1;
+            if (st + 1 < nst) {
+                int dn = dw + 8;
+                int nbase = ((st + 1) & 1) * (8 * KT_PITCH);
+                uint nk0 = 0u;
+                uint nk1 = 0u;
                 if (kw0 >= 0) {
-                    wk0 = kc0 ? kvq_word(kw0, dn + lw8)
+                    nk0 = kc0 ? kvq_word(kw0, dn + lw8)
                               : uK.data[kw0 + dn + lw8];
                 }
                 if (kw1 >= 0) {
-                    wk1 = kc1 ? kvq_word(kw1, dn + lw8)
+                    nk1 = kc1 ? kvq_word(kw1, dn + lw8)
                               : uK.data[kw1 + dn + lw8];
                 }
+                int ne0 = nbase + lw8 * KT_PITCH + lr8;
+                sKt2[ne0 >> 1][ne0 & 1] = nk0;
+                sKt2[(ne0 + 32) >> 1][(ne0 + 32) & 1] = nk1;
             }
+            int cbase = cur * (8 * KT_PITCH);
             [[unroll]] for (int kq = 0; kq < 2; ++kq) {
-                uvec4 qa0 = sQ[(ty * 4 + 0) * 2 + kq];
-                uvec4 qa1 = sQ[(ty * 4 + 1) * 2 + kq];
-                uvec4 qa2 = sQ[(ty * 4 + 2) * 2 + kq];
-                uvec4 qa3 = sQ[(ty * 4 + 3) * 2 + kq];
+                int qw = (dw >> 2) + kq;
+                uvec4 qa0 = sQr[(ty * 4 + 0) * (HW >> 2) + qw];
+                uvec4 qa1 = sQr[(ty * 4 + 1) * (HW >> 2) + qw];
+                uvec4 qa2 = sQr[(ty * 4 + 2) * (HW >> 2) + qw];
+                uvec4 qa3 = sQr[(ty * 4 + 3) * (HW >> 2) + qw];
                 [[unroll]] for (int k4 = 0; k4 < 4; ++k4) {
                     int kt = kq * 4 + k4;
                     vec2 a0 = dec2(qa0[k4]);
                     vec2 a1 = dec2(qa1[k4]);
                     vec2 a2 = dec2(qa2[k4]);
                     vec2 a3 = dec2(qa3[k4]);
-                    uvec2 kb01 = sKt[(kt * KT_PITCH + 2 * tx) >> 1];
-                    uvec2 kb23 = sKt[(kt * KT_PITCH + 32 + 2 * tx) >> 1];
+                    uvec2 kb01 = sKt2[(cbase + kt * KT_PITCH + 2 * tx) >> 1];
+                    uvec2 kb23 =
+                        sKt2[(cbase + kt * KT_PITCH + 32 + 2 * tx) >> 1];
                     vec2 b0 = dec2(kb01.x);
                     vec2 b1 = dec2(kb01.y);
                     vec2 b2 = dec2(kb23.x);
@@ -458,14 +520,104 @@ void main() {
                     acc[15] += a3.x * b3.x + a3.y * b3.y;
                 }
             }
+            barrier();
         }
+#else
+        // Two-deep: stage dw+8's words are fetched into registers while
+        // stage dw is multiplied out of shared.
+        uint wq0 = q_ok0 ? uQ.data[q_w0 + lw8] : 0u;
+#if ATTN_ROWS == 4
+        uint wq1 = q_ok1 ? uQ.data[q_w1 + lw8] : 0u;
+#endif
+        uint wk0 = 0u;
+        uint wk1 = 0u;
+        if (kw0 >= 0) {
+            wk0 = kc0 ? kvq_word(kw0, lw8) : uK.data[kw0 + lw8];
+        }
+        if (kw1 >= 0) {
+            wk1 = kc1 ? kvq_word(kw1, lw8) : uK.data[kw1 + lw8];
+        }
+        for (int dw = 0; dw < HW; dw += 8) {
+            barrier(); // the previous stage's readers are done
+            sQ[lr8 * 2 + (lw8 >> 2)][lw8 & 3] = wq0;
+#if ATTN_ROWS == 4
+            sQ[(lr8 + 32) * 2 + (lw8 >> 2)][lw8 & 3] = wq1;
+#endif
+            {
+                int e0 = lw8 * KT_PITCH + lr8;
+                int e1 = e0 + 32;
+                sKt[e0 >> 1][e0 & 1] = wk0;
+                sKt[e1 >> 1][e1 & 1] = wk1;
+            }
+            barrier();
+            int dn = dw + 8;
+            if (dn < HW) {
+                wq0 = q_ok0 ? uQ.data[q_w0 + dn + lw8] : 0u;
+#if ATTN_ROWS == 4
+                wq1 = q_ok1 ? uQ.data[q_w1 + dn + lw8] : 0u;
+#endif
+                if (kw0 >= 0) {
+                    wk0 = kc0 ? kvq_word(kw0, dn + lw8)
+                              : uK.data[kw0 + dn + lw8];
+                }
+                if (kw1 >= 0) {
+                    wk1 = kc1 ? kvq_word(kw1, dn + lw8)
+                              : uK.data[kw1 + dn + lw8];
+                }
+            }
+            [[unroll]] for (int kq = 0; kq < 2; ++kq) {
+                uvec4 qa0 = sQ[(ty * ATTN_ROWS + 0) * 2 + kq];
+                uvec4 qa1 = sQ[(ty * ATTN_ROWS + 1) * 2 + kq];
+#if ATTN_ROWS == 4
+                uvec4 qa2 = sQ[(ty * ATTN_ROWS + 2) * 2 + kq];
+                uvec4 qa3 = sQ[(ty * ATTN_ROWS + 3) * 2 + kq];
+#endif
+                [[unroll]] for (int k4 = 0; k4 < 4; ++k4) {
+                    int kt = kq * 4 + k4;
+                    vec2 a0 = dec2(qa0[k4]);
+                    vec2 a1 = dec2(qa1[k4]);
+#if ATTN_ROWS == 4
+                    vec2 a2 = dec2(qa2[k4]);
+                    vec2 a3 = dec2(qa3[k4]);
+#endif
+                    uvec2 kb01 = sKt[(kt * KT_PITCH + 2 * tx) >> 1];
+                    uvec2 kb23 = sKt[(kt * KT_PITCH + 32 + 2 * tx) >> 1];
+                    vec2 b0 = dec2(kb01.x);
+                    vec2 b1 = dec2(kb01.y);
+                    vec2 b2 = dec2(kb23.x);
+                    vec2 b3 = dec2(kb23.y);
+                    acc[0] += a0.x * b0.x + a0.y * b0.y;
+                    acc[1] += a0.x * b1.x + a0.y * b1.y;
+                    acc[2] += a0.x * b2.x + a0.y * b2.y;
+                    acc[3] += a0.x * b3.x + a0.y * b3.y;
+                    acc[4] += a1.x * b0.x + a1.y * b0.y;
+                    acc[5] += a1.x * b1.x + a1.y * b1.y;
+                    acc[6] += a1.x * b2.x + a1.y * b2.y;
+                    acc[7] += a1.x * b3.x + a1.y * b3.y;
+#if ATTN_ROWS == 4
+                    acc[8] += a2.x * b0.x + a2.y * b0.y;
+                    acc[9] += a2.x * b1.x + a2.y * b1.y;
+                    acc[10] += a2.x * b2.x + a2.y * b2.y;
+                    acc[11] += a2.x * b3.x + a2.y * b3.y;
+                    acc[12] += a3.x * b0.x + a3.y * b0.y;
+                    acc[13] += a3.x * b1.x + a3.y * b1.y;
+                    acc[14] += a3.x * b2.x + a3.y * b2.y;
+                    acc[15] += a3.x * b3.x + a3.y * b3.y;
+#endif
+                }
+            }
+        }
+#endif
 
         // ---- scores in the log2 domain, + mask / causal / bounds ----
         // Column of acc[r*4 + cc]: (cc>>1)*32 + 2tx + (cc&1).
         const int jA = t0 + 2 * tx;      // cc 0,1
         const int jB = t0 + 32 + 2 * tx; // cc 2,3
-        [[unroll]] for (int r = 0; r < 4; ++r) {
-            int s = r0 + ty * 4 + r;
+#ifdef ATTN_SG_ON
+        float rmx[ATTN_ROWS];
+#endif
+        [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
+            int s = r0 + ty * ATTN_ROWS + r;
             float mk0 = 0.0, mk1 = 0.0, mk2 = 0.0, mk3 = 0.0;
             if (uA.has_mask != 0 && s < S) {
                 int mrow = (b * S + s) * kv;
@@ -515,17 +667,39 @@ void main() {
             acc[r * 4 + 1] = x1;
             acc[r * 4 + 2] = x2;
             acc[r * 4 + 3] = x3;
-            sRow[(ty * 4 + r) * 16 + tx] = max(max(x0, x1), max(x2, x3));
+#ifdef ATTN_SG_ON
+            rmx[r] = max(max(x0, x1), max(x2, x3));
+#else
+            sRow[(ty * ATTN_ROWS + r) * 16 + tx] = max(max(x0, x1), max(x2, x3));
+#endif
         }
+#ifdef ATTN_SG_ON
+        // Row max across the 16 tx lanes. The XOR distances stay below 16, so
+        // the two row groups sharing a 32-lane subgroup never mix.
+#if ATTN_ROWS == 4
+        vec4 rmv = vec4(rmx[0], rmx[1], rmx[2], rmx[3]);
+#else
+        vec2 rmv = vec2(rmx[0], rmx[1]);
+#endif
+        rmv = max(rmv, subgroupShuffleXor(rmv, 1u));
+        rmv = max(rmv, subgroupShuffleXor(rmv, 2u));
+        rmv = max(rmv, subgroupShuffleXor(rmv, 4u));
+        rmv = max(rmv, subgroupShuffleXor(rmv, 8u));
+#else
         barrier();
+#endif
 
         // ---- online softmax: tile max, rescale, P to shared ----
-        [[unroll]] for (int r = 0; r < 4; ++r) {
-            int rb = (ty * 4 + r) * 16;
+        [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
+#ifdef ATTN_SG_ON
+            float tm = rmv[r];
+#else
+            int rb = (ty * ATTN_ROWS + r) * 16;
             float tm = sRow[rb];
             [[unroll]] for (int i = 1; i < 16; ++i) {
                 tm = max(tm, sRow[rb + i]);
             }
+#endif
             float m_new = max(m[r], tm);
             float alpha = exp2(m[r] - m_new);
             m[r] = m_new;
@@ -543,7 +717,7 @@ void main() {
                 o[r][c] *= alpha;
             }
             // Row word tx holds columns (2tx, 2tx+1), word 16+tx (32+2tx, ..).
-            int pr = (ty * 4 + r) * 32;
+            int pr = (ty * ATTN_ROWS + r) * 32;
             sP[(pr + tx) >> 1][tx & 1] = w01;
             sP[(pr + 16 + tx) >> 1][tx & 1] = w23;
         }
@@ -580,15 +754,19 @@ void main() {
             [[unroll]] for (int j4 = 0; j4 < VROWS; j4 += 4) {
                 // P columns vc+j4 .. +3 for the lane's 4 rows: one uvec2 each.
                 int pw = (vc + j4) >> 1;
-                uvec2 pq0 = sP[((ty * 4 + 0) * 32 + pw) >> 1];
-                uvec2 pq1 = sP[((ty * 4 + 1) * 32 + pw) >> 1];
-                uvec2 pq2 = sP[((ty * 4 + 2) * 32 + pw) >> 1];
-                uvec2 pq3 = sP[((ty * 4 + 3) * 32 + pw) >> 1];
+                uvec2 pq0 = sP[((ty * ATTN_ROWS + 0) * 32 + pw) >> 1];
+                uvec2 pq1 = sP[((ty * ATTN_ROWS + 1) * 32 + pw) >> 1];
+#if ATTN_ROWS == 4
+                uvec2 pq2 = sP[((ty * ATTN_ROWS + 2) * 32 + pw) >> 1];
+                uvec2 pq3 = sP[((ty * ATTN_ROWS + 3) * 32 + pw) >> 1];
+#endif
                 [[unroll]] for (int jh = 0; jh < 2; ++jh) {
                     vec2 p0 = decP(pq0[jh]);
                     vec2 p1 = decP(pq1[jh]);
+#if ATTN_ROWS == 4
                     vec2 p2 = decP(pq2[jh]);
                     vec2 p3 = decP(pq3[jh]);
+#endif
                     int jj = j4 + 2 * jh;
                     [[unroll]] for (int c2 = 0; c2 < NC2; ++c2) {
                         int w = 2 * tx + 32 * c2;
@@ -602,10 +780,12 @@ void main() {
                         o[0][2 * c2 + 1] += p0.x * va1 + p0.y * vb1;
                         o[1][2 * c2] += p1.x * va0 + p1.y * vb0;
                         o[1][2 * c2 + 1] += p1.x * va1 + p1.y * vb1;
+#if ATTN_ROWS == 4
                         o[2][2 * c2] += p2.x * va0 + p2.y * vb0;
                         o[2][2 * c2 + 1] += p2.x * va1 + p2.y * vb1;
                         o[3][2 * c2] += p3.x * va0 + p3.y * vb0;
                         o[3][2 * c2 + 1] += p3.x * va1 + p3.y * vb1;
+#endif
                     }
                 }
             }
@@ -614,20 +794,36 @@ void main() {
     }
 
     // ---- final row sums (the l partials are per lane) and the Y store ----
-    [[unroll]] for (int r = 0; r < 4; ++r) {
-        sRow[(ty * 4 + r) * 16 + tx] = l[r];
+#ifdef ATTN_SG_ON
+#if ATTN_ROWS == 4
+    vec4 lv = vec4(l[0], l[1], l[2], l[3]);
+#else
+    vec2 lv = vec2(l[0], l[1]);
+#endif
+    lv += subgroupShuffleXor(lv, 1u);
+    lv += subgroupShuffleXor(lv, 2u);
+    lv += subgroupShuffleXor(lv, 4u);
+    lv += subgroupShuffleXor(lv, 8u);
+#else
+    [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
+        sRow[(ty * ATTN_ROWS + r) * 16 + tx] = l[r];
     }
     barrier();
-    [[unroll]] for (int r = 0; r < 4; ++r) {
-        int s = r0 + ty * 4 + r;
-        int rb = (ty * 4 + r) * 16;
+#endif
+    [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
+        int s = r0 + ty * ATTN_ROWS + r;
+#ifdef ATTN_SG_ON
+        float lt = lv[r];
+#else
+        int rb = (ty * ATTN_ROWS + r) * 16;
         float lt = 0.0;
         [[unroll]] for (int i = 0; i < 16; ++i) {
             lt += sRow[rb + i];
         }
+#endif
         float inv = 1.0 / (lt + 1e-30);
         if (s < S) {
-            int yw = (q_base0 + (ty * 4 + r) * q_rstep) >> 1;
+            int yw = (q_base0 + (ty * ATTN_ROWS + r) * q_rstep) >> 1;
             // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1).
             [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
                 int w = 2 * tx + (c & 1) + 32 * (c >> 1);

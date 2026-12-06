@@ -755,6 +755,24 @@ vkop_shader_variant(buffer_attention_flash_fp16_hd256
                     buffer/attention_flash -DFP16 -DATTN_HD_MAX=256)
 vkop_shader_variant(buffer_attention_flash_bf16_hd256
                     buffer/attention_flash -DFP16 -DBF16 -DATTN_HD_MAX=256)
+# Opt-in SIMT build (-DATTN_FAST, VKOP_ATTN_FAST=1) that stages Q once per
+# workgroup, double-buffers K, and replaces the sRow shared reductions with
+# 16-lane subgroup shuffles. Kept as a separate module so the shipped kernel
+# stays byte-for-byte identical until the A/B says otherwise; it needs 36.25 KB
+# of shared memory, so the host only selects it on devices that advertise it.
+vkop_shader_variant(buffer_attention_flash_fp16_fast
+                    buffer/attention_flash -DFP16 -DATTN_FAST)
+# The reduction-only decomposition (-DATTN_SG, VKOP_ATTN_SG=1): sRow replaced
+# by 16-lane shuffles, Q/K staging unchanged. 20.1 KB of shared memory, so it
+# is the build that tests whether the shipped kernel is occupancy-limited.
+vkop_shader_variant(buffer_attention_flash_fp16_sg
+                    buffer/attention_flash -DFP16 -DATTN_SG)
+# Register-pressure experiment (-DATTN_BR32, VKOP_ATTN_BR32=1): a 32-row tile
+# with 2 rows per lane instead of 4, so the accumulator tile is halved. It
+# doubles the grid and re-reads K/V per 32-row block, and the host grid uses
+# the same tile size (AttentionBuffer::flash_row_tiles).
+vkop_shader_variant(buffer_attention_flash_fp16_br32
+                    buffer/attention_flash -DFP16 -DATTN_BR32)
 
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
 # be compared on a real device:

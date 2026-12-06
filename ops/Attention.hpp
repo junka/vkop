@@ -470,7 +470,7 @@ class AttentionBuffer : public BufferFactory {
             batch, heads, seq, head_dim,
             half_q(inputs[0]), /*cache_quant=*/false);
         return publish_dyn(kv_len, /*kv_past=*/0, /*ring_head=*/0,
-                           flash ? batch * heads * flash_row_tiles(seq)
+                           flash ? batch * heads * flash_row_tiles(seq, head_dim)
                                  : batch * heads * seq);
     }
 
@@ -853,7 +853,7 @@ class AttentionBuffer : public BufferFactory {
         const bool use_flash =
             flash_route(batch, heads, seq, head_dim,
                         half_q(inputs[0]), cmode != 0);
-        int grid = use_flash ? batch * heads * flash_row_tiles(seq)
+        int grid = use_flash ? batch * heads * flash_row_tiles(seq, head_dim)
                              : batch * heads * seq;
         flash_cache_last_ = use_flash && has_cache;
         // Split-KV decode: rows * slices workgroups + a combine pass.
@@ -1112,10 +1112,19 @@ class AttentionBuffer : public BufferFactory {
     }
 
     // ---- tiled many-row route (shaders/buffer/attention_flash.comp) ----
-    static constexpr int kFlashRows = 64; // BR in the shader
+    static constexpr int kFlashRows = 64; // BR in the shipped shader
 
-    static int flash_row_tiles(int seq) {
-        return (seq + kFlashRows - 1) / kFlashRows;
+    // ATTN_BR32 is now the default tile for fp16 storage, head_dim <= 128:
+    // 32 query rows per workgroup with 2 rows per lane. The grid and the route
+    // gate must agree with whichever module runs, so both go through here
+    // rather than through kFlashRows. VKOP_ATTN_BR32=0 is the kill switch.
+    int flash_rows(int head_dim) const {
+        return (fp16_ == 1 && head_dim <= 128 && attn_simt_mode() == 3) ? 32
+                                                                       : kFlashRows;
+    }
+    int flash_row_tiles(int seq, int head_dim) const {
+        const int br = flash_rows(head_dim);
+        return (seq + br - 1) / br;
     }
 
     // Whether this problem runs on the tiled kernel. A pure function of the
@@ -1145,7 +1154,7 @@ class AttentionBuffer : public BufferFactory {
                      bool cache_quant) {
         if (!flash_enabled_ || !fp16 || seq < flash_min_rows() ||
             head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0 ||
-            static_cast<int64_t>(batch) * heads * flash_row_tiles(seq) <
+            static_cast<int64_t>(batch) * heads * flash_row_tiles(seq, head_dim) <
                 flash_min_wgs_) {
             return false;
         }
@@ -1196,9 +1205,35 @@ class AttentionBuffer : public BufferFactory {
     // the cache is keyed on the envelope anyway: if a second shape ever asked
     // for the other build, reusing this module would read past its V stage and
     // output tile. flash_pipe_wide_ says which envelope flash_pipe_ is.
-    static const char *flash_simt_key(bool bf16_act, int head_dim) {
+    // Opt-in ATTN_FAST SIMT build (shaders/buffer/attention_flash.comp):
+    // resident Q, double-buffered K and 16-lane subgroup row reductions. Its
+    // 36.25 KB of shared memory fits discrete GPUs but not Apple's 32 KB
+    // per-workgroup cap, and the reductions need subgroup_size >= 16.
+    // ATTN_SG is the reduction-only subset (20.1 KB), and ATTN_BR32 is the
+    // 32-row tile (2 rows per lane) that is now the default for fp16 storage at
+    // head_dim <= 128. VKOP_ATTN_BR32=0 is the kill switch; with it set, the
+    // SG / FAST experiments can still be selected for A/B.
+    //   0 = shipped build, 1 = ATTN_FAST, 2 = ATTN_SG, 3 = ATTN_BR32
+    static int attn_simt_mode() {
+        static const int mode = [] {
+            const char *br = std::getenv("VKOP_ATTN_BR32");
+            if (br != nullptr && br[0] == '0' && br[1] == '\0') {
+                const char *sg = std::getenv("VKOP_ATTN_SG");
+                if (sg != nullptr && sg[0] != '\0' && sg[0] != '0') return 2;
+                const char *f = std::getenv("VKOP_ATTN_FAST");
+                return (f != nullptr && f[0] != '\0' && f[0] != '0') ? 1 : 0;
+            }
+            return 3;
+        }();
+        return mode;
+    }
+    static const char *flash_simt_key(bool bf16_act, int head_dim,
+                                      int mode = 0) {
         if (head_dim > 128) return bf16_act ? "buffer_attention_flash_bf16_hd256"
                                             : "buffer_attention_flash_fp16_hd256";
+        if (mode == 1 && !bf16_act) return "buffer_attention_flash_fp16_fast";
+        if (mode == 2 && !bf16_act) return "buffer_attention_flash_fp16_sg";
+        if (mode == 3 && !bf16_act) return "buffer_attention_flash_fp16_br32";
         return bf16_act ? "buffer_attention_flash_bf16"
                         : "buffer_attention_flash_fp16";
     }
@@ -1282,38 +1317,66 @@ class AttentionBuffer : public BufferFactory {
                              e.what());
             }
         }
-        std::pair<const uint32_t *, uint32_t> spv;
+        int smode =
+            (fp16_ == 1 && !wide && m_dev_ != nullptr &&
+             m_dev_->device_traits().subgroup_size >= 16)
+                ? attn_simt_mode()
+                : 0;
+        // The 32-row module only exists in the <= 128 envelope; its tile size
+        // also drives the host grid, so it must never be selected here for a
+        // wider head_dim.
+        if (smode == 3 && head_dim > 128) smode = 0;
+        auto build_simt = [&](const char *key) {
+            std::pair<const uint32_t *, uint32_t> s = resolve_spv(key);
+            flash_wg_base_ = spv_names(s, "wg_base");
+            flash_kvq_ = spv_names(s, "kvq_word");
+            flash_pipe_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC), s.first,
+                static_cast<int>(s.second), use_uab, 0, pipeline_cache_);
+            flash_pipe_wide_ = wide;
+        };
         try {
-            spv = resolve_spv(flash_simt_key(fp16_ == 2, head_dim));
+            build_simt(flash_simt_key(fp16_ == 2, head_dim, smode));
         } catch (const std::exception &e) {
+            // ATTN_BR32 changes the tile size, and the host grid is derived
+            // from the requested mode; falling back to the 64-row module here
+            // would dispatch half the rows. Latch to the row kernel instead.
+            if (smode == 1 || smode == 2) {
+                // A device or archive that cannot take the experimental build
+                // keeps the shipped one; the route is the same kernel.
+                try {
+                    build_simt(flash_simt_key(fp16_ == 2, head_dim, 0));
+                    std::fprintf(stderr,
+                                 "[vkop] %s rejected (%s); using the default "
+                                 "tiled kernel\n",
+                                 smode == 1 ? "ATTN_FAST" : "ATTN_SG", e.what());
+                    return flash_pipe_.get();
+                } catch (const std::exception &) {
+                    // Fall through to the latch below.
+                }
+            }
             // The key for this head_dim envelope is missing from the archive
             // (a model converted before that build shipped). head_dim is fixed
             // for the life of the op, so this really is the row kernel for
             // this shape; latch it off rather than retry per round.
             flash_unavailable_ = true;
+            flash_pipe_.reset();
             std::fprintf(stderr,
                          "[vkop] %s\n[vkop] Attention keeps the row kernel for "
                          "prefill (reconvert to ship the tiled one)\n",
                          e.what());
             return nullptr;
         }
-        try {
-            flash_wg_base_ = spv_names(spv, "wg_base");
-            flash_kvq_ = spv_names(spv, "kvq_word");
-            flash_pipe_ = std::make_unique<VulkanPipeline>(
-                m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
-                spv.first, static_cast<int>(spv.second), use_uab, 0,
-                pipeline_cache_);
-            flash_pipe_wide_ = wide;
-        } catch (const std::exception &e) {
-            flash_unavailable_ = true;
-            flash_pipe_.reset();
-            std::fprintf(stderr,
-                         "[vkop] tiled Attention pipeline rejected (%s); the "
-                         "row kernel serves prefill\n",
-                         e.what());
-            return nullptr;
-        }
+        if (smode != 0)
+            std::fprintf(
+                stderr, "[vkop] tiled Attention: %s build%s\n",
+                smode == 1 ? "ATTN_FAST"
+                           : (smode == 2 ? "ATTN_SG" : "ATTN_BR32"),
+                smode == 1
+                    ? " (Q resident, K double-buffered, subgroup row reductions)"
+                    : (smode == 2
+                           ? " (subgroup row reductions)"
+                           : " (32-row tile, 2 rows/lane, subgroup reductions)"));
         return flash_pipe_.get();
     }
 

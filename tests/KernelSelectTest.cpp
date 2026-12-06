@@ -279,6 +279,10 @@ void test_profiles() {
     CHECK(native.ksplit_floor == 8);
     CHECK(native.wide_threshold_fp16 == 2048);
     CHECK(native.wide_threshold_byte == 896);
+    // bench_route 2026-12-06: 4 split slices beat the generic 512-WGS target
+    // on decode, and flash wins from S=16 over a 1k history.
+    CHECK(native.attn_split_target_wgs == 64);
+    CHECK(native.attn_flash_min_rows == 16);
 
     // The same part WITH a 16x16x16 MMA takes the Ada row instead: its GEMV
     // launch is block-count limited, so the WIDE launch floor rises (which is
@@ -861,7 +865,11 @@ void test_mvk_amd_decode() {
     const DeviceProfile &prof = device_profile_for(amd);
     CHECK(prof.attn_split_target_wgs == 64);
     CHECK(prof.attn_flash_min_rows == 8);
-    CHECK(device_profile_for(traits_native_discrete()).attn_split_target_wgs == 0);
+    // native-discrete carries its own measured attention numbers now (see
+    // test_profiles); it no longer falls through to the generic defaults.
+    const DeviceProfile &nd_prof = device_profile_for(traits_native_discrete());
+    CHECK(nd_prof.attn_split_target_wgs == 64);
+    CHECK(nd_prof.attn_flash_min_rows == 16);
 }
 
 void print_native_decode_table() {

@@ -207,9 +207,24 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     // the bytes. ks_target stays at the ARL/Ada 128: this part is bandwidth
     // bound, not block bound, and no measurement has shown a lower saturation
     // point.
+    //
+    // Attention, bench_route 2026-12-06 (Qwen3-2B, 16/8 heads, D=128):
+    //   - split target 64 (not the generic 512): decode@1k/4k/16k picked
+    //     5/17/32 slices and measured 68.6/226.4/968.4 us; 4 slices (64 WGS
+    //     over the 16 decode rows) measured 62.3/204.6/781.2 us, i.e. 9.1/
+    //     9.6/19.3% faster. dec@256 is capped at its 2 KV tiles either way.
+    //   - flash from S=16 (not the generic 48): S=16 over a 1k history ran
+    //     row 744.8 us vs flash 523.9 us (-29.7%). S=1 has to stay on split
+    //     (flash is 7.6x slower on a decode row), and S=64 already took flash.
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
-     make_profile(DeviceClass::kNativeDiscrete, "native-discrete", 9, 9, 6144,
-                  9, 7, 128)},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeDiscrete,
+                                        "native-discrete", 9, 9, 6144, 9, 7,
+                                        128);
+         p.attn_split_target_wgs = 64;
+         p.attn_flash_min_rows = 16;
+         return p;
+     }()},
     // kGeneric: native iGPU / unknown. ARL 8x8x16 and RTX 4000 Ada defaults.
     {{}, make_profile(DeviceClass::kGeneric, "generic", 2, 3, 0, 2, 3, 128)},
 };

@@ -69,8 +69,10 @@ target_compile_definitions(bench_conv_int8 PRIVATE
 add_executable(bench_attention bench_attention.cpp)
 # ops/Attention.hpp's cache-dtype lambda is instantiated for an 8-byte element
 # that never reaches it (it throws first); clang still diagnoses the folded
-# division in this target's flags.
-target_compile_options(bench_attention PRIVATE -Wno-division-by-zero)
+# division in this target's flags. MSVC has no such flag and rejects it.
+if(NOT MSVC)
+    target_compile_options(bench_attention PRIVATE -Wno-division-by-zero)
+endif()
 target_link_libraries(bench_attention PRIVATE vkop vload)
 target_compile_definitions(bench_attention PRIVATE
     VKOP_DEV_SHADER_ARCHIVE="${CMAKE_BINARY_DIR}/vkop_shaders.bin")
