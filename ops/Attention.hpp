@@ -1488,6 +1488,14 @@ class AttentionBuffer : public BufferFactory {
 
     // Whether the split module can run this shape at all (no size gate on the
     // grid); the route decision uses it to rescue grids below flash_min_wgs_.
+    // Phase 2 (combine_partials in attention.comp) packs several query rows
+    // into one workgroup so all 256 lanes work; the grid must match.
+    static int combine_rows_per_wg(int head_dim) {
+        const int half = head_dim >> 1;
+        const int lpr = half <= 32 ? 32 : (half <= 64 ? 64 : 128);
+        return 256 / lpr;
+    }
+
     bool flash_split_possible(int base_wgs, bool has_cache, int head_dim,
                               int kv_len, int rows) {
         if (!flash_split_enabled() || !has_cache || fp16_ != 1 ||
@@ -1544,7 +1552,8 @@ class AttentionBuffer : public BufferFactory {
         pc->split_phase = 2;
         pc->kv_splits = ks;
         m_cmd_->push_constants(*sp, static_cast<uint32_t>(sizeof(*pc)), pc);
-        dispatch_and_record(rows, 1, 1, pc);
+        const int crpw = combine_rows_per_wg(pc->head_dim);
+        dispatch_and_record((rows + crpw - 1) / crpw, 1, 1, pc);
     }
 
     // Bind / push / dispatch on the tiled module. Same descriptor layout and
@@ -1940,7 +1949,8 @@ class AttentionBuffer : public BufferFactory {
         split_buf_->shaderWriteBarrier(m_cmd_->get());
         pc->split_phase = 2;
         m_cmd_->push_constants(*pipe, static_cast<uint32_t>(sizeof(*pc)), pc);
-        dispatch_and_record(rows, 1, 1, pc);
+        const int crpw = combine_rows_per_wg(pc->head_dim);
+        dispatch_and_record((rows + crpw - 1) / crpw, 1, 1, pc);
     }
 
     // Publish this round's kv_len / kv_past / ring_head and the dispatch grid

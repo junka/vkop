@@ -551,33 +551,46 @@ void copy_cache(int cwg) {
 }
 
 #ifdef KV_SPLIT
-// Phase 2: one workgroup per query row folds that row's KS partials into Y.
-// Lane t owns dims (2t, 2t+1), the same ownership as the row kernel's store.
-void combine_partials(int row) {
+// Phase 2: fold each query row's KS partials into Y. Several rows share one
+// workgroup (>1 for head_dim <= 128), so the 256 lanes are all in use instead
+// of D/2, and the max is tracked online in one pass over the partials.
+void combine_partials() {
+    int wg = int(gl_WorkGroupID.x);
     int lid = int(gl_LocalInvocationID.x);
     int S = uA.seq;
     int H = uA.heads;
     int D = uA.head_dim;
     int KS = dyn_kv_splits();
     int PD = D + 2; // [m, l, o[0..D)]
-    int s = row % S;
-    int h = (row / S) % H;
-    int b = row / (S * H);
-    int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
-                                     : ((b * H + h) * S + s) * D;
-    if (lid < (D >> 1)) {
-        int d0 = lid * 2;
+    int hd2 = D >> 1;
+    int lpr = hd2 <= 32 ? 32 : (hd2 <= 64 ? 64 : 128);
+    int rpw = 256 / lpr;
+    int row = wg * rpw + lid / lpr;
+    int d_pair = lid % lpr;
+    int rows_total = uA.batch * H * S;
+    if (row < rows_total && d_pair < hd2) {
+        int d0 = d_pair * 2;
+        int s = row % S;
+        int h = (row / S) % H;
+        int b = row / (S * H);
+        int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
+                                         : ((b * H + h) * S + s) * D;
         int base = row * KS * PD;
         float M = ATTN_M_INIT;
-        for (int k = 0; k < KS; ++k) {
-            M = max(M, uPart.data[base + k * PD]);
-        }
         float L = 0.0;
         float a0 = 0.0;
         float a1 = 0.0;
         for (int k = 0; k < KS; ++k) {
             int pk = base + k * PD;
-            float w = exp(uPart.data[pk] - M);
+            float m = uPart.data[pk];
+            if (m > M) {
+                float f = exp(M - m);
+                L *= f;
+                a0 *= f;
+                a1 *= f;
+                M = m;
+            }
+            float w = exp(m - M);
             L += uPart.data[pk + 1] * w;
             a0 += uPart.data[pk + 2 + d0] * w;
             a1 += uPart.data[pk + 3 + d0] * w;
@@ -862,7 +875,7 @@ void main() {
     // if/else rather than an early return: see attend()'s note on top-of-kernel
     // returns on Polaris + MoltenVK.
     if (uA.split_phase == 2) {
-        combine_partials(int(gl_WorkGroupID.x));
+        combine_partials();
     } else {
         attend();
     }
