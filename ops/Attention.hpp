@@ -467,8 +467,10 @@ class AttentionBuffer : public BufferFactory {
         // on the tiled route, one per 64-row block of a head.
         const int head_dim = dim(q_shape, q_shape.size() - 1);
         const bool flash = flash_route(
-            batch, heads, seq, head_dim,
-            half_q(inputs[0]), /*cache_quant=*/false);
+            batch, heads, seq, head_dim, half_q(inputs[0]),
+            /*cache_quant=*/false,
+            /*base_wgs=*/batch * heads * flash_row_tiles(seq, head_dim),
+            /*split_ok=*/false, kv_len);
         return publish_dyn(kv_len, /*kv_past=*/0, /*ring_head=*/0,
                            flash ? batch * heads * flash_row_tiles(seq, head_dim)
                                  : batch * heads * seq);
@@ -850,19 +852,22 @@ class AttentionBuffer : public BufferFactory {
 
         // The tiled many-row kernel: one workgroup per 64-row block of a head
         // instead of one per query row (see flash_route for what it serves).
-        const bool use_flash =
-            flash_route(batch, heads, seq, head_dim,
-                        half_q(inputs[0]), cmode != 0);
         const int rows = batch * heads * seq;
         const int flash_base_wgs =
-            use_flash ? batch * heads * flash_row_tiles(seq, head_dim) : 0;
+            batch * heads * flash_row_tiles(seq, head_dim);
+        const bool flash_split_ok =
+            flash_split_possible(flash_base_wgs, has_cache, head_dim, kv_len);
+        const bool use_flash =
+            flash_route(batch, heads, seq, head_dim, half_q(inputs[0]),
+                        cmode != 0, flash_base_wgs, flash_split_ok, kv_len);
         // A small tiled grid (16 workgroups on a 15-SM part, say) leaves the
         // SMs idle, so a cache-attached chunk also cuts each row block's KV
         // range into slices; attention.comp's phase 2 folds the partials. This
         // is the same two-phase form as the decode route, on the tiled kernel.
         const int flash_splits =
-            (use_flash && flash_cache_split_eligible(has_cache, head_dim,
-                                                     flash_base_wgs, kv_len))
+            (use_flash && flash_split_ok &&
+             flash_cache_split_eligible(has_cache, head_dim, flash_base_wgs,
+                                        kv_len))
                 ? flash_splits_for(flash_base_wgs, kv_len)
                 : 0;
         const bool use_flash_split = flash_splits > 1;
@@ -1170,12 +1175,25 @@ class AttentionBuffer : public BufferFactory {
     // The pipeline is built lazily here; a missing archive key or a driver
     // refusal latches the row kernel for good.
     bool flash_route(int batch, int heads, int seq, int head_dim, bool fp16,
-                     bool cache_quant) {
+                     bool cache_quant, int base_wgs = 0, bool split_ok = false,
+                     int kv_len = 0) {
         if (!flash_enabled_ || !fp16 || seq < flash_min_rows() ||
-            head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0 ||
-            static_cast<int64_t>(batch) * heads * flash_row_tiles(seq, head_dim) <
-                flash_min_wgs_) {
+            head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0) {
             return false;
+        }
+        if (base_wgs <= 0)
+            base_wgs = batch * heads * flash_row_tiles(seq, head_dim);
+        if (base_wgs < flash_min_wgs_) {
+            // One workgroup per row block walks the whole KV axis, so a handful
+            // of blocks leaves the device idle. A KV split multiplies that grid
+            // by ks, and the partial/combine traffic is cheap at these sizes, so
+            // let the tiled route take the shape when split brings it up to the
+            // threshold. Without split the row kernel still wins.
+            if (!split_ok ||
+                base_wgs * flash_splits_for(base_wgs, kv_len) <
+                    flash_min_wgs_) {
+                return false;
+            }
         }
         if (cache_quant) {
             static const bool kvq_on = [] {
@@ -1435,15 +1453,26 @@ class AttentionBuffer : public BufferFactory {
         }
     }
 
-    bool flash_cache_split_eligible(bool has_cache, int head_dim, int base_wgs,
-                                    int kv_len) {
+    // Whether the split module can run this shape at all (no size gate on the
+    // grid); the route decision uses it to rescue grids below flash_min_wgs_.
+    bool flash_split_possible(int base_wgs, bool has_cache, int head_dim,
+                              int kv_len) {
         if (!flash_split_enabled() || !has_cache || fp16_ != 1 ||
-            head_dim > 128 || base_wgs <= 0 ||
-            base_wgs * 2 >= split_target_wgs()) {
+            head_dim > 128 || base_wgs <= 0) {
             return false;
         }
         if ((kv_len + 63) / 64 < 4) return false; // nothing to cut
         return flash_split_pipeline() != nullptr && split_pipeline() != nullptr;
+    }
+
+    bool flash_cache_split_eligible(bool has_cache, int head_dim, int base_wgs,
+                                    int kv_len) {
+        if (!flash_split_possible(base_wgs, has_cache, head_dim, kv_len)) {
+            return false;
+        }
+        // Only when the single-pass grid is genuinely short (half the target);
+        // s64 at 32 blocks keeps the single pass, which measured faster there.
+        return base_wgs * 2 < split_target_wgs();
     }
 
     int flash_splits_for(int base_wgs, int kv_len) const {
