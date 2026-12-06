@@ -61,6 +61,7 @@ float rbf(float v) { return bf16_to_float(float_to_bf16(v)); }
 
 // fp16 conversions from the compiler's own IEEE half (RNE, NaN kept NaN): the
 // host helper's portable branch maps NaN to Inf.
+#if defined(__GNUC__) || defined(__clang__)
 uint16_t f32_to_f16(float f) {
     _Float16 h = static_cast<_Float16>(f);
     uint16_t b;
@@ -72,6 +73,63 @@ float f16_to_f32(uint16_t b) {
     std::memcpy(&h, &b, sizeof(b));
     return static_cast<float>(h);
 }
+#else
+// MSVC has no _Float16 keyword and no _cvtss_sh, so the reference conversions
+// work on the bits. Subtracting 112<<23 rebases fp32's exponent onto fp16's with
+// the mantissa already left-aligned, which is why one shift covers the whole
+// normal range; the guard bit below is round-half-to-even, not truncation.
+uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t mag = x & 0x7FFFFFFFu;
+    if (mag >= 0x7F800000u)
+        return static_cast<uint16_t>(sign | (mag > 0x7F800000u ? 0x7E00u : 0x7C00u));
+    if (mag >= 0x477FF000u)  // >= 65520: the nearest half is past the max finite
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    if (mag >= 0x38800000u) {  // >= 2^-14: a normal half
+        const uint32_t down = mag - 0x38000000u;
+        const uint32_t keep = down >> 13;
+        const uint32_t rem = down & 0x1FFFu;
+        const uint32_t up =
+            (rem > 0x1000u || (rem == 0x1000u && (keep & 1u))) ? 1u : 0u;
+        return static_cast<uint16_t>(sign | (keep + up));
+    }
+    // Below the smallest normal: the result is a multiple of 2^-24, so shift the
+    // 24-bit significand right by -e-1 and round. Anything past 2^-25 is zero.
+    const uint32_t sh = 126u - (mag >> 23);
+    if (sh > 24u) return static_cast<uint16_t>(sign);
+    const uint32_t m = (mag & 0x7FFFFFu) | 0x800000u;
+    const uint32_t keep = m >> sh;
+    const uint32_t rem = m & ((1u << sh) - 1u);
+    const uint32_t half = 1u << (sh - 1u);
+    const uint32_t up = (rem > half || (rem == half && (keep & 1u))) ? 1u : 0u;
+    return static_cast<uint16_t>(sign | (keep + up));
+}
+float f16_to_f32(uint16_t b) {
+    const uint32_t sign = (static_cast<uint32_t>(b) & 0x8000u) << 16;
+    const uint32_t mag = b & 0x7FFFu;
+    uint32_t x;
+    if (mag >= 0x7C00u) {  // Inf, or a NaN widened with its payload kept
+        x = sign | 0x7F800000u | ((mag - 0x7C00u) << 13);
+    } else if (mag >= 0x0400u) {  // normal: rebias, then left-align the mantissa
+        x = sign | (((mag >> 10u) + 112u) << 23) | ((mag & 0x3FFu) << 13);
+    } else if (mag == 0u) {
+        x = sign;
+    } else {  // subnormal: normalise the mantissa and drop the leading bit
+        uint32_t m = mag;
+        int32_t e = -14;
+        while ((m & 0x0400u) == 0) {
+            m <<= 1;
+            --e;
+        }
+        x = sign | (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x3FFu) << 13);
+    }
+    float f;
+    std::memcpy(&f, &x, sizeof(f));
+    return f;
+}
+#endif
 
 // Deterministic values in [-scale, scale), rounded to bf16.
 std::vector<float> values(size_t n, uint32_t seed, float scale) {

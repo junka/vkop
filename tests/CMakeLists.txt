@@ -362,7 +362,12 @@ add_dependencies(all_tests shader_archive)
 target_compile_definitions(all_tests PRIVATE ${VKOP_DEV_ARCHIVE_DEF})
 
 if(MSVC)
-    target_compile_options(all_tests PRIVATE /wd4100)
+    # The tests are the CPU reference for kernel results, so they must use IEEE
+    # division. The project-wide /fp:fast lets MSVC fold a/b into a*(1/b) and
+    # assume no NaNs; at an exact tie that flips an E4M3 block-scale code versus
+    # the shader's real OpFDiv, and it makes fabs(NaN) <= x answer true in the
+    # bf16 range scan. /fp:precise overrides the earlier /fp:fast (D9025).
+    target_compile_options(all_tests PRIVATE /wd4100 /fp:precise)
 else()
     target_compile_options(all_tests PRIVATE
         -Wno-unused-parameter
