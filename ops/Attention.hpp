@@ -68,6 +68,11 @@ struct alignas(16) AttentionPC {
     int kv16_k_off;
     int kv16_v_off;
     int kv16_flag;
+    // Split-KV decode only: 1 = the GQA head-pair form (attention.comp's
+    // attend2), where one workgroup scores/accumulates BOTH q heads of one kv
+    // head's group from a single K/V read. LAST so every pre-existing shader
+    // binary ignores it (its declared block ends earlier).
+    int gqa_merge;
 };
 static_assert(sizeof(AttentionPC) <= 128, "AttentionPC PC overflow");
 
@@ -259,6 +264,12 @@ class AttentionBuffer : public BufferFactory {
             const int v = std::atoi(e);
             if (v > 0) split_target_wgs_ = v;
         }
+        // GQA head merge on the split decode route: one workgroup serves a kv
+        // head's whole q-head group and re-reads its K/V slice from cache.
+        // VKOP_ATTN_GQA_MERGE=0 pins the one-q-head-per-workgroup form for A/B.
+        if (const char *e = getenv("VKOP_ATTN_GQA_MERGE")) {
+            gqa_merge_ = e[0] != '0';
+        }
         // Per-op forms of the two flash thresholds below (env still wins).
         if (attributes.find("flash_min_rows") != attributes.end()) {
             const int v = static_cast<int>(std::stol(attributes.at("flash_min_rows")));
@@ -390,15 +401,26 @@ class AttentionBuffer : public BufferFactory {
         // Split route: rows * slices attention workgroups. Whether this op is
         // on it was settled by execute() (a function of shapes that do not
         // move during decode); the slice count follows kv_len.
-        const int splits = split_last_ ? kv_splits_for(heads * seq, kv_len) : 0;
+        const int cmode = cache_mode(inputs[3]);
+        const int base_splits =
+            split_last_ ? kv_splits_for(heads * seq, kv_len,
+                                        gqa_merge_ &&
+                                            (heads / kv_heads) == 2 &&
+                                            cmode == 0)
+                        : 0;
+        // The partials carry the merged (per-q-row) slice count; the grid is
+        // rows * base either way (see split_slices). Same eligibility as
+        // execute(): rep == 2 and an unquantized cache (attend2's envelope).
+        const bool gqa_pair = split_last_ && gqa_merge_ &&
+                              (heads / kv_heads) == 2 && cmode == 0;
+        const int splits = split_slices(base_splits, gqa_pair);
         const int attn_wgs =
-            1 * heads * seq * (splits > 0 ? splits : 1); // batch is 1 with a cache
+            1 * heads * seq * (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
         const auto &cache_dtype = inputs[3]->dtype();
         const int elem_bytes =
             cache_dtype == typeid(int8_t)
                 ? 1
                 : (cache_dtype == typeid(uint16_t) ? 2 : 4);
-        const int cmode = cache_mode(inputs[3]);
         // Mirrors execute(): fresh rows only under the ring, or on the split
         // route when present aliases the cache.
         const bool fresh_only =
@@ -832,7 +854,8 @@ class AttentionBuffer : public BufferFactory {
         pc.seq = seq;
         pc.kv_len = kv_len;
         pc.head_dim = head_dim;
-        pc.rep = heads / kv_heads;
+        const int rep = heads / kv_heads;
+        pc.rep = rep;
         pc.causal = causal_;
         pc.has_mask = has_mask ? 1 : 0;
         pc.mask_causal = mask_causal_;
@@ -886,12 +909,24 @@ class AttentionBuffer : public BufferFactory {
                                                      : "flash")
                      : use_split ? "split_kv"
                                  : "row";
-        const int splits = use_split ? kv_splits_for(rows, kv_len) : 0;
+        const int base_splits =
+            use_split ? kv_splits_for(rows, kv_len,
+                                      gqa_merge_ && rep == 2 && cmode == 0)
+                      : 0;
+        // GQA head-pair form: both q heads of one kv head share a workgroup and
+        // one K/V read, so the partials carry twice the slices per q row while
+        // the rows halve -- the grid (the parallelism) is rows * base_splits
+        // either way.
+        const bool gqa_pair =
+            use_split && gqa_merge_ && rep == 2 && cmode == 0;
+        const int splits =
+            use_split ? split_slices(base_splits, gqa_pair) : 0;
         splits_last_ = splits;
         if (use_split) {
-            grid = rows * splits;
+            grid = rows * base_splits;
             pc.kv_splits = splits;
-            ensure_split_buf(rows, head_dim);
+            pc.gqa_merge = gqa_pair ? 1 : 0;
+            ensure_split_buf(rows, head_dim, split_buf_max_splits(gqa_pair));
         }
         if (use_flash_split) {
             pc.kv_splits = flash_splits;
@@ -1867,16 +1902,32 @@ class AttentionBuffer : public BufferFactory {
         return split_pipeline() != nullptr;
     }
 
-    int kv_splits_for(int rows, int kv_len) const {
+    int kv_splits_for(int rows, int kv_len, bool gqa_pair = false) const {
         const int n_tiles = (kv_len + kTileKv - 1) / kTileKv;
-        int ks = split_target_wgs() / (rows > 0 ? rows : 1);
+        // The head-pair form serves both q heads from one slice, so halving
+        // the DRAM traffic per slice makes many short slices win: one tile per
+        // slice (measured on a GTX 1070, dec@16k 525 -> 470 us, dec@4k 148 ->
+        // 139). The plain form keeps aiming at the profile's workgroup count.
+        int ks = gqa_pair ? n_tiles
+                          : split_target_wgs() / (rows > 0 ? rows : 1);
         if (ks > n_tiles) ks = n_tiles;
         if (ks > kMaxSplits) ks = kMaxSplits;
         return ks < 1 ? 1 : ks;
     }
 
-    void ensure_split_buf(int rows, int head_dim) {
-        const VkDeviceSize need = static_cast<VkDeviceSize>(rows) * kMaxSplits *
+    // Slices stored per QUERY row in the partials. The GQA head-pair form gives
+    // each workgroup both q heads of a kv head and twice the slices, so the
+    // combine pass reads 2*base and the grid stays rows*base.
+    int split_slices(int base, bool gqa_pair) const {
+        return gqa_pair ? base * 2 : base;
+    }
+    int split_buf_max_splits(bool gqa_pair) const {
+        return kMaxSplits * (gqa_pair ? 2 : 1);
+    }
+
+    void ensure_split_buf(int rows, int head_dim,
+                          int max_splits = kMaxSplits) {
+        const VkDeviceSize need = static_cast<VkDeviceSize>(rows) * max_splits *
                                   (head_dim + 2) * sizeof(float);
         if (split_buf_ && split_buf_->getSize() >= need) return;
         split_buf_ = std::make_shared<VulkanBuffer>(
@@ -2126,6 +2177,11 @@ class AttentionBuffer : public BufferFactory {
     // count the slice count aims for.
     bool split_enabled_ = true;
     int split_max_rows_ = 64;
+    // Split decode: serve a kv head's q-head PAIR (rep == 2) from one
+    // workgroup and one K/V read (shaders/buffer/attention.comp attend2), so
+    // the slice's DRAM traffic halves. Opt out with VKOP_ATTN_GQA_MERGE=0; the
+    // gate is rep == 2 with an unquantized cache (attend2's envelope).
+    bool gqa_merge_ = true;
     // 0 = not set by an attribute or VKOP_ATTN_SPLIT_WGS: the device
     // profile's attn_split_target_wgs, else 512.
     int split_target_wgs_ = 0;

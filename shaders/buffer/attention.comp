@@ -166,6 +166,19 @@ layout(push_constant) uniform PC_ATTN {
     // KV_SPLIT build only (other builds never read these two):
     int split_phase;  // 1 = partial pass over one KV slice, 2 = combine
     int kv_splits;    // slices per query row (dyn_ssbo: uDyn.p.w instead)
+    // The tail attention_flash*.comp declares after kv_splits (chunk base and
+    // the bf16 K/V staging offsets). This build reads none of them; they are
+    // spelled out so `gqa_merge` lands on AttentionPC's offset, which is where
+    // the host writes it.
+    int wg_base;
+    int kv16;
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
+    // KV_SPLIT build only: 1 = the GQA head-pair form (attend2) below, where
+    // one workgroup scores/accumulates both q heads of a kv head's group from
+    // ONE K/V read.
+    int gqa_merge;
 } uA;
 
 #ifdef KV_SPLIT
@@ -315,6 +328,15 @@ shared float s_red2[256];
 // four arrays by far is sS; this one is the budget ceiling at 4 KB.
 shared float sAcc[4][MAX_HD];
 
+#ifdef KV_SPLIT
+// The GQA head-pair form (attend2) holds everything attend() holds per head
+// twice over: both q rows, both tiles of scores (reused as P), both sets of AV
+// partials. ~4 KB more shared, only in this build.
+shared float sQ2[MAX_HD];
+shared float sS2[TILE_KV];
+shared float sAcc2[4][MAX_HD];
+#endif
+
 // Q·K[:,j] for one key row, into DOT. Two things about the naive form this
 // replaces: it loaded a whole uint word per *element* (half2 holds two), and
 // it chained D dependent FMAs into one accumulator. This reads one word per two
@@ -449,6 +471,82 @@ shared float sAcc[4][MAX_HD];
         (A0) += ps_ * e2m1_dec(w_ >> sh_);                                      \
         (A1) += ps_ * e2m1_dec(w_ >> (sh_ + 4u));                               \
     } while (false)
+
+#ifdef KV_SPLIT
+// The head-pair forms (attend2): one K/V read, two q heads. SCORE_DOT2 folds
+// the same loaded K word into both dots (sQ and sQ2) and ACC_PAIR2 the same V
+// word into two P-scaled pairs, so the K/V traffic is halved at the source
+// instead of relying on a cache large enough to hold a re-read.
+#ifdef FP16
+#define SCORE_DOT2(BUF, OFF, DOT0, DOT1)                                        \
+    do {                                                                        \
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;                           \
+        float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;                           \
+        const int wo = (OFF) >> 1;                                              \
+        const int nw = D >> 1;                                                  \
+        int w = 0;                                                              \
+        for (; w + 4 <= nw; w += 4) {                                           \
+            vec2 v0 = dec2((BUF).data[wo + w]);                                 \
+            vec2 v1 = dec2((BUF).data[wo + w + 1]);                             \
+            vec2 v2 = dec2((BUF).data[wo + w + 2]);                             \
+            vec2 v3 = dec2((BUF).data[wo + w + 3]);                             \
+            a0 += sQ[2 * w] * v0.x + sQ[2 * w + 1] * v0.y;                      \
+            a1 += sQ[2 * w + 2] * v1.x + sQ[2 * w + 3] * v1.y;                  \
+            a2 += sQ[2 * w + 4] * v2.x + sQ[2 * w + 5] * v2.y;                  \
+            a3 += sQ[2 * w + 6] * v3.x + sQ[2 * w + 7] * v3.y;                  \
+            b0 += sQ2[2 * w] * v0.x + sQ2[2 * w + 1] * v0.y;                    \
+            b1 += sQ2[2 * w + 2] * v1.x + sQ2[2 * w + 3] * v1.y;                \
+            b2 += sQ2[2 * w + 4] * v2.x + sQ2[2 * w + 5] * v2.y;                \
+            b3 += sQ2[2 * w + 6] * v3.x + sQ2[2 * w + 7] * v3.y;                \
+        }                                                                       \
+        for (; w < nw; ++w) {                                                   \
+            vec2 v = dec2((BUF).data[wo + w]);                                  \
+            a0 += sQ[2 * w] * v.x + sQ[2 * w + 1] * v.y;                        \
+            b0 += sQ2[2 * w] * v.x + sQ2[2 * w + 1] * v.y;                      \
+        }                                                                       \
+        (DOT0) = (a0 + a1) + (a2 + a3);                                         \
+        (DOT1) = (b0 + b1) + (b2 + b3);                                         \
+    } while (false)
+#define ACC_PAIR2(BUF, ROWOFF, D0, P0, P1, A0, A1, B0, B1)                      \
+    do {                                                                        \
+        vec2 v_ = dec2((BUF).data[((ROWOFF) >> 1) + ((D0) >> 1)]);              \
+        (A0) += (P0) * v_.x;                                                    \
+        (A1) += (P0) * v_.y;                                                    \
+        (B0) += (P1) * v_.x;                                                    \
+        (B1) += (P1) * v_.y;                                                    \
+    } while (false)
+#else
+#define SCORE_DOT2(BUF, OFF, DOT0, DOT1)                                        \
+    do {                                                                        \
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;                           \
+        float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;                           \
+        int d = 0;                                                              \
+        for (; d + 4 <= D; d += 4) {                                            \
+            a0 += sQ[d] * uintBitsToFloat((BUF).data[(OFF) + d]);                \
+            a1 += sQ[d + 1] * uintBitsToFloat((BUF).data[(OFF) + d + 1]);        \
+            a2 += sQ[d + 2] * uintBitsToFloat((BUF).data[(OFF) + d + 2]);        \
+            a3 += sQ[d + 3] * uintBitsToFloat((BUF).data[(OFF) + d + 3]);        \
+            b0 += sQ2[d] * uintBitsToFloat((BUF).data[(OFF) + d]);               \
+            b1 += sQ2[d + 1] * uintBitsToFloat((BUF).data[(OFF) + d + 1]);       \
+            b2 += sQ2[d + 2] * uintBitsToFloat((BUF).data[(OFF) + d + 2]);       \
+            b3 += sQ2[d + 3] * uintBitsToFloat((BUF).data[(OFF) + d + 3]);       \
+        }                                                                       \
+        for (; d < D; ++d) {                                                    \
+            a0 += sQ[d] * uintBitsToFloat((BUF).data[(OFF) + d]);                \
+            b0 += sQ2[d] * uintBitsToFloat((BUF).data[(OFF) + d]);               \
+        }                                                                       \
+        (DOT0) = (a0 + a1) + (a2 + a3);                                         \
+        (DOT1) = (b0 + b1) + (b2 + b3);                                         \
+    } while (false)
+#define ACC_PAIR2(BUF, ROWOFF, D0, P0, P1, A0, A1, B0, B1)                      \
+    do {                                                                        \
+        (A0) += (P0) * uintBitsToFloat((BUF).data[(ROWOFF) + (D0)]);            \
+        (A1) += (P0) * uintBitsToFloat((BUF).data[(ROWOFF) + (D0) + 1]);        \
+        (B0) += (P1) * uintBitsToFloat((BUF).data[(ROWOFF) + (D0)]);            \
+        (B1) += (P1) * uintBitsToFloat((BUF).data[(ROWOFF) + (D0) + 1]);        \
+    } while (false)
+#endif
+#endif // KV_SPLIT
 
 // Tree-reduce `s_red` (256 lanes) with `op`, leaving the result in s_red[0].
 // Each step fences, so the value every lane latched before the call is not
@@ -870,12 +968,209 @@ void attend() {
 #endif
 }
 
+#ifdef KV_SPLIT
+// GQA head-pair form (rep == 2, unquantized cache; the host gates it and sets
+// uA.gqa_merge). One workgroup serves BOTH q heads of a kv head's group over
+// the same KV slice, and the score/AV passes read each K/V word ONCE for the
+// pair (SCORE_DOT2 / ACC_PAIR2). DRAM traffic for the slice is therefore half
+// the row form's, with no reliance on a cache big enough to hold a re-read --
+// measured: dec@16k 134 MB -> 67 MB, 766 -> ~450 us on a GTX 1070 whose 2 MB
+// L2 made the "loop the heads and hit cache" form useless.
+void attend2() {
+    int wg = int(gl_WorkGroupID.x);
+    int lid = int(gl_LocalInvocationID.x);
+    int S = uA.seq;
+    int H = uA.heads;
+    int D = uA.head_dim;
+    int kv = dyn_kv_len();
+    int kv_past = (uA.has_cache != 0) ? dyn_kv_past() : 0;
+    int KS = dyn_kv_splits();
+    // One workgroup per (kv head, row, slice); the grid is (rows/2)*KS.
+    int attn_wgs = uA.batch * uA.kv_heads * S * KS;
+    if (uA.has_cache != 0 && wg >= attn_wgs) {
+        // Plain cache only (gqa_merge is gated on cache_fp8 == 0 by the host).
+        copy_cache(wg - attn_wgs);
+        return;
+    }
+    int ks = wg % KS;
+    wg = wg / KS;
+    int s = wg % S;
+    int h_kv = (wg / S) % uA.kv_heads;
+    int b = wg / (S * uA.kv_heads);
+    int h = h_kv * uA.rep; // rep == 2, so the group is (h, h + 1)
+
+    // ---- stage both Q rows ----
+    int q_head_step = (uA.seq_major != 0) ? D : S * D;
+    int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
+                                     : ((b * H + h) * S + s) * D;
+    for (int d = lid; d < D; d += 256) {
+        sQ[d] = LOADF(uQ, q_base + d);
+        sQ2[d] = LOADF(uQ, q_base + q_head_step + d);
+    }
+    barrier();
+
+    int kv_new = kv - kv_past;
+    int k_base = (uA.seq_major != 0)
+                     ? (b * kv_new * uA.kv_heads + h_kv) * D
+                     : ((b * uA.kv_heads + h_kv) * kv_new) * D;
+    int v_base = k_base + uA.v_base_extra;
+    int kv_step = (uA.seq_major != 0) ? uA.kv_heads * D : D;
+    int v_step = kv_step + uA.v_step_extra;
+    int c_base = (h_kv * uA.src_stride) * D;
+    int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
+    int past = kv - S;
+
+    int n_pair = D >> 1;
+    int nsplit = 256 / n_pair;
+    if (nsplit > 4) {
+        nsplit = 4;
+    }
+    if (nsplit < 1) {
+        nsplit = 1;
+    }
+    float o00 = 0.0, o01 = 0.0, o10 = 0.0, o11 = 0.0;
+    float m0 = ATTN_M_INIT, m1 = ATTN_M_INIT;
+    float l0 = 0.0, l1 = 0.0;
+
+    int t_end = kv;
+    if (uA.causal != 0 || uA.mask_causal != 0) {
+        t_end = min(kv, ((past + s) / TILE_KV + 1) * TILE_KV);
+    }
+    int t_begin = 0;
+    {
+        int n_tiles = (t_end + TILE_KV - 1) / TILE_KV;
+        t_begin = ((ks * n_tiles) / KS) * TILE_KV;
+        t_end = min(t_end, (((ks + 1) * n_tiles) / KS) * TILE_KV);
+    }
+    for (int t0 = t_begin; t0 < t_end; t0 += TILE_KV) {
+        int tn = kv - t0;
+        if (tn > TILE_KV) {
+            tn = TILE_KV;
+        }
+
+        // ---- score the tile for both heads; K is read once ----
+        if (lid < tn) {
+            int j = t0 + lid;
+            bool from_cache = (uA.has_cache != 0) && (j < kv_past);
+            float dot0, dot1;
+            int off;
+            if (from_cache) {
+                off = c_base + kv_slot(j) * D;
+                SCORE_DOT2(uCacheIn, off, dot0, dot1);
+            } else {
+                off = k_base + (j - kv_past) * kv_step;
+                SCORE_DOT2(uK, off, dot0, dot1);
+            }
+            float sc0 = dot0 * uA.scale;
+            float sc1 = dot1 * uA.scale;
+            if (uA.has_mask != 0) {
+                float bias = LOADF(uMask, (b * S + s) * kv + j);
+                sc0 += bias;
+                sc1 += bias;
+            }
+            if (uA.causal != 0 && j > past + s) {
+                sc0 = ATTN_NEG_INF;
+                sc1 = ATTN_NEG_INF;
+            }
+            sS[lid] = sc0;
+            sS2[lid] = sc1;
+        }
+        barrier();
+
+        // ---- per-head running max / sum ----
+        float tm0, tm1;
+        REDUCE_MAX_TO((lid < tn) ? sS[lid] : ATTN_NEG_INF, tm0);
+        REDUCE_MAX_TO((lid < tn) ? sS2[lid] : ATTN_NEG_INF, tm1);
+        float mn0 = max(m0, tm0);
+        float mn1 = max(m1, tm1);
+        float a0 = exp(m0 - mn0);
+        float a1 = exp(m1 - mn1);
+        float lp0 = 0.0, lp1 = 0.0;
+        if (lid < tn) {
+            lp0 = exp(sS[lid] - mn0);
+            sS[lid] = lp0;
+            lp1 = exp(sS2[lid] - mn1);
+            sS2[lid] = lp1;
+        }
+        float ts0, ts1;
+        REDUCE_SUM_TO(lp0, ts0);
+        REDUCE_SUM_TO(lp1, ts1);
+        l0 = l0 * a0 + ts0;
+        l1 = l1 * a1 + ts1;
+
+        // ---- AV for both heads; V is read once per dim pair ----
+        if (lid < n_pair * nsplit) {
+            int sub = lid / n_pair;
+            int d0 = (lid - sub * n_pair) * 2;
+            int jlo = t0 + (tn * sub) / nsplit;
+            int jhi = t0 + (tn * (sub + 1)) / nsplit;
+            float p00 = 0.0, p01 = 0.0, p10 = 0.0, p11 = 0.0;
+            int hi = min(jhi, kv_past);
+            for (int j = jlo; j < hi; ++j) {
+                ACC_PAIR2(uCacheIn, c_v_base + kv_slot(j) * D, d0,
+                          sS[j - t0], sS2[j - t0], p00, p01, p10, p11);
+            }
+            int lo = max(jlo, kv_past);
+            for (int j = lo; j < jhi; ++j) {
+                ACC_PAIR2(uV, v_base + (j - kv_past) * v_step, d0,
+                          sS[j - t0], sS2[j - t0], p00, p01, p10, p11);
+            }
+            sAcc[sub][d0] = p00;
+            sAcc[sub][d0 + 1] = p01;
+            sAcc2[sub][d0] = p10;
+            sAcc2[sub][d0 + 1] = p11;
+        }
+        barrier();
+        if (lid < n_pair) {
+            int d0 = lid * 2;
+            float u0 = o00 * a0, u1 = o01 * a0;
+            float w0 = o10 * a1, w1 = o11 * a1;
+            for (int k = 0; k < nsplit; ++k) {
+                u0 += sAcc[k][d0];
+                u1 += sAcc[k][d0 + 1];
+                w0 += sAcc2[k][d0];
+                w1 += sAcc2[k][d0 + 1];
+            }
+            o00 = u0;
+            o01 = u1;
+            o10 = w0;
+            o11 = w1;
+        }
+        barrier();
+        m0 = mn0;
+        m1 = mn1;
+    }
+
+    // One unnormalized partial per (q row, slice); the combine pass folds them.
+    {
+        int row0 = (b * H + h) * S + s;
+        int pk0 = (row0 * KS + ks) * (D + 2);
+        int pk1 = ((row0 + S) * KS + ks) * (D + 2);
+        if (lid == 0) {
+            uPart.data[pk0] = m0;
+            uPart.data[pk0 + 1] = l0;
+            uPart.data[pk1] = m1;
+            uPart.data[pk1 + 1] = l1;
+        }
+        if (lid < n_pair) {
+            uPart.data[pk0 + 2 + lid * 2] = o00;
+            uPart.data[pk0 + 3 + lid * 2] = o01;
+            uPart.data[pk1 + 2 + lid * 2] = o10;
+            uPart.data[pk1 + 3 + lid * 2] = o11;
+        }
+    }
+}
+#endif
+
 void main() {
 #ifdef KV_SPLIT
     // if/else rather than an early return: see attend()'s note on top-of-kernel
     // returns on Polaris + MoltenVK.
     if (uA.split_phase == 2) {
         combine_partials();
+    } else if ((uA.gqa_merge != 0) && (uA.rep == 2) &&
+               (uA.cache_fp8 == 0)) {
+        attend2();
     } else {
         attend();
     }
