@@ -589,6 +589,10 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # The default 32-row tile (2 rows per lane) for head_dim <= 128: it is
         # what AttentionBuffer selects, so a converted model must ship it too.
         "buffer_attention_flash_fp16_br32",
+        # Short chunks (S <= 16) use the 16-row tile (1 row per lane), so the
+        # 32-row block does not compute dead rows.
+        "buffer_attention_flash_fp16_br16",
+        "buffer_attention_flash_fp16_br16_split",
         # KV-split tiled route: one KV slice per workgroup plus the existing
         # split-KV combine pass.
         "buffer_attention_flash_fp16_split",

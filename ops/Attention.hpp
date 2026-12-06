@@ -853,10 +853,11 @@ class AttentionBuffer : public BufferFactory {
         // The tiled many-row kernel: one workgroup per 64-row block of a head
         // instead of one per query row (see flash_route for what it serves).
         const int rows = batch * heads * seq;
+        const int flash_tile_rows = flash_rows(seq, head_dim);
         const int flash_base_wgs =
             batch * heads * flash_row_tiles(seq, head_dim);
-        const bool flash_split_ok =
-            flash_split_possible(flash_base_wgs, has_cache, head_dim, kv_len);
+        const bool flash_split_ok = flash_split_possible(
+            flash_base_wgs, has_cache, head_dim, kv_len, flash_tile_rows);
         const bool use_flash =
             flash_route(batch, heads, seq, head_dim, half_q(inputs[0]),
                         cmode != 0, flash_base_wgs, flash_split_ok, kv_len);
@@ -867,7 +868,7 @@ class AttentionBuffer : public BufferFactory {
         const int flash_splits =
             (use_flash && flash_split_ok &&
              flash_cache_split_eligible(has_cache, head_dim, flash_base_wgs,
-                                        kv_len))
+                                        kv_len, flash_tile_rows))
                 ? flash_splits_for(flash_base_wgs, kv_len)
                 : 0;
         const bool use_flash_split = flash_splits > 1;
@@ -1092,7 +1093,8 @@ class AttentionBuffer : public BufferFactory {
         } else if (use_flash) {
             const bool kv16 =
                 !has_cache && prepare_kv16(&pc, inputs[1], inputs[2], seq);
-            const bool chunked = submit_flash(&pc, dyn_this_round_, grid);
+            const bool chunked =
+                submit_flash(&pc, dyn_this_round_, grid, flash_tile_rows);
             // A chunked dispatch bakes this round's grid (direct dispatches),
             // so its recording is not round-invariant; nor are the kv16
             // conversions, sized by this round's K/V.
@@ -1142,12 +1144,18 @@ class AttentionBuffer : public BufferFactory {
     // 32 query rows per workgroup with 2 rows per lane. The grid and the route
     // gate must agree with whichever module runs, so both go through here
     // rather than through kFlashRows. VKOP_ATTN_BR32=0 is the kill switch.
-    int flash_rows(int head_dim) const {
-        return (fp16_ == 1 && head_dim <= 128 && attn_simt_mode() == 3) ? 32
-                                                                       : kFlashRows;
+    // Tile rows for the tiled route. 16 rows (1 per lane) is only worth it for
+    // a short query chunk: a 32-row block would compute 16 dead rows, while a
+    // long chunk loses more to the doubled grid and the re-read KV.
+    int flash_rows(int seq, int head_dim) const {
+        if (fp16_ != 1 || head_dim > 128) return kFlashRows;
+        const int mode = attn_simt_mode();
+        if (mode == 4) return 16;
+        if (mode == 3) return seq <= 16 ? 16 : 32;
+        return kFlashRows;
     }
     int flash_row_tiles(int seq, int head_dim) const {
-        const int br = flash_rows(head_dim);
+        const int br = flash_rows(seq, head_dim);
         return (seq + br - 1) / br;
     }
 
@@ -1202,7 +1210,8 @@ class AttentionBuffer : public BufferFactory {
             }();
             if (!kvq_on) return false;
         }
-        if (flash_pipeline(head_dim) == nullptr) return false;
+        if (flash_pipeline(head_dim, flash_rows(seq, head_dim)) == nullptr)
+            return false;
         return !cache_quant ||
                (flash_kvq_ && !flash_is_coop8_ && !flash_is_bf16_coop_);
     }
@@ -1250,9 +1259,12 @@ class AttentionBuffer : public BufferFactory {
     // 32-row tile (2 rows per lane) that is now the default for fp16 storage at
     // head_dim <= 128. VKOP_ATTN_BR32=0 is the kill switch; with it set, the
     // SG / FAST experiments can still be selected for A/B.
-    //   0 = shipped build, 1 = ATTN_FAST, 2 = ATTN_SG, 3 = ATTN_BR32
+    //   0 = shipped build, 1 = ATTN_FAST, 2 = ATTN_SG, 3 = ATTN_BR32,
+    //   4 = ATTN_BR16
     static int attn_simt_mode() {
         static const int mode = [] {
+            const char *b16 = std::getenv("VKOP_ATTN_BR16");
+            if (b16 != nullptr && b16[0] != '\0' && b16[0] != '0') return 4;
             const char *br = std::getenv("VKOP_ATTN_BR32");
             if (br != nullptr && br[0] == '0' && br[1] == '\0') {
                 const char *sg = std::getenv("VKOP_ATTN_SG");
@@ -1265,20 +1277,28 @@ class AttentionBuffer : public BufferFactory {
         return mode;
     }
     static const char *flash_simt_key(bool bf16_act, int head_dim,
-                                      int mode = 0) {
+                                      int mode = 0, int rows = 64) {
         if (head_dim > 128) return bf16_act ? "buffer_attention_flash_bf16_hd256"
                                             : "buffer_attention_flash_fp16_hd256";
         if (mode == 1 && !bf16_act) return "buffer_attention_flash_fp16_fast";
         if (mode == 2 && !bf16_act) return "buffer_attention_flash_fp16_sg";
-        if (mode == 3 && !bf16_act) return "buffer_attention_flash_fp16_br32";
+        if ((mode == 3 || mode == 4) && !bf16_act) {
+            return rows == 16 ? "buffer_attention_flash_fp16_br16"
+                              : "buffer_attention_flash_fp16_br32";
+        }
         return bf16_act ? "buffer_attention_flash_bf16"
                         : "buffer_attention_flash_fp16";
     }
 
-    VulkanPipeline *flash_pipeline(int head_dim = 128) {
+    VulkanPipeline *flash_pipeline(int head_dim, int rows) {
         const bool wide = head_dim > 128;
-        if (flash_pipe_)
-            return flash_pipe_wide_ == wide ? flash_pipe_.get() : nullptr;
+        if (flash_pipe_) {
+            if (flash_pipe_wide_ == wide && flash_pipe_rows_ == rows)
+                return flash_pipe_.get();
+            // A chunk-size change switches the tile build; the descriptor
+            // layout is identical, so the existing sets stay valid.
+            flash_pipe_.reset();
+        }
         if (flash_unavailable_ || m_dev_ == nullptr) return nullptr;
         // A wide head_dim cannot use the coop8 / bf16-coop builds (they assume
         // the <=128 envelope), so it goes directly to the SIMT pair below.
@@ -1371,9 +1391,10 @@ class AttentionBuffer : public BufferFactory {
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC), s.first,
                 static_cast<int>(s.second), use_uab, 0, pipeline_cache_);
             flash_pipe_wide_ = wide;
+            flash_pipe_rows_ = rows;
         };
         try {
-            build_simt(flash_simt_key(fp16_ == 2, head_dim, smode));
+            build_simt(flash_simt_key(fp16_ == 2, head_dim, smode, rows));
         } catch (const std::exception &e) {
             // ATTN_BR32 changes the tile size, and the host grid is derived
             // from the requested mode; falling back to the 64-row module here
@@ -1408,12 +1429,18 @@ class AttentionBuffer : public BufferFactory {
             std::fprintf(
                 stderr, "[vkop] tiled Attention: %s build%s\n",
                 smode == 1 ? "ATTN_FAST"
-                           : (smode == 2 ? "ATTN_SG" : "ATTN_BR32"),
+                           : (smode == 2 ? "ATTN_SG"
+                                         : (smode == 3 ? "ATTN_BR32"
+                                                       : "ATTN_BR16")),
                 smode == 1
                     ? " (Q resident, K double-buffered, subgroup row reductions)"
                     : (smode == 2
                            ? " (subgroup row reductions)"
-                           : " (32-row tile, 2 rows/lane, subgroup reductions)"));
+                           : (smode == 3
+                                  ? " (32-row tile, 2 rows/lane, subgroup "
+                                    "reductions)"
+                                  : " (16-row tile, 1 row/lane, subgroup "
+                                    "reductions)")));
         return flash_pipe_.get();
     }
 
@@ -1430,14 +1457,20 @@ class AttentionBuffer : public BufferFactory {
         return on;
     }
 
-    VulkanPipeline *flash_split_pipeline() {
-        if (flash_split_pipe_) return flash_split_pipe_.get();
+    VulkanPipeline *flash_split_pipeline(int rows) {
+        if (flash_split_pipe_ && flash_split_pipe_rows_ == rows) {
+            return flash_split_pipe_.get();
+        }
         if (flash_split_unavailable_ || m_dev_ == nullptr) return nullptr;
         if (m_dev_->device_traits().subgroup_size < 16) return nullptr;
+        flash_split_pipe_.reset();
+        flash_split_pipe_rows_ = rows;
         const bool use_uab = update_after_bind_ &&
                              m_dev_->is_support_descriptor_update_after_bind();
         try {
-            auto spv = resolve_spv("buffer_attention_flash_fp16_split");
+            auto spv = resolve_spv(rows == 16
+                                       ? "buffer_attention_flash_fp16_br16_split"
+                                       : "buffer_attention_flash_fp16_split");
             flash_split_pipe_ = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                 spv.first, static_cast<int>(spv.second), use_uab, 0,
@@ -1456,18 +1489,19 @@ class AttentionBuffer : public BufferFactory {
     // Whether the split module can run this shape at all (no size gate on the
     // grid); the route decision uses it to rescue grids below flash_min_wgs_.
     bool flash_split_possible(int base_wgs, bool has_cache, int head_dim,
-                              int kv_len) {
+                              int kv_len, int rows) {
         if (!flash_split_enabled() || !has_cache || fp16_ != 1 ||
             head_dim > 128 || base_wgs <= 0) {
             return false;
         }
         if ((kv_len + 63) / 64 < 4) return false; // nothing to cut
-        return flash_split_pipeline() != nullptr && split_pipeline() != nullptr;
+        return flash_split_pipeline(rows) != nullptr &&
+               split_pipeline() != nullptr;
     }
 
     bool flash_cache_split_eligible(bool has_cache, int head_dim, int base_wgs,
-                                    int kv_len) {
-        if (!flash_split_possible(base_wgs, has_cache, head_dim, kv_len)) {
+                                    int kv_len, int rows) {
+        if (!flash_split_possible(base_wgs, has_cache, head_dim, kv_len, rows)) {
             return false;
         }
         // Only when the single-pass grid is genuinely short (half the target);
@@ -1485,7 +1519,8 @@ class AttentionBuffer : public BufferFactory {
     }
 
     void submit_flash_split(AttentionPC *pc, int grid, int rows, int ks) {
-        VulkanPipeline *fp = flash_split_pipeline();
+        VulkanPipeline *fp =
+            flash_split_pipeline(flash_rows(pc->seq, pc->head_dim));
         VulkanPipeline *sp = split_pipeline();
         if (fp == nullptr || sp == nullptr) return; // gated by eligibility
         if (!flash_split_ds_[m_id_]) {
@@ -1517,8 +1552,9 @@ class AttentionBuffer : public BufferFactory {
     // pipeline and its descriptor set differ. Indirect (grid from the
     // parameter SSBO) when the round is on the dynamic form, direct otherwise.
     // Returns whether the dispatch was chunked (direct, this round's grid).
-    bool submit_flash(AttentionPC *pc, bool indirect, int grid) {
-        VulkanPipeline *pipe = flash_pipe_.get();
+    bool submit_flash(AttentionPC *pc, bool indirect, int grid, int rows) {
+        VulkanPipeline *pipe = flash_pipeline(pc->head_dim, rows);
+        if (pipe == nullptr) return false;
         if (!flash_ds_[m_id_]) {
             flash_ds_[m_id_] = pipe->allocDescriptorSets();
         }
@@ -2024,6 +2060,9 @@ class AttentionBuffer : public BufferFactory {
     // <=128 build, true = the -DATTN_HD_MAX=256 one. Guards against serving a
     // later wide shape with the narrow module (see flash_pipeline).
     bool flash_pipe_wide_ = false;
+    // Which tile build flash_pipe_ is: 16, 32 or 64 query rows. A chunk-size
+    // change (S=16 verify vs S=64 prefill) swaps the module (see flash_rows).
+    int flash_pipe_rows_ = 64;
     // Whether a SPIR-V module carries `name` (an OpName / OpMemberName
     // string). The archive's modules keep their debug names.
     static bool spv_names(std::pair<const uint32_t *, uint32_t> spv,
@@ -2069,6 +2108,7 @@ class AttentionBuffer : public BufferFactory {
     // Tiled KV-split phase 1 (buffer_attention_flash_fp16_split) and its
     // descriptor sets; phase 2 reuses split_pipe_ / split_ds_.
     std::unique_ptr<VulkanPipeline> flash_split_pipe_;
+    int flash_split_pipe_rows_ = 32;
     VkDescriptorSet flash_split_ds_[vkop::kInflight] = {nullptr};
     bool flash_split_unavailable_ = false;
     // Split-KV decode route state (split_route / split_pipeline /

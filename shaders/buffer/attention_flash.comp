@@ -5,7 +5,8 @@
 // shared drops from 24.1 KB to 20.1 KB (one more workgroup per SM on a 96 KB
 // part) without the fast build's resident-Q footprint. ATTN_BR32 stacks on
 // the same reductions.
-#if defined(ATTN_FAST) || defined(ATTN_SG) || defined(ATTN_BR32)
+#if defined(ATTN_FAST) || defined(ATTN_SG) || defined(ATTN_BR32) || \
+    defined(ATTN_BR16)
 #define ATTN_SG_ON 1
 #endif
 #ifdef ATTN_SG_ON
@@ -231,10 +232,15 @@ uint kvq_word(int crow, int w) {
     return uCacheIn.data[crow * (D >> 1) + w];
 }
 
-#if defined(ATTN_FAST) && defined(ATTN_BR32)
-#error "ATTN_FAST and ATTN_BR32 are separate experiments; build one at a time"
+#if defined(ATTN_FAST) && (defined(ATTN_BR32) || defined(ATTN_BR16))
+#error "ATTN_FAST is a separate experiment; build it alone"
 #endif
-#ifdef ATTN_BR32
+#if defined(ATTN_BR32) && defined(ATTN_BR16)
+#error "ATTN_BR32 and ATTN_BR16 are separate builds"
+#endif
+#if defined(ATTN_BR16)
+#define ATTN_ROWS 1 // one query row per lane, 16 per workgroup
+#elif defined(ATTN_BR32)
 #define ATTN_ROWS 2 // query rows per lane, so 32 per workgroup
 #else
 #define ATTN_ROWS 4
@@ -534,10 +540,12 @@ void main() {
                     acc[1] += a0.x * b1.x + a0.y * b1.y;
                     acc[2] += a0.x * b2.x + a0.y * b2.y;
                     acc[3] += a0.x * b3.x + a0.y * b3.y;
+#if ATTN_ROWS >= 2
                     acc[4] += a1.x * b0.x + a1.y * b0.y;
                     acc[5] += a1.x * b1.x + a1.y * b1.y;
                     acc[6] += a1.x * b2.x + a1.y * b2.y;
                     acc[7] += a1.x * b3.x + a1.y * b3.y;
+#endif
                     acc[8] += a2.x * b0.x + a2.y * b0.y;
                     acc[9] += a2.x * b1.x + a2.y * b1.y;
                     acc[10] += a2.x * b2.x + a2.y * b2.y;
@@ -553,7 +561,8 @@ void main() {
 #else
         // Two-deep: stage dw+8's words are fetched into registers while
         // stage dw is multiplied out of shared.
-        uint wq0 = q_ok0 ? uQ.data[q_w0 + lw8] : 0u;
+        const bool q_wr0 = lr8 < BR;
+        uint wq0 = (q_wr0 && q_ok0) ? uQ.data[q_w0 + lw8] : 0u;
 #if ATTN_ROWS == 4
         uint wq1 = q_ok1 ? uQ.data[q_w1 + lw8] : 0u;
 #endif
@@ -567,7 +576,9 @@ void main() {
         }
         for (int dw = 0; dw < HW; dw += 8) {
             barrier(); // the previous stage's readers are done
-            sQ[lr8 * 2 + (lw8 >> 2)][lw8 & 3] = wq0;
+            if (q_wr0) {
+                sQ[lr8 * 2 + (lw8 >> 2)][lw8 & 3] = wq0;
+            }
 #if ATTN_ROWS == 4
             sQ[(lr8 + 32) * 2 + (lw8 >> 2)][lw8 & 3] = wq1;
 #endif
@@ -580,7 +591,7 @@ void main() {
             barrier();
             int dn = dw + 8;
             if (dn < HW) {
-                wq0 = q_ok0 ? uQ.data[q_w0 + dn + lw8] : 0u;
+                wq0 = (q_wr0 && q_ok0) ? uQ.data[q_w0 + dn + lw8] : 0u;
 #if ATTN_ROWS == 4
                 wq1 = q_ok1 ? uQ.data[q_w1 + dn + lw8] : 0u;
 #endif
@@ -595,7 +606,9 @@ void main() {
             }
             [[unroll]] for (int kq = 0; kq < 2; ++kq) {
                 uvec4 qa0 = sQ[(ty * ATTN_ROWS + 0) * 2 + kq];
+#if ATTN_ROWS >= 2
                 uvec4 qa1 = sQ[(ty * ATTN_ROWS + 1) * 2 + kq];
+#endif
 #if ATTN_ROWS == 4
                 uvec4 qa2 = sQ[(ty * ATTN_ROWS + 2) * 2 + kq];
                 uvec4 qa3 = sQ[(ty * ATTN_ROWS + 3) * 2 + kq];
@@ -603,7 +616,9 @@ void main() {
                 [[unroll]] for (int k4 = 0; k4 < 4; ++k4) {
                     int kt = kq * 4 + k4;
                     vec2 a0 = dec2(qa0[k4]);
+#if ATTN_ROWS >= 2
                     vec2 a1 = dec2(qa1[k4]);
+#endif
 #if ATTN_ROWS == 4
                     vec2 a2 = dec2(qa2[k4]);
                     vec2 a3 = dec2(qa3[k4]);
@@ -618,10 +633,12 @@ void main() {
                     acc[1] += a0.x * b1.x + a0.y * b1.y;
                     acc[2] += a0.x * b2.x + a0.y * b2.y;
                     acc[3] += a0.x * b3.x + a0.y * b3.y;
+#if ATTN_ROWS >= 2
                     acc[4] += a1.x * b0.x + a1.y * b0.y;
                     acc[5] += a1.x * b1.x + a1.y * b1.y;
                     acc[6] += a1.x * b2.x + a1.y * b2.y;
                     acc[7] += a1.x * b3.x + a1.y * b3.y;
+#endif
 #if ATTN_ROWS == 4
                     acc[8] += a2.x * b0.x + a2.y * b0.y;
                     acc[9] += a2.x * b1.x + a2.y * b1.y;
@@ -706,8 +723,10 @@ void main() {
         // the two row groups sharing a 32-lane subgroup never mix.
 #if ATTN_ROWS == 4
         vec4 rmv = vec4(rmx[0], rmx[1], rmx[2], rmx[3]);
-#else
+#elif ATTN_ROWS == 2
         vec2 rmv = vec2(rmx[0], rmx[1]);
+#else
+        float rmv = rmx[0];
 #endif
         rmv = max(rmv, subgroupShuffleXor(rmv, 1u));
         rmv = max(rmv, subgroupShuffleXor(rmv, 2u));
@@ -720,7 +739,11 @@ void main() {
         // ---- online softmax: tile max, rescale, P to shared ----
         [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
 #ifdef ATTN_SG_ON
+#if ATTN_ROWS == 1
+            float tm = rmv;
+#else
             float tm = rmv[r];
+#endif
 #else
             int rb = (ty * ATTN_ROWS + r) * 16;
             float tm = sRow[rb];
@@ -783,14 +806,18 @@ void main() {
                 // P columns vc+j4 .. +3 for the lane's 4 rows: one uvec2 each.
                 int pw = (vc + j4) >> 1;
                 uvec2 pq0 = sP[((ty * ATTN_ROWS + 0) * 32 + pw) >> 1];
+#if ATTN_ROWS >= 2
                 uvec2 pq1 = sP[((ty * ATTN_ROWS + 1) * 32 + pw) >> 1];
+#endif
 #if ATTN_ROWS == 4
                 uvec2 pq2 = sP[((ty * ATTN_ROWS + 2) * 32 + pw) >> 1];
                 uvec2 pq3 = sP[((ty * ATTN_ROWS + 3) * 32 + pw) >> 1];
 #endif
                 [[unroll]] for (int jh = 0; jh < 2; ++jh) {
                     vec2 p0 = decP(pq0[jh]);
+#if ATTN_ROWS >= 2
                     vec2 p1 = decP(pq1[jh]);
+#endif
 #if ATTN_ROWS == 4
                     vec2 p2 = decP(pq2[jh]);
                     vec2 p3 = decP(pq3[jh]);
@@ -806,8 +833,10 @@ void main() {
                         vec2 vb1 = dec2(vb.y);
                         o[0][2 * c2] += p0.x * va0 + p0.y * vb0;
                         o[0][2 * c2 + 1] += p0.x * va1 + p0.y * vb1;
+#if ATTN_ROWS >= 2
                         o[1][2 * c2] += p1.x * va0 + p1.y * vb0;
                         o[1][2 * c2 + 1] += p1.x * va1 + p1.y * vb1;
+#endif
 #if ATTN_ROWS == 4
                         o[2][2 * c2] += p2.x * va0 + p2.y * vb0;
                         o[2][2 * c2 + 1] += p2.x * va1 + p2.y * vb1;
@@ -825,8 +854,10 @@ void main() {
 #ifdef ATTN_SG_ON
 #if ATTN_ROWS == 4
     vec4 lv = vec4(l[0], l[1], l[2], l[3]);
-#else
+#elif ATTN_ROWS == 2
     vec2 lv = vec2(l[0], l[1]);
+#else
+    float lv = l[0];
 #endif
     lv += subgroupShuffleXor(lv, 1u);
     lv += subgroupShuffleXor(lv, 2u);
@@ -841,7 +872,11 @@ void main() {
     [[unroll]] for (int r = 0; r < ATTN_ROWS; ++r) {
         int s = r0 + ty * ATTN_ROWS + r;
 #ifdef ATTN_SG_ON
+#if ATTN_ROWS == 1
+        float lt = lv;
+#else
         float lt = lv[r];
+#endif
 #else
         int rb = (ty * ATTN_ROWS + r) * 16;
         float lt = 0.0;

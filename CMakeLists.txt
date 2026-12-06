@@ -778,6 +778,12 @@ vkop_shader_variant(buffer_attention_flash_fp16_br32
 # them. Used when the tiled grid would leave the SMs idle.
 vkop_shader_variant(buffer_attention_flash_fp16_split
                     buffer/attention_flash -DFP16 -DATTN_BR32 -DFLASH_SPLIT)
+# 16-row tile (1 row per lane) for short chunks, where a 32-row block wastes
+# half its rows. A/B via VKOP_ATTN_BR16=1.
+vkop_shader_variant(buffer_attention_flash_fp16_br16
+                    buffer/attention_flash -DFP16 -DATTN_BR16)
+vkop_shader_variant(buffer_attention_flash_fp16_br16_split
+                    buffer/attention_flash -DFP16 -DATTN_BR16 -DFLASH_SPLIT)
 
 # The three qwen3_5 linear-attention ops ship TWO fp16 layouts so their cost can
 # be compared on a real device:
