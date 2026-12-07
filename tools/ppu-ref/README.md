@@ -60,8 +60,21 @@ accumulators) spill and fall to 11-17 TFLOPS, so 4x4 is the register limit.
 the measurement agrees; the 4x4 code vkop's emitter generates does not. The
 difference is prefetch depth: vkop's 8x2 reaches `s.wait vldcnt(8..9)` on the
 staging loads, its 4x4 only `vldcnt(5)`, so the wider B tile's loads expose
-latency the 16 MMAs cannot cover. Fixing that is a staging-codegen change, not
-a geometry one.
+latency the 16 MMAs cannot cover.
+
+Ruled out along the way, all at m2048 n=k4096 on an idle device:
+`VK_PPU_NO_NCOM=1` changes nothing (1.797 vs 1.798 ms), neither geometry spills
+(201 virtual registers, no `s.savepc`), both have 36 `vmem.fence.blk`, both
+launch 256 blocks, and their inner loops are the same size with the same
+16 `v.mma` / 8 `ncom` / ~19 `s.wait vldcnt`. The staging fetch macros are
+already fully unrolled for 8 words (`FETCH_B_BODY`), so the shallow window is
+coming from llc's scheduling of those loads, not from the shader source.
+
+Trying this again on 2026-12-07 produced a *wrong* 4x4 (3.4 ms, no `+`
+correctness mark) rather than the earlier 1.79 ms one, so the re-added
+ACC_N=4 shader path was reverted rather than left in. Anyone picking this up
+should start from the emitted object: `s.wait vldcnt` depth inside the K loop
+is the single measurement that separates a working 4x4 from the current one.
 
 ## Stage attribution (gemm_ablate.cu)
 
