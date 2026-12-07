@@ -317,6 +317,12 @@ enum class MatmulRoute {
     // -- note the commonly quoted K < 133152 bound is itself wrong, see
     // kDp4aMaxK.
     kKsplitW8A8Dp4a,
+    // The prefill form of the same gate: the 64x64x16 shared-memory tile with
+    // the packed dot product inner loop. The GEMV above reads the whole weight
+    // per output row, so it is only worth it while batch*m <= 8; past that the
+    // tile stages the weight once per 64-row block. Opt-in with the same
+    // VKOP_DP4A switch, and only reachable when A is already int8.
+    kTiledW8A8Dp4a,
     kTiled,
     kTiledKs,
     kCoopmat,
@@ -445,6 +451,9 @@ struct MatmulAvailability {
     // DeviceTraits::integer_dot_product_packed, because the pipeline cannot
     // even be created without the feature.
     bool w8a8_dp4a = false;
+    // The tiled DP4A module (buffer_matmul_dp4a_tiled_fp16) probed and built.
+    // Same device feature requirement as w8a8_dp4a.
+    bool w8a8_dp4a_tiled = false;
     bool tile_ks_split = false;
     bool tile_ks_fold = false;
     bool down_act = false;

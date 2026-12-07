@@ -402,17 +402,13 @@ class AttentionBuffer : public BufferFactory {
         // on it was settled by execute() (a function of shapes that do not
         // move during decode); the slice count follows kv_len.
         const int cmode = cache_mode(inputs[3]);
-        const int base_splits =
-            split_last_ ? kv_splits_for(heads * seq, kv_len,
-                                        gqa_merge_ &&
-                                            (heads / kv_heads) == 2 &&
-                                            cmode == 0)
-                        : 0;
         // The partials carry the merged (per-q-row) slice count; the grid is
         // rows * base either way (see split_slices). Same eligibility as
-        // execute(): rep == 2 and an unquantized cache (attend2's envelope).
-        const bool gqa_pair = split_last_ && gqa_merge_ &&
+        // execute(): the module gate, rep == 2 and an unquantized cache.
+        const bool gqa_pair = split_last_ && gqa_pair_ok() &&
                               (heads / kv_heads) == 2 && cmode == 0;
+        const int base_splits =
+            split_last_ ? kv_splits_for(heads * seq, kv_len, gqa_pair) : 0;
         const int splits = split_slices(base_splits, gqa_pair);
         const int attn_wgs =
             1 * heads * seq * (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
@@ -909,16 +905,17 @@ class AttentionBuffer : public BufferFactory {
                                                      : "flash")
                      : use_split ? "split_kv"
                                  : "row";
-        const int base_splits =
-            use_split ? kv_splits_for(rows, kv_len,
-                                      gqa_merge_ && rep == 2 && cmode == 0)
-                      : 0;
         // GQA head-pair form: both q heads of one kv head share a workgroup and
         // one K/V read, so the partials carry twice the slices per q row while
         // the rows halve -- the grid (the parallelism) is rows * base_splits
-        // either way.
+        // either way. The gate is the same one split_pipeline uses to pick the
+        // module: planning the merged grid while the plain module runs would
+        // dispatch half the workgroups the shader expects.
         const bool gqa_pair =
-            use_split && gqa_merge_ && rep == 2 && cmode == 0;
+            use_split && gqa_pair_ok() && rep == 2 && cmode == 0;
+        const int base_splits =
+            use_split ? kv_splits_for(rows, kv_len, gqa_pair)
+                      : 0;
         const int splits =
             use_split ? split_slices(base_splits, gqa_pair) : 0;
         splits_last_ = splits;
@@ -1934,6 +1931,35 @@ class AttentionBuffer : public BufferFactory {
             m_dev_, need, STORAGE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     }
 
+    // Whether this op may take the GQA head-pair module. Three independent
+    // things have to agree, and the PLAN must use the same answer: the split
+    // kernel's grid is rows*base either way, but the merged form reinterprets
+    // that grid as (rows/2) rows x 2x slices, so planning merged work for a
+    // plain module (or the reverse) dispatches half the workgroups the shader
+    // decodes and comes back wrong. Hence flag + fp16 activation + the device
+    // profile's decision + an archive that actually carries the _gqa key (a
+    // model converted before it existed keeps the plain module).
+    bool gqa_pair_ok() const {
+        if (!gqa_merge_ || fp16_ != 1 || m_dev_ == nullptr) return false;
+        if (!core::device_profile_for(m_dev_->device_traits()).attn_gqa_merge) {
+            return false;
+        }
+        const std::string base = "buffer_attention_split_fp16";
+        if (m_dev_->supportsSubgroupArithmetic()) {
+            try {
+                if (resolve_spv(base + "_sg_gqa").first != nullptr) {
+                    return true;
+                }
+            } catch (const std::exception &) {
+            }
+        }
+        try {
+            return resolve_spv(base + "_gqa").first != nullptr;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+
     VulkanPipeline *split_pipeline() {
         if (split_pipe_) return split_pipe_.get();
         if (split_unavailable_ || m_dev_ == nullptr) return nullptr;
@@ -1946,16 +1972,9 @@ class AttentionBuffer : public BufferFactory {
         // The GQA head-pair form is a separate module, not a branch inside the
         // plain one: it carries 6 KiB of extra workgroup storage (both heads'
         // Q, scores and AV partials), which costs every workgroup of the
-        // module whether or not the merge is selected. Compiling it in made
-        // the plain decode path 16% slower on Thor (2144-token context,
-        // 8.74 -> 10.11 ms) where the merge is never taken -- an iGPU's L2
-        // cannot hold a K/V slice, so halving the reads buys nothing there.
-        // A device whose profile asks for the merge (dGPU with a large L2)
-        // resolves the _gqa build and keeps the old behaviour; everyone else
-        // gets the 8 KiB module it had before the merge existed.
-        const bool want_gqa =
-            gqa_merge_ && fp16_ == 1 &&
-            core::device_profile_for(m_dev_->device_traits()).attn_gqa_merge;
+        // module whether or not the merge is selected. gqa_pair_ok() is the
+        // single gate, shared with the grid plan in execute()/refresh.
+        const bool want_gqa = gqa_pair_ok();
         std::vector<std::string> keys;
         if (want_gqa) {
             if (m_dev_->supportsSubgroupArithmetic()) {

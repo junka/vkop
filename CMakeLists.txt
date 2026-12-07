@@ -577,6 +577,23 @@ if(VKOP_GLSLC_HAS_INTEGER_DOT_PRODUCT)
         COMMENT "Compiling buffer/matmul (DP4A int8 GEMV, fp16) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DP4A})
+
+    # The prefill half: the same -DDP4A source with the tiled entry selected.
+    # A second archive key for the same module-level reason as the GEMV build
+    # (OpCapability DotProduct), and because the two entry points must never
+    # share a pipeline: the GEMV's launch geometry is (column quads, rows) while
+    # the tile's is (n/64, m/64, batch). The host probes this one separately and
+    # keeps VKOP_DP4A opt-in for both.
+    set(SPIRV_FILE_DP4A_TILED ${SPIRV_DIR}/buffer_matmul_dp4a_tiled_fp16.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_DP4A_TILED}
+        COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER_DIR}/buffer/matmul.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -o ${SPIRV_FILE_DP4A_TILED} -DFP16 -DDP4A -DDP4A_TILED
+        DEPENDS ${SHADER_DIR}/buffer/matmul.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul (DP4A int8 tiled, fp16) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DP4A_TILED})
 endif()
 
 if(VKOP_GLSLC_HAS_FLOAT8)
@@ -1438,8 +1455,9 @@ list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_KS512} ${SPIRV_FILE_KS512_W8WIDE})
 # the route.
 if(VKOP_GLSLC_HAS_INTEGER_DOT_PRODUCT)
     list(APPEND ARCHIVE_ARGS
-         --spv buffer_matmul_ksplit_w8a8_dp4a:${SPIRV_FILE_DP4A})
-    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DP4A})
+         --spv buffer_matmul_ksplit_w8a8_dp4a:${SPIRV_FILE_DP4A}
+         --spv buffer_matmul_dp4a_tiled_fp16:${SPIRV_FILE_DP4A_TILED})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DP4A} ${SPIRV_FILE_DP4A_TILED})
 endif()
 # The fp8 hardware-decode modules, when this glslc could build them. Absent
 # keys are the normal state on an old shaderc, and the host falls back to the

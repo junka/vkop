@@ -256,6 +256,15 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         128);
          p.attn_split_target_wgs = 64;
          p.attn_flash_min_rows = 16;
+         // GQA head-pair (buffer_attention_split_fp16_sg_gqa): the register
+         // form folds each loaded K/V word into BOTH q heads' dots/accumulators
+         // (SCORE_DOT2 / ACC_PAIR2), so it halves the slice's reads without
+         // relying on L2 to retain it between passes -- which is why this part
+         // wins despite the 2 MB L2 (the removed outer-loop form, which did
+         // rely on that, was the 22% loser). bench_route 2026-12-07, Qwen3-2B,
+         // auto route: dec@1k 59.0 -> 50.6, dec@4k 192.5 -> 138.6, dec@16k
+         // 749.4 -> 462.5 us (1.62x), err unchanged (3.5e-04).
+         p.attn_gqa_merge = true;
          return p;
      }()},
     // kGeneric: native iGPU / unknown. ARL 8x8x16 and RTX 4000 Ada defaults.
@@ -911,6 +920,34 @@ bool ksplit_w8a8_dp4a_applies(const Ctx &c) {
            c.av->w8a8_dp4a;                     // module built
 }
 
+// The prefill form of the DP4A route: the 64x64x16 shared-memory tile with the
+// packed dot product inner loop. Same operand contract as the GEMV (int8 A
+// from the graph's QuantizeLinear, int8 B, per-tensor a_scale in uPC.epi_scale,
+// per-column weight scale in the epilogue), and the same int32-exactness bound;
+// what changes is the launch: a 64x64 output tile per block, so the weight is
+// staged once per 64 rows instead of once per output row.
+//
+// It sits after the GEMV row and the two predicates are disjoint (<= 8 vs > 8),
+// so decode keeps the GEMV and prefill gets the tile. The geometry gates
+// (K % 16 == 0 for the K walk, N % 4 == 0 for the weight word quads) are the
+// tile's own; the fp32 tile beside it is what the fp16-A fallback uses.
+bool tiled_w8a8_dp4a_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    return c.kn->dp4a_enabled &&
+           !c.kn->tile_disabled &&   // VKOP_TILE=0 / the bench's no_tile arm
+           c.fused &&
+           !f.transB &&
+           f.weight == WeightKind::kInt8 &&
+           f.a_int8 &&
+           s.k <= kDp4aMaxK &&
+           c.dev->integer_dot_product_packed &&
+           (s.n % 4 == 0) && (s.k % 16 == 0) &&
+           (s.batch * s.m > 8) &&   // the GEMV owns the decode-shaped rounds
+           (s.k >= 256) &&
+           c.av->w8a8_dp4a_tiled;
+}
+
 void q_dp4a(Ctx &c) {
     // Same block-count reasoning as the byte WIDE kernel: four columns per
     // lane's dot word, so a block covers 4*q of them and the profile floor is
@@ -1039,6 +1076,14 @@ const MatmulRule kMatmulRules[] = {
      coop_splitk_configure},
     // 4d. Plain coopmat, no K split.
     {MatmulRoute::kCoopmat, "coopmat", coopmat_applies, nullptr},
+    // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
+    //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
+    //     is true for exactly these shapes (m > 8, byte weight), so the fp32
+    //     tile would claim them first and the flag would never fire at prefill.
+    //     Disjoint from the GEMV row in 6a by construction (<= 8 vs > 8 rows),
+    //     so decode keeps the split-K GEMV.
+    {MatmulRoute::kTiledW8A8Dp4a, "tiled_w8a8_dp4a",
+     tiled_w8a8_dp4a_applies, nullptr},
     // 5. The shared-memory tile, split across K when the grid is too shallow.
     {MatmulRoute::kTiledKs, "tiled_ks", tiled_ks_applies, nullptr},
     {MatmulRoute::kTiled, "tiled", tiled_applies, nullptr},
@@ -1506,6 +1551,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "ksplit_w8wide512";
     case MatmulRoute::kKsplitW8A8Dp4a:
         return "ksplit_w8a8_dp4a";
+    case MatmulRoute::kTiledW8A8Dp4a:
+        return "tiled_w8a8_dp4a";
     case MatmulRoute::kTiled:
         return "tiled";
     case MatmulRoute::kTiledKs:

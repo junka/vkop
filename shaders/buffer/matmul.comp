@@ -2784,6 +2784,154 @@ void tile_fma_n(inout float acc[4][4], int lr, int lc) {
     }
 }
 
+#ifdef DP4A
+// ---- W8A8 dp4a shared-memory tile (-DDP4A -DDP4A_TILED) ------------------
+//
+// The prefill half of the DP4A story. The split-K GEMV above reads the whole
+// weight once per OUTPUT ROW, so it only wins while batch*m <= 8; a prefill
+// chunk would multiply the weight traffic by its row count. This kernel is the
+// 64x64x16 tile (same grid and staging budget as matmul16_tiled) with the
+// inner fp32 FMA nest replaced by packed 4x8 dot products:
+//
+//   A: int8 bytes, quantized UPSTREAM by the graph's QuantizeLinear (the
+//      --w8a8 fold keeps both the int8 A and the pre-quantization fp16 A; the
+//      host binds the int8 one for this route). Per-TENSOR scale a_scale rides
+//      in uPC.epi_scale, exactly like the GEMV.
+//   B: int8 bytes, the weight as stored -- no decode in the staging or the
+//      loop. The per-output-column scale is applied once in the epilogue.
+//
+// Both operands are staged as 32-bit words of FOUR CONSECUTIVE K values, which
+// is the pairing dotPacked4x8EXT requires:
+//   - A is [rows, K] row-major, so (row, k/4) is already one word.
+//   - B is [K, N] row-major, where a word holds four ADJACENT COLUMNS at one k
+//     -- the wrong axis. tile_load_b_q8 gathers the four k rows of a column
+//     tetrad (4 loads) and packs the four bytes per column.
+// Each thread keeps the same 4x4 int32 register tile as the fp32 nest: per
+// k-tetrad it reads 4 A words + 4 B words and issues 16 dot products, i.e.
+// 4 MACs per instruction instead of 1 FMA per MAC.
+//
+// The int32 accumulator is exact only while K * 128 * 128 < 2^31 (the host
+// gate kDp4aMaxK enforces K <= 131071). The epilogue converts once and then
+// applies a_scale * weight_scale -- the same epilogue shape as the byte tile.
+#define QSTRIDE (TILE_K / 4 + 1)  // 4 k-tetrads + 1 pad (bank aliasing)
+
+void tile_load_a_q8(int a_base, int row0, int kk) {
+    int l = tile_tid();
+    int row = l >> 2;   // 64 tile rows; one word (4 k) per thread
+    int kg = l & 3;     // the 4 k-tetrads of the tile
+    int r = row0 + row;
+    uint w = 0u;
+    // K % 16 == 0 (host gate) keeps every row start 4-aligned, so (row, kk+4kg)
+    // is a whole byte word.
+    if (r < uPC.M) {
+        w = uInputA.data[(a_base + r * uPC.K + kk + kg * 4) >> 2];
+    }
+    sA[row * QSTRIDE + kg] = w;
+}
+
+void tile_load_b_q8(int bb, int col0, int kk) {
+    int l = tile_tid();
+    int t = l >> 2;     // 64 tasks: 4 k-tetrads x 16 column quads
+    int sub = l & 3;    // this thread's column inside the quad
+    int kg = t >> 4;
+    int quad = t & 15;
+    int col = col0 + quad * 4 + sub;
+    uint c = 0u;
+    // N % 4 == 0 (host gate) makes every k row 4-aligned, so a column quad owns
+    // one whole weight word at every k.
+    if (col < uPC.N) {
+        int k = kk + kg * 4;
+        int wi = ((bb * uPC.K + k) * uPC.N + (col & ~3)) >> 2;
+        int step = uPC.N >> 2;
+        uint sh = uint(sub * 8);
+        uint b0 = uInputB.data[wi];
+        uint b1 = uInputB.data[wi + step];
+        uint b2 = uInputB.data[wi + 2 * step];
+        uint b3 = uInputB.data[wi + 3 * step];
+        c = ((b0 >> sh) & 0xFFu) | (((b1 >> sh) & 0xFFu) << 8) |
+            (((b2 >> sh) & 0xFFu) << 16) | (((b3 >> sh) & 0xFFu) << 24);
+    }
+    sB[(quad * 4 + sub) * QSTRIDE + kg] = c;
+}
+
+void tile_fma_dp4a(inout int acc[4][4], int lr, int lc) {
+#pragma unroll
+    for (int kg = 0; kg < TILE_K / 4; ++kg) {
+        int a0 = int(sA[(lr + 0) * QSTRIDE + kg]);
+        int a1 = int(sA[(lr + 1) * QSTRIDE + kg]);
+        int a2 = int(sA[(lr + 2) * QSTRIDE + kg]);
+        int a3 = int(sA[(lr + 3) * QSTRIDE + kg]);
+        int b0 = int(sB[(lc + 0) * QSTRIDE + kg]);
+        int b1 = int(sB[(lc + 1) * QSTRIDE + kg]);
+        int b2 = int(sB[(lc + 2) * QSTRIDE + kg]);
+        int b3 = int(sB[(lc + 3) * QSTRIDE + kg]);
+        acc[0][0] += dotPacked4x8EXT(a0, b0);
+        acc[0][1] += dotPacked4x8EXT(a0, b1);
+        acc[0][2] += dotPacked4x8EXT(a0, b2);
+        acc[0][3] += dotPacked4x8EXT(a0, b3);
+        acc[1][0] += dotPacked4x8EXT(a1, b0);
+        acc[1][1] += dotPacked4x8EXT(a1, b1);
+        acc[1][2] += dotPacked4x8EXT(a1, b2);
+        acc[1][3] += dotPacked4x8EXT(a1, b3);
+        acc[2][0] += dotPacked4x8EXT(a2, b0);
+        acc[2][1] += dotPacked4x8EXT(a2, b1);
+        acc[2][2] += dotPacked4x8EXT(a2, b2);
+        acc[2][3] += dotPacked4x8EXT(a2, b3);
+        acc[3][0] += dotPacked4x8EXT(a3, b0);
+        acc[3][1] += dotPacked4x8EXT(a3, b1);
+        acc[3][2] += dotPacked4x8EXT(a3, b2);
+        acc[3][3] += dotPacked4x8EXT(a3, b3);
+    }
+}
+
+void matmul16_dp4a_tiled() {
+    int b = int(gl_WorkGroupID.z);
+    int row0 = int(gl_WorkGroupID.y) * TILE_M;
+    int col0 = int(gl_WorkGroupID.x) * TILE_N;
+    if (row0 >= uPC.M || col0 >= uPC.N) return;
+    int bb = bmap(b);
+    int lr = int(gl_LocalInvocationID.y) * 4;
+    int lc = int(gl_LocalInvocationID.x) * 4;
+    // A is int8 and dispatch-batch-sized: one byte per element, [rows, K].
+    int a_base = b * uPC.M * uPC.K;
+
+    int acc[4][4];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            acc[r][c] = 0;
+
+    // K % 16 == 0 (host gate) means the walk never needs a partial tile.
+    for (int kk = 0; kk < uPC.K; kk += TILE_K) {
+        tile_load_a_q8(a_base, row0, kk);
+        tile_load_b_q8(bb, col0, kk);
+        barrier();
+        tile_fma_dp4a(acc, lr, lc);
+        barrier();
+    }
+
+    // a_scale * weight_scale, once per output. The int32 sum is exact (gate
+    // above), so this is the only rounding on the way out. N % 4 == 0 keeps
+    // every four-column group whole, so each guard also bounds the scale reads.
+    float amul = uPC.epi_scale;
+    for (int r = 0; r < 4; ++r) {
+        int grow = row0 + lr + r;
+        if (grow >= uPC.M) break;
+        int base = (b * uPC.M + grow) * uPC.N + col0 + lc;
+        int c = col0 + lc;
+        if (c + 1 < uPC.N) {
+            vec2 v0 = vec2(float(acc[r][0]) * amul * scale1(c),
+                           float(acc[r][1]) * amul * scale1(c + 1));
+            uOutput.data[base >> 1] = ENC2(v0);
+        }
+        if (c + 3 < uPC.N) {
+            vec2 v1 = vec2(float(acc[r][2]) * amul * scale1(c + 2),
+                           float(acc[r][3]) * amul * scale1(c + 3));
+            uOutput.data[(base + 2) >> 1] = ENC2(v1);
+        }
+    }
+}
+#endif  // DP4A
+
 void matmul16_tiled() {
     // Workgroup (not invocation) ids: each block owns one 64x64 tile, so the
     // local offset must not be folded into the tile origin.
@@ -3722,6 +3870,16 @@ void main() {
         matmul16_w8_ksplit_wide();
     }
 }
+#elif defined(DP4A_TILED)
+#if !defined(FP16) || !defined(DP4A)
+#error "the DP4A tiled module needs -DFP16 -DDP4A"
+#endif
+// The prefill form of the DP4A route: the 64x64x16 shared-memory tile with the
+// packed dot product instead of the fp32 FMA nest. Same module-level capability
+// trap as the GEMV build, so it is its own archive key as well. The host only
+// enters it with an int8 A and an int8 B (see kTiledW8A8Dp4a in
+// core/KernelSelect.cpp).
+void main() { matmul16_dp4a_tiled(); }
 #elif defined(DP4A)
 #if !defined(FP16)
 #error "the DP4A module needs -DFP16 (its epilogue packs half2)"

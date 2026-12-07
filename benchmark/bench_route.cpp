@@ -223,11 +223,22 @@ struct Args {
     std::vector<AttnShape> attn_shapes;
     int heads = 16, kv_heads = 8, head_dim = 128;
     std::vector<int> wgs = {0, 64, 128, 256, 1024, 2048}; // 0 = op default
+    // Whether the list above came from --wgs (vs. this default). The sweep
+    // narrows to the split route's launch shape only for an explicit --wgs;
+    // keying that off "wgs is non-empty" made every run take the narrow path,
+    // because the default list is non-empty too, so flash/row were never
+    // measured at all.
+    bool wgs_given = false;
     int rounds = 5;
     double target_ms = 40.0;
     double ws_mb = 64.0;
     std::string csv;
     int dev = 0;
+    // W8A8 A/B: build the contract the --w8a8 converter emits -- an int8 A
+    // (per-tensor scale) plus the pre-quantization fp16 A as a trailing input --
+    // so the prefill tile can be compared against the fp16-A fallback in one
+    // run. Only meaningful with --weight int8.
+    bool w8a8 = false;
     // KV cache format for the attention sweep. Each is a different reader in
     // attention.comp (cache_fp8 / cache_nv branches), with its own row layout,
     // so a route's ranking does not carry over between them -- the six
@@ -326,6 +337,7 @@ bool parse_args(int argc, char **argv, Args &a) {
             a.head_dim = std::atoi(t[2].c_str());
         } else if (k == "--wgs") {
             a.wgs.clear();
+            a.wgs_given = true;
             for (const auto &t : split(val(), ',')) {
                 a.wgs.push_back(t == "auto" ? 0 : std::atoi(t.c_str()));
             }
@@ -359,10 +371,13 @@ bool parse_args(int argc, char **argv, Args &a) {
             }
         } else if (k == "--dev") {
             a.dev = std::atoi(val().c_str());
+        } else if (k == "--w8a8") {
+            a.w8a8 = true;
         } else {
             std::fprintf(stderr,
                          "usage: %s [matmul] [--weight fp16|int8|int4] [--m M] "
-                         "[--shapes qwen3-2b|KxN,...] [--qs auto,4,8,...] "
+                         "[--w8a8] [--shapes qwen3-2b|KxN,...] "
+                         "[--qs auto,4,8,...] "
                          "[--rounds R] [--target-ms T] [--ws-mb W] "
                          "[--csv FILE] [--dev N]\n"
                          "       %s attention [--shapes qwen3-2b|S:PAST,...] "
@@ -949,7 +964,7 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
         // kv_split on in that mode: the question being asked is "which slice
         // count", and the other routes are already covered by a run without
         // --wgs.
-        const bool wgs_only = !args.wgs.empty();
+        const bool wgs_only = args.wgs_given;
         for (int fl : (wgs_only ? std::vector<int>{0} : std::vector<int>{-1, 0, 1}))
         for (int sp : (wgs_only ? std::vector<int>{1} : std::vector<int>{-1, 0, 1}))
         for (int w : args.wgs) {
@@ -1046,6 +1061,10 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
 int main(int argc, char **argv) {
     Args args;
     if (!parse_args(argc, argv, args)) return 2;
+    if (args.w8a8 && !args.attention && args.fmt != WFmt::kInt8) {
+        std::fprintf(stderr, "--w8a8 needs --weight int8\n");
+        return 2;
+    }
     Logger::getInstance().setLevel(LOG_ERROR);
     vkop::dev::seed_shader_archive_from_build_tree();
     const auto &phydevs = VulkanInstance::getVulkanInstance().getPhysicalDevices();
@@ -1068,10 +1087,10 @@ int main(int argc, char **argv) {
         return rc;
     }
     const core::MatmulKnobs env_knobs = core::matmul_knobs_from_env();
-    std::printf("GPU: %s  profile: %s  weight: %s  m=%d\n",
+    std::printf("GPU: %s  profile: %s  weight: %s%s  m=%d\n",
                 dev->getDeviceName().c_str(),
                 core::device_profile_for(dev->device_traits()).name.c_str(),
-                fmt_name(args.fmt), args.m);
+                fmt_name(args.fmt), args.w8a8 ? " (w8a8)" : "", args.m);
 
     FILE *csv = args.csv.empty() ? nullptr : std::fopen(args.csv.c_str(), "w");
     if (csv) {
@@ -1109,15 +1128,42 @@ int main(int argc, char **argv) {
         A->as_storage_buffer(dev);
         A->copyToGPU(pool);
 
+        // W8A8: the int8 A the graph's QuantizeLinear would produce (symmetric,
+        // one scale for the whole tensor) plus that fp16 tensor as the trailing
+        // fallback, which is exactly the [int8 A, W, scale, fp16 A] contract
+        // ops/MatMul.hpp admits for a --w8a8 node.
+        std::shared_ptr<core::Tensor<int8_t>> Aq;
+        float a_scale = 1.0f;
+        if (args.w8a8) {
+            float amax = 0.0f;
+            for (float v : a_f) amax = std::max(amax, std::fabs(v));
+            a_scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+            Aq = std::make_shared<core::Tensor<int8_t>>(
+                std::vector<int>{args.m, s.K});
+            Aq->reserveOnCPU();
+            for (size_t i = 0; i < a_f.size(); ++i) {
+                const float q = std::round(a_f[i] / a_scale);
+                Aq->data()[i] =
+                    static_cast<int8_t>(std::clamp(q, -127.0f, 127.0f));
+            }
+            Aq->as_storage_buffer(dev);
+            Aq->copyToGPU(pool);
+        }
+
         std::vector<float> deq0;
         std::vector<Weight> weights;
         std::vector<std::vector<std::shared_ptr<core::ITensor>>> ins;
         for (int i = 0; i < copies; ++i) {
             weights.push_back(make_weight(args.fmt, s.K, s.N, 0x1234u + 977u * i,
                                           i == 0 ? &deq0 : nullptr, dev, pool));
-            std::vector<std::shared_ptr<core::ITensor>> in = {A};
+            std::vector<std::shared_ptr<core::ITensor>> in;
+            in.push_back(args.w8a8 ? std::static_pointer_cast<core::ITensor>(Aq)
+                                   : std::static_pointer_cast<core::ITensor>(A));
             in.insert(in.end(), weights.back().tensors.begin(),
                       weights.back().tensors.end());
+            // The pre-quantization fp16 A, for the rounds the DP4A gate cannot
+            // serve (here: dp4a off, or a shape the tiled gate rejects).
+            if (args.w8a8) in.push_back(A);
             ins.push_back(in);
         }
         // fp32 reference on copy 0.
@@ -1140,9 +1186,15 @@ int main(int argc, char **argv) {
         const std::vector<int> ks512s = {0, 1};
         const std::vector<int> notile = args.m > 1 ? std::vector<int>{0, 1}
                                                    : std::vector<int>{0};
+        // --w8a8 also crosses the DP4A switch, so the tiled int8 route and the
+        // fp16-A fallback are measured in the same run (dp4a off is the
+        // shipped default). -1 = leave the environment's value alone.
+        const std::vector<int> dpas =
+            args.w8a8 ? std::vector<int>{0, 1} : std::vector<int>{-1};
         for (int nt : notile)
         for (int wf : wides)
         for (int k5 : ks512s)
+        for (int dpa : dpas)
         for (int q : args.qs) {
             auto kn = std::make_unique<core::MatmulKnobs>(env_knobs);
             std::string desc;
@@ -1150,6 +1202,10 @@ int main(int argc, char **argv) {
             if (wf) { kn->wide_force = wf; desc += wf > 0 ? " wide=on" : " wide=off"; }
             if (k5) { kn->ksplit512_enabled = true; desc += " ks512"; }
             if (nt) { kn->tile_disabled = true; desc += " no_tile"; }
+            if (dpa >= 0) {
+                kn->dp4a_enabled = dpa != 0;
+                desc += dpa ? " dp4a" : " no_dp4a";
+            }
             if (desc.empty()) desc = " auto";
             Candidate c;
             c.knobs_desc = desc.substr(1);
@@ -1162,6 +1218,11 @@ int main(int argc, char **argv) {
             for (int i = 0; i < copies; ++i) {
                 auto op = ops::create_from_type(ops::OpType::MATMUL, 1, 0, true);
                 op->set_name(s.name);
+                if (args.w8a8) {
+                    char s9[32];
+                    std::snprintf(s9, sizeof(s9), "%.9g", a_scale);
+                    op->setAttribute({{"a_scale", s9}});
+                }
                 op->set_runtime_device(dev, pool);
                 c.ops.push_back(std::move(op));
             }
