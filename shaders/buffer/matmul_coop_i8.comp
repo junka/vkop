@@ -234,13 +234,25 @@ int bmap(int n) {
 }
 
 // A tile, quantized to int8, row-major [BM x K_BLOCK].
+//
+// Bank-conflict padding. A row of shAq is K_BLOCK=32 bytes = 8 banks, so rows
+// land on banks {0,8,16,24} and only 4 of the 32 banks serve a stride-1 column
+// walk; shB's 64-byte rows are worse (2 banks, 16-way conflict). coopMatLoad
+// walks exactly that direction, which is why replacing it with a constant cut
+// the K iteration cost by 36% (39.3 -> 25.3 ms at 4096^3). A_PAD/B_PAD bytes
+// per row coprime with the 128-byte bank cycle spread the rows over all banks.
+// The padding is never read: the load strides by A_STRIDE / B_STRIDE, so the
+// tail just has to stay out of the way.
+#define A_PAD 4
+#define B_PAD 4
+#define A_STRIDE (K_BLOCK + A_PAD)
+#define B_STRIDE (BN + B_PAD)
 #if IS_SIGNED
-shared int8_t shAq[BM * K_BLOCK];
-// B tile as raw bytes, row-major [K_BLOCK x BN].
-shared int8_t shB[K_BLOCK * BN];
+shared int8_t shAq[BM * A_STRIDE];
+shared int8_t shB[K_BLOCK * B_STRIDE];
 #else
-shared uint8_t shAq[BM * K_BLOCK];
-shared uint8_t shB[K_BLOCK * BN];
+shared uint8_t shAq[BM * A_STRIDE];
+shared uint8_t shB[K_BLOCK * B_STRIDE];
 #endif
 // Per-row activation scale for the workgroup's BM rows (1 when amax == 0).
 shared float shSa[BM];
@@ -350,16 +362,17 @@ void main() {
             int idx = int(tid) * A_ELEMS + e; // 0..BM*K_BLOCK-1
             int row = idx / K_BLOCK;
             int kk = k_base + (idx % K_BLOCK);
+            int aslot = row * A_STRIDE + (idx % K_BLOCK);
             int hg = m0 + row;
             int q = 0;
             if (hg < M && kk < K) {
                 float v = loadA_f16(a_base + hg * K + kk) / shSa[row];
 #if IS_SIGNED
                 q = int(round(clamp(v, -127.0, 127.0)));
-                shAq[idx] = int8_t(q);
+                shAq[aslot] = int8_t(q);
 #else
                 q = int(round(clamp(v, 0.0, 255.0)));
-                shAq[idx] = uint8_t(q);
+                shAq[aslot] = uint8_t(q);
 #endif
             }
         }
@@ -368,6 +381,7 @@ void main() {
             int idx = int(tid) * B_ELEMS + e; // 0..K_BLOCK*BN-1
             int row = idx / BN;               // K dim
             int col = idx % BN;               // N dim
+            int bslot = row * B_STRIDE + col;
             int kk = k_base + row;
             int w = n0 + col;
             // B is either [batch, K, N] (transB == 0) or [batch, N, K]
@@ -384,11 +398,11 @@ void main() {
                             ? (b_base + w * K + kk)   // [N, K]: column-major row
                             : (b_base + kk * N + w);  // [K, N]: row-major
 #if IS_SIGNED
-            shB[idx] = (kk < K && w < N) ? int8_t(loadB_byte(b_idx))
-                                         : int8_t(0);
+            shB[bslot] = (kk < K && w < N) ? int8_t(loadB_byte(b_idx))
+                                           : int8_t(0);
 #else
-            shB[idx] = (kk < K && w < N) ? uint8_t(loadB_byte(b_idx))
-                                         : uint8_t(0);
+            shB[bslot] = (kk < K && w < N) ? uint8_t(loadB_byte(b_idx))
+                                           : uint8_t(0);
 #endif
         }
 
@@ -405,9 +419,9 @@ void main() {
         coopmat<uint8_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>
             matB;
 #endif
-        coopMatLoad(matA, shAq, sgy * M_BLOCK * K_BLOCK, K_BLOCK,
+        coopMatLoad(matA, shAq, sgy * M_BLOCK * A_STRIDE, A_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(matB, shB, sgx * N_BLOCK, BN,
+        coopMatLoad(matB, shB, sgx * N_BLOCK, B_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
 
         matC = coopMatMulAdd(matA, matB, matC);
