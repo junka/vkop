@@ -759,8 +759,20 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
                 }
                 C8 = std::make_shared<core::Tensor<int8_t>>(
                     std::vector<int>{1, 2, Hkv, kv_len, kv_slots});
-                if (args.kv == Args::KVFmt::kNvfp4)
+                if (args.kv == Args::KVFmt::kNvfp4) {
+                    // NVFP4's dims stay the logical 9*D/8 slots while the
+                    // payload is half that many bytes; set_payload_bytes has
+                    // to run before as_storage_buffer() or the SSBO is sized
+                    // from the slot count (2x) and the op's row-capacity
+                    // arithmetic reads a pitch nobody wrote at.
                     C8->set_elem_kind(core::ElemKind::kFloat4E2M1);
+                    size_t elems = 1;
+                    for (int d : {1, 2, Hkv, kv_len, kv_slots})
+                        elems *= static_cast<size_t>(d);
+                    C8->set_payload_bytes(
+                        static_cast<int>(core::elem_bytes(
+                            core::ElemKind::kFloat4E2M1, elems)));
+                }
                 C8->reserveOnCPU();
                 c.resize(2 * half);
                 auto &dst = C8->data();
