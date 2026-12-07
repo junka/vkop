@@ -14,6 +14,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 #include "include/logger.hpp"
 
 // Pre-1.4 headers do not define the promoted version macro; the extension
@@ -126,6 +130,92 @@ bool descriptor_buffer_disabled() {
         std::getenv("VKOP_NO_DESCRIPTOR_BUFFER") != nullptr;
     return disabled;
 }
+
+// VKOP_NO_COOPVEC: keep the coopvec feature out of vkCreateDevice, so a coopvec
+// module can be exercised against a device that reports the extension without
+// the kernel being built (the same shape as VKOP_NO_SUBGROUP_ARITH). Read once.
+#ifdef VK_NV_cooperative_vector
+bool coopvec_disabled() {
+    static const bool disabled = std::getenv("VKOP_NO_COOPVEC") != nullptr;
+    return disabled;
+}
+
+// VKOP_NO_COOPVEC_ICD: disable the ICD-only fallback for the loader bug, so
+// the loader path and the fallback can be A/B'd. Read once.
+bool coopvec_icd_fallback_disabled() {
+    static const bool disabled =
+        std::getenv("VKOP_NO_COOPVEC_ICD") != nullptr;
+    return disabled;
+}
+
+// The ICD library path to dlopen for the coopvec fallback. VK_DRIVER_FILES
+// (the Vulkan 1.3.230+ name) then the legacy VK_ICD_FILENAMES; each is a
+// colon-separated list of ICD json paths, and each json carries a
+// "library_path". This is a deliberately minimal scan for that key -- the
+// fallback is a no-root convenience and must not pull in a json dependency.
+// Returns empty when nothing usable is set.
+std::string icd_library_path_from_env() {
+    const char *env = std::getenv("VK_DRIVER_FILES");
+    if (env == nullptr || env[0] == '\0') {
+        env = std::getenv("VK_ICD_FILENAMES");
+    }
+    if (env == nullptr || env[0] == '\0') {
+        return {};
+    }
+    // Walk the colon-separated json list; return the first library_path that
+    // names an NVIDIA ICD. A json with a relative library_path is resolved
+    // against the json's own directory (the loader does the same).
+    std::string list(env);
+    size_t start = 0;
+    while (start <= list.size()) {
+        const size_t sep = list.find(':', start);
+        const std::string json_path =
+            list.substr(start, sep == std::string::npos ? std::string::npos
+                                                        : sep - start);
+        start = (sep == std::string::npos) ? list.size() + 1 : sep + 1;
+        if (json_path.empty()) {
+            continue;
+        }
+        FILE *f = std::fopen(json_path.c_str(), "rb");
+        if (f == nullptr) {
+            continue;
+        }
+        std::string text;
+        char buf[4096];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+            text.append(buf, n);
+        }
+        std::fclose(f);
+        const size_t key = text.find("\"library_path\"");
+        if (key == std::string::npos) {
+            continue;
+        }
+        const size_t q1 = text.find('"', text.find(':', key) + 1);
+        if (q1 == std::string::npos) {
+            continue;
+        }
+        const size_t q2 = text.find('"', q1 + 1);
+        if (q2 == std::string::npos) {
+            continue;
+        }
+        std::string lib = text.substr(q1 + 1, q2 - q1 - 1);
+        // Only the NVIDIA ICD is worth dlopening for a coopvec query.
+        if (lib.find("nvidia") == std::string::npos &&
+            lib.find("EGL_nvidia") == std::string::npos) {
+            continue;
+        }
+        if (!lib.empty() && lib[0] != '/') {
+            const size_t slash = json_path.find_last_of('/');
+            if (slash != std::string::npos) {
+                lib = json_path.substr(0, slash + 1) + lib;
+            }
+        }
+        return lib;
+    }
+    return {};
+}
+#endif
 
 // VkDevice -> VulkanDevice registry. VulkanBasePipeline is constructed with a
 // bare VkDevice handle (26 call sites); this lets it reach the device-scoped
@@ -307,6 +397,14 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
     chain(head, coopmat_properties);
 #endif
+#ifdef VK_NV_cooperative_vector
+    // coopvec is a separate extension from coopmat; the property struct carries
+    // the supported stages and the max vector width the vector MMA accepts.
+    VkPhysicalDeviceCooperativeVectorPropertiesNV coopvec_properties = {};
+    coopvec_properties.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+    chain(head, coopvec_properties);
+#endif
 #ifdef VK_NV_cuda_kernel_launch
     VkPhysicalDeviceCudaKernelLaunchPropertiesNV cuda_properties = {};
     cuda_properties.sType =
@@ -408,6 +506,7 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
     non_coherent_atom_size_ =
         std::max<VkDeviceSize>(1, limits.nonCoherentAtomSize);
     deviceName_ = properties2.properties.deviceName;
+    m_physical_device_id_ = properties2.properties.deviceID;
     LOG_INFO("GPU %s", deviceName_.c_str());
     LOG_INFO("Driver ID %d (vendor 0x%x)", driver_properties.driverID,
              properties2.properties.vendorID);
@@ -442,6 +541,15 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
     LOG_INFO("Cooperative matrix supported stages 0x%x",
              m_coopmat_supported_stages_);
     queryCooperativeMatrixProperties();
+#endif
+#ifdef VK_NV_cooperative_vector
+    m_coopvec_supported_stages_ =
+        coopvec_properties.cooperativeVectorSupportedStages;
+    m_coopvec_max_components_ =
+        coopvec_properties.maxCooperativeVectorComponents;
+    LOG_INFO("Cooperative vector supported stages 0x%x max components %u",
+             m_coopvec_supported_stages_, m_coopvec_max_components_);
+    queryCooperativeVectorProperties();
 #endif
 #ifdef VK_NV_cuda_kernel_launch
     LOG_INFO("CUDA kernel launch compute capability %u.%u",
@@ -503,6 +611,174 @@ void VulkanDevice::queryCooperativeMatrixProperties() {
                  i, p.MSize, p.NSize, p.KSize, p.AType, p.BType, p.CType,
                  p.ResultType, p.scope);
     }
+}
+#endif
+
+#ifdef VK_NV_cooperative_vector
+void VulkanDevice::queryCooperativeVectorProperties() {
+    // Gate exactly like the coopmat query: the chained
+    // VkPhysicalDeviceCooperativeVectorPropertiesNV stays zero when the device
+    // does not support the extension, and 0 supported stages means there is
+    // nothing to enumerate. This is load-bearing beyond tidiness: an old loader
+    // (the local 1.3.275 one) can still hand back a NON-NULL trampoline for
+    // vkGetPhysicalDeviceCooperativeVectorPropertiesNV on a device that lacks
+    // the extension, and calling it tail-jumps into an empty dispatch slot and
+    // SIGSEGVs -- the same failure mode the coopmat query documents for
+    // RenderDoc. Report nothing here; probe on a device that lists the ext.
+    if (m_coopvec_supported_stages_ == 0) {
+        return;
+    }
+    // Prefer the loader's entry point. VkPhysicalDeviceCooperativeVectorPropertiesNV
+    // already told us the stages and max width; this fills the combo list that
+    // says which (input, matrix, bias, result) tuples a coopVecMatMul may use.
+    auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV>(
+        vkGetInstanceProcAddr(
+            VulkanInstance::getVulkanInstance().getInstance(),
+            "vkGetPhysicalDeviceCooperativeVectorPropertiesNV"));
+    m_get_coopvec_props_fn_ = fn;
+    if (fn != nullptr) {
+        uint32_t count = 0;
+        fn(physicalDevice_, &count, nullptr);
+        VkCooperativeVectorPropertiesNV blank = {};
+        blank.sType = VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+        coopvecProps_.assign(count, blank);
+        if (count > 0) {
+            fn(physicalDevice_, &count, coopvecProps_.data());
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            const auto &p = coopvecProps_[i];
+            (void)p;
+            LOG_INFO("CoopVec [%u]: in=%d inInterp=%d matInterp=%d bias=%d "
+                     "result=%d transpose=%d",
+                     i, p.inputType, p.inputInterpretation,
+                     p.matrixInterpretation, p.biasInterpretation, p.resultType,
+                     p.transpose);
+        }
+        return;
+    }
+    // The loader did not resolve the entry point (Thor's libvulkan.so.1.3.290
+    // does exactly this even though the ICD exports it). Try the ICD-only path.
+    if (!coopvec_icd_fallback_disabled() &&
+        queryCoopvecPropsViaIcd(coopvecProps_)) {
+        m_coopvec_via_icd_ = true;
+        LOG_INFO("coopvec combos via ICD-only instance (%zu combos)",
+                 coopvecProps_.size());
+        for (size_t i = 0; i < coopvecProps_.size(); i++) {
+            const auto &p = coopvecProps_[i];
+            (void)p;
+            LOG_INFO("CoopVec [%zu]: in=%d inInterp=%d matInterp=%d bias=%d "
+                     "result=%d transpose=%d",
+                     i, p.inputType, p.inputInterpretation,
+                     p.matrixInterpretation, p.biasInterpretation, p.resultType,
+                     p.transpose);
+        }
+        return;
+    }
+    LOG_WARN("vkGetPhysicalDeviceCooperativeVectorPropertiesNV unresolved and "
+             "the ICD fallback did not produce combos; coopvec combo probing "
+             "disabled (swap in a >=1.4 loader or set VK_ICD_FILENAMES / "
+             "VK_DRIVER_FILES)");
+}
+
+bool VulkanDevice::queryCoopvecPropsViaIcd(
+    std::vector<VkCooperativeVectorPropertiesNV> &out) {
+    // Fallback for a loader that returns NULL for the coopvec properties
+    // entry point. The trap this avoids: handing the LOADER's dispatchable
+    // VkInstance/VkPhysicalDevice to the ICD's vk_icdGetInstanceProcAddr
+    // appears to work (it returns a non-NULL function pointer) but calling
+    // that pointer SIGSEGVs -- the loader's handle is layered, not the ICD's
+    // internal object. The safe path is a self-contained ICD-only instance:
+    // the ICD only ever sees handles it created itself.
+    if (physicalDevice_ == VK_NULL_HANDLE) {
+        return false;
+    }
+#ifndef _WIN32
+    const std::string lib = icd_library_path_from_env();
+    if (lib.empty()) {
+        LOG_INFO("coopvec ICD fallback: no VK_DRIVER_FILES/VK_ICD_FILENAMES "
+                 "with an NVIDIA ICD library_path; skipping");
+        return false;
+    }
+    void *h = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (h == nullptr) {
+        LOG_WARN("coopvec ICD fallback: dlopen(%s) failed: %s", lib.c_str(),
+                 dlerror() != nullptr ? dlerror() : "?");
+        return false;
+    }
+    // vk_icdGetInstanceProcAddr is declared in vk_icd.h, which this TU does
+    // not include (only vk_icd add-ons need it), so spell the signature here.
+    using IcdGetInstanceProcAddr = PFN_vkVoidFunction (*)(VkInstance,
+                                                          const char *);
+    auto icd_gipa = reinterpret_cast<IcdGetInstanceProcAddr>(
+        dlsym(h, "vk_icdGetInstanceProcAddr"));
+    if (icd_gipa == nullptr) {
+        dlclose(h);
+        return false;
+    }
+    auto icd_create = reinterpret_cast<PFN_vkCreateInstance>(
+        icd_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    auto icd_destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+        icd_gipa(VK_NULL_HANDLE, "vkDestroyInstance"));
+    if (icd_create == nullptr || icd_destroy == nullptr) {
+        dlclose(h);
+        return false;
+    }
+    VkApplicationInfo ai = {};
+    ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    ai.pApplicationName = "vkop-coopvec-probe";
+    ai.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ci = {};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &ai;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (icd_create(&ci, nullptr, &inst) != VK_SUCCESS) {
+        dlclose(h);
+        return false;
+    }
+    auto icd_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        icd_gipa(inst, "vkEnumeratePhysicalDevices"));
+    auto icd_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        icd_gipa(inst, "vkGetPhysicalDeviceProperties"));
+    auto icd_coopvec = reinterpret_cast<
+        PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV>(
+        icd_gipa(inst, "vkGetPhysicalDeviceCooperativeVectorPropertiesNV"));
+    bool ok = false;
+    if (icd_enum != nullptr && icd_get_props != nullptr &&
+        icd_coopvec != nullptr) {
+        uint32_t n = 0;
+        icd_enum(inst, &n, nullptr);
+        std::vector<VkPhysicalDevice> devs(n);
+        icd_enum(inst, &n, devs.data());
+        // Match the ICD device to this loader's device by deviceID. A single
+        // NVIDIA ICD has one physical device here, so the first match wins.
+        for (VkPhysicalDevice p : devs) {
+            VkPhysicalDeviceProperties pp = {};
+            icd_get_props(p, &pp);
+            if (pp.deviceID != m_physical_device_id_) {
+                continue;
+            }
+            uint32_t c = 0;
+            if (icd_coopvec(p, &c, nullptr) == VK_SUCCESS && c > 0) {
+                VkCooperativeVectorPropertiesNV blank = {};
+                blank.sType =
+                    VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV;
+                out.assign(c, blank);
+                if (icd_coopvec(p, &c, out.data()) != VK_SUCCESS) {
+                    out.clear();
+                } else {
+                    ok = true;
+                }
+            }
+            break;
+        }
+    }
+    icd_destroy(inst, nullptr);
+    dlclose(h);
+    return ok;
+#else
+    (void)out;
+    return false;
+#endif
 }
 #endif
 
@@ -1130,6 +1406,31 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
             });
     }
 #endif
+#ifdef VK_NV_cooperative_vector
+    // The vector MMA (coopVecMatMul). Never promoted to core, so no api_version
+    // branch; gated on the header and the extension. OpCapability
+    // CooperativeVectorNV is module-wide, so a coopvec kernel is its own module
+    // and can only be built when this bit is enabled -- the same shape as the
+    // float8 / dot-product gates. VKOP_NO_COOPVEC keeps it off the device.
+    if (has(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME)) {
+        sc.cooperative_vector.available = true;
+        sc.cooperative_vector_training.available = true;
+        fc.add<VkPhysicalDeviceCooperativeVectorFeaturesNV>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
+            VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
+                const VkBool32 want =
+                    coopvec_disabled() ? VK_FALSE : q.cooperativeVector;
+                recordCap(shader_caps_.cooperative_vector, want);
+                recordCap(shader_caps_.cooperative_vector_training,
+                          q.cooperativeVectorTraining);
+                e.cooperativeVector = want;
+                e.cooperativeVectorTraining = q.cooperativeVectorTraining;
+                m_support_cooperative_vector_ = e.cooperativeVector;
+                return any(e.cooperativeVector, e.cooperativeVectorTraining);
+            });
+    }
+#endif
 #ifdef VK_NV_cuda_kernel_launch
     if (has(VK_NV_CUDA_KERNEL_LAUNCH_EXTENSION_NAME)) {
         fc.add<VkPhysicalDeviceCudaKernelLaunchFeaturesNV>(
@@ -1262,6 +1563,16 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("shader_bfloat16_coopmat", c.shader_bfloat16_coopmat);
     pr("vulkan_memory_model", c.vulkan_memory_model);
     pr("integer_dot_product", c.integer_dot_product);
+    pr("cooperative_vector", c.cooperative_vector);
+    pr("cooperative_vector_training", c.cooperative_vector_training);
+#ifdef VK_NV_cooperative_vector
+    std::fprintf(stderr,
+                 "[devcaps] %-30s stages=0x%x components=%u combos=%zu "
+                 "via_icd=%s fp8_e4m3=%s\n",
+                 "coopvec_facts", m_coopvec_supported_stages_,
+                 m_coopvec_max_components_, coopvecProps_.size(),
+                 yes_no(m_coopvec_via_icd_), yes_no(t.coopvec_fp8));
+#endif
     // The packed 4x8 answer is a property, and it is the one that decides
     // whether a dot() route is worth taking -- a feature bit alone would say
     // "yes" to a kernel the driver expands into shifts.

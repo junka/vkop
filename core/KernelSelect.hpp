@@ -64,6 +64,15 @@ struct DeviceTraits {
     bool coopmat_fp16_16x16x16 = false;
     bool coopmat_sint8_8x8x32 = false;
     bool coopmat_sint8_16x16x32 = false;
+    // VK_NV_cooperative_vector: the coopVecMatMul vector MMA is live (feature
+    // bit enabled on the logical device). `coopvec_fp8` is the trait the fp8
+    // weight-GEMV probe keys on: the device lists combo 14 (input=F16,
+    // matrix=FLOAT8_E4M3, bias=F16, result=F16, transpose=0). Separate from the
+    // feature bit because a device can enable the feature and list no fp8
+    // combo. Nothing in kMatmulRules keys on either yet -- the coopvec probe
+    // reads them and [devcaps] prints them.
+    bool cooperative_vector = false;
+    bool coopvec_fp8 = false;
     bool subgroup_arithmetic = false;
     uint32_t subgroup_size = 32;
     uint64_t max_storage_buffer_range = 0;

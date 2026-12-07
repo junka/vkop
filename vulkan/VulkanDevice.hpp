@@ -123,6 +123,16 @@ struct ShaderCapabilities {
     // 4x8 signed form is accelerated, so a gate that only asked "is the
     // feature on" would pick a code path the driver emulates.
     DeviceCap integer_dot_product;
+    // VK_NV_cooperative_vector (GLSL GL_NV_cooperative_vector). This is the
+    // *vector* MMA (coopVecMatMul), NOT the matrix MMA of
+    // VK_KHR_cooperative_matrix, and it is a separate extension that never
+    // promotes into core. `cooperative_vector` is the feature bit OpCapability
+    // CooperativeVectorNV needs; OpCapability is module-wide, so a coopvec
+    // kernel is its own module and must gate on `enabled`. The training bit
+    // (outer product / reduce-sum accumulate) is tracked separately because it
+    // is a distinct capability and nothing uses it yet.
+    DeviceCap cooperative_vector;
+    DeviceCap cooperative_vector_training;
 };
 
 // Device-scoped VK_EXT_descriptor_buffer state, resolved once in the
@@ -165,6 +175,20 @@ class VulkanDevice {
     VkPhysicalDeviceProperties getProperties();
 #ifdef VK_KHR_cooperative_matrix
     void queryCooperativeMatrixProperties();
+#endif
+#ifdef VK_NV_cooperative_vector
+    // Enumerate the VkCooperativeVectorPropertiesNV combo list. Prefers the
+    // loader's vkGetPhysicalDeviceCooperativeVectorPropertiesNV; falls back to
+    // a short-lived ICD-only instance when the loader does not resolve it (see
+    // queryCoopvecPropsViaIcd).
+    void queryCooperativeVectorProperties();
+    // Safe fallback for a loader that returns NULL for the coopvec properties
+    // entry point (Thor's libvulkan.so.1.3.290). Creates an ICD-only instance
+    // through the ICD's own vk_icdGetInstanceProcAddr and queries combos on the
+    // ICD's own physical device. Never hands the loader's dispatchable handles
+    // to the ICD -- doing so SIGSEGVs (see the .cpp for the details).
+    bool queryCoopvecPropsViaIcd(
+        std::vector<VkCooperativeVectorPropertiesNV> &out);
 #endif
 
     bool
@@ -350,6 +374,23 @@ class VulkanDevice {
     uint32_t coopmat_supported_stages() const {
         return m_coopmat_supported_stages_;
     }
+    // VK_NV_cooperative_vector feature bit as enabled on the logical device.
+    // Separate from coopmat: this is the vector MMA (coopVecMatMul), an
+    // independent extension a device may have with or without coopmat.
+    bool is_support_cooperative_vector() const {
+        return m_support_cooperative_vector_;
+    }
+    // cooperativeVectorSupportedStages / maxCooperativeVectorComponents as
+    // reported by the physical device.
+    uint32_t coopvec_supported_stages() const {
+        return m_coopvec_supported_stages_;
+    }
+    uint32_t coopvec_max_components() const {
+        return m_coopvec_max_components_;
+    }
+    // True when the combo list came from the ICD-only fallback rather than the
+    // loader (logged; lets the probe explain why the loader path was skipped).
+    bool coopvec_combos_via_icd() const { return m_coopvec_via_icd_; }
     // Raw facts for the table-driven kernel selection (core/KernelSelect):
     // vendor/driver ids, UMA, cooperative-matrix combos, subgroup arithmetic,
     // buffer limits. Filled once in the constructor, after the logical device
@@ -453,6 +494,40 @@ class VulkanDevice {
         return false;
     }
     bool supports_coopmat_bf16_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+#endif
+#ifdef VK_NV_cooperative_vector
+    const std::vector<VkCooperativeVectorPropertiesNV> &
+    getCooperativeVectorProperties() const {
+        return coopvecProps_;
+    }
+    // Scan the combo list for one that matches every component-type field. The
+    // coopvec list is the only source of truth for what a coopVecMatMul may be
+    // built with (like coopmatProps_ for the matrix MMA); dispatching a combo
+    // the device did not list is undefined. There is no tile shape here -- the
+    // vector width is a shader compile-time constant -- so the match is on the
+    // four component types plus the transpose flag.
+    bool supports_coopvec_combo(VkComponentTypeKHR input,
+                                VkComponentTypeKHR matrix,
+                                VkComponentTypeKHR bias,
+                                VkComponentTypeKHR result,
+                                VkBool32 transpose) const {
+        for (const auto &p : coopvecProps_) {
+            if (p.inputType == input && p.matrixInterpretation == matrix &&
+                p.biasInterpretation == bias && p.resultType == result &&
+                (p.transpose != VK_FALSE) == (transpose != VK_FALSE)) {
+                return true;
+            }
+        }
+        return false;
+    }
+#else
+    // Unguarded stub: core/KernelSelect.cpp (device_traits_from) calls this,
+    // and it must compile against 1.3.275 headers that lack
+    // VkCooperativeVectorPropertiesNV.
+    bool supports_coopvec_combo(uint32_t, uint32_t, uint32_t, uint32_t,
+                                uint32_t) const {
         return false;
     }
 #endif
@@ -563,6 +638,16 @@ class VulkanDevice {
     bool m_support_nv_tensor_core_ = false;
     bool m_support_cooperate_matrix_ = false;
     uint32_t m_coopmat_supported_stages_ = 0;
+    // VK_NV_cooperative_vector feature bit + physical-device facts. Plain
+    // scalars so the accessors compile without the extension headers; the
+    // combo list and the resolved entry point are guarded below.
+    bool m_support_cooperative_vector_ = false;
+    uint32_t m_coopvec_supported_stages_ = 0;
+    uint32_t m_coopvec_max_components_ = 0;
+    bool m_coopvec_via_icd_ = false;
+    // deviceID from the loader's VkPhysicalDeviceProperties, kept so the
+    // ICD-only fallback can match the ICD's own physical device to this one.
+    uint32_t m_physical_device_id_ = 0;
     // Cached DeviceTraits for core/KernelSelect (filled after the logical
     // device exists, see the constructor).
     core::DeviceTraits device_traits_;
@@ -614,6 +699,11 @@ class VulkanDevice {
 
 #ifdef VK_KHR_cooperative_matrix
     std::vector<VkCooperativeMatrixPropertiesKHR> coopmatProps_;
+#endif
+#ifdef VK_NV_cooperative_vector
+    std::vector<VkCooperativeVectorPropertiesNV> coopvecProps_;
+    PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV
+        m_get_coopvec_props_fn_ = nullptr;
 #endif
 
     std::string deviceName_;

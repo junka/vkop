@@ -1463,6 +1463,18 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.shader_float8 = sc.shader_float8.enabled;
     t.shader_float8_coopmat = sc.shader_float8_coopmat.enabled;
     t.integer_dot_product_packed = dev.supports_dot_product_packed_signed();
+#ifdef VK_NV_cooperative_vector
+    t.cooperative_vector = dev.is_support_cooperative_vector();
+    // The fp8 E4M3 weight-GEMV combo (Thor combo 14): F16 input/bias/result,
+    // E4M3 matrix, no transpose. Combo 15 (E5M2) is deliberately not folded in
+    // -- the probe targets E4M3 and a device could list one without the other.
+    t.coopvec_fp8 =
+        sc.cooperative_vector.enabled &&
+        dev.supports_coopvec_combo(VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                   VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+                                   VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                   VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE);
+#endif
     return t;
 }
 
