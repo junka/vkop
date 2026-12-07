@@ -206,6 +206,13 @@ struct AttnShape {
     std::string name;
 };
 
+// How a candidate's samples collapse to one number. Median is the default and
+// the right one on a quiet part; MIN is the robust one on a shared machine,
+// where a background task only ever adds time to a round -- the floor is the
+// GPU's own cost. Thor (load average 4-5 from other sessions) turned a
+// 3.1% ordering into a 10.9% one between runs until this existed.
+bool g_use_min = false;
+
 struct Args {
     bool attention = false; // subcommand: matmul (default) | attention
     WFmt fmt = WFmt::kInt8;
@@ -342,6 +349,14 @@ bool parse_args(int argc, char **argv, Args &a) {
             }
         } else if (k == "--kv-scale") {
             a.kv_scale = std::atof(val().c_str());
+        } else if (k == "--stat") {
+            const std::string v = val();
+            if (v == "min") g_use_min = true;
+            else if (v == "median") g_use_min = false;
+            else {
+                std::fprintf(stderr, "--stat min|median\n");
+                return false;
+            }
         } else if (k == "--dev") {
             a.dev = std::atoi(val().c_str());
         } else {
@@ -504,6 +519,12 @@ double median(std::vector<double> v) {
     return v.empty() ? 0.0 : v[v.size() / 2];
 }
 
+double stat_of(const std::vector<double> &v) {
+    if (v.empty()) return 0.0;
+    if (g_use_min) return *std::min_element(v.begin(), v.end());
+    return median(v);
+}
+
 // Record `chain` dispatches cycling over the candidate's ops (weight copies).
 void record_chain(Candidate &c, int chain,
                   const std::vector<std::vector<std::shared_ptr<core::ITensor>>> &ins,
@@ -598,12 +619,12 @@ const Candidate *report(const std::string &head, const std::string &key,
     const Candidate *best = nullptr;
     for (const auto &c : cands) {
         if (c.wrong || c.samples_ms.empty()) continue;
-        if (!best || median(c.samples_ms) < median(best->samples_ms)) best = &c;
+        if (!best || stat_of(c.samples_ms) < stat_of(best->samples_ms)) best = &c;
     }
     std::vector<const Candidate *> order;
     for (const auto &c : cands) order.push_back(&c);
     std::sort(order.begin(), order.end(), [](auto *x, auto *y) {
-        return median(x->samples_ms) < median(y->samples_ms);
+        return stat_of(x->samples_ms) < stat_of(y->samples_ms);
     });
     std::printf("  %-36s %10s %7s %7s %8s %9s  %s\n", "route", "us", "GB/s",
                 "spread", "vs auto", "err", "steered by");
@@ -677,11 +698,20 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
         // holds D halves, fp8 D bytes, NVFP4 D/2 nibble bytes plus D/16 block
         // scale bytes (the op widens this to 9*D/8 slots).
         const int kv_slots = args.kv == Args::KVFmt::kNvfp4 ? D * 9 / 8 : D;
-        const int kv_elem_bytes = args.kv == Args::KVFmt::kFp16 ? 2 : 1;
         const bool kv_quant = args.kv != Args::KVFmt::kFp16;
+        // BYTES one cache head-row occupies: fp16 spends 2 per value, fp8 1,
+        // NVFP4 9/16 (a nibble plus its 1/16 share of a block-scale byte).
+        // This drives both the working-set copy count and the GB/s column, so
+        // it has to be the storage width, not the slot count -- using D for
+        // NVFP4 overestimated the traffic by 16/9 and, at 1k+, made the sweep
+        // allocate enough copies to thrash.
+        const double kv_row_bytes =
+            args.kv == Args::KVFmt::kFp16
+                ? 2.0 * D
+                : args.kv == Args::KVFmt::kNvfp4 ? D * 9.0 / 16.0 : double(D);
         // What one dispatch must read: the whole K/V history plus the fresh
         // rows, in the cache's own width.
-        const double bytes = 2.0 * Hkv * kv_len * D * kv_elem_bytes;
+        const double bytes = 2.0 * Hkv * kv_len * kv_row_bytes;
         const int copies = std::clamp(
             static_cast<int>(std::ceil(args.ws_mb * 1e6 / bytes)), 1, 28);
         Inputs ins;
@@ -899,8 +929,17 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
         }
         std::vector<Candidate> cands;
         std::map<std::string, size_t> seen;
-        for (int fl : {-1, 0, 1})          // -1 = op default
-        for (int sp : {-1, 0, 1})
+        // When the caller asks for explicit wgs values they are probing the
+        // split route's launch shape. Cross them with every flash/kv_split
+        // combination (3 x 3 x N candidates, each building a pipeline and a
+        // timed chain) and the sweep takes minutes per shape on an integrated
+        // part and starts timing out on the larger caches. Pin flash off and
+        // kv_split on in that mode: the question being asked is "which slice
+        // count", and the other routes are already covered by a run without
+        // --wgs.
+        const bool wgs_only = !args.wgs.empty();
+        for (int fl : (wgs_only ? std::vector<int>{0} : std::vector<int>{-1, 0, 1}))
+        for (int sp : (wgs_only ? std::vector<int>{1} : std::vector<int>{-1, 0, 1}))
         for (int w : args.wgs) {
             if (w && sp == 0) continue;    // wgs only steers the split route
             auto at = base;
@@ -972,7 +1011,7 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
             summary.push_back({sh.name, route_short(autoc->route),
                                route_short(best->route), best->knobs_desc,
                                median(autoc->samples_ms) * 1e3,
-                               median(best->samples_ms) * 1e3});
+                               stat_of(best->samples_ms) * 1e3});
         }
     }
     std::printf("\n== summary (attention H=%d Hkv=%d D=%d): * = selector, + = fastest correct\n",
@@ -1157,7 +1196,7 @@ int main(int argc, char **argv) {
             summary.push_back({s.name, route_short(autoc->route),
                                route_short(best->route), best->knobs_desc,
                                median(autoc->samples_ms) * 1e3,
-                               median(best->samples_ms) * 1e3});
+                               stat_of(best->samples_ms) * 1e3});
         }
     }
 

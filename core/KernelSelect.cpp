@@ -191,6 +191,17 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         128);
          p.coop_i8_min_m = 17;
          p.ksplit512_byte = true;
+         // attn_split_target_wgs stays unset (the op default 512). Swept with
+         // the fp8 cache on 2026-12-07 (bench_route --kv-kind fp8 --stat min,
+         // 4 rounds, repeatable to 0.2%) and the selector's own choice wins at
+         // both ends:
+         //   dec@4k    4 -> 812 us, 8 -> 658, 16 -> 632, 17 (auto) -> 624
+         //   dec@16k   4 -> 3174, 8 -> 2544, 16 -> 2385, 64 (auto) -> 2334
+         // i.e. deeper than the workgroup-count target keeps helping here, so
+         // there is nothing to retune -- do not "fix" this profile from a
+         // sweep whose rows are the selector's own (the `*` line), which is
+         // how an earlier version of this comment concluded the opposite.
+         // fp16 and NVFP4 remain unswept on this part.
          // attn_gqa_merge stays false. The head-pair form halves a KV slice's
          // reads by holding it in cache between the two q heads, and this part
          // is an iGPU whose L2 cannot (the commit that added it measured the
