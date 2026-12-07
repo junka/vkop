@@ -279,6 +279,137 @@ int run_gemm(int M, int N, int K, int iters) {
   return 0;
 }
 
+// Attribution run: the 8x2 geometry with one stage at a time removed
+// (gemm_ablate.cu). Every row runs the same grid and the same K loop, so the
+// difference between a row and `full` is the cost of the stage it drops.
+// Only `full` is expected to be numerically correct; the rest are timed only.
+int run_ablate(int M, int N, int K, int iters) {
+  std::vector<uint16_t> hA(static_cast<size_t>(M) * K),
+      hB(static_cast<size_t>(K) * N);
+  for (size_t i = 0; i < hA.size(); i++)
+    hA[i] = f2h(static_cast<float>((i * 7) % 13) * 0.125f);
+  for (size_t i = 0; i < hB.size(); i++)
+    hB[i] = f2h(static_cast<float>((i * 5) % 11) * 0.25f);
+
+  CUdeviceptr dA = 0, dB = 0, dC = 0;
+  CK(g_d.cuMemAlloc(&dA, hA.size() * 2));
+  CK(g_d.cuMemAlloc(&dB, hB.size() * 2));
+  CK(g_d.cuMemAlloc(&dC, static_cast<size_t>(M) * N * 4));
+  CK(g_d.cuMemcpyHtoD(dA, hA.data(), hA.size() * 2));
+  CK(g_d.cuMemcpyHtoD(dB, hB.data(), hB.size() * 2));
+
+  CUmodule mod = load_module("gemm_ablate.o");
+
+  // 8x2 fixed, matching geom_kernels: 256 rows x 128 cols per workgroup.
+  const unsigned gx = static_cast<unsigned>(N / 128);
+  const unsigned gy = static_cast<unsigned>(M / 256);
+  const double base = 2.0 * M * N * K;
+
+  std::printf("\n  8x2 stage attribution  M=%d N=%d K=%d  grid %ux%u  (%d launches, min)\n",
+              M, N, K, gx, gy, iters);
+  std::printf("  %-10s %9s %9s %9s  %s\n", "variant", "ms", "TFLOPS",
+              "% of full", "kept");
+  struct Row {
+    const char *name, *sym, *kept;
+  } rows[] = {
+      {"full", "gemm_full", "stage+gather+mma"},
+      {"no_mma", "gemm_no_mma", "stage+gather"},
+      {"no_gather", "gemm_no_gather", "stage+mma"},
+      {"no_stage", "gemm_no_stage", "gather+mma"},
+      {"mma_only", "gemm_mma_only", "mma"},
+  };
+  double full_ms = 0;
+  for (const Row &r : rows) {
+    CUfunction fn = nullptr;
+    if (g_d.cuModuleGetFunction(&fn, mod, r.sym) != CUDA_SUCCESS) {
+      std::printf("  %-10s  (kernel %s not in object)\n", r.name, r.sym);
+      continue;
+    }
+    int m = M, n = N, k = K;
+    void *args[] = {&dA, &dB, &dC, &m, &n, &k};
+    const double ms = time_launch(fn, gx, gy, 1, 256, args, iters);
+    if (full_ms == 0) full_ms = ms;
+    std::printf("  %-10s %9.3f %9.2f %8.1f%%  %s\n", r.name, ms,
+                base / (ms * 1e-3) / 1e12, 100.0 * full_ms / ms, r.kept);
+  }
+
+  CK(g_d.cuMemFree(dA));
+  CK(g_d.cuMemFree(dB));
+  CK(g_d.cuMemFree(dC));
+  return 0;
+}
+
+// Pipelined staging vs. the reference loop order, at the same geometry.
+// Correctness is checked here because the reordering touches the data path.
+int run_pipe(int M, int N, int K, int iters) {
+  std::vector<uint16_t> hA(static_cast<size_t>(M) * K),
+      hB(static_cast<size_t>(K) * N);
+  for (size_t i = 0; i < hA.size(); i++)
+    hA[i] = f2h(static_cast<float>((i * 7) % 13) * 0.125f);
+  for (size_t i = 0; i < hB.size(); i++)
+    hB[i] = f2h(static_cast<float>((i * 5) % 11) * 0.25f);
+
+  CUdeviceptr dA = 0, dB = 0, dC = 0;
+  CK(g_d.cuMemAlloc(&dA, hA.size() * 2));
+  CK(g_d.cuMemAlloc(&dB, hB.size() * 2));
+  CK(g_d.cuMemAlloc(&dC, static_cast<size_t>(M) * N * 4));
+  CK(g_d.cuMemcpyHtoD(dA, hA.data(), hA.size() * 2));
+  CK(g_d.cuMemcpyHtoD(dB, hB.data(), hB.size() * 2));
+
+  auto check = [&](const std::vector<float> &out) {
+    double worst = 0;
+    for (int si = 0; si < 16; si++) {
+      const int i = (si * 997) % M;
+      const int j = (si * 391) % N;
+      double s = 0;
+      for (int k = 0; k < K; k++)
+        s += static_cast<double>(half_at(hA, static_cast<size_t>(i) * K + k)) *
+             static_cast<double>(half_at(hB, static_cast<size_t>(k) * N + j));
+      worst = std::fmax(worst, std::fabs(out[static_cast<size_t>(i) * N + j] - s));
+    }
+    return worst;
+  };
+
+  std::vector<float> out(static_cast<size_t>(M) * N);
+  const double base = 2.0 * M * N * K;
+
+  struct Tgt {
+    const char *obj, *sym, *label;
+    int rows, cols;
+  } tgts[] = {
+      {"geom_kernels.o", "gemm_8x2_db1", "ref 8x2 (barrier before mma)", 256, 128},
+      {"gemm_pipe.o", "gemm_pipe_8x2", "pipe 8x2 (mma over the loads)", 256, 128},
+      {"gemm_pipe.o", "gemm_pipe_4x4", "pipe 4x4 (mma over the loads)", 256, 256},
+      {"gemm_pipe.o", "gemm_pipe_4x8", "pipe 4x8 (mma over the loads)", 256, 512},
+      {"gemm_pipe.o", "gemm_pipe_8x4", "pipe 8x4 (mma over the loads)", 512, 256},
+  };
+
+  std::printf("\n  pipelined staging  M=%d N=%d K=%d  (%d launches, min)\n", M,
+              N, K, iters);
+  std::printf("  %-32s %9s %9s %9s\n", "kernel", "ms", "TFLOPS", "maxabs");
+  for (const Tgt &t : tgts) {
+    CUmodule mod = load_module(t.obj);
+    CUfunction fn = nullptr;
+    if (g_d.cuModuleGetFunction(&fn, mod, t.sym) != CUDA_SUCCESS) {
+      std::printf("  %-32s  (kernel %s not in %s)\n", t.label, t.sym, t.obj);
+      continue;
+    }
+    const unsigned gx = static_cast<unsigned>(N / t.cols);
+    const unsigned gy = static_cast<unsigned>(M / t.rows);
+    int m = M, n = N, k = K;
+    void *args[] = {&dA, &dB, &dC, &m, &n, &k};
+    const double ms = time_launch(fn, gx, gy, 1, 256, args, iters);
+    CK(g_d.cuMemcpyDtoH(out.data(), dC, out.size() * 4));
+    std::printf("  %-32s %9.3f %9.2f %9.1e\n", t.label, ms,
+                base / (ms * 1e-3) / 1e12, check(out));
+  }
+
+  CK(g_d.cuMemFree(dA));
+  CK(g_d.cuMemFree(dB));
+  CK(g_d.cuMemFree(dC));
+  return 0;
+}
+
 // Bisect harness: load one object and run the named kernel with float buffers.
 // Used while bringing up the device path (see the notes in build-and-run.sh on
 // hgcc's broken host compilation); not part of the normal sweep.
@@ -418,6 +549,20 @@ int main(int argc, char **argv) {
     }
     rc = run_gemm(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]),
                   std::atoi(argv[5]));
+  } else if (mode == "pipe") {
+    if (argc < 6) {
+      std::fprintf(stderr, "pipe needs M N K iters\n");
+      return 2;
+    }
+    rc = run_pipe(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]),
+                  std::atoi(argv[5]));
+  } else if (mode == "ablate") {
+    if (argc < 6) {
+      std::fprintf(stderr, "ablate needs M N K iters\n");
+      return 2;
+    }
+    rc = run_ablate(std::atoi(argv[2]), std::atoi(argv[3]),
+                    std::atoi(argv[4]), std::atoi(argv[5]));
   } else if (mode == "peak-ir") {
     // peak-ir [object] [chains] [iters] [blocks] [threads]
     const char *obj = argc > 2 ? argv[2] : "mma_peak_ir.o";

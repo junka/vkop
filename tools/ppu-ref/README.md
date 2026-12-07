@@ -13,6 +13,8 @@ shared contract is the numerical one (fp16 inputs, fp32 accumulate, row-major
 | file | question |
 |---|---|
 | `geom_kernels.cu` | How well does a hand-written staging recipe feed each accumulator geometry? Sweep `1x1`..`8x4` per subgroup, 256 threads in a 2x4 grid, double-buffered over K. |
+| `gemm_pipe.cu` | What does the same kernel do when the staging loads are issued before the MMAs instead of behind a barrier? This is the loop order vkop already uses, so it is the fair baseline. |
+| `gemm_ablate.cu` | Where does the reference GEMM's time go? Same kernel with one stage at a time removed (stage / gather / mma). |
 | `mma_peak.cu` | What is one MMA chain's latency? wmma loop over resident fragments, nothing else. |
 | `make_peak_ir.py` | What is the MMA's throughput ceiling? Same loop as hand-written IR over `llvm.ppu.mma` with N independent chains. |
 | `run_ref.cpp` | Host driver: loads the objects, launches, times with CUDA events, checks against a CPU reference. |
@@ -27,17 +29,57 @@ a real GEMM cannot reach it; the gap is feed cost.
 |---|---|
 | MMA ceiling, 1 chain (latency) | 110.6 |
 | **MMA ceiling, 4 chains (throughput)** | **137.1** |
-| reference GEMM 8x2, 2048³ | 40.0 |
-| reference GEMM 8x2, 2048x4096x4096 | 36.9 |
-| reference GEMM 8x2, 4096³ | 37.6 |
+| reference GEMM 8x2, barrier-before-mma, 2048³ | 40.0 |
+| reference GEMM 8x2, barrier-before-mma, 4096³ | 37.6 |
 
 4096 blocks x 256 threads holds 137-139 TFLOPS; the ceiling is flat across
 device 3/4/5/7, so it is the machine's and not a warm-up artifact.
+
+## Pipelining the staging (gemm_pipe.cu)
+
+`geom_kernels.cu` issues the next tile's global loads and then immediately
+barriers, which puts their latency in front of the MMAs instead of under
+them. Reordering to global->registers, then MMA, then registers->shared, one
+barrier per K tile (the order `shaders/buffer/matmul_coop16.comp` already
+uses) is worth 1.1-1.2x at 8x2 and **2.2x at 4x4**:
+
+| shape | 8x2 barrier-first | 8x2 pipelined | 4x4 pipelined |
+|---|---|---|---|
+| 2048³ | 40.1 | 42.9 | 73.0 |
+| 2048x4096x4096 | 37.4 | 43.8 | 80.1 |
+| 2048x8192x4096 | 44.7 | 44.7 | 84.2 |
+| 4096³ | 38.4 | 44.6 | 84.8 |
+| 1024x8192x8192 | 43.4 | 43.4 | 86.2 |
+
+All rows check `maxabs 0.0` against a CPU reference. 4x8 and 8x4 (32
+accumulators) spill and fall to 11-17 TFLOPS, so 4x4 is the register limit.
+
+**This does not transfer to vkop.** The same 4x4 geometry through
+`shaders/buffer/matmul_coop16.comp` measures 38.3 TFLOPS against 45.1 for vkop's
+8x2 (m2048, n=k4096, `bench_route`, interleaved). Both reproduce 8x2 at 45, so
+the measurement agrees; the 4x4 code vkop's emitter generates does not. The
+difference is prefetch depth: vkop's 8x2 reaches `s.wait vldcnt(8..9)` on the
+staging loads, its 4x4 only `vldcnt(5)`, so the wider B tile's loads expose
+latency the 16 MMAs cannot cover. Fixing that is a staging-codegen change, not
+a geometry one.
+
+## Stage attribution (gemm_ablate.cu)
+
+8x2 at 4096³: full 3.66 ms, no_mma (stage+gather) 1.95, no_gather 2.22,
+no_stage 2.59, mma_only 1.07. Marginal costs -- gather 1.53 ms (42%), stage
+1.16 (32%), mma 1.07 (29%) -- sum to the total, i.e. in the barrier-first loop
+nothing overlaps. The gather is the largest single cost, which is why the
+pipelined loop above (which hides the stage under the MMAs) is what closes the
+gap. Note this is measured on the barrier-first kernel; vkop's already-pipelined
+loop does not have this failure mode.
+
 
 ## Running
 
 ```sh
 tools/ppu-ref/build-and-run.sh gong 3 -- gemm 2048 2048 2048 5
+tools/ppu-ref/build-and-run.sh gong 3 -- pipe 4096 4096 4096 5
+tools/ppu-ref/build-and-run.sh gong 3 -- ablate 4096 4096 4096 5
 tools/ppu-ref/build-and-run.sh gong 3 -- peak 20000 1024
 tools/ppu-ref/build-and-run.sh gong 3 -- peak-ir mma_peak_ir.o 4 6000 1024 256
 ```
