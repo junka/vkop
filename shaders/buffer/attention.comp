@@ -328,10 +328,17 @@ shared float s_red2[256];
 // four arrays by far is sS; this one is the budget ceiling at 4 KB.
 shared float sAcc[4][MAX_HD];
 
-#ifdef KV_SPLIT
+#if defined(KV_SPLIT) && defined(GQA_MERGE)
 // The GQA head-pair form (attend2) holds everything attend() holds per head
 // twice over: both q rows, both tiles of scores (reused as P), both sets of AV
-// partials. ~4 KB more shared, only in this build.
+// partials -- 6 KiB more shared (sQ2 1K + sS2 1K + sAcc2 4K at D=256, TILE_KV
+// 256). It is a separate -DGQA_MERGE build rather than a runtime branch in the
+// KV_SPLIT module because that shared is charged to every workgroup of the
+// module whether or not gqa_merge is set: compiling it in cost the plain
+// decode path 16% on Thor (2144-token context, 8.74 -> 10.11 ms) where the
+// merge itself is never selected -- an iGPU whose L2 cannot hold a slice gets
+// nothing from the halved reads. Devices that do benefit (dGPU, large L2) get
+// buffer_attention_split_fp16_gqa; everyone else keeps the 8 KiB module.
 shared float sQ2[MAX_HD];
 shared float sS2[TILE_KV];
 shared float sAcc2[4][MAX_HD];
@@ -472,7 +479,7 @@ shared float sAcc2[4][MAX_HD];
         (A1) += ps_ * e2m1_dec(w_ >> (sh_ + 4u));                               \
     } while (false)
 
-#ifdef KV_SPLIT
+#if defined(KV_SPLIT) && defined(GQA_MERGE)
 // The head-pair forms (attend2): one K/V read, two q heads. SCORE_DOT2 folds
 // the same loaded K word into both dots (sQ and sQ2) and ACC_PAIR2 the same V
 // word into two P-scaled pairs, so the K/V traffic is halved at the source
@@ -968,7 +975,7 @@ void attend() {
 #endif
 }
 
-#ifdef KV_SPLIT
+#if defined(KV_SPLIT) && defined(GQA_MERGE)
 // GQA head-pair form (rep == 2, unquantized cache; the host gates it and sets
 // uA.gqa_merge). One workgroup serves BOTH q heads of a kv head's group over
 // the same KV slice, and the score/AV passes read each K/V word ONCE for the
@@ -1168,9 +1175,11 @@ void main() {
     // returns on Polaris + MoltenVK.
     if (uA.split_phase == 2) {
         combine_partials();
+#ifdef GQA_MERGE
     } else if ((uA.gqa_merge != 0) && (uA.rep == 2) &&
                (uA.cache_fp8 == 0)) {
         attend2();
+#endif
     } else {
         attend();
     }

@@ -86,6 +86,108 @@
 
 using namespace vkop;
 
+
+// ---------------------------------------------------------------------------
+// KV-cache quantized formats
+//
+// The attention kernels read an fp8 / NVFP4 cache through their own branch in
+// attention.comp (cache_fp8 / cache_nv), so a route measured on an fp16 cache
+// says nothing about it: the row layout, the per-value decode and the number
+// of bytes each workgroup walks all change. These helpers build a cache the
+// way the op expects to find one, and a CPU reference that decodes the bytes
+// the same way the shader does, so the correctness column still means
+// something for the quantized kinds.
+// ---------------------------------------------------------------------------
+namespace kvc {
+float e4m3_dec(uint32_t b) {
+    uint32_t m = b & 0x7Fu;
+    float v;
+    if (m > 7u) {
+        uint32_t bits = (m + 960u) << 20u;
+        std::memcpy(&v, &bits, 4);
+    } else {
+        v = float(m) * 0.001953125f;
+    }
+    return (b & 0x80u) ? -v : v;
+}
+// Mirrors attention.comp's e4m3_encode (RNE, saturating at 0x7e).
+uint32_t e4m3_enc(float x) {
+    uint32_t sign = (x < 0.0f) ? 0x80u : 0u;
+    float a = std::fabs(x);
+    uint32_t code = 0;
+    if (a >= 0.015625f) {
+        uint32_t bits;
+        std::memcpy(&bits, &a, 4);
+        int e32 = int((bits >> 23u) & 0xFFu) - 127;
+        float p2 = std::ldexp(1.0f, e32);
+        float frac = a / p2 - 1.0f;
+        int m_i = int(std::nearbyint(frac * 8.0f));
+        if (m_i >= 8) { m_i = 0; e32 += 1; }
+        int e_code = e32 + 7;
+        code = (e_code > 15) ? 0x7Eu
+                             : ((uint32_t(e_code) << 3u) | uint32_t(m_i));
+    } else {
+        code = uint32_t(std::nearbyint(a / 0.001953125f));
+    }
+    return sign | std::min(code, 0x7Eu);
+}
+float e2m1_dec(uint32_t q) {
+    static const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    float v = mag[q & 7u];
+    return (q & 8u) ? -v : v;
+}
+uint32_t e2m1_enc(float x, float s) {
+    uint32_t sign = std::signbit(x) ? 8u : 0u;
+    float a = std::fabs(x);
+    uint32_t m = a <= .25f * s ? 0 : a < .75f * s ? 1 : a <= 1.25f * s ? 2
+               : a < 1.75f * s ? 3 : a <= 2.5f * s ? 4 : a < 3.5f * s ? 5
+               : a <= 5.f * s ? 6 : 7;
+    return sign | m;
+}
+// One head-row of D values -> its 9*D/16 NVFP4 bytes, and the values those
+// bytes decode to.
+void nvfp4_row(const float *x, int D, float g, uint8_t *bytes, float *deq) {
+    for (int b = 0; b < D / 16; ++b) {
+        float amax = 0.f;
+        for (int i = 0; i < 16; ++i)
+            amax = std::max(amax, std::fabs(x[b * 16 + i]));
+        uint32_t sc = e4m3_enc(amax / (6.0f * g));
+        float sdec = e4m3_dec(sc) * g;
+        float sq = sdec > 0.f ? sdec : 1e30f;
+        bytes[D / 2 + b] = uint8_t(sc);
+        for (int i = 0; i < 16; i += 2) {
+            uint32_t q0 = e2m1_enc(x[b * 16 + i], sq);
+            uint32_t q1 = e2m1_enc(x[b * 16 + i + 1], sq);
+            bytes[(b * 16 + i) / 2] = uint8_t(q0 | (q1 << 4u));
+            deq[b * 16 + i] = e2m1_dec(q0) * sdec;
+            deq[b * 16 + i + 1] = e2m1_dec(q1) * sdec;
+        }
+    }
+}
+// What the shader's readers see for those bytes. `g` is the quantization
+// grain (folded into the block scale at encode time) and `cache_scale` is the
+// op's per-tensor factor, applied at decode -- attention_flash's kvq_word
+// computes e2m1(..) * nv_block_scale(..) * uA.cache_scale, so both belong here
+// and only the grain belongs in nvfp4_row's encoder.
+void nvfp4_decode_row(const uint8_t *bytes, int D, float g, float cache_scale,
+                      float *out) {
+    for (int d = 0; d < D; ++d) {
+        uint32_t q = (bytes[d / 2] >> ((d & 1) * 4)) & 0xFu;
+        out[d] = e2m1_dec(q) * e4m3_dec(bytes[D / 2 + d / 16]) * g *
+                 cache_scale;
+    }
+}
+// One head-row of D values -> D E4M3 bytes at a per-tensor scale, and the
+// values those decode to.
+void fp8_row(const float *x, int D, float scale, uint8_t *bytes, float *deq) {
+    const float inv = scale > 0.f ? 1.0f / scale : 0.f;
+    for (int d = 0; d < D; ++d) {
+        bytes[d] = uint8_t(e4m3_enc(x[d] * inv));
+        deq[d] = e4m3_dec(bytes[d]) * scale;
+    }
+}
+} // namespace kvc
+
 // See bench_matmul.cpp: GCC-14 at -O2 references this libc++ ABI symbol and
 // the system libc++ predates it.
 extern "C" void __cxa_call_terminate(void *) { abort(); }
@@ -119,6 +221,18 @@ struct Args {
     double ws_mb = 64.0;
     std::string csv;
     int dev = 0;
+    // KV cache format for the attention sweep. Each is a different reader in
+    // attention.comp (cache_fp8 / cache_nv branches), with its own row layout,
+    // so a route's ranking does not carry over between them -- the six
+    // attention commits of 2026-12 were measured on an fp16 cache only, which
+    // is why a quantized sweep is not optional.
+    //   fp16  : 2 bytes/value, the shipped default
+    //   fp8   : E4M3 bytes in an int8 container, one per-tensor cache_scale
+    //   nvfp4 : E2M1 nibbles + an E4M3 block scale per 16 values (9*D/8 slots)
+    enum class KVFmt { kFp16, kFp8, kNvfp4 };
+    KVFmt kv = KVFmt::kFp16;
+    // The per-tensor scale for the quantized kinds (the op's `cache_scale`).
+    float kv_scale = 0.1f;
 };
 
 const char *fmt_name(WFmt f) {
@@ -216,6 +330,18 @@ bool parse_args(int argc, char **argv, Args &a) {
             a.ws_mb = std::atof(val().c_str());
         } else if (k == "--csv") {
             a.csv = val();
+        } else if (k == "--kv-kind") {
+            const std::string v = val();
+            if (v == "fp16") a.kv = Args::KVFmt::kFp16;
+            else if (v == "fp8" || v == "fp8e4m3") a.kv = Args::KVFmt::kFp8;
+            else if (v == "nvfp4") a.kv = Args::KVFmt::kNvfp4;
+            else {
+                std::fprintf(stderr, "unknown --kv-kind %s "
+                             "(fp16|fp8|nvfp4)\n", v.c_str());
+                return false;
+            }
+        } else if (k == "--kv-scale") {
+            a.kv_scale = std::atof(val().c_str());
         } else if (k == "--dev") {
             a.dev = std::atoi(val().c_str());
         } else {
@@ -547,13 +673,23 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
     std::vector<Summary> summary;
     for (const auto &sh : args.attn_shapes) {
         const int S = sh.S, past = sh.past, kv_len = past + S;
-        // What one dispatch must read: the whole K/V history plus the fresh rows.
-        const double bytes = 2.0 * Hkv * kv_len * D * 2;
+        // Slots per head-row and bytes per head-row, per cache format: fp16
+        // holds D halves, fp8 D bytes, NVFP4 D/2 nibble bytes plus D/16 block
+        // scale bytes (the op widens this to 9*D/8 slots).
+        const int kv_slots = args.kv == Args::KVFmt::kNvfp4 ? D * 9 / 8 : D;
+        const int kv_elem_bytes = args.kv == Args::KVFmt::kFp16 ? 2 : 1;
+        const bool kv_quant = args.kv != Args::KVFmt::kFp16;
+        // What one dispatch must read: the whole K/V history plus the fresh
+        // rows, in the cache's own width.
+        const double bytes = 2.0 * Hkv * kv_len * D * kv_elem_bytes;
         const int copies = std::clamp(
             static_cast<int>(std::ceil(args.ws_mb * 1e6 / bytes)), 1, 28);
         Inputs ins;
-        std::vector<std::shared_ptr<core::Tensor<uint16_t>>> ys, ps;
-        std::vector<float> hq, hk, hv, hc; // copy 0's host values
+        std::vector<std::shared_ptr<core::Tensor<uint16_t>>> ys;
+        // The cache is fp16 or a byte container depending on --kv-kind, so
+        // `present` is held by the ITensor base (same as Inputs).
+        std::vector<std::shared_ptr<core::ITensor>> ps;
+        std::vector<float> hq, hk, hv, hc; // copy 0's host values (decoded)
         for (int i = 0; i < copies; ++i) {
             std::vector<float> q, k, v, c;
             const uint32_t seed = 0x51u + 7919u * i;
@@ -563,30 +699,148 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
             // Cache: K rows amp 2, V rows amp 1, uploaded at full capacity
             // (kv_len rows per head), then narrowed to the `past` rows the
             // op treats as history. The buffer keeps the kv_len pitch.
-            auto C = rand_f16({1, 2, Hkv, kv_len, D}, 2.0f, seed + 3, c);
             const size_t half = static_cast<size_t>(Hkv) * kv_len * D;
-            for (size_t j = half; j < 2 * half; ++j) {
-                c[j] = core::ITensor::fp16_to_fp32(
-                    core::ITensor::fp32_to_fp16(c[j] * 0.5f));
-                C->data()[j] = core::ITensor::fp32_to_fp16(c[j]);
+            // Two concrete shapes (fp16 cache, byte/E2M1 container); the
+            // typed pointer does the setup and the base one is what the op
+            // and `present` see.
+            std::shared_ptr<core::Tensor<uint16_t>> C16;
+            std::shared_ptr<core::Tensor<int8_t>> C8;
+            std::shared_ptr<core::ITensor> C;
+            if (!kv_quant) {
+                C16 = rand_f16({1, 2, Hkv, kv_len, D}, 2.0f, seed + 3, c);
+                for (size_t j = half; j < 2 * half; ++j) {
+                    c[j] = core::ITensor::fp16_to_fp32(
+                        core::ITensor::fp32_to_fp16(c[j] * 0.5f));
+                    C16->data()[j] = core::ITensor::fp32_to_fp16(c[j]);
+                }
+                C = C16;
+            } else {
+                // Quantized cache: build the fp16 values, encode each head-row
+                // into its container, then hand the bytes to a tensor whose
+                // dtype (int8 for fp8, E2M1 for NVFP4) is what the op reads
+                // to pick its cache_fp8 / cache_nv branch.
+                std::vector<float> raw(2 * half);
+                uint32_t st = seed + 3;
+                for (size_t j = 0; j < 2 * half; ++j) {
+                    const float f =
+                        (static_cast<float>(lcg(st) & 0xFFFF) / 65536.0f * 2 - 1);
+                    raw[j] = core::ITensor::fp16_to_fp32(
+                        core::ITensor::fp32_to_fp16(f * (j < half ? 2.0f : 1.0f)));
+                }
+                C8 = std::make_shared<core::Tensor<int8_t>>(
+                    std::vector<int>{1, 2, Hkv, kv_len, kv_slots});
+                if (args.kv == Args::KVFmt::kNvfp4)
+                    C8->set_elem_kind(core::ElemKind::kFloat4E2M1);
+                C8->reserveOnCPU();
+                c.resize(2 * half);
+                auto &dst = C8->data();
+                C = C8;
+                std::vector<float> deq(D);
+                for (int comp = 0; comp < 2; ++comp) {
+                    for (int h = 0; h < Hkv; ++h) {
+                        for (int r = 0; r < kv_len; ++r) {
+                            const float *row =
+                                &raw[(static_cast<size_t>(comp) * Hkv + h) *
+                                         kv_len * D +
+                                     static_cast<size_t>(r) * D];
+                            // BYTE offset of this head-row. NVFP4's 9*D/8 is
+                            // a slot count (4-bit), so the byte stride is
+                            // 9*D/16 -- using kv_slots there addressed every
+                            // row twice as far out as it should be, which is
+                            // what made every NVFP4 route read the same wrong
+                            // history.
+                            const size_t row_bytes =
+                                args.kv == Args::KVFmt::kNvfp4
+                                    ? static_cast<size_t>(D) * 9 / 16
+                                    : static_cast<size_t>(D);
+                            const size_t base =
+                                ((static_cast<size_t>(comp) * Hkv + h) * kv_len +
+                                 r) * row_bytes;
+                            if (args.kv == Args::KVFmt::kNvfp4) {
+                                kvc::nvfp4_row(row, D, args.kv_scale,
+                                               reinterpret_cast<uint8_t *>(
+                                                   dst.data() + base),
+                                               deq.data());
+                            } else {
+                                kvc::fp8_row(row, D, args.kv_scale,
+                                             reinterpret_cast<uint8_t *>(
+                                                 dst.data() + base),
+                                         deq.data());
+                            }
+                            std::memcpy(
+                                &c[(static_cast<size_t>(comp) * Hkv + h) *
+                                       kv_len * D +
+                                   static_cast<size_t>(r) * D],
+                                deq.data(), sizeof(float) * D);
+                        }
+                    }
+                }
             }
             for (auto t : {Q, K, V}) {
                 t->as_storage_buffer(dev);
                 t->copyToGPU(pool);
             }
-            C->preallocate_buffer(dev, 2 * half);
-            C->copyToGPU(pool);
-            C->resize(std::vector<int>{1, 2, Hkv, past, D});
-            C->toGPU();
-            auto P = std::make_shared<core::Tensor<uint16_t>>(
-                std::vector<int>{1, 2, Hkv, kv_len, D});
-            P->alias_gpu_buffer(*C);
+            if (!kv_quant) {
+                // Elements, for a half tensor: the full K+V pitch of one
+                // kv_len (the op reads the row capacity back out of the buffer
+                // size, so this has to be exactly 2*Hkv*kv_len rows).
+                C16->preallocate_buffer(dev, 2 * half);
+                C16->copyToGPU(pool);
+                C16->resize(std::vector<int>{1, 2, Hkv, past, D});
+                C16->toGPU();
+                auto P16 = std::make_shared<core::Tensor<uint16_t>>(
+                    std::vector<int>{1, 2, Hkv, kv_len, D});
+                P16->alias_gpu_buffer(*C16);
+                ps.push_back(P16);
+            } else {
+                // Preallocate the whole kv_len pitch: `present` aliases this
+                // buffer at the full capacity while the history view is only
+                // `past` rows, and a shape-sized allocation is too small.
+                // Sizes are in BYTES of the container: fp8 spends D per
+                // head-row, NVFP4 9*D/16 (nibble bytes plus the block
+                // scales), and the op derives the row pitch from exactly that
+                // (ops/Attention.hpp row_capacity / cache_row_bytes).
+                const size_t row_bytes = args.kv == Args::KVFmt::kNvfp4
+                                             ? static_cast<size_t>(D) * 9 / 16
+                                             : static_cast<size_t>(D);
+                C8->preallocate_buffer(
+                    dev, static_cast<VkDeviceSize>(2) * Hkv * kv_len * row_bytes);
+                C8->copyToGPU(pool);
+                C8->resize(std::vector<int>{1, 2, Hkv, past, kv_slots});
+                C8->toGPU();
+                // Same container/dtype as the cache; `present` aliases it, and
+                // the op reads the dtype to decide how to write the fresh rows.
+                auto P8 = std::make_shared<core::Tensor<int8_t>>(
+                    std::vector<int>{1, 2, Hkv, kv_len, kv_slots});
+                if (args.kv == Args::KVFmt::kNvfp4)
+                    P8->set_elem_kind(core::ElemKind::kFloat4E2M1);
+                P8->alias_gpu_buffer(*C8);
+                ps.push_back(P8);
+            }
             auto Y = std::make_shared<core::Tensor<uint16_t>>(
                 std::vector<int>{1, H, S, D});
             Y->as_storage_buffer(dev);
-            ins.push_back({Q, K, V, C});
+            // The additive causal bias, as the graph form carries it:
+            // [1, S, kv] in Q's element type, 0 or -inf, indexed
+            // (b*S+s)*kv + j. The row kernel derives causality itself, but the
+            // tiled flash kernel reads this bias when the op reports one --
+            // without it a flash candidate is scored against a reference that
+            // also has no bias and still disagrees, which is what the WRONG
+            // column was showing before this was wired in.
+            auto Msk = std::make_shared<core::Tensor<uint16_t>>(
+                std::vector<int>{1, S, kv_len});
+            Msk->reserveOnCPU();
+            for (int s = 0; s < S; ++s) {
+                for (int j = 0; j < kv_len; ++j) {
+                    const bool visible = j <= past + s;
+                    Msk->data()[static_cast<size_t>(s) * kv_len + j] =
+                        core::ITensor::fp32_to_fp16(visible ? 0.0f : -65504.0f);
+                }
+            }
+            Msk->as_storage_buffer(dev);
+            Msk->copyToGPU(pool);
+            ins.push_back({Q, K, V, C, Msk});
             ys.push_back(Y);
-            ps.push_back(P);
             if (i == 0) { hq = q; hk = k; hv = v; hc = c; }
         }
 
@@ -635,7 +889,14 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
             {"num_heads", std::to_string(H)},
             {"num_kv_heads", std::to_string(Hkv)},
             {"causal", S > 1 ? "1" : "0"},
+            {"has_mask", "1"},
+            {"mask_causal", "1"},
             {"has_cache", "1"}};
+        if (kv_quant) {
+            // The op rejects a quantized cache without a positive scale; the
+            // kernels multiply the decoded value by it.
+            base["cache_scale"] = std::to_string(args.kv_scale);
+        }
         std::vector<Candidate> cands;
         std::map<std::string, size_t> seen;
         for (int fl : {-1, 0, 1})          // -1 = op default

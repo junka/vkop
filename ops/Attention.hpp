@@ -1943,7 +1943,26 @@ class AttentionBuffer : public BufferFactory {
         // two modules (bf16 Q/K/V/mask decode, bf16 store).
         const std::string base = fp16_ == 2 ? "buffer_attention_split_bf16"
                                             : "buffer_attention_split_fp16";
+        // The GQA head-pair form is a separate module, not a branch inside the
+        // plain one: it carries 6 KiB of extra workgroup storage (both heads'
+        // Q, scores and AV partials), which costs every workgroup of the
+        // module whether or not the merge is selected. Compiling it in made
+        // the plain decode path 16% slower on Thor (2144-token context,
+        // 8.74 -> 10.11 ms) where the merge is never taken -- an iGPU's L2
+        // cannot hold a K/V slice, so halving the reads buys nothing there.
+        // A device whose profile asks for the merge (dGPU with a large L2)
+        // resolves the _gqa build and keeps the old behaviour; everyone else
+        // gets the 8 KiB module it had before the merge existed.
+        const bool want_gqa =
+            gqa_merge_ && fp16_ == 1 &&
+            core::device_profile_for(m_dev_->device_traits()).attn_gqa_merge;
         std::vector<std::string> keys;
+        if (want_gqa) {
+            if (m_dev_->supportsSubgroupArithmetic()) {
+                keys.emplace_back(base + "_sg_gqa");
+            }
+            keys.emplace_back(base + "_gqa");
+        }
         if (m_dev_->supportsSubgroupArithmetic()) {
             keys.emplace_back(base + "_sg");
         }
@@ -2181,6 +2200,14 @@ class AttentionBuffer : public BufferFactory {
     // workgroup and one K/V read (shaders/buffer/attention.comp attend2), so
     // the slice's DRAM traffic halves. Opt out with VKOP_ATTN_GQA_MERGE=0; the
     // gate is rep == 2 with an unquantized cache (attend2's envelope).
+    //
+    // The pair form lives in its own module (buffer_attention_split_*_gqa)
+    // because it needs 6 KiB more workgroup storage per workgroup, charged
+    // whether or not it runs. Three things therefore have to agree before it
+    // is used: this flag (VKOP_ATTN_GQA_MERGE), the device profile's
+    // attn_gqa_merge (did this part measure a win), and an archive that
+    // carries the key. Any of them saying no falls back to the plain split
+    // module, whose shared was the pre-merge 8 KiB.
     bool gqa_merge_ = true;
     // 0 = not set by an attribute or VKOP_ATTN_SPLIT_WGS: the device
     // profile's attn_split_target_wgs, else 512.

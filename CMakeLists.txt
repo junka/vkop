@@ -1240,6 +1240,18 @@ vkop_shader_variant(buffer_attention_split_fp16_sg buffer/attention -DFP16 -DSUB
 # split_pipeline resolves these when the op runs its _bf16 module.
 vkop_shader_variant(buffer_attention_split_bf16 buffer/attention -DFP16 -DBF16 -DKV_SPLIT)
 vkop_shader_variant(buffer_attention_split_bf16_sg buffer/attention -DFP16 -DBF16 -DSUBGROUP -DKV_SPLIT)
+# The GQA head-pair form (-DGQA_MERGE): one workgroup serves both q heads of a
+# kv head's group so the K/V slice is read once. It carries 6 KiB more shared
+# (sQ2/sS2/sAcc2), which is why it is a separate module rather than a branch
+# inside the plain split build: the shared is charged per workgroup whether or
+# not the branch is taken, and on a small-L2 iGPU the merged form loses anyway
+# (Thor, 2144-token decode: 8.74 ms plain vs 10.11 ms with the code compiled
+# in). The host picks these only for a device whose profile asks for the merge
+# (DeviceProfile::attn_gqa_merge) and a plain (non-quantized) cache.
+vkop_shader_variant(buffer_attention_split_fp16_gqa buffer/attention
+                    -DFP16 -DKV_SPLIT -DGQA_MERGE)
+vkop_shader_variant(buffer_attention_split_fp16_sg_gqa buffer/attention
+                    -DFP16 -DSUBGROUP -DKV_SPLIT -DGQA_MERGE)
 vkop_shader_variant(buffer_layernorm_sg buffer/layernorm -DSUBGROUP)
 vkop_shader_variant(buffer_layernorm_fp16_sg buffer/layernorm -DFP16 -DSUBGROUP)
 vkop_shader_variant(buffer_rmsnorm_sg buffer/rmsnorm -DSUBGROUP)

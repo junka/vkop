@@ -191,6 +191,15 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         128);
          p.coop_i8_min_m = 17;
          p.ksplit512_byte = true;
+         // attn_gqa_merge stays false. The head-pair form halves a KV slice's
+         // reads by holding it in cache between the two q heads, and this part
+         // is an iGPU whose L2 cannot (the commit that added it measured the
+         // merged form 22% slow to follow the un-merged read on a 2 MB L2).
+         // Its module also costs 6 KiB more workgroup storage, charged per
+         // workgroup even when the branch is not taken: with the code compiled
+         // into the plain split build, 2144-token decode measured 10.11 ms
+         // against 8.74 ms for the 8 KiB module (2026-12-07). Keeping the two
+         // modules separate is what lets this row say "no" for free.
          return p;
      }()},
     // kMoltenVkApple (M5 Max, 40 cores, ~438 GB/s read, bench_matmul
