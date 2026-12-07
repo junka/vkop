@@ -228,6 +228,7 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # be even), so both must travel with every MatMul.
         "buffer_matmul_coop16_8x2_selfpack",
         "buffer_matmul_coop16_4x2_selfpack",
+    "buffer_matmul_coop16_4x4i",
         # BDA table builds of the two ACC geometries.
         "buffer_matmul_coop16_2x1_bda",
         "buffer_matmul_coop16_2x2_bda",

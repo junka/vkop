@@ -3451,6 +3451,12 @@ class MatMulBuffer : public BufferFactory {
             if (s == "4x2") {
                 return 24;
             }
+            if (s == "4x4") {
+                return 25;
+            }
+            if (s == "4x4c") {
+                return 26;
+            }
             return 0;
         }();
         return mode;
@@ -3486,11 +3492,21 @@ class MatMulBuffer : public BufferFactory {
         bool sp_no_bytes = false;
         bool sp_refused = false;
     };
-    CoopGeo coop_geos_[4] = {
+    static constexpr int kNumCoopGeos = 6;
+    CoopGeo coop_geos_[kNumCoopGeos] = {
         {"buffer_matmul_coop16_8x2", 256, 128, 23},
         {"buffer_matmul_coop16_4x2", 128, 128, 24},
         {"buffer_matmul_coop16_2x2", 64, 128, 22},
         {"buffer_matmul_coop16_2x1", 64, 64, 21},
+        // 128x256. The hand-written kernel of this geometry reaches 75-85
+        // TFLOPS (tools/ppu-ref/) against 8x2's 44-45. Through this emitter it
+        // is NOT faster yet: 313 instructions per K-tile loop against the
+        // hand-written 213, and it lands at 33-48 TFLOPS depending on shape.
+        // Both builds exist so the gap can be worked on; neither is in the
+        // default chain (pick_coop_geo does not return them). Pin with
+        // VKOP_COOP_ACC=4x4 (interleaved staging) or 4x4c (contiguous).
+        {"buffer_matmul_coop16_4x4i", 128, 256, 25},
+        {"buffer_matmul_coop16_4x4c", 128, 256, 26},
     };
     std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_pipes_;
     std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_sp_pipes_;

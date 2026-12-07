@@ -1076,6 +1076,23 @@ vkop_shader_variant(buffer_matmul_coop16_8x2 buffer/matmul_coop16
 # tile's grid is too narrow. 118 vector registers, no spill.
 vkop_shader_variant(buffer_matmul_coop16_4x2 buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=2)
+# 128x256 with interleaved staging. Same geometry as the contiguous 4x4 above,
+# but each thread stages one word per step at stride NTHREADS so a warp walks
+# one 128-byte line instead of 32 bytes apart. See the INTERLEAVED_STAGE note
+# in matmul_coop16.comp.
+vkop_shader_variant(buffer_matmul_coop16_4x4i buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE)
+# Same geometry, contiguous staging: the A/B control for the INTERLEAVED_STAGE
+# build above. Kept so the coalescing change can be measured on its own.
+vkop_shader_variant(buffer_matmul_coop16_4x4c buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4)
+# The SELF_PACK epilogue of the same geometry. Without it 4x4 falls back to
+# scratch + the separate pack dispatch, which the 8x2 build avoids -- that pass
+# costs the same whatever K is, so a K sweeps it out of the comparison.
+vkop_shader_variant(buffer_matmul_coop16_4x4i_selfpack buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE -DSELF_PACK)
+vkop_shader_variant(buffer_matmul_coop16_4x4c_selfpack buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4 -DSELF_PACK)
 # SELF_PACK builds of both: the epilogue packs half2 straight into the output
 # instead of depositing flat fp32 in the scratch buffer for the separate pack
 # pass. That pass is not free -- on PPU it measured 630 us of a 1763 us

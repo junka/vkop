@@ -253,6 +253,82 @@ const int B_WORDS = B_ELEMS / 2;
 #error "matmul_coop16: a thread's staging must stay inside one tile row"
 #endif
 
+// Interleaved staging (-DINTERLEAVED_STAGE): word j of the tile belongs to
+// thread j % NTHREADS at step j / NTHREADS, instead of a contiguous run of
+// A_WORDS to thread j / A_WORDS.
+//
+// Why the layout matters. The contiguous form gives adjacent threads words
+// A_WORDS apart, so a warp's 32 loads land A_WORDS*4 bytes apart and each pulls
+// a separate line: for the 4x4 build B_WORDS = 8, a 32-byte stride across 32
+// threads, 8x the lines the traffic needs. Interleaved, a warp walks 32
+// consecutive words per step -- one 128-byte line -- which is exactly what the
+// hand-written kernel in tools/ppu-ref/ does, and its staging loads retire
+// deeper (s.wait vldcnt(8..9)) than the contiguous form manages (vldcnt(5)).
+//
+// The shared layout is identical either way (both fill shA/shB in word order),
+// so coopMatLoad offsets and the MMA schedule do not change; only the
+// thread->word map does. The cost is one address computation per word instead
+// of one base plus immediates, which is why this is opt-in for the geometries
+// where the contiguous form is known to lose.
+#if defined(INTERLEAVED_STAGE)
+// Shift/mask constants for the two tile widths, so the fetch macros can use
+// `>>` and `&` instead of `/` and `%` (see the note above IFETCH_A).
+//   A row = K_BLOCK/2 = 8 words  -> shift 3, mask 7
+//   B row = BN/2 words            -> shift log2(BN/2), mask (BN/2)-1
+#define K_SHIFT 3
+#define K_MASK 7
+// BN_WORDS_PP is the preprocessor-visible row width; `BN` above is a const int
+// and cannot be tested with #if.
+#define BN_WORDS_PP (SG_N * ACC_N * CN / 2)
+#if BN_WORDS_PP == 64
+#define BN_SHIFT 6
+#define BN_MASK 63
+#elif BN_WORDS_PP == 32
+#define BN_SHIFT 5
+#define BN_MASK 31
+#elif BN_WORDS_PP == 128
+#define BN_SHIFT 7
+#define BN_MASK 127
+#else
+#error "INTERLEAVED_STAGE needs BN/2 in {32,64,128}"
+#endif
+// Step i of thread t stages tile word j = t + i*NTHREADS. A's tile is
+// BM x K_BLOCK halves so a row is K_BLOCK/2 words; B's is K_BLOCK x BN, a row
+// BN/2 words. abase_w / bbase_w are the workgroup tile's first global word,
+// computed once per fetch (see fetch_a_fast / fetch_b_fast).
+//
+// UNSIGNED on purpose, exactly as the contiguous path explains further down:
+// with int operands `/` and `%` lower to the full signed sequence (v.shra +
+// v.shrl + v.madl + v.and, ~13 instructions for one divide and one modulo)
+// because a negative numerator rounds toward zero. K_BLOCK/2 and BN/2 are
+// powers of two, so as uint they are a shift and a mask.
+#define IWORD(i) uint(int(gl_LocalInvocationIndex) + (i) * NTHREADS)
+#define IFETCH_A(i)                                                     \
+    va[i] = uInputA.data[int((IWORD(i) >> uint(K_SHIFT)) * uint(K / 2) +  \
+                             (IWORD(i) & uint(K_MASK)) +                  \
+                             uint(abase_w))];
+#define IFETCH_B(i)                                                     \
+    vb[i] = uInputB.data[int((IWORD(i) >> uint(BN_SHIFT)) * uint(N / 2) + \
+                             (IWORD(i) & uint(BN_MASK)) +                 \
+                             uint(bbase_w))];
+#if A_WORDS_PP == 4
+#define FETCH_A_BODY_I IFETCH_A(0) IFETCH_A(1) IFETCH_A(2) IFETCH_A(3)
+#elif A_WORDS_PP == 8
+#define FETCH_A_BODY_I IFETCH_A(0) IFETCH_A(1) IFETCH_A(2) IFETCH_A(3) \
+                       IFETCH_A(4) IFETCH_A(5) IFETCH_A(6) IFETCH_A(7)
+#else
+#error "INTERLEAVED_STAGE needs A_WORDS 4 or 8"
+#endif
+#if B_WORDS_PP == 4
+#define FETCH_B_BODY_I IFETCH_B(0) IFETCH_B(1) IFETCH_B(2) IFETCH_B(3)
+#elif B_WORDS_PP == 8
+#define FETCH_B_BODY_I IFETCH_B(0) IFETCH_B(1) IFETCH_B(2) IFETCH_B(3) \
+                       IFETCH_B(4) IFETCH_B(5) IFETCH_B(6) IFETCH_B(7)
+#else
+#error "INTERLEAVED_STAGE needs B_WORDS 4 or 8"
+#endif
+#endif
+
 #define FETCH1(S, D, i) (D)[i] = u##S.data[w0 + (i)];
 #if A_WORDS_PP == 1
 #define FETCH_A_BODY FETCH1(InputA, va, 0)
@@ -303,6 +379,18 @@ const int B_WORDS = B_ELEMS / 2;
 // instructions for one divide and one modulo -- because a negative numerator
 // would need rounding toward zero. As uint they are a shift and a mask, and
 // K_BLOCK / BN are powers of two for every build.
+#if defined(INTERLEAVED_STAGE)
+// Only the geometry the contiguous form loses on uses this; see the note above
+// FETCH_A_BODY_I. abase_w is the A tile's first global word.
+void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
+                  out uint va[A_WORDS]) {
+    // A's tile starts at row m0, column k_base of the batch slice, so the
+    // first word is at m0*K + k_base (NOT m0 + k_base -- that under-counts the
+    // row pitch and silently reads the wrong tile).
+    const int abase_w = (a_base + m0 * K + k_base) >> 1;
+    FETCH_A_BODY_I
+}
+#else
 void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
                   out uint va[A_WORDS]) {
     const uint e0 = gl_LocalInvocationIndex * uint(A_ELEMS);
@@ -311,6 +399,7 @@ void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
         (a_base + h * K + k_base + int(e0 % uint(K_BLOCK))) >> 1;
     FETCH_A_BODY
 }
+#endif
 
 void fetch_a(int a_base, int m0, int k_base, int M, int K,
              out uint va[A_WORDS]) {
@@ -331,6 +420,13 @@ void fetch_a(int a_base, int m0, int k_base, int M, int K,
     }
 }
 
+#if defined(INTERLEAVED_STAGE)
+void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
+                  out uint vb[B_WORDS]) {
+    const int bbase_w = (b_base + (k_base * N + n0)) >> 1;
+    FETCH_B_BODY_I
+}
+#else
 void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
                   out uint vb[B_WORDS]) {
     const uint e0 = gl_LocalInvocationIndex * uint(B_ELEMS);
@@ -339,6 +435,7 @@ void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
         (b_base + kk * N + n0 + int(e0 % uint(BN))) >> 1;
     FETCH_B_BODY
 }
+#endif
 
 void fetch_b(int b_base, int n0, int k_base, int N, int K,
              out uint vb[B_WORDS]) {
@@ -408,6 +505,34 @@ void fetch_b(int b_base, int n0, int k_base, int N, int K,
 #error "matmul_coop16: unsupported B_WORDS"
 #endif
 
+#if defined(INTERLEAVED_STAGE)
+// Same thread->word map as the fetch: thread t writes tile word t + i*NTHREADS.
+// Both sides must agree or the tile is permuted; the MMA reads the tile by
+// absolute word index, so the pair (fetch, store) is what has to match.
+#define ISTORE_1(T, A, i)  (T)[int(gl_LocalInvocationIndex) + (i) * NTHREADS] = \
+                               unpackFloat2x16((A)[i]);
+#define ISTORE_4(T, A) ISTORE_1(T, A, 0) ISTORE_1(T, A, 1) \
+                       ISTORE_1(T, A, 2) ISTORE_1(T, A, 3)
+#define ISTORE_8(T, A) ISTORE_4(T, A) ISTORE_1(T, A, 4) ISTORE_1(T, A, 5) \
+                       ISTORE_1(T, A, 6) ISTORE_1(T, A, 7)
+#if A_WORDS_PP == 4
+#define STORE_A_BODY_I ISTORE_4(shA[buf], va)
+#elif A_WORDS_PP == 8
+#define STORE_A_BODY_I ISTORE_8(shA[buf], va)
+#else
+#error "INTERLEAVED_STAGE needs A_WORDS 4 or 8"
+#endif
+#if B_WORDS_PP == 4
+#define STORE_B_BODY_I ISTORE_4(shB[buf], vb)
+#elif B_WORDS_PP == 8
+#define STORE_B_BODY_I ISTORE_8(shB[buf], vb)
+#else
+#error "INTERLEAVED_STAGE needs B_WORDS 4 or 8"
+#endif
+
+void store_a(in uint va[A_WORDS], int buf) { STORE_A_BODY_I }
+void store_b(in uint vb[B_WORDS], int buf) { STORE_B_BODY_I }
+#else
 void store_a(in uint va[A_WORDS], int buf) {
     int e0 = int(gl_LocalInvocationIndex) * A_WORDS;
     STORE_A_BODY
@@ -417,6 +542,7 @@ void store_b(in uint vb[B_WORDS], int buf) {
     int e0 = int(gl_LocalInvocationIndex) * B_WORDS;
     STORE_B_BODY
 }
+#endif
 
 // Scatter one accumulator tile from the subgroup's private shC slot to the flat
 // fp32 scratch buffer. Global element index:
@@ -513,6 +639,14 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #define ACC_TILES(F)                                                          \
     F(0, 0) F(0, 1) F(1, 0) F(1, 1) F(2, 0) F(2, 1) F(3, 0) F(3, 1)          \
     F(4, 0) F(4, 1) F(5, 0) F(5, 1) F(6, 0) F(6, 1) F(7, 0) F(7, 1)
+#elif ACC_M == 4 && ACC_N == 4
+// 16 accumulators arranged 4x4: each A fragment feeds four B fragments, so the
+// staging delivers half as much per MMA. Only built with INTERLEAVED_STAGE,
+// which exists because the contiguous thread->word map makes this tile's
+// 8-word B run stride 32 bytes across a warp.
+#define ACC_TILES(F)                                                          \
+    F(0, 0) F(0, 1) F(0, 2) F(0, 3) F(1, 0) F(1, 1) F(1, 2) F(1, 3)          \
+    F(2, 0) F(2, 1) F(2, 2) F(2, 3) F(3, 0) F(3, 1) F(3, 2) F(3, 3)
 #else
 #error "matmul_coop16: unsupported ACC_M/ACC_N"
 #endif
@@ -573,6 +707,8 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #define LOAD_BS B_ONE(0)
 #elif ACC_N == 2
 #define LOAD_BS B_ONE(0) B_ONE(1)
+#elif ACC_N == 4
+#define LOAD_BS B_ONE(0) B_ONE(1) B_ONE(2) B_ONE(3)
 #else
 #error "matmul_coop16: unsupported ACC_N"
 #endif
@@ -580,8 +716,13 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 // One accumulator row: its A fragment, then every MMA that reads it.
 #if ACC_N == 1
 #define ROW(i) A_ONE(i) MMA(i, 0)
-#else
+#elif ACC_N == 2
 #define ROW(i) A_ONE(i) MMA(i, 0) MMA(i, 1)
+#elif ACC_N == 4
+#define ROW(i) \
+    A_ONE(i) MMA(i, 0) MMA(i, 1) MMA(i, 2) MMA(i, 3)
+#else
+#error "matmul_coop16: unsupported ACC_N"
 #endif
 #if ACC_M == 1
 #define LOAD_ROWS ROW(0)
