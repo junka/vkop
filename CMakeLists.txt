@@ -150,6 +150,11 @@ endif()
 # GL_EXT_float_e4m3. ON builds the modules whenever this glslc can; the runtime
 # gate still decides per device. See docs/vulkan-1.4-side-by-side.md.
 option(VKOP_ENABLE_FLOAT8 "Build the VK_EXT_shader_float8 fp8 decode modules" ON)
+# VK_NV_cooperative_vector: the coopVecMatMul vector MMA. Its kernel is its own
+# module because OpCapability CooperativeVectorNV is module-wide. Built only
+# when this glslc accepts GL_NV_cooperative_vector (shaderc >= 2026.4); the
+# runtime gate still decides per device.
+option(VKOP_ENABLE_COOPVEC "Build the VK_NV_cooperative_vector GEMV module" ON)
 
 if(DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK_PATH $ENV{VULKAN_SDK})
@@ -257,6 +262,13 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop16_sklast\\.comp$")
 # not claim it into vkop_shaders.bin and nothing compiles it today. The FP16
 # macro selects packed-fp16 vs fp32 logits reads.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/argmax\\.comp$")
+# shaders/coopvec/*.comp need GL_NV_cooperative_vector, which the system glslc
+# (shaderc 2023.8) rejects outright -- the recursive glob would pull them into
+# the unconditional compile loop and hard-fail the default 1.3.275 build. They
+# are built by their own capability-probed rule below instead. (The glob is
+# GLOB_RECURSE, so a new shaders/ subdirectory is NOT safe from it by location
+# alone; the exclusion has to be explicit, like the ones above.)
+list(FILTER SHADER_FILES EXCLUDE REGEX "/coopvec/")
 
 # glslc resolves #include but cmake does not track it, so editing a shared
 # header would silently rebuild nothing. Track them explicitly.
@@ -618,6 +630,70 @@ if(VKOP_GLSLC_HAS_FLOAT8)
         COMMENT "Compiling buffer/conv2d (fp8 hardware decode, fp16) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_CONV_F8_FP16})
+endif()
+
+# The coopVecMatMul fp8 GEMV (shaders/coopvec/matmul_coopvec_fp8.comp).
+# OpCapability CooperativeVectorNV is module-wide, so the kernel is its own
+# module and can only be BUILT when this glslc knows GL_NV_cooperative_vector
+# (shaderc <= 2023.8 rejects the source outright). Same gate shape as the float8
+# and dp4a blocks above: glslc exits 0 even on a compile error, so the .spv's
+# existence is the signal, not the exit code. The probe uses the exact
+# int8_t-matrix + E4M3-interpretation form the kernel does, so it cannot pass
+# on an extension that is present but lacks the byte-matrix overload.
+#
+# The runtime half is a separate gate: DeviceTraits::cooperative_vector /
+# coopvec_fp8 (see vulkan/VulkanDevice). The host only builds the pipeline when
+# both the archive key and the device capability are present.
+set(VKOP_GLSLC_HAS_COOPVEC FALSE)
+if(VKOP_ENABLE_COOPVEC)
+    set(_cv_probe_src ${CMAKE_CURRENT_BINARY_DIR}/glslc_coopvec_probe.comp)
+    set(_cv_probe_out ${CMAKE_CURRENT_BINARY_DIR}/glslc_coopvec_probe.spv)
+    file(WRITE ${_cv_probe_src}
+        "#version 460\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable\n"
+        "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable\n"
+        "#extension GL_NV_cooperative_vector : require\n"
+        "layout(local_size_x = 32) in;\n"
+        "layout(set=0,binding=0) writeonly buffer O { float16_t o[]; } ob;\n"
+        "layout(set=0,binding=1) readonly buffer A { float16_t a[]; } ab;\n"
+        "layout(set=0,binding=2) readonly buffer W { int8_t w[]; } wb;\n"
+        "void main() {\n"
+        "  coopvecNV<float16_t,16> v; coopVecLoadNV(v, ab.a, uint(0));\n"
+        "  coopvecNV<float16_t,16> t;\n"
+        "  coopVecMatMulNV(t, v, gl_ComponentTypeFloat16NV, wb.w, uint(0),\n"
+        "                  gl_ComponentTypeFloatE4M3NV, 16u, 16u,\n"
+        "                  gl_CooperativeVectorMatrixLayoutRowMajorNV, false,\n"
+        "                  16u);\n"
+        "  coopVecStoreNV(t, ob.o, uint(0));\n"
+        "}\n")
+    file(REMOVE ${_cv_probe_out})
+    execute_process(
+        COMMAND ${GLSLC_EXECUTABLE} -c ${_cv_probe_src}
+                -fshader-stage=compute --target-spv=spv1.3 -o ${_cv_probe_out}
+        OUTPUT_QUIET ERROR_QUIET)
+    if(EXISTS ${_cv_probe_out})
+        set(VKOP_GLSLC_HAS_COOPVEC TRUE)
+        message(STATUS "glslc accepts GL_NV_cooperative_vector: building the "
+                       "coopvec fp8 GEMV module")
+    else()
+        message(STATUS "glslc rejects GL_NV_cooperative_vector (shaderc too "
+                       "old): the coopvec fp8 GEMV module is NOT built. Use a "
+                       "Vulkan SDK >= 1.4.363.")
+    endif()
+endif()
+
+if(VKOP_GLSLC_HAS_COOPVEC)
+    set(SPIRV_FILE_COOPVEC ${SPIRV_DIR}/coopvec_matmul_coopvec_fp8.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_fp8.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -o ${SPIRV_FILE_COOPVEC}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_fp8.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_fp8 (E4M3 GEMV) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC})
 endif()
 
 # Two 512-lane split-K builds of buffer/matmul.comp (VKOP_KSPLIT512=1 host
@@ -1376,6 +1452,14 @@ if(VKOP_GLSLC_HAS_FLOAT8)
          --spv buffer_conv2d_fp8_hw_fp16:${SPIRV_FILE_CONV_F8_FP16})
     list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_F8} ${SPIRV_FILE_F8_WIDE}
          ${SPIRV_FILE_CONV_F8} ${SPIRV_FILE_CONV_F8_FP16})
+endif()
+# The coopvec fp8 GEMV, when this glslc could build it. Absent key is the
+# normal state on an old shaderc; the coopvec probe resolves it to nullptr and
+# SKIPs rather than dispatching anything.
+if(VKOP_GLSLC_HAS_COOPVEC)
+    list(APPEND ARCHIVE_ARGS
+         --spv coopvec_matmul_coopvec_fp8:${SPIRV_FILE_COOPVEC})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_COOPVEC})
 endif()
 # And the two tile-split-K modules above: same .comp, two defines, so the
 # SHADER_FILES loop cannot name them either.
