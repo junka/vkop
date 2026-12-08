@@ -1667,6 +1667,12 @@ class MatMulBuffer : public BufferFactory {
         // The tiled form is the same opt-in: VKOP_DP4A covers both the decode
         // GEMV and the prefill tile, and each probes its own module.
         sel_av.w8a8_dp4a_tiled = core::matmul_knobs().dp4a_enabled;
+        // The 32-k stage of that tile is a separate module; the profile, not
+        // this line, decides whether it is even offered.
+        sel_av.w8a8_dp4a_tiled32 = core::matmul_knobs().dp4a_enabled;
+        // The 128-row form is its own opt-in on top of VKOP_DP4A.
+        sel_av.w8a8_dp4a_tiled2 = core::matmul_knobs().dp4a_enabled &&
+                                  core::matmul_knobs().dp4a_tile2;
 
         // Process-wide: the env knobs are resolved once, by core/KernelSelect.
         const core::MatmulKnobs &sel_knobs = core::matmul_knobs();
@@ -1677,6 +1683,8 @@ class MatMulBuffer : public BufferFactory {
         VulkanPipeline *sel_down_act = nullptr;
         VulkanPipeline *sel_dp4a = nullptr;
         VulkanPipeline *sel_dp4a_tiled = nullptr;
+        VulkanPipeline *sel_dp4a_tiled2 = nullptr;
+        VulkanPipeline *sel_dp4a_tiled32 = nullptr;
 
         core::MatmulPlan plan = core::select_matmul(
             m_dev_->device_traits(), sel_shape, sel_feat, sel_av, sel_knobs);
@@ -1835,6 +1843,24 @@ class MatMulBuffer : public BufferFactory {
                     retry = true;
                 }
                 break;
+            case core::MatmulRoute::kTiledW8A8Dp4a2:
+                // 128-row double buffer. A missing module withdraws this form
+                // only, so the same shape lands on the 64-row tile instead of
+                // losing the whole DP4A route.
+                sel_dp4a_tiled2 = dp4a_tiled2_pipeline();
+                if (sel_dp4a_tiled2 == nullptr) {
+                    sel_av.w8a8_dp4a_tiled2 = false;
+                    retry = true;
+                }
+                break;
+            case core::MatmulRoute::kTiledW8A8Dp4aK32:
+                // 32-k stage of the 64-row tile; same withdrawal rule.
+                sel_dp4a_tiled32 = dp4a_tiled32_pipeline();
+                if (sel_dp4a_tiled32 == nullptr) {
+                    sel_av.w8a8_dp4a_tiled32 = false;
+                    retry = true;
+                }
+                break;
             case core::MatmulRoute::kCoopmatSkLast:
                 if (sklast_fp32_pipes_.empty()) {
                     sel_av.coopmat = false;
@@ -1851,7 +1877,9 @@ class MatMulBuffer : public BufferFactory {
             }
             if (!retry && a_int8_raw && a_index == 0 && a_fallback_ok &&
                 plan.route != core::MatmulRoute::kKsplitW8A8Dp4a &&
-                plan.route != core::MatmulRoute::kTiledW8A8Dp4a) {
+                plan.route != core::MatmulRoute::kTiledW8A8Dp4a &&
+                plan.route != core::MatmulRoute::kTiledW8A8Dp4a2 &&
+                plan.route != core::MatmulRoute::kTiledW8A8Dp4aK32) {
                 // DP4A did not fire for this round's shape (prefill's
                 // batch*m > 8, K past the int32 bound, no module...). The fold
                 // kept the fp16 A precisely for this, so switch to it and let
@@ -1921,6 +1949,10 @@ class MatMulBuffer : public BufferFactory {
         const bool dp4a = plan.route == core::MatmulRoute::kKsplitW8A8Dp4a;
         const bool dp4a_tiled =
             plan.route == core::MatmulRoute::kTiledW8A8Dp4a;
+        const bool dp4a_tiled2 =
+            plan.route == core::MatmulRoute::kTiledW8A8Dp4a2;
+        const bool dp4a_tiled32 =
+            plan.route == core::MatmulRoute::kTiledW8A8Dp4aK32;
         // The int8-A relaxation above is only an ADMISSION: selection still has
         // to pick the one route that reads bytes on both sides. Any other route
         // here would run a float kernel (or a byte-weight/float-activation
@@ -1929,7 +1961,8 @@ class MatMulBuffer : public BufferFactory {
         // which is a bug, not a slow path. The condition re-derives from
         // a_index: the in-loop fallback above may have switched to the fp16
         // input (a_index = 3), and the copy captured before the loop is stale.
-        if (a_int8_raw && a_index == 0 && !dp4a && !dp4a_tiled) {
+        if (a_int8_raw && a_index == 0 && !dp4a && !dp4a_tiled &&
+            !dp4a_tiled2 && !dp4a_tiled32) {
             throw std::runtime_error(
                 std::string("vkop: MatMul got an int8 activation but selected "
                             "route '") +
@@ -2143,7 +2176,7 @@ class MatMulBuffer : public BufferFactory {
         para_.C = batch;
         para_.fp32 = (fp16_ != 0) ? 0 : 1;
         para_.transB = transB_ ? 1 : 0;
-        para_.tile = (tiled || dp4a_tiled) ? 1 : 0;
+        para_.tile = (tiled || dp4a_tiled || dp4a_tiled2) ? 1 : 0;
         para_.weight_int8 = weight_byte ? 1 : 0;
         para_.fp8 = weight_fp8 ? 1 : 0;
         para_.fp8_e5m2 = bkind == core::ElemKind::kFloat8E5M2 ? 1 : 0;
@@ -2306,7 +2339,7 @@ class MatMulBuffer : public BufferFactory {
         // depends.
         // The DP4A kernel computes acc * a_scale * weight_scale: its epilogue
         // slot carries the activation scale, not the attention QK^T scale.
-        para_.epi_scale = (dp4a || dp4a_tiled) ? a_scale_ : epi_scale_;
+        para_.epi_scale = (dp4a || dp4a_tiled || dp4a_tiled2) ? a_scale_ : epi_scale_;
         para_.epi_bias = epi_bias_ ? 1 : 0;
         // The bias is [B,1,q,kv] broadcast over the head axis, so its element
         // count is B*M*N while the output's is batch*M*N (batch = B*heads).
@@ -3241,6 +3274,35 @@ class MatMulBuffer : public BufferFactory {
                 para_.C = real_batch;
                 return;
             }
+        }
+
+        if (dp4a_tiled2) {
+            // 128x64 double-buffered tile: grid (n/64, m/128, batch). Same
+            // bindings and scales as the 64-row form; only the pipeline and
+            // the y extent differ, and the selector guarantees the two agree.
+            if (sel_dp4a_tiled2 == nullptr) {
+                throw std::runtime_error(
+                    "vkop: MatMul selected tiled_w8a8_dp4a2 without a built "
+                    "pipeline");
+            }
+            set_route(plan.tag, batch, m, n, k, rep);
+            ks_submit(sel_dp4a_tiled2, dp4a_tiled2_ds_[m_id_], UP_DIV(n, 64),
+                      UP_DIV(m, 128), batch);
+            return;
+        }
+
+        if (dp4a_tiled32) {
+            // The 32-k stage of the 64-row tile: identical launch and bindings
+            // to dp4a_tiled, different module (the stage size is build-time).
+            if (sel_dp4a_tiled32 == nullptr) {
+                throw std::runtime_error(
+                    "vkop: MatMul selected tiled_w8a8_dp4a_k32 without a built "
+                    "pipeline");
+            }
+            set_route(plan.tag, batch, m, n, k, rep);
+            ks_submit(sel_dp4a_tiled32, dp4a_tiled32_ds_[m_id_], UP_DIV(n, 64),
+                      UP_DIV(m, 64), batch);
+            return;
         }
 
         if (dp4a_tiled) {
@@ -4449,6 +4511,118 @@ class MatMulBuffer : public BufferFactory {
             return nullptr;
         }
         return dp4a_tiled_pipeline_.get();
+    }
+
+    // The 32-k stage of the 64-row tile: same probe, layout and latches split
+    // out so a missing key costs only this form (the 16-k tile stays).
+    VulkanPipeline *dp4a_tiled32_pipeline() {
+        static bool refused = false;
+        if (dp4a_tiled32_pipeline_) {
+            return dp4a_tiled32_pipeline_.get();
+        }
+        if (!m_dev_->device_traits().integer_dot_product_packed) {
+            return nullptr;
+        }
+        if (refused || dp4a_tiled32_no_bytes_) {
+            return nullptr;
+        }
+        bool use_uab = update_after_bind_ &&
+                       m_dev_->is_support_descriptor_update_after_bind();
+        std::pair<const uint32_t *, uint32_t> spv;
+        try {
+            spv = resolve_spv("buffer_matmul_dp4a_tiled32_fp16");
+        } catch (const std::exception &e) {
+            dp4a_tiled32_no_bytes_ = true;
+            if (!dp4a_tiled32_warned_missing_) {
+                dp4a_tiled32_warned_missing_ = true;
+                std::fprintf(stderr,
+                             "[vkop] %s\n[vkop] VKOP_DP4A is on but %s is not "
+                             "in this model's archive; prefill keeps the fp16 "
+                             "tile\n",
+                             e.what(), "buffer_matmul_dp4a_tiled32_fp16");
+            }
+            return nullptr;
+        }
+        try {
+            dp4a_tiled32_pipeline_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>{
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE},
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), use_uab, 0, pipeline_cache_);
+            for (int i = 0; i < vkop::kInflight; ++i) {
+                dp4a_tiled32_ds_[i] =
+                    dp4a_tiled32_pipeline_->allocDescriptorSets();
+            }
+        } catch (const std::exception &e) {
+            refused = true;
+            dp4a_tiled32_pipeline_.reset();
+            std::fprintf(stderr,
+                         "[vkop] buffer_matmul_dp4a_tiled32_fp16 pipeline "
+                         "rejected (%s); prefill keeps the fp16 tile\n",
+                         e.what());
+            return nullptr;
+        }
+        return dp4a_tiled32_pipeline_.get();
+    }
+
+    // The 128-row double-buffered twin: same probe, layout and latches split
+    // out so a missing key costs only this form (the 64-row tile stays).
+    VulkanPipeline *dp4a_tiled2_pipeline() {
+        static bool refused = false;
+        if (dp4a_tiled2_pipeline_) {
+            return dp4a_tiled2_pipeline_.get();
+        }
+        if (!m_dev_->device_traits().integer_dot_product_packed) {
+            return nullptr;
+        }
+        if (refused || dp4a_tiled2_no_bytes_) {
+            return nullptr;
+        }
+        bool use_uab = update_after_bind_ &&
+                       m_dev_->is_support_descriptor_update_after_bind();
+        std::pair<const uint32_t *, uint32_t> spv;
+        try {
+            spv = resolve_spv("buffer_matmul_dp4a_tiled2_fp16");
+        } catch (const std::exception &e) {
+            dp4a_tiled2_no_bytes_ = true;
+            if (!dp4a_tiled2_warned_missing_) {
+                dp4a_tiled2_warned_missing_ = true;
+                std::fprintf(stderr,
+                             "[vkop] %s\n[vkop] VKOP_DP4A_TILE2 is on but %s is "
+                             "not in this model's archive; falling back to the "
+                             "64-row dp4a tile\n",
+                             e.what(), "buffer_matmul_dp4a_tiled2_fp16");
+            }
+            return nullptr;
+        }
+        try {
+            dp4a_tiled2_pipeline_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>{
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                    DESCRIPTOR_TYPE_STORAGE},
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), use_uab, 0, pipeline_cache_);
+            for (int i = 0; i < vkop::kInflight; ++i) {
+                dp4a_tiled2_ds_[i] =
+                    dp4a_tiled2_pipeline_->allocDescriptorSets();
+            }
+        } catch (const std::exception &e) {
+            refused = true;
+            dp4a_tiled2_pipeline_.reset();
+            std::fprintf(stderr,
+                         "[vkop] buffer_matmul_dp4a_tiled2_fp16 pipeline "
+                         "rejected (%s); falling back to the 64-row dp4a tile\n",
+                         e.what());
+            return nullptr;
+        }
+        return dp4a_tiled2_pipeline_.get();
     }
 
     // Shared body. `f8` selects which module slot and which "no bytes" flag to
@@ -6182,6 +6356,16 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet dp4a_tiled_ds_[vkop::kInflight] = {nullptr};
     bool dp4a_tiled_no_bytes_ = false;
     bool dp4a_tiled_warned_missing_ = false;
+    // The 128-row double-buffered twin (buffer_matmul_dp4a_tiled2_fp16).
+    std::unique_ptr<VulkanPipeline> dp4a_tiled2_pipeline_;
+    VkDescriptorSet dp4a_tiled2_ds_[vkop::kInflight] = {nullptr};
+    bool dp4a_tiled2_no_bytes_ = false;
+    bool dp4a_tiled2_warned_missing_ = false;
+    // The 32-k stage of the 64-row tile (buffer_matmul_dp4a_tiled32_fp16).
+    std::unique_ptr<VulkanPipeline> dp4a_tiled32_pipeline_;
+    VkDescriptorSet dp4a_tiled32_ds_[vkop::kInflight] = {nullptr};
+    bool dp4a_tiled32_no_bytes_ = false;
+    bool dp4a_tiled32_warned_missing_ = false;
     // The 512-lane split-K modules (VKOP_KSPLIT512=1), probed through
     // secondary_pipeline(): the ksplit-only general module and the int8 WIDE
     // module, both -DKSPLIT512 builds of shaders/buffer/matmul.comp.

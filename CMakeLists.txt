@@ -618,6 +618,35 @@ if(VKOP_GLSLC_HAS_INTEGER_DOT_PRODUCT)
         COMMENT "Compiling buffer/matmul (DP4A int8 tiled, fp16) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DP4A_TILED})
+
+    # The 32-k stage of the 64-row tile. Same source and launch; only the stage
+    # size (and therefore the shared layout) differs. Built separately because
+    # that choice is a device property (DeviceProfile::dp4a_ktile32) and must
+    # not be baked into the module every device shares.
+    set(SPIRV_FILE_DP4A_TILED32 ${SPIRV_DIR}/buffer_matmul_dp4a_tiled32_fp16.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_DP4A_TILED32}
+        COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER_DIR}/buffer/matmul.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -o ${SPIRV_FILE_DP4A_TILED32} -DFP16 -DDP4A -DDP4A_TILED -DDP4A_K32
+        DEPENDS ${SHADER_DIR}/buffer/matmul.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul (DP4A int8 tiled, 32-k stage) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DP4A_TILED32})
+
+    # 128x64 double-buffered form of the same prefill tile: half the weight
+    # re-reads in M and one barrier per K step. Same capability trap, separate
+    # launch geometry (n/64, m/128, batch).
+    set(SPIRV_FILE_DP4A_TILED2 ${SPIRV_DIR}/buffer_matmul_dp4a_tiled2_fp16.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_DP4A_TILED2}
+        COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER_DIR}/buffer/matmul.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -o ${SPIRV_FILE_DP4A_TILED2} -DFP16 -DDP4A -DDP4A_TILED2
+        DEPENDS ${SHADER_DIR}/buffer/matmul.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul (DP4A int8 tiled2, fp16) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DP4A_TILED2})
 endif()
 
 if(VKOP_GLSLC_HAS_FLOAT8)
@@ -1687,8 +1716,11 @@ list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_KS512} ${SPIRV_FILE_KS512_W8WIDE})
 if(VKOP_GLSLC_HAS_INTEGER_DOT_PRODUCT)
     list(APPEND ARCHIVE_ARGS
          --spv buffer_matmul_ksplit_w8a8_dp4a:${SPIRV_FILE_DP4A}
-         --spv buffer_matmul_dp4a_tiled_fp16:${SPIRV_FILE_DP4A_TILED})
-    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DP4A} ${SPIRV_FILE_DP4A_TILED})
+         --spv buffer_matmul_dp4a_tiled_fp16:${SPIRV_FILE_DP4A_TILED}
+         --spv buffer_matmul_dp4a_tiled32_fp16:${SPIRV_FILE_DP4A_TILED32}
+         --spv buffer_matmul_dp4a_tiled2_fp16:${SPIRV_FILE_DP4A_TILED2})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DP4A} ${SPIRV_FILE_DP4A_TILED}
+         ${SPIRV_FILE_DP4A_TILED2})
 endif()
 # The fp8 hardware-decode modules, when this glslc could build them. Absent
 # keys are the normal state on an old shaderc, and the host falls back to the

@@ -1220,11 +1220,18 @@ int main(int argc, char **argv) {
         // same shape. A shape the route's gate rejects dedups into the auto
         // candidate, so crossing it costs nothing where it cannot apply.
         const std::vector<int> cvs = {0, 1};
+        // With dp4a on, also cross the 128-row double-buffered tile
+        // (VKOP_DP4A_TILE2), so the fp16 fallback, the 64-row dp4a tile and
+        // the 128-row form all measure in one run. When dp4a is off the two
+        // collapse into the same candidate and dedup.
+        const std::vector<int> t2s =
+            args.w8a8 ? std::vector<int>{0, 1} : std::vector<int>{-1};
         for (int nt : notile)
         for (int wf : wides)
         for (int k5 : ks512s)
         for (int dpa : dpas)
         for (int cv : cvs)
+        for (int t2 : t2s)
         for (int q : args.qs) {
             auto kn = std::make_unique<core::MatmulKnobs>(env_knobs);
             std::string desc;
@@ -1236,6 +1243,10 @@ int main(int argc, char **argv) {
             if (dpa >= 0) {
                 kn->dp4a_enabled = dpa != 0;
                 desc += dpa ? " dp4a" : " no_dp4a";
+            }
+            if (t2 >= 0) {
+                kn->dp4a_tile2 = t2 != 0;
+                desc += t2 ? " tile2" : " tile1";
             }
             if (desc.empty()) desc = " auto";
             Candidate c;

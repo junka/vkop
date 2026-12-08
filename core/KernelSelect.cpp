@@ -290,6 +290,9 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          // auto route: dec@1k 59.0 -> 50.6, dec@4k 192.5 -> 138.6, dec@16k
          // 749.4 -> 462.5 us (1.62x), err unchanged (3.5e-04).
          p.attn_gqa_merge = true;
+         // The 64-row DP4A tile's 32-k stage is worth half the barriers here:
+         // shared is not this part's occupancy limit. See DeviceProfile.
+         p.dp4a_ktile32 = true;
          return p;
      }()},
     // kGeneric: native iGPU / unknown. ARL 8x8x16 and RTX 4000 Ada defaults.
@@ -1193,6 +1196,43 @@ bool tiled_w8a8_dp4a_applies(const Ctx &c) {
            c.av->w8a8_dp4a_tiled;
 }
 
+// The same 64-row tile built with a 32-k stage. Offered only where the device
+// profile says the extra 4.6 KB of shared is worth half the barriers; every
+// other gate is the 16-k form's, so the operand contract is unchanged.
+bool tiled_w8a8_dp4a_k32_applies(const Ctx &c) {
+    return tiled_w8a8_dp4a_applies(c) && c.prof->dp4a_ktile32 &&
+           c.av->w8a8_dp4a_tiled32;
+}
+
+// The 128-row, double-buffered form of the same route. Same operand contract
+// and exactness bound; the differences are launch geometry (n/64, m/128,
+// batch) and one weight read per 128 output rows instead of 64.
+//
+// The block floor is the load-bearing part: doubling the M tile halves the
+// grid in y. At m = 128 that means a single M block, so a narrow N would drop
+// from 32 blocks to 16 on a 15-SM part and lose more to the tail than the
+// reuse gains. Requiring 32 blocks keeps every measured winner and falls back
+// to the 64-row tile on the shapes where the halved grid would starve.
+bool tiled_w8a8_dp4a2_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    return c.kn->dp4a_enabled &&
+           c.kn->dp4a_tile2 &&
+           !c.kn->tile_disabled &&
+           c.fused &&
+           !f.transB &&
+           f.weight == WeightKind::kInt8 &&
+           f.a_int8 &&
+           s.k <= kDp4aMaxK &&
+           c.dev->integer_dot_product_packed &&
+           (s.n % 4 == 0) && (s.k % 16 == 0) &&
+           (s.batch * s.m > 8) &&
+           (s.k >= 256) &&
+           (s.m >= 128) &&
+           up_div(s.n, 64) * up_div(s.m, 128) >= 32 &&
+           c.av->w8a8_dp4a_tiled2;
+}
+
 void q_dp4a(Ctx &c) {
     // Same block-count reasoning as the byte WIDE kernel: four columns per
     // lane's dot word, so a block covers 4*q of them and the profile floor is
@@ -1355,6 +1395,13 @@ const MatmulRule kMatmulRules[] = {
     //     tile would claim them first and the flag would never fire at prefill.
     //     Disjoint from the GEMV row in 6a by construction (<= 8 vs > 8 rows),
     //     so decode keeps the split-K GEMV.
+    // 4e. The 128-row double-buffered form (VKOP_DP4A_TILE2). Listed first so
+    //     it wins over the 64-row tile when the opt-in is set and the grid
+    //     floor holds; every other int8-A shape falls to 4e1 unchanged.
+    {MatmulRoute::kTiledW8A8Dp4a2, "tiled_w8a8_dp4a2",
+     tiled_w8a8_dp4a2_applies, nullptr},
+    {MatmulRoute::kTiledW8A8Dp4aK32, "tiled_w8a8_dp4a_k32",
+     tiled_w8a8_dp4a_k32_applies, nullptr},
     {MatmulRoute::kTiledW8A8Dp4a, "tiled_w8a8_dp4a",
      tiled_w8a8_dp4a_applies, nullptr},
     // 5. The shared-memory tile, split across K when the grid is too shallow.
@@ -1854,6 +1901,10 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "ksplit_w8a8_dp4a";
     case MatmulRoute::kTiledW8A8Dp4a:
         return "tiled_w8a8_dp4a";
+    case MatmulRoute::kTiledW8A8Dp4a2:
+        return "tiled_w8a8_dp4a2";
+    case MatmulRoute::kTiledW8A8Dp4aK32:
+        return "tiled_w8a8_dp4a_k32";
     case MatmulRoute::kTiled:
         return "tiled";
     case MatmulRoute::kTiledKs:
@@ -1935,6 +1986,7 @@ MatmulKnobs matmul_knobs_from_env() {
     // Opt-in only: unset parses as false, which is the shipped default. See
     // MatmulKnobs::dp4a_enabled for why this is not auto-enabled.
     k.dp4a_enabled = flag("VKOP_DP4A");
+    k.dp4a_tile2 = flag("VKOP_DP4A_TILE2");
     k.force_coop = flag("VKOP_FORCE_COOP");
     // coopvec is auto-selected (see MatmulKnobs::coopvec_disabled): the route
     // wins big at m>=32 where the engine's own coopmat_sklast gets 13-15 GB/s,

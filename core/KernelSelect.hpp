@@ -223,6 +223,14 @@ struct DeviceProfile {
     // 4-bit WIDE GEMVs (the q search otherwise starts at 256 for a large N).
     // 0 = no bound.
     int quant_wide_q_max = 0;
+    // Stage 32 k per step in the 64-row DP4A prefill tile instead of 16. The
+    // choice is a device property, not a source constant: 32 halves the
+    // barrier count for 4.6 KB more shared (10.1 -> 14.7 KB on that tile).
+    // GTX 1070 (2026-12-08, bench_route --w8a8): 2048x1024 at m=128
+    // 123.1 -> 109.9 us, m=64 159 -> 96.8 us. The 128-row tile was measured
+    // the other way (7.7 -> 13.8 KB, 200.9 -> 208.1 us), so it keeps 16 and
+    // does not read this flag.
+    bool dp4a_ktile32 = false;
 
     // Output rows (batch * m) from which the W8A8 SINT8 cooperative-matrix
     // route replaces whatever the byte GEMV / tile cascade would pick. 0 = off.
@@ -389,6 +397,14 @@ enum class MatmulRoute {
     // tile stages the weight once per 64-row block. Opt-in with the same
     // VKOP_DP4A switch, and only reachable when A is already int8.
     kTiledW8A8Dp4a,
+    // The 128-row, double-buffered form of the same tile: one weight load
+    // feeds twice the rows and the next K step's loads hide under the current
+    // dot loop. Opt-in (VKOP_DP4A_TILE2) and only above a block-count floor
+    // where halving the grid in M still fills the device.
+    kTiledW8A8Dp4a2,
+    // Same 64x64 tile as kTiledW8A8Dp4a with a 32-k stage (-DDP4A_K32); only
+    // offered when DeviceProfile::dp4a_ktile32 says this device wants it.
+    kTiledW8A8Dp4aK32,
     kTiled,
     kTiledKs,
     kCoopmat,
@@ -617,6 +633,10 @@ struct MatmulAvailability {
     // The tiled DP4A module (buffer_matmul_dp4a_tiled_fp16) probed and built.
     // Same device feature requirement as w8a8_dp4a.
     bool w8a8_dp4a_tiled = false;
+    // The 128x64 double-buffered module (buffer_matmul_dp4a_tiled2_fp16).
+    bool w8a8_dp4a_tiled2 = false;
+    // The -DDP4A_K32 build of the 64-row tile; same device feature gate.
+    bool w8a8_dp4a_tiled32 = false;
     bool tile_ks_split = false;
     bool tile_ks_fold = false;
     bool down_act = false;
@@ -667,6 +687,11 @@ struct MatmulKnobs {
     // there the launch is PCIe-limited rather than issue-limited, so halving
     // the fetched weight stream is what matters.
     bool dp4a_enabled = false;
+    // VKOP_DP4A_TILE2: the 128x64 double-buffered form of the W8A8 prefill
+    // tile. Requires dp4a_enabled; opt-in while it is being measured, because
+    // it only pays when the grid still has enough blocks after the M tile
+    // doubles (the route gate enforces that).
+    bool dp4a_tile2 = false;
     // VKOP_KS_N / VKOP_KS_TARGET: pin tile-split-K depth / saturation target.
     int ks_n_pin = 0;
     int ks_target_pin = 0;

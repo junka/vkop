@@ -2813,58 +2813,79 @@ void tile_fma_n(inout float acc[4][4], int lr, int lc) {
 // The int32 accumulator is exact only while K * 128 * 128 < 2^31 (the host
 // gate kDp4aMaxK enforces K <= 131071). The epilogue converts once and then
 // applies a_scale * weight_scale -- the same epilogue shape as the byte tile.
-#define QSTRIDE (TILE_K / 4 + 1)  // 4 k-tetrads + 1 pad (bank aliasing)
+// K stage of the 64-row tile: 16 by default, 32 under -DDP4A_K32. This is a
+// BUILD variant, not a source constant, because the right stage is a device
+// property -- 32 halves the barriers for 4.6 KB more shared, which wins where
+// shared memory is not the occupancy limit and loses where it is. The host
+// picks the key from DeviceProfile::dp4a_ktile32, so another device never has
+// to inherit this card's setting.
+#ifdef DP4A_K32
+#define DKQ 8        // k-tetrads per stage
+#define DK_SLOTS 2   // staging rounds per thread
+#else
+#define DKQ 4
+#define DK_SLOTS 1
+#endif
+#define DK_STEP (DKQ * 4)
+#define DK_STRIDE (DKQ + 1)      // +1 pad, same bank aliasing trick
+shared uint dkA[64 * DK_STRIDE];
+shared uint dkB[64 * DK_STRIDE];
 
+// 64 rows x DKQ tetrads. K % 16 == 0 only, so a 32-k last stage may be half
+// valid; k >= K is staged as zero and contributes nothing to the integer sum.
 void tile_load_a_q8(int a_base, int row0, int kk) {
-    int l = tile_tid();
-    int row = l >> 2;   // 64 tile rows; one word (4 k) per thread
-    int kg = l & 3;     // the 4 k-tetrads of the tile
-    int r = row0 + row;
-    uint w = 0u;
-    // K % 16 == 0 (host gate) keeps every row start 4-aligned, so (row, kk+4kg)
-    // is a whole byte word.
-    if (r < uPC.M) {
-        w = uInputA.data[(a_base + r * uPC.K + kk + kg * 4) >> 2];
+#pragma unroll
+    for (int s = 0; s < DK_SLOTS; ++s) {
+        int l = tile_tid() + s * 256;
+        int row = l / DKQ;
+        int kg = l % DKQ;
+        int r = row0 + row;
+        int k = kk + kg * 4;
+        uint w = 0u;
+        if (r < uPC.M && k < uPC.K) {
+            w = uInputA.data[(a_base + r * uPC.K + k) >> 2];
+        }
+        dkA[row * DK_STRIDE + kg] = w;
     }
-    sA[row * QSTRIDE + kg] = w;
 }
 
 void tile_load_b_q8(int bb, int col0, int kk) {
-    int l = tile_tid();
-    int t = l >> 2;     // 64 tasks: 4 k-tetrads x 16 column quads
-    int sub = l & 3;    // this thread's column inside the quad
-    int kg = t >> 4;
-    int quad = t & 15;
-    int col = col0 + quad * 4 + sub;
-    uint c = 0u;
-    // N % 4 == 0 (host gate) makes every k row 4-aligned, so a column quad owns
-    // one whole weight word at every k.
-    if (col < uPC.N) {
+#pragma unroll
+    for (int s = 0; s < DK_SLOTS; ++s) {
+        int l = tile_tid() + s * 256;
+        int t = l >> 2;
+        int sub = l & 3;
+        int kg = t >> 4;
+        int quad = t & 15;
+        int col = col0 + quad * 4 + sub;
         int k = kk + kg * 4;
-        int wi = ((bb * uPC.K + k) * uPC.N + (col & ~3)) >> 2;
-        int step = uPC.N >> 2;
-        uint sh = uint(sub * 8);
-        uint b0 = uInputB.data[wi];
-        uint b1 = uInputB.data[wi + step];
-        uint b2 = uInputB.data[wi + 2 * step];
-        uint b3 = uInputB.data[wi + 3 * step];
-        c = ((b0 >> sh) & 0xFFu) | (((b1 >> sh) & 0xFFu) << 8) |
-            (((b2 >> sh) & 0xFFu) << 16) | (((b3 >> sh) & 0xFFu) << 24);
+        uint c = 0u;
+        if (col < uPC.N && k < uPC.K) {
+            int wi = ((bb * uPC.K + k) * uPC.N + (col & ~3)) >> 2;
+            int step = uPC.N >> 2;
+            uint sh = uint(sub * 8);
+            uint b0 = uInputB.data[wi];
+            uint b1 = uInputB.data[wi + step];
+            uint b2 = uInputB.data[wi + 2 * step];
+            uint b3 = uInputB.data[wi + 3 * step];
+            c = ((b0 >> sh) & 0xFFu) | (((b1 >> sh) & 0xFFu) << 8) |
+                (((b2 >> sh) & 0xFFu) << 16) | (((b3 >> sh) & 0xFFu) << 24);
+        }
+        dkB[(quad * 4 + sub) * DK_STRIDE + kg] = c;
     }
-    sB[(quad * 4 + sub) * QSTRIDE + kg] = c;
 }
 
 void tile_fma_dp4a(inout int acc[4][4], int lr, int lc) {
 #pragma unroll
-    for (int kg = 0; kg < TILE_K / 4; ++kg) {
-        int a0 = int(sA[(lr + 0) * QSTRIDE + kg]);
-        int a1 = int(sA[(lr + 1) * QSTRIDE + kg]);
-        int a2 = int(sA[(lr + 2) * QSTRIDE + kg]);
-        int a3 = int(sA[(lr + 3) * QSTRIDE + kg]);
-        int b0 = int(sB[(lc + 0) * QSTRIDE + kg]);
-        int b1 = int(sB[(lc + 1) * QSTRIDE + kg]);
-        int b2 = int(sB[(lc + 2) * QSTRIDE + kg]);
-        int b3 = int(sB[(lc + 3) * QSTRIDE + kg]);
+    for (int kg = 0; kg < DKQ; ++kg) {
+        int a0 = int(dkA[(lr + 0) * DK_STRIDE + kg]);
+        int a1 = int(dkA[(lr + 1) * DK_STRIDE + kg]);
+        int a2 = int(dkA[(lr + 2) * DK_STRIDE + kg]);
+        int a3 = int(dkA[(lr + 3) * DK_STRIDE + kg]);
+        int b0 = int(dkB[(lc + 0) * DK_STRIDE + kg]);
+        int b1 = int(dkB[(lc + 1) * DK_STRIDE + kg]);
+        int b2 = int(dkB[(lc + 2) * DK_STRIDE + kg]);
+        int b3 = int(dkB[(lc + 3) * DK_STRIDE + kg]);
         acc[0][0] += dotPacked4x8EXT(a0, b0);
         acc[0][1] += dotPacked4x8EXT(a0, b1);
         acc[0][2] += dotPacked4x8EXT(a0, b2);
@@ -2900,8 +2921,11 @@ void matmul16_dp4a_tiled() {
         for (int c = 0; c < 4; ++c)
             acc[r][c] = 0;
 
-    // K % 16 == 0 (host gate) means the walk never needs a partial tile.
-    for (int kk = 0; kk < uPC.K; kk += TILE_K) {
+    // 32-k stages halve the barrier count. The host gate is K % 16 == 0, so a
+    // K % 32 == 16 shape leaves the last stage half valid; staging writes zeros
+    // for k >= K and the integer sum is unaffected. DK_STEP is 16 unless the
+    // device profile picked the -DDP4A_K32 build.
+    for (int kk = 0; kk < uPC.K; kk += DK_STEP) {
         tile_load_a_q8(a_base, row0, kk);
         tile_load_b_q8(bb, col0, kk);
         barrier();
@@ -2931,6 +2955,180 @@ void matmul16_dp4a_tiled() {
     }
 }
 #endif  // DP4A
+
+#ifdef DP4A_TILED2
+// ---- W8A8 dp4a tile, 128 rows x 64 columns, double buffered --------------
+//
+// The 64-row tile's weight stream is re-read once per 64 output rows, and each
+// K step pays two barriers plus a staging round that exposes the global-load
+// latency. This form attacks both:
+//
+//   - 128 rows per block, 8 per thread, so one weight load feeds twice the
+//     rows. The per-block weight traffic is unchanged; the number of blocks
+//     (and therefore the total weight re-read count) halves in the M axis.
+//   - Two shared buffers. The next K tile's global loads are issued BEFORE the
+//     current tile's dot loop, its stores land after it, and one barrier per
+//     step replaces the two, so the load latency hides under 128 dot
+//     instructions instead of sitting in front of a barrier.
+//
+// 256 threads, 8 rows x 4 columns per thread = 8192 outputs, same 4x4 int32
+// accumulator idea at 32 accumulators. Layout and staging rules are the same
+// as the 64-row tile: A is [rows, K] int8 (4-k words), B is [K, N] int8 and is
+// transposed into column tetrads during staging, the pack waits until after
+// the dot loop so the four loads are in flight for the whole of it.
+//
+// The host only raises this route with m >= 128 and enough blocks to fill the
+// device (see tiled_w8a8_dp4a2_applies): at m = 128 the grid y halves, and a
+// narrow N would drop below one wave.
+#define T2_M 128
+#define T2_N 64
+#define T2_R 8
+#define T2_C 4
+#define T2_K 16
+#define T2_STRIDE 5                       // 4 k-tetrads + 1 pad (bank aliasing)
+#define T2_ABUF (T2_M * T2_STRIDE)        // 640 words per A buffer
+#define T2_BBUF (T2_N * T2_STRIDE)        // 320 words per B buffer
+
+shared uint sA2[2 * T2_ABUF];
+shared uint sB2[2 * T2_BBUF];
+
+// One global A word per (slot, thread): 128 rows x 4 tetrads = 512 words, two
+// per thread. K % 16 == 0 keeps every row start 4-aligned.
+uint tile2_a_word(int a_base, int row0, int kk, int slot) {
+    int l = tile_tid() + slot * 256;
+    int r = row0 + (l >> 2);
+    if (r >= uPC.M) return 0u;
+    return uInputA.data[(a_base + r * uPC.K + kk + (l & 3) * 4) >> 2];
+}
+
+void tile2_store_a(int buf, int slot, uint w) {
+    int l = tile_tid() + slot * 256;
+    sA2[buf * T2_ABUF + (l >> 2) * T2_STRIDE + (l & 3)] = w;
+}
+
+// The four weight rows of this thread's column tetrad. N % 4 == 0 keeps each K
+// row 4-aligned, so one 32-bit word holds the whole column quad at every k.
+void tile2_b_raws(int bb, int col0, int kk, out uvec4 raws) {
+    int l = tile_tid();
+    int t = l >> 2;
+    int sub = l & 3;
+    int kg = t >> 4;
+    int quad = t & 15;
+    int col = col0 + quad * 4 + sub;
+    raws = uvec4(0u);
+    if (col < uPC.N) {
+        int k = kk + kg * 4;
+        int wi = ((bb * uPC.K + k) * uPC.N + (col & ~3)) >> 2;
+        int step = uPC.N >> 2;
+        raws = uvec4(uInputB.data[wi], uInputB.data[wi + step],
+                     uInputB.data[wi + 2 * step], uInputB.data[wi + 3 * step]);
+    }
+}
+
+uint tile2_b_pack(uvec4 raws) {
+    uint sh = uint((tile_tid() & 3) * 8);
+    return ((raws.x >> sh) & 0xFFu) | (((raws.y >> sh) & 0xFFu) << 8) |
+           (((raws.z >> sh) & 0xFFu) << 16) |
+           (((raws.w >> sh) & 0xFFu) << 24);
+}
+
+void tile2_store_b(int buf, uint w) {
+    int l = tile_tid();
+    int t = l >> 2;
+    int kg = t >> 4;
+    int quad = t & 15;
+    sB2[buf * T2_BBUF + (quad * 4 + (l & 3)) * T2_STRIDE + kg] = w;
+}
+
+void tile2_fma(inout int acc[8][4], int lr, int lc, int buf) {
+    int aofs = buf * T2_ABUF + lr * T2_STRIDE;
+    int bofs = buf * T2_BBUF + lc * T2_STRIDE;
+#pragma unroll
+    for (int kg = 0; kg < T2_K / 4; ++kg) {
+        int b0 = int(sB2[bofs + 0 * T2_STRIDE + kg]);
+        int b1 = int(sB2[bofs + 1 * T2_STRIDE + kg]);
+        int b2 = int(sB2[bofs + 2 * T2_STRIDE + kg]);
+        int b3 = int(sB2[bofs + 3 * T2_STRIDE + kg]);
+#pragma unroll
+        for (int r = 0; r < T2_R; ++r) {
+            int a = int(sA2[aofs + r * T2_STRIDE + kg]);
+            acc[r][0] += dotPacked4x8EXT(a, b0);
+            acc[r][1] += dotPacked4x8EXT(a, b1);
+            acc[r][2] += dotPacked4x8EXT(a, b2);
+            acc[r][3] += dotPacked4x8EXT(a, b3);
+        }
+    }
+}
+
+void matmul16_dp4a_tiled2() {
+    int b = int(gl_WorkGroupID.z);
+    int row0 = int(gl_WorkGroupID.y) * T2_M;
+    int col0 = int(gl_WorkGroupID.x) * T2_N;
+    if (row0 >= uPC.M || col0 >= uPC.N) return;
+    int bb = bmap(b);
+    int lr = int(gl_LocalInvocationID.y) * T2_R;
+    int lc = int(gl_LocalInvocationID.x) * T2_C;
+    int a_base = b * uPC.M * uPC.K;
+
+    int acc[8][4];
+    for (int r = 0; r < T2_R; ++r)
+        for (int c = 0; c < T2_C; ++c)
+            acc[r][c] = 0;
+
+    // Prologue: the first tile has nothing to overlap with.
+    {
+        uvec4 rb;
+        tile2_b_raws(bb, col0, 0, rb);
+        tile2_store_a(0, 0, tile2_a_word(a_base, row0, 0, 0));
+        tile2_store_a(0, 1, tile2_a_word(a_base, row0, 0, 1));
+        tile2_store_b(0, tile2_b_pack(rb));
+    }
+    barrier();
+
+    int nk = uPC.K / T2_K;
+    for (int ki = 0; ki < nk; ++ki) {
+        int cur = ki & 1;
+        int nxt = cur ^ 1;
+        int kk2 = (ki + 1) * T2_K;
+        bool more = kk2 < uPC.K;
+        uint a0 = 0u, a1 = 0u;
+        uvec4 rb = uvec4(0u);
+        if (more) {
+            // Issue the next tile's global reads first; their latency rides
+            // under tile2_fma. The stores come after it, and the single
+            // barrier at the tail publishes them for the next iteration.
+            a0 = tile2_a_word(a_base, row0, kk2, 0);
+            a1 = tile2_a_word(a_base, row0, kk2, 1);
+            tile2_b_raws(bb, col0, kk2, rb);
+        }
+        tile2_fma(acc, lr, lc, cur);
+        if (more) {
+            tile2_store_a(nxt, 0, a0);
+            tile2_store_a(nxt, 1, a1);
+            tile2_store_b(nxt, tile2_b_pack(rb));
+        }
+        barrier();
+    }
+
+    float amul = uPC.epi_scale;
+    for (int r = 0; r < T2_R; ++r) {
+        int grow = row0 + lr + r;
+        if (grow >= uPC.M) break;
+        int base = (b * uPC.M + grow) * uPC.N + col0 + lc;
+        int c = col0 + lc;
+        if (c + 1 < uPC.N) {
+            vec2 v0 = vec2(float(acc[r][0]) * amul * scale1(c),
+                           float(acc[r][1]) * amul * scale1(c + 1));
+            uOutput.data[base >> 1] = ENC2(v0);
+        }
+        if (c + 3 < uPC.N) {
+            vec2 v1 = vec2(float(acc[r][2]) * amul * scale1(c + 2),
+                           float(acc[r][3]) * amul * scale1(c + 3));
+            uOutput.data[(base + 2) >> 1] = ENC2(v1);
+        }
+    }
+}
+#endif  // DP4A_TILED2
 
 void matmul16_tiled() {
     // Workgroup (not invocation) ids: each block owns one 64x64 tile, so the
@@ -3870,6 +4068,16 @@ void main() {
         matmul16_w8_ksplit_wide();
     }
 }
+#elif defined(DP4A_TILED2)
+#if !defined(FP16) || !defined(DP4A)
+#error "the DP4A tiled2 module needs -DFP16 -DDP4A"
+#endif
+// The 128x64 double-buffered form of the prefill tile: same int8-A contract,
+// half the weight re-reads in the M axis, and the next K tile's loads hide
+// under the current dot loop. Its own archive key for the same module-level
+// DotProduct capability reason, and its launch geometry (n/64, m/128, batch)
+// differs from the 64-row tile, so the host keeps the two apart.
+void main() { matmul16_dp4a_tiled2(); }
 #elif defined(DP4A_TILED)
 #if !defined(FP16) || !defined(DP4A)
 #error "the DP4A tiled module needs -DFP16 -DDP4A"
