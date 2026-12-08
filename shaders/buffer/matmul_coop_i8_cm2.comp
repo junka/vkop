@@ -139,19 +139,63 @@ layout(local_size_x = 256) in;
 #endif
 
 layout(set = 0, binding = 0) buffer Out { uint data[]; } uOutput;
+// A: int8 (default) or fp16 (-DF16W), [batch, M, K] row-major.
+//
+// For the int8 build A is the graph's QuantizeLinear output -- the SAME int8
+// activation tensor the dp4a routes read -- and the per-tensor scale that
+// produced it arrives as uPC.epi_scale, also as for dp4a. Quantizing A inside
+// the kernel (the way matmul_coop_i8.comp does) would need a separate amax pass
+// over K, which is exactly the shared-memory work this kernel exists to avoid.
 layout(set = 0, binding = 1) readonly buffer InA { ET data[]; } uInputA;
 layout(set = 0, binding = 2) readonly buffer InB { ET data[]; } uInputB;
-layout(set = 0, binding = 3) readonly buffer Scale { float data[]; } uScale;
+// The accumulator staging buffer the other coop/int8 kernels declare at 3. This
+// kernel packs half2 straight into binding 0 and never writes it; declared so
+// the descriptor layout (7 bindings) and the push-constant contract match every
+// other route's.
+layout(set = 0, binding = 3) buffer Scratch { uint data[]; } uScratch;
+// The weight's per-output-column dequant scale: the same binding 4 every int8
+// weight route reads.
+layout(set = 0, binding = 4) readonly buffer Scale { float data[]; } uScale;
 
+// The engine's push block, declared with the OFFSETS that matter and no more.
+// GpuMatMulParam is 128 bytes and the device floor for a push range is 128, so
+// this must not grow: fields the kernel does not read are spelled as explicit
+// padding ints rather than omitted, because a gap in the middle would shift
+// every field after it. Only M, N, K, batch, transB, epi_scale (the int8
+// per-tensor activation scale), and the b_shared flag at the tail are read.
 layout(push_constant) uniform PC {
-    int M;
-    int N;
-    int K;
-    int transB;  // 1 = B is [batch, N, K]
-    float a_scale;
-    int pad0;
-    int pad1;
-    int pad2;
+    int M;        // 0
+    int N;        // 4
+    int K;        // 8
+    int batch;    // 12
+    int fp32;     // 16  unused
+    int transB;   // 20  1 = B is [batch, N, K]
+    int tile;     // 24  unused
+    int weight_int8; // 28  unused
+    int w8_quad;  // 32
+    int ksplit;   // 36
+    int ksplit_q; // 40
+    int w4;       // 44
+    int nf4;      // 48
+    int group;    // 52
+    int fp8;      // 56
+    int fp8_e5m2; // 60
+    int nvfp4;    // 64
+    int uint4;    // 68
+    int wide;     // 72
+    int rep;      // 76
+    int rep_stride; // 80
+    int a_dim;    // 84
+    int b_dim;    // 88
+    float epi_scale; // 92  the int8 activation's per-tensor scale
+    int epi_bias; // 96
+    int K_act;    // 100
+    int mind_k;   // 104
+    int epi_bias_batch; // 108
+    int attn_softmax;   // 112
+    int b_shared; // 116  1 = B's slice index folds to 0
+    int ks_part;  // 120
+    int bf16;     // 124
 } uPC;
 
 // The workgroup-scope accumulator is staged here before the scaled pack.
@@ -224,8 +268,16 @@ void main() {
     // a slice OFFSET on the layout, not part of the base address. The computed
     // tensor index is multiplied by sizeof(T) and added to &buf[elementOffset],
     // so the two must not both carry the position.
+    //
+    // bmap(): a [K, N] weight shared by every output slice arrives with
+    // b_shared set and uPC.rep <= 1, so the slice index folds to 0. Without the
+    // b_shared fold a batched dispatch would read b * K * N bytes past the end
+    // of a weight that only has one slice. (The grouped rep > 1 case is not
+    // reachable for this route: the gate requires an int8 A from a
+    // QuantizeLinear, and the converter does not fold repeat_kv into those.)
+    int bmap_b = uPC.b_shared != 0 ? 0 : b;
     int a_off = b * M * K;
-    int b_off = b * ((uPC.transB != 0) ? N * K : K * N);
+    int b_off = bmap_b * ((uPC.transB != 0) ? N * K : K * N);
 
     for (int k0 = 0; k0 < K; k0 += CK) {
         coopMatLoadTensorNV(
@@ -281,8 +333,12 @@ void main() {
                 float v0 = float(shC[idx]) * uScale.data[wg];
                 float v1 = float(shC[idx + 1]) * uScale.data[wg + 1];
 #else
-                float v0 = float(shC[idx]) * uPC.a_scale * uScale.data[wg];
-                float v1 = float(shC[idx + 1]) * uPC.a_scale *
+                // uPC.epi_scale is the int8 activation's per-tensor scale: the
+                // graph's QuantizeLinear wrote A as round(x / epi_scale), so
+                // the dequantized product is acc * epi_scale * weight_scale --
+                // the same epilogue tiled_w8a8_dp4a applies.
+                float v0 = float(shC[idx]) * uPC.epi_scale * uScale.data[wg];
+                float v1 = float(shC[idx + 1]) * uPC.epi_scale *
                            uScale.data[wg + 1];
 #endif
                 uOutput.data[c_off + ((hg * N + wg) >> 1)] =

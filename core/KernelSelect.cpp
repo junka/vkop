@@ -1233,6 +1233,51 @@ bool tiled_w8a8_dp4a2_applies(const Ctx &c) {
            c.av->w8a8_dp4a_tiled2;
 }
 
+// The cm2 int8 prefill route: int8 x int8 with the tensor-addressing load and a
+// workgroup-scope accumulator.
+//
+// It shares tiled_w8a8_dp4a's operand contract exactly -- int8 A from the
+// graph's QuantizeLinear with a per-tensor a_scale, int8 B, per-column weight
+// scale applied once in the epilogue, packed half2 out -- which is what makes
+// those two the pair to A/B. It does NOT compete with coopmat_i8: that route
+// takes an fp16 A and quantizes it per row inside the kernel, so the two cannot
+// claim the same node (this one needs f.a_int8, that one needs a float A).
+//
+// Gates, in the order they can fail:
+//   cm2_enabled     opt-in (VKOP_CM2) until a DeviceProfile row carries the
+//                   shape gate; see MatmulKnobs::cm2_enabled
+//   coopmat2        BOTH device features enabled (tensor addressing AND
+//                   workgroup scope) -- the module cannot even be created
+//                   without them
+//   coopmat2_i8     the module built and the driver accepted it
+//   a_int8 + weight int8, no transB, fp16 output     the operand contract
+//   n % 2 == 0      the epilogue packs half2 straight into the output and has
+//                   no fp32 scratch + pack pass to absorb a straddling row.
+//                   THIS is stricter than dp4a's n % 4, and it is a real
+//                   correctness boundary, not a tuning choice.
+//   k % 32 == 0     the K walk steps by CK (32 for int8); a partial tail tile
+//                   would need the layout's clamp to zero-fill, which it does,
+//                   but the host gate keeps the fast path exact
+//   k <= kDp4aMaxK  the int32 accumulator stays exact: K * 127 * 127 < 2^31
+//   batch*m > 8     the split-K GEMV owns the decode-shaped rounds; cm2's 64x64
+//                   tile stages the whole weight per block and loses badly there
+bool coopmat_i8_cm2_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    return c.kn->cm2_enabled &&
+           c.dev->coopmat2 &&
+           c.av->coopmat2_i8 &&
+           c.fused &&                    // fp16 out, even N (see below)
+           !f.transB &&
+           f.weight == WeightKind::kInt8 &&
+           f.a_int8 &&
+           s.k <= kDp4aMaxK &&
+           (s.n % 2) == 0 &&             // half2 packing, hard requirement
+           (s.k % 32) == 0 &&
+           (s.batch * s.m > 8) &&
+           (s.k >= 256);
+}
+
 void q_dp4a(Ctx &c) {
     // Same block-count reasoning as the byte WIDE kernel: four columns per
     // lane's dot word, so a block covers 4*q of them and the profile floor is
@@ -1389,6 +1434,14 @@ const MatmulRule kMatmulRules[] = {
     //     weight, m>8 prefill); measured 1.8-2.1x faster than coopmat_i8 on
     //     Thor across m=64..1024. Auto: device int8 coopvec combo + shape gate.
     {MatmulRoute::kCoopvecW8A8, "coopvec_w8a8", coopvec_w8a8_applies, nullptr},
+    // 4d-cm2. The cm2 prefill route. Same operand contract and same shape band
+    //     as 4e, so the two are direct competitors; it sits FIRST only because
+    //     both are opt-in (VKOP_CM2 vs VKOP_DP4A) and a run that sets both is
+    //     explicitly asking to compare them. It must stay ABOVE the tile rows
+    //     for the same reason 4e does: c.tiled is true for exactly these
+    //     shapes, so kTiled would claim them before the flag could fire.
+    {MatmulRoute::kCoopmatI8Cm2, "coopmat_i8_cm2", coopmat_i8_cm2_applies,
+     nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
     //     is true for exactly these shapes (m > 8, byte weight), so the fp32
@@ -1846,6 +1899,13 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.shader_float8 = sc.shader_float8.enabled;
     t.shader_float8_coopmat = sc.shader_float8_coopmat.enabled;
     t.integer_dot_product_packed = dev.supports_dot_product_packed_signed();
+    // VK_NV_cooperative_matrix2: both enabled halves, ANDed. See
+    // DeviceTraits::coopmat2 for why the other five feature bits are not
+    // consulted -- they are never enabled on the device, so a gate that read
+    // them would admit a route the feature chain turned off.
+    t.coopmat2 = dev.is_support_cm2_tensor_addressing() &&
+                 dev.is_support_cm2_workgroup_scope();
+    t.coopmat2_max_workgroup = dev.cm2_workgroup_scope_max_workgroup_size();
 #ifdef VK_NV_cooperative_vector
     t.cooperative_vector = dev.is_support_cooperative_vector();
     // The fp16 weight-GEMV combo (Thor combo 0): F16 in/matrix/bias/result.
@@ -1905,6 +1965,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "tiled_w8a8_dp4a2";
     case MatmulRoute::kTiledW8A8Dp4aK32:
         return "tiled_w8a8_dp4a_k32";
+    case MatmulRoute::kCoopmatI8Cm2:
+        return "coopmat_i8_cm2";
     case MatmulRoute::kTiled:
         return "tiled";
     case MatmulRoute::kTiledKs:
@@ -1993,6 +2055,11 @@ MatmulKnobs matmul_knobs_from_env() {
     // and the m>=32 gate already excludes the m=1 regime where the split-K WIDE
     // GEMV wins. So the default is ON; VKOP_NO_COOPVEC is the kill switch.
     k.coopvec_disabled = flag("VKOP_NO_COOPVEC");
+    // The cm2 int8 route is opt-in while its shape gate is being pinned; see
+    // MatmulKnobs::cm2_enabled. VKOP_NO_CM2 is a different switch: it keeps the
+    // features off the device (VulkanDevice), so with it set the module cannot
+    // build and this flag has nothing to select.
+    k.cm2_enabled = flag("VKOP_CM2");
     if (const char *e = std::getenv("VKOP_COOP_SPLITK_FORCE")) {
         const int v = std::atoi(e);
         if (v >= 0) {

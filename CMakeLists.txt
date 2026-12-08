@@ -1043,6 +1043,49 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
                         --target-env=vulkan1.3 -O)
 endif()
 
+# VK_NV_cooperative_matrix2 MatMul (shaders/buffer/matmul_coop_i8_cm2.comp).
+# Probed rather than assumed, for the same reason the bf16 block above is: a
+# glslc that cannot emit GL_NV_cooperative_matrix2 fails the compile, and the
+# module simply is not in the archive. The route's gate already requires the
+# device to have both cm2 features and the op latches a missing key, so an
+# archive without this costs the route, not the build.
+#
+# NOT vkop_shader_variant: that macro hardcodes --target-spv=spv1.3, and glslang
+# rejects GL_NV_cooperative_matrix2 at that target ("not supported for current
+# targeted SPIR-V version"). Same reason the coopvec modules use their own
+# add_custom_command with --target-env=vulkan1.3, which is also why this file is
+# excluded from the generic SHADER_FILES loop above.
+set(SPIRV_FILE_CM2 ${SPIRV_DIR}/buffer_matmul_coop_i8_cm2.spv)
+file(REMOVE ${SPIRV_FILE_CM2})
+execute_process(
+    COMMAND ${GLSLC_EXECUTABLE} -c
+            ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
+            -fshader-stage=compute --target-env=vulkan1.3 -o ${SPIRV_FILE_CM2}
+    RESULT_VARIABLE _cm2_result OUTPUT_QUIET ERROR_QUIET)
+if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
+    # WG_M=64 WG_N=64 is the measured winner at 4096^3 and the shipped
+    # default. The grid is (n/64, m/64, batch), so this tile is also what
+    # core::kCoopmatI8Cm2TileM/N must equal -- the two disagreeing would skip
+    # tiles silently.
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_CM2}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
+                -fshader-stage=compute --target-env=vulkan1.3
+                -o ${SPIRV_FILE_CM2}
+        DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 int8) to SPIR-V")
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_CM2})
+    # Latched for the archive block much further down, which runs after
+    # ARCHIVE_ARGS is initialised and cannot re-run this probe.
+    set(VKOP_GLSLC_HAS_CM2 TRUE)
+else()
+    set(VKOP_GLSLC_HAS_CM2 FALSE)
+    message(STATUS "glslc cannot emit GL_NV_cooperative_matrix2 (too old): "
+                   "the cm2 int8 MatMul module is NOT built. VKOP_CM2 then has "
+                   "no module to select and prefill keeps the dp4a tile.")
+endif()
+
 # The tiled Attention's wide head-dim envelope (-DATTN_HD_MAX=256). Qwen3.5-27B
 # has head_dim 256, and both the register output tile (o[][]) and the V stage
 # (sV) are sized at compile time, so a wider head needs its own module rather
@@ -1774,6 +1817,13 @@ list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_KS_SPLIT} ${SPIRV_FILE_KS_FOLD})
 list(APPEND ARCHIVE_ARGS
      --spv buffer_matmul_down_act_fp16:${SPIRV_FILE_DOWN_ACT})
 list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DOWN_ACT})
+# And the cm2 int8 MatMul, when the build's glslc could emit it (see the
+# capability probe above -- SPIRV_FILE_CM2 is unset / stale otherwise).
+if(EXISTS ${SPIRV_FILE_CM2} AND VKOP_GLSLC_HAS_CM2)
+    list(APPEND ARCHIVE_ARGS
+         --spv buffer_matmul_coop_i8_cm2:${SPIRV_FILE_CM2})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2})
+endif()
 # And for every vkop_shader_variant build: the macro paired each key with its
 # .spv, so no per-key line is needed here.
 list(LENGTH VARIANT_SPV_KEYS VARIANT_COUNT)

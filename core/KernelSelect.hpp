@@ -117,6 +117,21 @@ struct DeviceTraits {
     // and only the packed form accelerated (8BitSignedAccelerated is false),
     // so the i8vec4 spelling must never be assumed from this flag alone.
     bool integer_dot_product_packed = false;
+    // VK_NV_cooperative_matrix2, BOTH halves the cm2 MatMul kernel needs and
+    // both ENABLED on the logical device (not merely advertised):
+    // cooperativeMatrixTensorAddressing (coopMatLoadTensorNV from a tensor
+    // layout) and cooperativeMatrixWorkgroupScope (gl_ScopeWorkgroup
+    // cooperative matrices). ANDed rather than tracked separately because a
+    // kernel that declares either one cannot run without it, and no engine
+    // kernel uses a subset. The other five cm2 features are deliberately not
+    // consulted: blockLoads/flexibleDimensions/reductions/conversions/
+    // perElementOperations are not enabled by VulkanDevice, so keying on them
+    // would admit routes the device chain never turned on.
+    bool coopmat2 = false;
+    // cooperativeMatrixWorkgroupScopeMaxWorkgroupSize. A workgroup-scope tile
+    // needs local_size_x <= this; 0 when cm2 is absent. The cm2 kernel's tile
+    // is 256 threads, so a device reporting less cannot run it at all.
+    uint32_t coopmat2_max_workgroup = 0;
 };
 
 // Device matcher: a data description of the traits a profile row claims.
@@ -405,6 +420,14 @@ enum class MatmulRoute {
     // Same 64x64 tile as kTiledW8A8Dp4a with a 32-k stage (-DDP4A_K32); only
     // offered when DeviceProfile::dp4a_ktile32 says this device wants it.
     kTiledW8A8Dp4aK32,
+    // The cm2 form of the same prefill band: int8 x int8 with the tensor-
+    // addressing load and a workgroup-scope accumulator (see
+    // shaders/buffer/matmul_coop_i8_cm2.comp). It shares tiled_w8a8_dp4a's
+    // operand contract -- int8 A from the graph's QuantizeLinear plus a
+    // per-tensor a_scale, int8 B, per-column weight scale, packed half2 out --
+    // so those two are the pair that A/B against each other; it is NOT a
+    // competitor to kCoopmatI8, which takes an fp16 A and quantizes it itself.
+    kCoopmatI8Cm2,
     kTiled,
     kTiledKs,
     kCoopmat,
@@ -490,6 +513,13 @@ constexpr int kCoopvecMBlk = VKOP_COOPVEC_MBLK;
 constexpr int kCoopvecMBlkMid = VKOP_COOPVEC_MBLK_MID;
 constexpr int kCoopvecMBlkWide = VKOP_COOPVEC_MBLK_WIDE;
 constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
+
+// The cm2 int8 tile, matching shaders/buffer/matmul_coop_i8_cm2.comp's WG_M /
+// WG_N defaults. The dispatch grid is (n/WG_N, m/WG_M, batch), so the host and
+// the module must agree or tiles are silently skipped -- the same contract
+// every tile route in this file has.
+constexpr int kCoopmatI8Cm2TileM = 64;
+constexpr int kCoopmatI8Cm2TileN = 64;
 // Workgroup width (local_size_x) of the VMM module. The kernel must return
 // BEFORE coopVecMatMulNV for a lane whose activation row is >= M, and that op
 // is collective across the workgroup -- a partial workgroup (M not a multiple
@@ -659,6 +689,12 @@ struct MatmulAvailability {
     // the dispatch then fails to run. The device capability half is
     // DeviceTraits::coopvec_int8 (the S8/S8 row of the property table).
     bool coopvec_w8a8 = false;
+    // The cm2 int8 MatMul module (buffer/matmul_coop_i8_cm2) built and accepted
+    // by the driver. This one needs a device that enabled BOTH cm2 features
+    // (DeviceTraits::coopmat2): OpCapability CooperativeMatrixTensorAddressingNV
+    // is module-wide, so a device without it rejects the whole module at
+    // pipeline creation.
+    bool coopmat2_i8 = false;
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see
@@ -717,6 +753,13 @@ struct MatmulKnobs {
     // gives the selector a testable seam and lets bench_route A/B the route on
     // one device without rebuilding it.
     bool coopvec_disabled = false;
+    // VKOP_CM2: opt INTO the cm2 int8 route. Default OFF, like VKOP_DP4A and
+    // for the same reason: the route is new and its win is still being
+    // measured, so it must not silently take shapes on a device whose numbers
+    // are not pinned yet. VKOP_NO_CM2 (read by VulkanDevice) is the coarser
+    // switch that keeps the features off the device entirely; this one only
+    // tells the selector whether to prefer the route when the module did build.
+    bool cm2_enabled = false;
     // VKOP_COOP_SPLITK=1: opt-in coopmat + split-K hybrid kernel. When set,
     // the selector may route fp16 coopmat shapes through kCoopmatSplitK,
     // which dispatches multiple K slices of the coopmat main pass + one

@@ -209,11 +209,28 @@ void readback(VkPhysicalDevice pd, VkDevice dev, VkQueue q, uint32_t qfam,
     vkFreeMemory(dev, stage.mem, nullptr);
 }
 
+// The engine's GpuMatMulParam, mirrored field for field so the probe pushes
+// exactly what MatMul.hpp pushes. The shader under test declares the same
+// offsets; if this struct and the shader's uPC drift apart, the kernel reads a
+// neighbouring field and the result is quietly wrong, so the offsets that
+// matter are pinned here rather than trusted.
+//
+// Only these are written by the probe: M, N, K, batch, transB, epi_scale (the
+// int8 activation's per-tensor scale) and b_shared.
 struct PC {
-    int M, N, K, transB;
-    float a_scale;
-    int pad0, pad1, pad2;
+    int M, N, K, batch;
+    int fp32, transB, tile, weight_int8;
+    int w8_quad, ksplit, ksplit_q, w4;
+    int nf4, group, fp8, fp8_e5m2;
+    int nvfp4, uint4, wide, rep;
+    int rep_stride, a_dim, b_dim;
+    float epi_scale;
+    int epi_bias, K_act, mind_k, epi_bias_batch;
+    int attn_softmax, b_shared, ks_part, bf16;
 };
+static_assert(sizeof(PC) == 128, "GpuMatMulParam is 128 bytes");
+static_assert(offsetof(PC, epi_scale) == 92, "epi_scale offset");
+static_assert(offsetof(PC, b_shared) == 116, "b_shared offset");
 
 uint16_t f32_to_f16(float f) {
     // Round-to-nearest-even via the standard bit trick; adequate for a
@@ -676,8 +693,8 @@ int main(int argc, char **argv) {
     }
 
     // ---- pipeline ----
-    VkDescriptorSetLayoutBinding binds[4]{};
-    for (int i = 0; i < 4; i++) {
+    VkDescriptorSetLayoutBinding binds[5]{};
+    for (int i = 0; i < 5; i++) {
         binds[i].binding = static_cast<uint32_t>(i);
         binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binds[i].descriptorCount = 1;
@@ -685,7 +702,7 @@ int main(int argc, char **argv) {
     }
     VkDescriptorSetLayoutCreateInfo dsl{};
     dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dsl.bindingCount = 4;
+    dsl.bindingCount = 5;
     dsl.pBindings = binds;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     vkCreateDescriptorSetLayout(dev, &dsl, nullptr, &set_layout);
@@ -729,7 +746,7 @@ int main(int argc, char **argv) {
 
     VkDescriptorPoolSize dps{};
     dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    dps.descriptorCount = 4 * static_cast<uint32_t>(kMaxCopies);
+    dps.descriptorCount = 5 * static_cast<uint32_t>(kMaxCopies);
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = static_cast<uint32_t>(kMaxCopies);
@@ -748,12 +765,16 @@ int main(int argc, char **argv) {
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &set_layout;
         vkAllocateDescriptorSets(dev, &dsai, &dss[ci]);
-        VkDescriptorBufferInfo infos[4] = {{O.buf, 0, VK_WHOLE_SIZE},
+        // Bindings 0..4 match the shader: Out, InA, InB, Scratch, Scale. The
+        // scratch slot (3) is declared but never written by this kernel, so the
+        // output buffer is bound there purely to satisfy the layout.
+        VkDescriptorBufferInfo infos[5] = {{O.buf, 0, VK_WHOLE_SIZE},
                                            {A.buf, 0, VK_WHOLE_SIZE},
                                            {Bs[ci].buf, 0, VK_WHOLE_SIZE},
+                                           {O.buf, 0, VK_WHOLE_SIZE},
                                            {S.buf, 0, VK_WHOLE_SIZE}};
-        VkWriteDescriptorSet writes[4]{};
-        for (int i = 0; i < 4; i++) {
+        VkWriteDescriptorSet writes[5]{};
+        for (int i = 0; i < 5; i++) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = dss[ci];
             writes[i].dstBinding = static_cast<uint32_t>(i);
@@ -761,7 +782,7 @@ int main(int argc, char **argv) {
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &infos[i];
         }
-        vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
     }
 
     // ---- record: one chain of `iters` dispatches between two timestamps ----
@@ -788,8 +809,13 @@ int main(int argc, char **argv) {
     pc.M = M;
     pc.N = N;
     pc.K = K;
+    pc.batch = batch;
     pc.transB = transb ? 1 : 0;
-    pc.a_scale = a_scale;
+    // The int8 activation's per-tensor scale, at the engine's epi_scale offset.
+    // (The fp16 build ignores it: its weights already carry the real value.)
+    pc.epi_scale = a_scale;
+    pc.rep = 1;
+    pc.b_shared = 0;
     // --tile also accepts WGMxWGN (two numbers) for a workgroup-scope kernel:
     // the grid is then N/WGN x M/WGM with one workgroup tile.
     const bool wg_scope = SGM == 0;

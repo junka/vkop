@@ -3,6 +3,7 @@
 #include "vulkan/DescriptorBufferPool.hpp"
 #include "vulkan/VulkanDebug.hpp"
 #include "vulkan/VulkanLib.hpp"
+#include "vulkan/vulkan_cm2_compat.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -128,6 +129,17 @@ bool buffer_device_address_disabled() {
 bool descriptor_buffer_disabled() {
     static const bool disabled =
         std::getenv("VKOP_NO_DESCRIPTOR_BUFFER") != nullptr;
+    return disabled;
+}
+
+// VKOP_NO_CM2: keep the VK_NV_cooperative_matrix2 features out of
+// vkCreateDevice. OpCapability CooperativeMatrixTensorAddressingNV is
+// module-wide, so a cm2 pipeline can only be created on a device that enabled
+// the feature -- this switch is what lets a cm2 module be A/B'd against the
+// same driver without it, and what a user sets if a cm2 route ever misbehaves.
+// Read once.
+bool cm2_disabled() {
+    static const bool disabled = std::getenv("VKOP_NO_CM2") != nullptr;
     return disabled;
 }
 
@@ -417,6 +429,14 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT;
     chain(head, host_copy_properties);
 #endif
+    // VK_NV_cooperative_matrix2. A PROPERTIES struct, so it belongs in this
+    // chain -- not in the feature chain that vkGetPhysicalDeviceFeatures2 walks
+    // (a properties struct put there stays zeroed and reads as "0 max
+    // workgroup", which is indistinguishable from "extension absent").
+    VkPhysicalDeviceCooperativeMatrix2PropertiesNV cm2_properties = {};
+    cm2_properties.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_PROPERTIES_NV;
+    chain(head, cm2_properties);
 #ifdef VK_EXT_subgroup_size_control
     // Queried so the pipeline can request a fixed requiredSubgroupSize; the
     // Intel ANV driver is free to pick any subgroupSize in [min,max] when it
@@ -551,6 +571,16 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
              m_coopvec_supported_stages_, m_coopvec_max_components_);
     queryCooperativeVectorProperties();
 #endif
+    // Zero when the extension is absent (the loader leaves an unknown struct
+    // untouched), which is exactly the "no workgroup-scope tile is legal"
+    // value, so no separate presence test is needed here.
+    m_cm2_workgroup_scope_max_wg_ =
+        cm2_properties.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize;
+    m_cm2_workgroup_scope_reserved_smem_ =
+        cm2_properties.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+    LOG_INFO("cm2 workgroup-scope max workgroup %u, reserved shared %u B",
+             m_cm2_workgroup_scope_max_wg_,
+             m_cm2_workgroup_scope_reserved_smem_);
 #ifdef VK_NV_cuda_kernel_launch
     LOG_INFO("CUDA kernel launch compute capability %u.%u",
              cuda_properties.computeCapabilityMajor,
@@ -1420,6 +1450,42 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
             });
     }
 #endif
+    // VK_NV_cooperative_matrix2 (tensor addressing + workgroup-scope matrices).
+    // Enables EXACTLY the two bits the cm2 MatMul kernel uses; the other five
+    // stay off on purpose (see ShaderCapabilities::cm2_tensor_addressing for
+    // why every enabled bit is a requirement, and the shader's "WHICH cm2
+    // FEATURES THIS USES" header for the kernel-side contract).
+    //
+    // The two bits are picked independently so a driver reporting only one
+    // still gets that one -- but the module needs both, so the selector's
+    // DeviceTraits::coopmat2 ANDs them. Note the extension has no promotion
+    // path: it is NV-only and never becomes core, so this is gated on the
+    // extension alone, with no api_version branch.
+    if (has(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME)) {
+        sc.cm2_tensor_addressing.available = true;
+        sc.cm2_workgroup_scope.available = true;
+        fc.add<VkPhysicalDeviceCooperativeMatrix2FeaturesNV>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV,
+            VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
+                const bool off = cm2_disabled();
+                recordCap(shader_caps_.cm2_tensor_addressing,
+                          off ? VK_FALSE : q.cooperativeMatrixTensorAddressing);
+                // A workgroup-scope matrix needs the property ceiling too: the
+                // feature bit says the scope exists, the property says how big
+                // a workgroup may use it. Reporting 0 means no tile fits, so
+                // the bit is useless and must not reach the device.
+                const bool wg_ok = !off && q.cooperativeMatrixWorkgroupScope &&
+                                   m_cm2_workgroup_scope_max_wg_ != 0;
+                recordCap(shader_caps_.cm2_workgroup_scope,
+                          wg_ok ? VK_TRUE : VK_FALSE);
+                e.cooperativeMatrixTensorAddressing =
+                    off ? VK_FALSE : q.cooperativeMatrixTensorAddressing;
+                e.cooperativeMatrixWorkgroupScope = wg_ok ? VK_TRUE : VK_FALSE;
+                return any(e.cooperativeMatrixTensorAddressing,
+                           e.cooperativeMatrixWorkgroupScope);
+            });
+    }
 #ifdef VK_NV_cooperative_vector
     // The vector MMA (coopVecMatMul). Never promoted to core, so no api_version
     // branch; gated on the header and the extension. OpCapability
@@ -1581,6 +1647,12 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("integer_dot_product", c.integer_dot_product);
     pr("cooperative_vector", c.cooperative_vector);
     pr("cooperative_vector_training", c.cooperative_vector_training);
+    pr("cm2_tensor_addressing", c.cm2_tensor_addressing);
+    pr("cm2_workgroup_scope", c.cm2_workgroup_scope);
+    std::fprintf(stderr,
+                 "[devcaps] %-30s max_wg=%u reserved_shared=%u B\n",
+                 "cm2_facts", m_cm2_workgroup_scope_max_wg_,
+                 m_cm2_workgroup_scope_reserved_smem_);
 #ifdef VK_NV_cooperative_vector
     std::fprintf(stderr,
                  "[devcaps] %-30s stages=0x%x components=%u combos=%zu "

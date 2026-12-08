@@ -133,6 +133,25 @@ struct ShaderCapabilities {
     // is a distinct capability and nothing uses it yet.
     DeviceCap cooperative_vector;
     DeviceCap cooperative_vector_training;
+    // VK_NV_cooperative_matrix2 (GLSL GL_NV_cooperative_matrix2), the tensor
+    // addressing / workgroup-scope extension of the KHR matrix MMA. Two bits,
+    // not one, because the engine enables exactly these two out of the seven
+    // the extension reports and a route must be able to tell which it may rely
+    // on:
+    //   cm2_tensor_addressing -- coopMatLoadTensorNV loads a fragment straight
+    //     out of a tensor layout (global memory), with no shared staging.
+    //   cm2_workgroup_scope   -- gl_ScopeWorkgroup cooperative matrices, i.e.
+    //     one matrix covering the whole workgroup instead of one per subgroup.
+    //     This is the half that actually pays for this GEMM; a subgroup-scope
+    //     cm2 kernel is correct but slower than the dp4a tile.
+    // The remaining five (blockLoads, flexibleDimensions, reductions,
+    // conversions, perElementOperations) are NOT enabled here: the kernel uses
+    // none of them, and every bit put in the device chain is a requirement some
+    // driver has to satisfy. Enabling only what the module needs is also what
+    // lets the trait mean "the kernel can run" rather than "the extension is
+    // advertised".
+    DeviceCap cm2_tensor_addressing;
+    DeviceCap cm2_workgroup_scope;
 };
 
 // Device-scoped VK_EXT_descriptor_buffer state, resolved once in the
@@ -379,6 +398,29 @@ class VulkanDevice {
     // independent extension a device may have with or without coopmat.
     bool is_support_cooperative_vector() const {
         return m_support_cooperative_vector_;
+    }
+    // VK_NV_cooperative_matrix2's two enabled bits, individually. A cm2 module
+    // needs BOTH, so the combined verdict the selector keys on is the
+    // DeviceTraits::coopmat2 flag; these two exist so [devcaps] and a probe can
+    // say which half a driver refused.
+    bool is_support_cm2_tensor_addressing() const {
+        return shader_caps_.cm2_tensor_addressing.enabled;
+    }
+    bool is_support_cm2_workgroup_scope() const {
+        return shader_caps_.cm2_workgroup_scope.enabled;
+    }
+    // cooperativeMatrixWorkgroupScopeMaxWorkgroupSize: a workgroup-scope
+    // cooperative matrix requires local size <= this. Reported as a property
+    // (vkGetPhysicalDeviceProperties2), not a feature. Zero when the extension
+    // is absent, which reads as "no workgroup-scope tile is legal".
+    uint32_t cm2_workgroup_scope_max_workgroup_size() const {
+        return m_cm2_workgroup_scope_max_wg_;
+    }
+    // cooperativeMatrixWorkgroupScopeReservedSharedMemory: shared memory the
+    // driver reserves for a workgroup-scope matrix, on top of whatever the
+    // shader declares. A tile's own shared budget must leave room for it.
+    uint32_t cm2_workgroup_scope_reserved_shared() const {
+        return m_cm2_workgroup_scope_reserved_smem_;
     }
     // cooperativeVectorSupportedStages / maxCooperativeVectorComponents as
     // reported by the physical device.
@@ -669,6 +711,13 @@ class VulkanDevice {
     uint32_t m_coopvec_supported_stages_ = 0;
     uint32_t m_coopvec_max_components_ = 0;
     bool m_coopvec_via_icd_ = false;
+    // VK_NV_cooperative_matrix2 properties. Plain scalars for the same reason
+    // as the coopvec ones: the accessors must compile without the extension
+    // headers (this project builds against 1.3.275, see vulkan_cm2_compat.hpp).
+    //   max_wg: the local-size ceiling a gl_ScopeWorkgroup matrix imposes.
+    //   reserved_shared: shared memory the driver takes out of the budget.
+    uint32_t m_cm2_workgroup_scope_max_wg_ = 0;
+    uint32_t m_cm2_workgroup_scope_reserved_smem_ = 0;
     // deviceID from the loader's VkPhysicalDeviceProperties, kept so the
     // ICD-only fallback can match the ICD's own physical device to this one.
     uint32_t m_physical_device_id_ = 0;

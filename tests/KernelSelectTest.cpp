@@ -1601,6 +1601,73 @@ void test_device_profile_csv() {
     CHECK(rejected.rows.empty());
 }
 
+// The cm2 int8 prefill route (VKOP_CM2). The two things that make it safe to
+// unlock are the DEVICE gate (both cm2 features enabled, not merely advertised)
+// and the operand contract, which is identical to tiled_w8a8_dp4a's -- so every
+// boundary below is one that, if it slipped, would run the tensor-addressing
+// kernel on a shape or a device it cannot serve.
+void test_coopmat_i8_cm2_route() {
+    DeviceTraits dev = traits_dp4a();
+    dev.coopmat2 = true;
+    dev.coopmat2_max_workgroup = 256;
+    MatmulAvailability av = dp4a_modules();
+    av.coopmat2_i8 = true;
+    const MatmulShape prefill = sh(1, 256, 2048, 2048);
+
+    MatmulKnobs on;
+    on.cm2_enabled = true;
+    MatmulKnobs on_dp4a = on;
+    on_dp4a.dp4a_enabled = true;
+
+    // Default OFF: same device/shape/availability, the dp4a tile keeps it.
+    MatmulPlan def = select_matmul(dev, prefill, w8a8(), av, MatmulKnobs());
+    CHECK(def.route != MatmulRoute::kCoopmatI8Cm2);
+    // Opted in: cm2 claims the shape, and it sits above the dp4a row.
+    CHECK_ROUTE(select_matmul(dev, prefill, w8a8(), av, on_dp4a),
+                kCoopmatI8Cm2);
+
+    // The device gate is BOTH features. A device with tensor addressing but no
+    // workgroup scope must not select: the kernel declares gl_ScopeWorkgroup on
+    // every matrix, and DeviceTraits::coopmat2 is the AND.
+    DeviceTraits no_wg = dev;
+    no_wg.coopmat2 = false;
+    MatmulPlan p = select_matmul(no_wg, prefill, w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // Odd N: the epilogue packs half2 straight into the output with no pack
+    // pass to absorb a straddling row, so this is a correctness boundary, not
+    // a preference. n=2047 and n=2049 must both refuse.
+    for (int n : {2047, 2049}) {
+        p = select_matmul(dev, sh(1, 256, 2048, n), w8a8(), av, on_dp4a);
+        CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+    }
+    CHECK_ROUTE(select_matmul(dev, sh(1, 256, 2048, 2048), w8a8(), av,
+                              on_dp4a),
+                kCoopmatI8Cm2);
+
+    // K % 32: the tensor-layout K walk steps by CK = 32 for int8.
+    p = select_matmul(dev, sh(1, 256, 2049, 2048), w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // Decode-shaped rounds belong to the split-K GEMV, same split as dp4a
+    // (batch*m > 8). m=8 is the last the GEMV keeps.
+    p = select_matmul(dev, sh(1, 8, 2048, 2048), w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // int32 exactness has the same ceiling as dp4a.
+    p = select_matmul(dev, sh(1, 256, 131072, 2048), w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // An fp16 activation must never reach it: the kernel reads int8 A.
+    p = select_matmul(dev, prefill, weight8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // transB is refused -- the ONNX [N,K] layout has no tensor-layout spelling
+    // here yet (see the shader's header).
+    p = select_matmul(dev, prefill, w8a8(true), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+}
+
 int main() {
     test_profiles();
     test_bf16_wide_routes();
@@ -1623,6 +1690,7 @@ int main() {
     test_native_mma16_decode();
     test_coop_i8_auto_route();
     test_coop_shared_stride();
+    test_coopmat_i8_cm2_route();
     test_device_profile_csv();
     print_native_decode_table();
 

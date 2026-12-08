@@ -1673,6 +1673,13 @@ class MatMulBuffer : public BufferFactory {
         // The 128-row form is its own opt-in on top of VKOP_DP4A.
         sel_av.w8a8_dp4a_tiled2 = core::matmul_knobs().dp4a_enabled &&
                                   core::matmul_knobs().dp4a_tile2;
+        // The cm2 int8 tile. Optimistic like the dp4a pair: the selector's gate
+        // already requires DeviceTraits::coopmat2 (both cm2 features enabled on
+        // the device), so all that is left to establish is that this model's
+        // archive carries the module and the driver accepted it. A refusal
+        // clears the bit and re-runs the table, which falls through to
+        // tiled_w8a8_dp4a / the fp32 tile.
+        sel_av.coopmat2_i8 = core::matmul_knobs().cm2_enabled;
 
         // Process-wide: the env knobs are resolved once, by core/KernelSelect.
         const core::MatmulKnobs &sel_knobs = core::matmul_knobs();
@@ -1685,6 +1692,7 @@ class MatMulBuffer : public BufferFactory {
         VulkanPipeline *sel_dp4a_tiled = nullptr;
         VulkanPipeline *sel_dp4a_tiled2 = nullptr;
         VulkanPipeline *sel_dp4a_tiled32 = nullptr;
+        VulkanPipeline *sel_cm2_i8 = nullptr;
 
         core::MatmulPlan plan = core::select_matmul(
             m_dev_->device_traits(), sel_shape, sel_feat, sel_av, sel_knobs);
@@ -1861,6 +1869,16 @@ class MatMulBuffer : public BufferFactory {
                     retry = true;
                 }
                 break;
+            case core::MatmulRoute::kCoopmatI8Cm2:
+                // Probe the module here so a missing archive key or a driver
+                // refusal withdraws the availability and the table re-runs onto
+                // tiled_w8a8_dp4a (or the fp32 tile when VKOP_DP4A is off).
+                sel_cm2_i8 = cm2_i8_pipeline();
+                if (sel_cm2_i8 == nullptr) {
+                    sel_av.coopmat2_i8 = false;
+                    retry = true;
+                }
+                break;
             case core::MatmulRoute::kCoopmatSkLast:
                 if (sklast_fp32_pipes_.empty()) {
                     sel_av.coopmat = false;
@@ -1879,7 +1897,8 @@ class MatMulBuffer : public BufferFactory {
                 plan.route != core::MatmulRoute::kKsplitW8A8Dp4a &&
                 plan.route != core::MatmulRoute::kTiledW8A8Dp4a &&
                 plan.route != core::MatmulRoute::kTiledW8A8Dp4a2 &&
-                plan.route != core::MatmulRoute::kTiledW8A8Dp4aK32) {
+                plan.route != core::MatmulRoute::kTiledW8A8Dp4aK32 &&
+                plan.route != core::MatmulRoute::kCoopmatI8Cm2) {
                 // DP4A did not fire for this round's shape (prefill's
                 // batch*m > 8, K past the int32 bound, no module...). The fold
                 // kept the fp16 A precisely for this, so switch to it and let
@@ -1953,6 +1972,7 @@ class MatMulBuffer : public BufferFactory {
             plan.route == core::MatmulRoute::kTiledW8A8Dp4a2;
         const bool dp4a_tiled32 =
             plan.route == core::MatmulRoute::kTiledW8A8Dp4aK32;
+        const bool cm2_i8 = plan.route == core::MatmulRoute::kCoopmatI8Cm2;
         // The int8-A relaxation above is only an ADMISSION: selection still has
         // to pick the one route that reads bytes on both sides. Any other route
         // here would run a float kernel (or a byte-weight/float-activation
@@ -1962,13 +1982,16 @@ class MatMulBuffer : public BufferFactory {
         // a_index: the in-loop fallback above may have switched to the fp16
         // input (a_index = 3), and the copy captured before the loop is stale.
         if (a_int8_raw && a_index == 0 && !dp4a && !dp4a_tiled &&
-            !dp4a_tiled2 && !dp4a_tiled32) {
+            !dp4a_tiled2 && !dp4a_tiled32 && !cm2_i8) {
             throw std::runtime_error(
                 std::string("vkop: MatMul got an int8 activation but selected "
                             "route '") +
                 plan.tag + "', which reads a float A (VKOP_DP4A=" +
-                (sel_knobs.dp4a_enabled ? "1" : "0") + ", dot_product=" +
+                (sel_knobs.dp4a_enabled ? "1" : "0") + ", VKOP_CM2=" +
+                (sel_knobs.cm2_enabled ? "1" : "0") + ", dot_product=" +
                 (m_dev_->device_traits().integer_dot_product_packed ? "1" : "0") +
+                ", cm2=" + (m_dev_->device_traits().coopmat2 ? "1" : "0") +
+                ", cm2_module=" + (sel_av.coopmat2_i8 ? "1" : "0") +
                 ", module=" + (sel_av.w8a8_dp4a ? "1" : "0") +
                 ", tiled_module=" + (sel_av.w8a8_dp4a_tiled ? "1" : "0") +
                 ") — no kernel can compute this");
@@ -2339,7 +2362,19 @@ class MatMulBuffer : public BufferFactory {
         // depends.
         // The DP4A kernel computes acc * a_scale * weight_scale: its epilogue
         // slot carries the activation scale, not the attention QK^T scale.
-        para_.epi_scale = (dp4a || dp4a_tiled || dp4a_tiled2) ? a_scale_ : epi_scale_;
+        // The DP4A kernel computes acc * a_scale * weight_scale: its epilogue
+        // slot carries the activation scale, not the attention QK^T scale.
+        // cm2 i8 has the identical operand contract (int8 A from the graph's
+        // QuantizeLinear), so it reads the same slot. Leaving it out is exactly
+        // the err 1.3e+02 the first bench run reported: the kernel would
+        // multiply by epi_scale_ (1.0) and return the un-dequantized sum.
+        // dp4a_tiled32 is the SAME module source (matmul16_dp4a_tiled) built
+        // with -DDP4A_K32, so its epilogue reads uPC.epi_scale the same way and
+        // must be listed too.
+        para_.epi_scale = (dp4a || dp4a_tiled || dp4a_tiled2 || dp4a_tiled32 ||
+                           cm2_i8)
+                              ? a_scale_
+                              : epi_scale_;
         para_.epi_bias = epi_bias_ ? 1 : 0;
         // The bias is [B,1,q,kv] broadcast over the head axis, so its element
         // count is B*M*N while the output's is batch*M*N (batch = B*heads).
@@ -3302,6 +3337,32 @@ class MatMulBuffer : public BufferFactory {
             set_route(plan.tag, batch, m, n, k, rep);
             ks_submit(sel_dp4a_tiled32, dp4a_tiled32_ds_[m_id_], UP_DIV(n, 64),
                       UP_DIV(m, 64), batch);
+            return;
+        }
+
+        if (cm2_i8) {
+            // cm2 int8 GEMM: grid (n/WG_N, m/WG_M, batch), one workgroup-scope
+            // cooperative matrix per tile. Same operand contract and same
+            // epilogue as tiled_w8a8_dp4a -- A is the graph's QuantizeLinear
+            // output, B the byte weight, binding 4 the per-column weight scale,
+            // the per-tensor activation scale in uPC.epi_scale -- so the two
+            // are a straight A/B.
+            if (sel_cm2_i8 == nullptr) {
+                throw std::runtime_error(
+                    "vkop: MatMul selected coopmat_i8_cm2 without a built "
+                    "pipeline");
+            }
+            set_route(plan.tag, batch, m, n, k, rep);
+            // The kernel packs half2 straight into the output and has no pack
+            // pass, so the descriptor set is filled directly (no scratch
+            // repoint, no pack dispatch). Even N is guaranteed by the gate.
+            fillDescriptorWrites(cm2_i8_ds_[m_id_]);
+            sel_cm2_i8->updateDescriptorSets(ds_writes_);
+            m_cmd_->bind(*sel_cm2_i8, cm2_i8_ds_[m_id_]);
+            m_cmd_->push_constants(*sel_cm2_i8, sizeof(para_), &para_);
+            dispatch_and_record(UP_DIV(n, core::kCoopmatI8Cm2TileN),
+                                UP_DIV(m, core::kCoopmatI8Cm2TileM), batch,
+                                &para_);
             return;
         }
 
@@ -4623,6 +4684,72 @@ class MatMulBuffer : public BufferFactory {
             return nullptr;
         }
         return dp4a_tiled2_pipeline_.get();
+    }
+
+    // The cm2 int8 prefill tile (shaders/buffer/matmul_coop_i8_cm2.comp).
+    //
+    // Refuses without BOTH cm2 features enabled on the logical device: the
+    // module carries OpCapability CooperativeMatrixTensorAddressingNV, which is
+    // module-wide, so a device that did not enable it rejects the whole pipeline
+    // -- the same shape as the DotProduct / float8 gates. The selector's gate
+    // already requires DeviceTraits::coopmat2, so this check is the belt to that
+    // brace, not the admission rule.
+    //
+    // Seven bindings like every other buffer module (the op's descriptor set
+    // layout is shared by all of them); the kernel reads 0, 1, 2 and 4 only.
+    VulkanPipeline *cm2_i8_pipeline() {
+        static bool refused = false;
+        if (cm2_i8_pipeline_) {
+            return cm2_i8_pipeline_.get();
+        }
+        const core::DeviceTraits &tr = m_dev_->device_traits();
+        if (!tr.coopmat2) {
+            return nullptr;
+        }
+        // A workgroup-scope cooperative matrix requires local size <= the
+        // reported ceiling; the kernel's tile is 256 threads.
+        if (tr.coopmat2_max_workgroup < 256) {
+            return nullptr;
+        }
+        if (refused || cm2_i8_no_bytes_) {
+            return nullptr;
+        }
+        bool use_uab = update_after_bind_ &&
+                       m_dev_->is_support_descriptor_update_after_bind();
+        std::pair<const uint32_t *, uint32_t> spv;
+        try {
+            spv = resolve_spv("buffer_matmul_coop_i8_cm2");
+        } catch (const std::exception &e) {
+            cm2_i8_no_bytes_ = true;
+            if (!cm2_i8_warned_missing_) {
+                cm2_i8_warned_missing_ = true;
+                std::fprintf(stderr,
+                             "[vkop] %s\n[vkop] VKOP_CM2 is on but %s is not "
+                             "in this model's archive; prefill stays on the "
+                             "dp4a tile / fp32 tile\n",
+                             e.what(), "buffer_matmul_coop_i8_cm2");
+            }
+            return nullptr;
+        }
+        try {
+            cm2_i8_pipeline_ = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), use_uab, 0, pipeline_cache_);
+            for (int i = 0; i < vkop::kInflight; ++i) {
+                cm2_i8_ds_[i] = cm2_i8_pipeline_->allocDescriptorSets();
+            }
+        } catch (const std::exception &e) {
+            refused = true;
+            cm2_i8_pipeline_.reset();
+            std::fprintf(stderr,
+                         "[vkop] buffer_matmul_coop_i8_cm2 pipeline rejected "
+                         "(%s); prefill stays on the dp4a tile / fp32 tile\n",
+                         e.what());
+            return nullptr;
+        }
+        return cm2_i8_pipeline_.get();
     }
 
     // Shared body. `f8` selects which module slot and which "no bytes" flag to
@@ -6355,6 +6482,14 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> dp4a_tiled_pipeline_;
     VkDescriptorSet dp4a_tiled_ds_[vkop::kInflight] = {nullptr};
     bool dp4a_tiled_no_bytes_ = false;
+    // The cm2 int8 tile (buffer/matmul_coop_i8_cm2). Built on first use and
+    // latched like every other route's: a missing archive key, a driver refusal
+    // or a device without both cm2 features leaves this null, and the selector
+    // then keeps tiled_w8a8_dp4a / the fp32 tile.
+    std::unique_ptr<VulkanPipeline> cm2_i8_pipeline_;
+    VkDescriptorSet cm2_i8_ds_[vkop::kInflight] = {nullptr};
+    bool cm2_i8_no_bytes_ = false;
+    bool cm2_i8_warned_missing_ = false;
     bool dp4a_tiled_warned_missing_ = false;
     // The 128-row double-buffered twin (buffer_matmul_dp4a_tiled2_fp16).
     std::unique_ptr<VulkanPipeline> dp4a_tiled2_pipeline_;
