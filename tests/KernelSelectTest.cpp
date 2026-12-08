@@ -162,6 +162,15 @@ MatmulAvailability coop_modules() {
     return a;
 }
 
+// The coopvec shared-matrix VMM module built and the device's fp16 combo
+// present. Folded into one flag (the op sets it from
+// DeviceTraits::coopvec_fp16 && the archive key).
+MatmulAvailability coopvec_modules() {
+    MatmulAvailability a = coop_modules();
+    a.coopvec_vmm = true;
+    return a;
+}
+
 MatmulFeatures fp16_w(bool transB = false) {
     MatmulFeatures f;
     f.fp16 = true;
@@ -691,6 +700,106 @@ void test_fallthrough_bits() {
 // int8 x int8 packed dot product (VKOP_DP4A). Every check here is a boundary
 // that, if it slipped, would either run a float kernel over byte payloads or
 // let a signed 32-bit accumulator wrap.
+void test_coopvec_vmm_route() {
+    const DeviceTraits dev = traits_thor();
+    const MatmulAvailability av = coopvec_modules();
+    const MatmulShape prefill = sh(1, 64, 2048, 2048);
+
+    MatmulKnobs on;   // shipped default: coopvec auto-on
+    MatmulKnobs off;
+    off.coopvec_disabled = true;
+
+    // Auto-selected: the same shape takes the coopvec route with the shipped
+    // default knobs (device capability + shape gate only, no env).
+    CHECK_ROUTE(select_matmul(dev, prefill, fp16_w(true), av, MatmulKnobs()),
+                kCoopvecVmm);
+
+    // VKOP_NO_COOPVEC keeps the engine's own coopmat route.
+    MatmulPlan off_p = select_matmul(dev, prefill, fp16_w(true), av, off);
+    CHECK(off_p.route != MatmulRoute::kCoopvecVmm);
+
+    CHECK_ROUTE(select_matmul(dev, prefill, fp16_w(true), av, on),
+                kCoopvecVmm);
+
+    // The gate is exact -- each of these must fall back, or the kernel reads
+    // past its workgroup. m not a multiple of LXSIZE(32) is the one that
+    // returned garbage at m=16 and DEVICE_LOST under the sweep.
+    for (int m : {16, 30, 33, 48, 95}) {
+        MatmulPlan p = select_matmul(dev, sh(1, m, 2048, 2048), fp16_w(true),
+                                     av, on);
+        CHECK(p.route != MatmulRoute::kCoopvecVmm);
+    }
+    // m=96 is 3 workgroups exactly and must be taken.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 96, 2048, 2048), fp16_w(true), av, on),
+                kCoopvecVmm);
+    // transB=0 (the [K, N] layout coopvec cannot read row-major).
+    CHECK(select_matmul(dev, prefill, fp16_w(false), av, on).route !=
+          MatmulRoute::kCoopvecVmm);
+    // N not a multiple of M_BLK(32): 2040 = 63*32 + 24.
+    CHECK(select_matmul(dev, sh(1, 64, 2048, 2040), fp16_w(true), av, on)
+              .route != MatmulRoute::kCoopvecVmm);
+    // K not a multiple of K_BLK(256): 1920 = 7*256 + 128.
+    CHECK(select_matmul(dev, sh(1, 64, 1920, 2048), fp16_w(true), av, on)
+              .route != MatmulRoute::kCoopvecVmm);
+    // K too small for a seeding step plus one accumulation (K < 2*K_BLK).
+    CHECK(select_matmul(dev, sh(1, 64, 256, 2048), fp16_w(true), av, on)
+              .route != MatmulRoute::kCoopvecVmm);
+    // A byte weight has no coopvec path.
+    CHECK(select_matmul(dev, prefill, weight8(true), av, on).route !=
+          MatmulRoute::kCoopvecVmm);
+    // Missing module: the device capability alone cannot reach it (av->
+    // coopvec_vmm false), regardless of the shape gate passing.
+    CHECK(select_matmul(dev, prefill, fp16_w(true), coop_modules(), on).route !=
+          MatmulRoute::kCoopvecVmm);
+
+    // --- the M_BLK rung ladder (device profile thresholds x n divisibility) ---
+    // The Thor row is mid_min_m=64 / wide_min_m=128, so the rung tracks
+    // min(m,128) while n is divisible by the rung. Every accepted shape carries
+    // its rung on the plan; the op reads it for the grid and the pipeline.
+    CHECK(select_matmul(dev, sh(1, 32, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlk);
+    CHECK(select_matmul(dev, sh(1, 64, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkMid);
+    CHECK(select_matmul(dev, sh(1, 128, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkWide);
+    CHECK(select_matmul(dev, sh(1, 4096, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkWide);
+    // Threshold boundaries: m=63 is under mid, m=120 under wide. (m must still
+    // be a multiple of 32, so 63/120 are not routable; use 32 and 96.)
+    CHECK(select_matmul(dev, sh(1, 32, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlk);
+    CHECK(select_matmul(dev, sh(1, 96, 2048, 2048), fp16_w(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkMid);
+
+    // n divisibility makes the ladder drop a rung at a time. 2080 = 65*32
+    // (not 64): the wide and mid thresholds are met but neither rung divides n,
+    // so it lands on the base, NOT on "no route". 2112 = 33*64 (not 128): mid
+    // fits, wide does not.
+    {
+        MatmulPlan p = select_matmul(dev, sh(1, 128, 2048, 2080), fp16_w(true),
+                                     av, on);
+        CHECK_ROUTE(p, kCoopvecVmm);
+        CHECK(p.coopvec_mblk == kCoopvecMBlk);
+    }
+    {
+        MatmulPlan p = select_matmul(dev, sh(1, 128, 2048, 2112), fp16_w(true),
+                                     av, on);
+        CHECK_ROUTE(p, kCoopvecVmm);
+        CHECK(p.coopvec_mblk == kCoopvecMBlkMid);
+    }
+
+    // The pure rung function, on its own: a device with no ladder thresholds
+    // (every class but Thor's row) stays on the base rung whatever m is, and a
+    // shape whose n no rung divides returns 0 -- which is what makes the gate
+    // reject it.
+    CHECK(coopvec_mblk_rung(2048, 4096, 0, 0) == kCoopvecMBlk);
+    CHECK(coopvec_mblk_rung(2048, 4096, 64, 128) == kCoopvecMBlkWide);
+    CHECK(coopvec_mblk_rung(2048, 96, 64, 128) == kCoopvecMBlkMid);
+    CHECK(coopvec_mblk_rung(2048, 32, 64, 128) == kCoopvecMBlk);
+    CHECK(coopvec_mblk_rung(2080, 4096, 64, 128) == kCoopvecMBlk);
+    CHECK(coopvec_mblk_rung(2024, 4096, 64, 128) == 0); // 2024 = 8*253
+}
+
 void test_dp4a_routes() {
     const DeviceTraits dev = traits_dp4a();
     const MatmulAvailability av = dp4a_modules();
@@ -1291,6 +1400,7 @@ int main() {
     test_other_routes();
     test_fallthrough_bits();
     test_dp4a_routes();
+    test_coopvec_vmm_route();
     test_mvk_routes();
     test_mvk_amd_decode();
     test_native_mma16_decode();

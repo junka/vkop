@@ -36,6 +36,7 @@ set(PROBE_SOURCES
     matmul_ada_probe.cpp
     matmul_route_probe.cpp
     descriptor_buffer_probe.cpp
+    coopvec_probe.cpp
     # Migrated from tests/ once the dispatcher grew an argv passthrough: these
     # three take parameters (a .vkopbin, n/k/reps, full|tiny) rather than
     # running a fixed sweep.

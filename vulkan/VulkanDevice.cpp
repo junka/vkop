@@ -717,12 +717,17 @@ bool VulkanDevice::queryCoopvecPropsViaIcd(
     }
     auto icd_create = reinterpret_cast<PFN_vkCreateInstance>(
         icd_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
-    auto icd_destroy = reinterpret_cast<PFN_vkDestroyInstance>(
-        icd_gipa(VK_NULL_HANDLE, "vkDestroyInstance"));
-    if (icd_create == nullptr || icd_destroy == nullptr) {
+    if (icd_create == nullptr) {
         dlclose(h);
         return false;
     }
+    // NOTE: vkDestroyInstance is deliberately NOT fetched here. The NVIDIA ICD
+    // resolves vkCreateInstance at VK_NULL_HANDLE but returns NULL for
+    // vkDestroyInstance at the same handle (measured on Thor, driver 581.1.0),
+    // so requiring both would fail the whole query. It is fetched after the
+    // instance exists, below, and is best-effort: a missing destroy leaks one
+    // tiny ICD instance for the process lifetime rather than dropping the
+    // combos.
     VkApplicationInfo ai = {};
     ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     ai.pApplicationName = "vkop-coopvec-probe";
@@ -742,6 +747,13 @@ bool VulkanDevice::queryCoopvecPropsViaIcd(
     auto icd_coopvec = reinterpret_cast<
         PFN_vkGetPhysicalDeviceCooperativeVectorPropertiesNV>(
         icd_gipa(inst, "vkGetPhysicalDeviceCooperativeVectorPropertiesNV"));
+    // Retry destroy now the instance exists; best-effort (see the note above).
+    auto icd_destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+        icd_gipa(inst, "vkDestroyInstance"));
+    if (icd_destroy == nullptr) {
+        icd_destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+            icd_gipa(VK_NULL_HANDLE, "vkDestroyInstance"));
+    }
     bool ok = false;
     if (icd_enum != nullptr && icd_get_props != nullptr &&
         icd_coopvec != nullptr) {
@@ -772,7 +784,9 @@ bool VulkanDevice::queryCoopvecPropsViaIcd(
             break;
         }
     }
-    icd_destroy(inst, nullptr);
+    if (icd_destroy != nullptr) {
+        icd_destroy(inst, nullptr);
+    }
     dlclose(h);
     return ok;
 #else
@@ -1568,10 +1582,14 @@ void VulkanDevice::dumpShaderCapabilities() const {
 #ifdef VK_NV_cooperative_vector
     std::fprintf(stderr,
                  "[devcaps] %-30s stages=0x%x components=%u combos=%zu "
-                 "via_icd=%s fp8_e4m3=%s\n",
+                 "via_icd=%s fp16=%s fp8_e4m3=%s\n",
                  "coopvec_facts", m_coopvec_supported_stages_,
                  m_coopvec_max_components_, coopvecProps_.size(),
-                 yes_no(m_coopvec_via_icd_), yes_no(t.coopvec_fp8));
+                 yes_no(m_coopvec_via_icd_), yes_no(t.coopvec_fp16),
+                 yes_no(supports_coopvec_types(VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                               VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+                                               VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                               VK_COMPONENT_TYPE_FLOAT16_KHR)));
 #endif
     // The packed 4x8 answer is a property, and it is the one that decides
     // whether a dot() route is worth taking -- a feature bit alone would say

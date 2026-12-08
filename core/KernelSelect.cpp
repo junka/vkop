@@ -191,6 +191,15 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         128);
          p.coop_i8_min_m = 17;
          p.ksplit512_byte = true;
+         // coopvec VMM tile ladder. Measured here (N=K=2048, bench_route
+         // --stat min, 2026-12-08): the crossover where the wider vector-MMA
+         // starts winning is m=64 for the 64-wide rung and m=128 for the
+         // 128-wide one, i.e. the optimum tracks min(m,128) over the swept
+         // rows (see DeviceProfile's comment for the per-rung table). Below the
+         // m=64 threshold the 32 rung stays, which is also the floor the shape
+         // gate admits.
+         p.coopvec_mblk_mid_min_m = 64;
+         p.coopvec_mblk_wide_min_m = 128;
          // attn_split_target_wgs stays unset (the op default 512). Swept with
          // the fp8 cache on 2026-12-07 (bench_route --kv-kind fp8 --stat min,
          // 4 rounds, repeatable to 0.2%) and the selector's own choice wins at
@@ -520,6 +529,61 @@ bool attn_softmax_applies(const Ctx &c) {
                      (f.act_bf16 && f.weight == WeightKind::kBf16);
     return f.attn_softmax && f.fp16 && ((s.n & 1) == 0) && b16 && s.n > 0 &&
            s.n <= 16384 && s.k <= 1024;
+}
+
+bool coopvec_vmm_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    // The module must have built and the device must have the fp16 coopvec
+    // combo (the op folds both into av->coopvec_vmm). This is the whole
+    // "device capability" half of the auto-selection; VKOP_NO_COOPVEC is the
+    // only way out.
+    if (c.kn->coopvec_disabled || !c.av->coopvec_vmm) {
+        return false;
+    }
+    // fp16 weight only. A byte/fp8/4-bit weight has no coopvec path here.
+    if (f.weight != WeightKind::kFp16 || !f.fp16) {
+        return false;
+    }
+    // transB == 1 is required: the route reads W as [N, K] row-major, which is
+    // the transB=1 layout. The transB=0 [K, N] form would need
+    // coopVecMatMulNV(transpose=true), measured wrong on Thor.
+    if (!f.transB) {
+        return false;
+    }
+    // No epilogue carries over: the kernel computes the plain product only.
+    if (f.down_act || f.epi_bias || f.attn_softmax || f.swiglu || f.a_int8 ||
+        f.act_bf16 || f.bf16_wide) {
+        return false;
+    }
+    // Shape gates the kernel geometry needs, all hard requirements:
+    //   m % 32 == 0      the workgroup is 32 lanes and coopVecMatMulNV is
+    //                    collective; a partial workgroup (m=16) put lanes on
+    //                    either side of it and returned garbage (measured: m=16
+    //                    wrong output / DEVICE_LOST under the sweep)
+    //   n % M_BLK == 0   the band is M_BLK rows, for at least one rung
+    //   k % K_BLK == 0   K is walked in K_BLK steps
+    //   k >= 2*K_BLK     one accumulating step past the seeding step
+    if (s.m < kCoopvecLXSize || s.m > 16384) {
+        return false;
+    }
+    if ((s.m % kCoopvecLXSize) != 0) {
+        return false;
+    }
+    // The n gate is per-rung: coopvec_mblk_rung() widens n's divisor from the
+    // base 32 to Mid/Wide where the device profile's thresholds allow, so a
+    // shape whose n is a multiple of 32 but not of 128 is still admitted -- as
+    // long as SOME rung divides n, the ladder lands on a legal M_BLK (the base
+    // divides whatever the wider rungs do). n % kCoopvecMBlk != 0 means no rung
+    // fits and the shape falls back to the engine's own route.
+    if (coopvec_mblk_rung(s.n, s.m, c.prof->coopvec_mblk_mid_min_m,
+                          c.prof->coopvec_mblk_wide_min_m) <= 0) {
+        return false;
+    }
+    if ((s.k % kCoopvecKBlk) != 0 || s.k < 2 * kCoopvecKBlk) {
+        return false;
+    }
+    return true;
 }
 
 bool coopmat_i8_applies(const Ctx &c) {
@@ -1089,6 +1153,22 @@ const MatmulRule kMatmulRules[] = {
      coop_splitk_configure},
     // 4d. Plain coopmat, no K split.
     {MatmulRoute::kCoopmat, "coopmat", coopmat_applies, nullptr},
+    // 4f. coopvec shared-matrix VMM (auto: device capability + shape gate).
+    //     Placed above the tile rows on purpose: its gate is narrow (fp16 x
+    //     transB=1, m >= 32, N/K tile-aligned) and it must reach a prefill shape
+    //     before the coopmat rows that own that band. Not above the coopmat rows
+    //     because it measured ~90 GB/s at m=64 against the engine's own
+    //     coopmat_sklast 13-15 GB/s. The m=1 case stays on the split-K WIDE
+    //     GEMV -- the m>=32 gate enforces that.
+    // 4f. coopvec shared-matrix VMM. NOT reachable through this walk in
+    //     practice: select_matmul() pre-empts the smart coopmat selector with
+    //     coopvec_vmm_applies(), because the shape class it targets (m>=32 fp16
+    //     prefill, transB=1) is exactly the one coopmat_select_smart claims
+    //     before the walk runs. The row stays so matmul_route_tag() and any
+    //     future walk-based reach have a home; an entrance here would only fire
+    //     on a shape the pre-empt did not take, which is harmless (it means the
+    //     pre-empt's gate was narrower).
+    {MatmulRoute::kCoopvecVmm, "coopvec_vmm", coopvec_vmm_applies, nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
     //     is true for exactly these shapes (m > 8, byte weight), so the fp32
@@ -1370,6 +1450,24 @@ MatmulPlan apply_rule(Ctx &c, const MatmulRule &rule) {
 
 } // namespace
 
+int coopvec_mblk_rung(int n, int m, int mid_min_m, int wide_min_m) {
+    // Widest first: a rung is eligible when the device profile says m has
+    // reached its threshold (a threshold of 0 disables the rung) and it divides
+    // n exactly. Drop one rung at a time; kCoopvecMBlk is the floor and is
+    // always a divisor when any rung was, so the loop returns the base rather
+    // than 0 for every shape the gate admitted.
+    if (wide_min_m > 0 && m >= wide_min_m && (n % kCoopvecMBlkWide) == 0) {
+        return kCoopvecMBlkWide;
+    }
+    if (mid_min_m > 0 && m >= mid_min_m && (n % kCoopvecMBlkMid) == 0) {
+        return kCoopvecMBlkMid;
+    }
+    if ((n % kCoopvecMBlk) == 0) {
+        return kCoopvecMBlk;
+    }
+    return 0;
+}
+
 const char *device_class_name(DeviceClass cls) {
     switch (cls) {
     case DeviceClass::kMoltenVkAmd:
@@ -1523,15 +1621,18 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.integer_dot_product_packed = dev.supports_dot_product_packed_signed();
 #ifdef VK_NV_cooperative_vector
     t.cooperative_vector = dev.is_support_cooperative_vector();
-    // The fp8 E4M3 weight-GEMV combo (Thor combo 14): F16 input/bias/result,
-    // E4M3 matrix, no transpose. Combo 15 (E5M2) is deliberately not folded in
-    // -- the probe targets E4M3 and a device could list one without the other.
-    t.coopvec_fp8 =
+    // The fp16 weight-GEMV combo (Thor combo 0): F16 in/matrix/bias/result.
+    // A TYPE match only -- see the DeviceTraits comment for why the property's
+    // transpose bit must not gate this. The fp8 combo (14) is deliberately not
+    // keyed on: it is unusable here, because fp8 matrixInterpretation requires
+    // an optimal layout (VUID-10090) and this driver's InferencingOptimal
+    // expands ANY type to 2 B/elem, so an "fp8" weight costs as much as fp16.
+    t.coopvec_fp16 =
         sc.cooperative_vector.enabled &&
-        dev.supports_coopvec_combo(VK_COMPONENT_TYPE_FLOAT16_KHR,
-                                   VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+        dev.supports_coopvec_types(VK_COMPONENT_TYPE_FLOAT16_KHR,
                                    VK_COMPONENT_TYPE_FLOAT16_KHR,
-                                   VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE);
+                                   VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                   VK_COMPONENT_TYPE_FLOAT16_KHR);
 #endif
     return t;
 }
@@ -1584,6 +1685,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "down_act_gemv";
     case MatmulRoute::kAttnSoftmax:
         return "attn_softmax";
+    case MatmulRoute::kCoopvecVmm:
+        return "coopvec_vmm";
     }
     return "reduce";
 }
@@ -1642,6 +1745,11 @@ MatmulKnobs matmul_knobs_from_env() {
     // MatmulKnobs::dp4a_enabled for why this is not auto-enabled.
     k.dp4a_enabled = flag("VKOP_DP4A");
     k.force_coop = flag("VKOP_FORCE_COOP");
+    // coopvec is auto-selected (see MatmulKnobs::coopvec_disabled): the route
+    // wins big at m>=32 where the engine's own coopmat_sklast gets 13-15 GB/s,
+    // and the m>=32 gate already excludes the m=1 regime where the split-K WIDE
+    // GEMV wins. So the default is ON; VKOP_NO_COOPVEC is the kill switch.
+    k.coopvec_disabled = flag("VKOP_NO_COOPVEC");
     if (const char *e = std::getenv("VKOP_COOP_SPLITK_FORCE")) {
         const int v = std::atoi(e);
         if (v >= 0) {
@@ -1764,6 +1872,38 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
                      shape.m, shape.n, shape.k, features.fp16,
                      features.weight == WeightKind::kFp16, knobs.coop_split,
                      knobs.force_coop, availability.coopmat);
+    }
+    // --- coopvec pre-empts the smart coopmat selector (auto, device+shape) ---
+    // The smart selector owns the m>=16 fp16 prefill band (coopmat_sklast /
+    // tiled), which is exactly where the coopvec VMM measured 5-7x faster. The
+    // preemption records the reason in the log so bench_route's sweep prints
+    // why the shape left the engine's own route. It sits before the walk and
+    // before coopmat_select_smart so it actually wins the shape.
+    //
+    // This is auto-selected, not opt-in: coopvec_vmm_applies() already carries
+    // the device capability (av->coopvec_vmm) and the shape gate, whose m>=32
+    // floor excludes the m=1 regime where the route loses to WIDE GEMV.
+    // VKOP_NO_COOPVEC is the kill switch.
+    if (coopvec_vmm_applies(c)) {
+        if (knobs.trace) {
+            std::fprintf(stderr,
+                         "[ksel] COOPVEC preempts smart selector m=%d n=%d k=%d\n",
+                         shape.m, shape.n, shape.k);
+        }
+        MatmulPlan p;
+        p.route = MatmulRoute::kCoopvecVmm;
+        p.tag = "coopvec_vmm";
+        p.device = c.prof;
+        // The tile rung, from the device profile's thresholds and the shape.
+        // coopvec_vmm_applies() has already proven one exists.
+        p.coopvec_mblk = coopvec_mblk_rung(
+            shape.n, shape.m, profile.coopvec_mblk_mid_min_m,
+            profile.coopvec_mblk_wide_min_m);
+        if (knobs.trace) {
+            std::fprintf(stderr, "[ksel] coopvec_vmm M_BLK=%d\n",
+                         p.coopvec_mblk);
+        }
+        return p;
     }
     // --- Coopmat smart selector runs before the fixed-order rule table ---
     // If it produces a plan, return it directly; otherwise fall through to

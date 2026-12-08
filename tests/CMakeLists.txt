@@ -539,6 +539,13 @@ add_test(NAME ShaderArchiveTest
 # Run:  ./KernelSelectTest
 add_executable(KernelSelectTest KernelSelectTest.cpp)
 target_link_libraries(KernelSelectTest PRIVATE vkop vload)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Same GCC-13 false positive the all_tests target suppresses: the test
+    # binds `const DeviceProfile &` to device_profile_for()'s by-value return,
+    # which GCC reports as a dangling reference. (GCC-only option; clang
+    # rejects an unknown -Wno-* under -Werror.)
+    target_compile_options(KernelSelectTest PRIVATE -Wno-dangling-reference)
+endif()
 add_test(NAME KernelSelectTest COMMAND KernelSelectTest)
 
 # Skipping the dead tail of a round (Runtime::set_unused_outputs). Pure: the

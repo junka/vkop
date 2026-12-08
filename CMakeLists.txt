@@ -155,6 +155,17 @@ option(VKOP_ENABLE_FLOAT8 "Build the VK_EXT_shader_float8 fp8 decode modules" ON
 # when this glslc accepts GL_NV_cooperative_vector (shaderc >= 2026.4); the
 # runtime gate still decides per device.
 option(VKOP_ENABLE_COOPVEC "Build the VK_NV_cooperative_vector GEMV module" ON)
+# Compile-time geometry of the coopvec shared-matrix VMM (matmul_coopvec_vmm).
+# The selector's gates (core::kCoopvecMBlk / Mid / Wide, kCoopvecKBlk) and the
+# op's dispatch must agree with these exactly. Every rung must stay <= the
+# device's maxCooperativeVectorComponents (512 on Thor) and divide the model's
+# N. MBLK is the base rung, always built; MID/WIDE are the ladder's wider steps,
+# each built as its own module so a CMake series can drop one without touching
+# the others.
+set(VKOP_COOPVEC_MBLK 32 CACHE STRING "coopvec VMM base rows per invocation")
+set(VKOP_COOPVEC_MBLK_MID 64 CACHE STRING "coopvec VMM mid rung rows")
+set(VKOP_COOPVEC_MBLK_WIDE 128 CACHE STRING "coopvec VMM wide rung rows")
+set(VKOP_COOPVEC_KBLK 256 CACHE STRING "coopvec VMM K step per vector MMA")
 
 if(DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK_PATH $ENV{VULKAN_SDK})
@@ -649,14 +660,14 @@ if(VKOP_GLSLC_HAS_FLOAT8)
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_CONV_F8_FP16})
 endif()
 
-# The coopVecMatMul fp8 GEMV (shaders/coopvec/matmul_coopvec_fp8.comp).
+# The coopVecMatMul fp16 GEMV (shaders/coopvec/matmul_coopvec.comp).
 # OpCapability CooperativeVectorNV is module-wide, so the kernel is its own
 # module and can only be BUILT when this glslc knows GL_NV_cooperative_vector
 # (shaderc <= 2023.8 rejects the source outright). Same gate shape as the float8
 # and dp4a blocks above: glslc exits 0 even on a compile error, so the .spv's
 # existence is the signal, not the exit code. The probe uses the exact
-# int8_t-matrix + E4M3-interpretation form the kernel does, so it cannot pass
-# on an extension that is present but lacks the byte-matrix overload.
+# float16_t-matrix + F16-interpretation form the kernel does, so it cannot pass
+# on an extension that is present but lacks the overload.
 #
 # The runtime half is a separate gate: DeviceTraits::cooperative_vector /
 # coopvec_fp8 (see vulkan/VulkanDevice). The host only builds the pipeline when
@@ -667,20 +678,19 @@ if(VKOP_ENABLE_COOPVEC)
     set(_cv_probe_out ${CMAKE_CURRENT_BINARY_DIR}/glslc_coopvec_probe.spv)
     file(WRITE ${_cv_probe_src}
         "#version 460\n"
-        "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable\n"
         "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable\n"
         "#extension GL_NV_cooperative_vector : require\n"
         "layout(local_size_x = 32) in;\n"
         "layout(set=0,binding=0) writeonly buffer O { float16_t o[]; } ob;\n"
         "layout(set=0,binding=1) readonly buffer A { float16_t a[]; } ab;\n"
-        "layout(set=0,binding=2) readonly buffer W { int8_t w[]; } wb;\n"
+        "layout(set=0,binding=2) readonly buffer W { float16_t w[]; } wb;\n"
         "void main() {\n"
         "  coopvecNV<float16_t,16> v; coopVecLoadNV(v, ab.a, uint(0));\n"
         "  coopvecNV<float16_t,16> t;\n"
         "  coopVecMatMulNV(t, v, gl_ComponentTypeFloat16NV, wb.w, uint(0),\n"
-        "                  gl_ComponentTypeFloatE4M3NV, 16u, 16u,\n"
+        "                  gl_ComponentTypeFloat16NV, 16u, 16u,\n"
         "                  gl_CooperativeVectorMatrixLayoutRowMajorNV, false,\n"
-        "                  16u);\n"
+        "                  32u);\n"
         "  coopVecStoreNV(t, ob.o, uint(0));\n"
         "}\n")
     file(REMOVE ${_cv_probe_out})
@@ -691,26 +701,78 @@ if(VKOP_ENABLE_COOPVEC)
     if(EXISTS ${_cv_probe_out})
         set(VKOP_GLSLC_HAS_COOPVEC TRUE)
         message(STATUS "glslc accepts GL_NV_cooperative_vector: building the "
-                       "coopvec fp8 GEMV module")
+                       "coopvec fp16 GEMV module")
     else()
         message(STATUS "glslc rejects GL_NV_cooperative_vector (shaderc too "
-                       "old): the coopvec fp8 GEMV module is NOT built. Use a "
+                       "old): the coopvec fp16 GEMV module is NOT built. Use a "
                        "Vulkan SDK >= 1.4.363.")
     endif()
 endif()
 
 if(VKOP_GLSLC_HAS_COOPVEC)
-    set(SPIRV_FILE_COOPVEC ${SPIRV_DIR}/coopvec_matmul_coopvec_fp8.spv)
+    set(SPIRV_FILE_COOPVEC ${SPIRV_DIR}/coopvec_matmul_coopvec.spv)
     add_custom_command(
         OUTPUT ${SPIRV_FILE_COOPVEC}
         COMMAND ${GLSLC_EXECUTABLE} -c
-                ${SHADER_DIR}/coopvec/matmul_coopvec_fp8.comp
+                ${SHADER_DIR}/coopvec/matmul_coopvec.comp
                 -fshader-stage=compute -g --target-spv=spv1.3
                 -o ${SPIRV_FILE_COOPVEC}
-        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_fp8.comp
-        COMMENT "Compiling coopvec/matmul_coopvec_fp8 (E4M3 GEMV) to SPIR-V"
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec.comp
+        COMMENT "Compiling coopvec/matmul_coopvec (fp16 GEMV) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC})
+endif()
+
+# The coopvec shared-matrix VMM (shaders/coopvec/matmul_coopvec_vmm.comp). Same
+# glslc gate as the GEMV module above -- it needs GL_NV_cooperative_vector too.
+# Its own module for two reasons: OpCapability CooperativeVectorNV is
+# module-wide, and this kernel has a different descriptor contract (7 bindings,
+# the op's own layout) from the probe GEMV (4 bindings).
+#
+# Three rungs: the same source compiled at M_BLK = base (32) / mid (64) / wide
+# (128), each its own archive key. The selector widens the tile per shape from
+# the device profile's ladder thresholds (core::coopvec_mblk_rung). The base is
+# the fallback every gated shape can take; the wider pair only ever wins where
+# N is a multiple of the rung.
+if(VKOP_GLSLC_HAS_COOPVEC)
+    set(SPIRV_FILE_COOPVEC_VMM ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_VMM}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK} -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_VMM}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm (shared-matrix VMM) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_VMM})
+
+    set(SPIRV_FILE_COOPVEC_VMM_MID ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_m64.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_VMM_MID}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK_MID} -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_VMM_MID}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm (mid rung M_BLK=${VKOP_COOPVEC_MBLK_MID}) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_VMM_MID})
+
+    set(SPIRV_FILE_COOPVEC_VMM_WIDE ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_m128.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_VMM_WIDE}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK_WIDE} -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_VMM_WIDE}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm (wide rung M_BLK=${VKOP_COOPVEC_MBLK_WIDE}) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_VMM_WIDE})
 endif()
 
 # Two 512-lane split-K builds of buffer/matmul.comp (VKOP_KSPLIT512=1 host
@@ -1471,13 +1533,17 @@ if(VKOP_GLSLC_HAS_FLOAT8)
     list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_F8} ${SPIRV_FILE_F8_WIDE}
          ${SPIRV_FILE_CONV_F8} ${SPIRV_FILE_CONV_F8_FP16})
 endif()
-# The coopvec fp8 GEMV, when this glslc could build it. Absent key is the
+# The coopvec fp16 GEMV, when this glslc could build it. Absent key is the
 # normal state on an old shaderc; the coopvec probe resolves it to nullptr and
 # SKIPs rather than dispatching anything.
 if(VKOP_GLSLC_HAS_COOPVEC)
     list(APPEND ARCHIVE_ARGS
-         --spv coopvec_matmul_coopvec_fp8:${SPIRV_FILE_COOPVEC})
-    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_COOPVEC})
+         --spv coopvec_matmul_coopvec:${SPIRV_FILE_COOPVEC}
+         --spv coopvec_matmul_coopvec_vmm:${SPIRV_FILE_COOPVEC_VMM}
+         --spv coopvec_matmul_coopvec_vmm_m64:${SPIRV_FILE_COOPVEC_VMM_MID}
+         --spv coopvec_matmul_coopvec_vmm_m128:${SPIRV_FILE_COOPVEC_VMM_WIDE})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_COOPVEC} ${SPIRV_FILE_COOPVEC_VMM}
+         ${SPIRV_FILE_COOPVEC_VMM_MID} ${SPIRV_FILE_COOPVEC_VMM_WIDE})
 endif()
 # And the two tile-split-K modules above: same .comp, two defines, so the
 # SHADER_FILES loop cannot name them either.
@@ -1591,6 +1657,15 @@ endif()
 
 target_compile_definitions(vkop PUBLIC VK_ENABLE_BETA_EXTENSIONS)
 target_compile_definitions(vkop PRIVATE VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1)
+# The coopvec VMM geometry must be identical in the shader (-DM_BLK/-DK_BLK), the
+# selector's rung ladder (core::kCoopvecMBlk/Mid/Wide, coopvec_mblk_rung) and the
+# op's dispatch grid. The CMake cache values feed all three so a sweep changes
+# them together.
+target_compile_definitions(vkop PUBLIC
+    VKOP_COOPVEC_MBLK=${VKOP_COOPVEC_MBLK}
+    VKOP_COOPVEC_MBLK_MID=${VKOP_COOPVEC_MBLK_MID}
+    VKOP_COOPVEC_MBLK_WIDE=${VKOP_COOPVEC_MBLK_WIDE}
+    VKOP_COOPVEC_KBLK=${VKOP_COOPVEC_KBLK})
 
 option(USE_VALIDATION_LAYERS "Enable validation layers" OFF)
 option(USE_DEBUG_LAYERS "Enable debug layers" OFF)

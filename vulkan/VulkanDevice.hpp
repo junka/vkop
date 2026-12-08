@@ -522,11 +522,35 @@ class VulkanDevice {
         }
         return false;
     }
+    // The same scan without the transpose flag. A kernel that uses a
+    // row-/column-major layout MUST pass Transpose=false (the GLSL spec:
+    // "Transposing is not supported for the RowMajorNV/ColumnMajorNV
+    // layouts"), and a false Transpose imposes no property check (VUID-10089
+    // only constrains Transpose==true). So the F16 combo being listed with
+    // transpose=TRUE -- as it is on Thor -- still permits a RowMajor kernel,
+    // and keying the trait on the property's transpose bit would wrongly
+    // reject it. Match the types alone.
+    bool supports_coopvec_types(VkComponentTypeKHR input,
+                                VkComponentTypeKHR matrix,
+                                VkComponentTypeKHR bias,
+                                VkComponentTypeKHR result) const {
+        for (const auto &p : coopvecProps_) {
+            if (p.inputType == input && p.matrixInterpretation == matrix &&
+                p.biasInterpretation == bias && p.resultType == result) {
+                return true;
+            }
+        }
+        return false;
+    }
 #else
-    // Unguarded stub: core/KernelSelect.cpp (device_traits_from) calls this,
-    // and it must compile against 1.3.275 headers that lack
+    // Unguarded stubs: core/KernelSelect.cpp (device_traits_from) calls these,
+    // and they must compile against 1.3.275 headers that lack
     // VkCooperativeVectorPropertiesNV.
     bool supports_coopvec_combo(uint32_t, uint32_t, uint32_t, uint32_t,
+                                uint32_t) const {
+        return false;
+    }
+    bool supports_coopvec_types(uint32_t, uint32_t, uint32_t,
                                 uint32_t) const {
         return false;
     }

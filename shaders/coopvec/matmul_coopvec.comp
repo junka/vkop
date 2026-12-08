@@ -1,0 +1,113 @@
+#version 460
+
+// fp16 weight GEMV through the vector MMA (VK_NV_cooperative_vector /
+// GL_NV_cooperative_vector).
+//
+//   result[n] = sum_k act[k] * W[n,k]      W fp16, act/bias/result fp16.
+//
+// This is the decode shape (m=1): one activation row against the whole weight
+// matrix, so the kernel is a weight-bandwidth play.
+//
+// Geometry. coopVecMatMulNV computes an M-row by K-wide block per invocation:
+// result has M components and the activation vector has K. Each invocation in
+// the workgroup owns M_BLK DISTINCT output rows, so a 32-invocation workgroup
+// covers 32*M_BLK rows and the grid is ceil(N / (32*M_BLK)). The row base is
+// (gl_WorkGroupID.x * 32 + gl_LocalInvocationID.x) * M_BLK.
+//
+//   M_BLK  rows per invocation      (properties: <= maxComponents, 512 here)
+//   K_BLK  K reduced per inner step (= CVW, the coopvec vector width)
+//
+// K is walked in K_BLK steps because K (2048, 6144) exceeds maxComponents.
+//
+// Why fp16 and not fp8: the original target was the fp8 E4M3 combo, but the
+// spec forbids it. VUID-RuntimeSpirv-OpCooperativeVectorMatrixMulNV-10090 says
+// an E4M3/E5M2 matrixInterpretation may only use an optimal layout, and on
+// Thor vkConvertCooperativeVectorMatrixNV expands ANY type to 2 B/elem for
+// InferencingOptimal (4 for TrainingOptimal). So an "fp8" coopvec weight costs
+// 2 B/elem -- the same as raw fp16 and twice the 1 B/elem the existing
+// byte-weight WIDE GEMV reads -- saving nothing. fp16 drops the conversion and
+// is byte-fair against the fp16 GEMV, the honest way to ask whether the vector
+// MMA helps at all here.
+//
+// Why a module of its own: OpCapability CooperativeVectorNV is module-wide, so
+// the moment it appears in a module, every device that did not enable
+// VK_NV_cooperative_vector rejects the WHOLE module at vkCreatePipeline.
+//
+// Accumulation: coopVecMatMulAddNV is result = W*v + bias, NOT result += W*v,
+// so a K loop must accumulate explicitly. This uses coopVecMatMulNV (no bias)
+// plus a register add; a real bias is folded in by seeding `acc` (the probe
+// passes a zero bias buffer).
+//
+// Layout: RowMajor, matrixStride = K*2 bytes. F16 is one of the types for
+// which RowMajor is legal (the optimal-layout rule is fp8-only); Thor lists the
+// F16 combo with transpose=1, but Transpose=false imposes no property check
+// (VUID-10089 constrains only Transpose==true), so this is valid.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+layout(local_size_x = 32) in;
+
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer Act {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer W {
+    float16_t data[];
+} uW;
+layout(set = 0, binding = 3) readonly buffer Bias {
+    float16_t data[];
+} uBias;
+
+struct PushConstant {
+    uint N;
+    uint K;
+};
+layout(push_constant) uniform PC {
+    PushConstant pc;
+} uPC;
+
+void main() {
+    // Distinct row block per invocation (not per workgroup): 32 invocations
+    // each own M_BLK rows.
+    const uint row0 =
+        (gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x) * M_BLK;
+    if (row0 >= uPC.pc.N) {
+        return;
+    }
+
+    coopvecNV<float16_t, M_BLK> acc;
+    // Seed the accumulator from the bias buffer (the probe passes zeros).
+    // Bias is loaded as M_BLK elements starting at the invocation's rows.
+    coopVecLoadNV(acc, uBias.data, row0 * 2u);
+
+    for (uint k0 = 0u; k0 < uPC.pc.K; k0 += K_BLK) {
+        coopvecNV<float16_t, K_BLK> v;
+        // coopVecLoadNV's offset is a BYTE offset from the start of the array,
+        // so a K step of K_BLK fp16 elements is K_BLK*2 bytes.
+        coopVecLoadNV(v, uAct.data, k0 * 2u);
+        coopvecNV<float16_t, M_BLK> t;
+        // matrixOffset is bytes too: row `row0` starts at row0*K elements,
+        // i.e. row0*K*2 bytes, and the K step adds k0*2. matrixStride = K*2.
+        coopVecMatMulNV(t, v, gl_ComponentTypeFloat16NV, uW.data,
+                        (row0 * uPC.pc.K + k0) * 2u,
+                        gl_ComponentTypeFloat16NV, M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        uPC.pc.K * 2u);
+        acc = acc + t;
+    }
+
+    // Byte offset again: M_BLK fp16 output elements start at 2*row0 bytes.
+    coopVecStoreNV(acc, uOutput.data, row0 * 2u);
+}

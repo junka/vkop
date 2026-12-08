@@ -65,14 +65,16 @@ struct DeviceTraits {
     bool coopmat_sint8_8x8x32 = false;
     bool coopmat_sint8_16x16x32 = false;
     // VK_NV_cooperative_vector: the coopVecMatMul vector MMA is live (feature
-    // bit enabled on the logical device). `coopvec_fp8` is the trait the fp8
-    // weight-GEMV probe keys on: the device lists combo 14 (input=F16,
-    // matrix=FLOAT8_E4M3, bias=F16, result=F16, transpose=0). Separate from the
-    // feature bit because a device can enable the feature and list no fp8
-    // combo. Nothing in kMatmulRules keys on either yet -- the coopvec probe
-    // reads them and [devcaps] prints them.
+    // bit enabled on the logical device). `coopvec_fp16` is the trait the fp16
+    // weight-GEMV probe keys on: the device lists the F16->F16x(F16->F16)
+    // combo (Thor combo 0). It is a TYPE match only, deliberately not the
+    // property's transpose bit -- a row-major kernel passes Transpose=false,
+    // which VUID-10089 does not constrain, while Thor lists F16 with
+    // transpose=TRUE; keying on the transpose flag would reject a kernel that
+    // is in fact legal. Nothing in kMatmulRules keys on either yet -- the
+    // coopvec probe reads them and [devcaps] prints them.
     bool cooperative_vector = false;
-    bool coopvec_fp8 = false;
+    bool coopvec_fp16 = false;
     bool subgroup_arithmetic = false;
     uint32_t subgroup_size = 32;
     uint64_t max_storage_buffer_range = 0;
@@ -232,6 +234,31 @@ struct DeviceProfile {
     // reaches the route there.
     int coop_i8_min_m = 0;
 
+    // coopvec shared-matrix VMM tile ladder. The module is built in three M_BLK
+    // variants (32/64/128 columns of W per invocation, kCoopvecMBlk / Mid /
+    // Wide); the selector picks the WIDEST rung whose m threshold is met AND
+    // that divides N -- the rung sets the kernel's gx = ceil(n/M_BLK) and its
+    // matrixInterpretation width, so a rung that does not divide n would read
+    // past the weight rows (the ladder falls back down until one divides n;
+    // 32 divides whatever 128 did, so a fallback never breaks the gate).
+    //
+    // The thresholds are the m at which the wider tile overtakes the narrower
+    // one: the tile per instruction grows with the rung while the workgroup
+    // count (N/M_BLK)*(m/32) shrinks, and the crossover is where the larger
+    // vector-MMA stops paying for its own prologue. Measured on Thor GB10B
+    // (N=K=2048, bench_route --stat min, 2026-12-08), coopvec_vmm us per M_BLK:
+    //   m=32:  93(32) 100(64) 186(128)     -> 32
+    //   m=64: 187    117     191           -> 64
+    //   m=128:305    260     208           -> 128
+    //   m=512:1067   802     734           -> 128
+    //   m=4096:8025  5957    5091          -> 128  (-37% vs the 32 default)
+    // So the optimum is min(m,128) over these rows; a rung is 0 = never pick it
+    // (stay narrower), which is the shipped default for every device that has
+    // not run this sweep -- coopvec is Thor-only so far. A device whose memory
+    // system differs sets its own crossover here, exactly as coop_i8_min_m does.
+    int coopvec_mblk_mid_min_m = 0;  // m >= this -> kCoopvecMBlkMid (64)
+    int coopvec_mblk_wide_min_m = 0; // m >= this -> kCoopvecMBlkWide (128)
+
     // Attention (ops/Attention.hpp), 0 = the op's built-in default. The
     // attributes and VKOP_ATTN_* variables of the same name still win.
     // Split-KV decode: the workgroup count the split aims for (op default 512).
@@ -339,9 +366,73 @@ enum class MatmulRoute {
     kCoopmatI8,
     kDownActFold,
     kAttnSoftmax,
+    // fp16 shared-matrix vector MMA (VK_NV_cooperative_vector). One weight band
+    // is shared by a whole workgroup of activation rows -- the "one matrix,
+    // many vectors" form the extension calls its fast path. Measured on Thor
+    // ~90 GB/s at m>=32 where the engine's own coopmat_sklast route gets
+    // 13-15 GB/s, but only ~25 GB/s at m=1 (there the workgroup's 32 lanes have
+    // no shared matrix to cooperate on, so the primitive's fast path never
+    // engages and the split-K WIDE GEMV wins by 5-7x). Gated to transB==1 (the
+    // [N,K] layout coopvec reads row-major) and m > 1. Auto-selected from the
+    // device capability (the module built and the fp16 combo present) plus the
+    // shape gate -- the m>=32 floor already excludes the m=1 regime where it
+    // loses, so no opt-in is needed. VKOP_NO_COOPVEC kills it.
+    kCoopvecVmm,
 };
 
 const char *matmul_route_tag(MatmulRoute route);
+
+// Compile-time geometry of the coopvec shared-matrix VMM module
+// (shaders/coopvec/matmul_coopvec_vmm.comp, archive keys coopvec_matmul_coopvec_vmm
+// and its _m64 / _m128 rungs). The selector's gates and the op's dispatch must
+// agree on these exactly -- a mismatch silently drops rows or reads past K, so
+// the rungs come from the same CMake cache values (VKOP_COOPVEC_MBLK /
+// VKOP_COOPVEC_MBLK_MID / VKOP_COOPVEC_MBLK_WIDE / VKOP_COOPVEC_KBLK) via
+// target_compile_definitions; the defaults below are the fallback for a
+// translation unit built without them.
+// Every rung is also the extension's per-invocation result width; all must be
+// <= maxCooperativeVectorComponents (512 on Thor), which 32/64/128 and 256 do.
+#ifndef VKOP_COOPVEC_MBLK
+#define VKOP_COOPVEC_MBLK 32
+#endif
+#ifndef VKOP_COOPVEC_MBLK_MID
+#define VKOP_COOPVEC_MBLK_MID 64
+#endif
+#ifndef VKOP_COOPVEC_MBLK_WIDE
+#define VKOP_COOPVEC_MBLK_WIDE 128
+#endif
+#ifndef VKOP_COOPVEC_KBLK
+#define VKOP_COOPVEC_KBLK 256
+#endif
+// The narrow (base) rung. coopvec_vmm_applies() only admits a shape that at
+// least one rung divides; coopvec_mblk_rung() then widens it to Mid/Wide.
+constexpr int kCoopvecMBlk = VKOP_COOPVEC_MBLK;
+constexpr int kCoopvecMBlkMid = VKOP_COOPVEC_MBLK_MID;
+constexpr int kCoopvecMBlkWide = VKOP_COOPVEC_MBLK_WIDE;
+constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
+// Workgroup width (local_size_x) of the VMM module. The kernel must return
+// BEFORE coopVecMatMulNV for a lane whose activation row is >= M, and that op
+// is collective across the workgroup -- a partial workgroup (M not a multiple
+// of LXSIZE) puts lanes on either side of a barrier-less collective, which
+// returned garbage at m=16 and lost the device under the bench_route sweep.
+// The route therefore requires M % kCoopvecLXSize == 0.
+constexpr int kCoopvecLXSize = 32;
+
+// Pure: the M_BLK rung (one of kCoopvecMBlk / Mid / Wide) the coopvec VMM
+// route should use for this shape, given a device's tile-ladder thresholds.
+// This is the whole "runtime selection" -- a function of the device profile
+// and the shape, not a per-run measurement.
+//
+// It takes the WIDEST rung whose threshold is met AND that divides n, dropping
+// a rung at a time; kCoopvecMBlk is the floor and divides whatever the wider
+// rungs do, so the result is always a legal M_BLK. mid_min_m / wide_min_m are
+// DeviceProfile::coopvec_mblk_mid_min_m / _wide_min_m; a threshold of 0 means
+// the rung is never picked.
+//
+// One definition, in core/KernelSelect, is the single source of truth: the
+// selector calls it to set MatmulPlan::coopvec_mblk, and the op calls it (via
+// the plan) so the pipeline and the dispatch grid cannot disagree.
+int coopvec_mblk_rung(int n, int m, int mid_min_m, int wide_min_m);
 
 enum class WeightKind {
     kFp16 = 0,
@@ -457,6 +548,12 @@ struct MatmulAvailability {
     bool tile_ks_split = false;
     bool tile_ks_fold = false;
     bool down_act = false;
+    // The coopvec shared-matrix VMM module (shaders/coopvec/matmul_coopvec_vmm)
+    // built and accepted by the driver. Needs both the archive key
+    // (VKOP_GLSLC_HAS_COOPVEC at build time) and the device's fp16 coopvec
+    // capability -- the op consults DeviceTraits::coopvec_fp16 before setting
+    // this, so the selector sees one boolean.
+    bool coopvec_vmm = false;
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see
@@ -496,6 +593,20 @@ struct MatmulKnobs {
     // coopmat even for M=1 shapes where it would otherwise be excluded as a
     // "waste of MMA lanes." Intended for PoC — DO NOT set in production.
     bool force_coop = false;
+    // VKOP_NO_COOPVEC: opt OUT of the coopvec shared-matrix VMM route. Default
+    // ON -- the selector takes it whenever the module built, the device has the
+    // fp16 combo, and the shape gate passes (see kCoopvecVmm and
+    // coopvec_vmm_applies). The gate's m >= 32 floor is what makes auto-selection
+    // safe: the route only loses to the split-K WIDE GEMV at m=1, which the gate
+    // already excludes.
+    //
+    // This is the same env name VulkanDevice reads to keep the coopvec feature
+    // out of vkCreateDevice (see coopvec_disabled() there). The two agree in
+    // direction: with the feature off the op cannot build the module, so av->
+    // coopvec_vmm is false and the gate already rejects. Reading it here too
+    // gives the selector a testable seam and lets bench_route A/B the route on
+    // one device without rebuilding it.
+    bool coopvec_disabled = false;
     // VKOP_COOP_SPLITK=1: opt-in coopmat + split-K hybrid kernel. When set,
     // the selector may route fp16 coopmat shapes through kCoopmatSplitK,
     // which dispatches multiple K slices of the coopmat main pass + one
@@ -556,6 +667,12 @@ struct MatmulPlan {
     // routes with these dimensions when set.
     int bm = 0;
     int bn = 0;
+    // coopvec VMM: the M_BLK rung chosen by coopvec_mblk_rung() (one of
+    // kCoopvecMBlk / Mid / Wide). 0 for every other route. The dispatcher uses
+    // it for both the pipeline choice and the grid, so it must be read, not
+    // recomputed there -- the thresholds live in the device profile, which is
+    // the selector's input.
+    int coopvec_mblk = 0;
 };
 
 // Pure: the same inputs always produce the same plan. Pipeline availability and

@@ -1,0 +1,140 @@
+#version 460
+
+// coopvec shared-matrix VMM for the engine's transB=1 weight layout.
+//
+//   A [M,K] x W [N,K] -> out [M,N]           (batch = 1)
+//
+// Why transB=1: that is the layout whose last axis is K, i.e. W[n, k] at
+// n*K + k with stride K*2 -- the exact form coopVecMatMulNV indexes with a
+// row-major matrix (matrixOffset = (row*K + k)*2, matrixStride = K*2). The
+// transB=0 form is [K, N], which coopvec would only reach through
+// transpose = true; that path is NOT used here (it was measured wrong on Thor,
+// see the memory note), so the route is gated on transB == 1.
+//
+// Geometry (one workgroup):
+//   invocation lid -> activation row a = wg.y*32 + lid
+//                  -> weight rows   [wg.x*M_BLK, +M_BLK)   (UNIFORM for the wg)
+//   grid = (N / M_BLK, ceil(M / 32))
+// The band is M_BLK rows SHARED by all 32 invocations, and the 32 invocations
+// are 32 different activation rows -- the "one matrix, many vectors" form the
+// extension calls its fast path. Giving each invocation its own weight rows
+// instead (the m=1 GEMV shape) was measured ~4x slower on Thor: with distinct
+// per-lane matrices the cooperative path has nothing to share.
+//
+// MEASURED CEILING AND WHY THE OBVIOUS FIX DOES NOT HELP (Thor, 2026-12-08):
+// the kernel runs at ~4 TFLOP/s and its time scales LINEARLY with M, i.e. it is
+// issue/latency bound, not DRAM-traffic bound. The tempting optimization is to
+// note that with this grid every one of the M/32 row-groups re-reads the same
+// weight band, so DRAM traffic is N*K*2*(M/32), and to loop several activation
+// blocks inside one workgroup with a loop-invariant matrixOffset so the band is
+// reused out of L2 (the A_BLOCKS idea). That was implemented and MEASURED, and
+// it is a REGRESSION across every M (m=128: 305 -> 350 us; m=4096: 8029 ->
+// 8371 us): the kernel is bound by the coopVecMatMulNV issue rate and by
+// occupancy, not by weight bandwidth, so cutting the workgroup count only
+// starves the SM. Do not re-add the loop without a different reason. The lever
+// that DID work is the one hypothesized here: a larger tile per instruction
+// (M_BLK). This source is built at M_BLK = 32 / 64 / 128 and the selector picks
+// the rung per shape (core::coopvec_mblk_rung, from the device profile's
+// thresholds); M_BLK=128 wins 32-37% over the old 32-only default once m >= 128.
+// See DeviceProfile::coopvec_mblk_* for the measured per-rung table. M_BLK must
+// stay <= maxCooperativeVectorComponents (512 on Thor); the wider rung also has
+// to divide N, which is why the ladder is a ladder and not a constant.
+//
+// K is walked in K_BLK steps because K (2048, 6144) exceeds
+// maxCooperativeVectorComponents (512 on Thor); K_BLK must be <= that and a
+// divisor of K. M_BLK must be <= that too. K >= 2*K_BLK is required because the
+// first K step seeds the accumulator (coopVecMatMulNV has no bias/accumulate
+// form; K_BLK is the seed and K_BLK*2 is the first real accumulate step).
+//
+// Collective-op safety: coopVecMatMulNV is a workgroup-collective. A lane whose
+// activation row is out of range MUST NOT return on its own, or it leaves the
+// rest of the workgroup on the other side of a barrier-less collective. The
+// selector guarantees M % LXSIZE == 0, and wg.y*LXSIZE is a multiple of LXSIZE,
+// so a workgroup is either wholly in range or wholly out -- the `return` below
+// fires for every lane at once. (This is the m=16 DEVICE_LOST bug: a partial
+// 32-lane group must never reach the collective.)
+//
+// This is a SEPARATE MODULE on purpose: OpCapability CooperativeVectorNV is
+// module-wide, so a device that did not enable VK_NV_cooperative_vector rejects
+// the whole pipeline if the capability shares a module with anything else.
+//
+// Epilogue: none. The route is gated off for fused/attention/down_act forms, so
+// this kernel only ever computes the plain product.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+#ifndef LXSIZE
+#define LXSIZE 32
+#endif
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+
+layout(local_size_x = LXSIZE) in;
+
+// Descriptor order matches the MatMul op's storage bindings: 0 = out, 1 = A,
+// 2 = W (B). Bindings 3.. are unused by this kernel; they exist in the op's
+// shared descriptor set but this shader does not declare them.
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer InA {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer InB {
+    float16_t data[];
+} uW;
+
+// The op pushes matmul::GpuMatMulParam (128 bytes); only M, N, K are read here.
+// The rest is padded so the shader block matches the push range exactly.
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int _pad[29];
+} uPC;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint a = gl_WorkGroupID.y * LXSIZE + lid;
+    if (a >= uint(uPC.M)) {
+        return;
+    }
+    const uint rowbase = gl_WorkGroupID.x * M_BLK;
+    if (rowbase >= uint(uPC.N)) {
+        return;
+    }
+
+    const uint a_row0 = a * uint(uPC.K);
+    const uint w_row0 = rowbase * uint(uPC.K);
+
+    // First K step seeds the accumulator (coopVecMatMulNV has no bias term and
+    // there is no "accumulate into" form).
+    coopvecNV<float16_t, K_BLK> v0;
+    coopVecLoadNV(v0, uAct.data, a_row0 * 2u);
+    coopvecNV<float16_t, M_BLK> acc;
+    coopVecMatMulNV(acc, v0, gl_ComponentTypeFloat16NV, uW.data,
+                    w_row0 * 2u, gl_ComponentTypeFloat16NV, M_BLK, K_BLK,
+                    gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                    uint(uPC.K) * 2u);
+
+    for (int k0 = K_BLK; k0 < uPC.K; k0 += K_BLK) {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, (a_row0 + uint(k0)) * 2u);
+        coopvecNV<float16_t, M_BLK> t;
+        coopVecMatMulNV(t, v, gl_ComponentTypeFloat16NV, uW.data,
+                        (w_row0 + uint(k0)) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        uint(uPC.K) * 2u);
+        acc = acc + t;
+    }
+
+    coopVecStoreNV(acc, uOutput.data, (a * uint(uPC.N) + rowbase) * 2u);
+}

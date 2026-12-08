@@ -542,23 +542,33 @@ int main(int argc, char **argv) {
         printf("  probe: O[0]=%f O[1]=%f O[N-1]=%f\n", out_f(O->data()[0]),
                out_f(O->data()[1]), out_f(O->data()[s.N - 1]));
         bool ok = true;
-        for (int j = 0; j < s.N; ++j) {
-            uint16_t v = O->data()[j];
-            float f = out_f(v);
-            float want =
-                w4_mode ? core::ITensor::fp16_to_fp32(core::ITensor::fp32_to_fp16(
+        // Every row of A is all-ones, so every output row must be identical
+        // (K * wpat(j)). Checking all M rows, not just row 0, is what catches a
+        // route that computes the right value into the wrong row -- the exact
+        // failure mode a new GEMM route has, and one row 0 alone cannot see.
+        const int probe_rows = std::max(1, bench_m);
+        for (int i = 0; i < probe_rows && ok; ++i) {
+            for (int j = 0; j < s.N; ++j) {
+                uint16_t v = O->data()[static_cast<size_t>(i) * s.N + j];
+                float f = out_f(v);
+                float want =
+                    w4_mode
+                        ? core::ITensor::fp16_to_fp32(core::ITensor::fp32_to_fp16(
                               static_cast<float>(s.K) *
                               w4dec(w4_fmt, w4code(j))))
                         : static_cast<float>(s.K) * static_cast<float>(wpat(j));
-            if (act_bf16) {
-                want = core::bf16_to_float(core::float_to_bf16(want));
-            }
-            if (w4_mode ? std::fabs(f - want) > 2e-3f * std::fabs(want) + 1e-2f
+                if (act_bf16) {
+                    want = core::bf16_to_float(core::float_to_bf16(want));
+                }
+                if (w4_mode
+                        ? std::fabs(f - want) > 2e-3f * std::fabs(want) + 1e-2f
                         : f != want) {
-                ok = false;
-                printf("  MISMATCH at col %d: got %f, want %f (K*wpat(%d))\n",
-                       j, f, want, j);
-                break;
+                    ok = false;
+                    printf("  MISMATCH at row %d col %d: got %f, want %f "
+                           "(K*wpat(%d))\n",
+                           i, j, f, want, j);
+                    break;
+                }
             }
         }
         if (!ok) {

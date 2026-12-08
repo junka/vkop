@@ -239,6 +239,12 @@ struct Args {
     // so the prefill tile can be compared against the fp16-A fallback in one
     // run. Only meaningful with --weight int8.
     bool w8a8 = false;
+    // --transb: build B as [N, K] and set transB=1, the layout the checkpoint
+    // exports and the only one the coopvec shared-matrix route reads (it needs
+    // K-contiguous rows). Without this the sweep's [K, N] weights keep the
+    // coopvec candidate on a shape its gate rejects, so it would always dedup
+    // into the auto route and the sweep could not rank it.
+    bool transb = false;
     // KV cache format for the attention sweep. Each is a different reader in
     // attention.comp (cache_fp8 / cache_nv branches), with its own row layout,
     // so a route's ranking does not carry over between them -- the six
@@ -373,10 +379,12 @@ bool parse_args(int argc, char **argv, Args &a) {
             a.dev = std::atoi(val().c_str());
         } else if (k == "--w8a8") {
             a.w8a8 = true;
+        } else if (k == "--transb") {
+            a.transb = true;
         } else {
             std::fprintf(stderr,
                          "usage: %s [matmul] [--weight fp16|int8|int4] [--m M] "
-                         "[--w8a8] [--shapes qwen3-2b|KxN,...] "
+                         "[--w8a8] [--transb] [--shapes qwen3-2b|KxN,...] "
                          "[--qs auto,4,8,...] "
                          "[--rounds R] [--target-ms T] [--ws-mb W] "
                          "[--csv FILE] [--dev N]\n"
@@ -446,21 +454,35 @@ struct Weight {
 Weight make_weight(WFmt fmt, int K, int N, uint32_t seed,
                    std::vector<float> *deq,
                    std::shared_ptr<VulkanDevice> dev,
-                   std::shared_ptr<VulkanCommandPool> pool) {
+                   std::shared_ptr<VulkanCommandPool> pool,
+                   bool transb = false) {
     Weight w;
     uint32_t st = seed;
     const size_t elems = static_cast<size_t>(K) * N;
     if (deq) deq->assign(elems, 0.0f);
+    // transB=1 stores B as [N, K] (row n's K values contiguous): the transposed
+    // SOURCE of the same logical weight W[n, k]. deq stays [K, N] indexed
+    // (deq[k*N + n]) so the fp32 reference and the correctness check below are
+    // unchanged -- only the bytes on the GPU move.
+    auto store = [&](auto &tensor, size_t k, size_t n, auto val, float fval) {
+        const size_t dst = transb ? (n * static_cast<size_t>(K) + k)
+                                  : (k * static_cast<size_t>(N) + n);
+        tensor[dst] = val;
+        if (deq) (*deq)[k * static_cast<size_t>(N) + n] = fval;
+    };
     if (fmt == WFmt::kFp16) {
-        auto B = std::make_shared<core::Tensor<uint16_t>>(std::vector<int>{K, N});
+        auto B = std::make_shared<core::Tensor<uint16_t>>(
+            transb ? std::vector<int>{N, K} : std::vector<int>{K, N});
         B->reserveOnCPU();
-        for (size_t i = 0; i < elems; ++i) {
-            const uint32_t r = lcg(st);
-            // Normal values in +-[1, 2): random bits would be mostly NaN/denormal.
-            const uint16_t h = static_cast<uint16_t>(0x3C00 | (r & 0x03FF) |
-                                                     ((r >> 10 & 1) << 15));
-            B->data()[i] = h;
-            if (deq) (*deq)[i] = core::ITensor::fp16_to_fp32(h);
+        for (size_t k = 0; k < static_cast<size_t>(K); ++k) {
+            for (size_t n = 0; n < static_cast<size_t>(N); ++n) {
+                const uint32_t r = lcg(st);
+                // Normal values in +-[1, 2): random bits would be mostly
+                // NaN/denormal.
+                const uint16_t h = static_cast<uint16_t>(
+                    0x3C00 | (r & 0x03FF) | ((r >> 10 & 1) << 15));
+                store(B->data(), k, n, h, core::ITensor::fp16_to_fp32(h));
+            }
         }
         B->as_storage_buffer(dev);
         B->copyToGPU(pool);
@@ -1155,7 +1177,8 @@ int main(int argc, char **argv) {
         std::vector<std::vector<std::shared_ptr<core::ITensor>>> ins;
         for (int i = 0; i < copies; ++i) {
             weights.push_back(make_weight(args.fmt, s.K, s.N, 0x1234u + 977u * i,
-                                          i == 0 ? &deq0 : nullptr, dev, pool));
+                                          i == 0 ? &deq0 : nullptr, dev, pool,
+                                          args.transb));
             std::vector<std::shared_ptr<core::ITensor>> in;
             in.push_back(args.w8a8 ? std::static_pointer_cast<core::ITensor>(Aq)
                                    : std::static_pointer_cast<core::ITensor>(A));
@@ -1191,10 +1214,17 @@ int main(int argc, char **argv) {
         // shipped default). -1 = leave the environment's value alone.
         const std::vector<int> dpas =
             args.w8a8 ? std::vector<int>{0, 1} : std::vector<int>{-1};
+        // coopvec shared-matrix VMM: auto-selected by device capability + shape
+        // gate, so cross "on" (the shipped default) against an explicit kill
+        // switch to measure it head-to-head with the engine's own route on the
+        // same shape. A shape the route's gate rejects dedups into the auto
+        // candidate, so crossing it costs nothing where it cannot apply.
+        const std::vector<int> cvs = {0, 1};
         for (int nt : notile)
         for (int wf : wides)
         for (int k5 : ks512s)
         for (int dpa : dpas)
+        for (int cv : cvs)
         for (int q : args.qs) {
             auto kn = std::make_unique<core::MatmulKnobs>(env_knobs);
             std::string desc;
@@ -1202,6 +1232,7 @@ int main(int argc, char **argv) {
             if (wf) { kn->wide_force = wf; desc += wf > 0 ? " wide=on" : " wide=off"; }
             if (k5) { kn->ksplit512_enabled = true; desc += " ks512"; }
             if (nt) { kn->tile_disabled = true; desc += " no_tile"; }
+            if (cv) { kn->coopvec_disabled = true; desc += " no_coopvec"; }
             if (dpa >= 0) {
                 kn->dp4a_enabled = dpa != 0;
                 desc += dpa ? " dp4a" : " no_dp4a";
@@ -1222,6 +1253,9 @@ int main(int argc, char **argv) {
                     char s9[32];
                     std::snprintf(s9, sizeof(s9), "%.9g", a_scale);
                     op->setAttribute({{"a_scale", s9}});
+                }
+                if (args.transb) {
+                    op->setAttribute({{"transB", "1"}});
                 }
                 op->set_runtime_device(dev, pool);
                 c.ops.push_back(std::move(op));

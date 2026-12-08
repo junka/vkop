@@ -276,6 +276,35 @@ static_assert(sizeof(MatMulDownActBdaArgs) == 112,
 
 } // namespace matmul
 
+// The coopvec VMM tile ladder on the op side. MatmulPlan::coopvec_mblk carries
+// the M_BLK the selector chose (core::coopvec_mblk_rung, from the device
+// profile's thresholds); these map it to the op's three pipeline rungs. Keeping
+// the mapping here, next to the array declarations, means the rung order used
+// by the dispatcher and by coopvec_vmm_pipeline() cannot drift.
+static inline int coopvec_mblk_index(int mblk) {
+    if (mblk == core::kCoopvecMBlkMid) {
+        return 1;
+    }
+    if (mblk == core::kCoopvecMBlkWide) {
+        return 2;
+    }
+    if (mblk == core::kCoopvecMBlk) {
+        return 0;
+    }
+    return -1;
+}
+
+static inline const char *coopvec_vmm_archive_key(int mblk) {
+    switch (coopvec_mblk_index(mblk)) {
+    case 1:
+        return "coopvec_matmul_coopvec_vmm_m64";
+    case 2:
+        return "coopvec_matmul_coopvec_vmm_m128";
+    default:
+        return "coopvec_matmul_coopvec_vmm";
+    }
+}
+
 // Image (image2DArray NCHW->RGBA) implementation. Uses cooperative matrix
 // extensions on supported GPUs (KHR coop / NV tensorcore).
 class MatMulImage : public Operator {
@@ -1504,6 +1533,19 @@ class MatMulBuffer : public BufferFactory {
         sel_av.tile_ks_split = true;
         sel_av.tile_ks_fold = true;
         sel_av.down_act = true;
+        // Optimistic: built lazily on the first dispatch that selects it (see
+        // coopvec_vmm_pipeline()), and cleared + retried if the archive key or
+        // the device capability is missing. The device fp16 combo is folded in
+        // here so the selector sees one boolean -- this is the "device
+        // capability" half of the auto-selection; the shape gate lives in
+        // coopvec_vmm_applies(). Probe the BASE rung (M_BLK): all three rungs
+        // are one source under one VKOP_GLSLC_HAS_COOPVEC gate, so their keys
+        // arrive together, and the selector's ladder then widens per shape. A
+        // device that has the capability but a build missing a wider rung's key
+        // would fail loud at dispatch, not silently -- see the kCoopvecVmm arm.
+        sel_av.coopvec_vmm =
+            !core::matmul_knobs().coopvec_disabled &&
+            coopvec_vmm_pipeline(core::kCoopvecMBlk) != nullptr;
         // Optimistic like the others: a driver refusal or an archive without
         // the key clears it below and re-runs the table, which drops the shape
         // onto the byte WIDE / 4-column GEMV instead. Probe lazily -- the
@@ -2189,6 +2231,39 @@ class MatMulBuffer : public BufferFactory {
             }
             submit(&para_, batch * m, 1, 1);
             return;
+        }
+
+        // coopvec shared-matrix VMM (fp16, transB=1, m>1). The kernel writes
+        // fp16 straight to the output, so it needs no scratch or pack tail --
+        // a single dispatch, like the plain coopmat but with one workgroup per
+        // (M_BLK row band x 32 activation rows). The selector's gate has
+        // already guaranteed batch == 1 (rep folds and bf16 are excluded).
+        if (plan.route == core::MatmulRoute::kCoopvecVmm) {
+            // The selector's ladder picked the M_BLK rung for this shape; the
+            // same value drives the pipeline choice and the grid, so the band
+            // the workgroup covers is the one the kernel was built for.
+            const int mblk =
+                plan.coopvec_mblk > 0 ? plan.coopvec_mblk : core::kCoopvecMBlk;
+            if (VulkanPipeline *pipe = coopvec_vmm_pipeline(mblk)) {
+                const int rung = coopvec_mblk_index(mblk);
+                set_route(plan.tag, batch, m, n, k, rep);
+                fillDescriptorWrites(coopvec_vmm_ds_[rung][m_id_]);
+                pipe->updateDescriptorSets(ds_writes_);
+                m_cmd_->bind(*pipe, coopvec_vmm_ds_[rung][m_id_]);
+                m_cmd_->push_constants(*pipe, sizeof(matmul::GpuMatMulParam),
+                                       &para_);
+                dispatch_and_record(UP_DIV(n, mblk), UP_DIV(m, 32), 1, &para_);
+                return;
+            }
+            // Unreachable in practice: availability above probes the pipeline,
+            // so a null here means the build failed between selection and
+            // dispatch. Rather than run a route's fallback silently, fail loud
+            // -- a silent fallback on a mis-gated route is how a wrong answer
+            // ships (see the int8-A guard above).
+            throw std::runtime_error(
+                "vkop: MatMul " + get_name() +
+                " selected coopvec_vmm but its pipeline is unavailable (no "
+                "archive key or the driver refused the module)");
         }
 
         // Cooperative-matrix fp16 path (Intel ARL subgroup MMA): ONE dispatch
@@ -4178,6 +4253,69 @@ class MatMulBuffer : public BufferFactory {
         return cached.get();
     }
 
+    // Build a coopvec shared-matrix VMM pipeline rung on first use. mblk is one
+    // of kCoopvecMBlk / Mid / Wide; the archive key and the array slot follow
+    // from it. Returns null when the archive has no key for that rung (built
+    // without VKOP_ENABLE_COOPVEC, an old glslc, or a CMake series that does not
+    // ship the wider rung) or the driver refuses the module -- either latches -1
+    // on that rung so later rounds skip the attempt. The device capability is
+    // checked by the caller's availability flag, but re-checked here so a device
+    // without it cannot even reach a build attempt.
+    VulkanPipeline *coopvec_vmm_pipeline(int mblk) {
+        const int rung = coopvec_mblk_index(mblk);
+        if (rung < 0) {
+            return nullptr;
+        }
+        if (coopvec_vmm_state_[rung] == -1) {
+            return nullptr;
+        }
+        if (coopvec_vmm_pipeline_[rung]) {
+            return coopvec_vmm_pipeline_[rung].get();
+        }
+        if (fp16_ == 0 || !m_dev_->device_traits().coopvec_fp16) {
+            coopvec_vmm_state_[rung] = -1;
+            return nullptr;
+        }
+        const char *key = coopvec_vmm_archive_key(mblk);
+        if (!archive_has_spv(key)) {
+            coopvec_vmm_state_[rung] = -1;
+            std::fprintf(stderr,
+                         "[vkop] coopvec_vmm: archive has no %s key (built "
+                         "without VKOP_ENABLE_COOPVEC or an old glslc); route "
+                         "disabled\n",
+                         key);
+            return nullptr;
+        }
+        try {
+            const auto spv = resolve_spv(key);
+            const bool uab =
+                update_after_bind_ &&
+                m_dev_->is_support_descriptor_update_after_bind();
+            // Seven storage bindings, the op's own layout: the kernel reads
+            // 0=out, 1=A, 2=W and leaves the rest unread, but the descriptor
+            // set is filled from objs_ (7 slots), so the layout must match.
+            coopvec_vmm_pipeline_[rung] = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), uab, 0, pipeline_cache_);
+            for (int i = 0; i < vkop::kInflight; ++i) {
+                coopvec_vmm_ds_[rung][i] =
+                    coopvec_vmm_pipeline_[rung]->allocDescriptorSets();
+            }
+            coopvec_vmm_state_[rung] = 1;
+        } catch (const std::exception &e) {
+            coopvec_vmm_pipeline_[rung].reset();
+            coopvec_vmm_state_[rung] = -1;
+            std::fprintf(stderr,
+                         "[vkop] coopvec_vmm pipeline (%s) rejected (%s); route "
+                         "disabled\n",
+                         key, e.what());
+            return nullptr;
+        }
+        return coopvec_vmm_pipeline_[rung].get();
+    }
+
     bool try_bf16_w4_coop(const std::shared_ptr<core::ITensor> &scale,
                           int m, int n, int k) {
         const auto &caps = m_dev_->shader_caps();
@@ -5545,6 +5683,18 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet coop_i8_ds_[vkop::kInflight] = {nullptr};
     int coop_i8_bm_ = 16;
     int coop_i8_bn_ = 32;
+    // coopvec_vmm_pipeline_* runs the fp16 shared-matrix vector-MMA kernel
+    // (VK_NV_cooperative_vector; its own module because OpCapability
+    // CooperativeVectorNV is module-wide). Three rungs of the same source
+    // compiled at M_BLK = 32 / 64 / 128 (kCoopvecMBlk / Mid / Wide, archive keys
+    // coopvec_matmul_coopvec_vmm[_m64|_m128]); the selector picks one per shape
+    // via coopvec_mblk_rung() and carries it on MatmulPlan::coopvec_mblk. Built
+    // lazily on the first dispatch that selects that rung; a missing archive key
+    // or a driver refusal latches -1 on that rung so every later round falls
+    // back without re-attempting.
+    std::unique_ptr<VulkanPipeline> coopvec_vmm_pipeline_[3];
+    VkDescriptorSet coopvec_vmm_ds_[3][vkop::kInflight] = {{nullptr}};
+    int coopvec_vmm_state_[3] = {0, 0, 0}; // 0 = untried, 1 = built, -1 = gone
     std::unique_ptr<VulkanPipeline> pack_pipeline_;
     std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
     VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};
