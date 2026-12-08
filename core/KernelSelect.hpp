@@ -378,6 +378,16 @@ enum class MatmulRoute {
     // shape gate -- the m>=32 floor already excludes the m=1 regime where it
     // loses, so no opt-in is needed. VKOP_NO_COOPVEC kills it.
     kCoopvecVmm,
+    // coopvec shared-matrix VMM with the SwiGLU gate/up fold fused into the
+    // dispatch (shaders/coopvec/matmul_coopvec_vmm_act_ilv.comp). One dispatch
+    // computes gate = Wg.x and up = Wu.x in its two halves and stores
+    // silu(gate)*up -- the engine's own swiglu fold (fuse_swiglu_gate_up) but on
+    // the shared-matrix geometry. It reads the converter's EXISTING interleaved
+    // [2*N_up, K] transB=1 weight (rows 8q+r gate, 8q+4+r up), so it needs no
+    // converter change; the gate/up pair is assembled with a scalar shuffle
+    // inside the kernel. Measured on Thor 2.4-2.9x the engine's own tiled128
+    // swiglu route at m>=128 (2026-12-08, N=K=2048), correct to ~9e-4.
+    kCoopvecSwiglu,
 };
 
 const char *matmul_route_tag(MatmulRoute route);
@@ -554,6 +564,12 @@ struct MatmulAvailability {
     // capability -- the op consults DeviceTraits::coopvec_fp16 before setting
     // this, so the selector sees one boolean.
     bool coopvec_vmm = false;
+    // The coopvec SwiGLU-folded sibling (matmul_coopvec_vmm_swiglu). Same
+    // capability gate as coopvec_vmm -- the two modules are built together by
+    // VKOP_GLSLC_HAS_COOPVEC and need the same fp16 combo -- but a separate
+    // flag, because a build or driver that took one and not the other must not
+    // let the selector admit a shape the dispatch then cannot run.
+    bool coopvec_swiglu = false;
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see

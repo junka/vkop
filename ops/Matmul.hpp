@@ -305,6 +305,20 @@ static inline const char *coopvec_vmm_archive_key(int mblk) {
     }
 }
 
+// The SwiGLU-folded sibling's keys: same ladder, same suffix scheme, a
+// different source module (it applies silu(gate)*up and reads the interleaved
+// [2*N_up, K] weight).
+static inline const char *coopvec_swiglu_archive_key(int mblk) {
+    switch (coopvec_mblk_index(mblk)) {
+    case 1:
+        return "coopvec_matmul_coopvec_vmm_swiglu_m64";
+    case 2:
+        return "coopvec_matmul_coopvec_vmm_swiglu_m128";
+    default:
+        return "coopvec_matmul_coopvec_vmm_swiglu";
+    }
+}
+
 // Image (image2DArray NCHW->RGBA) implementation. Uses cooperative matrix
 // extensions on supported GPUs (KHR coop / NV tensorcore).
 class MatMulImage : public Operator {
@@ -1546,6 +1560,11 @@ class MatMulBuffer : public BufferFactory {
         sel_av.coopvec_vmm =
             !core::matmul_knobs().coopvec_disabled &&
             coopvec_vmm_pipeline(core::kCoopvecMBlk) != nullptr;
+        // The SwiGLU sibling is a separate module; a build or driver that took
+        // one and not the other must be visible to the selector separately.
+        sel_av.coopvec_swiglu =
+            !core::matmul_knobs().coopvec_disabled &&
+            coopvec_swiglu_pipeline(core::kCoopvecMBlk) != nullptr;
         // Optimistic like the others: a driver refusal or an archive without
         // the key clears it below and re-runs the table, which drops the shape
         // onto the byte WIDE / 4-column GEMV instead. Probe lazily -- the
@@ -2125,7 +2144,15 @@ class MatMulBuffer : public BufferFactory {
             const bool gemv_transb =
                 transB_ && (plan.route == core::MatmulRoute::kKsplit ||
                             plan.route == core::MatmulRoute::kKsplit512);
-            if (gemv || gemv_transb) {
+            if (plan.route == core::MatmulRoute::kCoopvecSwiglu) {
+                // The coopvec SwiGLU kernel applies silu(gate)*up ITSELF, in
+                // the same dispatch as the two matmuls. Nothing to fold here:
+                // falling through to the scratch+pack arm below would repoint
+                // objs_[0] at a scratch buffer and run the pack pass, applying
+                // the activation a second time to already-activated values.
+                // (Its output tensor is the folded [batch, m, n/2] and the
+                // kernel writes it directly.)
+            } else if (gemv || gemv_transb) {
                 para_.wide = 2;
             } else if (plan.route == core::MatmulRoute::kTiled &&
                        coop8_eligible(m, n, k) && coop8_pipeline() != nullptr) {
@@ -2236,8 +2263,9 @@ class MatMulBuffer : public BufferFactory {
         // coopvec shared-matrix VMM (fp16, transB=1, m>1). The kernel writes
         // fp16 straight to the output, so it needs no scratch or pack tail --
         // a single dispatch, like the plain coopmat but with one workgroup per
-        // (M_BLK row band x 32 activation rows). The selector's gate has
-        // already guaranteed batch == 1 (rep folds and bf16 are excluded).
+        // (M_BLK row band x 32 activation rows). The selector's gate enforces
+        // batch == 1 (the kernel dispatches one z layer); an earlier version of
+        // this comment claimed that without the gate actually checking it.
         if (plan.route == core::MatmulRoute::kCoopvecVmm) {
             // The selector's ladder picked the M_BLK rung for this shape; the
             // same value drives the pipeline choice and the grid, so the band
@@ -2263,6 +2291,34 @@ class MatMulBuffer : public BufferFactory {
             throw std::runtime_error(
                 "vkop: MatMul " + get_name() +
                 " selected coopvec_vmm but its pipeline is unavailable (no "
+                "archive key or the driver refused the module)");
+        }
+
+        // coopvec shared-matrix VMM with the SwiGLU gate/up fold fused in
+        // (kCoopvecSwiglu). Same geometry as the plain VMM arm above, but the
+        // kernel also applies silu(gate)*up and reads the interleaved
+        // [2*n_up, K] weight, so `n` here is the PRE-fold width 2*n_up and the
+        // output has n/2 columns. The grid walks the weight rows (2*n_up) in
+        // M_BLK bands; each band writes M_BLK/2 output columns.
+        if (plan.route == core::MatmulRoute::kCoopvecSwiglu) {
+            const int mblk =
+                plan.coopvec_mblk > 0 ? plan.coopvec_mblk : core::kCoopvecMBlk;
+            if (VulkanPipeline *pipe = coopvec_swiglu_pipeline(mblk)) {
+                const int rung = coopvec_mblk_index(mblk);
+                set_route(plan.tag, batch, m, n, k, rep);
+                fillDescriptorWrites(coopvec_swiglu_ds_[rung][m_id_]);
+                pipe->updateDescriptorSets(ds_writes_);
+                m_cmd_->bind(*pipe, coopvec_swiglu_ds_[rung][m_id_]);
+                // The kernel reads n as the weight row count (2*n_up) and
+                // halves it for both the store stride and the column index.
+                m_cmd_->push_constants(*pipe, sizeof(matmul::GpuMatMulParam),
+                                       &para_);
+                dispatch_and_record(UP_DIV(n, mblk), UP_DIV(m, 32), 1, &para_);
+                return;
+            }
+            throw std::runtime_error(
+                "vkop: MatMul " + get_name() +
+                " selected coopvec_swiglu but its pipeline is unavailable (no "
                 "archive key or the driver refused the module)");
         }
 
@@ -4262,28 +4318,47 @@ class MatMulBuffer : public BufferFactory {
     // checked by the caller's availability flag, but re-checked here so a device
     // without it cannot even reach a build attempt.
     VulkanPipeline *coopvec_vmm_pipeline(int mblk) {
+        return coopvec_ladder_pipeline(mblk, /*swiglu=*/false);
+    }
+
+    VulkanPipeline *coopvec_swiglu_pipeline(int mblk) {
+        return coopvec_ladder_pipeline(mblk, /*swiglu=*/true);
+    }
+
+    // Shared builder for the two coopvec shared-matrix rungs ladders (plain VMM
+    // and its SwiGLU-folded sibling). Same geometry, same descriptor contract
+    // (7 storage bindings, GpuMatMulParam), same lazy-build + latch pattern;
+    // only the archive key family differs, and that follows from `swiglu`.
+    VulkanPipeline *coopvec_ladder_pipeline(int mblk, bool swiglu) {
         const int rung = coopvec_mblk_index(mblk);
         if (rung < 0) {
             return nullptr;
         }
-        if (coopvec_vmm_state_[rung] == -1) {
+        std::unique_ptr<VulkanPipeline> *slot =
+            swiglu ? &coopvec_swiglu_pipeline_[rung] : &coopvec_vmm_pipeline_[rung];
+        int *state = swiglu ? &coopvec_swiglu_state_[rung]
+                            : &coopvec_vmm_state_[rung];
+        VkDescriptorSet(*ds)[vkop::kInflight] =
+            swiglu ? coopvec_swiglu_ds_ : coopvec_vmm_ds_;
+        if (*state == -1) {
             return nullptr;
         }
-        if (coopvec_vmm_pipeline_[rung]) {
-            return coopvec_vmm_pipeline_[rung].get();
+        if (*slot) {
+            return slot->get();
         }
         if (fp16_ == 0 || !m_dev_->device_traits().coopvec_fp16) {
-            coopvec_vmm_state_[rung] = -1;
+            *state = -1;
             return nullptr;
         }
-        const char *key = coopvec_vmm_archive_key(mblk);
+        const char *key = swiglu ? coopvec_swiglu_archive_key(mblk)
+                                 : coopvec_vmm_archive_key(mblk);
         if (!archive_has_spv(key)) {
-            coopvec_vmm_state_[rung] = -1;
+            *state = -1;
             std::fprintf(stderr,
-                         "[vkop] coopvec_vmm: archive has no %s key (built "
+                         "[vkop] %s: archive has no %s key (built "
                          "without VKOP_ENABLE_COOPVEC or an old glslc); route "
                          "disabled\n",
-                         key);
+                         swiglu ? "coopvec_swiglu" : "coopvec_vmm", key);
             return nullptr;
         }
         try {
@@ -4294,26 +4369,26 @@ class MatMulBuffer : public BufferFactory {
             // Seven storage bindings, the op's own layout: the kernel reads
             // 0=out, 1=A, 2=W and leaves the rest unread, but the descriptor
             // set is filled from objs_ (7 slots), so the layout must match.
-            coopvec_vmm_pipeline_[rung] = std::make_unique<VulkanPipeline>(
+            *slot = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(),
                 std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
                 sizeof(matmul::GpuMatMulParam), spv.first,
                 static_cast<int>(spv.second), uab, 0, pipeline_cache_);
             for (int i = 0; i < vkop::kInflight; ++i) {
-                coopvec_vmm_ds_[rung][i] =
-                    coopvec_vmm_pipeline_[rung]->allocDescriptorSets();
+                ds[rung][i] = slot->get()->allocDescriptorSets();
             }
-            coopvec_vmm_state_[rung] = 1;
+            *state = 1;
         } catch (const std::exception &e) {
-            coopvec_vmm_pipeline_[rung].reset();
-            coopvec_vmm_state_[rung] = -1;
+            slot->reset();
+            *state = -1;
             std::fprintf(stderr,
-                         "[vkop] coopvec_vmm pipeline (%s) rejected (%s); route "
+                         "[vkop] %s pipeline (%s) rejected (%s); route "
                          "disabled\n",
-                         key, e.what());
+                         swiglu ? "coopvec_swiglu" : "coopvec_vmm", key,
+                         e.what());
             return nullptr;
         }
-        return coopvec_vmm_pipeline_[rung].get();
+        return slot->get();
     }
 
     bool try_bf16_w4_coop(const std::shared_ptr<core::ITensor> &scale,
@@ -5695,6 +5770,13 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> coopvec_vmm_pipeline_[3];
     VkDescriptorSet coopvec_vmm_ds_[3][vkop::kInflight] = {{nullptr}};
     int coopvec_vmm_state_[3] = {0, 0, 0}; // 0 = untried, 1 = built, -1 = gone
+    // The SwiGLU-folded sibling of the VMM ladder (kCoopvecSwiglu): same three
+    // rungs and geometry, but it fuses the silu(gate)*up epilogue and reads the
+    // converter's interleaved [2*N_up, K] weight. Members kept parallel to the
+    // VMM's so coopvec_ladder_pipeline() can drive either by a bool.
+    std::unique_ptr<VulkanPipeline> coopvec_swiglu_pipeline_[3];
+    VkDescriptorSet coopvec_swiglu_ds_[3][vkop::kInflight] = {{nullptr}};
+    int coopvec_swiglu_state_[3] = {0, 0, 0};
     std::unique_ptr<VulkanPipeline> pack_pipeline_;
     std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
     VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};

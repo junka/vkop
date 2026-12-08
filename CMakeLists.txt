@@ -166,6 +166,13 @@ set(VKOP_COOPVEC_MBLK 32 CACHE STRING "coopvec VMM base rows per invocation")
 set(VKOP_COOPVEC_MBLK_MID 64 CACHE STRING "coopvec VMM mid rung rows")
 set(VKOP_COOPVEC_MBLK_WIDE 128 CACHE STRING "coopvec VMM wide rung rows")
 set(VKOP_COOPVEC_KBLK 256 CACHE STRING "coopvec VMM K step per vector MMA")
+# The SwiGLU sibling emits M_BLK/2 output columns per band (each output column
+# pairs a gate row with its up row), so its result-vector width is M_BLK/2.
+# Derived, not settable: a mismatch with M_BLK would fail the shader's own
+# #error, but deriving it here keeps the two impossible to set out of step.
+math(EXPR VKOP_COOPVEC_SWIGLU_OUT "${VKOP_COOPVEC_MBLK} / 2")
+math(EXPR VKOP_COOPVEC_SWIGLU_OUT_MID "${VKOP_COOPVEC_MBLK_MID} / 2")
+math(EXPR VKOP_COOPVEC_SWIGLU_OUT_WIDE "${VKOP_COOPVEC_MBLK_WIDE} / 2")
 
 if(DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK_PATH $ENV{VULKAN_SDK})
@@ -773,6 +780,60 @@ if(VKOP_GLSLC_HAS_COOPVEC)
         COMMENT "Compiling coopvec/matmul_coopvec_vmm (wide rung M_BLK=${VKOP_COOPVEC_MBLK_WIDE}) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_VMM_WIDE})
+
+    # The SwiGLU-folded sibling (shaders/coopvec/matmul_coopvec_vmm_swiglu.comp):
+    # same geometry and the same M_BLK ladder, but it computes the gate/up pair
+    # in one dispatch and stores silu(gate)*up. It reads the converter's
+    # existing interleaved [2*N_up, K] weight, so it shares the VMM's ABI (7
+    # storage bindings, GpuMatMulParam). M_OUT_BLK is M_BLK/2 -- the number of
+    # output columns one M_BLK-row band produces -- and must be passed
+    # explicitly because a coopvecNV template argument cannot be an expression.
+    set(SPIRV_FILE_COOPVEC_SWIGLU ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_swiglu.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_SWIGLU}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK}
+                -DM_OUT_BLK=${VKOP_COOPVEC_SWIGLU_OUT}
+                -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_SWIGLU}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm_swiglu (swiglu VMM) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_SWIGLU})
+
+    set(SPIRV_FILE_COOPVEC_SWIGLU_MID
+        ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_swiglu_m64.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_SWIGLU_MID}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK_MID}
+                -DM_OUT_BLK=${VKOP_COOPVEC_SWIGLU_OUT_MID}
+                -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_SWIGLU_MID}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm_swiglu (mid rung) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_SWIGLU_MID})
+
+    set(SPIRV_FILE_COOPVEC_SWIGLU_WIDE
+        ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_swiglu_m128.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+                -fshader-stage=compute -g --target-spv=spv1.3
+                -DM_BLK=${VKOP_COOPVEC_MBLK_WIDE}
+                -DM_OUT_BLK=${VKOP_COOPVEC_SWIGLU_OUT_WIDE}
+                -DK_BLK=${VKOP_COOPVEC_KBLK}
+                -o ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE}
+        DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_swiglu.comp
+        COMMENT "Compiling coopvec/matmul_coopvec_vmm_swiglu (wide rung) to SPIR-V"
+    )
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE})
 endif()
 
 # Two 512-lane split-K builds of buffer/matmul.comp (VKOP_KSPLIT512=1 host
@@ -1541,9 +1602,14 @@ if(VKOP_GLSLC_HAS_COOPVEC)
          --spv coopvec_matmul_coopvec:${SPIRV_FILE_COOPVEC}
          --spv coopvec_matmul_coopvec_vmm:${SPIRV_FILE_COOPVEC_VMM}
          --spv coopvec_matmul_coopvec_vmm_m64:${SPIRV_FILE_COOPVEC_VMM_MID}
-         --spv coopvec_matmul_coopvec_vmm_m128:${SPIRV_FILE_COOPVEC_VMM_WIDE})
+         --spv coopvec_matmul_coopvec_vmm_m128:${SPIRV_FILE_COOPVEC_VMM_WIDE}
+         --spv coopvec_matmul_coopvec_vmm_swiglu:${SPIRV_FILE_COOPVEC_SWIGLU}
+         --spv coopvec_matmul_coopvec_vmm_swiglu_m64:${SPIRV_FILE_COOPVEC_SWIGLU_MID}
+         --spv coopvec_matmul_coopvec_vmm_swiglu_m128:${SPIRV_FILE_COOPVEC_SWIGLU_WIDE})
     list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_COOPVEC} ${SPIRV_FILE_COOPVEC_VMM}
-         ${SPIRV_FILE_COOPVEC_VMM_MID} ${SPIRV_FILE_COOPVEC_VMM_WIDE})
+         ${SPIRV_FILE_COOPVEC_VMM_MID} ${SPIRV_FILE_COOPVEC_VMM_WIDE}
+         ${SPIRV_FILE_COOPVEC_SWIGLU} ${SPIRV_FILE_COOPVEC_SWIGLU_MID}
+         ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE})
 endif()
 # And the two tile-split-K modules above: same .comp, two defines, so the
 # SHADER_FILES loop cannot name them either.

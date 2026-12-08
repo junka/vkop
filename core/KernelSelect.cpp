@@ -551,6 +551,14 @@ bool coopvec_vmm_applies(const Ctx &c) {
     if (!f.transB) {
         return false;
     }
+    // batch == 1: the kernel dispatches ONE z layer and reads B as a single
+    // matrix, so a batched A would compute only slice 0 and silently ignore
+    // the rest. (The op's dispatch arm used to assert this was already
+    // guaranteed, but nothing enforced it -- a batched shape reached the route
+    // and ran the single-slice kernel.)
+    if (s.batch != 1) {
+        return false;
+    }
     // No epilogue carries over: the kernel computes the plain product only.
     if (f.down_act || f.epi_bias || f.attn_softmax || f.swiglu || f.a_int8 ||
         f.act_bf16 || f.bf16_wide) {
@@ -576,6 +584,77 @@ bool coopvec_vmm_applies(const Ctx &c) {
     // long as SOME rung divides n, the ladder lands on a legal M_BLK (the base
     // divides whatever the wider rungs do). n % kCoopvecMBlk != 0 means no rung
     // fits and the shape falls back to the engine's own route.
+    if (coopvec_mblk_rung(s.n, s.m, c.prof->coopvec_mblk_mid_min_m,
+                          c.prof->coopvec_mblk_wide_min_m) <= 0) {
+        return false;
+    }
+    if ((s.k % kCoopvecKBlk) != 0 || s.k < 2 * kCoopvecKBlk) {
+        return false;
+    }
+    return true;
+}
+
+// The coopvec SwiGLU fold: the shared-matrix VMM geometry with the gate/up
+// pair assembled and silu(g)*u applied inside the kernel. It shares every
+// geometric requirement with coopvec_vmm_applies() -- same workgroup shape,
+// same lane==row mapping, same M_BLK ladder -- and adds the two facts the
+// kernel's ABI assumes:
+//
+//   * the node is a swiglu fold (f.swiglu), and what reaches B is the
+//     converter's interleaved [2*n_up, K] transB=1 weight;
+//   * the folded output width n_up is a multiple of M_BLK/2, because one
+//     M_BLK-row weight band produces M_BLK/2 output columns (each output
+//     column consumes a gate row AND its up row). A n_up that is not a
+//     multiple of M_BLK/2 leaves a partial trailing band the kernel cannot
+//     write, and n_up % 4 == 0 is the converter's own fold precondition.
+//
+// Deliberately does NOT reuse coopvec_vmm_applies()'s full body: that one
+// rejects f.swiglu outright, and here swiglu is the whole point. The shared
+// shape gate is restated rather than factored out, because the two routes will
+// drift independently as the kernel changes.
+bool coopvec_swiglu_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    if (c.kn->coopvec_disabled || !c.av->coopvec_swiglu) {
+        return false;
+    }
+    // A folded node's MatMul carries the interleaved pair weight as B; only the
+    // fp16 transB=1 form is the layout coopvec reads row-major.
+    if (f.weight != WeightKind::kFp16 || !f.fp16 || !f.transB) {
+        return false;
+    }
+    // batch == 1, same hard requirement as coopvec_vmm_applies: one z layer.
+    if (s.batch != 1) {
+        return false;
+    }
+    // SwiGLU fold, and nothing stacked on it: a column bias, down_act or an
+    // attention epilogue needs a different kernel, and the byte/bf16 flavours
+    // have their own folds. (epi_bias is the attention QK^T path -- a swiglu
+    // there would be a different node entirely.)
+    if (!f.swiglu || f.down_act || f.epi_bias || f.attn_softmax || f.a_int8 ||
+        f.act_bf16 || f.bf16_wide) {
+        return false;
+    }
+    // n is the PRE-fold width (2*n_up); the kernel's grid walks it as weight
+    // rows. m % 32 and the m/K envelope are coopvec_vmm_applies()'s.
+    if (s.m < kCoopvecLXSize || s.m > 16384) {
+        return false;
+    }
+    if ((s.m % kCoopvecLXSize) != 0) {
+        return false;
+    }
+    // The band extent is the whole interleaved width 2*n_up = s.n, and the
+    // output width is n_up = s.n/2. Both must be M_BLK-aligned: the band for
+    // the grid (coopvec_mblk_rung divides s.n), the output for the half-width
+    // store. n_up % (M_BLK/2) is the same statement as s.n % M_BLK, restated
+    // against the quantity the kernel actually writes.
+    if ((s.n & 1) != 0) {
+        return false;
+    }
+    const int n_up = s.n / 2;
+    if ((n_up % (kCoopvecMBlk / 2)) != 0) {
+        return false;
+    }
     if (coopvec_mblk_rung(s.n, s.m, c.prof->coopvec_mblk_mid_min_m,
                           c.prof->coopvec_mblk_wide_min_m) <= 0) {
         return false;
@@ -1169,6 +1248,13 @@ const MatmulRule kMatmulRules[] = {
     //     on a shape the pre-empt did not take, which is harmless (it means the
     //     pre-empt's gate was narrower).
     {MatmulRoute::kCoopvecVmm, "coopvec_vmm", coopvec_vmm_applies, nullptr},
+    // 4g. The SwiGLU-folded sibling. Like kCoopvecVmm, in practice reached via
+    //     the pre-empt in select_matmul() (the smart selector owns the m>=128
+    //     fp16 prefill band), not this walk. It must sit ABOVE the coopmat rows
+    //     for the same reason: a folded node that the coopmat selector claimed
+    //     would compute a plain GEMM over a folded node's inputs.
+    {MatmulRoute::kCoopvecSwiglu, "coopvec_swiglu", coopvec_swiglu_applies,
+     nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
     //     is true for exactly these shapes (m > 8, byte weight), so the fp32
@@ -1687,6 +1773,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "attn_softmax";
     case MatmulRoute::kCoopvecVmm:
         return "coopvec_vmm";
+    case MatmulRoute::kCoopvecSwiglu:
+        return "coopvec_swiglu";
     }
     return "reduce";
 }
@@ -1901,6 +1989,36 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
             profile.coopvec_mblk_wide_min_m);
         if (knobs.trace) {
             std::fprintf(stderr, "[ksel] coopvec_vmm M_BLK=%d\n",
+                         p.coopvec_mblk);
+        }
+        return p;
+    }
+    // --- coopvec SwiGLU fold pre-empts the smart coopmat selector (same
+    // reason as kCoopvecVmm: the smart selector owns the m>=128 prefill band
+    // this route measured 2.4-2.9x faster on). The gate is the plain VMM gate
+    // plus the swiglu-specific shape requirements, so a folded node the coopvec
+    // kernel cannot express still falls through to the engine's own swiglu
+    // routes (WIDE GEMV / coop8 / pack) unchanged.
+    if (coopvec_swiglu_applies(c)) {
+        if (knobs.trace) {
+            std::fprintf(stderr,
+                         "[ksel] COOPVEC_SWIGLU preempts smart selector "
+                         "m=%d n=%d k=%d\n",
+                         shape.m, shape.n, shape.k);
+        }
+        MatmulPlan p;
+        p.route = MatmulRoute::kCoopvecSwiglu;
+        p.tag = "coopvec_swiglu";
+        p.device = c.prof;
+        // The weight band is 2*n_up wide (interleaved gate/up); the rung is
+        // chosen on that, since the kernel's grid counts weight rows. n here is
+        // the folded node's INPUT width 2*n_up (MatmulShape::n is pre-fold), so
+        // it is exactly the band extent coopvec_mblk_rung() must divide.
+        p.coopvec_mblk = coopvec_mblk_rung(
+            shape.n, shape.m, profile.coopvec_mblk_mid_min_m,
+            profile.coopvec_mblk_wide_min_m);
+        if (knobs.trace) {
+            std::fprintf(stderr, "[ksel] coopvec_swiglu M_BLK=%d\n",
                          p.coopvec_mblk);
         }
         return p;

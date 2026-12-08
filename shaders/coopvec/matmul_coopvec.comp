@@ -33,10 +33,12 @@
 // the moment it appears in a module, every device that did not enable
 // VK_NV_cooperative_vector rejects the WHOLE module at vkCreatePipeline.
 //
-// Accumulation: coopVecMatMulAddNV is result = W*v + bias, NOT result += W*v,
-// so a K loop must accumulate explicitly. This uses coopVecMatMulNV (no bias)
-// plus a register add; a real bias is folded in by seeding `acc` (the probe
-// passes a zero bias buffer).
+// Bias: the first K step uses coopVecMatMulAddNV (result = W*v + bias), so a
+// per-output bias costs no separate seeding load and no extra register add --
+// it rides along with the multiply that has to happen anyway. The remaining
+// steps accumulate with plain coopVecMatMulNV (there is no accumulate form).
+// Measured on Thor: this is also the cheapest way to prove the AddNV builtin is
+// implemented at all, which "listed in the property table" does not tell us.
 //
 // Layout: RowMajor, matrixStride = K*2 bytes. F16 is one of the types for
 // which RowMajor is legal (the optimal-layout rule is fp8-only); Thor lists the
@@ -88,11 +90,17 @@ void main() {
     }
 
     coopvecNV<float16_t, M_BLK> acc;
-    // Seed the accumulator from the bias buffer (the probe passes zeros).
-    // Bias is loaded as M_BLK elements starting at the invocation's rows.
-    coopVecLoadNV(acc, uBias.data, row0 * 2u);
+    // First K step: result = W*v + bias. The bias slice for this invocation's
+    // rows starts at row0 elements -> row0*2 bytes.
+    coopvecNV<float16_t, K_BLK> v0;
+    coopVecLoadNV(v0, uAct.data, 0u);
+    coopVecMatMulAddNV(acc, v0, gl_ComponentTypeFloat16NV, uW.data,
+                       (row0 * uPC.pc.K) * 2u, gl_ComponentTypeFloat16NV,
+                       uBias.data, row0 * 2u, gl_ComponentTypeFloat16NV, M_BLK,
+                       K_BLK, gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                       uPC.pc.K * 2u);
 
-    for (uint k0 = 0u; k0 < uPC.pc.K; k0 += K_BLK) {
+    for (uint k0 = K_BLK; k0 < uPC.pc.K; k0 += K_BLK) {
         coopvecNV<float16_t, K_BLK> v;
         // coopVecLoadNV's offset is a BYTE offset from the start of the array,
         // so a K step of K_BLK fp16 elements is K_BLK*2 bytes.

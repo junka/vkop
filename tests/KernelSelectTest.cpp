@@ -168,6 +168,7 @@ MatmulAvailability coop_modules() {
 MatmulAvailability coopvec_modules() {
     MatmulAvailability a = coop_modules();
     a.coopvec_vmm = true;
+    a.coopvec_swiglu = true;
     return a;
 }
 
@@ -800,6 +801,78 @@ void test_coopvec_vmm_route() {
     CHECK(coopvec_mblk_rung(2024, 4096, 64, 128) == 0); // 2024 = 8*253
 }
 
+// The SwiGLU-folded coopvec sibling. It shares the VMM gate but takes only the
+// swiglu form, and its output width is n/2, so n_up % (M_BLK/2) is a real gate.
+void test_coopvec_swiglu_route() {
+    const DeviceTraits dev = traits_thor();
+    const MatmulAvailability av = coopvec_modules();
+    // A folded node's n is the PRE-fold width 2*n_up; the model's gate/up pair
+    // is N_up=2048 -> n=4096.
+    const MatmulShape prefill = sh(1, 128, 2048, 4096);
+
+    MatmulKnobs on; // shipped default
+    MatmulKnobs off;
+    off.coopvec_disabled = true;
+
+    auto swiglu_f = [](bool transB) {
+        MatmulFeatures f = fp16_w(transB);
+        f.swiglu = true;
+        return f;
+    };
+
+    CHECK_ROUTE(select_matmul(dev, prefill, swiglu_f(true), av, MatmulKnobs()),
+                kCoopvecSwiglu);
+    CHECK(select_matmul(dev, prefill, swiglu_f(true), av, off).route !=
+          MatmulRoute::kCoopvecSwiglu);
+    // Not a swiglu node -> the plain VMM, not this route.
+    CHECK_ROUTE(select_matmul(dev, prefill, fp16_w(true), av, on), kCoopvecVmm);
+    // transB=0 (the [K, 2N] column-interleaved form) is not a layout the kernel
+    // reads; only the transB=1 [2N, K] row-interleaved fold is.
+    CHECK(select_matmul(dev, prefill, swiglu_f(false), av, on).route !=
+          MatmulRoute::kCoopvecSwiglu);
+    // A byte weight has its own folds in the engine.
+    {
+        MatmulFeatures w8 = swiglu_f(true);
+        w8.weight = WeightKind::kInt8;
+        CHECK(select_matmul(dev, prefill, w8, av, on).route !=
+              MatmulRoute::kCoopvecSwiglu);
+    }
+    // Missing module: capability alone cannot reach it.
+    CHECK(select_matmul(dev, prefill, swiglu_f(true), coop_modules(), on)
+              .route != MatmulRoute::kCoopvecSwiglu);
+
+    // Geometry gates. n=4096 -> n_up=2048, and M_BLK/2 is 16 at the base rung,
+    // so an n_up that is not a multiple of 16 leaves a partial trailing band.
+    // 2048 -> n=4096 is fine; n=4128 (n_up=2064 = 129*16? no: 2064=129*16) --
+    // use n_up=2056 = 128.5*16 to break it.
+    CHECK(select_matmul(dev, sh(1, 128, 2048, 4112), swiglu_f(true), av, on)
+              .route != MatmulRoute::kCoopvecSwiglu); // n_up=2056, not %16
+    // m must be a multiple of LXSIZE, same as the plain VMM (collective op).
+    CHECK(select_matmul(dev, sh(1, 96, 2048, 4096), swiglu_f(true), av, on)
+              .route == MatmulRoute::kCoopvecSwiglu); // 96 = 3*32
+    CHECK(select_matmul(dev, sh(1, 95, 2048, 4096), swiglu_f(true), av, on)
+              .route != MatmulRoute::kCoopvecSwiglu);
+    // K gates are the VMM's.
+    CHECK(select_matmul(dev, sh(1, 128, 1920, 4096), swiglu_f(true), av, on)
+              .route != MatmulRoute::kCoopvecSwiglu); // K % 256
+    CHECK(select_matmul(dev, sh(1, 128, 256, 4096), swiglu_f(true), av, on)
+              .route != MatmulRoute::kCoopvecSwiglu); // K < 2*K_BLK
+
+    // The rung is chosen on the band extent (n = 2*n_up), same ladder as VMM.
+    CHECK(select_matmul(dev, sh(1, 32, 2048, 4096), swiglu_f(true), av, on)
+              .coopvec_mblk == kCoopvecMBlk);
+    CHECK(select_matmul(dev, sh(1, 128, 2048, 4096), swiglu_f(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkWide);
+
+    // batch > 1: the kernel dispatches a single z layer and reads B as one
+    // matrix, so a batched A would silently use only slice 0. Neither coopvec
+    // route may be selected for it.
+    CHECK(select_matmul(dev, sh(2, 128, 2048, 4096), swiglu_f(true), av, on)
+              .route != MatmulRoute::kCoopvecSwiglu);
+    CHECK(select_matmul(dev, sh(2, 128, 2048, 2048), fp16_w(true), av, on)
+              .route != MatmulRoute::kCoopvecVmm);
+}
+
 void test_dp4a_routes() {
     const DeviceTraits dev = traits_dp4a();
     const MatmulAvailability av = dp4a_modules();
@@ -1401,6 +1474,7 @@ int main() {
     test_fallthrough_bits();
     test_dp4a_routes();
     test_coopvec_vmm_route();
+    test_coopvec_swiglu_route();
     test_mvk_routes();
     test_mvk_amd_decode();
     test_native_mma16_decode();

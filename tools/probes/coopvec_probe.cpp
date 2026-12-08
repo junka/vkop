@@ -175,7 +175,7 @@ void print_combos(const VulkanDevice &dev) {
 // would report the submit gap rather than the kernel. Returns per-dispatch ms,
 // or a negative value when the driver gave no usable timestamps.
 double time_chain(VulkanPipeline &pipe, VkDescriptorSet ds, const void *pc,
-                  size_t pc_size, int gx, int chain, int reps) {
+                  size_t pc_size, int gx, int chain, int reps, int gy = 1) {
     VulkanQueryPool ts(g_dev->getLogicalDevice(), 2);
     auto cmd = std::make_shared<VulkanCommandBuffer>(g_pool);
     // The same recording is submitted `reps` times below, so it must be
@@ -187,7 +187,12 @@ double time_chain(VulkanPipeline &pipe, VkDescriptorSet ds, const void *pc,
     for (int i = 0; i < chain; ++i) {
         cmd->bind(pipe, ds);
         cmd->push_constants(pipe, static_cast<uint32_t>(pc_size), pc);
-        cmd->dispatch(gx, 1, 1);
+        // gy is a real grid dimension, NOT folded into gx: the shared-matrix
+        // kernels index the activation row off gl_WorkGroupID.y, so flattening
+        // (dispatch(gx*gy,1,1)) leaves y==0 for every workgroup and measures
+        // only the first 32 rows -- a constant-time no-op that made m=32 and
+        // m=4096 look identical.
+        cmd->dispatch(gx, gy, 1);
         cmd->pipelineBarrier();
     }
     ts.end(cmd->get());
@@ -240,7 +245,16 @@ void run_fp16_case(const Shapes &s, bool do_timing) {
                 ITensor::fp32_to_fp16(values[(n * 3 + k) % 7]);
         }
     }
-    std::vector<uint16_t> bv(N, 0x0000); // zeros: acc seeds to 0
+    std::vector<uint16_t> bv(N);
+    // NONZERO bias. The kernel reaches coopVecMatMulAddNV (result = W*v + bias)
+    // for its first K step, so a zero bias would pass whether the driver
+    // implements that builtin or silently ignores it -- the exact "listed in
+    // the property table" trap that fp8 and the loader both fell into. A
+    // nonuniform value makes the check discriminate: got == W*v only if the
+    // bias was dropped. Kept small so the fp16 sum stays in range.
+    for (int n = 0; n < N; ++n) {
+        bv[n] = ITensor::fp32_to_fp16(static_cast<float>(n % 5) - 2.0F);
+    }
 
     act->fillToCPU(av);
     w->fillToCPU(wv);
@@ -311,7 +325,7 @@ void run_fp16_case(const Shapes &s, bool do_timing) {
     int bad = 0;
     float worst = 0.0F;
     for (int n = 0; n < N; ++n) {
-        float want = 0.0F;
+        float want = static_cast<float>(n % 5) - 2.0F; // the nonzero bias
         for (int k = 0; k < K; ++k) {
             want += values[(n * 3 + k) % 7]; // act is 1.0
         }
@@ -731,11 +745,503 @@ void run_vmm_case(const VmmShapes &s, const VmmKernel &vk) {
     }
     const double gb =
         static_cast<double>(wbytes) / 1e9; // weight bytes actually read
-    const double ms = time_chain(pipe, ds, &pc, sizeof(pc), gx * gy, 4, 20);
+    const double ms = time_chain(pipe, ds, &pc, sizeof(pc), gx, 4, 20, gy);
     std::printf("  %s/%s M=%-4d K=%-6d N=%-6d %7.4f ms %7.1f GB/s (worst rel "
                 "%g)\n",
                 s.name, lay, M, K, N, ms, gb * 1e3 / ms,
                 static_cast<double>(worst));
+}
+
+// SwiGLU gate/up epilogue through coopvec's COMPONENT-WISE builtins -- the
+// second half of the builtin survey (the first was coopVecMatMulAddNV, now
+// exercised by run_fp16_case's nonzero bias). This exists to answer one
+// question on real hardware: does this driver IMPLEMENT the coopvec
+// component-wise ops that glslang happily compiles?
+//
+//   out[n] = silu(gate[n]) * up[n],  gate = Wg*v, up = Wu*v
+//
+// The property table listing VK_NV_cooperative_vector says nothing about
+// whether exp()/div/mul on a coopvecNV are implemented (fp8 E4M3 is listed on
+// Thor and is a trap), so the kernel is compiled with the ops and the result is
+// checked numerically. glslang lowering them to OpExtInst Exp / OpFDiv on a
+// OpTypeVectorIdEXT is likewise only a front-end fact.
+//
+// Weights are kept SMALL (values/64): silu(g)*u squares the magnitude, and at
+// the probe's usual {0..6} weights the fp16 product overflows to inf at
+// K=2048, which would mask a real answer in noise.
+//
+// Driven from COOPVEC_ACT_SPV (a raw .spv), so it needs no CMake key yet.
+void run_act_case(const Shapes &s) {
+    const int K = s.K, N = s.N;
+    static const float values[7] = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    const char *spv_path = std::getenv("COOPVEC_ACT_SPV");
+
+    // [N, K] row-major weights, the layout the kernel reads (same as the GEMV).
+    auto wg = std::make_shared<Tensor<uint16_t>>(std::vector<int>{N, K});
+    auto wu = std::make_shared<Tensor<uint16_t>>(std::vector<int>{N, K});
+    auto act = std::make_shared<Tensor<uint16_t>>(std::vector<int>{K});
+    auto ones = std::make_shared<Tensor<uint16_t>>(std::vector<int>{256});
+    auto out = std::make_shared<Tensor<uint16_t>>(std::vector<int>{N});
+
+    // Small weights: silu(g)*u SQUARES the contraction's magnitude, and fp16
+    // tops out at 65504. At K=6144 the accumulator reaches ~3*K*mag, so even
+    // 1/64 makes the product 82944 -> inf, which would look like a kernel
+    // failure. 1/128 keeps the worst product near 27000. (A real gate/up is
+    // O(1)-O(40) after RMSNorm, so this is a probe artifact, not a kernel
+    // limit -- but it is the kind of artifact that makes a passing builtin
+    // look broken.)
+    const float scale = 1.0F / 128.0F;
+    std::vector<uint16_t> gv(static_cast<size_t>(N) * K), uv(gv.size());
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const size_t i = static_cast<size_t>(n) * K + k;
+            // gate and up use different patterns so a swapped binding shows.
+            gv[i] = ITensor::fp32_to_fp16(values[(n * 3 + k) % 7] * scale);
+            uv[i] = ITensor::fp32_to_fp16(values[(n * 5 + k * 2) % 7] * scale);
+        }
+    }
+    wg->fillToCPU(gv);
+    wu->fillToCPU(uv);
+    act->fillToCPU(std::vector<uint16_t>(K, 0x3C00)); // 1.0
+    ones->fillToCPU(std::vector<uint16_t>(256, 0x3C00));
+    auto wgb = wg->as_storage_buffer(g_dev);
+    wg->copyToGPU(g_pool);
+    auto wub = wu->as_storage_buffer(g_dev);
+    wu->copyToGPU(g_pool);
+    auto ab = act->as_storage_buffer(g_dev);
+    act->copyToGPU(g_pool);
+    auto nb = ones->as_storage_buffer(g_dev);
+    ones->copyToGPU(g_pool);
+    auto ob = out->as_storage_buffer(g_dev);
+    out->toGPU();
+
+    std::vector<uint32_t> spv;
+    {
+        FILE *f = std::fopen(spv_path, "rb");
+        if (!f) {
+            std::printf("SKIP: %s: open %s failed\n", s.name, spv_path);
+            return;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        spv.resize(static_cast<size_t>(n) / 4);
+        if (std::fread(spv.data(), 1, static_cast<size_t>(n), f) !=
+            static_cast<size_t>(n)) {
+            std::fclose(f);
+            return;
+        }
+        std::fclose(f);
+    }
+
+    std::vector<VkDescriptorType> types(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    struct PC {
+        uint32_t N;
+        uint32_t K;
+    } pc{static_cast<uint32_t>(N), static_cast<uint32_t>(K)};
+    VulkanPipeline pipe(g_dev->getLogicalDevice(), types, sizeof(PC),
+                        spv.data(), static_cast<int>(spv.size() * 4), false, 0);
+    VkDescriptorSet ds = pipe.allocDescriptorSets();
+    std::vector<std::shared_ptr<VulkanBuffer>> bufs = {ob, ab, wgb, wub, nb};
+    std::vector<VkDescriptorBufferInfo> infos(5);
+    std::vector<VkWriteDescriptorSet> writes(5);
+    for (int i = 0; i < 5; ++i) {
+        infos[i] = *std::get<VkDescriptorBufferInfo *>(
+            bufs[i]->getDescriptorInfo());
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    pipe.updateDescriptorSets(writes);
+
+    const uint32_t rows_per_wg = 32u * g_mblk;
+    if (N % static_cast<int>(rows_per_wg) != 0) {
+        std::printf("FAIL: %s: N=%d not a multiple of 32*M_BLK=%u\n", s.name, N,
+                    rows_per_wg);
+        failures++;
+        return;
+    }
+    auto cmd = std::make_shared<VulkanCommandBuffer>(g_pool);
+    cmd->begin();
+    cmd->bind(pipe, ds);
+    cmd->push_constants(pipe, sizeof(pc), &pc);
+    cmd->dispatch(N / static_cast<int>(rows_per_wg), 1, 1);
+    cmd->end();
+    std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+    VulkanCommandBuffer::submit(g_dev->getComputeQueue(), info);
+    g_dev->wait_all_done();
+
+    out->copyToCPU(g_pool);
+    int bad = 0;
+    float worst = 0.0F;
+    for (int n = 0; n < N; ++n) {
+        double gate = 0.0, up = 0.0;
+        for (int k = 0; k < K; ++k) {
+            gate += values[(n * 3 + k) % 7] * scale;
+            up += values[(n * 5 + k * 2) % 7] * scale;
+        }
+        // Reference in fp32, deliberately NOT round-tripping gate/up through
+        // ITensor::fp32_to_fp16. That helper's aarch64 inline asm hardcodes
+        // "fcvt h0, s0" while declaring its input only as "w"(f), i.e. it
+        // assumes the input is allocated to s0 -- true at a call site, not
+        // guaranteed after inlining, and this reference flipped between PASS
+        // and FAIL purely on whether an adjacent printf kept the value in s0.
+        // The kernel's own fp16 rounding of gate/up is a <0.4% effect, well
+        // inside the 3e-2 tolerance, so a fp32 reference is the honest
+        // comparison and does not depend on that helper.
+        const double g = gate, u = up;
+        const float want = static_cast<float>(g / (1.0 + std::exp(-g)) * u);
+        const float got = ITensor::fp16_to_fp32((*out)[n]);
+        const float rel = std::fabs(got - want) /
+                          (std::fabs(want) > 0.05F ? want : 0.05F);
+        worst = std::max(worst, rel);
+        if (rel > 3e-2F) {
+            if (bad < 4) {
+                std::printf("  act [%d] got %f want %f (g=%f u=%f)\n", n, got,
+                            want, g, u);
+            }
+            ++bad;
+        }
+    }
+    if (bad) {
+        std::printf("FAIL: coopvec act K=%d N=%d (%d/%d bad, worst rel %g)\n", K,
+                    N, bad, N, static_cast<double>(worst));
+        failures++;
+        return;
+    }
+    std::printf("PASS: coopvec act (silu*up) K=%d N=%d (worst rel %g)\n", K, N,
+                static_cast<double>(worst));
+
+    // What the fused epilogue costs. The plain fp16 GEMV (run_fp16_case) on the
+    // same shape does ONE coopVecMatMulNV per K step; this kernel does TWO (gate
+    // and up) plus exp/div/mul. So:
+    //   act_ms ~ 2 x gemv_ms  -> the extra time is entirely the second matmul
+    //                            and the component-wise work is essentially free
+    //   act_ms >> 2 x gemv_ms -> the epilogue's SFU work is real and not hidden
+    // The plain number is printed by run_fp16_case on the same shapes, so this
+    // is a same-device, same-geometry comparison of one variable.
+    const int gx_act = N / static_cast<int>(rows_per_wg);
+    const double act_ms = time_chain(pipe, ds, &pc, sizeof(pc), gx_act, 8, 20);
+    const double wgb_bytes =
+        2.0 * static_cast<double>(K) * N * 2; // Wg + Wu, fp16
+    std::printf("  act-timing K=%-6d N=%-6d %7.4f ms  %7.1f GB/s (2 matmuls)\n",
+                K, N, act_ms, wgb_bytes / act_ms / 1e6);
+}
+
+// Shared-matrix SwiGLU (m>=32): the fused coopvec kernel vs the engine's own
+// two-matmul-plus-elementwise path, on the SAME shape.
+//
+// This is the comparison that decides whether a fused coopvec SwiGLU is worth
+// productionizing. The m=1 act case (run_act_case) proved the component-wise
+// builtins are free, but m=1 is the regime where coopvec loses outright to the
+// plain GEMV -- so "the epilogue is free" there means nothing. m>=32 (prefill)
+// is the only place the coopvec matmul itself is competitive, so the fusion has
+// to be measured here.
+//
+// Geometry is the VMM's (lane = activation row, workgroup shares an M_BLK band),
+// and out is [M, N] with N = the gate/up width (not 2N): the kernel consumes
+// both halves and emits one.
+//
+// The baseline is ops/MatMul itself with swiglu=1 and an interleaved [K, 2*N]
+// weight, which is exactly what the converter emits and the engine routes
+// today. It is driven through the same Op interface bench_route uses, so this
+// is one variable: coopvec-fused vs engine. The coopvec column's weight bytes
+// are Wg+Wu (2*N*K*2) and the engine's are the same total (one [K,2N]
+// interleaved matrix), so the byte counts match too.
+void run_vmm_act_case(const VmmShapes &s, const char *spv_path) {
+    const int K = s.K, N = s.N, M = s.M;
+    static const float values[7] = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+    // Small weights: silu(g)*u squares the magnitude and fp16 tops out at
+    // 65504 (see run_act_case) -- gate/up ~ 3*K*mag here, so keep the product
+    // in range with a small scale rather than discover an overflow that looks
+    // like a kernel failure.
+    const float scale = 1.0F / 256.0F;
+
+    // A: [M, K], rows 1.0 (so gate/up are the row-independent column sums and
+    // a wrong-row write shows as a wrong silu*up value, not as zero).
+    std::vector<uint16_t> av(static_cast<size_t>(M) * K, 0x3C00);
+    // Wg, Wu: [N, K] row-major, distinct patterns so a swapped binding shows.
+    std::vector<uint16_t> gv(static_cast<size_t>(N) * K), uv(gv.size());
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const size_t i = static_cast<size_t>(n) * K + k;
+            gv[i] = ITensor::fp32_to_fp16(values[(n * 3 + k) % 7] * scale);
+            uv[i] = ITensor::fp32_to_fp16(values[(n * 5 + k * 2) % 7] * scale);
+        }
+    }
+
+    auto act = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, K});
+    auto wg = std::make_shared<Tensor<uint16_t>>(std::vector<int>{N, K});
+    auto wu = std::make_shared<Tensor<uint16_t>>(std::vector<int>{N, K});
+    auto ones = std::make_shared<Tensor<uint16_t>>(std::vector<int>{256});
+    auto out = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, N});
+    act->fillToCPU(av);
+    wg->fillToCPU(gv);
+    wu->fillToCPU(uv);
+    ones->fillToCPU(std::vector<uint16_t>(256, 0x3C00));
+    auto ab = act->as_storage_buffer(g_dev);
+    act->copyToGPU(g_pool);
+    auto wgb = wg->as_storage_buffer(g_dev);
+    wg->copyToGPU(g_pool);
+    auto wub = wu->as_storage_buffer(g_dev);
+    wu->copyToGPU(g_pool);
+    auto nb = ones->as_storage_buffer(g_dev);
+    ones->copyToGPU(g_pool);
+    auto ob = out->as_storage_buffer(g_dev);
+    out->toGPU();
+
+    std::vector<uint32_t> spv;
+    {
+        FILE *f = std::fopen(spv_path, "rb");
+        if (!f) {
+            std::printf("SKIP: %s: open %s failed\n", s.name, spv_path);
+            return;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        spv.resize(static_cast<size_t>(n) / 4);
+        if (std::fread(spv.data(), 1, static_cast<size_t>(n), f) !=
+            static_cast<size_t>(n)) {
+            std::fclose(f);
+            return;
+        }
+        std::fclose(f);
+    }
+
+    std::vector<VkDescriptorType> types(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    struct PC {
+        uint32_t M;
+        uint32_t N;
+        uint32_t K;
+    } pc{static_cast<uint32_t>(M), static_cast<uint32_t>(N),
+         static_cast<uint32_t>(K)};
+    VulkanPipeline pipe(g_dev->getLogicalDevice(), types, sizeof(PC),
+                        spv.data(), static_cast<int>(spv.size() * 4), false, 0);
+    VkDescriptorSet ds = pipe.allocDescriptorSets();
+    // Interleaved mode (COOPVEC_VMM_ACT_ILV): the kernel reads the engine's own
+    // [2N, K] swiglu weight (rows 4-at-a-time) instead of separated Wg/Wu, so
+    // binding 3 is unread and binding 2 must be that interleaved matrix.
+    const bool ilv = std::getenv("COOPVEC_VMM_ACT_ILV") != nullptr;
+    std::shared_ptr<VulkanBuffer> wlvb;
+    if (ilv) {
+        std::vector<uint16_t> lv(2 * static_cast<size_t>(N) * K);
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) {
+                lv[(static_cast<size_t>(8 * (n / 4) + (n % 4))) * K + k] =
+                    ITensor::fp32_to_fp16(values[(n * 3 + k) % 7] * scale);
+                lv[(static_cast<size_t>(8 * (n / 4) + 4 + (n % 4))) * K + k] =
+                    ITensor::fp32_to_fp16(values[(n * 5 + k * 2) % 7] * scale);
+            }
+        }
+        auto wlv = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{2 * N, K});
+        wlv->fillToCPU(lv);
+        wlvb = wlv->as_storage_buffer(g_dev);
+        wlv->copyToGPU(g_pool);
+    }
+    std::vector<std::shared_ptr<VulkanBuffer>> bufs = {
+        ob, ab, ilv ? wlvb : wgb, wub, nb};
+    std::vector<VkDescriptorBufferInfo> infos(5);
+    std::vector<VkWriteDescriptorSet> writes(5);
+    for (int i = 0; i < 5; ++i) {
+        infos[i] = *std::get<VkDescriptorBufferInfo *>(
+            bufs[i]->getDescriptorInfo());
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    pipe.updateDescriptorSets(writes);
+
+    // Interleaved mode consumes 2*N weight rows per N output columns, so a
+    // M_BLK band yields M_BLK/2 columns and gx counts in 2*N.
+    const uint32_t band = g_mblk; // lane = row: band is M_BLK rows
+    const int band_cols = ilv ? static_cast<int>(band) / 2
+                              : static_cast<int>(band);
+    const int span = ilv ? 2 * N : N; // weight-row extent in N
+    if (span % static_cast<int>(band) != 0) {
+        std::printf("  %s: %s=%d not a multiple of M_BLK=%u\n", s.name,
+                    ilv ? "2N" : "N", span, band);
+        return;
+    }
+    const int gx = span / static_cast<int>(band);
+    const int gy = (M + 31) / 32;
+
+    auto cmd = std::make_shared<VulkanCommandBuffer>(g_pool);
+    cmd->begin();
+    cmd->bind(pipe, ds);
+    cmd->push_constants(pipe, sizeof(pc), &pc);
+    cmd->dispatch(gx, gy, 1);
+    cmd->end();
+    std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+    VulkanCommandBuffer::submit(g_dev->getComputeQueue(), info);
+    g_dev->wait_all_done();
+
+    out->copyToCPU(g_pool);
+    int bad = 0;
+    float worst = 0.0F;
+    for (int a = 0; a < M; ++a) {
+        for (int n = 0; n < N; ++n) {
+            double gate = 0.0, up = 0.0;
+            for (int k = 0; k < K; ++k) {
+                gate += values[(n * 3 + k) % 7] * scale; // act is 1.0
+                up += values[(n * 5 + k * 2) % 7] * scale;
+            }
+            // fp32 reference (the fp16 round-trip helper is aarch64-fragile;
+            // see run_act_case).
+            const float want =
+                static_cast<float>(gate / (1.0 + std::exp(-gate)) * up);
+            const float got = ITensor::fp16_to_fp32((*out)[a * N + n]);
+            const float rel = std::fabs(got - want) /
+                              (std::fabs(want) > 0.05F ? want : 0.05F);
+            worst = std::max(worst, rel);
+            if (rel > 3e-2F) {
+                if (bad < 4) {
+                    std::printf("  vmm-act [%d,%d] got %f want %f\n", a, n, got,
+                                want);
+                }
+                ++bad;
+            }
+        }
+    }
+    if (bad) {
+        std::printf("FAIL: coopvec vmm-act M=%d K=%d N=%d (%d/%d bad, worst rel "
+                    "%g)\n",
+                    M, K, N, bad, M * N, static_cast<double>(worst));
+        failures++;
+        return;
+    }
+
+    const double cms = time_chain(pipe, ds, &pc, sizeof(pc), gx, 4, 20, gy);
+
+    // Engine baseline: ops/MatMul with swiglu=1 and the interleaved weight the
+    // converter emits for the gate/up fold. Same total weight bytes (2*N*K*2).
+    //
+    // transB=1 by default: B is [2*N, K] with ROWS interleaved four at a time
+    // (row 8q+r = Wg row 4q+r, row 8q+4+r = Wu row 4q+r) -- the converter's
+    // fold of an --hf-checkpoint [out, in] pair, and the layout whose transposed
+    // K-contiguous form is what the coopvec act kernel's separate [N, K] Wg/Wu
+    // also reads. COOPVEC_VMM_ACT_TB0=1 selects the [K, 2*N] column-interleaved
+    // form instead.
+    double ems = -1.0;
+    std::string eroute;
+    {
+        const bool tb = std::getenv("COOPVEC_VMM_ACT_TB0") == nullptr;
+        std::vector<uint16_t> iv(2 * static_cast<size_t>(N) * K);
+        for (int k = 0; k < K; ++k) {
+            for (int j = 0; j < N; ++j) {
+                const uint16_t g =
+                    ITensor::fp32_to_fp16(values[(j * 3 + k) % 7] * scale);
+                const uint16_t u =
+                    ITensor::fp32_to_fp16(values[(j * 5 + k * 2) % 7] * scale);
+                if (tb) {
+                    // [2N, K]: row-major over rows.
+                    iv[(static_cast<size_t>(8 * (j / 4) + (j % 4))) * K + k] = g;
+                    iv[(static_cast<size_t>(8 * (j / 4) + 4 + (j % 4))) * K + k] =
+                        u;
+                } else {
+                    // [K, 2N]: row-major over columns.
+                    const size_t base =
+                        static_cast<size_t>(k) * (2 * N) + 8 * (j / 4) + (j % 4);
+                    iv[base] = g;
+                    iv[base + 4] = u;
+                }
+            }
+        }
+        auto B = std::make_shared<Tensor<uint16_t>>(
+            tb ? std::vector<int>{2 * N, K} : std::vector<int>{K, 2 * N});
+        auto O = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, N});
+        B->fillToCPU(iv);
+        auto ab2 = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, K});
+        ab2->fillToCPU(av);
+        ab2->as_storage_buffer(g_dev);
+        ab2->copyToGPU(g_pool);
+        B->as_storage_buffer(g_dev);
+        B->copyToGPU(g_pool);
+        O->as_storage_buffer(g_dev);
+        O->toGPU();
+        auto op = vkop::ops::create_from_type(vkop::ops::OpType::MATMUL, 1, 0,
+                                              /*backend_buffer=*/true);
+        op->set_name("vmm_act_engine");
+        op->set_runtime_device(g_dev, g_pool);
+        op->enable_replay(true);
+        // A float swiglu fold is exactly (A, B): the scale argument belongs to
+        // the byte-weight routes, and passing a third tensor makes the op take
+        // the int8 gate and refuse.
+        op->setAttribute({{"transB", tb ? "1" : "0"}, {"swiglu", "1"}});
+        std::vector<std::shared_ptr<ITensor>> in = {ab2, B};
+        std::vector<std::shared_ptr<ITensor>> outp = {O};
+        op->onExecute(in, outp, 0);
+        op->onExecute(in, outp, 0);
+        auto opcmd = op->get_record();
+        if (opcmd) {
+            opcmd->submit(g_dev->getComputeQueue());
+            g_dev->wait_all_done();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 20; ++r) {
+                opcmd->submit(g_dev->getComputeQueue());
+            }
+            g_dev->wait_all_done();
+            const auto t1 = std::chrono::steady_clock::now();
+            ems = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                  20.0;
+            eroute = op->route_info();
+        }
+        // Verify the baseline computes the same function -- otherwise a
+        // "faster" coopvec number could just be a different (wrong) sum.
+        O->copyToCPU(g_pool);
+        int ebad = 0, egood = 0, first_bad_a = -1;
+        float eworst = 0.0F;
+        for (int a = 0; a < M; ++a) {
+            bool row_bad = false;
+            for (int n = 0; n < N; ++n) {
+                double gate = 0.0, up = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    gate += values[(n * 3 + k) % 7] * scale;
+                    up += values[(n * 5 + k * 2) % 7] * scale;
+                }
+                const float want =
+                    static_cast<float>(gate / (1.0 + std::exp(-gate)) * up);
+                const float got = ITensor::fp16_to_fp32((*O)[a * N + n]);
+                const float rel = std::fabs(got - want) /
+                                  (std::fabs(want) > 0.05F ? want : 0.05F);
+                eworst = std::max(eworst, rel);
+                if (rel > 3e-2F) {
+                    if (first_bad_a < 0) {
+                        first_bad_a = a;
+                        std::printf("  engine-check first bad [%d,%d] got %f "
+                                    "want %f\n",
+                                    a, n, got, want);
+                    }
+                    ++ebad;
+                    row_bad = true;
+                }
+            }
+            if (!row_bad) ++egood;
+        }
+        if (ebad) {
+            std::printf("  !! engine baseline disagrees: %d/%d good rows, "
+                        "first bad row %d (worst rel %g)\n",
+                        egood, M, first_bad_a, static_cast<double>(eworst));
+        }
+    }
+
+    const double wbytes = 2.0 * K * N * 2; // Wg + Wu, fp16
+    std::printf("  vmm-act M=%-4d K=%-6d N=%-6d coopvec %8.4f ms %6.1f GB/s "
+                "(worst rel %g)\n",
+                M, K, N, cms, wbytes / cms / 1e6, static_cast<double>(worst));
+    if (ems > 0.0) {
+        std::printf("  vmm-act M=%-4d K=%-6d N=%-6d engine  %8.4f ms %6.1f GB/s"
+                    "  route=%s\n",
+                    M, K, N, ems, wbytes / ems / 1e6, eroute.c_str());
+        std::printf("  -> coopvec/engine = %.3fx\n", ems / cms);
+    }
 }
 
 } // namespace
@@ -803,6 +1309,36 @@ int run_impl(int argc, char **argv) {
     const bool do_timing = std::getenv("COOPVEC_NO_TIMING") == nullptr;
     for (const auto &s : shapes) {
         run_fp16_case(s, do_timing);
+    }
+
+    // SwiGLU epilogue through the component-wise builtins, when a raw .spv is
+    // given (COOPVEC_ACT_SPV=path). Off by default: no archive key yet.
+    if (std::getenv("COOPVEC_ACT_SPV")) {
+        for (const auto &s : shapes) {
+            run_act_case(s);
+        }
+    }
+
+    // Shared-matrix SwiGLU (m>=32): the fused coopvec dispatch vs the engine's
+    // own swiglu MatMul on the same shape. COOPVEC_VMM_ACT_SPV=<raw spv>.
+    if (const char *spv = std::getenv("COOPVEC_VMM_ACT_SPV")) {
+        std::vector<VmmShapes> va = {{2048, 2048, 64, "vmmact-hidden"},
+                                     {2048, 2048, 256, "vmmact-hiM"}};
+        if (const char *kn = std::getenv("COOPVEC_VMM_ACT_KN")) {
+            int kk = 0, nn = 0;
+            if (std::sscanf(kn, "%d,%d", &kk, &nn) == 2 && kk > 0 && nn > 0) {
+                va.clear();
+                va.push_back({kk, nn, 64, "vmmact-custom"});
+            }
+        }
+        const int mo = std::getenv("COOPVEC_VMM_ACT_M")
+                           ? std::atoi(std::getenv("COOPVEC_VMM_ACT_M"))
+                           : 0;
+        for (const auto &s0 : va) {
+            VmmShapes s = s0;
+            if (mo > 0) s.M = mo;
+            run_vmm_act_case(s, spv);
+        }
     }
 
     // Shared-matrix VMM sweep: prefill geometry (many activation rows, one

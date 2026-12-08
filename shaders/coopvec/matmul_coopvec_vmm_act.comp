@@ -1,0 +1,131 @@
+#version 460
+
+// Shared-matrix vector-MMA with a silu(gate) * up epilogue -- the SwiGLU
+// gate/up fold in ONE dispatch, at the geometry the coopvec primitive is built
+// for (many activation rows, one shared weight band per workgroup).
+//
+//   gate[a, :] = Wg * act[a, :]      Wg: [N, K] row-major
+//   up  [a, :] = Wu * act[a, :]      Wu: [N, K] row-major
+//   out [a, :] = silu(gate) * up     out: [M, N]
+//
+// Geometry is matmul_coopvec_vmm.comp's, twice:
+//   lid -> activation row a = wg.y*32 + lid
+//       -> weight rows [wg.x*M_BLK, +M_BLK)  (SHARED by the 32 lanes)
+//   grid = (N / M_BLK, ceil(M / 32))
+// The band is M_BLK rows shared by all 32 invocations, which is the "one
+// matrix, many vectors" form the extension calls its fast path; giving each
+// lane its own rows (the m=1 GEMV shape) is ~4x slower (see the VMM kernel).
+//
+// WHY THIS EXISTS: to answer whether fusing silu(g)*u into a shared-matrix
+// coopvec dispatch beats the engine's existing path (two matmuls' worth of
+// work plus a separate elementwise pass over the [M, 2*N] product). The
+// component-wise builtins were validated on Thor by matmul_coopvec_act.comp at
+// m=1, where they were free; the question here is the m>=32 regime, which is the
+// only one where coopvec is competitive at all.
+//
+// Separate Wg / Wu buffers, NOT the engine's interleaved [K, 2*N]: a coopvec
+// vector spans M_BLK CONSECUTIVE output columns, and the 4-at-a-time interleave
+// (g0 g1 g2 g3 u0 u1 u2 u3) puts a gate group and its up group in different
+// vectors, so silu could not pair them without a shuffle the component-wise ops
+// do not provide. This kernel is the honest upper bound: if a fused coopvec
+// SwiGLU cannot win with the layout it WANTS, it cannot win with the
+// interleaved one either. A production path would need the converter to emit
+// non-interleaved Wg/Wu, or a kernel that reads the interleaved layout.
+//
+// Scalar/coopvec mixing: as in matmul_coopvec_act.comp, a scalar cannot combine
+// with a coopvecNV, so `1 + exp(-gate)` takes a ones VECTOR (binding 4).
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+#ifndef LXSIZE
+#define LXSIZE 32
+#endif
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+
+layout(local_size_x = LXSIZE) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer InA {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer InWg {
+    float16_t data[];
+} uWg;
+layout(set = 0, binding = 3) readonly buffer InWu {
+    float16_t data[];
+} uWu;
+layout(set = 0, binding = 4) readonly buffer InOnes {
+    float16_t data[];
+} uOnes;
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int _pad[29];
+} uPC;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint a = gl_WorkGroupID.y * LXSIZE + lid;
+    if (a >= uint(uPC.M)) {
+        return;
+    }
+    const uint rowbase = gl_WorkGroupID.x * M_BLK;
+    if (rowbase >= uint(uPC.N)) {
+        return;
+    }
+
+    const uint a_row0 = a * uint(uPC.K);
+    const uint w_row0 = rowbase * uint(uPC.K);
+    const uint stride = uint(uPC.K) * 2u;
+
+    coopvecNV<float16_t, M_BLK> gate;
+    coopvecNV<float16_t, M_BLK> up;
+    {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, a_row0 * 2u);
+        coopVecMatMulNV(gate, v, gl_ComponentTypeFloat16NV, uWg.data,
+                        w_row0 * 2u, gl_ComponentTypeFloat16NV, M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        stride);
+        coopVecMatMulNV(up, v, gl_ComponentTypeFloat16NV, uWu.data,
+                        w_row0 * 2u, gl_ComponentTypeFloat16NV, M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        stride);
+    }
+    for (int k0 = K_BLK; k0 < uPC.K; k0 += K_BLK) {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, (a_row0 + uint(k0)) * 2u);
+        coopvecNV<float16_t, M_BLK> tg;
+        coopvecNV<float16_t, M_BLK> tu;
+        coopVecMatMulNV(tg, v, gl_ComponentTypeFloat16NV, uWg.data,
+                        (w_row0 + uint(k0)) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        stride);
+        coopVecMatMulNV(tu, v, gl_ComponentTypeFloat16NV, uWu.data,
+                        (w_row0 + uint(k0)) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        stride);
+        gate = gate + tg;
+        up = up + tu;
+    }
+
+    // silu(gate) * up = gate / (1 + exp(-gate)) * up, all component-wise.
+    coopvecNV<float16_t, M_BLK> one;
+    coopVecLoadNV(one, uOnes.data, 0u);
+    coopvecNV<float16_t, M_BLK> den = one + exp(-gate);
+    coopvecNV<float16_t, M_BLK> r = (gate / den) * up;
+    coopVecStoreNV(r, uOutput.data, (a * uint(uPC.N) + rowbase) * 2u);
+}

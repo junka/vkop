@@ -1,0 +1,111 @@
+#version 460
+
+// coopvec fp16 GEMV with a silu(gate) * up epilogue -- the SwiGLU gate/up fold
+// reduced to the builtins a coopvec kernel can actually reach.
+//
+//   gate = Wg * v ; up = Wu * v ; out = silu(gate) * up
+//
+// This EXISTS TO VALIDATE THE COMPONENT-WISE BUILTINS on a real driver, the
+// same way matmul_coopvec.comp validated coopVecMatMulAddNV with a nonzero
+// bias: the property table listing an extension says nothing about whether the
+// driver implements the instruction (fp8 E4M3 is listed on Thor and is a trap,
+// and the loader's NULL proc entry is another). glslang accepting these ops is
+// likewise only a front-end fact.
+//
+// What it pins down, beyond a plain GEMV:
+//   - exp() on a coopvecNV (the sigmoid's exponential)
+//   - unary negate
+//   - vector + vector, vector / vector, vector * vector
+//   - TWO coopVecMatMulNV results live at once (gate and up)
+//   - that `1 + x` must come from a ones VECTOR: scalars may not mix with a
+//     coopvecNV operand (glslang: "no operation '+' exists that takes a left-
+//     hand operand of type 'const float16_t' and a right operand of type
+//     'temp coopvecNV<32> float16_t'"). So binding 4 holds a ones row and the
+//     kernel loads it, rather than writing `exp(-gate) + 1.0h`.
+//
+// Layout is the probe's GEMV ABI (out, act, Wg, Wu, ones), [N, K] row-major
+// weights, one invocation per M_BLK output rows.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+layout(local_size_x = 32) in;
+
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer Act {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer Wg {
+    float16_t data[];
+} uWg;
+layout(set = 0, binding = 3) readonly buffer Wu {
+    float16_t data[];
+} uWu;
+layout(set = 0, binding = 4) readonly buffer Ones {
+    float16_t data[];
+} uOnes;
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+} uPC;
+
+void main() {
+    const uint row0 =
+        (gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x) * M_BLK;
+    if (row0 >= uPC.N) {
+        return;
+    }
+
+    coopvecNV<float16_t, M_BLK> gate;
+    coopvecNV<float16_t, M_BLK> up;
+    {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, 0u);
+        coopVecMatMulNV(gate, v, gl_ComponentTypeFloat16NV, uWg.data,
+                        (row0 * uPC.K) * 2u, gl_ComponentTypeFloat16NV, M_BLK,
+                        K_BLK, gl_CooperativeVectorMatrixLayoutRowMajorNV,
+                        false, uPC.K * 2u);
+        coopVecMatMulNV(up, v, gl_ComponentTypeFloat16NV, uWu.data,
+                        (row0 * uPC.K) * 2u, gl_ComponentTypeFloat16NV, M_BLK,
+                        K_BLK, gl_CooperativeVectorMatrixLayoutRowMajorNV,
+                        false, uPC.K * 2u);
+    }
+    for (uint k0 = K_BLK; k0 < uPC.K; k0 += K_BLK) {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, k0 * 2u);
+        coopvecNV<float16_t, M_BLK> tg;
+        coopvecNV<float16_t, M_BLK> tu;
+        coopVecMatMulNV(tg, v, gl_ComponentTypeFloat16NV, uWg.data,
+                        (row0 * uPC.K + k0) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        uPC.K * 2u);
+        coopVecMatMulNV(tu, v, gl_ComponentTypeFloat16NV, uWu.data,
+                        (row0 * uPC.K + k0) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        uPC.K * 2u);
+        gate = gate + tg;
+        up = up + tu;
+    }
+
+    // silu(gate) * up = gate / (1 + exp(-gate)) * up.
+    coopvecNV<float16_t, M_BLK> one;
+    coopVecLoadNV(one, uOnes.data, 0u);
+    coopvecNV<float16_t, M_BLK> e = exp(-gate);
+    coopvecNV<float16_t, M_BLK> den = one + e;
+    coopvecNV<float16_t, M_BLK> sig = one / den; // sigmoid(gate)
+    coopvecNV<float16_t, M_BLK> r = (gate * sig) * up;
+    coopVecStoreNV(r, uOutput.data, row0 * 2u);
+}

@@ -1,0 +1,141 @@
+#version 460
+
+// coopvec shared-matrix VMM with the SwiGLU gate/up fold fused into the one
+// dispatch -- the engine's swiglu MatMul (attrs swiglu=1, transB=1) on the
+// coopvec fast-path geometry.
+//
+//   A [M,K] x W [2*N_up, K] -> out [M, N_up]
+//   gate[a, :] = W[:, 0:N_up] . A[a]     up[a, :] = W[:, N_up:2*N_up] . A[a]
+//   out[a, :]  = silu(gate) * up
+//
+// W is the converter's EXISTING interleaved fold weight (fuse_swiglu_gate_up,
+// the --hf-checkpoint [out, in] pair): [2*N_up, K] row-major, transB=1, with
+// the ROWS interleaved four at a time -- row 8q+r is gate row 4q+r and row
+// 8q+4+r is the matching up row 4q+r (see optimizer.py fold_swiglu_gate_up and
+// the transB arm of ops/Matmul.hpp swiglu_float). That is the same buffer every
+// other swiglu route already reads, so this module needs NO converter change
+// and no new weight format -- the pairing the elementwise coopvec builtins
+// cannot express is done here with a scalar shuffle, which is cheap because it
+// is per output element, not per MAC.
+//
+// WHY A SCALAR SHUFFLE AND NOT THE COMPONENT-WISE BUILTINS: coopvecNV supports
+// exp/div/mul on a whole vector, but silu(g)*u needs to pair position i of the
+// gate half with position i of the up half, and the interleaved layout puts a
+// gate group and its up group in DIFFERENT positions of the SAME vector
+// (8q+j and 8q+4+j). There is no component-wise op that permutes, and scalars
+// may not mix with a coopvecNV operand, so the pair is assembled by indexing
+// the vector (r[8q+j]) into a plain float16_t and doing the silu in scalar
+// half arithmetic. Measured on Thor 2.4-2.9x the engine's own tiled128 swiglu
+// route at m >= 128 (2026-12-08, N=K=2048), correct to ~9e-4.
+//
+// Geometry (one workgroup), identical to matmul_coopvec_vmm.comp:
+//   invocation lid -> activation row a = wg.y*32 + lid
+//                  -> weight rows   [wg.x*M_BLK, +M_BLK)   (SHARED by the wg)
+//   grid = (2*N_up / M_BLK, ceil(M / 32))
+// One M_BLK-row weight band yields M_BLK/2 output columns (each output column
+// consumes a gate row and its up row), so M_OUT_BLK = M_BLK/2 and the band must
+// be M_BLK-aligned in 2*N_up.
+//
+// Collective-op safety, K stepping, and the M_BLK ladder: see
+// matmul_coopvec_vmm.comp -- all identical. coopVecMatMulNV is a workgroup
+// collective, so the row guard must fire for every lane at once (the selector
+// guarantees M % 32 == 0), and K is walked in K_BLK steps because K exceeds
+// maxCooperativeVectorComponents.
+//
+// Separate module: OpCapability CooperativeVectorNV is module-wide.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+#ifndef LXSIZE
+#define LXSIZE 32
+#endif
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+// M_BLK/2, as a macro because a coopvecNV template argument cannot be an
+// expression.
+#ifndef M_OUT_BLK
+#define M_OUT_BLK 16
+#endif
+#if (M_BLK / 2) != M_OUT_BLK
+#error "M_OUT_BLK must equal M_BLK/2"
+#endif
+
+layout(local_size_x = LXSIZE) in;
+
+// Same descriptor order as the MatMul op's storage bindings: 0 = out, 1 = A,
+// 2 = W (B). Higher bindings exist in the op's descriptor set but this shader
+// does not declare them (the plain VMM kernel has the same shape).
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer InA {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer InB {
+    float16_t data[];
+} uW;
+
+// The op pushes matmul::GpuMatMulParam (128 bytes); only M, N, K are read.
+// N here is the PRE-fold weight row count 2*N_up, so the output width is N/2.
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int _pad[29];
+} uPC;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint a = gl_WorkGroupID.y * LXSIZE + lid;
+    if (a >= uint(uPC.M)) {
+        return;
+    }
+    const uint rowbase = gl_WorkGroupID.x * M_BLK;
+    if (rowbase >= uint(uPC.N)) {
+        return;
+    }
+
+    const uint a_row0 = a * uint(uPC.K);
+    const uint w_row0 = rowbase * uint(uPC.K);
+
+    // First K step seeds the accumulator (coopVecMatMulNV has no bias term).
+    coopvecNV<float16_t, K_BLK> v0;
+    coopVecLoadNV(v0, uAct.data, a_row0 * 2u);
+    coopvecNV<float16_t, M_BLK> acc;
+    coopVecMatMulNV(acc, v0, gl_ComponentTypeFloat16NV, uW.data,
+                    w_row0 * 2u, gl_ComponentTypeFloat16NV, M_BLK, K_BLK,
+                    gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                    uint(uPC.K) * 2u);
+
+    for (int k0 = K_BLK; k0 < uPC.K; k0 += K_BLK) {
+        coopvecNV<float16_t, K_BLK> v;
+        coopVecLoadNV(v, uAct.data, (a_row0 + uint(k0)) * 2u);
+        coopvecNV<float16_t, M_BLK> t;
+        coopVecMatMulNV(t, v, gl_ComponentTypeFloat16NV, uW.data,
+                        (w_row0 + uint(k0)) * 2u, gl_ComponentTypeFloat16NV,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        uint(uPC.K) * 2u);
+        acc = acc + t;
+    }
+
+    // Pair each gate value with its up value and apply silu(g)*u. Position
+    // 8q+j of the band is gate column rowbase/2 + 4q+j; 8q+4+j is its up.
+    coopvecNV<float16_t, M_OUT_BLK> res;
+    for (uint i = 0u; i < M_OUT_BLK; ++i) {
+        const uint g = i / 4u;
+        const uint j = i % 4u;
+        const float16_t gv = acc[g * 8u + j];
+        const float16_t uv = acc[g * 8u + 4u + j];
+        res[i] = gv / (1.0hf + exp(-gv)) * uv;
+    }
+    // Output column = weight-row-band start / 2 (the band is 2*n_up wide, the
+    // output n_up), so rowbase/2 is this workgroup's first output column.
+    coopVecStoreNV(res, uOutput.data, (a * (uint(uPC.N) / 2u) + rowbase / 2u) * 2u);
+}
