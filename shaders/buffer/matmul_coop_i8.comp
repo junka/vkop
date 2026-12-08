@@ -130,6 +130,27 @@ layout(push_constant) uniform PC {
                   // folds to 0 (a [K, N] weight shared by every output slice)
 } uPC;
 
+// Shared row strides for a -DCOOP_STRIDE_RUNTIME build, as SPECIALIZATION
+// constants rather than push constants. coopMatLoad takes its stride as a
+// runtime operand, so a push-constant value would serve every padding regime
+// from one module -- but it costs 21% on Ada (b3, 2048x1024 584 -> 716 us,
+// 4096x4096 2774 -> 3224), because the constant-folded address math of the
+// per-padding builds is what the stride being a LITERAL buys. A specialization
+// constant is still one module, and the driver specializes it per pipeline, so
+// the stride is a literal again in every specialized pipeline while the archive
+// ships one SPIR-V blob.
+//
+// The defaults (36/68) are the pad-4 layout Thor measured fastest; the host
+// overrides both per device from DeviceProfile::coop_shared_stride_align. It
+// only ever specializes a value inside the tile's allocation (the probe drops a
+// module whose needed stride does not fit), so no clamp is needed here.
+#ifdef COOP_STRIDE_RUNTIME
+layout(constant_id = 0) const int SC_A_STRIDE = 36;
+layout(constant_id = 1) const int SC_B_STRIDE = 68;
+#define A_STRIDE SC_A_STRIDE
+#define B_STRIDE SC_B_STRIDE
+#endif
+
 // Cooperative-matrix tile and subgroup grid. -DCM/-DCN/-DCK let one source
 // serve both SINT8 shapes devices list: 8x8x32 (Intel ARL, the default build)
 // and 16x16x32 (NVIDIA Ada, four times the outputs per MMA). The host picks
@@ -243,20 +264,59 @@ int bmap(int n) {
 // per row coprime with the 128-byte bank cycle spread the rows over all banks.
 // The padding is never read: the load strides by A_STRIDE / B_STRIDE, so the
 // tail just has to stay out of the way.
+// The row stride is a RUNTIME operand of coopMatLoad (the instruction takes it
+// as a value, not as part of the type), so a -DCOOP_STRIDE_RUNTIME build takes
+// it from a SPECIALIZATION constant instead of baking it in. That is what lets
+// ONE archive entry serve both padding regimes: Thor accepts 36-byte rows and is
+// 27% faster there, Ada's coopMatLoad silently computes a wrong matrix unless
+// the row stride is a multiple of 16 BYTES (36 fails, 48 passes). A build per
+// padding is therefore not needed -- the host specializes the pipeline with the
+// number its DeviceProfile measured.
+//
+// Specialization rather than a push constant because a push value costs 21% on
+// Ada (b3: 2048x1024 584 -> 716 us, 4096x4096 2774 -> 3224): the per-padding
+// builds' LITERAL stride is what lets the driver fold coopMatLoad's address
+// math, and a specialization constant specializes back to a literal per
+// pipeline while the archive still ships one blob. (The push block is also
+// exactly 128 bytes -- the device floor -- with no room for two more ints.)
+//
+// The tile is over-allocated to the largest stride this build may be asked for,
+// 16 pad bytes. Shared memory per workgroup:
+//   8x8x32  (BM=16, BN=32): 16*36 + 32*36 = 1728 B  ->  16*48 + 32*48 = 2304 B
+//   16x16x32(BM=32, BN=64): 32*36 + 32*68 = 3328 B  ->  32*48 + 32*80 = 4096 B
+// (+ shC's 8 KiB and the per-row scale/amax arrays, unchanged.) Against a
+// per-workgroup shared budget in the tens of KB and a device limit of 32 KB or
+// more, so occupancy does not move: these kernels are register-bound
+// (coopMatMulAdd keeps the accumulator in registers), not shared-memory bound.
+//
+// The host only ever specializes a stride between the tight row and the
+// allocation (ops::matmul::coop_stride_for returns -1 past it and the probe
+// drops the module), so no clamp is needed here.
 #ifndef A_PAD
 #define A_PAD 4
 #endif
 #ifndef B_PAD
 #define B_PAD 4
 #endif
-#define A_STRIDE (K_BLOCK + A_PAD)
-#define B_STRIDE (BN + B_PAD)
-#if IS_SIGNED
-shared int8_t shAq[BM * A_STRIDE];
-shared int8_t shB[K_BLOCK * B_STRIDE];
+#define A_PAD_MAX 16
+#define B_PAD_MAX 16
+#ifdef COOP_STRIDE_RUNTIME
+#define A_STRIDE_ALLOC (K_BLOCK + A_PAD_MAX)
+#define B_STRIDE_ALLOC (BN + B_PAD_MAX)
 #else
-shared uint8_t shAq[BM * A_STRIDE];
-shared uint8_t shB[K_BLOCK * B_STRIDE];
+#define A_STRIDE_ALLOC (K_BLOCK + A_PAD)
+#define B_STRIDE_ALLOC (BN + B_PAD)
+// The compile-time form: the strides are exactly the build's padding, so the
+// compiler folds coopMatLoad's address math against constants.
+#define A_STRIDE A_STRIDE_ALLOC
+#define B_STRIDE B_STRIDE_ALLOC
+#endif
+#if IS_SIGNED
+shared int8_t shAq[BM * A_STRIDE_ALLOC];
+shared int8_t shB[K_BLOCK * B_STRIDE_ALLOC];
+#else
+shared uint8_t shAq[BM * A_STRIDE_ALLOC];
+shared uint8_t shB[K_BLOCK * B_STRIDE_ALLOC];
 #endif
 // Per-row activation scale for the workgroup's BM rows (1 when amax == 0).
 shared float shSa[BM];
@@ -284,6 +344,12 @@ void main() {
     int M = uPC.M;
     int N = uPC.N;
     int K = uPC.K;
+
+    // A_STRIDE / B_STRIDE are defined at file scope: literals from -DA_PAD/-DB_PAD
+    // for a per-padding build, or SC_A_STRIDE/SC_B_STRIDE specialization
+    // constants for a runtime build. Either way the cooperative-matrix load sees
+    // a value the compiler/driver can fold -- that is the 36%-cheaper form
+    // measured at bbd5298.
 
     int a_base = b * M * K; // A[batch] in elements
     int b_base = bmap(b) * K * N; // B[batch] in bytes

@@ -13,6 +13,10 @@
 
 #include "core/KernelSelect.hpp"
 #include "core/ProfileFile.hpp"
+// The runtime shared-stride arithmetic lives next to GpuMatMulParam (the
+// struct it fills), which is the only place the push layout and the shader
+// declaration are checked against each other (see its static_asserts).
+#include "ops/Matmul.hpp"
 
 using namespace vkop::core;
 
@@ -289,6 +293,55 @@ void test_coop_i8_auto_route() {
     const MatmulRoute off_route = select_matmul(
         thor_traits, sh(1, 256, 2048, 2048), weight8(), av, off).route;
     CHECK(off_route != MatmulRoute::kCoopmatI8);
+}
+
+// The runtime shared-stride contract: one INT8 module per tile serves every
+// padding regime, and the host derives the stride from the device's profile.
+// These are the exact numbers the two measured devices need, so a change to
+// the padding rule shows up here instead of as a silently wrong matrix.
+void test_coop_shared_stride() {
+    // Ada (align 16): the 36/68-byte pad-4 rows round UP to 48/80. Anything
+    // else is what b3 measured as err 1.6e+00.
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/32, /*align=*/16) == 48);
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/64, /*align=*/16) == 80);
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/32, /*align=*/16) % 16 == 0);
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/64, /*align=*/16) % 16 == 0);
+
+    // Thor and ARL (align 0): keep the pad-4 rows the perf commit measured
+    // (-17.8% over no padding; pad 16 costs Thor 27%). 4 is also the value a
+    // build with no profile number pushes, so the shipped default stays the
+    // fast one.
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/32, /*align=*/0) == 36);
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/64, /*align=*/0) == 68);
+
+    // An alignment the over-allocated tile cannot hold (pad > 16) is refused,
+    // not clamped: 32-byte rows would need 32 pad bytes to reach 64.
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/32, /*align=*/32) == -1);
+    CHECK(vkop::ops::matmul::coop_stride_for(/*width=*/64, /*align=*/32) == -1);
+
+    // The specialization vector the module is built with: {A_STRIDE,
+    // B_STRIDE}, in the order matmul_coop_i8.comp declares the constants.
+    std::vector<int32_t> spec;
+    CHECK(vkop::ops::matmul::i8_stride_spec(traits_ada(), /*bn=*/64, &spec));
+    CHECK(spec.size() == 2 && spec[0] == 48 && spec[1] == 80);
+    CHECK(vkop::ops::matmul::i8_stride_spec(traits_ada(), /*bn=*/32, &spec));
+    CHECK(spec.size() == 2 && spec[0] == 48 && spec[1] == 48);
+    CHECK(vkop::ops::matmul::i8_stride_spec(traits_thor(), /*bn=*/64, &spec));
+    CHECK(spec.size() == 2 && spec[0] == 36 && spec[1] == 68);
+
+    // Per device: Ada's profile must produce a 16-byte multiple for both the
+    // 8x8x32 (bn=32) and 16x16x32 (bn=64) tiles; Thor's must keep 36/68.
+    const int ada = device_profile_for(traits_ada()).coop_shared_stride_align;
+    CHECK(ada == 16);
+    for (int bn : {32, 64}) {
+        const int a = vkop::ops::matmul::coop_stride_for(32, ada);
+        const int b = vkop::ops::matmul::coop_stride_for(bn, ada);
+        CHECK(a % 16 == 0 && b % 16 == 0);
+    }
+    const int thor = device_profile_for(traits_thor()).coop_shared_stride_align;
+    CHECK(thor == 0);
+    CHECK(vkop::ops::matmul::coop_stride_for(32, thor) == 36);
+    CHECK(vkop::ops::matmul::coop_stride_for(64, thor) == 68);
 }
 
 void test_profiles() {
@@ -1569,6 +1622,7 @@ int main() {
     test_mvk_amd_decode();
     test_native_mma16_decode();
     test_coop_i8_auto_route();
+    test_coop_shared_stride();
     test_device_profile_csv();
     print_native_decode_table();
 

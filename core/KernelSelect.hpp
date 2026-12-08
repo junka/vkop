@@ -261,7 +261,16 @@ struct DeviceProfile {
     // 16 is the conservative default: it is the natural width of the vector
     // loads these kernels do, and every implementation observed so far that
     // has a rule at all accepts 16. A class that measures "no requirement"
-    // clears it and gets the Thor build's stride back.
+    // clears it and gets the pad-4 stride back.
+    //
+    // HOW IT IS USED: the INT8 coop modules are -DCOOP_STRIDE_RUNTIME builds,
+    // so the stride is a runtime operand of coopMatLoad and this number is
+    // rounded UP into the value the host pushes (ops::matmul::coop_stride_for).
+    // 0 therefore does NOT mean "unpadded" -- it means "the device accepts the
+    // measured 4-byte pad", which is the faster layout and what both Thor and
+    // ARL keep. A nonzero value gives `width + ceil pad to this alignment`
+    // (Ada: 36 -> 48, 68 -> 80). A value that would need more than 16 pad bytes
+    // is refused by the module probe rather than clamped.
     int coop_shared_stride_align = 16;
 
     // coopvec shared-matrix VMM tile ladder. The module is built in three M_BLK

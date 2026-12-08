@@ -200,6 +200,65 @@ static_assert(offsetof(GpuMatMulParam, bf16) == 124,
 static_assert(sizeof(GpuMatMulParam) == 128,
               "GpuMatMulParam must stay inside the 128-byte push range");
 
+// The coop int8 kernels' shared row strides, delivered as VULKAN
+// SPECIALIZATION constants (matmul_coop_i8.comp's -DCOOP_STRIDE_RUNTIME:
+// constant_id 0 = A_STRIDE, 1 = B_STRIDE). NOT push constants, even though
+// coopMatLoad takes the stride as a runtime operand: a push value costs 21% on
+// Ada (b3, 2048x1024 584 -> 716 us, 4096x4096 2774 -> 3224) because the
+// per-padding builds' literal stride is what lets the driver fold the load's
+// address math. Specializing one module per device keeps the literal and the
+// single archive entry.
+//
+// (The push block is also exactly 128 bytes -- the device floor, and the PPU
+// ICD's cap -- so there is no room for two more ints there anyway.)
+//
+// The spec map is positional: constant_id i holds the i-th int32 of the vector
+// i8_stride_spec() returns, so entry 0 is A_STRIDE and entry 1 B_STRIDE, the
+// order matmul_coop_i8.comp declares them in. Both the descriptor pipeline and
+// its BDA twin are specialized with the SAME vector.
+
+// Shared row stride, in BYTES, for a coopMatLoad tile whose row is `width`
+// bytes wide, on a device whose profile requires `align`-byte rows.
+//
+// `align` 0 means the device accepts the tight row (the measured Thor/ARL
+// case) -- the padding stays at the 4 bytes the pad-4 build used, because that
+// is the number Thor measured 27% faster than pad 16. Any other requirement
+// rounds UP to the next multiple of `align` that is STRICTLY wider than the
+// row (Ada: 32 -> 48, 64 -> 80, the values its shipped _p16 build used).
+// Strictly wider, not merely "aligned": a 32-byte row is already a 16-byte
+// multiple, and returning 32 there would drop the padding that breaks the
+// bank conflict -- the whole reason it exists. So the pad is at least `align`
+// when the row is already aligned, never zero.
+// Returns -1 when the padded stride would exceed the tile's allocation
+// (A_PAD_MAX / B_PAD_MAX = 16 in the shader), so the probe drops the module
+// rather than specializing a stride the tile cannot hold.
+static inline int coop_stride_for(int width, int align) {
+    const int pad = (align <= 0) ? 4 : align - (width % align);
+    if (pad > 16) {
+        return -1;
+    }
+    return width + pad;
+}
+
+// The specialization values a -DCOOP_STRIDE_RUNTIME int8 coop module is built
+// with: {A_STRIDE, B_STRIDE} for this device's profile and the probed tile's
+// B width (bn). A rows are K_BLOCK = 32 bytes for every SINT8/UINT8 tile.
+// Returns false when the profile's alignment needs more padding than the
+// module's tile can hold, so the caller drops the module instead of
+// specializing a stride that would read past the shared array.
+static inline bool i8_stride_spec(const core::DeviceTraits &traits, int bn,
+                                  std::vector<int32_t> *out) {
+    const int align =
+        core::device_profile_for(traits).coop_shared_stride_align;
+    const int a = coop_stride_for(/*width=*/32, align);
+    const int b = coop_stride_for(bn, align);
+    if (a < 0 || b < 0) {
+        return false;
+    }
+    out->assign({a, b});
+    return true;
+}
+
 // Address table for the -DBDA MatMul builds. The push constant is already
 // 128 B, so the table is bound as ONE storage descriptor and holds every data
 // buffer's VkDeviceAddress. Must match shaders/buffer/matmul.comp's Table
@@ -596,8 +655,14 @@ class MatMulBuffer : public BufferFactory {
                     ds = coop_i8_pipeline_->allocDescriptorSets();
                 }
                 if (bda_ready() && i8_key) {
+                    // Same specialization as the descriptor module: the BDA
+                    // twin must see the identical shared row strides.
+                    std::vector<int32_t> i8_spec_vals;
+                    const bool spec_ok = matmul::i8_stride_spec(
+                        m_dev_->device_traits(), coop_i8_bn_, &i8_spec_vals);
                     coop_i8_bda_pipeline_ = make_coop_bda_pipe(
-                        std::string(i8_key) + "_bda", coop_i8_bda_ds_);
+                        std::string(i8_key) + "_bda", coop_i8_bda_ds_,
+                        spec_ok ? &i8_spec_vals : nullptr);
                 }
             }
         }
@@ -2393,6 +2458,14 @@ class MatMulBuffer : public BufferFactory {
             // Same scratch + pack tail as the fp16 coopmat path. The grid uses
             // the footprint of whichever SINT8 tile was probed (32x64 on Ada's
             // 16x16x32, 16x32 on ARL's 8x8x32).
+            //
+            // The shared row strides were baked into the pipeline as
+            // specialization constants when the module was probed (see
+            // coop_i8_pipeline(): one module per tile, specialized per device),
+            // so this dispatch pushes no stride -- that is what keeps the load's
+            // address math foldable. The values came from the same DeviceProfile
+            // the probe's legality check used, so "accepted" and "legal stride"
+            // cannot disagree.
             set_route(plan.tag, batch, m, n, k, rep);
             bool i8_bda_used = false;
             VkDescriptorSet *i8_bda_ds = nullptr;
@@ -3519,6 +3592,14 @@ class MatMulBuffer : public BufferFactory {
         // explicitly in every initializer because the tables are constexpr and
         // a default member initializer would make them non-aggregate.
         int shared_stride_bytes;
+        // True for the -DCOOP_STRIDE_RUNTIME builds of matmul_coop_i8.comp:
+        // the shared row strides are SPECIALIZATION constants, set per device
+        // from DeviceProfile::coop_shared_stride_align, and the tile is
+        // allocated for the widest padding, so ONE module serves every device.
+        // shared_stride_bytes then describes only the stride this build would
+        // use with its own spec defaults; the alignment filter is skipped
+        // because the stride the device will see is the specialized one.
+        bool stride_runtime;
     };
     // fp16 -> fp32 modules, largest output tile first. Which ones a device can
     // run is a property-list query, not something to infer from the vendor:
@@ -3532,45 +3613,60 @@ class MatMulBuffer : public BufferFactory {
     // (BK=16 halves). Kept explicit so the probe's alignment rule reads the
     // same field for both families rather than silently exempting fp16.
     static constexpr CoopModule kFp16Modules[] = {
-        {16, 16, 16, "buffer_matmul_coop16", 32, 64, true, false, 32},
-        {16, 8, 16, "buffer_matmul_coop16_16x8x16", 32, 32, true, false, 32},
+        {16, 16, 16, "buffer_matmul_coop16", 32, 64, true, false, 32, false},
+        {16, 8, 16, "buffer_matmul_coop16_16x8x16", 32, 32, true, false, 32,
+         false},
         // NOTE: {16, 8, 8, ...} intentionally absent. Its CK=8 collides with
         // 16x8x16's BM=32/BN=32, the host's alt-geo/find-coop path keys only
         // on bm/bn, so 16x8x16 always wins on Ada. Measured there, CK=8 also
         // never outperformed CK=16 — drop instead of leaving a ghost entry.
-        {8, 8, 16, "buffer_matmul_coop", 16, 32, false, false, 32},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm8bn64", 8, 64, false, false, 32},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm32bn16", 32, 16, false, false, 32},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false, 32},
+        {8, 8, 16, "buffer_matmul_coop", 16, 32, false, false, 32, false},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm8bn64", 8, 64, false, false,
+         32, false},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm32bn16", 32, 16, false,
+         false, 32, false},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false,
+         32, false},
     };
     // SINT8 -> SINT32 builds of shaders/buffer/matmul_coop_i8.comp. ARL
     // lists 8x8x32, Ada 16x16x32, and each device rejects the other's tile at
     // the hardware level (validates, computes zeros), so both are needed.
+    //
+    // Every RUNNING int8 entry is a -DCOOP_STRIDE_RUNTIME build (stride_runtime
+    // = true): the cooperative-matrix load takes its shared row stride as a
+    // RUNTIME operand, so one module per tile serves every padding regime and
+    // the host passes the number the device measured. That retired the second
+    // (`_p16`) copy of every module from the live path. The `_p16` entries stay
+    // in the table (stride_runtime = false) purely so VKOP_COOP_FORCE_P16 can
+    // A/B the two-variant scheme against the runtime form on one binary;
+    // shared_stride_bytes is the value each build computes, and for the runtime
+    // builds it is the pad-4 value the host pushes when the profile states no
+    // requirement.
     static constexpr CoopModule kI8Modules[] = {
-        // Stride numbers are K_BLOCK + A_PAD and BN + B_PAD for the build;
-        // both default to 4 padding bytes, and the per-tile field is whichever
-        // of the two the 16-byte rule would reject first (A's is the smaller).
-        // The `_p16` keys are the same source with A_PAD=B_PAD=16, for devices
-        // whose coopMatLoad needs 16-byte-aligned shared rows.
-        //
         // SINT8 → SINT32: default 8x8x32 (ARL), plus Ada's 16x16x32 and 16x8x32.
-        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32", 32, 64, true, false, 36},
+        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32", 32, 64, true, false, 36,
+         true},
         {16, 16, 32, "buffer_matmul_coop_i8_16x16x32_p16", 32, 64, true,
-         false, 48},
-        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32", 32, 32, true, false, 36},
-        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32_p16", 32, 32, true, false, 48},
-        {8, 8, 32, "buffer_matmul_coop_i8", 16, 32, true, false, 36},
-        {8, 8, 32, "buffer_matmul_coop_i8_p16", 16, 32, true, false, 48},
+         false, 48, false},
+        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32", 32, 32, true, false, 36,
+         true},
+        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32_p16", 32, 32, true, false, 48,
+         false},
+        {8, 8, 32, "buffer_matmul_coop_i8", 16, 32, true, false, 36, true},
+        {8, 8, 32, "buffer_matmul_coop_i8_p16", 16, 32, true, false, 48, false},
         // UINT8 → UINT32: ARL lists 8x8x32 alongside SINT8. Ada's coopmatProps
         // enumerate UINT8 at 16x16x32 / 16x8x32 — those probe as listed on Ada
         // and the 8x8x32 entry stays filtered out there.
-        {8, 8, 32, "buffer_matmul_coop_u8", 16, 32, true, true, 36},
-        {8, 8, 32, "buffer_matmul_coop_u8_p16", 16, 32, true, true, 48},
-        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32", 32, 64, true, true, 36},
+        {8, 8, 32, "buffer_matmul_coop_u8", 16, 32, true, true, 36, true},
+        {8, 8, 32, "buffer_matmul_coop_u8_p16", 16, 32, true, true, 48, false},
+        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32", 32, 64, true, true, 36,
+         true},
         {16, 16, 32, "buffer_matmul_coop_u8_16x16x32_p16", 32, 64, true,
-         true, 48},
-        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32", 32, 32, true, true, 36},
-        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32_p16", 32, 32, true, true, 48},
+         true, 48, false},
+        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32", 32, 32, true, true, 36,
+         true},
+        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32_p16", 32, 32, true, true, 48,
+         false},
     };
 
     // First module whose tile the device lists and whose SPIR-V this op's
@@ -3600,6 +3696,18 @@ class MatMulBuffer : public BufferFactory {
                         const char *&first_key_out = g_dummy_first_key) {
         first_key_out = nullptr;
         std::unique_ptr<VulkanPipeline> first;
+        const core::DeviceProfile &prof =
+            core::device_profile_for(m_dev_->device_traits());
+        // A coop int8 module specialized for this device's shared row strides.
+        // The values are the profile's, rounded up as coop_stride_for says; both
+        // come out of the tile geometry the module entry already carries (A rows
+        // are always K_BLOCK = 32 bytes, B rows the entry's bn). Returns false
+        // when the tile cannot hold the required padding. This is the ONLY
+        // place a stride is decided: the probe's legality check and the
+        // pipeline's specialization both call it, so they cannot disagree.
+        auto i8_spec = [&](const CoopModule &m, std::vector<int32_t> *out) {
+            return matmul::i8_stride_spec(m_dev_->device_traits(), m.bn, out);
+        };
         for (const CoopModule &m : mods) {
             // When forcing UINT8 (VKOP_FORCE_I8_UINT8=1) skip SINT8 modules;
             // when forcing SINT8 skip UINT8 modules. Only relevant inside the
@@ -3616,7 +3724,7 @@ class MatMulBuffer : public BufferFactory {
             } else {
                 listed = m_dev_->supports_coopmat_fp16_tile(m.cm, m.cn, m.ck);
             }
-            // Shared-row stride rule, applied to every family: the int8 and
+            // Shared-row stride rule for the COMPILE-TIME builds: the int8 and
             // fp16 kernels stage through the same coopMatLoad, and the rule is
             // a BYTE count, so it does not depend on the element width.
             // Some drivers compute wrong values unless the shared row stride is
@@ -3626,10 +3734,29 @@ class MatMulBuffer : public BufferFactory {
             // stride/alignment member -- so it is a measured number in
             // DeviceProfile, and a build whose stride violates it is skipped
             // like an unlisted tile rather than dispatched and believed.
-            const int need = core::device_profile_for(m_dev_->device_traits())
-                                 .coop_shared_stride_align;
-            if (listed && need > 0 && m.shared_stride_bytes > 0 &&
-                (m.shared_stride_bytes % need) != 0) {
+            //
+            // A -DCOOP_STRIDE_RUNTIME build is exempt: its stride is a
+            // SPECIALIZATION constant, so what the device sees is the value
+            // i8_spec() derives for this profile, not the build's own padding.
+            // It is skipped instead only when the profile's alignment needs a
+            // pad this build's tile cannot hold (> A_PAD_MAX/B_PAD_MAX).
+            const int need = prof.coop_shared_stride_align;
+            std::vector<int32_t> spec_vals;
+            if (listed && m.stride_runtime) {
+                if (!i8_spec(m, &spec_vals)) {
+                    // An alignment wider than the over-allocated tile: this
+                    // build cannot serve it. Not observed (0 and 16 are the
+                    // measured values); fail closed to the next module.
+                    if (std::getenv("VKOP_COOP_STRIDE_LOG")) {
+                        std::fprintf(stderr,
+                                     "[coopmat] %s: device needs a %d B row "
+                                     "stride, beyond this build's padding\n",
+                                     m.key, need);
+                    }
+                    listed = false;
+                }
+            } else if (listed && need > 0 && m.shared_stride_bytes > 0 &&
+                       (m.shared_stride_bytes % need) != 0) {
                 if (std::getenv("VKOP_COOP_STRIDE_LOG")) {
                     std::fprintf(stderr,
                                  "[coopmat] %s: shared stride %d B is not a "
@@ -3638,6 +3765,23 @@ class MatMulBuffer : public BufferFactory {
                                  m.key, m.shared_stride_bytes, need);
                 }
                 listed = false;
+            }
+            // Diagnostic A/B: the retired `_p16` builds stay in the archive
+            // and in this table behind VKOP_COOP_FORCE_P16, so the runtime
+            // form can be measured against the exact two-variant scheme on one
+            // binary. Without the env, only the runtime builds are reachable.
+            if (listed) {
+                const bool want_p16 = std::getenv("VKOP_COOP_FORCE_P16") != nullptr;
+                // `stride_runtime` is true for the live runtime-stride entry and
+                // false for the retired `_p16` control, so the control is what
+                // want_p16 has to KEEP. (This test used to be `want_p16 ==
+                // m.stride_runtime`, which selected the runtime build under the
+                // very flag named after the other one -- the A/B still measured
+                // two different builds, but the wrong pair from the one the env
+                // var's name promises.)
+                if (want_p16 != m.stride_runtime) {
+                    listed = false;
+                }
             }
             // Force-selected module whose tile driver does NOT advertise —
             // warn explicitly so future readers don't mistake a coerced path
@@ -3666,6 +3810,29 @@ class MatMulBuffer : public BufferFactory {
                 bool use_uab =
                     update_after_bind_ &&
                     m_dev_->is_support_descriptor_update_after_bind();
+                // Specialization info for the runtime-stride build. The map
+                // entries must outlive the VulkanPipeline constructor, and it
+                // reads them synchronously inside vkCreateComputePipelines, so
+                // a local is enough -- Vulkan copies the values at create time.
+                std::vector<VkSpecializationMapEntry> spec_entries;
+                std::vector<int32_t> spec_data;
+                VkSpecializationInfo spec_info{};
+                const VkSpecializationInfo *spec_ptr = nullptr;
+                if (m.stride_runtime && spec_vals.size() >= 2) {
+                    spec_entries.resize(2);
+                    for (size_t i = 0; i < 2; ++i) {
+                        spec_entries[i].constantID = static_cast<uint32_t>(i);
+                        spec_entries[i].offset =
+                            static_cast<uint32_t>(i * sizeof(int32_t));
+                        spec_entries[i].size = sizeof(int32_t);
+                    }
+                    spec_data = spec_vals;
+                    spec_info.mapEntryCount = 2;
+                    spec_info.pMapEntries = spec_entries.data();
+                    spec_info.dataSize = 2 * sizeof(int32_t);
+                    spec_info.pData = spec_data.data();
+                    spec_ptr = &spec_info;
+                }
                 auto pipe = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(),
                     std::vector<VkDescriptorType>{
@@ -3674,7 +3841,8 @@ class MatMulBuffer : public BufferFactory {
                         DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
                         DESCRIPTOR_TYPE_STORAGE},
                     sizeof(matmul::GpuMatMulParam), spv.first,
-                    static_cast<int>(spv.second), use_uab, 0, cache);
+                    static_cast<int>(spv.second), use_uab, 0, cache,
+                    spec_ptr);
                 if (!first) {
                     first = std::move(pipe);
                     first_key_out = m.key;
@@ -3687,7 +3855,8 @@ class MatMulBuffer : public BufferFactory {
                     VkDescriptorSet bda_ds = VK_NULL_HANDLE;
                     if (bda_ready()) {
                         bda_pipe = make_coop_bda_pipe(
-                            std::string(m.key) + "_bda", bda_ds);
+                            std::string(m.key) + "_bda", bda_ds,
+                            m.stride_runtime ? &spec_vals : nullptr);
                     }
                     extra->push_back({std::move(pipe), m.bm, m.bn,
                                       m.cm == 16 && m.cn == 16 && m.ck == 16,
@@ -3746,6 +3915,12 @@ class MatMulBuffer : public BufferFactory {
             if (s == "8x2i") {
                 return 27;
             }
+            if (s == "4x4n") {
+                return 28;
+            }
+            if (s == "8x2n") {
+                return 29;
+            }
             return 0;
         }();
         return mode;
@@ -3781,19 +3956,32 @@ class MatMulBuffer : public BufferFactory {
         bool sp_no_bytes = false;
         bool sp_refused = false;
     };
-    static constexpr int kNumCoopGeos = 7;
+    static constexpr int kNumCoopGeos = 9;
     CoopGeo coop_geos_[kNumCoopGeos] = {
         {"buffer_matmul_coop16_8x2", 256, 128, 23},
         {"buffer_matmul_coop16_4x2", 128, 128, 24},
         {"buffer_matmul_coop16_2x2", 64, 128, 22},
         {"buffer_matmul_coop16_2x1", 64, 64, 21},
-        // 128x256. The hand-written kernel of this geometry reaches 75-85
-        // TFLOPS (tools/ppu-ref/) against 8x2's 44-45. Through this emitter it
-        // is NOT faster yet: 313 instructions per K-tile loop against the
-        // hand-written 213, and it lands at 33-48 TFLOPS depending on shape.
-        // Both builds exist so the gap can be worked on; neither is in the
-        // default chain (pick_coop_geo does not return them). Pin with
-        // VKOP_COOP_ACC=4x4 (interleaved staging) or 4x4c (contiguous).
+        // 128x256, and 256x128 with the same staging variant. Measured on an
+        // idle PPU, m=2048 K=N=4096, fp16, spread 0.1%:
+        //
+        //   key       staging       us      TFLOPS
+        //   8x2       contiguous    1490.8  46.1
+        //   8x2i      interleaved   1604.6  42.8   <- WORSE, do not use
+        //   4x4i      interleaved   1490.6  46.1
+        //   4x4c      contiguous    3369    20.4   <- 2.26x worse
+        //
+        // So interleaved staging is not a general win: it HURTS 8x2 by 7.6%
+        // and is the only thing that makes 4x4 usable. The difference is the
+        // per-thread run length -- 8x2 stages A=8/B=4 words, so contiguous
+        // already leaves only a 16-byte stride within a warp, while 4x4's
+        // B=8 words leave 32 bytes and need the interleave to coalesce.
+        //
+        // Interleaved 4x4 exactly ties 8x2 and never beats it, despite
+        // double the A-fragment reuse, so A reuse is not the binding
+        // constraint here. All are correct (err 3.7e-04). Experiment only:
+        // pick_coop_geo returns none of them; pin with
+        // VKOP_COOP_ACC=4x4i | 4x4c | 8x2i.
         {"buffer_matmul_coop16_4x4i", 128, 256, 25},
         {"buffer_matmul_coop16_4x4c", 128, 256, 26},
         {"buffer_matmul_coop16_8x2i", 256, 128, 27},
@@ -6328,7 +6516,8 @@ class MatMulBuffer : public BufferFactory {
     // Build the BDA counterpart of one coop module. Missing key / rejected
     // pipeline yields nullptr and the descriptor module stays in charge.
     std::unique_ptr<VulkanPipeline>
-    make_coop_bda_pipe(const std::string &key, VkDescriptorSet &ds_out) {
+    make_coop_bda_pipe(const std::string &key, VkDescriptorSet &ds_out,
+                       const std::vector<int32_t> *spec_vals = nullptr) {
         ds_out = VK_NULL_HANDLE;
         if (!bda_ready()) {
             return nullptr;
@@ -6339,13 +6528,29 @@ class MatMulBuffer : public BufferFactory {
         } catch (const std::exception &) {
             return nullptr;
         }
+        std::vector<VkSpecializationMapEntry> spec_entries;
+        VkSpecializationInfo spec_info{};
+        if (spec_vals != nullptr && spec_vals->size() >= 2) {
+            spec_entries.resize(2);
+            for (size_t i = 0; i < 2; ++i) {
+                spec_entries[i].constantID = static_cast<uint32_t>(i);
+                spec_entries[i].offset =
+                    static_cast<uint32_t>(i * sizeof(int32_t));
+                spec_entries[i].size = sizeof(int32_t);
+            }
+            spec_info.mapEntryCount = 2;
+            spec_info.pMapEntries = spec_entries.data();
+            spec_info.dataSize = 2 * sizeof(int32_t);
+            spec_info.pData = spec_vals->data();
+        }
         try {
             auto pipe = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(),
                 std::vector<VkDescriptorType>{DESCRIPTOR_TYPE_STORAGE},
                 sizeof(matmul::GpuMatMulParam), spv.first,
                 static_cast<int>(spv.second), /*update_after_bind=*/false,
-                required_subgroup_size_, pipeline_cache_);
+                required_subgroup_size_, pipeline_cache_,
+                spec_info.mapEntryCount ? &spec_info : nullptr);
             ds_out = pipe->allocDescriptorSets();
             ensure_coop_bda_table_buf();
             bind_coop_table_descriptor(pipe.get(), ds_out);

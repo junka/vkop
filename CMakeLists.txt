@@ -287,6 +287,12 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/argmax\\.comp$")
 # GLOB_RECURSE, so a new shaders/ subdirectory is NOT safe from it by location
 # alone; the exclusion has to be explicit, like the ones above.)
 list(FILTER SHADER_FILES EXCLUDE REGEX "/coopvec/")
+# matmul_coop_i8_cm2.comp is an UNWIRED prototype: it requires
+# GL_NV_cooperative_matrix2, which the generic loop's --target-spv=spv1.3 rejects
+# outright ("not supported for current targeted SPIR-V version"), so leaving it
+# to the GLOB breaks every build. When it gets wired it must be built by its own
+# capability-probed rule at a newer target-spv, like the coopvec modules.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop_i8_cm2\\.comp$")
 
 # glslc resolves #include but cmake does not track it, so editing a shared
 # header would silently rebuild nothing. Track them explicitly.
@@ -1405,19 +1411,30 @@ vkop_shader_variant(buffer_matmul_coop16_16x8x16 buffer/matmul_coop16
 # CK=16 either, so drop it entirely instead of leaving a ghost entry in the
 # archive.
 vkop_shader_variant(buffer_matmul_coop_i8_16x16x32 buffer/matmul_coop_i8
-                    -DCM=16 -DCN=16 -DCK=32)
+                    -DCM=16 -DCN=16 -DCK=32 -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_i8_16x8x32 buffer/matmul_coop_i8
-                    -DCM=16 -DCN=8 -DCK=32)
+                    -DCM=16 -DCN=8 -DCK=32 -DCOOP_STRIDE_RUNTIME)
 
-# Every INT8 module again with 16 padding bytes per shared row instead of 4.
-# The pad-4 builds above are what Thor measured (-17.8% over no padding), but
-# Ada's coopMatLoad computes WRONG values unless the shared row stride is a
-# multiple of 16 BYTES: pad 4 gives 36-byte rows and err 1.6e+00 against an
-# fp32 reference, pad 16 gives 48 and err 2.9e-03. Nothing in the Vulkan API
-# reports that rule, so the host carries it as DeviceProfile::
-# coop_shared_stride_align and skips a build whose stride violates it. Both
-# paddings are therefore shipped and the profile picks; a device with no
-# requirement (Thor, ARL) still gets the faster pad-4 build.
+# The shared row stride is a RUNTIME operand of coopMatLoad, so every live INT8
+# module takes it from a SPECIALIZATION constant and over-allocates its shared
+# tile to the widest padding it may be asked for (A_PAD_MAX = B_PAD_MAX = 16).
+# That replaced the two-variant scheme: pad 4 is what Thor measured (-17.8% over
+# no padding, and 27% faster than pad 16), while Ada's coopMatLoad computes
+# WRONG values unless the shared row stride is a multiple of 16 BYTES (pad 4 =
+# 36-byte rows -> err 1.6e+00, pad 16 = 48 -> err 2.9e-03). One module now
+# serves both, and DeviceProfile::coop_shared_stride_align is the only thing
+# that differs per device.
+#
+# Specialization, not a push constant: a push value costs 21% on Ada (b3,
+# 2048x1024 584 -> 716 us) because the per-padding builds' literal stride is
+# what lets the driver fold the load's address math. b3 measured the specialized
+# form at 575-597 / 1156-1214 / 2756-2789 us, matching the _p16 builds
+# (583 / 1152 / 2774) within noise, so it is a drop-in for them.
+#
+# The `_p16` builds below are the RETIRED two-variant form, kept so the two
+# schemes can be A/B'd on one binary (VKOP_COOP_FORCE_P16 at runtime). Nothing
+# selects them by default; delete them and the matching kI8Modules rows together
+# once the runtime form has been measured on hardware this repo cannot reach.
 vkop_shader_variant(buffer_matmul_coop_i8_p16 buffer/matmul_coop_i8
                     -DA_PAD=16 -DB_PAD=16)
 vkop_shader_variant(buffer_matmul_coop_i8_16x16x32_p16 buffer/matmul_coop_i8
@@ -1440,26 +1457,32 @@ vkop_shader_variant(buffer_matmul_coop_u8_16x8x32_p16 buffer/matmul_coop_i8
 # IS_SIGNED=0 flips both cooperative-matrix types (int8_t→uint8_t, int→uint)
 # and the runtime quantize clamp (±127→0..255).
 vkop_shader_variant(buffer_matmul_coop_u8 buffer/matmul_coop_i8
-                    -DIS_SIGNED=0)
+                    -DIS_SIGNED=0 -DCOOP_STRIDE_RUNTIME)
 # Ada enumerates UINT8→UINT32 at 16x16x32 and 16x8x32 (ARL has neither).
 # ARL's probe naturally filters them; Ada picks them up when available.
 vkop_shader_variant(buffer_matmul_coop_u8_16x16x32 buffer/matmul_coop_i8
-                    -DIS_SIGNED=0 -DCM=16 -DCN=16 -DCK=32)
+                    -DIS_SIGNED=0 -DCM=16 -DCN=16 -DCK=32
+                    -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_u8_16x8x32 buffer/matmul_coop_i8
-                    -DIS_SIGNED=0 -DCM=16 -DCN=8 -DCK=32)
+                    -DIS_SIGNED=0 -DCM=16 -DCN=8 -DCK=32
+                    -DCOOP_STRIDE_RUNTIME)
 
-# BDA address-table builds of every SINT8/UINT8 coop module.
-vkop_shader_variant(buffer_matmul_coop_i8_bda buffer/matmul_coop_i8 -DBDA)
+# BDA address-table builds of every SINT8/UINT8 coop module. Same runtime
+# stride as their descriptor twins (the push struct is shared).
+vkop_shader_variant(buffer_matmul_coop_i8_bda buffer/matmul_coop_i8 -DBDA
+                    -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_i8_16x16x32_bda buffer/matmul_coop_i8
-                    -DCM=16 -DCN=16 -DCK=32 -DBDA)
+                    -DCM=16 -DCN=16 -DCK=32 -DBDA -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_i8_16x8x32_bda buffer/matmul_coop_i8
-                    -DCM=16 -DCN=8 -DCK=32 -DBDA)
+                    -DCM=16 -DCN=8 -DCK=32 -DBDA -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_u8_bda buffer/matmul_coop_i8
-                    -DIS_SIGNED=0 -DBDA)
+                    -DIS_SIGNED=0 -DBDA -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_u8_16x16x32_bda buffer/matmul_coop_i8
-                    -DIS_SIGNED=0 -DCM=16 -DCN=16 -DCK=32 -DBDA)
+                    -DIS_SIGNED=0 -DCM=16 -DCN=16 -DCK=32 -DBDA
+                    -DCOOP_STRIDE_RUNTIME)
 vkop_shader_variant(buffer_matmul_coop_u8_16x8x32_bda buffer/matmul_coop_i8
-                    -DIS_SIGNED=0 -DCM=16 -DCN=8 -DCK=32 -DBDA)
+                    -DIS_SIGNED=0 -DCM=16 -DCN=8 -DCK=32 -DBDA
+                    -DCOOP_STRIDE_RUNTIME)
 
 # coopmat + split-K hybrid: three -D entry points per source (DEFAULT = no
 # -D, SPLITK_DEPOSIT, SPLITK_FOLD). Runtime picks SPLITK_DEPOSIT for the
