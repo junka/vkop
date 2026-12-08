@@ -115,3 +115,21 @@ add_dependencies(vkop_probes shader_archive)
 # reason). EXCLUDE_FROM_ALL above keeps them out of a plain `make`, so a header
 # edit does not rebuild them; build them with `make vkop_probes`.
 install(TARGETS vkop_probes RUNTIME DESTINATION bin OPTIONAL)
+
+# cm2_probe: the VK_NV_cooperative_matrix2 MatMul prototype. A SEPARATE target
+# because it is not a route probe -- it opens its OWN VkDevice (the engine's
+# feature chain never enables cooperativeMatrixTensorAddressing, and the cm2
+# structs postdate the 1.3.275 headers some hosts ship) and takes a .spv path
+# on the command line. It links only libvulkan, so it builds and runs anywhere
+# the loader does, with no dependency on the shader archive.
+add_executable(vkop_cm2_probe EXCLUDE_FROM_ALL cm2_probe.cpp)
+target_compile_features(vkop_cm2_probe PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(vkop_cm2_probe PRIVATE /wd4100)
+else()
+    target_compile_options(vkop_cm2_probe PRIVATE -g1)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(vkop_cm2_probe PRIVATE vulkan)
+endif()
+install(TARGETS vkop_cm2_probe RUNTIME DESTINATION bin OPTIONAL)

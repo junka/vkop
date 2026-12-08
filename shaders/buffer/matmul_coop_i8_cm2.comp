@@ -1,0 +1,293 @@
+#version 450 core
+
+// VK_NV_cooperative_matrix2 (cm2) int8/fp16 MatMul -- PROTOTYPE, not wired into
+// the selector and not in the shader archive (CMakeLists.txt excludes it from
+// SHADER_FILES). Exercise it with tools/probes/cm2_probe.cpp, which owns the
+// VkDevice: vkop's VulkanDevice never chains the cm2 feature structs, so a
+// module carrying OpCapability CooperativeMatrixTensorAddressingNV is rejected
+// on a device vkop created.
+//
+// Why this exists: the shipped int8 cooperative-matrix kernel
+// (buffer/matmul_coop_i8.comp) spends ~36% of every K iteration in
+// coopMatLoad, because a plain coopMatLoad walks a shared-memory tile whose
+// rows conflict on banks and whose staging pass re-reads global memory. cm2's
+// coopMatLoadTensorNV loads a fragment straight out of GLOBAL memory through a
+// tensor layout (dimensions + strides + span + clamp), so there is no shared
+// staging and no bank-conflict-shaped load at all.
+//
+// SCOPE MATTERS MORE THAN THE LOAD. The first version of this kernel was
+// subgroup-scope (2x4 subgroups, one 16x16 accumulator each). It is correct but
+// it is a loser: each subgroup re-fetches A and B for its own tile, so a 32x64
+// workgroup reads A four times and B twice, and at 4096^3 it lands at ~1.4 ms
+// against the dp4a tile's 0.59 ms. Workgroup scope (gl_ScopeWorkgroup) is the
+// cm2 feature that actually pays: ONE 64x64 (or 128x64) cooperative matrix
+// covers the whole workgroup, so each element of A and B is fetched exactly
+// once per K tile, and the measured time drops ~3x (4096^3 m=256: 1437 -> 570
+// us). It costs no shared memory staging either -- the driver manages whatever
+// it needs out of workgroupScopeReservedSharedMemory.
+//
+// A: int8 (default) or fp16 (-DF16W), [batch, M, K] row-major.
+// B: int8 (default) or fp16, one byte/half per element, either [batch, K, N]
+//    (transB == 0) or [batch, N, K] (transB == 1, the ONNX export layout).
+//    Only the tensor layout strides change; the MMA is identical.
+// Out: packed half2 words, [batch, M, N], even N (HOST-GATED -- see below).
+//    Unlike the shipped int8 kernel there is no fp32 scratch + pack pass -- the
+//    epilogue scales and packs in place, exactly as the dp4a tiled kernel does.
+//    Even N is therefore a hard requirement, not a preference: a row must start
+//    on a half2 boundary. The shipped coop_i8 path tolerates odd N only because
+//    it writes flat fp32 scratch and runs buffer_matmul_pack.comp afterwards.
+//
+// ---- WHICH cm2 FEATURES THIS USES (2 of the 7) ----------------------------
+// VK_NV_cooperative_matrix2 reports seven booleans, and a device may report any
+// subset. This kernel requires exactly two:
+//
+//   cooperativeMatrixTensorAddressing  -- coopMatLoadTensorNV,
+//                                         create/set/sliceTensorLayoutNV,
+//                                         createTensorViewNV. This is what
+//                                         loads a fragment straight out of
+//                                         global memory.
+//   cooperativeMatrixWorkgroupScope    -- gl_ScopeWorkgroup on every coopmat
+//                                         below. THIS is the big win (see the
+//                                         scope note above); it needs
+//                                         local_size_x <=
+//                                         cooperativeMatrixWorkgroupScopeMaxWorkgroupSize
+//                                         (256 here) and the driver carves
+//                                         cooperativeMatrixWorkgroupScopeReservedSharedMemory
+//                                         out of the shared budget.
+//
+// Deliberately NOT used, so do not gate on them:
+//   cooperativeMatrixBlockLoads         -- that is coopMatLoadTensorNV's
+//                                          BLOCK form (the BlockLoads variant
+//                                          with a uint block operand); this
+//                                          kernel passes `None`. The probe
+//                                          enables it from 0 and gets the same
+//                                          time and the same answer, which is
+//                                          the measurement behind not listing
+//                                          it as a requirement.
+//   cooperativeMatrixFlexibleDimensions -- tiles are the compile-time WG_M x
+//                                          WG_N; nothing declares an M/N the
+//                                          driver gets to choose.
+//   cooperativeMatrixReductions         -- no coopMatReduceNV.
+//   cooperativeMatrixConversions        -- no coopMatConvertNV.
+//   cooperativeMatrixPerElementOperations-- no coopMatPerElementNV.
+//
+// Also required at the Vulkan level, because this kernel would otherwise
+// silently corrupt: VK_KHR_cooperative_matrix (the core coopmat types and
+// coopMatMulAdd), VulkanMemoryModel (the tensor loads/stores are emitted with
+// the memory-model decorations), and VK_KHR_shader_float16_int8's
+// storageBuffer8BitAccess for the int8 loads (storageBuffer16BitAccess for
+// -DF16W).
+//
+// On the SPIR-V side that becomes the extensions SPV_KHR_cooperative_matrix,
+// SPV_NV_cooperative_matrix2 and SPV_NV_tensor_addressing, and the capabilities
+// CooperativeMatrixKHR plus CooperativeMatrixTensorAddressingNV and
+// TensorAddressingNV. glslang needs --target-env=vulkan1.3 or newer; 1.1/1.2
+// reject GL_NV_cooperative_matrix2 outright.
+//
+// The accumulator is int32 for int8 and fp32 for fp16. For int8 the graph's
+// activation carries a single per-tensor scale (uPC.a_scale) and the weight a
+// per-output-column scale (binding 3), both applied once in the epilogue, so
+// the int32 sum stays exact (K * 127 * 127 < 2^31, host-gated as for dp4a).
+//
+// ---- THE TENSOR LAYOUT ADDRESSING (the one trap in this file) -------------
+// GL_NV_cooperative_matrix2's matrixCoordToTensorElement flattens the MATRIX's
+// (row, col) as `row * <matrix N> + col`, decomposes that linear index using
+// the layout's SPAN, then applies the strides. setTensorLayoutDimensionNV sets
+// BOTH layoutDimension and span to its arguments, so a layout configured with
+// the tensor's own dimensions (M, K) has span (M, K) -- and the flat index of
+// a 16x32 fragment then means a different (row, col) than the row-major walk
+// it was meant to be. The load still succeeds and still returns plausible
+// values; it is just a permuted tile. The fix is sliceTensorLayoutNV, which
+// sets the span to the fragment (or workgroup tile) while leaving the strides
+// describing the real tensor. Every load below goes through a slice.
+//
+// The second template argument of tensorLayoutNV is the CLAMP MODE (0 =
+// undefined, 1 = constant), not a layout mode; glslang requires it to match
+// createTensorLayoutNV's second argument.
+//
+// Clamp: the layouts clamp out-of-range coordinates to a constant 0, so a
+// shape whose M/N does not fill the last workgroup tile reads zeros for the
+// surplus rows/columns. Their results are discarded by the store guard.
+
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+
+layout(local_size_x = 256) in;
+
+// Workgroup tile. 64x64 is the measured winner at 4096^3; 128x64 wins the
+// K=2048/N=1024 band. BOTH are workgroup-scope cooperative matrices, which the
+// device must report (cooperativeMatrixWorkgroupScope) and which need the
+// dimension to be <= cooperativeMatrixFlexibleDimensionsMaxDimension.
+#ifndef WG_M
+#define WG_M 64
+#endif
+#ifndef WG_N
+#define WG_N 64
+#endif
+
+#ifdef F16W
+#define ET float16_t
+#define CK 16
+#else
+#define ET int8_t
+#define CK 32
+#endif
+
+layout(set = 0, binding = 0) buffer Out { uint data[]; } uOutput;
+layout(set = 0, binding = 1) readonly buffer InA { ET data[]; } uInputA;
+layout(set = 0, binding = 2) readonly buffer InB { ET data[]; } uInputB;
+layout(set = 0, binding = 3) readonly buffer Scale { float data[]; } uScale;
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int transB;  // 1 = B is [batch, N, K]
+    float a_scale;
+    int pad0;
+    int pad1;
+    int pad2;
+} uPC;
+
+// The workgroup-scope accumulator is staged here before the scaled pack.
+// int32 for the int8 build, fp32 for the fp16 one -- the staging type must
+// match the accumulator's, or coopMatStore reinterprets the bits.
+#ifdef F16W
+shared float shC[WG_M * WG_N];
+#else
+shared int shC[WG_M * WG_N];
+#endif
+
+void main() {
+    int b = int(gl_WorkGroupID.z);
+    int m0 = int(gl_WorkGroupID.y) * WG_M;
+    int n0 = int(gl_WorkGroupID.x) * WG_N;
+    uint tid = gl_LocalInvocationIndex;
+
+    int M = uPC.M;
+    int N = uPC.N;
+    int K = uPC.K;
+
+#ifdef F16W
+    coopmat<ET, gl_ScopeWorkgroup, WG_M, CK, gl_MatrixUseA> matA;
+    coopmat<ET, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseB> matB;
+    coopmat<float, gl_ScopeWorkgroup, WG_M, WG_N, gl_MatrixUseAccumulator> matC;
+    matC = coopmat<float, gl_ScopeWorkgroup, WG_M, WG_N,
+                   gl_MatrixUseAccumulator>(0);
+#else
+    coopmat<ET, gl_ScopeWorkgroup, WG_M, CK, gl_MatrixUseA> matA;
+    coopmat<ET, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseB> matB;
+    coopmat<int, gl_ScopeWorkgroup, WG_M, WG_N, gl_MatrixUseAccumulator> matC;
+    matC = coopmat<int, gl_ScopeWorkgroup, WG_M, WG_N,
+                   gl_MatrixUseAccumulator>(0);
+#endif
+
+    // A is [.., M, K] row-major: dim 0 strides by K elements, dim 1 by 1.
+    // sliceTensorLayoutNV (below) is what makes the fragment walk the tensor
+    // correctly -- see the header block.
+    tensorLayoutNV<2, 1> layA = createTensorLayoutNV(2, 1);
+    layA = setTensorLayoutDimensionNV(layA, uint(M), uint(K));
+    layA = setTensorLayoutStrideNV(layA, uint(K), 1u);
+    layA = setTensorLayoutClampValueNV(layA, 0u);
+
+    // B is [K, N] row-major when transB == 0: dim 0 is K and strides by N.
+    //
+    // transB == 1 (the ONNX export layout, B stored [N][K] row-major) is NOT
+    // just a swapped stride pair. setTensorLayoutStrideNV requires
+    // s<i> >= s<i+1> * ceil(dim<i+1>/blockSize<i+1>), so a dim-0 stride of 1
+    // with a dim-1 stride of K is an ILLEGAL layout, and the driver silently
+    // answers garbage (this kernel computed err 1e+00 that way). The legal
+    // spelling is the one the extension documents for a column-major source
+    // ("Load from col-major matrix"): give the layout the tensor's OWN order --
+    // dimensions (N, K), strides (K, 1) -- slice it in that order, and pass a
+    // tensor view that permutes dims 0 <-> 1, so the matrix's (row = K,
+    // col = N) coordinate still lands on the right element.
+    tensorLayoutNV<2, 1> layB = createTensorLayoutNV(2, 1);
+    if (uPC.transB != 0) {
+        layB = setTensorLayoutDimensionNV(layB, uint(N), uint(K));
+        layB = setTensorLayoutStrideNV(layB, uint(K), 1u);
+    } else {
+        layB = setTensorLayoutDimensionNV(layB, uint(K), uint(N));
+        layB = setTensorLayoutStrideNV(layB, uint(N), 1u);
+    }
+    layB = setTensorLayoutClampValueNV(layB, 0u);
+    // hasDimensions=false reuses the sliced layout's span, so the view only
+    // swaps the two coordinates. Only the transposed path passes it.
+    tensorViewNV<2, false, 1, 0> viewBT = createTensorViewNV(2, false, 1, 0);
+
+    // Element offsets are BATCH bases only: the tile's row/column position is
+    // a slice OFFSET on the layout, not part of the base address. The computed
+    // tensor index is multiplied by sizeof(T) and added to &buf[elementOffset],
+    // so the two must not both carry the position.
+    int a_off = b * M * K;
+    int b_off = b * ((uPC.transB != 0) ? N * K : K * N);
+
+    for (int k0 = 0; k0 < K; k0 += CK) {
+        coopMatLoadTensorNV(
+            matA, uInputA.data, uint(a_off),
+            sliceTensorLayoutNV(layA, m0, WG_M, k0, CK));
+        // The slice is in the LAYOUT's own dimension order, and it is what
+        // selects the tile (see the header block: configure dimensions, then
+        // slice to the tile). transB slices (n0, K) and takes the swapping
+        // view; the direct layout slices (k0, n0).
+        if (uPC.transB != 0) {
+            coopMatLoadTensorNV(
+                matB, uInputB.data, uint(b_off),
+                sliceTensorLayoutNV(layB, n0, WG_N, k0, CK), viewBT);
+        } else {
+            coopMatLoadTensorNV(
+                matB, uInputB.data, uint(b_off),
+                sliceTensorLayoutNV(layB, k0, CK, n0, WG_N));
+        }
+        matC = coopMatMulAdd(matA, matB, matC);
+    }
+
+    coopMatStore(matC, shC, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // The store base carries the BATCH slice. Every other address in this
+    // kernel is either per-batch (a_off / b_off above) or a tile offset on a
+    // tensor layout, so leaving `b` out here makes every batch write on top of
+    // batch 0 -- correct for batch == 1 (which is all the probe used to test)
+    // and silently wrong for any real stacked input.
+    //
+    // The slice offset is in WORDS, not elements: uOutput is packed half2 and
+    // one batch covers M*N elements, i.e. (M*N)/2 words. (M*N must be even
+    // for this to be exact, which even N already guarantees.)
+    const int c_off = (b * M * N) >> 1;
+
+    // One lane per EVEN output element, so it owns a whole half2 word. N MUST
+    // BE EVEN: with odd N a row starts mid-word, `(hg * N + wg) >> 1` walks
+    // into the previous row, and the write is neither the right element nor
+    // the right row. The host gates on even N (the same contract the dp4a and
+    // shipped int8 paths have); this kernel has no flat scratch + pack pass to
+    // fall back to.
+    const int per_wg = WG_M * WG_N;
+    const int passes = (per_wg / 2 + 255) / 256;
+    for (int p = 0; p < passes; p++) {
+        int idx = (p * 256 + int(tid)) * 2;
+        if (idx < per_wg) {
+            int row = idx / WG_N;
+            int col = idx % WG_N;
+            int hg = m0 + row;
+            int wg = n0 + col;
+            if (hg < M && wg + 1 < N) {
+#ifdef F16W
+                float v0 = float(shC[idx]) * uScale.data[wg];
+                float v1 = float(shC[idx + 1]) * uScale.data[wg + 1];
+#else
+                float v0 = float(shC[idx]) * uPC.a_scale * uScale.data[wg];
+                float v1 = float(shC[idx + 1]) * uPC.a_scale *
+                           uScale.data[wg + 1];
+#endif
+                uOutput.data[c_off + ((hg * N + wg) >> 1)] =
+                    packHalf2x16(vec2(v0, v1));
+            }
+        }
+    }
+}
