@@ -540,6 +540,19 @@ bool coopmat_i8_applies(const Ctx &c) {
         (c.s->n % 8) != 0 || !c.av->coopmat_i8) {
         return false;
     }
+    // An int8 activation means the graph folded a QuantizeLinear into this
+    // node, and the DP4A tile serves exactly that contract. It measures 2.6x
+    // faster than this route on the same shapes (Thor, 4096x4096: m=256 1662
+    // vs 4395 us, m=1024 6190 vs 16409), because the cooperative-matrix path
+    // spends ~36% of every K iteration in coopMatLoad while the dp4a tile
+    // reads shared directly. Step aside when VKOP_DP4A actually enabled it.
+    // (Availability is deliberately not consulted here: if the dp4a tile's
+    // pipeline turns out to be missing, rule 4e returns false on its own and
+    // the table falls back to this row, so gating on w8a8_dp4a_tiled would
+    // only re-introduce the order dependency this exists to remove.)
+    if (f.a_int8 && c.kn->dp4a_enabled) {
+        return false;
+    }
     if (c.kn->coop_i8_enabled) return true;
     // Auto form is per-device policy, not a property of the route: the
     // tile-vs-GEMV crossover is a number in DeviceProfile, like every other
