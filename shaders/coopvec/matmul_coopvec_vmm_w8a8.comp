@@ -1,0 +1,197 @@
+#version 460
+
+// coopvec shared-matrix VMM, W8A8: int8 weight x RUNTIME-quantized fp16
+// activation, fp16 output. The int8 sibling of matmul_coopvec_vmm.comp that
+// matches the engine's DEFAULT int8 contract (coopmat_i8), not the opt-in
+// W8A8/dp4a one.
+//
+//   A [M,K] fp16  x  W [N,K] int8  ->  out [M,N] fp16
+//
+// WHY RUNTIME QUANTIZATION. The engine's int8 weight route (buffer/
+// matmul_coop_i8.comp) takes an fp16 A and quantizes it itself, per output ROW,
+// because the graph does NOT carry an int8 activation for a plain weight-only
+// int8 model -- only a --w8a8 node has one, and that is the opt-in dp4a route.
+// To be a drop-in for the DEFAULT route this kernel has to make the same
+// trade: read the fp16 activation and quantize it here. That is what makes
+// W8A8 a pure runtime upgrade (no graph change, no calibration data).
+//
+// THE IMPORTANT DIFFERENCE FROM coopmat_i8: coopvec's integer matmul has no
+// scale parameter, so the quantization cannot be left to the instruction. Here
+// each lane owns exactly ONE activation row (a = wg.y*32 + lid), so it takes a
+// per-row amax over its own row with no cross-lane reduction and no barrier,
+// quantizes, and applies acc * (amax/127) * scale_b[col] once in the epilogue.
+// coopmat_i8 splits the same work across a workgroup; this kernel needs none of
+// that because the lane-to-row mapping is already 1:1.
+//
+// REDUNDANT AMAX, AND WHY IT IS ACCEPTED (measured, not assumed). Every one of
+// the N/M_BLK column-workgroups re-reads the same 32 activation rows for its
+// amax -- gx-fold redundant work. Those reads are the SAME bytes across gx, so
+// they hit L2 rather than DRAM, and the kernel is issue-bound (see
+// matmul_coopvec_vmm.comp's ceiling note), which is why the first K step pays
+// it once and the rest are the MMA. It is still real work: the probe measures
+// the quantizing build against the non-quantizing int8 VMM at the same shape,
+// and the route is only wired in if it survives that comparison.
+//
+// EPILOGUE IS FP32, NOT FP16. The int32 accumulator reaches ~127*127*K, i.e.
+// ~1e8 at K=6144 -- far past fp16's 65504. Converting acc to fp16 BEFORE the
+// scale would overflow to inf and produce a plausible-looking wrong answer
+// (exactly the failure coopmat_i8 avoids by writing fp32 to scratch and packing
+// afterwards). This kernel applies the scale in fp32 and converts the SCALED
+// result (the real matmul output, O(1..40)) to fp16 at the very end, so it
+// needs no scratch buffer and no pack pass at all -- unlike coopmat_i8.
+//
+// Geometry, K stepping, the collective-op guard and the RowMajor-only layout
+// are matmul_coopvec_vmm.comp's, unchanged; the transB=1 requirement is too
+// (the kernel reads W as [N,K] row-major).
+//
+// Combo: (inInterp, matInterp) = (S8, S8) = the SINT8xSINT8 integer combo
+// (property-table row 1 on Thor), the same pair the standalone i8 kernel
+// validated exactly.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_NV_cooperative_vector : require
+
+#ifndef LXSIZE
+#define LXSIZE 32
+#endif
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+// Weight layout. 0 = [N, K] transB=1 (row-major over N, the layout the fp16
+// route reads). 1 = [K, N] transB=0 read with transpose=true. 2 = [K, N]
+// transB=0 read as an N x K COLUMN-MAJOR matrix.
+//
+// WHICH ONE PRODUCTION ACTUALLY SEES: 2. The converter re-lays every int8/fp8
+// weight as [K, N] and clears transB (optimizer.py KnWeightLayout, because a
+// byte GEMV reads that layout ~6x faster), so [K, N] is the real shape.
+//
+// WHY NOT MODE 1: the spec forbids it. "Transposing is not supported for the
+// RowMajorNV/ColumnMajorNV layouts" (GLSL_NV_cooperative_vector, the transpose
+// parameter) -- so transpose=true + RowMajor is undefined, and it was measured
+// wrong on Thor (95% of outputs) exactly as that predicts. Do not use it; the
+// earlier "transpose path is wrong on this driver" note was this rule, not a
+// driver defect.
+//
+// MODE 2 IS THE FIX: a stored [K, N] row-major matrix IS the N x K matrix we
+// want, stored column-major. W[k*N + n] is element (row=n, col=k) of an N x K
+// column-major matrix at address col*stride + row = k*N + n. So declare
+// ColumnMajor, transpose=false, and the offsets are the [K, N] ones: output
+// column `rowbase` starts at byte `rowbase` and the K step advances by k0*N.
+// The layout enum is the ONLY difference from mode 0's addressing.
+#ifndef W_KN
+#define W_KN 0
+#endif
+
+layout(local_size_x = LXSIZE) in;
+
+// Bindings match the MatMul op's storage set: 0 = out, 1 = A, 2 = W (B),
+// 4 = the int8 weight's per-output-column dequant scale (fp32[N]). Binding 3
+// (the fp32 scratch coopmat_i8 accumulates into) is deliberately NOT declared:
+// this kernel writes the finished fp16 output directly.
+layout(set = 0, binding = 0) writeonly buffer Out {
+    float16_t data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer InA {
+    float16_t data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer InB {
+    int8_t data[];
+} uW;
+layout(set = 0, binding = 4) readonly buffer Scale {
+    float data[];
+} uScale;
+
+// The op pushes matmul::GpuMatMulParam (128 bytes); only M, N, K are read.
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int _pad[29];
+} uPC;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint a = gl_WorkGroupID.y * LXSIZE + lid;
+    if (a >= uint(uPC.M)) {
+        return;
+    }
+    const uint rowbase = gl_WorkGroupID.x * M_BLK;
+    if (rowbase >= uint(uPC.N)) {
+        return;
+    }
+
+    const uint a_row0 = a * uint(uPC.K);
+    // [N, K]: row `rowbase` starts at rowbase*K, stride K bytes, row-major.
+    // [K, N] (modes 1 and 2): column `rowbase` starts at byte rowbase, the
+    // K-row stride is N bytes, and K step k0 sits at k0*N. Mode 2 reads it
+    // column-major (the natural [K, N] view); mode 1's transpose=true is
+    // spec-illegal and only kept so a test can pin that it fails.
+#if W_KN
+    const uint w_row0 = rowbase;
+    const uint w_stride = uint(uPC.N);
+    const uint w_kstep = uint(uPC.N);
+#else
+    const uint w_row0 = rowbase * uint(uPC.K); // int8: element index == byte
+    const uint w_stride = uint(uPC.K);         // bytes per weight row
+    const uint w_kstep = 1u;
+#endif
+#if W_KN == 2
+    const int w_layout = gl_CooperativeVectorMatrixLayoutColumnMajorNV;
+    const bool w_transpose = false;
+#else
+    const int w_layout = gl_CooperativeVectorMatrixLayoutRowMajorNV;
+    const bool w_transpose = (W_KN == 1);
+#endif
+
+    // ---- per-row amax, then the scale. This lane's row only: no shuffle, no
+    // barrier. A row of all zeros quantizes to all zeros under any scale, so
+    // 1.0 keeps the reciprocal finite and the output 0 (coopmat_i8's rule).
+    //
+    // The activation is read through coopVecLoadNV, not one scalar buffer load
+    // per element: a scalar loop is 2*K dependent global loads per lane (one for
+    // amax, one for the quantize), which measured as the entire cost of the
+    // kernel -- 1.12 ms vs 0.10 ms for the same MMA without quantization. The
+    // vectorized load turns each K_BLK into one instruction plus K_BLK register
+    // component reads.
+    coopvecNV<float16_t, K_BLK> v;
+    float amax = 0.0;
+    for (int k0 = 0; k0 < uPC.K; k0 += K_BLK) {
+        coopVecLoadNV(v, uAct.data, (a_row0 + uint(k0)) * 2u);
+        for (uint i = 0u; i < uint(K_BLK); ++i) {
+            amax = max(amax, abs(float(v[i])));
+        }
+    }
+    const float sa = (amax > 0.0) ? amax / 127.0 : 1.0;
+    const float inv = 1.0 / sa;
+
+    coopvecNV<int32_t, M_BLK> acc;
+    for (int k0 = 0; k0 < uPC.K; k0 += K_BLK) {
+        // Quantize this row's K_BLK activation values into an int8 vector.
+        coopVecLoadNV(v, uAct.data, (a_row0 + uint(k0)) * 2u);
+        coopvecNV<int8_t, K_BLK> q;
+        for (uint i = 0u; i < uint(K_BLK); ++i) {
+            q[i] = int8_t(clamp(round(float(v[i]) * inv), -127.0, 127.0));
+        }
+        coopvecNV<int32_t, M_BLK> t;
+        coopVecMatMulNV(t, q, gl_ComponentTypeSignedInt8NV, uW.data,
+                        w_row0 + uint(k0) * w_kstep, gl_ComponentTypeSignedInt8NV,
+                        M_BLK, K_BLK, w_layout, w_transpose, w_stride);
+        // coopVecMatMulNV has no accumulate form: the first step seeds.
+        acc = (k0 == 0) ? t : acc + t;
+    }
+
+    // ---- epilogue in fp32: acc * sa * scale_b[col] -> fp16 out. See the
+    // header: acc must NOT be narrowed to fp16 before the scale.
+    coopvecNV<float, M_BLK> f = coopvecNV<float, M_BLK>(acc);
+    for (uint i = 0u; i < uint(M_BLK); ++i) {
+        f[i] = f[i] * (sa * uScale.data[rowbase + i]);
+    }
+    coopvecNV<float16_t, M_BLK> res = coopvecNV<float16_t, M_BLK>(f);
+    coopVecStoreNV(res, uOutput.data, (a * uint(uPC.N) + rowbase) * 2u);
+}

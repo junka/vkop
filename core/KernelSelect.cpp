@@ -681,6 +681,78 @@ bool coopvec_swiglu_applies(const Ctx &c) {
     return true;
 }
 
+// The int8 coopvec W8A8 route: the shared-matrix VMM with the activation
+// quantized to int8 at RUNTIME, matching the engine's DEFAULT int8 contract
+// (coopmat_i8) -- A is fp16, quantized per output row in the kernel, the int8
+// weight's per-column scale leaves the inner loop, out is fp16.
+//
+// It is the int8 sibling of coopvec_vmm_applies() and shares its geometric
+// requirements (32-lane workgroup, lane==row, M_BLK ladder, K_BLK stepping),
+// with three differences, all kernel facts:
+//
+//   * the weight is int8 (WeightKind::kInt8), not fp16;
+//   * transB is NOT required. The converter re-lays byte weights as [K, N]
+//     transB=0 (KnWeightLayout), and the kernel reads that as an N x K
+//     COLUMN-MAJOR matrix -- transpose=true with RowMajor is spec-illegal, so
+//     column-major is how the stored [K, N] is reachable. Both layouts work:
+//     transB=1 is the [N, K] row-major form, transB=0 the [K, N] column-major
+//     one, and the kernel's W_KN selects between them.
+//   * no epilogue may stack (no swiglu/down_act/epi_bias/attn_softmax): the
+//     kernel computes the plain product, and its built-in scale epilogue is
+//     the weight's own dequant, not a fold.
+//
+// A must NOT be int8: an already-int8 A is the opt-in W8A8/dp4a contract, and
+// this route quantizes fp16 A itself (feeding it int8 bytes would read them as
+// fp16 exponents). f.a_int8 excludes it, and the dp4a rule keeps its own shape.
+bool coopvec_w8a8_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    if (c.kn->coopvec_disabled || !c.av->coopvec_w8a8) {
+        return false;
+    }
+    // int8 weight, fp16 activation and output -- the coopmat_i8 contract.
+    if (f.weight != WeightKind::kInt8 || !f.fp16) {
+        return false;
+    }
+    // An int8 activation belongs to the dp4a route, not here.
+    if (f.a_int8) {
+        return false;
+    }
+    // batch == 1: one z layer, same hard requirement as the fp16 VMM.
+    if (s.batch != 1) {
+        return false;
+    }
+    // No fused epilogue: the kernel's own scale multiply is the weight's
+    // dequant, and anything stacked after it needs a different kernel.
+    if (f.down_act || f.epi_bias || f.attn_softmax || f.swiglu || f.act_bf16 ||
+        f.bf16_wide) {
+        return false;
+    }
+    // Same geometry the fp16 VMM requires: m % 32 (collective op, one whole
+    // workgroup per 32 rows), the M_BLK ladder for n, and K in K_BLK steps.
+    if (s.m < kCoopvecLXSize || s.m > 16384) {
+        return false;
+    }
+    if ((s.m % kCoopvecLXSize) != 0) {
+        return false;
+    }
+    if (coopvec_mblk_rung(s.n, s.m, c.prof->coopvec_mblk_mid_min_m,
+                          c.prof->coopvec_mblk_wide_min_m) <= 0) {
+        return false;
+    }
+    if ((s.k % kCoopvecKBlk) != 0 || s.k < 2 * kCoopvecKBlk) {
+        return false;
+    }
+    // Int32 accumulator, same HARD overflow bound as the dp4a route: every term
+    // is at most 128*128 (int8 encodes -128), so K <= kDp4aMaxK keeps the sum
+    // inside 2^31. Past it the accumulator wraps to plausible garbage with no
+    // error, so the gate fails closed. Real models sit far below.
+    if (s.k > kDp4aMaxK) {
+        return false;
+    }
+    return true;
+}
+
 bool coopmat_i8_applies(const Ctx &c) {
     const MatmulFeatures &f = *c.f;
     // transB is allowed now: matmul_coop_i8.comp stages B into a shared
@@ -1074,7 +1146,8 @@ bool ksplit_applies(const Ctx &c) { return c.ksplit_ok; }
 // accumulator returns plausible garbage with no error anywhere -- so the gate
 // fails closed at the strict bound. Real models sit far below it (K <= ~20k),
 // so the tighter limit changes no route.
-constexpr int kDp4aMaxK = 131071; // largest K with K * 128 * 128 < 2^31
+// kDp4aMaxK itself is declared in KernelSelect.hpp (the coopvec W8A8 gate uses
+// it too).
 
 bool ksplit_w8a8_dp4a_applies(const Ctx &c) {
     const MatmulShape &s = *c.s;
@@ -1271,6 +1344,11 @@ const MatmulRule kMatmulRules[] = {
     //     would compute a plain GEMM over a folded node's inputs.
     {MatmulRoute::kCoopvecSwiglu, "coopvec_swiglu", coopvec_swiglu_applies,
      nullptr},
+    // 4h. The int8 coopvec W8A8 route. Above the coopmat rows because
+    //     coopmat_i8 is its direct competitor and owns the same band (int8
+    //     weight, m>8 prefill); measured 1.8-2.1x faster than coopmat_i8 on
+    //     Thor across m=64..1024. Auto: device int8 coopvec combo + shape gate.
+    {MatmulRoute::kCoopvecW8A8, "coopvec_w8a8", coopvec_w8a8_applies, nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
     //     is true for exactly these shapes (m > 8, byte weight), so the fp32
@@ -1735,6 +1813,13 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
                                    VK_COMPONENT_TYPE_FLOAT16_KHR,
                                    VK_COMPONENT_TYPE_FLOAT16_KHR,
                                    VK_COMPONENT_TYPE_FLOAT16_KHR);
+    // The SINT8 x SINT8 combo (row 1): S8 in/matrix, S32 bias/result.
+    t.coopvec_int8 =
+        sc.cooperative_vector.enabled &&
+        dev.supports_coopvec_types(VK_COMPONENT_TYPE_SINT8_KHR,
+                                   VK_COMPONENT_TYPE_SINT8_KHR,
+                                   VK_COMPONENT_TYPE_SINT32_KHR,
+                                   VK_COMPONENT_TYPE_SINT32_KHR);
 #endif
     return t;
 }
@@ -1791,6 +1876,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "coopvec_vmm";
     case MatmulRoute::kCoopvecSwiglu:
         return "coopvec_swiglu";
+    case MatmulRoute::kCoopvecW8A8:
+        return "coopvec_w8a8";
     }
     return "reduce";
 }
@@ -2035,6 +2122,33 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
             profile.coopvec_mblk_wide_min_m);
         if (knobs.trace) {
             std::fprintf(stderr, "[ksel] coopvec_swiglu M_BLK=%d\n",
+                         p.coopvec_mblk);
+        }
+        return p;
+    }
+    // --- int8 coopvec W8A8 pre-empts the smart coopmat selector ---
+    // The smart selector owns the int8 weight band (it picks coopmat_i8 at every
+    // m on Thor), which is exactly where this route measured 1.8-2.1x faster.
+    // Same shape of pre-emption as kCoopvecVmm: the gate carries the device
+    // capability (av->coopvec_w8a8) and the shape requirements, and its m>=32
+    // floor keeps it out of the decode regime (where coopmat_i8 is not what the
+    // smart selector picks anyway). VKOP_NO_COOPVEC is the kill switch.
+    if (coopvec_w8a8_applies(c)) {
+        if (knobs.trace) {
+            std::fprintf(stderr,
+                         "[ksel] COOPVEC_W8A8 preempts smart selector "
+                         "m=%d n=%d k=%d\n",
+                         shape.m, shape.n, shape.k);
+        }
+        MatmulPlan p;
+        p.route = MatmulRoute::kCoopvecW8A8;
+        p.tag = "coopvec_w8a8";
+        p.device = c.prof;
+        p.coopvec_mblk = coopvec_mblk_rung(
+            shape.n, shape.m, profile.coopvec_mblk_mid_min_m,
+            profile.coopvec_mblk_wide_min_m);
+        if (knobs.trace) {
+            std::fprintf(stderr, "[ksel] coopvec_w8a8 M_BLK=%d\n",
                          p.coopvec_mblk);
         }
         return p;

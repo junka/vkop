@@ -75,6 +75,12 @@ struct DeviceTraits {
     // coopvec probe reads them and [devcaps] prints them.
     bool cooperative_vector = false;
     bool coopvec_fp16 = false;
+    // The SINT8 x SINT8 integer combo (Thor property-table row 1): S8 input
+    // interpretation, S8 matrix, S32 bias/result. The trait the int8 coopvec
+    // W8A8 route keys on. Types only, same reasoning as coopvec_fp16 -- the
+    // kernel passes transpose=false / ColumnMajor, which VUID-10089 does not
+    // constrain, while the listed row has transpose=0.
+    bool coopvec_int8 = false;
     bool subgroup_arithmetic = false;
     uint32_t subgroup_size = 32;
     uint64_t max_storage_buffer_range = 0;
@@ -412,6 +418,21 @@ enum class MatmulRoute {
     // inside the kernel. Measured on Thor 2.4-2.9x the engine's own tiled128
     // swiglu route at m>=128 (2026-12-08, N=K=2048), correct to ~9e-4.
     kCoopvecSwiglu,
+    // coopvec shared-matrix VMM at int8 precision with the activation quantized
+    // to int8 AT RUNTIME (shaders/coopvec/matmul_coopvec_vmm_w8a8.comp). This is
+    // the int8-weight sibling of kCoopvecVmm, and it matches the engine's
+    // DEFAULT int8 contract (kCoopmatI8): A is fp16, the kernel quantizes it
+    // per output ROW, the int8 weight's per-column scale leaves the inner loop,
+    // and the output is fp16. It is NOT the opt-in W8A8/dp4a contract (which
+    // takes an already-int8 A); see coopvec_w8a8_applies.
+    //
+    // The weight layout is the converter's byte-weight layout, [K, N] transB=0,
+    // read as an N x K COLUMN-MAJOR matrix -- the spec forbids transpose=true
+    // with RowMajor, and a stored [K, N] row-major matrix is exactly the N x K
+    // matrix stored column-major, so this reads the real payload with no
+    // re-lay. Measured on Thor 1.8-2.1x the engine's coopmat_i8 over m=64..1024
+    // (N=K=2048), correct to ~3e-4. Auto-selected; VKOP_NO_COOPVEC kills it.
+    kCoopvecW8A8,
 };
 
 const char *matmul_route_tag(MatmulRoute route);
@@ -451,6 +472,14 @@ constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
 // returned garbage at m=16 and lost the device under the bench_route sweep.
 // The route therefore requires M % kCoopvecLXSize == 0.
 constexpr int kCoopvecLXSize = 32;
+
+// The largest K for which a signed int8 x int8 -> int32 accumulation stays
+// exact. Every term is at most 128*128 = 16384 (int8 encodes -128), so the sum
+// fits in int32 while K <= 131071. Shared by the dp4a routes and the coopvec
+// W8A8 route: any int32-accumulating int8 GEMM has this bound, and past it the
+// accumulator wraps to plausible garbage with no error, so the gates fail
+// closed. Real models (K <= ~20k) sit far below it.
+constexpr int kDp4aMaxK = 131071; // largest K with K * 128 * 128 < 2^31
 
 // Pure: the M_BLK rung (one of kCoopvecMBlk / Mid / Wide) the coopvec VMM
 // route should use for this shape, given a device's tile-ladder thresholds.
@@ -594,6 +623,13 @@ struct MatmulAvailability {
     // flag, because a build or driver that took one and not the other must not
     // let the selector admit a shape the dispatch then cannot run.
     bool coopvec_swiglu = false;
+    // The int8 coopvec W8A8 module (matmul_coopvec_vmm_w8a8) built and accepted
+    // by the driver. Same build gate as the other two coopvec modules
+    // (VKOP_GLSLC_HAS_COOPVEC) plus the device's int8 coopvec combo; a separate
+    // flag so a driver that takes one and not the other cannot admit a shape
+    // the dispatch then fails to run. The device capability half is
+    // DeviceTraits::coopvec_int8 (the S8/S8 row of the property table).
+    bool coopvec_w8a8 = false;
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see

@@ -169,6 +169,7 @@ MatmulAvailability coopvec_modules() {
     MatmulAvailability a = coop_modules();
     a.coopvec_vmm = true;
     a.coopvec_swiglu = true;
+    a.coopvec_w8a8 = true;
     return a;
 }
 
@@ -884,6 +885,83 @@ void test_coopvec_swiglu_route() {
               .route != MatmulRoute::kCoopvecVmm);
 }
 
+// The int8 coopvec W8A8 route: the shared-matrix VMM with runtime activation
+// quantization, matching the coopmat_i8 contract (int8 weight, fp16 activation,
+// fp16 out, per-column weight scale). Its shape gate is the fp16 VMM's, with
+// the weight kind swapped to int8 and BOTH weight layouts admitted (transB=1
+// [N,K] row-major, transB=0 [K,N] column-major).
+void test_coopvec_w8a8_route() {
+    const DeviceTraits dev = traits_thor();
+    const MatmulAvailability av = coopvec_modules();
+    const MatmulShape prefill = sh(1, 128, 2048, 2048);
+
+    MatmulKnobs on; // shipped default
+    MatmulKnobs off;
+    off.coopvec_disabled = true;
+
+    // Auto-selected for an int8 weight, both layouts.
+    CHECK_ROUTE(select_matmul(dev, prefill, weight8(true), av, on),
+                kCoopvecW8A8);
+    CHECK_ROUTE(select_matmul(dev, prefill, weight8(false), av, on),
+                kCoopvecW8A8);
+    // VKOP_NO_COOPVEC kills it.
+    CHECK(select_matmul(dev, prefill, weight8(true), av, off).route !=
+          MatmulRoute::kCoopvecW8A8);
+    // Missing module: capability alone cannot reach it.
+    CHECK(select_matmul(dev, prefill, weight8(true), coop_modules(), on).route !=
+          MatmulRoute::kCoopvecW8A8);
+
+    // An fp16 weight is the fp16 VMM's, not this route.
+    CHECK_ROUTE(select_matmul(dev, prefill, fp16_w(true), av, on), kCoopvecVmm);
+    // An int8 ACTIVATION is the opt-in dp4a contract (the graph already
+    // quantized it); this route quantizes fp16 A itself, so it must decline.
+    {
+        MatmulFeatures f = weight8(true);
+        f.a_int8 = true;
+        CHECK(select_matmul(dev, prefill, f, av, on).route !=
+              MatmulRoute::kCoopvecW8A8);
+    }
+    // A stacked epilogue has its own kernel.
+    {
+        MatmulFeatures f = weight8(true);
+        f.swiglu = true;
+        CHECK(select_matmul(dev, prefill, f, av, on).route !=
+              MatmulRoute::kCoopvecW8A8);
+        f = weight8(true);
+        f.down_act = true;
+        CHECK(select_matmul(dev, prefill, f, av, on).route !=
+              MatmulRoute::kCoopvecW8A8);
+    }
+
+    // Geometry: m % 32 (collective op), n on the M_BLK ladder, K in K_BLK steps.
+    CHECK(select_matmul(dev, sh(1, 96, 2048, 2048), weight8(true), av, on)
+              .route == MatmulRoute::kCoopvecW8A8); // 96 = 3*32
+    CHECK(select_matmul(dev, sh(1, 95, 2048, 2048), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8);
+    CHECK(select_matmul(dev, sh(1, 128, 2048, 2064), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8); // n=2064: not %32 (no rung)
+    CHECK(select_matmul(dev, sh(1, 128, 1920, 2048), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8); // K % 256
+    CHECK(select_matmul(dev, sh(1, 128, 256, 2048), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8); // K < 2*K_BLK
+
+    // batch > 1: the kernel dispatches a single z layer.
+    CHECK(select_matmul(dev, sh(2, 128, 2048, 2048), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8);
+
+    // The int32 accumulator's hard K ceiling (kDp4aMaxK = 131071). A K past it
+    // would wrap to garbage, so the gate must fail closed. 131072 = 2^17 is
+    // 512*256 (K_BLK-aligned) and just past the bound.
+    CHECK(select_matmul(dev, sh(1, 128, 131072, 2048), weight8(true), av, on)
+              .route != MatmulRoute::kCoopvecW8A8);
+
+    // The rung is chosen on n, same ladder as the fp16 VMM.
+    CHECK(select_matmul(dev, sh(1, 32, 2048, 2048), weight8(true), av, on)
+              .coopvec_mblk == kCoopvecMBlk);
+    CHECK(select_matmul(dev, sh(1, 128, 2048, 2048), weight8(true), av, on)
+              .coopvec_mblk == kCoopvecMBlkWide);
+}
+
 void test_dp4a_routes() {
     const DeviceTraits dev = traits_dp4a();
     const MatmulAvailability av = dp4a_modules();
@@ -1486,6 +1564,7 @@ int main() {
     test_dp4a_routes();
     test_coopvec_vmm_route();
     test_coopvec_swiglu_route();
+    test_coopvec_w8a8_route();
     test_mvk_routes();
     test_mvk_amd_decode();
     test_native_mma16_decode();

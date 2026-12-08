@@ -1,0 +1,195 @@
+#version 460
+
+// coopvec shared-matrix VMM for the integer combos, the sibling of
+// matmul_coopvec_vmm.comp at int8 precision.
+//
+//   A [M,K] x W [N,K] -> out [M,N] int32     (W int8; A per INPUT_MODE)
+//
+// WHY THIS EXISTS: the fp16 combo (0) is the only one routed so far, but Thor
+// lists 16 combos and 13 of them are integer. Unlike fp8 -- whose ONLY legal
+// layout is optimal, which on this driver expands to 2 bytes/element and
+// cannot be K-chunked, so it saves nothing -- the integer combos take RowMajor
+// (spec VUID-10090 restricts only E4M3/E5M2). RowMajor is what reads the
+// engine's existing [N,K] int8 weight directly AND lets the k0 offset ride on
+// matrixOffset for the K loop. So int8 is the one alternative precision that
+// can actually cut weight traffic: 1 byte/element against fp16's 2.
+//
+// The 13 integer combos reduce to two axes: the WEIGHT's signedness
+// (matrixInterpretation) and the ACTIVATION's storage family. The activation
+// interpretation (inputInterpretation) is what sets the activation's effective
+// int8 signedness; the input TYPE is only how those int8 values are stored:
+//
+//   INPUT_MODE 0  narrow   in = S8/U8 (combos 1/5/8/11)
+//                 the activation IS int8 bytes; interpretation is an identity
+//                 conversion. K_BLK int8 per step.
+//   INPUT_MODE 1  packed   in = U32 (combos 4/7/10/13)
+//                 each uint32 holds FOUR int8, bitcast (inInterp =
+//                 gl_ComponentTypeSigned/UnsignedInt8PackedNV -- see the GLSL
+//                 spec: a Packed enum is a bitcast, not an arithmetic
+//                 conversion). Same bytes as narrow, but the vector carries
+//                 K_BLK/4 components -- so with the 512-component ceiling it
+//                 reaches 4x the K per step, i.e. a quarter of the instructions
+//                 for the same contraction.
+//   INPUT_MODE 2  wide-i32 in = S32 (combos 2/6/9/12)
+//   INPUT_MODE 3  wide-f32 in = F32 (combo 3)
+//                 the activation is stored 32-bit and ARITHMETICALLY converted
+//                 (saturating, round-to-nearest) to int8 by the instruction.
+//                 Costs 4 bytes/element of activation traffic, so it is only
+//                 worth it when the activation is naturally 32-bit. Only combo
+//                 3 uses F32; combos 2/6/9/12 are S32. Since the probe's
+//                 values are small exact integers the conversion is a no-op,
+//                 so the reference stays an exact integer sum.
+//
+// All modes must produce the SAME integer for the same logical int8 values --
+// which is the strong test the probe runs. The combos, then, are:
+//
+//   A_INT  W_INT  | mode 0   mode 1  mode 2  mode 3
+//   S8     S8     |  1        4(1000491000) 2     3
+//   U8     S8     |  5        7(1000491001) 6     --(no F32 arm)
+//   U8     U8     |  8       10(1000491001) 9     --
+//   S8     U8     | 11       13(1000491000) 12    --
+//
+// i.e. 13 combos = 4 storage families {narrow, packed, wide-i32, wide-f32}
+// crossed with 4 (A_INT, W_INT) pairs, minus the three (U8, w) wide-f32 arms
+// the table does not list. The parenthesised codes are the packed enums the
+// probe's numeric fallback prints.
+//
+// This is a VALIDATION kernel first. The property table listing S8 means
+// nothing about whether the driver implements the instruction -- fp8 E4M3 is
+// listed on Thor and is a trap, and the loader's NULL proc entry was another.
+// The probe's reference is an EXACT integer sum, so a driver that ignores the
+// matrixInterpretation or reads the wrong element size shows up as a wrong
+// integer, not as a plausible float.
+//
+// Geometry, K stepping and the collective-op guard are identical to
+// matmul_coopvec_vmm.comp (see that file's header). Byte offsets: coopVecLoad/
+// StoreNV take BYTE offsets, so an int8 element index IS its byte offset and
+// the int32 store scales by 4.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_NV_cooperative_vector : require
+
+#ifndef LXSIZE
+#define LXSIZE 32
+#endif
+#ifndef M_BLK
+#define M_BLK 32
+#endif
+// K_BLK is the number of int8 K-values per step, in ALL modes. In packed mode
+// the vector then has K_BLK/4 uint32 components; the 512-component ceiling
+// means packed can run K_BLK up to 2048 while narrow/wide cap at 512.
+#ifndef K_BLK
+#define K_BLK 256
+#endif
+// Activation storage family; see the header. 0/1/2/3 as above.
+#ifndef INPUT_MODE
+#define INPUT_MODE 0
+#endif
+// The activation's effective int8 signedness and the weight's, from the combo
+// table. Both signed is combo 1, both unsigned 8, and the mixed pairs are 5
+// (U8 act x S8 w) and 11 (S8 act x U8 w).
+#ifndef A_UNSIGNED
+#define A_UNSIGNED 0
+#endif
+#ifndef W_UNSIGNED
+#define W_UNSIGNED 0
+#endif
+
+#if A_UNSIGNED
+#define A_INT gl_ComponentTypeUnsignedInt8NV
+#define A_INT_PACKED gl_ComponentTypeUnsignedInt8PackedNV
+#else
+#define A_INT gl_ComponentTypeSignedInt8NV
+#define A_INT_PACKED gl_ComponentTypeSignedInt8PackedNV
+#endif
+#if W_UNSIGNED
+#define W_INT gl_ComponentTypeUnsignedInt8NV
+#else
+#define W_INT gl_ComponentTypeSignedInt8NV
+#endif
+
+// Activation buffer element type, vector component count, interpretation and
+// the per-row / per-K-step byte arithmetic. GLSL has no `typedef` (reserved),
+// so these are macros expanded at each use.
+#if INPUT_MODE == 1
+#define AV_T uint32_t
+#define AV_COMPS (K_BLK / 4)
+#define AV_INTERP A_INT_PACKED
+#define A_ROW_BYTES (uPC.K)          // K int8 per row
+#define A_K_BYTES(k) (k)             // k0 counts int8, == bytes
+#elif INPUT_MODE == 3
+#define AV_T float
+#define AV_COMPS K_BLK
+#define AV_INTERP A_INT
+#define A_ROW_BYTES (uPC.K * 4)      // K f32 per row
+#define A_K_BYTES(k) ((k) * 4)
+#elif INPUT_MODE == 2
+#define AV_T int32_t
+#define AV_COMPS K_BLK
+#define AV_INTERP A_INT
+#define A_ROW_BYTES (uPC.K * 4)      // K int32 per row
+#define A_K_BYTES(k) ((k) * 4)
+#else
+#define AV_T int8_t
+#define AV_COMPS K_BLK
+#define AV_INTERP A_INT
+#define A_ROW_BYTES (uPC.K)
+#define A_K_BYTES(k) (k)
+#endif
+
+layout(local_size_x = LXSIZE) in;
+
+layout(set = 0, binding = 0) writeonly buffer Out {
+    int data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer InA {
+    AV_T data[];
+} uAct;
+layout(set = 0, binding = 2) readonly buffer InB {
+    int8_t data[];
+} uW;
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int _pad[29];
+} uPC;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint a = gl_WorkGroupID.y * LXSIZE + lid;
+    if (a >= uint(uPC.M)) {
+        return;
+    }
+    const uint rowbase = gl_WorkGroupID.x * M_BLK;
+    if (rowbase >= uint(uPC.N)) {
+        return;
+    }
+
+    // Weight is int8 RowMajor throughout: element index == byte offset.
+    const uint w_row0 = rowbase * uint(uPC.K);
+    const uint w_stride = uint(uPC.K); // bytes per weight row
+    const uint a_row0 = a * A_ROW_BYTES;
+
+    coopvecNV<AV_T, AV_COMPS> v0;
+    coopVecLoadNV(v0, uAct.data, a_row0);
+    coopvecNV<int32_t, M_BLK> acc;
+    coopVecMatMulNV(acc, v0, AV_INTERP, uW.data, w_row0, W_INT, M_BLK, K_BLK,
+                    gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                    w_stride);
+
+    for (int k0 = K_BLK; k0 < uPC.K; k0 += K_BLK) {
+        coopvecNV<AV_T, AV_COMPS> v;
+        coopVecLoadNV(v, uAct.data, a_row0 + A_K_BYTES(k0));
+        coopvecNV<int32_t, M_BLK> t;
+        coopVecMatMulNV(t, v, AV_INTERP, uW.data, w_row0 + uint(k0), W_INT,
+                        M_BLK, K_BLK,
+                        gl_CooperativeVectorMatrixLayoutRowMajorNV, false,
+                        w_stride);
+        acc = acc + t;
+    }
+
+    coopVecStoreNV(acc, uOutput.data, (a * uint(uPC.N) + rowbase) * 4u);
+}

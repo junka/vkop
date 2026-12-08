@@ -319,6 +319,27 @@ static inline const char *coopvec_swiglu_archive_key(int mblk) {
     }
 }
 
+// The int8 W8A8 module's keys. Same ladder; the module also differs in the
+// weight LAYOUT, not just geometry: W_KN=2 builds the [K, N] column-major read
+// the converter's byte weights need, W_KN=0 the [N, K] row-major one. Both are
+// built, and coopvec_w8a8_archive_key() picks by the shape's transB so the
+// dispatcher and the pipeline agree.
+static inline const char *coopvec_w8a8_archive_key(int mblk, bool transB) {
+    // transB=1 is the [N, K] row-major layout (W_KN=0, the un-suffixed key);
+    // transB=0 is the converter's [K, N] column-major one (W_KN=2, _kn).
+    switch (coopvec_mblk_index(mblk)) {
+    case 1:
+        return transB ? "coopvec_matmul_coopvec_vmm_w8a8_m64"
+                      : "coopvec_matmul_coopvec_vmm_w8a8_kn_m64";
+    case 2:
+        return transB ? "coopvec_matmul_coopvec_vmm_w8a8_m128"
+                      : "coopvec_matmul_coopvec_vmm_w8a8_kn_m128";
+    default:
+        return transB ? "coopvec_matmul_coopvec_vmm_w8a8"
+                      : "coopvec_matmul_coopvec_vmm_w8a8_kn";
+    }
+}
+
 // Image (image2DArray NCHW->RGBA) implementation. Uses cooperative matrix
 // extensions on supported GPUs (KHR coop / NV tensorcore).
 class MatMulImage : public Operator {
@@ -1565,6 +1586,14 @@ class MatMulBuffer : public BufferFactory {
         sel_av.coopvec_swiglu =
             !core::matmul_knobs().coopvec_disabled &&
             coopvec_swiglu_pipeline(core::kCoopvecMBlk) != nullptr;
+        // The int8 W8A8 sibling: its own capability (the S8/S8 combo) and its
+        // own module. Probe the base rung in the [N, K] layout; both layouts and
+        // both wider rungs arrive under the same build gate, and a build missing
+        // one fails loud at dispatch, not silently.
+        sel_av.coopvec_w8a8 =
+            !core::matmul_knobs().coopvec_disabled &&
+            coopvec_w8a8_pipeline(core::kCoopvecMBlk, /*transB=*/true) !=
+                nullptr;
         // Optimistic like the others: a driver refusal or an archive without
         // the key clears it below and re-runs the table, which drops the shape
         // onto the byte WIDE / 4-column GEMV instead. Probe lazily -- the
@@ -2319,6 +2348,34 @@ class MatMulBuffer : public BufferFactory {
             throw std::runtime_error(
                 "vkop: MatMul " + get_name() +
                 " selected coopvec_swiglu but its pipeline is unavailable (no "
+                "archive key or the driver refused the module)");
+        }
+
+        // coopvec shared-matrix VMM at int8 precision with runtime activation
+        // quantization (kCoopvecW8A8). Same geometry as the fp16 VMM arm above
+        // (grid (n/M_BLK, m/32), one lane per activation row), but the kernel
+        // also quantizes its own row and applies the int8 weight's per-column
+        // scale, writing the finished fp16 output -- no scratch, no pack pass.
+        // The layout comes from transB: 1 = [N, K] row-major, 0 = the
+        // converter's [K, N] read column-major.
+        if (plan.route == core::MatmulRoute::kCoopvecW8A8) {
+            const int mblk =
+                plan.coopvec_mblk > 0 ? plan.coopvec_mblk : core::kCoopvecMBlk;
+            if (VulkanPipeline *pipe = coopvec_w8a8_pipeline(mblk, transB_)) {
+                const int rung = coopvec_mblk_index(mblk);
+                const int li = transB_ ? 0 : 1;
+                set_route(plan.tag, batch, m, n, k, rep);
+                fillDescriptorWrites(coopvec_w8a8_ds_[rung][li][m_id_]);
+                pipe->updateDescriptorSets(ds_writes_);
+                m_cmd_->bind(*pipe, coopvec_w8a8_ds_[rung][li][m_id_]);
+                m_cmd_->push_constants(*pipe, sizeof(matmul::GpuMatMulParam),
+                                       &para_);
+                dispatch_and_record(UP_DIV(n, mblk), UP_DIV(m, 32), 1, &para_);
+                return;
+            }
+            throw std::runtime_error(
+                "vkop: MatMul " + get_name() +
+                " selected coopvec_w8a8 but its pipeline is unavailable (no "
                 "archive key or the driver refused the module)");
         }
 
@@ -4379,6 +4436,70 @@ class MatMulBuffer : public BufferFactory {
         return coopvec_ladder_pipeline(mblk, /*swiglu=*/true);
     }
 
+    // The int8 W8A8 module: same ladder geometry as the fp16 VMM, but an int8
+    // weight, a runtime-quantized fp16 activation, an fp16 output and a
+    // per-output-column weight scale. It needs the int8 coopvec combo, not the
+    // fp16 one, and its archive key depends on the weight LAYOUT (transB)
+    // because the two layouts are separate builds (W_KN=0 / W_KN=2). Kept
+    // separate from coopvec_ladder_pipeline() rather than folded into it: the
+    // capability flag, the [rung][layout] array shape and the key function all
+    // differ.
+    VulkanPipeline *coopvec_w8a8_pipeline(int mblk, bool transB) {
+        const int rung = coopvec_mblk_index(mblk);
+        if (rung < 0) {
+            return nullptr;
+        }
+        const int li = transB ? 0 : 1; // 0 = [N,K] row-major, 1 = [K,N] col-major
+        if (coopvec_w8a8_state_[rung][li] == -1) {
+            return nullptr;
+        }
+        if (coopvec_w8a8_pipeline_[rung][li]) {
+            return coopvec_w8a8_pipeline_[rung][li].get();
+        }
+        if (fp16_ == 0 || !m_dev_->device_traits().coopvec_int8) {
+            coopvec_w8a8_state_[rung][li] = -1;
+            return nullptr;
+        }
+        const char *key = coopvec_w8a8_archive_key(mblk, transB);
+        if (!archive_has_spv(key)) {
+            coopvec_w8a8_state_[rung][li] = -1;
+            std::fprintf(stderr,
+                         "[vkop] coopvec_w8a8: archive has no %s key (built "
+                         "without VKOP_ENABLE_COOPVEC or an old glslc); route "
+                         "disabled\n",
+                         key);
+            return nullptr;
+        }
+        try {
+            const auto spv = resolve_spv(key);
+            const bool uab =
+                update_after_bind_ &&
+                m_dev_->is_support_descriptor_update_after_bind();
+            // The kernel declares bindings 0, 1, 2 and 4 of the op's 7-slot
+            // set; slot 3 (the fp32 scratch coopmat_i8 uses) is bound but
+            // unread, so the descriptor layout must still be the full 7.
+            coopvec_w8a8_pipeline_[rung][li] = std::make_unique<VulkanPipeline>(
+                m_dev_->getLogicalDevice(),
+                std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
+                sizeof(matmul::GpuMatMulParam), spv.first,
+                static_cast<int>(spv.second), uab, 0, pipeline_cache_);
+            for (int i = 0; i < vkop::kInflight; ++i) {
+                coopvec_w8a8_ds_[rung][li][i] =
+                    coopvec_w8a8_pipeline_[rung][li]->allocDescriptorSets();
+            }
+            coopvec_w8a8_state_[rung][li] = 1;
+        } catch (const std::exception &e) {
+            coopvec_w8a8_pipeline_[rung][li].reset();
+            coopvec_w8a8_state_[rung][li] = -1;
+            std::fprintf(stderr,
+                         "[vkop] coopvec_w8a8 pipeline (%s) rejected (%s); "
+                         "route disabled\n",
+                         key, e.what());
+            return nullptr;
+        }
+        return coopvec_w8a8_pipeline_[rung][li].get();
+    }
+
     // Shared builder for the two coopvec shared-matrix rungs ladders (plain VMM
     // and its SwiGLU-folded sibling). Same geometry, same descriptor contract
     // (7 storage bindings, GpuMatMulParam), same lazy-build + latch pattern;
@@ -5831,6 +5952,15 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> coopvec_swiglu_pipeline_[3];
     VkDescriptorSet coopvec_swiglu_ds_[3][vkop::kInflight] = {{nullptr}};
     int coopvec_swiglu_state_[3] = {0, 0, 0};
+    // The int8 W8A8 sibling (kCoopvecW8A8): the shared-matrix VMM at int8
+    // precision with runtime activation quantization. Two layouts share each
+    // rung -- [N, K] row-major (transB=1) and the converter's [K, N]
+    // column-major (transB=0) -- so the array is [rung][layout] and
+    // coopvec_w8a8_archive_key() picks by transB. Built lazily; a missing key
+    // or a driver refusal latches -1 per (rung, layout).
+    std::unique_ptr<VulkanPipeline> coopvec_w8a8_pipeline_[3][2];
+    VkDescriptorSet coopvec_w8a8_ds_[3][2][vkop::kInflight] = {{{nullptr}}};
+    int coopvec_w8a8_state_[3][2] = {{0, 0}, {0, 0}, {0, 0}};
     std::unique_ptr<VulkanPipeline> pack_pipeline_;
     std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
     VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};

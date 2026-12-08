@@ -145,10 +145,21 @@ const char *component_name(VkComponentTypeKHR t) {
     default:
         break;
     }
-    // The int8 microscaling rows carry the scale type in the interpretation
-    // fields and the payload in the matrix column, so an unlisted code is
-    // printed numerically rather than guessed at.
+    // The int8 microscaling rows (4/7/10/13) carry a scale format in the
+    // interpretation fields that VkComponentTypeKHR does not name -- the enum
+    // is shared with cooperative_matrix and stops at UINT64. Print the code
+    // numerically rather than guess which microscale format it is.
     return "?";
+}
+
+// Same, as a printable string that always shows the numeric code when the name
+// is unknown, so the microscale rows are identifiable.
+std::string component_name_n(VkComponentTypeKHR t) {
+    const char *n = component_name(t);
+    if (std::strcmp(n, "?") != 0) {
+        return n;
+    }
+    return std::string("?(") + std::to_string(static_cast<int>(t)) + ")";
 }
 
 void print_combos(const VulkanDevice &dev) {
@@ -161,9 +172,9 @@ void print_combos(const VulkanDevice &dev) {
         std::printf("  [%2zu] in=%-7s inInterp=%-7s matInterp=%-7s "
                     "biasInterp=%-7s result=%-7s transpose=%d\n",
                     i, component_name(c.inputType),
-                    component_name(c.inputInterpretation),
-                    component_name(c.matrixInterpretation),
-                    component_name(c.biasInterpretation),
+                    component_name_n(c.inputInterpretation).c_str(),
+                    component_name_n(c.matrixInterpretation).c_str(),
+                    component_name_n(c.biasInterpretation).c_str(),
                     component_name(c.resultType), c.transpose ? 1 : 0);
     }
 }
@@ -752,6 +763,446 @@ void run_vmm_case(const VmmShapes &s, const VmmKernel &vk) {
                 static_cast<double>(worst));
 }
 
+// ---------------------------------------------------------------------------
+// Integer coopvec VMM (S8/S8 -> S32): the same shared-matrix geometry as
+// run_vmm_case, at integer precision.
+//
+// WHY INTEGER IS THE INTERESTING ALTERNATIVE: the fp16 combo (0) is the only
+// one routed. Thor lists 16 combos and 13 of them are integer. fp8 (14/15) is
+// a dead end on this driver -- its only legal layout is optimal, which expands
+// to 2 bytes/element, so it saves nothing and cannot be K-chunked. The integer
+// combos take RowMajor (VUID-10090 restricts only E4M3/E5M2), which is what
+// reads an [N,K] weight directly AND lets the k0 offset ride on matrixOffset.
+// So int8 is the one alternative precision that can actually cut weight
+// traffic: 1 byte/element against fp16's 2.
+//
+// This is a VALIDATION case first. The property table listing S8 says nothing
+// about whether the driver implements the instruction (fp8 E4M3 is listed on
+// Thor and is a trap; the loader's NULL proc entry was another). The reference
+// is an EXACT integer sum, so a driver that ignores the matrixInterpretation,
+// reads the wrong element size, or silently widens to fp16 shows up as a wrong
+// integer -- not as a plausible rounded float, which a float tolerance would
+// wave through.
+//
+// A and W are small values; the product is exact in int32 for any K the probe
+// uses (|sum| <= 12*12*K, and K <= 6144 -> ~885k, far under 2^31).
+//
+// a_unsigned/w_unsigned select the combo (see the kernel's #if): both signed is
+// combo 1, both unsigned is 8, mixed are 5 and 11. The reference interprets the
+// stored bytes with the same signedness, so a kernel that used the wrong
+// interpretation shows up as a wrong integer.
+//
+// input_mode is the kernel's INPUT_MODE -- how A is STORED, which is the other
+// axis of the 13 integer combos:
+//   0 narrow    A is int8 bytes (combos 1/5/8/11)
+//   1 packed    A is uint32, four int8 bitcast per element (4/7/10/13)
+//   2 wide-i32  A is int32, arithmetically converted to int8 by the instruction
+//               (2/6/9/12)
+//   3 wide-f32  A is float32, same conversion (3 only)
+// The EXPECTED integers are identical across modes for the same logical values,
+// so feeding one mode's bytes to another mode's kernel, or mis-reading the
+// element size, changes the answer. (Wide stores exact small integers, so the
+// saturating conversion is a no-op and the reference stays an exact sum.)
+void run_i8_case(const VmmShapes &s, const char *spv_path, bool a_unsigned,
+                 bool w_unsigned, int input_mode = 0) {
+    const int K = s.K, N = s.N, M = s.M;
+
+    // The logical value of element at a stride-varying index, and its stored
+    // byte. For signed mode the values are -4..4; for unsigned they are
+    // 120..128 -- deliberately spanning the sign bit, so a kernel that applied
+    // the SIGNED interpretation to an unsigned matrix reads 120..128 as
+    // -136..-128 and produces a very different integer. (Unsigned 0..8 would
+    // read the same either way and prove nothing about the interpretation.)
+    auto logical = [](int x, bool uns) {
+        return uns ? 120 + (x % 9) : (x % 9) - 4;
+    };
+    // av_raw is the stored int8 byte (narrow: read as-is; packed: bitcast); for
+    // unsigned A the value 128 does NOT fit int8 and wraps to -128 in the byte,
+    // which the narrow/packed kernels read back as U8 128. av_log keeps the
+    // TRUE logical integer, which is what the wide arms must store -- "store
+    // the int8 byte into an int32" would feed -128 to the saturating convert
+    // and land on 0, not 128.
+    std::vector<int8_t> av_raw(static_cast<size_t>(M) * K);
+    std::vector<int> av_log(static_cast<size_t>(M) * K);
+    for (int a = 0; a < M; ++a) {
+        for (int k = 0; k < K; ++k) {
+            const int v = logical(a + k, a_unsigned);
+            const size_t i = static_cast<size_t>(a) * K + k;
+            av_log[i] = v;
+            av_raw[i] = static_cast<int8_t>(v);
+        }
+    }
+    std::vector<int8_t> wv(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            wv[static_cast<size_t>(n) * K + k] =
+                static_cast<int8_t>(logical(n * 3 + k, w_unsigned));
+        }
+    }
+
+    // The A buffer's element type follows the storage mode; the LOGICAL values
+    // are av_raw in every mode. Packed keeps the same bytes (K int8/row) but
+    // reads them K/4 uint32/row; wide widens each to an int32 (K int32/row).
+    auto out = std::make_shared<Tensor<int32_t>>(std::vector<int>{M, N});
+    auto wv_t = std::make_shared<Tensor<int8_t>>(std::vector<int>{N, K});
+    std::shared_ptr<VulkanBuffer> ab;
+    if (input_mode == 1) {
+        std::vector<uint32_t> packed(av_raw.size() / 4);
+        for (size_t i = 0; i < packed.size(); ++i) {
+            uint32_t w = 0;
+            for (int b = 0; b < 4; ++b) {
+                w |= static_cast<uint32_t>(
+                         static_cast<uint8_t>(av_raw[i * 4 + b]))
+                     << (8 * b); // little-endian: element 0 in the low byte
+            }
+            packed[i] = w;
+        }
+        auto t = std::make_shared<Tensor<uint32_t>>(
+            std::vector<int>{M, K / 4});
+        t->fillToCPU(packed);
+        ab = t->as_storage_buffer(g_dev);
+        t->copyToGPU(g_pool);
+    } else if (input_mode == 2) {
+        std::vector<int32_t> wide(av_log.begin(), av_log.end());
+        auto t = std::make_shared<Tensor<int32_t>>(std::vector<int>{M, K});
+        t->fillToCPU(wide);
+        ab = t->as_storage_buffer(g_dev);
+        t->copyToGPU(g_pool);
+    } else if (input_mode == 3) {
+        std::vector<float> wide(av_log.begin(), av_log.end());
+        auto t = std::make_shared<Tensor<float>>(std::vector<int>{M, K});
+        t->fillToCPU(wide);
+        ab = t->as_storage_buffer(g_dev);
+        t->copyToGPU(g_pool);
+    } else {
+        auto t = std::make_shared<Tensor<int8_t>>(std::vector<int>{M, K});
+        t->fillToCPU(av_raw);
+        ab = t->as_storage_buffer(g_dev);
+        t->copyToGPU(g_pool);
+    }
+    wv_t->fillToCPU(wv);
+    auto wb = wv_t->as_storage_buffer(g_dev);
+    wv_t->copyToGPU(g_pool);
+    auto ob = out->as_storage_buffer(g_dev);
+    out->toGPU();
+
+    std::vector<uint32_t> spv;
+    {
+        FILE *f = std::fopen(spv_path, "rb");
+        if (!f) {
+            std::printf("SKIP: %s: open %s failed\n", s.name, spv_path);
+            return;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        spv.resize(static_cast<size_t>(n) / 4);
+        if (std::fread(spv.data(), 1, static_cast<size_t>(n), f) !=
+            static_cast<size_t>(n)) {
+            std::fclose(f);
+            return;
+        }
+        std::fclose(f);
+    }
+
+    // The int8 kernel uses 3 bindings (out, A, W) like the plain VMM's read
+    // set, but the probe builds its own set: the op's 7-slot layout is not
+    // what a raw .spv here declares.
+    std::vector<VkDescriptorType> types(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    struct PC {
+        uint32_t M;
+        uint32_t N;
+        uint32_t K;
+    } pc{static_cast<uint32_t>(M), static_cast<uint32_t>(N),
+         static_cast<uint32_t>(K)};
+    VulkanPipeline pipe(g_dev->getLogicalDevice(), types, sizeof(PC),
+                        spv.data(), static_cast<int>(spv.size() * 4), false, 0);
+    VkDescriptorSet ds = pipe.allocDescriptorSets();
+    std::vector<std::shared_ptr<VulkanBuffer>> bufs = {ob, ab, wb};
+    std::vector<VkDescriptorBufferInfo> infos(3);
+    std::vector<VkWriteDescriptorSet> writes(3);
+    for (int i = 0; i < 3; ++i) {
+        infos[i] = *std::get<VkDescriptorBufferInfo *>(
+            bufs[i]->getDescriptorInfo());
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    pipe.updateDescriptorSets(writes);
+
+    if (N % static_cast<int>(g_mblk) != 0 || K % static_cast<int>(g_kblk) != 0) {
+        std::printf("  %s: N=%d %% M_BLK or K=%d %% K_BLK != 0\n", s.name, N, K);
+        return;
+    }
+    const int gx = N / static_cast<int>(g_mblk);
+    const int gy = (M + 31) / 32;
+
+    auto cmd = std::make_shared<VulkanCommandBuffer>(g_pool);
+    cmd->begin();
+    cmd->bind(pipe, ds);
+    cmd->push_constants(pipe, sizeof(pc), &pc);
+    cmd->dispatch(gx, gy, 1);
+    cmd->end();
+    std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+    VulkanCommandBuffer::submit(g_dev->getComputeQueue(), info);
+    g_dev->wait_all_done();
+
+    out->copyToCPU(g_pool);
+    int bad = 0, worst = 0;
+    for (int a = 0; a < M; ++a) {
+        for (int n = 0; n < N; ++n) {
+            int want = 0;
+            for (int k = 0; k < K; ++k) {
+                want += logical(a + k, a_unsigned) *
+                        logical(n * 3 + k, w_unsigned);
+            }
+            const int got = (*out)[a * N + n];
+            const int err = std::abs(got - want);
+            worst = std::max(worst, err);
+            if (err != 0) {
+                if (bad < 4) {
+                    std::printf("    i8 a=%d n=%d got %d want %d\n", a, n, got,
+                                want);
+                }
+                ++bad;
+            }
+        }
+    }
+    const char *sfx = (a_unsigned && w_unsigned)   ? "U8xU8 (8)"
+                      : (a_unsigned && !w_unsigned) ? "U8xS8 (5)"
+                      : (!a_unsigned && w_unsigned) ? "S8xU8 (11)"
+                                                    : "S8xS8 (1)";
+    const char *mode = input_mode == 1 ? "packed"
+                       : input_mode == 2 ? "wide-i32"
+                       : input_mode == 3 ? "wide-f32"
+                                         : "narrow";
+    if (bad) {
+        std::printf("FAIL: coopvec i8 %s/%s M=%d K=%d N=%d (%d/%d bad, worst "
+                    "abs %d)\n",
+                    mode, sfx, M, K, N, bad, M * N, worst);
+        failures++;
+        return;
+    }
+    // GB/s from the WEIGHT bytes read per unit of useful work -- 1 B/elem, the
+    // same in every mode (the activation is negligible: M rows against N rows).
+    const double gb = static_cast<double>(N) * K / 1e9;
+    const double ms = time_chain(pipe, ds, &pc, sizeof(pc), gx, 4, 20, gy);
+    std::printf("PASS: coopvec i8 %-6s %-10s M=%-4d K=%-6d N=%-6d %7.4f ms "
+                "%7.1f GB/s (exact)\n",
+                mode, sfx, M, K, N, ms, gb * 1e3 / ms);
+}
+
+// The PRODUCTION int8 route: coopvec shared-matrix VMM with the activation
+// quantized to int8 at runtime, matching the engine's default int8 contract
+// (coopmat_i8) rather than the opt-in W8A8/dp4a one. See the kernel header:
+//
+//   A [M,K] fp16  x  W [N,K] int8  ->  out [M,N] fp16, acc*(amax/127)*scale_b
+//
+// The reference mirrors the kernel's arithmetic EXACTLY (per-row amax over the
+// fp16 A, round-to-nearest int8, int32 product, fp32 scale) so it is a real
+// check of the quantize+coopvec+epilogue chain, not a tolerance that a
+// mis-scaled or un-quantized kernel could pass:
+//
+//   sa[r]  = amax_k |A[r,k]| / 127   (1.0 if the row is all zeros)
+//   aq[r,k]= clamp(round(A[r,k]/sa[r]), -127, 127)
+//   out[r,n] = (sum_k aq[r,k]*W[n,k]) * sa[r] * scale_b[n]
+//
+// The per-column scale_b is deliberately NOT constant: a per-tensor scale would
+// let a kernel that dropped the column index pass, and the int8 route's whole
+// point is that scale_b leaves the inner loop.
+//
+// Timing A/B against COOPVEC_I8_SPV's non-quantizing narrow kernel at the same
+// shape is the number that decides whether the route is worth wiring: the
+// quantizing build does gx-fold redundant amax reads and a K/32 longer
+// per-lane prologue, so "it is faster than coopmat_i8" is necessary but not
+// sufficient -- it must also not lose much to the raw int8 VMM this composes.
+void run_w8a8_case(const VmmShapes &s, const char *spv_path) {
+    const int K = s.K, N = s.N, M = s.M;
+    static const float values[7] = {0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
+
+    // A [M, K] fp16: rows differ (a per-row amax AND a wrong-row write both
+    // show), and every row has a nonzero max. Row a is values[(a+k)%7]*0.5-1.5,
+    // i.e. spans roughly [-1.5, 1.5] with row-dependent content.
+    std::vector<uint16_t> av(static_cast<size_t>(M) * K);
+    std::vector<float> af(static_cast<size_t>(M) * K); // fp32 mirror of A
+    for (int a = 0; a < M; ++a) {
+        for (int k = 0; k < K; ++k) {
+            const float x = values[(a * 2 + k) % 7] * 0.5F - 1.5F;
+            const size_t i = static_cast<size_t>(a) * K + k;
+            // Round-trip through fp16 so the reference sees the stored value.
+            const uint16_t h = ITensor::fp32_to_fp16(x);
+            af[i] = ITensor::fp16_to_fp32(h);
+            av[i] = h;
+        }
+    }
+    // W int8: values in [-6, 6], spanning the sign bit. Layout follows the
+    // kernel's W_KN: 0 = [N, K] (element (n,k) at n*K+k), 1 = [K, N] (at
+    // k*N+n) -- the converter's byte-weight layout, read with transpose=true.
+    const bool w_kn = std::getenv("COOPVEC_W8A8_KN_W") != nullptr;
+    std::vector<int8_t> wv(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const size_t i = w_kn ? static_cast<size_t>(k) * N + n
+                                  : static_cast<size_t>(n) * K + k;
+            wv[i] = static_cast<int8_t>((n * 3 + k) % 13 - 6);
+        }
+    }
+    // Per-column scale, varying so a dropped index is caught.
+    std::vector<float> sc(N);
+    for (int n = 0; n < N; ++n) {
+        sc[n] = 0.0005F + 0.0001F * static_cast<float>(n % 7);
+    }
+
+    auto act = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, K});
+    auto wv_t = std::make_shared<Tensor<int8_t>>(
+        w_kn ? std::vector<int>{K, N} : std::vector<int>{N, K});
+    auto sc_t = std::make_shared<Tensor<float>>(std::vector<int>{N});
+    auto out = std::make_shared<Tensor<uint16_t>>(std::vector<int>{M, N});
+    act->fillToCPU(av);
+    wv_t->fillToCPU(wv);
+    sc_t->fillToCPU(sc);
+    auto ab = act->as_storage_buffer(g_dev);
+    act->copyToGPU(g_pool);
+    auto wb = wv_t->as_storage_buffer(g_dev);
+    wv_t->copyToGPU(g_pool);
+    auto sb = sc_t->as_storage_buffer(g_dev);
+    sc_t->copyToGPU(g_pool);
+    auto ob = out->as_storage_buffer(g_dev);
+    out->toGPU();
+
+    std::vector<uint32_t> spv;
+    {
+        FILE *f = std::fopen(spv_path, "rb");
+        if (!f) {
+            std::printf("SKIP: %s: open %s failed\n", s.name, spv_path);
+            return;
+        }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        spv.resize(static_cast<size_t>(n) / 4);
+        if (std::fread(spv.data(), 1, static_cast<size_t>(n), f) !=
+            static_cast<size_t>(n)) {
+            std::fclose(f);
+            return;
+        }
+        std::fclose(f);
+    }
+
+    // 5 bindings: the kernel declares 0 (out), 1 (A), 2 (W), 4 (scale); slot 3
+    // (the fp32 scratch coopmat_i8 uses) is bound to a dummy so the set is
+    // fully described, exactly as the op binds it.
+    std::vector<VkDescriptorType> types(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    struct PC {
+        uint32_t M;
+        uint32_t N;
+        uint32_t K;
+    } pc{static_cast<uint32_t>(M), static_cast<uint32_t>(N),
+         static_cast<uint32_t>(K)};
+    VulkanPipeline pipe(g_dev->getLogicalDevice(), types, sizeof(PC),
+                        spv.data(), static_cast<int>(spv.size() * 4), false, 0);
+    VkDescriptorSet ds = pipe.allocDescriptorSets();
+    std::vector<std::shared_ptr<VulkanBuffer>> bufs = {ob, ab, wb, ob, sb};
+    std::vector<VkDescriptorBufferInfo> infos(5);
+    std::vector<VkWriteDescriptorSet> writes(5);
+    for (int i = 0; i < 5; ++i) {
+        infos[i] = *std::get<VkDescriptorBufferInfo *>(
+            bufs[i]->getDescriptorInfo());
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    pipe.updateDescriptorSets(writes);
+
+    if (N % static_cast<int>(g_mblk) != 0 || K % static_cast<int>(g_kblk) != 0) {
+        std::printf("  %s: N=%d %% M_BLK or K=%d %% K_BLK != 0\n", s.name, N, K);
+        return;
+    }
+    const int gx = N / static_cast<int>(g_mblk);
+    const int gy = (M + 31) / 32;
+
+    auto cmd = std::make_shared<VulkanCommandBuffer>(g_pool);
+    cmd->begin();
+    cmd->bind(pipe, ds);
+    cmd->push_constants(pipe, sizeof(pc), &pc);
+    cmd->dispatch(gx, gy, 1);
+    cmd->end();
+    std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+    VulkanCommandBuffer::submit(g_dev->getComputeQueue(), info);
+    g_dev->wait_all_done();
+
+    out->copyToCPU(g_pool);
+    int bad = 0;
+    float worst = 0.0F;
+    for (int a = 0; a < M; ++a) {
+        // Per-row amax over the stored fp16 A, then the same quantizer the
+        // kernel runs.
+        float amax = 0.0F;
+        for (int k = 0; k < K; ++k) {
+            amax = std::max(amax, std::fabs(af[static_cast<size_t>(a) * K + k]));
+        }
+        const float sa = amax > 0.0F ? amax / 127.0F : 1.0F;
+        std::vector<int> aq(K);
+        for (int k = 0; k < K; ++k) {
+            const float x = af[static_cast<size_t>(a) * K + k] / sa;
+            // Match GLSL round()'s round-half-to-even, not lround's
+            // half-away-from-zero: A/amax can land exactly on .5 (e.g. -0.5/1.0
+            // *127 = -63.5), and a one-LSB disagreement there is the reference
+            // disagreeing with the kernel, not the kernel being wrong.
+            const float fl = std::floor(x);
+            const float frac = x - fl;
+            int q = static_cast<int>(fl);
+            if (frac > 0.5F || (frac == 0.5F && (q & 1) != 0)) {
+                ++q;
+            }
+            q = std::max(-127, std::min(127, q));
+            aq[k] = q;
+        }
+        for (int n = 0; n < N; ++n) {
+            long long acc = 0;
+            for (int k = 0; k < K; ++k) {
+                const size_t wi = w_kn ? static_cast<size_t>(k) * N + n
+                                       : static_cast<size_t>(n) * K + k;
+                acc += static_cast<long long>(aq[k]) * wv[wi];
+            }
+            // fp32, exactly as the kernel's epilogue (NOT narrowed to fp16
+            // first: acc*sa reaches ~1e8 and fp16 tops out at 65504).
+            const float want = static_cast<float>(acc) * sa * sc[n];
+            const float got = ITensor::fp16_to_fp32((*out)[a * N + n]);
+            const float rel =
+                std::fabs(got - want) / (std::fabs(want) > 0.05F ? want : 0.05F);
+            worst = std::max(worst, rel);
+            if (rel > 3e-2F) {
+                if (bad < 4) {
+                    std::printf("  w8a8 [%d,%d] got %f want %f\n", a, n, got,
+                                want);
+                }
+                ++bad;
+            }
+        }
+    }
+    if (bad) {
+        std::printf("FAIL: coopvec w8a8 M=%d K=%d N=%d (%d/%d bad, worst rel "
+                    "%g)\n",
+                    M, K, N, bad, M * N, static_cast<double>(worst));
+        failures++;
+        return;
+    }
+    // 2 bytes/weight row element is what the DRAM sees; report on that so the
+    // number is comparable with the engine's coopmat_i8 row.
+    const double gb = static_cast<double>(N) * K / 1e9;
+    const double ms = time_chain(pipe, ds, &pc, sizeof(pc), gx, 4, 20, gy);
+    std::printf("PASS: coopvec w8a8 M=%-4d K=%-6d N=%-6d %7.4f ms %7.1f GB/s "
+                "(worst rel %g)\n",
+                M, K, N, ms, gb * 1e3 / ms, static_cast<double>(worst));
+}
+
 // SwiGLU gate/up epilogue through coopvec's COMPONENT-WISE builtins -- the
 // second half of the builtin survey (the first was coopVecMatMulAddNV, now
 // exercised by run_fp16_case's nonzero bias). This exists to answer one
@@ -1338,6 +1789,94 @@ int run_impl(int argc, char **argv) {
             VmmShapes s = s0;
             if (mo > 0) s.M = mo;
             run_vmm_act_case(s, spv);
+        }
+    }
+
+    // Integer coopvec VMM (S8/U8 -> S32), the alternative-precision validation
+    // and bench -- all 13 integer combos in the Thor property table. Every combo
+    // is (A storage mode) x (A signedness) x (W signedness); the files are
+    // vmm_i8_a<au>w<wu>.spv (mode 0, narrow) and vmm_i8_m<mode>_a<au>w<wu>.spv
+    // (modes 1/2/3: packed, wide-i32, wide-f32). See the kernel's INPUT_MODE /
+    // -DA_UNSIGNED / -DW_UNSIGNED. COOPVEC_I8_SPV=<dir> sweeps the combos in
+    // the table; a single .spv file is run as narrow S8xS8.
+    //
+    // COOPVEC_I8_MODES overrides the sweep set (e.g. "01" for narrow+packed).
+    // The 3 (U8, w) wide-f32 arms are absent from the table, so mode 3 with
+    // A_UNSIGNED is skipped.
+    if (const char *spv = std::getenv("COOPVEC_I8_SPV")) {
+        std::vector<VmmShapes> vi = {{2048, 2048, 64, "i8-hidden"},
+                                     {6144, 2048, 64, "i8-widek"}};
+        if (const char *kn = std::getenv("COOPVEC_I8_KN")) {
+            int kk = 0, nn = 0;
+            if (std::sscanf(kn, "%d,%d", &kk, &nn) == 2 && kk > 0 && nn > 0) {
+                vi.clear();
+                vi.push_back({kk, nn, 64, "i8-custom"});
+            }
+        }
+        const int mo = std::getenv("COOPVEC_I8_M")
+                           ? std::atoi(std::getenv("COOPVEC_I8_M"))
+                           : 0;
+        std::string modes = "0123";
+        if (const char *m = std::getenv("COOPVEC_I8_MODES")) {
+            modes = m;
+        }
+        const bool is_dir = std::strstr(spv, ".spv") == nullptr;
+        for (char mc : modes) {
+            const int mode = mc - '0';
+            if (mode < 0 || mode > 3) {
+                continue;
+            }
+            for (int au = 0; au <= 1; ++au) {
+                for (int wu = 0; wu <= 1; ++wu) {
+                    // Only combo 3 has a wide-f32 arm, and only for a signed A.
+                    if (mode == 3 && au != 0) {
+                        continue;
+                    }
+                    if (!is_dir && (mode != 0 || au != 0 || wu != 0)) {
+                        continue; // a single file is the narrow S8xS8 arm
+                    }
+                    char path[512];
+                    if (!is_dir) {
+                        std::snprintf(path, sizeof(path), "%s", spv);
+                    } else if (mode == 0) {
+                        std::snprintf(path, sizeof(path), "%s/vmm_i8_a%dw%d.spv",
+                                      spv, au, wu);
+                    } else {
+                        std::snprintf(path, sizeof(path),
+                                      "%s/vmm_i8_m%d_a%dw%d.spv", spv, mode, au,
+                                      wu);
+                    }
+                    for (const auto &s0 : vi) {
+                        VmmShapes s = s0;
+                        if (mo > 0) s.M = mo;
+                        run_i8_case(s, path, au != 0, wu != 0, mode);
+                    }
+                }
+            }
+        }
+    }
+
+    // The production int8 route: coopvec shared-matrix VMM with runtime
+    // activation quantization (matches the engine's DEFAULT int8 contract,
+    // coopmat_i8). COOPVEC_W8A8_SPV=<raw spv>; COOPVEC_W8A8_KN=K,N and
+    // COOPVEC_W8A8_M override the shape like the other raw-spv cases.
+    if (const char *spv = std::getenv("COOPVEC_W8A8_SPV")) {
+        std::vector<VmmShapes> vw = {{2048, 2048, 64, "w8a8-hidden"},
+                                     {6144, 2048, 64, "w8a8-widek"}};
+        if (const char *kn = std::getenv("COOPVEC_W8A8_KN")) {
+            int kk = 0, nn = 0;
+            if (std::sscanf(kn, "%d,%d", &kk, &nn) == 2 && kk > 0 && nn > 0) {
+                vw.clear();
+                vw.push_back({kk, nn, 64, "w8a8-custom"});
+            }
+        }
+        const int mo = std::getenv("COOPVEC_W8A8_M")
+                           ? std::atoi(std::getenv("COOPVEC_W8A8_M"))
+                           : 0;
+        for (const auto &s0 : vw) {
+            VmmShapes s = s0;
+            if (mo > 0) s.M = mo;
+            run_w8a8_case(s, spv);
         }
     }
 

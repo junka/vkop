@@ -834,6 +834,53 @@ if(VKOP_GLSLC_HAS_COOPVEC)
         COMMENT "Compiling coopvec/matmul_coopvec_vmm_swiglu (wide rung) to SPIR-V"
     )
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE})
+
+    # The int8 W8A8 VMM: the shared-matrix geometry at int8 precision, with the
+    # fp16 activation quantized per output row in the kernel and the int8
+    # weight's per-column scale applied in a fp32 epilogue (fp16 output, no
+    # scratch/pack -- unlike coopmat_i8). Six modules: three M_BLK rungs times
+    # two weight layouts. W_KN=0 reads the [N, K] transB=1 row-major form;
+    # W_KN=2 reads the converter's [K, N] transB=0 payload as an N x K
+    # COLUMN-MAJOR matrix, which is the layout byte weights actually ship in
+    # (optimizer.py KnWeightLayout). transpose=true + RowMajor is spec-illegal,
+    # so column-major is the only way to reach [K, N].
+    foreach(_w8a8_rung "MBLK;0" "MID;1" "WIDE;2")
+        list(GET _w8a8_rung 0 _rung_name)
+        list(GET _w8a8_rung 1 _rung_idx)
+        if(_rung_idx EQUAL 0)
+            set(_mb ${VKOP_COOPVEC_MBLK})
+            set(_suf "")
+        elseif(_rung_idx EQUAL 1)
+            set(_mb ${VKOP_COOPVEC_MBLK_MID})
+            set(_suf "_m64")
+        else()
+            set(_mb ${VKOP_COOPVEC_MBLK_WIDE})
+            set(_suf "_m128")
+        endif()
+        foreach(_kn "row;0" "kn;2")
+            list(GET _kn 0 _kn_name)
+            list(GET _kn 1 _kn_val)
+            if(_kn_val EQUAL 0)
+                set(_kn_suf "")
+            else()
+                set(_kn_suf "_kn")
+            endif()
+            set(_w8a8_out
+                ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}${_suf}.spv)
+            add_custom_command(
+                OUTPUT ${_w8a8_out}
+                COMMAND ${GLSLC_EXECUTABLE} -c
+                        ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_w8a8.comp
+                        -fshader-stage=compute -g --target-spv=spv1.3
+                        -DM_BLK=${_mb} -DK_BLK=${VKOP_COOPVEC_KBLK}
+                        -DW_KN=${_kn_val}
+                        -o ${_w8a8_out}
+                DEPENDS ${SHADER_DIR}/coopvec/matmul_coopvec_vmm_w8a8.comp
+                COMMENT "Compiling coopvec/matmul_coopvec_vmm_w8a8 (${_kn_name} ${_rung_name}) to SPIR-V"
+            )
+            list(APPEND SPIRV_OUTPUTS ${_w8a8_out})
+        endforeach()
+    endforeach()
 endif()
 
 # Two 512-lane split-K builds of buffer/matmul.comp (VKOP_KSPLIT512=1 host
@@ -1648,6 +1695,19 @@ if(VKOP_GLSLC_HAS_COOPVEC)
          ${SPIRV_FILE_COOPVEC_VMM_MID} ${SPIRV_FILE_COOPVEC_VMM_WIDE}
          ${SPIRV_FILE_COOPVEC_SWIGLU} ${SPIRV_FILE_COOPVEC_SWIGLU_MID}
          ${SPIRV_FILE_COOPVEC_SWIGLU_WIDE})
+    # The int8 W8A8 ladder: keys must match ops/Matmul.hpp's
+    # coopvec_w8a8_archive_key() -- [N,K] row-major (transB=1) un-suffixed, the
+    # converter's [K,N] column-major (transB=0) with _kn, rungs _m64 / _m128.
+    foreach(_kn_suf "" "_kn")
+        list(APPEND ARCHIVE_ARGS
+             --spv coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}:${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}.spv
+             --spv coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m64:${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m64.spv
+             --spv coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m128:${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m128.spv)
+        list(APPEND ARCHIVE_DEPS
+             ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}.spv
+             ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m64.spv
+             ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m128.spv)
+    endforeach()
 endif()
 # And the two tile-split-K modules above: same .comp, two defines, so the
 # SHADER_FILES loop cannot name them either.
