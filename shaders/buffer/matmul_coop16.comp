@@ -766,50 +766,62 @@ void main() {
     // difference between 144 compare/select pairs and 8 in the inner loop.
     // transB == 0 is required by fetch_b_fast: a [N, K] weight splits each
     // word into two K-apart halves, so only the guarded path can build one.
+    //
+    // `fast` is uniform across the workgroup, but testing it INSIDE the K loop
+    // kept both the fast and the guarded fetch in the loop body: the guarded
+    // one is what emits the signed-division sequence (v.shra + v.shrl + v.madl)
+    // and its branches, which a fast dispatch never executes but still carries
+    // in the loop's code. Hoisting the test duplicates the loop instead, so
+    // each copy holds one fetch. The guarded copy is only reached by a tile
+    // that does not fit, which the prefill shapes never are.
     const bool fast = (m0 + BM <= M) && (n0 + BN <= N) &&
                       (K % K_BLOCK == 0) && (uPC.transB == 0);
+#define GEMM_K_LOOP(FETCH_A_FN, FETCH_B_FN)                                  \
+    if (t + 1 < k_tiles) {                                                   \
+        /* In flight while this tile's fragments load and MMAs run. */       \
+        FETCH_A_FN(a_base, m0, (t + 1) * K_BLOCK, M, K, va);                 \
+        FETCH_B_FN(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);                 \
+    }                                                                        \
+                                                                             \
+    /* B fragments are narrow (ACC_N of them) and reused by every row, so */ \
+    /* they stay hoisted. Each A row's fragment is loaded immediately     */ \
+    /* before the MMAs that consume it: with 4 rows, hoisting all four on */ \
+    /* top of 8 accumulators pushed the kernel to 132 bytes of spill.     */ \
+    LOAD_BS                                                                  \
+    LOAD_ROWS                                                                \
+                                                                             \
+    if (t + 1 < k_tiles) {                                                   \
+        store_a(va, buf ^ 1);                                                \
+        store_b(vb, buf ^ 1);                                                \
+    }                                                                        \
+    /* Separates this tile's reads of shX[buf] and its writes to */          \
+    /* shX[buf^1] from the next iteration's swap of both roles.   */         \
+    barrier();                                                               \
+    buf ^= 1;
 
-    // Prologue: tile 0 straight into buffer 0, then start rotating.
     if (fast) {
+        // Prologue: tile 0 straight into buffer 0, then start rotating.
         fetch_a_fast(a_base, m0, 0, M, K, va);
         fetch_b_fast(b_base, n0, 0, N, K, vb);
+        store_a(va, 0);
+        store_b(vb, 0);
+        barrier();
+        int buf = 0;
+        for (int t = 0; t < k_tiles; t++) {
+            GEMM_K_LOOP(fetch_a_fast, fetch_b_fast)
+        }
     } else {
         fetch_a(a_base, m0, 0, M, K, va);
         fetch_b(b_base, n0, 0, N, K, vb);
-    }
-    store_a(va, 0);
-    store_b(vb, 0);
-    barrier();
-
-    int buf = 0;
-    for (int t = 0; t < k_tiles; t++) {
-        if (t + 1 < k_tiles) {
-            // In flight while this tile's fragments load and MMAs run.
-            if (fast) {
-                fetch_a_fast(a_base, m0, (t + 1) * K_BLOCK, M, K, va);
-                fetch_b_fast(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);
-            } else {
-                fetch_a(a_base, m0, (t + 1) * K_BLOCK, M, K, va);
-                fetch_b(b_base, n0, (t + 1) * K_BLOCK, N, K, vb);
-            }
-        }
-
-        // B fragments are narrow (ACC_N of them) and reused by every row, so
-        // they stay hoisted. Each A row's fragment is loaded immediately
-        // before the MMAs that consume it: with 4 rows, hoisting all four on
-        // top of 8 accumulators pushed the kernel to 132 bytes of stack spill.
-        LOAD_BS
-        LOAD_ROWS
-
-        if (t + 1 < k_tiles) {
-            store_a(va, buf ^ 1);
-            store_b(vb, buf ^ 1);
-        }
-        // Separates this tile's reads of shX[buf] and its writes to
-        // shX[buf^1] from the next iteration's swap of both roles.
+        store_a(va, 0);
+        store_b(vb, 0);
         barrier();
-        buf ^= 1;
+        int buf = 0;
+        for (int t = 0; t < k_tiles; t++) {
+            GEMM_K_LOOP(fetch_a, fetch_b)
+        }
     }
+#undef GEMM_K_LOOP
 
     // fp32 results land in the flat scratch buffer; the pack pass
     // (buffer_matmul_pack.comp) reinterprets them as adjacent element pairs and
