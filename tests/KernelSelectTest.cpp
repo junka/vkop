@@ -226,6 +226,11 @@ void test_coop_i8_auto_route() {
     // Thor: above the MMA's 16-row tile the W8A8 kernel wins every prefill
     // projection (bench_route 2026-12-04, 1.7-2.0x over the 64x64 tile).
     CHECK(device_profile_for(thor_traits).coop_i8_min_m == 17);
+    // Thor's driver accepts the pad-4 builds' 36-byte shared rows and pad 16
+    // costs it 27%, so this class must NOT require the 16-byte alignment that
+    // Ada does. Flipping this to 16 (or to the header default) silently moves
+    // Thor onto the slower _p16 modules.
+    CHECK(device_profile_for(thor_traits).coop_shared_stride_align == 0);
     CHECK(device_profile_for(thor_traits).device_class ==
           DeviceClass::kNativeUmSint8Mma);
     CHECK_ROUTE(select_matmul(thor_traits, sh(1, 17, 2048, 2048), weight8(),
@@ -323,6 +328,12 @@ void test_profiles() {
     CHECK(ada.wide_n == 6144);
     CHECK(ada.attn_split_target_wgs == 64);
     CHECK(ada.attn_flash_min_rows == 32);
+    // Ada's coopMatLoad returns a WRONG matrix, silently, unless the int8 coop
+    // kernels' shared row stride is a multiple of 16 bytes. The pad-4 builds
+    // produce 36-byte rows; b3 measured err 1.6e+00 against an fp32 reference
+    // with them and 2.9e-03 with the _p16 builds. This number is the only
+    // thing that stops the probe selecting a wrong-answer kernel, so pin it.
+    CHECK(ada.coop_shared_stride_align == 16);
     CHECK(std::string(device_class_name(ada.device_class)) ==
           "native-mma16");
 

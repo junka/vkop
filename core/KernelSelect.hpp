@@ -234,6 +234,30 @@ struct DeviceProfile {
     // reaches the route there.
     int coop_i8_min_m = 0;
 
+    // Required byte alignment of the INT8 coop kernels' SHARED row stride
+    // (A_STRIDE / B_STRIDE in shaders/buffer/matmul_coop_i8.comp). 0 = no
+    // requirement. Measured, because the Vulkan API does not report it:
+    // VkCooperativeMatrixPropertiesKHR and VkPhysicalDeviceCooperativeMatrix-
+    // {2}PropertiesNV carry no stride or alignment member, so whether a
+    // coopMatLoad accepts a given shared stride is implementation behaviour.
+    //
+    // It is NOT a vendor property -- two NVIDIA driver stacks disagree:
+    //   Thor GB10B, 581.1.0: accepts 36 B rows (pad 4) and is 27% FASTER
+    //                         there than at 48 B; rejects nothing tested.
+    //   b3 / RTX 4000 Ada, 620.73: any row stride that is not a multiple of
+    //                         16 B makes coopMatLoad return the wrong matrix
+    //                         silently -- pad 4 (36 B) computes err 1.6e+00
+    //                         against an fp32 reference, pad 16 (48 B) and
+    //                         pad 0 (32 B) are both 2.9e-03. The same rule
+    //                         holds for the fp16 kernel's 2-byte elements,
+    //                         so it is a byte-count rule, not an element one.
+    //   Intel ARL (8x8x32): correct at pad 0, 4 and 16 -- requirement 0.
+    // 16 is the conservative default: it is the natural width of the vector
+    // loads these kernels do, and every implementation observed so far that
+    // has a rule at all accepts 16. A class that measures "no requirement"
+    // clears it and gets the Thor build's stride back.
+    int coop_shared_stride_align = 16;
+
     // coopvec shared-matrix VMM tile ladder. The module is built in three M_BLK
     // variants (32/64/128 columns of W per invocation, kCoopvecMBlk / Mid /
     // Wide); the selector picks the WIDEST rung whose m threshold is met AND

@@ -3453,6 +3453,15 @@ class MatMulBuffer : public BufferFactory {
         // For int8-family modules: true = UINT8→UINT32 path, false = SINT8→SINT32.
         // Matmul_coop_i8.comp is templated with IS_SIGNED on this flag.
         bool uint8;
+        // Shared-row stride in bytes this build's A_STRIDE/B_STRIDE produce.
+        // Ada's coopMatLoad silently computes wrong values unless the shared
+        // row stride is a multiple of 16 bytes; nothing in the Vulkan API
+        // reports that requirement (see DeviceProfile::coop_shared_stride_align),
+        // so the host carries the number per build and skips builds the
+        // device's profile rejects. 0 = unknown, never filtered. Spelled
+        // explicitly in every initializer because the tables are constexpr and
+        // a default member initializer would make them non-aggregate.
+        int shared_stride_bytes;
     };
     // fp16 -> fp32 modules, largest output tile first. Which ones a device can
     // run is a property-list query, not something to infer from the vendor:
@@ -3461,32 +3470,50 @@ class MatMulBuffer : public BufferFactory {
     // dedicated source: the pipelined matmul_coop16.comp build of the same
     // tile is 10-36% slower on ARL (m=16..63, k=2048), because one 8x8 MMA
     // per K tile leaves nothing for the prefetch to hide behind.
+    // The stride column: A rows are K_BLOCK fp16 = 32 B and B rows are BN
+    // fp16 = 2*BN >= 32 B, so every fp16 build is a 16-byte multiple already
+    // (BK=16 halves). Kept explicit so the probe's alignment rule reads the
+    // same field for both families rather than silently exempting fp16.
     static constexpr CoopModule kFp16Modules[] = {
-        {16, 16, 16, "buffer_matmul_coop16", 32, 64, true, false},
-        {16, 8, 16, "buffer_matmul_coop16_16x8x16", 32, 32, true, false},
+        {16, 16, 16, "buffer_matmul_coop16", 32, 64, true, false, 32},
+        {16, 8, 16, "buffer_matmul_coop16_16x8x16", 32, 32, true, false, 32},
         // NOTE: {16, 8, 8, ...} intentionally absent. Its CK=8 collides with
         // 16x8x16's BM=32/BN=32, the host's alt-geo/find-coop path keys only
         // on bm/bn, so 16x8x16 always wins on Ada. Measured there, CK=8 also
         // never outperformed CK=16 — drop instead of leaving a ghost entry.
-        {8, 8, 16, "buffer_matmul_coop", 16, 32, false, false},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm8bn64", 8, 64, false, false},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm32bn16", 32, 16, false, false},
-        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false},
+        {8, 8, 16, "buffer_matmul_coop", 16, 32, false, false, 32},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm8bn64", 8, 64, false, false, 32},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm32bn16", 32, 16, false, false, 32},
+        {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false, 32},
     };
     // SINT8 -> SINT32 builds of shaders/buffer/matmul_coop_i8.comp. ARL
     // lists 8x8x32, Ada 16x16x32, and each device rejects the other's tile at
     // the hardware level (validates, computes zeros), so both are needed.
     static constexpr CoopModule kI8Modules[] = {
+        // Stride numbers are K_BLOCK + A_PAD and BN + B_PAD for the build;
+        // both default to 4 padding bytes, and the per-tile field is whichever
+        // of the two the 16-byte rule would reject first (A's is the smaller).
+        // The `_p16` keys are the same source with A_PAD=B_PAD=16, for devices
+        // whose coopMatLoad needs 16-byte-aligned shared rows.
+        //
         // SINT8 → SINT32: default 8x8x32 (ARL), plus Ada's 16x16x32 and 16x8x32.
-        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32", 32, 64, true, false},
-        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32", 32, 32, true, false},
-        {8, 8, 32, "buffer_matmul_coop_i8", 16, 32, true, false},
+        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32", 32, 64, true, false, 36},
+        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32_p16", 32, 64, true,
+         false, 48},
+        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32", 32, 32, true, false, 36},
+        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32_p16", 32, 32, true, false, 48},
+        {8, 8, 32, "buffer_matmul_coop_i8", 16, 32, true, false, 36},
+        {8, 8, 32, "buffer_matmul_coop_i8_p16", 16, 32, true, false, 48},
         // UINT8 → UINT32: ARL lists 8x8x32 alongside SINT8. Ada's coopmatProps
         // enumerate UINT8 at 16x16x32 / 16x8x32 — those probe as listed on Ada
         // and the 8x8x32 entry stays filtered out there.
-        {8, 8, 32, "buffer_matmul_coop_u8", 16, 32, true, true},
-        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32", 32, 64, true, true},
-        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32", 32, 32, true, true},
+        {8, 8, 32, "buffer_matmul_coop_u8", 16, 32, true, true, 36},
+        {8, 8, 32, "buffer_matmul_coop_u8_p16", 16, 32, true, true, 48},
+        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32", 32, 64, true, true, 36},
+        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32_p16", 32, 64, true,
+         true, 48},
+        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32", 32, 32, true, true, 36},
+        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32_p16", 32, 32, true, true, 48},
     };
 
     // First module whose tile the device lists and whose SPIR-V this op's
@@ -3531,6 +3558,29 @@ class MatMulBuffer : public BufferFactory {
                     : m_dev_->supports_coopmat_sint8_tile(m.cm, m.cn, m.ck);
             } else {
                 listed = m_dev_->supports_coopmat_fp16_tile(m.cm, m.cn, m.ck);
+            }
+            // Shared-row stride rule, applied to every family: the int8 and
+            // fp16 kernels stage through the same coopMatLoad, and the rule is
+            // a BYTE count, so it does not depend on the element width.
+            // Some drivers compute wrong values unless the shared row stride is
+            // a multiple of the device's alignment (Ada needs 16 bytes; Thor
+            // and ARL accept 36). The requirement is not reportable through the
+            // Vulkan API -- VkCooperativeMatrixPropertiesKHR carries no
+            // stride/alignment member -- so it is a measured number in
+            // DeviceProfile, and a build whose stride violates it is skipped
+            // like an unlisted tile rather than dispatched and believed.
+            const int need = core::device_profile_for(m_dev_->device_traits())
+                                 .coop_shared_stride_align;
+            if (listed && need > 0 && m.shared_stride_bytes > 0 &&
+                (m.shared_stride_bytes % need) != 0) {
+                if (std::getenv("VKOP_COOP_STRIDE_LOG")) {
+                    std::fprintf(stderr,
+                                 "[coopmat] %s: shared stride %d B is not a "
+                                 "multiple of this device's %d B, skipping "
+                                 "the build\n",
+                                 m.key, m.shared_stride_bytes, need);
+                }
+                listed = false;
             }
             // Force-selected module whose tile driver does NOT advertise —
             // warn explicitly so future readers don't mistake a coerced path
@@ -3636,6 +3686,9 @@ class MatMulBuffer : public BufferFactory {
             if (s == "4x4c") {
                 return 26;
             }
+            if (s == "8x2i") {
+                return 27;
+            }
             return 0;
         }();
         return mode;
@@ -3671,7 +3724,7 @@ class MatMulBuffer : public BufferFactory {
         bool sp_no_bytes = false;
         bool sp_refused = false;
     };
-    static constexpr int kNumCoopGeos = 6;
+    static constexpr int kNumCoopGeos = 7;
     CoopGeo coop_geos_[kNumCoopGeos] = {
         {"buffer_matmul_coop16_8x2", 256, 128, 23},
         {"buffer_matmul_coop16_4x2", 128, 128, 24},
@@ -3686,6 +3739,7 @@ class MatMulBuffer : public BufferFactory {
         // VKOP_COOP_ACC=4x4 (interleaved staging) or 4x4c (contiguous).
         {"buffer_matmul_coop16_4x4i", 128, 256, 25},
         {"buffer_matmul_coop16_4x4c", 128, 256, 26},
+        {"buffer_matmul_coop16_8x2i", 256, 128, 27},
     };
     std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_pipes_;
     std::vector<std::unique_ptr<VulkanPipeline>> coop_geo_sp_pipes_;

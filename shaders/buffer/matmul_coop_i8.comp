@@ -243,8 +243,12 @@ int bmap(int n) {
 // per row coprime with the 128-byte bank cycle spread the rows over all banks.
 // The padding is never read: the load strides by A_STRIDE / B_STRIDE, so the
 // tail just has to stay out of the way.
+#ifndef A_PAD
 #define A_PAD 4
+#endif
+#ifndef B_PAD
 #define B_PAD 4
+#endif
 #define A_STRIDE (K_BLOCK + A_PAD)
 #define B_STRIDE (BN + B_PAD)
 #if IS_SIGNED

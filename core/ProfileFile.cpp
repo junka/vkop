@@ -188,6 +188,7 @@ const char *const kKnownColumns[] = {
     "byte_wide_deep_q",
     "quant_wide_q_max",
     "coop_i8_min_m",
+    "coop_shared_stride_align",
     "attn_split_target_wgs",
     "attn_flash_min_rows",
 };
@@ -367,6 +368,8 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
             {"byte_wide_deep_q", &row.profile.byte_wide_deep_q},
             {"quant_wide_q_max", &row.profile.quant_wide_q_max},
             {"coop_i8_min_m", &row.profile.coop_i8_min_m},
+            {"coop_shared_stride_align",
+             &row.profile.coop_shared_stride_align},
             {"attn_split_target_wgs", &row.profile.attn_split_target_wgs},
             {"attn_flash_min_rows", &row.profile.attn_flash_min_rows},
         };

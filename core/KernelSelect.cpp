@@ -152,6 +152,15 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         32, 512);
          p.attn_split_target_wgs = 64;
          p.attn_flash_min_rows = 32;
+         // Ada's coopMatLoad returns a WRONG matrix, silently, when the int8
+         // coop kernels' shared row stride is not a multiple of 16 bytes --
+         // pad 4 (36 B) computes err 1.6e+00 against an fp32 reference on b3,
+         // pad 16 (48 B) is 2.9e-03. Doing nothing here is what shipped a
+         // wrong-answer kernel: the bank-conflict padding was measured on Thor,
+         // whose driver accepts 36 B. See DeviceProfile's field comment; the
+         // probe skips builds whose stride violates this, and the _p16 builds
+         // are the ones that survive.
+         p.coop_shared_stride_align = 16;
          return p;
      }()},
     // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists
@@ -191,6 +200,13 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         128);
          p.coop_i8_min_m = 17;
          p.ksplit512_byte = true;
+         // Thor's driver accepts the 36-byte shared rows the pad-4 builds
+         // produce, and pad 16 costs it 27% (44.4 vs 32.5 ms at 4096^3,
+         // m=2048), so this class clears the requirement and keeps the pad-4
+         // builds. Measured correct at pad 4 (err 2.8e-03); see
+         // DeviceProfile::coop_shared_stride_align for the Ada counter-example
+         // that makes this a per-device number rather than a vendor one.
+         p.coop_shared_stride_align = 0;
          // coopvec VMM tile ladder. Measured here (N=K=2048, bench_route
          // --stat min, 2026-12-08): the crossover where the wider vector-MMA
          // starts winning is m=64 for the 64-wide rung and m=128 for the

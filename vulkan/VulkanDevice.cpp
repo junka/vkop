@@ -1550,8 +1550,10 @@ void VulkanDevice::dumpShaderCapabilities() const {
     const core::DeviceProfile &prof = core::device_profile_for(t);
     std::fprintf(stderr,
                  "[devcaps] matmul_profile=%s coop_i8_min_m=%d "
-                 "byte_min_m=%d fp16_min_m=%d ksplit_floor=%d\n",
-                 prof.name.c_str(), prof.coop_i8_min_m, prof.byte_min_m,
+                 "coop_shared_stride_align=%d byte_min_m=%d fp16_min_m=%d "
+                 "ksplit_floor=%d\n",
+                 prof.name.c_str(), prof.coop_i8_min_m,
+                 prof.coop_shared_stride_align, prof.byte_min_m,
                  prof.fp16_min_m, prof.ksplit_floor);
     pr("shader_float16", c.shader_float16);
     pr("shader_int8", c.shader_int8);

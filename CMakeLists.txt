@@ -1292,14 +1292,28 @@ vkop_shader_variant(buffer_matmul_coop16_8x2 buffer/matmul_coop16
 # tile's grid is too narrow. 118 vector registers, no spill.
 vkop_shader_variant(buffer_matmul_coop16_4x2 buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=2)
-# 128x256 with interleaved staging. Same geometry as the contiguous 4x4 above,
-# but each thread stages one word per step at stride NTHREADS so a warp walks
-# one 128-byte line instead of 32 bytes apart. See the INTERLEAVED_STAGE note
-# in matmul_coop16.comp.
+# 128x256 with interleaved staging. Each thread stages one word per step at
+# stride NTHREADS so a warp walks one 128-byte line, instead of a contiguous
+# per-thread run that spreads a warp over 32-byte strides. See the
+# INTERLEAVED_STAGE note in matmul_coop16.comp.
+#
+# Measured on an idle PPU at m=2048 K=N=4096: interleaved 4x4 ties 8x2 at
+# 1490 us / 46.1 TFLOPS, and the SAME geometry with contiguous staging takes
+# 3369 us / 20.4. The 2.26x is entirely coalescing -- instruction counts do not
+# separate them (2207 / 2041 / 2038, the slowest being the fewest). So this
+# build is the usable one; the contiguous one below exists only to keep that
+# comparison reproducible.
+# 8x2 with interleaved staging. The live default geometry with the coalescing
+# change that took 4x4 from 20.4 to 46.1 TFLOPS; if it transfers, this is the
+# build that matters -- 8x2 is what vkop actually dispatches.
+vkop_shader_variant(buffer_matmul_coop16_8x2i buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2 -DINTERLEAVED_STAGE)
+vkop_shader_variant(buffer_matmul_coop16_8x2i_selfpack buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2 -DINTERLEAVED_STAGE -DSELF_PACK)
 vkop_shader_variant(buffer_matmul_coop16_4x4i buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE)
-# Same geometry, contiguous staging: the A/B control for the INTERLEAVED_STAGE
-# build above. Kept so the coalescing change can be measured on its own.
+# The A/B control for the build above -- 2.26x SLOWER. Do not select this;
+# it is here so "interleaved is required, not optional" stays testable.
 vkop_shader_variant(buffer_matmul_coop16_4x4c buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=4)
 # The SELF_PACK epilogue of the same geometry. Without it 4x4 falls back to
@@ -1347,6 +1361,30 @@ vkop_shader_variant(buffer_matmul_coop_i8_16x16x32 buffer/matmul_coop_i8
                     -DCM=16 -DCN=16 -DCK=32)
 vkop_shader_variant(buffer_matmul_coop_i8_16x8x32 buffer/matmul_coop_i8
                     -DCM=16 -DCN=8 -DCK=32)
+
+# Every INT8 module again with 16 padding bytes per shared row instead of 4.
+# The pad-4 builds above are what Thor measured (-17.8% over no padding), but
+# Ada's coopMatLoad computes WRONG values unless the shared row stride is a
+# multiple of 16 BYTES: pad 4 gives 36-byte rows and err 1.6e+00 against an
+# fp32 reference, pad 16 gives 48 and err 2.9e-03. Nothing in the Vulkan API
+# reports that rule, so the host carries it as DeviceProfile::
+# coop_shared_stride_align and skips a build whose stride violates it. Both
+# paddings are therefore shipped and the profile picks; a device with no
+# requirement (Thor, ARL) still gets the faster pad-4 build.
+vkop_shader_variant(buffer_matmul_coop_i8_p16 buffer/matmul_coop_i8
+                    -DA_PAD=16 -DB_PAD=16)
+vkop_shader_variant(buffer_matmul_coop_i8_16x16x32_p16 buffer/matmul_coop_i8
+                    -DCM=16 -DCN=16 -DCK=32 -DA_PAD=16 -DB_PAD=16)
+vkop_shader_variant(buffer_matmul_coop_i8_16x8x32_p16 buffer/matmul_coop_i8
+                    -DCM=16 -DCN=8 -DCK=32 -DA_PAD=16 -DB_PAD=16)
+vkop_shader_variant(buffer_matmul_coop_u8_p16 buffer/matmul_coop_i8
+                    -DIS_SIGNED=0 -DA_PAD=16 -DB_PAD=16)
+vkop_shader_variant(buffer_matmul_coop_u8_16x16x32_p16 buffer/matmul_coop_i8
+                    -DIS_SIGNED=0 -DCM=16 -DCN=16 -DCK=32
+                    -DA_PAD=16 -DB_PAD=16)
+vkop_shader_variant(buffer_matmul_coop_u8_16x8x32_p16 buffer/matmul_coop_i8
+                    -DIS_SIGNED=0 -DCM=16 -DCN=8 -DCK=32
+                    -DA_PAD=16 -DB_PAD=16)
 
 # UINT8→UINT32 variant of matmul_coop_i8.comp. ARL lists 8x8x32 UINT8 alongside
 # SINT8 at the same tile. Ada's coopmatProps enumerate UINT8 at 16x16x32 /
