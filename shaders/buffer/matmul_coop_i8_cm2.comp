@@ -385,8 +385,14 @@ void main() {
             int wg = n0 + col;
             if (hg < M && wg + 1 < N) {
 #ifdef F16W
-                float v0 = float(shC[idx]) * uScale.data[wg];
-                float v1 = float(shC[idx + 1]) * uScale.data[wg + 1];
+                // No scale at all for fp16: the operands carry real values, so
+                // there is no per-column dequant factor. Reading uScale here
+                // would index a buffer the fp16 host path does not bind (its
+                // objs_ is [C, A, W] -- four entries, and binding 4 is beyond
+                // it), which read back as garbage and made every fp16 shape
+                // report err 1.0.
+                float v0 = float(shC[idx]);
+                float v1 = float(shC[idx + 1]);
 #else
                 // uPC.epi_scale is the int8 activation's per-tensor scale: the
                 // graph's QuantizeLinear wrote A as round(x / epi_scale), so

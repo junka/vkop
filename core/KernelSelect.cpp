@@ -1297,6 +1297,46 @@ bool coopmat_i8_cm2_applies(const Ctx &c) {
            (s.k >= 256);
 }
 
+// The fp16 sibling of coopmat_i8_cm2: same kernel (-DF16W), same workgroup-
+// scope tile, K=16 instead of 32 because that is the fp16 granularity the
+// device lists.
+//
+// Gates differ from the int8 route in exactly the places the dtype does:
+//   - weight kind is kFp16, and A must be a float activation (there is no
+//     f.a_int8 here -- the operands carry real values, not quantized codes)
+//   - NO (s.n % 2) restriction beyond what kFused already implies? It still
+//     applies: the epilogue packs half2 directly, exactly as the int8 build
+//     does, so even N remains a hard requirement.
+//   - K % 16 (the fp16 tile's K), not K % 32
+//   - the int32-exactness ceiling does not apply: fp16 operands accumulate in
+//     fp32, so there is no signed-32-bit overflow boundary to respect
+// It competes with coopmat_sklast / the 128x128 tile, which is the shipped
+// fp16 prefill route, not with dp4a.
+bool coopmat_f16_cm2_applies(const Ctx &c) {
+    const MatmulShape &s = *c.s;
+    const MatmulFeatures &f = *c.f;
+    if (!cooperative_matrix_geometry_ok(*c.dev, kCoopmatI8Cm2TileM,
+                                        kCoopmatI8Cm2TileN,
+                                        kCoopmatF16Cm2TileK,
+                                        /*sint8=*/false)) {
+        return false;
+    }
+    return c.kn->cm2_enabled &&
+           c.dev->coopmat2 &&
+           c.av->coopmat2_f16 &&
+           c.fused &&                  // fp16 out, even N
+           !f.transB &&
+           f.weight == WeightKind::kFp16 &&
+           !f.a_int8 &&
+           !f.epi_bias &&              // no bias slot in this kernel
+           !f.down_act &&              // no Wg/Wu bindings
+           !f.swiglu &&                // no epilogue for the fold
+           (s.n % 2) == 0 &&           // half2 packing, hard requirement
+           (s.k % kCoopmatF16Cm2TileK) == 0 &&
+           (s.batch * s.m > 8) &&
+           (s.k >= 256);
+}
+
 void q_dp4a(Ctx &c) {
     // Same block-count reasoning as the byte WIDE kernel: four columns per
     // lane's dot word, so a block covers 4*q of them and the profile floor is
@@ -1460,6 +1500,11 @@ const MatmulRule kMatmulRules[] = {
     //     for the same reason 4e does: c.tiled is true for exactly these
     //     shapes, so kTiled would claim them before the flag could fire.
     {MatmulRoute::kCoopmatI8Cm2, "coopmat_i8_cm2", coopmat_i8_cm2_applies,
+     nullptr},
+    // The fp16 sibling, in the same opt-in band and for the same reason: it is
+    // measured-adjacent to coopmat_sklast, not yet swept. Both read
+    // VKOP_CM2, so one switch turns the family on for an A/B.
+    {MatmulRoute::kCoopmatF16Cm2, "coopmat_f16_cm2", coopmat_f16_cm2_applies,
      nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
@@ -1999,6 +2044,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "tiled_w8a8_dp4a_k32";
     case MatmulRoute::kCoopmatI8Cm2:
         return "coopmat_i8_cm2";
+    case MatmulRoute::kCoopmatF16Cm2:
+        return "coopmat_f16_cm2";
     case MatmulRoute::kTiled:
         return "tiled";
     case MatmulRoute::kTiledKs:
@@ -2302,6 +2349,29 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
             std::fprintf(stderr, "[ksel] coopvec_w8a8 M_BLK=%d\n",
                          p.coopvec_mblk);
         }
+        return p;
+    }
+    // --- cm2 pre-empts the coopmat smart selector -------------------------
+    // The smart selector below claims the m>=16 fp16 prefill band, which is
+    // exactly where coopmat_f16_cm2 wants to compete -- so its rule-table row
+    // is never consulted without this. That is the same reason the coopvec
+    // arms above sit here.
+    //
+    // Both dtypes are pre-empted from one place so a single switch (VKOP_CM2)
+    // turns the family on and an A/B of "cm2 vs the shipped route" needs no
+    // second flag. The int8 arm would otherwise be reachable through the table
+    // (tiled_w8a8_dp4a sits above the tile rows), but routing it through the
+    // same door keeps one ordering to reason about.
+    if (coopmat_f16_cm2_applies(c)) {
+        if (knobs.trace) {
+            std::fprintf(stderr,
+                         "[ksel] CM2 preempts smart selector m=%d n=%d k=%d\n",
+                         shape.m, shape.n, shape.k);
+        }
+        MatmulPlan p;
+        p.route = MatmulRoute::kCoopmatF16Cm2;
+        p.tag = "coopmat_f16_cm2";
+        p.device = c.prof;
         return p;
     }
     // --- Coopmat smart selector runs before the fixed-order rule table ---

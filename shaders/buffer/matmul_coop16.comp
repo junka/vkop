@@ -62,6 +62,18 @@
 #ifndef SG_N
 #define SG_N 4
 #endif
+// Measurement-only: -DNO_K_BARRIER=1 drops the per-K-tile workgroup barrier so
+// its cost can be priced. The result is WRONG (tile t+1's stores race tile t's
+// reads) -- it exists only to answer "how much is the barrier worth". 0 in
+// every real build.
+#ifndef NO_K_BARRIER
+#define NO_K_BARRIER 0
+#endif
+#if NO_K_BARRIER
+#define K_BARRIER() /* measurement-only: no barrier */
+#else
+#define K_BARRIER() barrier()
+#endif
 // Cooperative-matrix tile. -DCM/-DCN/-DCK let one source serve every fp16
 // f32-accumulate shape a device may list (16x16x16, 16x8x16, 16x8x8, 8x8x16):
 // the kernel body below is written in terms of the tile, so the only per-shape
@@ -661,21 +673,49 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #define DECL_A(ai)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA>   \
         matA##ai;
-// coopMatLoad's byte offset is an ELEMENT index of the array it is given.
-// With an f16vec2 tile one element is two halves, so the half-unit offset
-// (sgy*ACC_M+ai)*M_BLOCK*K_BLOCK must be halved to address the same half.
-// K_BLOCK is the row pitch in halves either way: glslc reports 16 (resp. 128)
-// for both the float16_t and the f16vec2 declaration of the same tile.
-#define A_OFF(ai) (((sgy * ACC_M + ai) * M_BLOCK * K_BLOCK) / SH_ELEMS)
+// coopMatLoad's offset AND stride are in ELEMENTS OF THE ARRAY it is given,
+// not in halves and not in bytes. shA/shB here are f16vec2 arrays, so one
+// element is TWO halves and BOTH operands must be converted:
+//
+//   offset: (sgy*ACC_M+ai)*M_BLOCK*K_BLOCK halves  -> >> 1  (f16vec2 units)
+//   stride: K_BLOCK halves per row                 -> K_BLOCK / SH_ELEMS
+//
+// The stride conversion is the one that was missing. Passing K_BLOCK (16) to
+// an f16vec2 array made coopMatLoad step 16 f16vec2 = 32 halves per row, i.e.
+// TWO tile rows instead of one, so every fragment after the first row read the
+// wrong data. That is why EVERY shape on this module reported err ~1.3e+00
+// while matmul_coop16_sklast.comp -- the same kernel over a `float16_t`
+// declaration, where no conversion is needed -- was correct on the same
+// device. The old comment claimed the row pitch "is 16 halves either way",
+// which is what made the stride look already-correct.
+//
+// Confirmed against that sklast sibling: it declares `shared float16_t
+// shA[...]` and loads with an unconverted `M_BLOCK * K_BLOCK` offset and
+// `K_BLOCK` stride. Its tile and its load are the same shape as these, so the
+// two files agreeing on the offset but disagreeing on the stride is the whole
+// difference.
+//
+// `>> 1` / `/ SH_ELEMS` rather than `/ 2`: the emitter translates `/` literally,
+// so a divide by a constant reaches llc as the signed-division sequence
+// (v.shra + v.shrl + v.madl). SH_ELEMS is 2, a power of two, and every operand
+// is non-negative by construction, so the shift is exact and one instruction.
+#define A_STRIDE (K_BLOCK / SH_ELEMS)
+#define A_OFF(ai) (((sgy * ACC_M + ai) * M_BLOCK * K_BLOCK) >> 1)
 #define LOAD_A(ai)                                                          \
-    coopMatLoad(matA##ai, shA[buf], A_OFF(ai), K_BLOCK,                     \
+    coopMatLoad(matA##ai, shA[buf], A_OFF(ai), A_STRIDE,                    \
                 gl_CooperativeMatrixLayoutRowMajor);
 #define DECL_B(aj)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>   \
         matB##aj;
-#define B_OFF(aj) (((sgx * ACC_N + aj) * N_BLOCK) / SH_ELEMS)
+// B's row pitch is BN halves, so the f16vec2 stride is BN/SH_ELEMS. Getting
+// this wrong is cheaper to miss than A's: the B fragment is K_BLOCK rows tall,
+// so a doubled stride still lands inside the tile for small K_BLOCK and reads
+// a *different but plausible* row set -- more wrong values, not an obvious
+// fault.
+#define B_STRIDE (BN / SH_ELEMS)
+#define B_OFF(aj) (((sgx * ACC_N + aj) * N_BLOCK) >> 1)
 #define LOAD_B(aj)                                                          \
-    coopMatLoad(matB##aj, shB[buf], B_OFF(aj), BN,                          \
+    coopMatLoad(matB##aj, shB[buf], B_OFF(aj), B_STRIDE,                    \
                 gl_CooperativeMatrixLayoutRowMajor);
 #define MMA(ai, aj)                                                         \
     matC##ai##aj = coopMatMulAdd(matA##ai, matB##aj, matC##ai##aj);
@@ -796,7 +836,10 @@ void main() {
     }                                                                        \
     /* Separates this tile's reads of shX[buf] and its writes to */          \
     /* shX[buf^1] from the next iteration's swap of both roles.   */         \
-    barrier();                                                               \
+    /* NO_K_BARRIER is a measurement-only build: it removes the barrier to */ \
+    /* price it and produces WRONG results (the next tile's stores race    */ \
+    /* this tile's reads). Never ship it.                                  */ \
+    K_BARRIER();                                                             \
     buf ^= 1;
 
     if (fast) {

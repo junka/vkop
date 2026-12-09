@@ -1922,15 +1922,17 @@ list(APPEND ARCHIVE_ARGS
 list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DOWN_ACT})
 # And the cm2 int8 MatMul, when the build's glslc could emit it (see the
 # capability probe above -- SPIRV_FILE_CM2 is unset / stale otherwise).
-if(EXISTS ${SPIRV_FILE_CM2} AND VKOP_GLSLC_HAS_CM2)
+# VKOP_GLSLC_HAS_CM2 is the gate, NOT `EXISTS`: the .spv exists only after a
+# build, so an `EXISTS` test here would depend on whether a previous configure
+# happened to leave one behind -- which is exactly how the fp16 key was missing
+# from a clean configure while the int8 one (built earlier) was present. The
+# capability probe runs at configure time, so this is the condition that is
+# actually true whenever the module will be built.
+if(VKOP_GLSLC_HAS_CM2)
     list(APPEND ARCHIVE_ARGS
-         --spv buffer_matmul_coop_i8_cm2:${SPIRV_FILE_CM2})
-    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2})
-endif()
-if(EXISTS ${SPIRV_FILE_CM2_F16} AND VKOP_GLSLC_HAS_CM2)
-    list(APPEND ARCHIVE_ARGS
+         --spv buffer_matmul_coop_i8_cm2:${SPIRV_FILE_CM2}
          --spv buffer_matmul_coop_f16_cm2:${SPIRV_FILE_CM2_F16})
-    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2_F16})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2} ${SPIRV_FILE_CM2_F16})
 endif()
 # And the decode-vector kq4 MatMul, when its capability probe passed. No
 # selector reads these keys yet (see the measured result at the probe): they

@@ -484,6 +484,10 @@ enum class MatmulRoute {
     // so those two are the pair that A/B against each other; it is NOT a
     // competitor to kCoopmatI8, which takes an fp16 A and quantizes it itself.
     kCoopmatI8Cm2,
+    // The fp16 sibling: same kernel, -DF16W, K=16 instead of 32. Against the
+    // shipped fp16 prefill route (coopmat_sklast / the 128x128 tile) rather
+    // than against dp4a, which is int8-only.
+    kCoopmatF16Cm2,
     kTiled,
     kTiledKs,
     kCoopmat,
@@ -592,6 +596,10 @@ constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
 constexpr int kCoopmatI8Cm2TileM = 64;
 constexpr int kCoopmatI8Cm2TileN = 64;
 constexpr int kCoopmatI8Cm2TileK = 32;
+// The fp16 build's K extent. 16, not 32: the device lists K%16 for the fp16
+// workgroup rows (and K%32 for SINT8), so the two dtypes have different tiles
+// from the same source. M/N stay 64x64.
+constexpr int kCoopmatF16Cm2TileK = 16;
 
 // Workgroup width (local_size_x) of the VMM module. The kernel must return
 // BEFORE coopVecMatMulNV for a lane whose activation row is >= M, and that op
@@ -768,6 +776,12 @@ struct MatmulAvailability {
     // is module-wide, so a device without it rejects the whole module at
     // pipeline creation.
     bool coopmat2_i8 = false;
+    // The fp16 build of the same cm2 kernel (buffer/matmul_coop_f16_cm2). A
+    // separate flag because the element type is part of the module: a device
+    // can list the SINT8 workgroup geometry and not the fp16 one, or the build
+    // can carry one key and not the other. The kernel is otherwise identical,
+    // so the two share every shape gate.
+    bool coopmat2_f16 = false;
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see

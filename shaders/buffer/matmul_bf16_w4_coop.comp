@@ -22,8 +22,15 @@ layout(push_constant) uniform PC {
 #include "../common/bf16.comp"
 
 // coopMatLoad consumes packed words as pairs of BF16 values.
-shared uint a_tile[32 * 16 / 2];
-shared uint b_tile[16 * 32 / 2];
+//
+// Double-buffered: the K loop prefetches step n+1 into the other buffer while
+// step n's fragments are in registers, so one barrier per step retires both
+// (see main). The shader used to ping-pong through ONE buffer with a barrier
+// on each side of the MMA, i.e. two full workgroup syncs per 16-deep K step --
+// 672 of them for the 1080p DiT's K=5376, against a single 16x16x16 MMA per
+// subgroup per step.
+shared uint a_tile[2][32 * 16 / 2];
+shared uint b_tile[2][16 * 32 / 2];
 shared float c_tile[4][16 * 16];
 
 // One signed int4 code (the caller already shifted it into the low nibble),
@@ -56,12 +63,15 @@ void main() {
     for (int group = 0; group < pc.K / 64; ++group) {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-        for (int step = 0; step < 4; ++step) {
-            int kb = group * 64 + step * 16;
+        // Stage step 0 before entering the loop so the body can prefetch the
+        // NEXT step into the other buffer and retire both with one barrier.
+        {
+            int kb = group * 64;
             for (uint i = tid; i < 256u; i += 128u) {
                 int r = row0 + int(i / 8u);
                 int k = kb + int(i % 8u) * 2;
-                a_tile[i] = r < pc.M ? act_words[(r * pc.K + k) / 2] : 0u;
+                a_tile[0][i] =
+                    r < pc.M ? act_words[(r * pc.K + k) / 2] : 0u;
 
                 int bk = kb + int(i / 16u);
                 int col = col0 + int(i % 16u) * 2;
@@ -69,17 +79,45 @@ void main() {
                              ? weight_words[(bk * pc.N + col) / 8]
                              : 0u;
                 uint shift = uint(col & 7) * 4u;
-                b_tile[i] = code_bf16(w >> shift) |
-                            (code_bf16(w >> (shift + 4u)) << 16);
+                b_tile[0][i] = code_bf16(w >> shift) |
+                               (code_bf16(w >> (shift + 4u)) << 16);
             }
             barrier();
+        }
+        for (int step = 0; step < 4; ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            // A fragment load copies the staged tile into registers, so the
+            // prefetch below may overwrite the other buffer immediately; the
+            // barrier at the END of the body is what publishes it.
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-            coopMatLoad(a, a_tile, uint(sg_row * 8), 8u,
+            coopMatLoad(a, a_tile[cur], uint(sg_row * 8), 8u,
                         gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, b_tile, uint(sg_col / 2), 16u,
+            coopMatLoad(b, b_tile[cur], uint(sg_col / 2), 16u,
                         gl_CooperativeMatrixLayoutRowMajor);
+            // Prefetch step+1 while this step's fragments are in registers.
+            if (step < 3) {
+                int kb = group * 64 + (step + 1) * 16;
+                for (uint i = tid; i < 256u; i += 128u) {
+                    int r = row0 + int(i / 8u);
+                    int k = kb + int(i % 8u) * 2;
+                    a_tile[nxt][i] =
+                        r < pc.M ? act_words[(r * pc.K + k) / 2] : 0u;
+
+                    int bk = kb + int(i / 16u);
+                    int col = col0 + int(i % 16u) * 2;
+                    uint w = col < pc.N
+                                 ? weight_words[(bk * pc.N + col) / 8]
+                                 : 0u;
+                    uint shift = uint(col & 7) * 4u;
+                    b_tile[nxt][i] = code_bf16(w >> shift) |
+                                     (code_bf16(w >> (shift + 4u)) << 16);
+                }
+            }
             c = coopMatMulAdd(a, b, c);
+            // One barrier: publishes this step's prefetch AND retires the
+            // shared reads the fragment loads just finished.
             barrier();
         }
         coopMatStore(c, c_tile[sg], 0, 16, gl_CooperativeMatrixLayoutRowMajor);

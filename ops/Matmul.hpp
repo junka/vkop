@@ -1680,6 +1680,7 @@ class MatMulBuffer : public BufferFactory {
         // clears the bit and re-runs the table, which falls through to
         // tiled_w8a8_dp4a / the fp32 tile.
         sel_av.coopmat2_i8 = core::matmul_knobs().cm2_enabled;
+        sel_av.coopmat2_f16 = core::matmul_knobs().cm2_enabled;
 
         // Process-wide: the env knobs are resolved once, by core/KernelSelect.
         const core::MatmulKnobs &sel_knobs = core::matmul_knobs();
@@ -1693,6 +1694,7 @@ class MatMulBuffer : public BufferFactory {
         VulkanPipeline *sel_dp4a_tiled2 = nullptr;
         VulkanPipeline *sel_dp4a_tiled32 = nullptr;
         VulkanPipeline *sel_cm2_i8 = nullptr;
+        VulkanPipeline *sel_cm2_f16 = nullptr;
 
         core::MatmulPlan plan = core::select_matmul(
             m_dev_->device_traits(), sel_shape, sel_feat, sel_av, sel_knobs);
@@ -1879,6 +1881,13 @@ class MatMulBuffer : public BufferFactory {
                     retry = true;
                 }
                 break;
+            case core::MatmulRoute::kCoopmatF16Cm2:
+                sel_cm2_f16 = cm2_f16_pipeline();
+                if (sel_cm2_f16 == nullptr) {
+                    sel_av.coopmat2_f16 = false;
+                    retry = true;
+                }
+                break;
             case core::MatmulRoute::kCoopmatSkLast:
                 if (sklast_fp32_pipes_.empty()) {
                     sel_av.coopmat = false;
@@ -1973,6 +1982,7 @@ class MatMulBuffer : public BufferFactory {
         const bool dp4a_tiled32 =
             plan.route == core::MatmulRoute::kTiledW8A8Dp4aK32;
         const bool cm2_i8 = plan.route == core::MatmulRoute::kCoopmatI8Cm2;
+        const bool cm2_f16 = plan.route == core::MatmulRoute::kCoopmatF16Cm2;
         // The int8-A relaxation above is only an ADMISSION: selection still has
         // to pick the one route that reads bytes on both sides. Any other route
         // here would run a float kernel (or a byte-weight/float-activation
@@ -3340,26 +3350,40 @@ class MatMulBuffer : public BufferFactory {
             return;
         }
 
-        if (cm2_i8) {
-            // cm2 int8 GEMM: grid (n/WG_N, m/WG_M, batch), one workgroup-scope
-            // cooperative matrix per tile. Same operand contract and same
-            // epilogue as tiled_w8a8_dp4a -- A is the graph's QuantizeLinear
-            // output, B the byte weight, binding 4 the per-column weight scale,
-            // the per-tensor activation scale in uPC.epi_scale -- so the two
-            // are a straight A/B.
-            if (sel_cm2_i8 == nullptr) {
+        if (cm2_i8 || cm2_f16) {
+            // cm2 GEMM: grid (n/WG_N, m/WG_M, batch), one workgroup-scope
+            // cooperative matrix per tile. The two dtypes differ only in the
+            // module (and in whether the int8 activation scale is applied):
+            //   int8 -- A is the graph's QuantizeLinear output, B the byte
+            //           weight, binding 4 the per-column weight scale, the
+            //           per-tensor activation scale in uPC.epi_scale. Same
+            //           operand contract as tiled_w8a8_dp4a, so that is the A/B.
+            //   fp16 -- operands carry real values; uPC.epi_scale is ignored by
+            //           the kernel. Competes with coopmat_sklast.
+            VulkanPipeline *pipe = cm2_f16 ? sel_cm2_f16 : sel_cm2_i8;
+            VkDescriptorSet *dset = cm2_f16 ? cm2_f16_ds_ : cm2_i8_ds_;
+            if (pipe == nullptr) {
                 throw std::runtime_error(
-                    "vkop: MatMul selected coopmat_i8_cm2 without a built "
-                    "pipeline");
+                    std::string("vkop: MatMul selected ") + plan.tag +
+                    " without a built pipeline");
             }
             set_route(plan.tag, batch, m, n, k, rep);
+            // The pipeline declares 7 bindings (the shared buffer layout every
+            // module here uses), so objs_ must have that many entries before
+            // fillDescriptorWrites walks it. The fp16 weight path only supplies
+            // [C, A, W], and the fp32 path can carry a scale at 3; resizing to
+            // 7 with nullptrs is what the sklast arm does for the same reason.
+            // The kernels read 0..2 and (int8 only) 4, so a null tail is
+            // unbound-but-unread -- int8 always passes a scale, fp16 never
+            // reads one.
+            if (objs_.size() < 7) objs_.resize(7, nullptr);
             // The kernel packs half2 straight into the output and has no pack
             // pass, so the descriptor set is filled directly (no scratch
             // repoint, no pack dispatch). Even N is guaranteed by the gate.
-            fillDescriptorWrites(cm2_i8_ds_[m_id_]);
-            sel_cm2_i8->updateDescriptorSets(ds_writes_);
-            m_cmd_->bind(*sel_cm2_i8, cm2_i8_ds_[m_id_]);
-            m_cmd_->push_constants(*sel_cm2_i8, sizeof(para_), &para_);
+            fillDescriptorWrites(dset[m_id_]);
+            pipe->updateDescriptorSets(ds_writes_);
+            m_cmd_->bind(*pipe, dset[m_id_]);
+            m_cmd_->push_constants(*pipe, sizeof(para_), &para_);
             dispatch_and_record(UP_DIV(n, core::kCoopmatI8Cm2TileN),
                                 UP_DIV(m, core::kCoopmatI8Cm2TileM), batch,
                                 &para_);
@@ -4698,58 +4722,78 @@ class MatMulBuffer : public BufferFactory {
     // Seven bindings like every other buffer module (the op's descriptor set
     // layout is shared by all of them); the kernel reads 0, 1, 2 and 4 only.
     VulkanPipeline *cm2_i8_pipeline() {
-        static bool refused = false;
-        if (cm2_i8_pipeline_) {
-            return cm2_i8_pipeline_.get();
+        return cm2_pipeline_impl(/*f16=*/false);
+    }
+    VulkanPipeline *cm2_f16_pipeline() {
+        return cm2_pipeline_impl(/*f16=*/true);
+    }
+
+    // Shared body for the two cm2 modules. They differ only in the archive key
+    // and the element type baked into the .spv, so one function keeps the
+    // descriptor layout, the push range and the refusal latch from drifting --
+    // the same reason w8_wide_pipeline_impl takes an `f8` flag.
+    VulkanPipeline *cm2_pipeline_impl(bool f16) {
+        static bool refused_i8 = false;
+        static bool refused_f16 = false;
+        bool &refused = f16 ? refused_f16 : refused_i8;
+        std::unique_ptr<VulkanPipeline> &slot =
+            f16 ? cm2_f16_pipeline_ : cm2_i8_pipeline_;
+        VkDescriptorSet *ds = f16 ? cm2_f16_ds_ : cm2_i8_ds_;
+        bool &no_bytes = f16 ? cm2_f16_no_bytes_ : cm2_i8_no_bytes_;
+        bool &warned = f16 ? cm2_f16_warned_missing_ : cm2_i8_warned_missing_;
+        const char *key =
+            f16 ? "buffer_matmul_coop_f16_cm2" : "buffer_matmul_coop_i8_cm2";
+        if (slot) {
+            return slot.get();
         }
         const core::DeviceTraits &tr = m_dev_->device_traits();
         if (!tr.coopmat2) {
             return nullptr;
         }
         // A workgroup-scope cooperative matrix requires local size <= the
-        // reported ceiling; the kernel's tile is 256 threads.
+        // reported ceiling; both tiles are 256 threads.
         if (tr.coopmat2_max_workgroup < 256) {
             return nullptr;
         }
-        if (refused || cm2_i8_no_bytes_) {
+        if (refused || no_bytes) {
             return nullptr;
         }
         bool use_uab = update_after_bind_ &&
                        m_dev_->is_support_descriptor_update_after_bind();
         std::pair<const uint32_t *, uint32_t> spv;
         try {
-            spv = resolve_spv("buffer_matmul_coop_i8_cm2");
+            spv = resolve_spv(key);
         } catch (const std::exception &e) {
-            cm2_i8_no_bytes_ = true;
-            if (!cm2_i8_warned_missing_) {
-                cm2_i8_warned_missing_ = true;
+            no_bytes = true;
+            if (!warned) {
+                warned = true;
                 std::fprintf(stderr,
                              "[vkop] %s\n[vkop] VKOP_CM2 is on but %s is not "
                              "in this model's archive; prefill stays on the "
-                             "dp4a tile / fp32 tile\n",
-                             e.what(), "buffer_matmul_coop_i8_cm2");
+                             "shipped route\n",
+                             e.what(), key);
             }
             return nullptr;
         }
         try {
-            cm2_i8_pipeline_ = std::make_unique<VulkanPipeline>(
+            slot = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(),
                 std::vector<VkDescriptorType>(7, DESCRIPTOR_TYPE_STORAGE),
                 sizeof(matmul::GpuMatMulParam), spv.first,
                 static_cast<int>(spv.second), use_uab, 0, pipeline_cache_);
             for (int i = 0; i < vkop::kInflight; ++i) {
-                cm2_i8_ds_[i] = cm2_i8_pipeline_->allocDescriptorSets();
+                ds[i] = slot->allocDescriptorSets();
             }
         } catch (const std::exception &e) {
             refused = true;
-            cm2_i8_pipeline_.reset();
+            slot.reset();
             std::fprintf(stderr,
-                         "[vkop] buffer_matmul_coop_i8_cm2 pipeline rejected "
-                         "(%s); prefill stays on the dp4a tile / fp32 tile\n",
-                         e.what());
+                         "[vkop] %s pipeline rejected (%s); prefill stays on "
+                         "the shipped route\n",
+                         key, e.what());
             return nullptr;
         }
-        return cm2_i8_pipeline_.get();
+        return slot.get();
     }
 
     // Shared body. `f8` selects which module slot and which "no bytes" flag to
@@ -6490,6 +6534,12 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet cm2_i8_ds_[vkop::kInflight] = {nullptr};
     bool cm2_i8_no_bytes_ = false;
     bool cm2_i8_warned_missing_ = false;
+    // The fp16 build of the same kernel. Separate slot, descriptor sets and
+    // latches for the same reason every other dual module has them.
+    std::unique_ptr<VulkanPipeline> cm2_f16_pipeline_;
+    VkDescriptorSet cm2_f16_ds_[vkop::kInflight] = {nullptr};
+    bool cm2_f16_no_bytes_ = false;
+    bool cm2_f16_warned_missing_ = false;
     bool dp4a_tiled_warned_missing_ = false;
     // The 128-row double-buffered twin (buffer_matmul_dp4a_tiled2_fp16).
     std::unique_ptr<VulkanPipeline> dp4a_tiled2_pipeline_;
