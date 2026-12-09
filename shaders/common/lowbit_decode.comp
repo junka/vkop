@@ -1,0 +1,202 @@
+#ifndef LOWBIT_DECODE_COMP
+#define LOWBIT_DECODE_COMP
+
+// Decode of the engine's low-bit weight payloads, shared by the MatMul kernels.
+//
+// Two payload families live here:
+//
+//   kq2 / kq3 / kq4  (core::ElemKind::kKq2 / kKq3 / kKq4) -- the affine
+//     group-wise weight format:  C[r, n] = sum_k a[r, k] * s[n, g] * (q - z[n, g])
+//     with g = k / group. Every output column is a run of K / 32 contiguous
+//     blocks; a block holds k = 32j .. 32j + 31 in 2, 3 or 4 dwords, packed so
+//     one unpackUnorm4x8 decodes four CONSECUTIVE k (the order is below). The
+//     (scale, zero) table is fp16 with the scale in the LOW half.
+//     Consumers: buffer/matmul_lowbit.comp, buffer/matmul_lowbit_tile.comp,
+//     buffer/matmul_lowbit_coop.comp, buffer/matmul_decode_vec_w4.comp,
+//     common/moe_common.comp.
+//
+//   nf4 / float4e2m1 -- the two 16-entry 4-bit codebooks, one value per nibble.
+//     Consumers: buffer/matmul.comp, buffer/quantize_linear.comp.
+//
+// ---- the kq block order ---------------------------------------------------
+// One unpackUnorm4x8 covers four consecutive k, so the four bytes of a dword
+// are the four codes of one 4-k group (group g = k / 4):
+//   kq4: dword j holds k = 8j .. 8j + 7. Byte b, nibble p -> k = 8j + 4p + b.
+//   kq2: dword j holds k = 16j .. 16j + 15. Byte b, bit pair p -> k = 16j + 4p + b.
+//   kq3: dwords 0, 1 are the low two bits exactly as kq2; dword 2 is the high
+//        bit: byte b, bit g -> k = 4g + b.
+// So the block decoders below yield q / 255 for the 32 k in k order, and the
+// caller supplies the (scale, zero) pair however its table is indexed (the
+// table layouts differ per kernel -- [N, K/group, 2] for the dense MatMuls,
+// [E, H, I/group, 2] for MoE -- so only the unpack + apply is shared).
+//
+// ---- MACROS, not functions, on every hot path ------------------------------
+// The leaf decoders are macros for the same reason matmul.comp's W4_QUAD is: a
+// GLSL function the SPIR-V front end does not inline becomes a real
+// OpFunctionCall, and these run per 4-k group in the inner loop. glslc only
+// inlines under -O, and the coop kq keys are built without -O, so a function
+// spelling measurably added FunctionCall / Variable / Load ops in exactly those
+// builds. The macros give each call site the same expression it had before this
+// file existed. A macro also re-evaluates its arguments, so bind a repeated
+// operand (a word read twice, a vec2 unpacked per group) to a local first.
+//
+// The two codebook lookups stay functions: they were functions at both original
+// sites, are called once per value (not once per group), and are a constant
+// table load either way.
+//
+// ---- what this file may and may not contain -------------------------------
+// Everything here is pure integer / float arithmetic on uint words plus two
+// 16-entry constants. No entry issues a load, a store, a barrier, a subgroup op
+// or a cooperative-matrix op, so all of them are legal inside a
+// GL_NV_cooperative_matrix2 DecodeFunc / DecodeVectorFunc: SPV cm2 section
+// 2.16.1 forbids only the cooperative load/store/reduce/convert/transpose/
+// per-element ops there, not plain arithmetic (a plain OpLoad from a buffer or
+// from shared memory would be allowed too, but none of these perform one -- the
+// decode callback passes the block words in). Keep it that way: a helper that
+// loads memory here would make every decode-vector consumer illegal.
+//
+// Nothing here loops, so no includer needs GL_EXT_control_flow_attributes and a
+// hot decoder cannot be left un-unrolled by a compiler without an unroller.
+//
+// unpackUnorm4x8 needs no extension at #version 450 (core since 4.20).
+
+// ---- 4-bit codebooks -------------------------------------------------------
+// The NF4 codebook: the 16 quantiles of a unit-normal distribution, as
+// published for bitsandbytes' NF4 and normalized so the extreme codes are
+// exactly -1 and +1. A weight is codebook[q] * group_absmax, so this format's
+// scale table holds the group absmax itself (not absmax/7 like int4/int8).
+float nf4_code(int q) {
+    const float cb[16] = float[16](
+        -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
+        -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
+        0.07958029955625534, 0.16093020141124725, 0.24611230194568634,
+        0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
+        0.7229568362236023, 1.0);
+    return cb[q];
+}
+
+// One E2M1 nibble -- sign, 2 exponent bits, 1 mantissa bit -- so its eight
+// magnitudes are 0, .5, 1, 1.5, 2, 3, 4, 6, and the sign bit gives the other
+// eight (code 8 is -0.0). There is no Inf or NaN encoding: all 16 nibbles are
+// values, so the decode is a 16-entry table exactly like nf4_code.
+//
+// A table, not the fp32 field slide (exponent (m >> 1) - 1, mantissa m & 1,
+// a separate subnormal arm, then a sign select): that arithmetic is ~8 ALU ops
+// per nibble, and on the WIDE GEMV -- eight nibbles per 32-bit load -- it made
+// NVFP4 ALU-bound on Apple M5 Max: 2048x59264 0.271 ms (224 GB/s) against
+// 0.172 ms (353 GB/s) through the table, which is int4's rate. Metal keeps the
+// constant table in registers / the constant cache, the same as nf4_code's.
+float e2m1_val(uint c) {
+    const float cb[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                                   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+                                   -6.0);
+    return cb[c & 15u];
+}
+
+// One signed 4-bit code, sign-extended: [-8, 7]. bitfieldExtract with a signed
+// result is ONE SPIR-V instruction (OpBitFieldSExtract) and is what this was
+// before the extraction; the `(nib ^ 8) - 8` spelling is three (and, xor, sub)
+// and this decodes per nibble in the WIDE GEMV's inner loop, so keep the one
+// instruction. The caller passes the nibble already in bit 0.
+#define KQ_NIB_SIGNED(nib) bitfieldExtract(int(nib), 0, 4)
+
+// ---- kq: single codes (a code within one dword) ----------------------------
+// kq4: position r (0..7) of a dword. r is the position in the dword's 8-k
+// span, not the global k: k = 8j + r.
+#define KQ_NIB_OF(x, r) (((x) >> (8u * ((r) & 3u) + 4u * ((r) >> 2))) & 15u)
+// kq2: bit pair of position r (0..15) of a dword: k = 16j + r.
+#define KQ_PAIR_OF(x, r) (((x) >> (8u * ((r) & 3u) + 2u * ((r) >> 2))) & 3u)
+// kq3: the high bit of k (0..31) within the block's third dword: byte k % 4,
+// bit k / 4.
+#define KQ_BIT_OF(x, k) (((x) >> (8u * ((k) & 3u) + ((k) >> 2))) & 1u)
+
+// ---- kq: four consecutive k as q / 255 -------------------------------------
+// kq4: one nibble plane of a dword (upper = 0: k 8j .. +3, 1: k 8j + 4 .. +7).
+// The low plane is its own macro with no shift: a `>> 0` is not folded by every
+// compiler, and this decode is in the inner loop.
+#define KQ_NIB_PLANE_LO(x) ((x) & 0x0F0F0F0Fu)
+#define KQ_NIB_PLANE_HI(x) (((x) >> 4u) & 0x0F0F0F0Fu)
+#define KQ_UNORM_NIB_LO(x) unpackUnorm4x8(KQ_NIB_PLANE_LO(x))
+#define KQ_UNORM_NIB_HI(x) unpackUnorm4x8(KQ_NIB_PLANE_HI(x))
+
+// kq2: bit pair p of a dword, k = 16j + 4p .. + 3.
+#define KQ_PAIR_PLANE(x, p) (((x) >> (2u * (p))) & 0x03030303u)
+#define KQ_UNORM_PAIR(x, p) unpackUnorm4x8(KQ_PAIR_PLANE(x, p))
+
+// kq3: a bit pair plus one high bit. lo_p is the pair's index in the dword, g
+// the high bit's index in the block's third dword. They are separate arguments
+// because a kq3 block stores its low planes word-major but its high bits
+// k-major, so the two indices coincide only when the caller enumerates k from a
+// word boundary.
+#define KQ_HIGH_PLANE(h, g) ((((h) >> (g)) & 0x01010101u) << 2)
+#define KQ_PAIR3_PLANE(x, lo_p, h, g) \
+    (KQ_PAIR_PLANE(x, lo_p) | KQ_HIGH_PLANE(h, g))
+#define KQ_UNORM_PAIR3(x, lo_p, h, g) unpackUnorm4x8(KQ_PAIR3_PLANE(x, lo_p, h, g))
+
+// ---- kq: the whole 32-k block (the naive reference decode) -----------------
+// Each expands to the eight q / 255 groups of one block into a caller-declared
+// `vec4 q[8]`, q[t] = k = 4t .. 4t + 3. Only the words the width uses are
+// named, so the caller passes what it has. This is the readable form of "what a
+// block means", for tests, new kernels and reviewers.
+//
+// The shipped hot loops do NOT call these. They keep their original per-word
+// accumulation (matmul_lowbit.comp's dot_codes and its MoE twin), for two
+// reasons: KQ_DOT8's linear sum is a different fp32 association order from the
+// pairwise `d += dot(lo) + dot(hi)` the kernels have always used, and
+// materialising q[8] before the dot keeps all eight decoded vectors live at
+// once (measured as extra instructions and register pressure in the -O builds).
+// So a hot loop spells the decode with KQ_UNORM_* per word and sums pairwise;
+// anything that is not hot should prefer these.
+#define KQ4_BLOCK_UNORM(q, x0, x1, x2, x3)                 \
+    do {                                                   \
+        (q)[0] = KQ_UNORM_NIB_LO(x0);                      \
+        (q)[1] = KQ_UNORM_NIB_HI(x0);                      \
+        (q)[2] = KQ_UNORM_NIB_LO(x1);                      \
+        (q)[3] = KQ_UNORM_NIB_HI(x1);                      \
+        (q)[4] = KQ_UNORM_NIB_LO(x2);                      \
+        (q)[5] = KQ_UNORM_NIB_HI(x2);                      \
+        (q)[6] = KQ_UNORM_NIB_LO(x3);                      \
+        (q)[7] = KQ_UNORM_NIB_HI(x3);                      \
+    } while (false)
+#define KQ2_BLOCK_UNORM(q, x0, x1)        \
+    do {                                  \
+        (q)[0] = KQ_UNORM_PAIR(x0, 0u);   \
+        (q)[1] = KQ_UNORM_PAIR(x0, 1u);   \
+        (q)[2] = KQ_UNORM_PAIR(x0, 2u);   \
+        (q)[3] = KQ_UNORM_PAIR(x0, 3u);   \
+        (q)[4] = KQ_UNORM_PAIR(x1, 0u);   \
+        (q)[5] = KQ_UNORM_PAIR(x1, 1u);   \
+        (q)[6] = KQ_UNORM_PAIR(x1, 2u);   \
+        (q)[7] = KQ_UNORM_PAIR(x1, 3u);   \
+    } while (false)
+#define KQ3_BLOCK_UNORM(q, x0, x1, h)              \
+    do {                                           \
+        (q)[0] = KQ_UNORM_PAIR3(x0, 0u, h, 0u);    \
+        (q)[1] = KQ_UNORM_PAIR3(x0, 1u, h, 1u);    \
+        (q)[2] = KQ_UNORM_PAIR3(x0, 2u, h, 2u);    \
+        (q)[3] = KQ_UNORM_PAIR3(x0, 3u, h, 3u);    \
+        (q)[4] = KQ_UNORM_PAIR3(x1, 0u, h, 4u);    \
+        (q)[5] = KQ_UNORM_PAIR3(x1, 1u, h, 5u);    \
+        (q)[6] = KQ_UNORM_PAIR3(x1, 2u, h, 6u);    \
+        (q)[7] = KQ_UNORM_PAIR3(x1, 3u, h, 7u);    \
+    } while (false)
+
+// sum over the block's 32 k of av[k] * q[k] / 255, q already decoded.
+#define KQ_DOT8(q, av)                                                       \
+    (dot((av)[0], (q)[0]) + dot((av)[1], (q)[1]) + dot((av)[2], (q)[2]) +    \
+     dot((av)[3], (q)[3]) + dot((av)[4], (q)[4]) + dot((av)[5], (q)[5]) +    \
+     dot((av)[6], (q)[6]) + dot((av)[7], (q)[7]))
+
+// ---- scale apply -----------------------------------------------------------
+// w = s * (q - z) for one code. sz = the payload's (scale, zero) pair. This one
+// stays a function: it is a single expression, so inlining or not costs the
+// same, and the call sites read better.
+float kq_apply(float q, vec2 sz) { return sz.x * (q - sz.y); }
+
+// The two constants for the batched form. Codes that arrived through
+// unpackUnorm4x8 are q / 255, so dequantizing them is one FMA:
+//   w = q_unorm * mul + add.
+#define KQ_UNORM_MA(sz) vec2((sz).x * 255.0, -(sz).x * (sz).y)
+#define KQ_UNORM_APPLY(q, ma) ((q) * (ma).x + (ma).y)
+
+#endif

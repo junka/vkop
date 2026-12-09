@@ -131,6 +131,7 @@ layout(push_constant) uniform PC {
 #endif
 
 #include "../common/bf16.comp"
+#include "../common/lowbit_decode.comp"
 
 // One flat array: KSPLIT slices of [As | Bs]; the end-of-K meeting of the
 // slices reuses slice 1's region.
@@ -185,25 +186,27 @@ void stage(uint kb, uint sl, uint lt, int row0, uint col0, uint nb, uint ngr, ui
             const uint wb = (n * nb + kb) * uint(BITS);
 #if BITS == 4
             const uint x = w[wb + q];
-            lo = unpackUnorm4x8(x & 0x0F0F0F0Fu);
-            hi = unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu);
+            lo = KQ_UNORM_NIB_LO(x);
+            hi = KQ_UNORM_NIB_HI(x);
 #else
+            // This thread's 8 k are k 8q .. 8q + 7, i.e. groups g = 2q, 2q + 1
+            // (a kq2/kq3 dword spans 16 k, so q >> 1 picks it).
             const uint x = w[wb + (q >> 1)];
-            const uint p0 = (q & 1u) * 2u;   // bit pair of k 8q..8q+3
-            uint cl = (x >> (2u * p0)) & 0x03030303u;
-            uint ch = (x >> (2u * p0 + 2u)) & 0x03030303u;
+            const uint p0 = 2u * (q & 1u);
+            const uint g = 2u * q;
 #if BITS == 3
             const uint h = w[wb + 2u];
-            cl |= ((h >> (2u * q)) & 0x01010101u) << 2;
-            ch |= ((h >> (2u * q + 1u)) & 0x01010101u) << 2;
+            lo = KQ_UNORM_PAIR3(x, p0, h, g);
+            hi = KQ_UNORM_PAIR3(x, p0 + 1u, h, g + 1u);
+#else
+            lo = KQ_UNORM_PAIR(x, p0);
+            hi = KQ_UNORM_PAIR(x, p0 + 1u);
 #endif
-            lo = unpackUnorm4x8(cl);
-            hi = unpackUnorm4x8(ch);
 #endif
             const vec2 sz = unpackHalf2x16(sm[n * ngr + kb / gpb]);
-            const float s255 = sz.x * 255.0, off = -sz.x * sz.y;
-            lo = lo * s255 + off;
-            hi = hi * s255 + off;
+            const vec2 ma = KQ_UNORM_MA(sz);
+            lo = KQ_UNORM_APPLY(lo, ma);
+            hi = KQ_UNORM_APPLY(hi, ma);
         }
         [[unroll]] for (int e = 0; e < 4; ++e) {
             sh[bbase + (q * 8u + uint(e)) * uint(BS) + pos] = lo[e];

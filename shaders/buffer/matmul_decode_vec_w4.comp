@@ -87,6 +87,8 @@
 #extension GL_NV_cooperative_matrix_decode_vector : require
 #extension GL_EXT_buffer_reference : enable
 
+#include "../common/lowbit_decode.comp"
+
 layout(local_size_x = 256) in;
 
 #ifndef WG_M
@@ -191,10 +193,10 @@ shared vec2 shW_scale[(CK / 32) * WG_N];
 
 DEC_T decode_w(const in BlkRef bl, const in uint block_coords[2],
                const in uint coord_in_block[2]) {
-    const uint p = coord_in_block[1];
-    const uint word = p >> 3;
-    const uint sh = 8u * (p & 3u) + 4u * ((p & 4u) >> 2);
-    const uint q = (bl.blk[word] >> sh) & 15u;
+    // coord_in_block[1] is k within the payload's 32-k block, so the kq4 code
+    // is the shared nibble decoder's (shaders/common/lowbit_decode.comp).
+    const uint q = KQ_NIB_OF(bl.blk[coord_in_block[1] >> 3],
+                             coord_in_block[1] & 7u);
 #if SH_SCALE
     // Staged per-slice scales: index by the tile-local (column, block), so the
     // callback never touches the global scale table (see the header).
@@ -204,7 +206,7 @@ DEC_T decode_w(const in BlkRef bl, const in uint block_coords[2],
 #else
     const vec2 sz = scale_zero(block_coords[1], block_coords[0]);
 #endif
-    return TO_DEC((float(q) - sz.y) * sz.x);
+    return TO_DEC(kq_apply(float(q), sz));
 }
 
 #if VEC_DECODE
@@ -212,15 +214,18 @@ DEC_T decode_w(const in BlkRef bl, const in uint block_coords[2],
 // k%8 in 0..3 is the low nibble of bytes 0..3, 4..7 the high nibble.
 DEC_V4 decode_w_v(const in BlkRef bl, const in uint block_coords[2],
                   const in uint coord_in_block[2]) {
+    // Keep the INTEGER codes here, not the unorm values: the scalar callback
+    // dequantizes (q - z) * s with exact q, and reconstructing q as
+    // unorm * 255 is not exact for every code (15/255*255 != 15 in fp32), so
+    // both callbacks must agree on the integer path.
     const uint p = coord_in_block[1];
-    const uint word = p >> 3;
-    const uint sh = ((p & 4u) != 0u) ? 4u : 0u;
-    const uint q4 = (bl.blk[word] >> sh) & 0x0F0F0F0Fu;
+    const uint plane = (p & 4u) != 0u ? KQ_NIB_PLANE_HI(bl.blk[p >> 3])
+                                      : KQ_NIB_PLANE_LO(bl.blk[p >> 3]);
     const vec2 sz = scale_zero(block_coords[1], block_coords[0]);
-    return DEC_V4(TO_DEC((float(q4 & 0xFFu) - sz.y) * sz.x),
-                  TO_DEC((float((q4 >> 8) & 0xFFu) - sz.y) * sz.x),
-                  TO_DEC((float((q4 >> 16) & 0xFFu) - sz.y) * sz.x),
-                  TO_DEC((float(q4 >> 24) - sz.y) * sz.x));
+    return DEC_V4(TO_DEC((float(plane & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float((plane >> 8) & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float((plane >> 16) & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float(plane >> 24) - sz.y) * sz.x));
 }
 #endif
 

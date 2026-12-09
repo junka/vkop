@@ -88,6 +88,7 @@ layout(push_constant) uniform PC {
 
 #include "../common/bf16.comp"
 #include "../common/subgroup_reduce.comp"
+#include "../common/lowbit_decode.comp"
 
 shared float red[256 * R * RM];
 shared float res[KS][RM][WGC];
@@ -112,16 +113,19 @@ void load_act(int row, uint kb, out vec4 av[8]) {
     }
 }
 
-// dot(32 activations, 32 codes of block kb of column n decoded as unorm,
-// i.e. code / 255).
+// sum over the block's 32 k of av[k] * q[k] / 255 (unorm decode: one
+// unpackUnorm4x8 covers four consecutive k). The word -> 4-unorm step is
+// shaders/common/lowbit_decode.comp's; the accumulation keeps this kernel's
+// original shape (BITS 4 adds two dots per word, BITS 2/3 one per group) so the
+// fp32 association order -- and the generated code -- do not move.
 float dot_codes(uint n, uint kb, uint nb, vec4 av[8]) {
     const uint wb = (n * nb + kb) * BITS;
 #if BITS == 4
     float d = 0.0;
     [[unroll]] for (int j = 0; j < 4; ++j) {
         const uint x = w[wb + j];
-        d += dot(av[2 * j], unpackUnorm4x8(x & 0x0F0F0F0Fu)) +
-             dot(av[2 * j + 1], unpackUnorm4x8((x >> 4) & 0x0F0F0F0Fu));
+        d += dot(av[2 * j], KQ_UNORM_NIB_LO(x)) +
+             dot(av[2 * j + 1], KQ_UNORM_NIB_HI(x));
     }
     return d;
 #elif BITS == 2
@@ -129,17 +133,14 @@ float dot_codes(uint n, uint kb, uint nb, vec4 av[8]) {
     [[unroll]] for (int j = 0; j < 2; ++j) {
         const uint x = w[wb + j];
         [[unroll]] for (int p = 0; p < 4; ++p)
-            d += dot(av[4 * j + p], unpackUnorm4x8((x >> (2 * p)) & 0x03030303u));
+            d += dot(av[4 * j + p], KQ_UNORM_PAIR(x, uint(p)));
     }
     return d;
 #else
     const uint x0 = w[wb], x1 = w[wb + 1], h = w[wb + 2];
     float d = 0.0;
-    [[unroll]] for (int t = 0; t < 8; ++t) {
-        const uint lo = ((t < 4 ? x0 : x1) >> (2 * (t & 3))) & 0x03030303u;
-        const uint hi = ((h >> t) & 0x01010101u) << 2;
-        d += dot(av[t], unpackUnorm4x8(lo | hi));
-    }
+    [[unroll]] for (int t = 0; t < 8; ++t)
+        d += dot(av[t], KQ_UNORM_PAIR3(t < 4 ? x0 : x1, uint(t & 3), h, uint(t)));
     return d;
 #endif
 }
@@ -188,7 +189,9 @@ void main() {
                     const float d = dot_codes(n, kb, nb, av);
                     const vec2 s = unpackHalf2x16(sm[n * ngr + g]);
                     // w = s * (q - z): s * (sum a q - z * sum a); d is
-                    // sum a (q / 255) from the unorm decode.
+                    // sum a (q / 255) from the unorm decode. Kept in this
+                    // association order (not KQ_UNORM_MA's FMA) so the fp32
+                    // rounding is bit-for-bit what it was.
                     acc[0][j] += s.x * (d * 255.0 - asum * s.y);
                 }
 #else

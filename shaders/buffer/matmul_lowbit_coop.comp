@@ -144,6 +144,7 @@ layout(push_constant) uniform PC {
 #endif
 
 #include "../common/bf16.comp"
+#include "../common/lowbit_decode.comp"
 
 #if ((BM * BK / 8) % NT) != 0 || ((BN * BK / 16) % NT) != 0
 #error "matmul_lowbit_coop: staging does not divide over the workgroup"
@@ -228,25 +229,33 @@ uvec4 bf16x8_scaled(uvec4 x, float s) {
 // half's low-plane word, .y the block's high-bit word. hf: which half.
 void decode16(uvec2 raw, uint sw, uint hf, out uvec4 h0, out uvec4 h1) {
     const vec2 s = unpackHalf2x16(sw);
-    const float mul = s.x * 255.0;   // unorm decode gives q / 255
-    const float add = -s.x * s.y;    // - s * z
+    const vec2 ma = KQ_UNORM_MA(s);
     vec4 q[4];
 #if BITS == 4
-    q[0] = unpackUnorm4x8(raw.x & 0x0F0F0F0Fu);
-    q[1] = unpackUnorm4x8((raw.x >> 4) & 0x0F0F0F0Fu);
-    q[2] = unpackUnorm4x8(raw.y & 0x0F0F0F0Fu);
-    q[3] = unpackUnorm4x8((raw.y >> 4) & 0x0F0F0F0Fu);
+    q[0] = KQ_UNORM_NIB_LO(raw.x);
+    q[1] = KQ_UNORM_NIB_HI(raw.x);
+    q[2] = KQ_UNORM_NIB_LO(raw.y);
+    q[3] = KQ_UNORM_NIB_HI(raw.y);
 #elif BITS == 2
-    [[unroll]] for (int p = 0; p < 4; ++p)
-        q[p] = unpackUnorm4x8((raw.x >> (2 * p)) & 0x03030303u);
+    // Bind the word once: the pair macro reads it per group, and glslc at this
+    // build's (non -O) setting does not CSE the repeated parameter load.
+    const uint x = raw.x;
+    q[0] = KQ_UNORM_PAIR(x, 0u);
+    q[1] = KQ_UNORM_PAIR(x, 1u);
+    q[2] = KQ_UNORM_PAIR(x, 2u);
+    q[3] = KQ_UNORM_PAIR(x, 3u);
 #else
-    const uint hs = raw.y >> (4u * hf);
-    [[unroll]] for (int p = 0; p < 4; ++p)
-        q[p] = unpackUnorm4x8(((raw.x >> (2 * p)) & 0x03030303u) |
-                              (((hs >> p) & 0x01010101u) << 2));
+    // Groups g of the block are k / 4, and the high-bit dword is k-major, so
+    // k 16hf .. +15 takes bits 16hf on.
+    const uint x = raw.x, h = raw.y;
+    const uint g0 = 4u * hf;
+    q[0] = KQ_UNORM_PAIR3(x, 0u, h, g0);
+    q[1] = KQ_UNORM_PAIR3(x, 1u, h, g0 + 1u);
+    q[2] = KQ_UNORM_PAIR3(x, 2u, h, g0 + 2u);
+    q[3] = KQ_UNORM_PAIR3(x, 3u, h, g0 + 3u);
 #endif
     vec4 v[4];
-    [[unroll]] for (int p = 0; p < 4; ++p) v[p] = q[p] * mul + add;
+    [[unroll]] for (int p = 0; p < 4; ++p) v[p] = KQ_UNORM_APPLY(q[p], ma);
     h0 = uvec4(packHalf2x16(v[0].xy), packHalf2x16(v[0].zw),
                packHalf2x16(v[1].xy), packHalf2x16(v[1].zw));
     h1 = uvec4(packHalf2x16(v[2].xy), packHalf2x16(v[2].zw),

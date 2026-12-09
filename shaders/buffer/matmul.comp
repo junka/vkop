@@ -640,6 +640,7 @@ float load_b(int idx) {
 // surrounding index math differs. Keep it shared -- a second copy is how the
 // two drift into decoding slightly different grids.
 #include "../common/fp8_decode.comp"
+#include "../common/lowbit_decode.comp"
 
 float f8_val(uint b) { return f8_byte(b, uPC.e5m2 != 0); }
 
@@ -679,26 +680,15 @@ vec4 unpack_w8(uint word) {
 // ---- 4-bit weight-only payloads ---------------------------------------
 // Two values per byte, the even element in the low nibble, so one 32-bit word
 // holds the eight columns of one K row that a pair of threads splits.
-
-// The NF4 codebook: the 16 quantiles of a unit-normal distribution, as
-// published for bitsandbytes' NF4 and normalized so the extreme codes are
-// exactly -1 and +1. A weight is codebook[q] * group_absmax, so the fp32 scale
-// table holds the group absmax itself (not absmax/7 like int4/int8).
-float nf4_code(int q) {
-    const float cb[16] = float[16](
-        -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
-        -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
-        0.07958029955625534, 0.16093020141124725, 0.24611230194568634,
-        0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
-        0.7229568362236023, 1.0);
-    return cb[q];
-}
+//
+// The two 16-entry codebooks (nf4, float4e2m1) live in
+// shaders/common/lowbit_decode.comp, shared with buffer/quantize_linear.comp so
+// a Q/DQ pair and an nf4/NVFP4 MatMul agree on every nibble.
 
 // One signed 4-bit value: bitfieldExtract with a signed result sign-extends the
-// nibble, which is the two's-complement conversion without a compare.
-float w4_val(uint word, int e) {
-    return float(bitfieldExtract(int(word), e * 4, 4));
-}
+// nibble, which is the two's-complement conversion without a compare (the
+// shared KQ_NIB_SIGNED macro).
+float w4_val(uint word, int e) { return float(KQ_NIB_SIGNED(word >> uint(e * 4))); }
 
 // One UNSIGNED 4-bit value in [0, 15]. Same bits as w4_val, read without the
 // sign extension -- the grid is 16 levels below the group absmax rather than a
@@ -710,20 +700,8 @@ float w4u_val(uint word, int e) {
 // One E2M1 nibble -- sign, 2 exponent bits, 1 mantissa bit -- so its eight
 // magnitudes are 0, .5, 1, 1.5, 2, 3, 4, 6, and the sign bit gives the other
 // eight (code 8 is -0.0). There is no Inf or NaN encoding: all 16 nibbles are
-// values, so the decode is a 16-entry table exactly like nf4_code.
-//
-// A table, not the fp32 field slide (exponent (m >> 1) - 1, mantissa m & 1,
-// a separate subnormal arm, then a sign select): that arithmetic is ~8 ALU ops
-// per nibble, and on the WIDE GEMV -- eight nibbles per 32-bit load -- it made
-// NVFP4 ALU-bound on Apple M5 Max: 2048x59264 0.271 ms (224 GB/s) against
-// 0.172 ms (353 GB/s) through the table, which is int4's rate. Metal keeps the
-// constant table in registers / the constant cache, the same as nf4_code's.
-float e2m1_val(uint c) {
-    const float cb[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-                                   -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
-                                   -6.0);
-    return cb[c & 15u];
-}
+// values, so the decode is the 16-entry table in lowbit_decode.comp (see the
+// measurement note there for why it is a table and not the fp32 field slide).
 
 // Single-nibble decoders for the non-int4 payloads, in w4_val's (word, e)
 // shape so the WIDE group walk and W4_QUAD can take any of them as a macro

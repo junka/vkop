@@ -20,6 +20,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 #include "../common/bf16.comp"
+#include "../common/lowbit_decode.comp"
 
 // coopMatLoad consumes packed words as pairs of BF16 values.
 //
@@ -43,10 +44,12 @@ shared float c_tile[4][16 * 16];
 // spends its compare/branch and its +0x7FFF tie-to-even add on. Same bits
 // out, for every one of the 16 inputs (tests/Bf16ActivationTest pins the
 // kernel against an fp32 reference).
+//
+// The nibble -> signed int step is lowbit_decode.comp's KQ_NIB_SIGNED; the
+// bf16 packing stays here because this kernel's B tile is bf16 (not an fp32
+// weight), a different payload contract from the other kq consumers.
 uint code_bf16(uint v) {
-    int q = int(v & 15u);
-    q = (q >= 8) ? q - 16 : q;
-    return floatBitsToUint(float(q)) >> 16;
+    return floatBitsToUint(float(KQ_NIB_SIGNED(v))) >> 16;
 }
 
 void main() {

@@ -5,6 +5,8 @@
 #extension GL_EXT_buffer_reference2 : require
 #endif
 
+#include "../common/lowbit_decode.comp"
+
 // QuantizeLinear / DequantizeLinear SSBO op.
 //
 // Two use sites share this shader:
@@ -169,20 +171,9 @@ uint int_encode(float x, bool is_uint) {
 }
 
 // ---- 4-bit formats (fmt 4 = int4, 5 = nf4, 6 = uint4) -------------------------------
-// The NF4 codebook: the 16 quantiles of a unit-normal distribution, normalized
-// so the extreme codes are exactly -1 and +1. A value is codebook[q] * scale,
-// so the per-tensor scale holds the group absmax itself -- NOT absmax/7 as the
-// symmetric int4 grid does. Byte-identical to matmul.comp's nf4_code, which is
-// what makes a Q(4-bit)/DQ round-trip a pure quantization with no format drift.
-float nf4_code(int q) {
-    const float cb[16] = float[16](
-        -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
-        -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
-        0.07958029955625534, 0.16093020141124725, 0.24611230194568634,
-        0.33791524171829224, 0.44070982933044434, 0.5626170039176941,
-        0.7229568362236023, 1.0);
-    return cb[q];
-}
+// The NF4 codebook and the float4e2m1 table are shaders/common/lowbit_decode.comp's
+// (nf4_code / e2m1_val), shared with buffer/matmul.comp so a Q(4-bit)/DQ
+// round-trip and an nf4/NVFP4 MatMul agree byte for byte.
 
 // The nearest NF4 code for x (already divided by the scale). Unlike the int4
 // grid this is not roundEven: the codebook is hand-tuned, so the closest of its
@@ -201,13 +192,10 @@ uint nf4_encode(float x) {
 // ---- float4e2m1 (fmt 7) ---------------------------------------------------
 // E2M1: sign in bit 3, then 2 exponent bits and 1 mantissa bit (bias 1). The
 // eight magnitudes are 0, 0.5 (the lone subnormal), 1, 1.5, 2, 3, 4, 6; there
-// is no Inf or NaN code. Same table as matmul.comp's e2m1_val, so a Q/DQ pair
-// and an NVFP4 MatMul agree on every nibble.
-float e2m1_code(uint q) {
-    const float mag[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
-    float v = mag[q & 7u];
-    return (q & 8u) != 0u ? -v : v;
-}
+// is no Inf or NaN code. Same table as buffer/matmul.comp (e2m1_val in
+// shaders/common/lowbit_decode.comp), so a Q/DQ pair and an NVFP4 MatMul agree
+// on every nibble. Code 8 is -0.0 through both spellings.
+float e2m1_code(uint q) { return e2m1_val(q); }
 
 // x (already divided by the scale) -> nearest E2M1 code, ties to the even code
 // (the one whose mantissa bit is 0) -- IEEE round-half-even on this grid, which
@@ -240,9 +228,9 @@ float nibble_decode(uint q) {
     // uint4: the nibble is already the unsigned value in [0, 15] -- no sign
     // extension, so the grid runs from 0 to 15 * scale with a zero point of 0.
     if (uPC.fmt == 6) return float(q & 15u);
-    // int4: bitfieldExtract with a signed result sign-extends the nibble into
-    // [-8, 7] -- the two's-complement conversion without a compare.
-    return float(bitfieldExtract(int(q) & 15, 0, 4));
+    // int4: the nibble sign-extends into [-8, 7] -- the two's-complement
+    // conversion without a compare (lowbit_decode.comp's KQ_NIB_SIGNED).
+    return float(KQ_NIB_SIGNED(q));
 }
 
 // One float -> 4-bit code. The value is NOT pre-scaled: int4 divides by the
