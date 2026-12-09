@@ -72,6 +72,13 @@ struct PagedArenaPlan {
 
 class Runtime {
   public:
+    // A timeline-semaphore wait attached to a level's commands (see
+    // add_pending_level_wait at the bottom of this class).
+    struct LevelWait {
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        uint64_t value = 0;
+    };
+
     // Longest live PREFIX of `levels`, given which nodes must run.
     //
     // Split out of Runtime so the policy is testable without a GPU or a
@@ -136,6 +143,14 @@ class Runtime {
     // Optional per-level seam (set_level_hook). Empty for every driver that
     // does not page, in which case the level loop pays one branch.
     std::function<void(size_t)> level_hook_;
+    // Waits a level hook asked the CURRENT level's commands to observe (see
+    // add_pending_level_wait), and whether this mode can honour them at all.
+    // seam_wait_applied_ dedupes the graph path, where the wait may attach
+    // either to the segment that is already open or to the one graph_open
+    // creates afterwards.
+    std::vector<LevelWait> pending_level_waits_;
+    bool seam_async_ok_ = false;
+    bool seam_wait_applied_ = false;
 
     // Initializers routed to a shared arena (set_paged_initializers). An empty
     // plan keeps LoadModel's historical "upload everything" behaviour.
@@ -765,6 +780,26 @@ class Runtime {
     // Whether a level hook is installed (so a driver can skip the per-level
     // branch entirely by choosing a different path).
     bool has_level_hook() const { return static_cast<bool>(level_hook_); }
+
+    // ---- weight-paging pipeline seam ----
+    // A level hook may page a band in ASYNCHRONOUSLY: the copy returns a
+    // timeline signal before it has executed, the hook hands that signal back
+    // through add_pending_level_wait(), and every command recorded for the
+    // current level then waits on it before running. This removes the host
+    // stall of the synchronous submit+wait from the level seam and, for a band
+    // whose bytes are not read by an earlier in-flight level, lets the copy
+    // overlap the previous level's dispatches.
+    //
+    // False in the secondary-command (VKOP_SEC_CMD) and segment-replay modes:
+    // a secondary's wait list is dropped by vkCmdExecuteCommands, and a
+    // replayed segment is re-submitted after clearWaits(). A pager must page in
+    // synchronously when this is false.
+    bool async_level_wait_supported() const { return seam_async_ok_; }
+    void add_pending_level_wait(VkSemaphore semaphore, uint64_t value) {
+        if (semaphore != VK_NULL_HANDLE) {
+            pending_level_waits_.push_back(LevelWait{semaphore, value});
+        }
+    }
     // Number of concurrent levels this graph executes. A pager derives its
     // bands from the same level numbers (WeightPager::add_bands_from_graph).
     size_t level_count() const { return level_node_indices_.size(); }

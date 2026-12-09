@@ -365,6 +365,20 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice physicalDevice)
 
 VulkanDevice::~VulkanDevice() {
     computeQueues_.clear();
+    graphicsQueues_.clear();
+    transferQueues_.clear();
+    // Destroy the transfer one-shot objects while the device is still alive.
+    // Nothing is in flight here: the user's destructor order guarantees every
+    // command buffer that used this device is gone.
+    if (transfer_timeline_ != VK_NULL_HANDLE) {
+        vkDestroySemaphore(logicalDevice_, transfer_timeline_, nullptr);
+        transfer_timeline_ = VK_NULL_HANDLE;
+    }
+    if (transfer_cmd_pool_ != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(logicalDevice_, transfer_cmd_pool_, nullptr);
+        transfer_cmd_pool_ = VK_NULL_HANDLE;
+        transfer_cmd_ = VK_NULL_HANDLE;
+    }
     // Destroy the shared descriptor buffer while the device is still alive.
     // Pipelines normally hold the last reference; they are gone by now, so
     // this reset is what actually releases the VkBuffer.
@@ -910,21 +924,80 @@ uint32_t VulkanDevice::findComputeQueueFamily() {
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &count,
                                              families.data());
 
-    const VkQueueFlags compute = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
-    const VkQueueFlags graphics = compute | VK_QUEUE_GRAPHICS_BIT;
+    computeQueueIdxs_.clear();
+    graphicsQueueIdxs_.clear();
+    transferQueueIdxs_.clear();
 
-    for (uint32_t i = 0; i < count; i++) {
-        const VkQueueFlags flags = families[i].queueFlags;
-        const QueueFamily f{i, families[i].queueCount, flags};
-        if (kInflight > 1 && (flags & graphics) == graphics) {
-            computeQueueIdxs_.emplace_back(f);
-            graphicsQueueIdxs_.emplace_back(f);
-            LOG_INFO("Found graphics+compute queue family %d with %d queues", i,
-                     families[i].queueCount);
-        } else if ((flags & compute) == compute) {
-            computeQueueIdxs_.emplace_back(f);
-            LOG_INFO("Found compute queue family %d with %d queues", i,
-                     families[i].queueCount);
+    // One compute family feeds every compute lane. Prefer a GRAPHICS|COMPUTE
+    // family (so command pools, present and compute share one family), and
+    // among those the one with the most queues. Falling back to a compute-only
+    // family covers headless parts (the Alibaba PPU) that expose no graphics
+    // queue at all.
+    //
+    // This used to register EVERY compute-capable family, which made the
+    // runtime spread its two lanes across two families while command buffers
+    // were allocated from a pool of whichever family `id % poolCount` picked.
+    // Submitting a pool-0 (family A) command buffer to a family-B queue is
+    // invalid; one family keeps pools, queues and buffers consistent, and
+    // still gives two concurrent lanes whenever that family has >= 2 queues.
+    int best = -1;
+    int best_compute_only = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) ||
+            families[i].queueCount == 0) {
+            continue;
+        }
+        const bool is_graphics =
+            (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+        auto better = [&](int cur) {
+            if (cur < 0) {
+                return true;
+            }
+            const auto &c = families[static_cast<size_t>(cur)];
+            if (families[i].queueCount != c.queueCount) {
+                return families[i].queueCount > c.queueCount;
+            }
+            return i < static_cast<uint32_t>(cur);
+        };
+        if (is_graphics) {
+            if (better(best)) {
+                best = static_cast<int>(i);
+            }
+        } else if (better(best_compute_only)) {
+            best_compute_only = static_cast<int>(i);
+        }
+    }
+    const int chosen = best >= 0 ? best : best_compute_only;
+    if (chosen < 0) {
+        return 0;
+    }
+    const uint32_t ci = static_cast<uint32_t>(chosen);
+    computeQueueIdxs_.emplace_back(ci, families[ci].queueCount,
+                                   families[ci].queueFlags);
+    if (families[ci].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+        graphicsQueueIdxs_.emplace_back(ci, families[ci].queueCount,
+                                        families[ci].queueFlags);
+    }
+    LOG_INFO("compute queue family %u (%u queues, flags 0x%x)", ci,
+             families[ci].queueCount, static_cast<unsigned>(families[ci].queueFlags));
+
+    // Dedicated transfer family: TRANSFER only, no COMPUTE/GRAPHICS. Optional;
+    // without one every copy stays on the compute queue, which is the path
+    // every device supports. VKOP_NO_TRANSFER_QUEUE forces that fallback for
+    // A/B on a driver whose transfer engine misbehaves.
+    static const bool no_transfer =
+        std::getenv("VKOP_NO_TRANSFER_QUEUE") != nullptr;
+    if (!no_transfer) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const VkQueueFlags f = families[i].queueFlags;
+            if ((f & VK_QUEUE_TRANSFER_BIT) &&
+                !(f & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) &&
+                families[i].queueCount > 0) {
+                transferQueueIdxs_.emplace_back(i, families[i].queueCount, f);
+                LOG_INFO("dedicated transfer queue family %u (%u queues)", i,
+                         families[i].queueCount);
+                break;
+            }
         }
     }
     return static_cast<uint32_t>(computeQueueIdxs_.size());
@@ -1913,18 +1986,56 @@ bool VulkanDevice::createLogicalDevice(
     }
 
     auto get_queues = [this](const std::vector<QueueFamily> &families,
-                             std::vector<std::shared_ptr<VulkanQueue>> &out) {
+                             std::vector<std::shared_ptr<VulkanQueue>> &out,
+                             uint32_t per_family) {
         for (const auto &[qidx, count, flags] : families) {
             (void)flags;
-            for (uint32_t i = 0; i < queuesPerFamily(count); i++) {
+            const uint32_t n =
+                per_family == 0 ? queuesPerFamily(count)
+                                : std::min(per_family, count);
+            for (uint32_t i = 0; i < n; i++) {
                 VkQueue queue;
                 vkGetDeviceQueue(logicalDevice_, qidx, i, &queue);
                 out.emplace_back(std::make_shared<VulkanQueue>(qidx, queue));
             }
         }
     };
-    get_queues(computeQueueIdxs_, computeQueues_);
-    get_queues(graphicsQueueIdxs_, graphicsQueues_);
+    get_queues(computeQueueIdxs_, computeQueues_, 0);
+    get_queues(graphicsQueueIdxs_, graphicsQueues_, 0);
+    // Exactly one transfer queue, matching setupQueueCreateInfo's request.
+    get_queues(transferQueueIdxs_, transferQueues_, 1);
+
+    // The transfer path needs timeline semaphores (core in Vulkan 1.2): the
+    // empty wait-submit that orders compute behind a transfer copy is built
+    // from one, and vkWaitSemaphores is the host wait. Without either, drop the
+    // transfer family entirely so every caller takes the compute-queue path.
+    bool transfer_ok = !transferQueues_.empty() && m_support_timeline_semaphore_;
+#ifdef VK_VERSION_1_2
+    transfer_ok = transfer_ok && (api_version >= VK_API_VERSION_1_2);
+#else
+    transfer_ok = false;
+#endif
+    if (!transfer_ok) {
+        if (!transferQueues_.empty()) {
+            LOG_WARN("dedicated transfer family present but timeline semaphores "
+                     "are unavailable; copies stay on the compute queue");
+        }
+        transferQueues_.clear();
+        transferQueueIdxs_.clear();
+    } else {
+        buffer_sharing_families_.push_back(std::get<0>(computeQueueIdxs_[0]));
+        buffer_sharing_families_.push_back(transfer_queue_family_index());
+        std::sort(buffer_sharing_families_.begin(),
+                  buffer_sharing_families_.end());
+        buffer_sharing_families_.erase(
+            std::unique(buffer_sharing_families_.begin(),
+                        buffer_sharing_families_.end()),
+            buffer_sharing_families_.end());
+        LOG_INFO("transfer queue family %u enabled; buffers shared across %zu "
+                 "families",
+                 transfer_queue_family_index(),
+                 buffer_sharing_families_.size());
+    }
 
     std::lock_guard<std::mutex> lock(device_registry_mutex());
     device_registry()[logicalDevice_] = this;
@@ -1993,16 +2104,29 @@ bool VulkanDevice::probeHostImageCopy() {
 
 std::vector<VkDeviceQueueCreateInfo> VulkanDevice::setupQueueCreateInfo(
     std::vector<std::vector<float>> &queue_priority) {
-    std::vector<VkDeviceQueueCreateInfo> infos(computeQueueIdxs_.size());
-    queue_priority.resize(computeQueueIdxs_.size());
-    for (size_t i = 0; i < computeQueueIdxs_.size(); i++) {
-        const auto &[qidx, count, flags] = computeQueueIdxs_[i];
+    // (family, queue count) pairs: the compute family gets up to kInflight
+    // queues (dual lanes on one family), the optional transfer family gets one.
+    // Everything requested here must be fetched in exactly this quantity by
+    // get_queues below -- asking for 1 and fetching 2 is invalid usage.
+    std::vector<std::pair<uint32_t, uint32_t>> want;
+    for (const auto &[qidx, count, flags] : computeQueueIdxs_) {
         (void)flags;
         LOG_INFO("queue count %d", count);
+        want.emplace_back(qidx, queuesPerFamily(count));
+    }
+    for (const auto &[qidx, count, flags] : transferQueueIdxs_) {
+        (void)count;
+        (void)flags;
+        want.emplace_back(qidx, 1u);
+    }
+
+    std::vector<VkDeviceQueueCreateInfo> infos(want.size());
+    queue_priority.resize(want.size());
+    for (size_t i = 0; i < want.size(); i++) {
         // Multiple queues per family for pipeline parallelism.
-        queue_priority[i].assign(queuesPerFamily(count), 1.0F);
+        queue_priority[i].assign(want[i].second, 1.0F);
         infos[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        infos[i].queueFamilyIndex = qidx;
+        infos[i].queueFamilyIndex = want[i].first;
         infos[i].queueCount = static_cast<uint32_t>(queue_priority[i].size());
         infos[i].pQueuePriorities = queue_priority[i].data();
     }
@@ -2262,5 +2386,271 @@ bool VulkanDevice::checkDeviceUnifiedMemoryAccess() {
 }
 
 void VulkanDevice::wait_all_done() { vkDeviceWaitIdle(logicalDevice_); }
+
+bool VulkanDevice::vulkan_transfer_submit(
+    const std::function<void(VkCommandBuffer)> &record) {
+    if (transferQueues_.empty()) {
+        return false;
+    }
+#ifdef VK_VERSION_1_2
+    std::lock_guard<std::mutex> lock(transfer_mutex_);
+
+    if (transfer_cmd_pool_ == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool_info.queueFamilyIndex = transfer_queue_family_index();
+        pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                          VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(logicalDevice_, &pool_info, nullptr,
+                                &transfer_cmd_pool_) != VK_SUCCESS) {
+            LOG_WARN("transfer command pool creation failed; copies fall back "
+                     "to the compute queue");
+            transfer_cmd_pool_ = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    if (transfer_cmd_ == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo alloc_info{};
+        alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        alloc_info.commandPool = transfer_cmd_pool_;
+        alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc_info.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(logicalDevice_, &alloc_info,
+                                     &transfer_cmd_) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    if (transfer_timeline_ == VK_NULL_HANDLE) {
+        VkSemaphoreTypeCreateInfo type_info{};
+        type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        type_info.initialValue = 0;
+        VkSemaphoreCreateInfo sem_info{};
+        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sem_info.pNext = &type_info;
+        if (vkCreateSemaphore(logicalDevice_, &sem_info, nullptr,
+                              &transfer_timeline_) != VK_SUCCESS) {
+            transfer_timeline_ = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+
+    if (vkResetCommandBuffer(transfer_cmd_, 0) != VK_SUCCESS) {
+        return false;
+    }
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(transfer_cmd_, &begin_info) != VK_SUCCESS) {
+        return false;
+    }
+    record(transfer_cmd_);
+    if (vkEndCommandBuffer(transfer_cmd_) != VK_SUCCESS) {
+        return false;
+    }
+
+    const uint64_t value = ++transfer_value_;
+    VkTimelineSemaphoreSubmitInfo timeline_info{};
+    timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    timeline_info.signalSemaphoreValueCount = 1;
+    timeline_info.pSignalSemaphoreValues = &value;
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.pNext = &timeline_info;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &transfer_cmd_;
+    submit_info.signalSemaphoreCount = 1;
+    submit_info.pSignalSemaphores = &transfer_timeline_;
+    auto transfer_queue = transferQueues_[0];
+    if (vkQueueSubmit(transfer_queue->getQueue(), 1, &submit_info,
+                      VK_NULL_HANDLE) != VK_SUCCESS) {
+        LOG_WARN("transfer submit failed; copies fall back to the compute "
+                 "queue");
+        return false;
+    }
+    transfer_queue->bumpSubmitCount();
+
+    VkSemaphoreWaitInfo wait_info{};
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &transfer_timeline_;
+    wait_info.pValues = &value;
+    if (vkWaitSemaphores(logicalDevice_, &wait_info, UINT64_MAX) !=
+        VK_SUCCESS) {
+        return false;
+    }
+
+    // Order every compute queue behind the copy. A submit carrying only a wait
+    // is a legal VkSubmitInfo (0 command buffers) and creates the cross-queue
+    // memory dependency; later dispatches on that queue are FIFO after it.
+    // Without this, host-waiting the copy does NOT make the bytes visible to
+    // the device's other queue.
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkTimelineSemaphoreSubmitInfo chain_timeline{};
+    chain_timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    chain_timeline.waitSemaphoreValueCount = 1;
+    chain_timeline.pWaitSemaphoreValues = &value;
+    VkSubmitInfo chain_info{};
+    chain_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    chain_info.pNext = &chain_timeline;
+    chain_info.waitSemaphoreCount = 1;
+    chain_info.pWaitSemaphores = &transfer_timeline_;
+    chain_info.pWaitDstStageMask = &wait_stage;
+    for (auto &cq : computeQueues_) {
+        if (vkQueueSubmit(cq->getQueue(), 1, &chain_info, VK_NULL_HANDLE) ==
+            VK_SUCCESS) {
+            cq->bumpSubmitCount();
+        }
+    }
+    return true;
+#else
+    (void)record;
+    return false;
+#endif
+}
+
+VulkanDevice::TransferSignal VulkanDevice::vulkan_transfer_submit_async(
+    const std::function<void(VkCommandBuffer)> &record,
+    const std::vector<std::pair<VkSemaphore, uint64_t>> &waits) {
+    if (transferQueues_.empty()) {
+        return {};
+    }
+#ifdef VK_VERSION_1_2
+    std::lock_guard<std::mutex> lock(transfer_mutex_);
+
+    if (transfer_cmd_pool_ == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool_info.queueFamilyIndex = transfer_queue_family_index();
+        pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                          VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateCommandPool(logicalDevice_, &pool_info, nullptr,
+                                &transfer_cmd_pool_) != VK_SUCCESS) {
+            transfer_cmd_pool_ = VK_NULL_HANDLE;
+            return {};
+        }
+    }
+    if (transfer_timeline_ == VK_NULL_HANDLE) {
+        VkSemaphoreTypeCreateInfo type_info{};
+        type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        type_info.initialValue = 0;
+        VkSemaphoreCreateInfo sem_info{};
+        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sem_info.pNext = &type_info;
+        if (vkCreateSemaphore(logicalDevice_, &sem_info, nullptr,
+                              &transfer_timeline_) != VK_SUCCESS) {
+            transfer_timeline_ = VK_NULL_HANDLE;
+            return {};
+        }
+    }
+
+    TransferSlot &slot = transfer_slots_[transfer_slot_];
+    transfer_slot_ = (transfer_slot_ + 1) % kTransferRing;
+    if (slot.cmd == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo alloc_info{};
+        alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        alloc_info.commandPool = transfer_cmd_pool_;
+        alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc_info.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(logicalDevice_, &alloc_info, &slot.cmd) !=
+            VK_SUCCESS) {
+            slot.cmd = VK_NULL_HANDLE;
+            return {};
+        }
+    } else if (slot.last_value != 0) {
+        // The ring wrapped: the previous copy that used this command buffer may
+        // still be executing. Wait for it before resetting the buffer.
+        VkSemaphoreWaitInfo wait_info{};
+        wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait_info.semaphoreCount = 1;
+        wait_info.pSemaphores = &transfer_timeline_;
+        wait_info.pValues = &slot.last_value;
+        if (vkWaitSemaphores(logicalDevice_, &wait_info, UINT64_MAX) !=
+            VK_SUCCESS) {
+            return {};
+        }
+    }
+
+    if (vkResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) {
+        return {};
+    }
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(slot.cmd, &begin_info) != VK_SUCCESS) {
+        return {};
+    }
+    record(slot.cmd);
+    if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
+        return {};
+    }
+
+    const uint64_t value = ++transfer_value_;
+    std::vector<VkSemaphore> wait_sems;
+    std::vector<VkPipelineStageFlags> wait_stages;
+    std::vector<uint64_t> wait_values;
+    wait_sems.reserve(waits.size());
+    wait_stages.reserve(waits.size());
+    wait_values.reserve(waits.size());
+    for (const auto &w : waits) {
+        if (w.first == VK_NULL_HANDLE) continue;
+        wait_sems.push_back(w.first);
+        wait_stages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                              VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wait_values.push_back(w.second);
+    }
+
+    VkTimelineSemaphoreSubmitInfo timeline_info{};
+    timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    timeline_info.waitSemaphoreValueCount =
+        static_cast<uint32_t>(wait_values.size());
+    timeline_info.pWaitSemaphoreValues = wait_values.data();
+    timeline_info.signalSemaphoreValueCount = 1;
+    timeline_info.pSignalSemaphoreValues = &value;
+
+    VkSubmitInfo submit_info{};
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.pNext = &timeline_info;
+    submit_info.waitSemaphoreCount = static_cast<uint32_t>(wait_sems.size());
+    submit_info.pWaitSemaphores = wait_sems.data();
+    submit_info.pWaitDstStageMask = wait_stages.data();
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &slot.cmd;
+    submit_info.signalSemaphoreCount = 1;
+    submit_info.pSignalSemaphores = &transfer_timeline_;
+
+    auto transfer_queue = transferQueues_[0];
+    if (vkQueueSubmit(transfer_queue->getQueue(), 1, &submit_info,
+                      VK_NULL_HANDLE) != VK_SUCCESS) {
+        LOG_WARN("async transfer submit failed; the caller falls back");
+        return {};
+    }
+    transfer_queue->bumpSubmitCount();
+    slot.last_value = value;
+    return TransferSignal{transfer_timeline_, value};
+#else
+    (void)record;
+    (void)waits;
+    return {};
+#endif
+}
+
+void VulkanDevice::wait_transfer_signal(const TransferSignal &signal) {
+#ifdef VK_VERSION_1_2
+    if (!signal) {
+        return;
+    }
+    VkSemaphoreWaitInfo wait_info{};
+    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wait_info.semaphoreCount = 1;
+    wait_info.pSemaphores = &signal.semaphore;
+    wait_info.pValues = &signal.value;
+    vkWaitSemaphores(logicalDevice_, &wait_info, UINT64_MAX);
+#else
+    (void)signal;
+#endif
+}
 
 } // namespace vkop

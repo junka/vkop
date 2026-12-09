@@ -501,6 +501,12 @@ class WeightPager {
                 "was constructed without one (declaration-only use)");
         }
 
+        // A previous asynchronous copy may still be reading the staging buffer.
+        // Wait for it before the host half overwrites that buffer. In steady
+        // state the copy has long finished during the earlier level, so this
+        // is normally a no-op.
+        drain_pending_async_();
+
         const auto t0 = std::chrono::steady_clock::now();
 
         // ---- host half: exact-range reads into one pinned staging buffer ----
@@ -538,7 +544,45 @@ class WeightPager {
         st.host_ms =
             std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // ---- device half: one command buffer, one submit, one wait ----
+        // ---- device half: one command buffer, one submit ----
+        // Asynchronous when the runtime can attach a wait to the level's own
+        // commands: the copy hands back its completion signal before running,
+        // the hook registers it, and this level's dispatches wait on it. That
+        // removes the submit+wait host stall from the seam and lets the copy
+        // overlap whatever the device is still executing. On a shared-slot
+        // arena the runtime drains before the hook, so the copy is still
+        // ordered after every earlier reader; on distinct slots it may overlap
+        // the previous level outright.
+        static const bool async_disabled =
+            std::getenv("VKOP_PAGED_ASYNC") != nullptr &&
+            std::getenv("VKOP_PAGED_ASYNC")[0] == '0';
+        const bool want_async =
+            !async_disabled && rt_ && rt_->async_level_wait_supported() &&
+            dev_->has_dedicated_transfer_queue();
+        if (want_async) {
+            auto sig = dev_->vulkan_transfer_submit_async(
+                [&](VkCommandBuffer cmd) {
+                    for (size_t i = 0; i < copies.size(); ++i) {
+                        auto &buf = dst[i].buf;
+                        const size_t n =
+                            static_cast<size_t>(copies[i].src->size);
+                        buf->readBarrier(cmd, n, 0);
+                        buf->copyStageBufferToBuffer(
+                            cmd, stage.getBuffer(), copies[i].dst_off, n, 0);
+                    }
+                },
+                {});
+            if (sig) {
+                // The staging buffer must stay intact until this copy lands;
+                // the next page-in drains it (see the top of this function).
+                pending_async_sem_ = sig.semaphore;
+                pending_async_value_ = sig.value;
+                rt_->add_pending_level_wait(sig.semaphore, sig.value);
+                st.device_ms = 0.0;
+                return st;
+            }
+        }
+
         VulkanCommandBuffer cmd(pool_);
         cmd.begin();
         for (size_t i = 0; i < copies.size(); ++i) {
@@ -574,9 +618,28 @@ class WeightPager {
     // Ask the GPU to finish before the staging buffer is next overwritten.
     // page_in_all()/page_in_group() wait already; this exists for a caller that
     // pipelines several page-ins into one submit.
-    void wait_idle() { dev_->wait_all_done(); }
+    void wait_idle() {
+        drain_pending_async_();
+        dev_->wait_all_done();
+    }
 
   private:
+    // Wait for the previous asynchronous page-in, if any, before its staging
+    // buffer is reused. Cheapest call is the common no-op.
+    void drain_pending_async_() {
+        if (pending_async_sem_ == VK_NULL_HANDLE || !dev_) {
+            return;
+        }
+        VulkanDevice::TransferSignal sig;
+        sig.semaphore = pending_async_sem_;
+        sig.value = pending_async_value_;
+        dev_->wait_transfer_signal(sig);
+        pending_async_sem_ = VK_NULL_HANDLE;
+        pending_async_value_ = 0;
+    }
+
+    VkSemaphore pending_async_sem_ = VK_NULL_HANDLE;
+    uint64_t pending_async_value_ = 0;
     std::shared_ptr<Runtime> rt_;
     std::shared_ptr<VulkanCommandPool> pool_;
     std::shared_ptr<VulkanDevice> dev_;

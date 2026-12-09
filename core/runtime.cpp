@@ -4323,6 +4323,15 @@ double Runtime::Run() {
         graph_seg->clearWaits();
         graph_seg->begin();
         if (activation_reuse) graph_seg->fullMemoryBarrier();
+        // A page-in copy submitted during the seam must finish before this
+        // segment's first dispatch reads the band it moved. The signal is
+        // registered by the level hook and cleared at the end of that level.
+        if (!seam_wait_applied_ && !pending_level_waits_.empty()) {
+            for (const auto &w : pending_level_waits_) {
+                graph_seg->addWait(w.semaphore, w.value);
+            }
+            seam_wait_applied_ = true;
+        }
         graph_seg_start = level_idx;
         if (seg_trace)
             std::fprintf(stderr, "[seg-open] ord=%zu lvl=%zu\n",
@@ -4984,6 +4993,14 @@ double Runtime::Run() {
     }
 
     std::vector<std::vector<VkSubmitInfo>> level_sis(vkop::kInflight);
+    // A pager may hand back an async copy signal only when a wait can be
+    // attached to this level's own commands. A secondary's wait list is dropped
+    // by vkCmdExecuteCommands, and a replayed segment is re-submitted after
+    // clearWaits(), so both modes keep the synchronous page-in.
+    seam_async_ok_ = !sec_cmd && !seg_replay &&
+                     std::getenv("VKOP_PAGED_NO_SETTLE") == nullptr;
+    pending_level_waits_.clear();
+    seam_wait_applied_ = false;
     for (size_t level_idx = 0; level_idx < n_levels;
          level_idx++) {
         graph_cur_level = level_idx;
@@ -5057,6 +5074,15 @@ double Runtime::Run() {
                 dev->wait_all_done();
             }
             level_hook_(level_idx);
+        }
+        // The hook may have submitted an asynchronous page-in and registered
+        // its signal. Attach it to the segment that is already open; if this
+        // level opens a new one, graph_open attaches it there instead.
+        if (!pending_level_waits_.empty() && graph_seg) {
+            for (const auto &w : pending_level_waits_) {
+                graph_seg->addWait(w.semaphore, w.value);
+            }
+            seam_wait_applied_ = true;
         }
         // --- Host-side reshape_view pre-pass ---
         // This block used to sit deep inside the per-op loop, and the
@@ -5550,6 +5576,12 @@ double Runtime::Run() {
                                  pc->getSignalValue());
                 }
             }
+            // Asynchronous page-in for this level: every command waits for the
+            // copy before it runs, so the band is resident by the time any op
+            // reads it.
+            for (const auto &w : pending_level_waits_) {
+                cmd->addWait(w.semaphore, w.value);
+            }
             if (run_profile) {
                 auto aw_t1 = std::chrono::steady_clock::now();
                 addwait_ms +=
@@ -5592,6 +5624,11 @@ double Runtime::Run() {
         // behavior, equivalent to per-level submit).
         auto sub_t0 = run_profile ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};
+        // The seam's waits apply to this level only. Anything the hook did not
+        // get attached (a level with no recorded commands) is dropped here
+        // rather than leaking into the next level.
+        pending_level_waits_.clear();
+        seam_wait_applied_ = false;
         // In graph mode the level's ops already sit in the open shared segment;
         // there is nothing to accumulate or submit per level (segment submits
         // happen at the loop top / the readback hook / the tail below).

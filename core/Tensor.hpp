@@ -2276,9 +2276,24 @@ template <typename T> class Tensor : public ITensor {
             base_offset = view->getOffset();
         }
 
+        // Chunked uploads are weight-sized (this path only runs past the
+        // staging pool's per-allocation cap), which is exactly the copy a
+        // dedicated transfer engine can take off the compute queue. Decided
+        // once: the transfer queue does not share the compute queue's FIFO, so
+        // drain once first -- no compute work is submitted during this loop,
+        // and the drain makes the WAR ordering against any earlier in-flight
+        // reader unconditional.
+        static const bool no_transfer =
+            std::getenv("VKOP_NO_TRANSFER_QUEUE") != nullptr;
+        const bool use_transfer =
+            !no_transfer && dev->has_dedicated_transfer_queue() &&
+            aligned >= (size_t{4} << 20);
+        if (use_transfer) {
+            dev->wait_all_done();
+        }
+
         for (size_t done = 0; done < aligned; done += kChunkBytes) {
             size_t n = std::min(kChunkBytes, aligned - done);
-            VulkanCommandBuffer cmd(cmdpool);
             auto part = stpool->allocate(n);
             if (!part) {
                 // Cannot happen for n <= the pool's own cap; if it does, fail
@@ -2292,6 +2307,18 @@ template <typename T> class Tensor : public ITensor {
             write_upload_payload(static_cast<char *>(part->ptr), n, done, src,
                                  fill);
             stpool->flush(*part);
+            if (use_transfer && n >= (size_t{4} << 20)) {
+                if (dev->vulkan_transfer_submit([&](VkCommandBuffer cmd) {
+                        buffer->copyStageBufferToBuffer(
+                            cmd, part->buffer, part->offset, n,
+                            base_offset + done);
+                        buffer->readBarrier(cmd);
+                    })) {
+                    stpool->reset();
+                    continue;
+                }
+            }
+            VulkanCommandBuffer cmd(cmdpool);
             cmd.begin();
             buffer->copyStageBufferToBuffer(
                 cmd.get(), part->buffer, part->offset, n, base_offset + done);

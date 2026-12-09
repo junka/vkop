@@ -3,6 +3,7 @@
 #define SRC_VULKANDEVICE_HPP_
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -228,10 +229,13 @@ class VulkanDevice {
     std::vector<VkDeviceQueueCreateInfo>
     setupQueueCreateInfo(std::vector<std::vector<float>> &queue_priority);
 
-    // Queues created per family: enough for kInflight, never more than the
-    // family offers.
+    // Queues created per family: up to kInflight, never more than the family
+    // offers. A single compute family with two queues is what makes the
+    // dual-lane submit work on devices that expose only one compute family --
+    // the old (kInflight + 1) / 2 collapsed to 1 whenever kInflight == 2, so
+    // those devices always fell back to single-queue.
     static uint32_t queuesPerFamily(uint32_t family_count) {
-        return std::min<uint32_t>(family_count, (kInflight + 1) / 2);
+        return std::min<uint32_t>(family_count, static_cast<uint32_t>(kInflight));
     }
 
     // Probe (not assert) the image backend's format/usage matrix. Logs the
@@ -306,6 +310,62 @@ class VulkanDevice {
     std::shared_ptr<VulkanQueue> getGraphicsQueues(uint32_t idx = 0) const {
         return pickQueue(graphicsQueues_, idx);
     }
+
+    // Dedicated transfer-only queue (a family with VK_QUEUE_TRANSFER_BIT but
+    // neither COMPUTE nor GRAPHICS). Null when the driver exposes no such
+    // family, or when timeline semaphores are unavailable (the cross-queue
+    // hand-off below needs them), or when VKOP_NO_TRANSFER_QUEUE is set. Always
+    // gate on has_dedicated_transfer_queue() -- callers that get null keep
+    // submitting copies on the compute queue, which is the universal path.
+    std::shared_ptr<VulkanQueue> getTransferQueue(uint32_t idx = 0) const {
+        return transferQueues_.empty()
+                   ? nullptr
+                   : transferQueues_[idx % transferQueues_.size()];
+    }
+    bool has_dedicated_transfer_queue() const {
+        return !transferQueues_.empty();
+    }
+    uint32_t transfer_queue_family_index() const {
+        return transferQueueIdxs_.empty() ? ~0u
+                                          : std::get<0>(transferQueueIdxs_[0]);
+    }
+    // Families every buffer must be CONCURRENT-shared across so a copy on the
+    // transfer queue is legal. Empty means the old EXCLUSIVE behaviour: either
+    // there is no dedicated transfer queue, or the selected compute family is
+    // the only family the engine copies on.
+    const std::vector<uint32_t> &buffer_sharing_families() const {
+        return buffer_sharing_families_;
+    }
+    // Record `record(cmd)` into a transfer-family command buffer, submit it on
+    // the dedicated transfer queue, wait for it on the host, then order every
+    // compute queue behind the timeline signal so later dispatches observe the
+    // bytes without a device-wide drain. Returns false (and records nothing
+    // durable) when there is no dedicated transfer queue, in which case the
+    // caller keeps its compute-queue copy. Synchronous by contract: `record`
+    // may not touch engine state that outlives the call.
+    bool vulkan_transfer_submit(
+        const std::function<void(VkCommandBuffer)> &record);
+
+    // Completion signal of an asynchronous transfer copy: the timeline
+    // semaphore plus the value that fires when the copy has executed.
+    struct TransferSignal {
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        uint64_t value = 0;
+        explicit operator bool() const { return semaphore != VK_NULL_HANDLE; }
+    };
+    // Record `record` into a transfer-family command buffer and submit it on the
+    // dedicated transfer queue WITHOUT a host wait, so the caller can keep
+    // recording compute while the copy runs. `waits` are ordered before the copy
+    // on the transfer queue (the WAR edge against producers). The returned
+    // signal must be waited on by every consumer; the caller must not touch the
+    // bytes `record` read until the signal fires. Returns a null signal when
+    // there is no dedicated transfer queue, in which case the caller keeps its
+    // synchronous compute-queue copy.
+    TransferSignal vulkan_transfer_submit_async(
+        const std::function<void(VkCommandBuffer)> &record,
+        const std::vector<std::pair<VkSemaphore, uint64_t>> &waits);
+    // Block the host until a signal from vulkan_transfer_submit_async has fired.
+    void wait_transfer_signal(const TransferSignal &signal);
 
     float getTimestampPeriod() const { return timestampPeriod_; }
     uint32_t getMaxImageArrayLayers() const { return maxImageArrayLayers_; }
@@ -786,6 +846,14 @@ class VulkanDevice {
     VkDevice logicalDevice_ = VK_NULL_HANDLE;
     std::vector<std::shared_ptr<VulkanQueue>> computeQueues_;
     std::vector<std::shared_ptr<VulkanQueue>> graphicsQueues_;
+    // Dedicated transfer-only family/queue. Both stay empty unless the device
+    // has such a family, timeline semaphores are core (1.2+) and usable, and
+    // VKOP_NO_TRANSFER_QUEUE is unset.
+    std::vector<QueueFamily> transferQueueIdxs_;
+    std::vector<std::shared_ptr<VulkanQueue>> transferQueues_;
+    // CONCURRENT-sharing family list for VulkanBuffer. {compute family,
+    // transfer family} when the transfer queue is live, otherwise empty.
+    std::vector<uint32_t> buffer_sharing_families_;
 
     bool m_support_host_image_copy_ = false;
     // Image backend usable: every required format/usage combination probed by
@@ -873,6 +941,24 @@ class VulkanDevice {
 
     std::vector<QueueFamily> computeQueueIdxs_;
     std::vector<QueueFamily> graphicsQueueIdxs_;
+    // One-shot transfer copy state (vulkan_transfer_submit), created lazily and
+    // guarded by transfer_mutex_. Destroyed in the destructor before the
+    // VkDevice.
+    std::mutex transfer_mutex_;
+    VkCommandPool transfer_cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer transfer_cmd_ = VK_NULL_HANDLE;
+    VkSemaphore transfer_timeline_ = VK_NULL_HANDLE;
+    uint64_t transfer_value_ = 0;
+    // Ring of command buffers for the asynchronous path: a copy may still be
+    // executing when the next one is recorded, so the sync path's single buffer
+    // cannot be reused. A slot is host-waited only when the ring wraps.
+    static constexpr uint32_t kTransferRing = 8;
+    struct TransferSlot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        uint64_t last_value = 0;
+    };
+    std::array<TransferSlot, kTransferRing> transfer_slots_{};
+    uint32_t transfer_slot_ = 0;
 
     float timestampPeriod_ = 0;
     uint32_t maxImageArrayLayers_ = 0;

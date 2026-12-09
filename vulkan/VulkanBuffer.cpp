@@ -295,9 +295,23 @@ void VulkanBuffer::createBuffer(VkBufferUsageFlags usage,
         buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         bda_capable_ = true;
     }
-    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    buffer_info.queueFamilyIndexCount = 0;
-    buffer_info.pQueueFamilyIndices = nullptr;
+    // A copy on the dedicated transfer queue and the compute dispatches that
+    // consume it touch the same buffer from two families. With an EXCLUSIVE
+    // buffer and queueFamilyIndexCount == 0 that is invalid usage (a resource
+    // may only be owned by one family at a time). The device publishes the
+    // family list to share across exactly when that transfer queue is live, so
+    // devices without one keep the byte-for-byte EXCLUSIVE create they had.
+    const auto &sharing = m_vdev_->buffer_sharing_families();
+    if (sharing.size() >= 2) {
+        buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        buffer_info.queueFamilyIndexCount =
+            static_cast<uint32_t>(sharing.size());
+        buffer_info.pQueueFamilyIndices = sharing.data();
+    } else {
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        buffer_info.queueFamilyIndexCount = 0;
+        buffer_info.pQueueFamilyIndices = nullptr;
+    }
 #ifdef USE_VMA
     auto ret = m_vdev_->getVMA()->createBuffer(
         &buffer_info, &m_vma_buffer_,
