@@ -293,6 +293,10 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/coopvec/")
 # to the GLOB breaks every build. When it gets wired it must be built by its own
 # capability-probed rule at a newer target-spv, like the coopvec modules.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop_i8_cm2\\.comp$")
+# matmul_decode_vec_w4.comp needs GL_NV_cooperative_matrix2 AND
+# GL_NV_cooperative_matrix_decode_vector, both of which the generic loop's
+# --target-spv=spv1.3 rejects. Built by its own capability-probed rule below.
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_decode_vec_w4\\.comp$")
 
 # glslc resolves #include but cmake does not track it, so editing a shared
 # header would silently rebuild nothing. Track them explicitly.
@@ -1015,6 +1019,78 @@ macro(vkop_shader_variant KEY SOURCE)
     list(APPEND VARIANT_SPV_FILES ${SPIRV_FILE_VARIANT})
 endmacro()
 
+# Group-wise 4-bit weight MatMul whose dequantization runs inside the
+# cooperative-matrix load (shaders/buffer/matmul_decode_vec_w4.comp).
+#
+# It needs GL_NV_cooperative_matrix2 AND GL_NV_cooperative_matrix_decode_vector,
+# both of which the generic loop's --target-spv=spv1.3 rejects outright, so it
+# is excluded from SHADER_FILES above and built here. The probe compiles the
+# real kernel (not a stub): as with the float8 / dp4a / coopvec / cm2 blocks,
+# glslc exits 0 on a compile error, so the .spv's existence is the signal.
+#
+# MEASURED RESULT (b3, RTX 4000 Ada, driver 620.73.04): the direct form (decode
+# into the fp16 UseB fragment, scales staged in shared) is correct and beats the
+# cm2 fp16-weight GEMM while reading 1/4 the weight bytes -- 4096x4096 m=64:
+# 208 us vs 219 us. The driver declines DecodeVectorFunc (legal per the
+# extension), so VEC_DECODE is a no-op there. No runtime route selects these
+# keys yet; they are for tools/probes/decode_vec_probe and the A/B. Gated ON
+# like the float8 / dp4a / coopvec / cm2 blocks so every build re-checks the
+# toolchain and keeps the keys packed; switch this OFF to drop them.
+option(VKOP_ENABLE_DECODE_VEC "Build the NV cooperative-matrix decode-vector MatMul" ON)
+set(VKOP_GLSLC_HAS_DECODE_VEC FALSE)
+if(VKOP_ENABLE_DECODE_VEC)
+    set(_dv_probe_out ${CMAKE_CURRENT_BINARY_DIR}/glslc_decode_vec_probe.spv)
+    file(REMOVE ${_dv_probe_out})
+    execute_process(
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_decode_vec_w4.comp
+                -fshader-stage=compute --target-env=vulkan1.3
+                -o ${_dv_probe_out}
+        OUTPUT_QUIET ERROR_QUIET)
+    if(EXISTS ${_dv_probe_out})
+        set(VKOP_GLSLC_HAS_DECODE_VEC TRUE)
+        message(STATUS "glslc accepts GL_NV_cooperative_matrix_decode_vector: "
+                       "building the decode-vector kq4 MatMul")
+    else()
+        message(STATUS "glslc rejects GL_NV_cooperative_matrix_decode_vector: "
+                       "the decode-vector kq4 MatMul is NOT built")
+    endif()
+endif()
+
+# The decode-vector kq4 MatMul builds (see the capability probe above). The
+# DIRECT build (STAGE_B 0) decodes straight into the fp16 UseB fragment -- the
+# fastest form, correct on the measured driver. The _staged build (STAGE_B 1)
+# routes the decode through an fp32 accumulator and shared memory: a cross
+# check with the same answer, slower. Written out rather than through
+# vkop_shader_variant because that macro pins --target-spv=spv1.3, which glslc
+# honours over --target-env and which rejects both extensions.
+if(VKOP_GLSLC_HAS_DECODE_VEC)
+    set(SPIRV_FILE_DECODE_VEC ${SPIRV_DIR}/buffer_matmul_decode_vec_w4.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_DECODE_VEC}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_decode_vec_w4.comp
+                -fshader-stage=compute --target-env=vulkan1.3
+                -DSTAGE_B=0 -DVEC_DECODE=1
+                -o ${SPIRV_FILE_DECODE_VEC}
+        DEPENDS ${SHADER_DIR}/buffer/matmul_decode_vec_w4.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul_decode_vec_w4 (decode_vector, direct) to SPIR-V")
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DECODE_VEC})
+
+    set(SPIRV_FILE_DECODE_VEC_STAGED
+        ${SPIRV_DIR}/buffer_matmul_decode_vec_w4_staged.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_DECODE_VEC_STAGED}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_decode_vec_w4.comp
+                -fshader-stage=compute --target-env=vulkan1.3
+                -DSTAGE_B=1 -DVEC_DECODE=0
+                -o ${SPIRV_FILE_DECODE_VEC_STAGED}
+        DEPENDS ${SHADER_DIR}/buffer/matmul_decode_vec_w4.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul_decode_vec_w4 (decode_vector, staged) to SPIR-V")
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DECODE_VEC_STAGED})
+endif()
+
 # Probe the actual shader, not just the extension directive: older glslc can
 # accept a directive yet cannot emit BFloat16CooperativeMatrixKHR.
 set(_bf16_coop_probe ${CMAKE_CURRENT_BINARY_DIR}/bf16_coop_probe.spv)
@@ -1086,6 +1162,23 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 int8) to SPIR-V")
     list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_CM2})
+
+    # The fp16 build of the same kernel (-DF16W). A separate archive key
+    # because the element type is part of the module: ET becomes float16_t and
+    # CK drops to 16 (the K granularity the device lists for fp16, against 32
+    # for SINT8). Same source, same epilogue shape -- fp16 operands already
+    # carry real values, so the int8 build's per-tensor activation scale does
+    # not apply and uPC.epi_scale is ignored there.
+    set(SPIRV_FILE_CM2_F16 ${SPIRV_DIR}/buffer_matmul_coop_f16_cm2.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_CM2_F16}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
+                -fshader-stage=compute --target-env=vulkan1.3 -DF16W
+                -o ${SPIRV_FILE_CM2_F16}
+        DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 fp16) to SPIR-V")
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_CM2_F16})
     # Latched for the archive block much further down, which runs after
     # ARCHIVE_ARGS is initialised and cannot re-run this probe.
     set(VKOP_GLSLC_HAS_CM2 TRUE)
@@ -1833,6 +1926,22 @@ if(EXISTS ${SPIRV_FILE_CM2} AND VKOP_GLSLC_HAS_CM2)
     list(APPEND ARCHIVE_ARGS
          --spv buffer_matmul_coop_i8_cm2:${SPIRV_FILE_CM2})
     list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2})
+endif()
+if(EXISTS ${SPIRV_FILE_CM2_F16} AND VKOP_GLSLC_HAS_CM2)
+    list(APPEND ARCHIVE_ARGS
+         --spv buffer_matmul_coop_f16_cm2:${SPIRV_FILE_CM2_F16})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_CM2_F16})
+endif()
+# And the decode-vector kq4 MatMul, when its capability probe passed. No
+# selector reads these keys yet (see the measured result at the probe): they
+# are packed so a route -- or tools/probes/decode_vec_probe -- can be pointed
+# at a build without a separate copy of the .spv.
+if(VKOP_GLSLC_HAS_DECODE_VEC)
+    list(APPEND ARCHIVE_ARGS
+         --spv buffer_matmul_decode_vec_w4:${SPIRV_FILE_DECODE_VEC}
+         --spv buffer_matmul_decode_vec_w4_staged:${SPIRV_FILE_DECODE_VEC_STAGED})
+    list(APPEND ARCHIVE_DEPS ${SPIRV_FILE_DECODE_VEC}
+         ${SPIRV_FILE_DECODE_VEC_STAGED})
 endif()
 # And for every vkop_shader_variant build: the macro paired each key with its
 # .spv, so no per-key line is needed here.

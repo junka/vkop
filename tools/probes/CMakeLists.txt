@@ -133,3 +133,21 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(vkop_cm2_probe PRIVATE vulkan)
 endif()
 install(TARGETS vkop_cm2_probe RUNTIME DESTINATION bin OPTIONAL)
+
+# decode_vec_probe: the VK_NV_cooperative_matrix_decode_vector MatMul prototype.
+# Same shape as cm2_probe -- its own VkDevice (the decode-vector feature chain,
+# and the structs postdate the headers many hosts ship), a .spv path on the
+# command line, libvulkan only. It builds a synthetic kq4 payload, checks the
+# decode against an fp32 reference and time-chains the kernel, with --baseline
+# for an A/B. Build with `make vkop_decode_vec_probe`.
+add_executable(vkop_decode_vec_probe EXCLUDE_FROM_ALL decode_vec_probe.cpp)
+target_compile_features(vkop_decode_vec_probe PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(vkop_decode_vec_probe PRIVATE /wd4100)
+else()
+    target_compile_options(vkop_decode_vec_probe PRIVATE -g1)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(vkop_decode_vec_probe PRIVATE vulkan)
+endif()
+install(TARGETS vkop_decode_vec_probe RUNTIME DESTINATION bin OPTIONAL)

@@ -1,0 +1,335 @@
+#version 450 core
+// Group-wise 4-bit weight-only MatMul whose dequantization runs inside the
+// cooperative-matrix load, via VK_NV_cooperative_matrix_decode_vector
+// (Vulkan 1.4, registered NV extension 690, depends on
+// VK_NV_cooperative_matrix2).
+//
+//   C[M, N] = A[M, K] (fp16) x W[K, N],   W[k, n] = s[n, g] * (q[k, n] - z[n, g])
+//
+// The payload is the engine's K-major kq4 weight (core::ElemKind::kKq4): every
+// output column is one contiguous run of K / 32 blocks, a block holding 32
+// consecutive k in 4 uint32 words packed so one dword decodes four consecutive
+// k (see matmul_lowbit.comp's header for the nibble order). The scale table is
+// the same fp16 (scale, zero) pair per (column, group): low half = scale, high
+// half = zero, exactly as matmul_lowbit*.comp reads it.
+//
+// ---- WHAT THE EXTENSION BUYS (measured on b3) -----------------------------
+// The premise holds: OpCooperativeMatrixLoadTensorNV reads straight from global
+// memory through a tensor layout, and the decode callback turns the packed
+// nibbles AND the group scale into fp16 B elements in the load path -- no
+// staging tile, no separate dequant pass. The DIRECT form (STAGE_B 0, decode
+// into the fp16 UseB fragment) is correct and is the one to use: 0 wrong of
+// 32768 at 1024x512, and it holds across 256x256..4096x1024 and group
+// 32/64/128.
+//
+// DecodeVectorFunc IS DECLINED on this driver (RTX 4000 Ada, 620.73.04, device
+// api 1.4.357). A load-only counting kernel reports scalar=294912 vector=0 for
+// one dispatch, with the DecodeVectorFunc operand present in the SPIR-V.
+// SPV_NV_cooperative_matrix_decode_vector, issue 2, says an implementation may
+// invoke DecodeFunc per element at any call site -- "the V return components do
+// not naturally map to adjacent registers at that site" is exactly the
+// direct-register-load case -- so this is a legal choice, not a bug. The vector
+// callback is kept (VEC_DECODE) for the A/B; it changes nothing here because the
+// driver never calls it.
+//
+// The trap that cost the most time: the tensor layout's LDim-1 stride must be
+// 1 with the pointee being ONE WHOLE 16-byte block (see ---- THE TENSOR LAYOUT
+// ----). With a dword stride the fragment filled only BN/stride columns, which
+// looks like "the driver only decodes part of the tile" but is really a wrong
+// block addressing. The decode callback's own coordinate math was right all
+// along.
+//
+// SH_SCALE IS THE OTHER HALF OF THE WIN. The decode callback is invoked per
+// ELEMENT, so a global read of the (scale, zero) table inside it is one
+// scattered DRAM access per output element -- the dominant cost. Staging the
+// slice's scale pairs into shared memory first (all 256 lanes, once per K
+// slice) and reading shared inside the callback takes 4096x4096 m=64 from
+// 442 us to 208 us, better than the cm2 fp16-weight GEMM (219 us) that reads
+// FOUR times the weight bytes. llama.cpp's cm2 dequant (dequant_funcs_cm2.glsl,
+// shAscales) does exactly this. SH_SCALE 0 keeps the direct lookup for the A/B.
+//
+// STAGE_B 1 (decode -> fp32 accumulator -> shared -> fp16 B) is kept as the
+// cross-check build: same answer (0 wrong), slower because of the extra shared
+// round trip. Use it if a driver ever mishandles fp16-component fragments;
+// nothing on b3 needs it.
+//
+// ---- THE TENSOR LAYOUT ----
+// The weight tensor is column-major kq4: one column of N is a run of K/32
+// contiguous 16-byte blocks. blockSize is therefore (1, 32) -- the payload's
+// block is 32 k, a multiple of the vector decode width -- and the strides are
+// in BLOCKS: stride[0] = K/32 (columns are K/32 blocks apart), stride[1] = 1
+// (adjacent blocks are contiguous). The decode callback's pointer is the block
+// start -- matrixCoordToTensorElement only adds blockCoord*stride -- so the
+// pointee must be one block (uvec4), and it reads the nibble at
+// coordInBlock[1] inside that block.
+//
+// This matches llama.cpp's block-quant cm2 path (mul_mm_cm2.comp sets
+// stride_b, 1 with the whole block as the pointee). A dword-granular stride
+// with stride[1] > 1 makes the driver decode only a fraction of the fragment's
+// columns; that is the trap above.
+//
+// matrixCoordToLinear flattens the fragment row-major as row * N + col, and
+// linearToSpanCoord decomposes that by the SPAN in layout-dim order, so with
+// the layout in (N, K) order the decomposition would read N where K belongs.
+// The fix is the extension's own transpose idiom: slice in the layout's order
+// (n0, WG_N, k0, CK) and pass a view that permutes dims 0 <-> 1, which maps
+// the matrix's (row = K, col = N) onto the layout's (N, K). Verified against a
+// synthetic payload: the decoded tile matches the reference exactly.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_NV_cooperative_matrix_decode_vector : require
+#extension GL_EXT_buffer_reference : enable
+
+layout(local_size_x = 256) in;
+
+#ifndef WG_M
+#define WG_M 64
+#endif
+#ifndef WG_N
+#define WG_N 64
+#endif
+#ifndef CK
+#define CK 64
+#endif
+// K values sharing one (scale, zero) pair: a multiple of 32 per the payload
+// contract, and a multiple of 4 because the decode block size must satisfy
+// blockSize[LDim-1] % V == 0 with V = 4.
+#ifndef GROUP
+#define GROUP 32
+#endif
+// Pass the vector callback as well as the scalar one. The driver measured here
+// declines it (see the header); kept so a driver that does use it can be A/B'd.
+#ifndef VEC_DECODE
+#define VEC_DECODE 1
+#endif
+// 0 = decode straight into the fp16 UseB fragment (the intended, fastest form;
+// correct on the measured driver). 1 = decode into an fp32 accumulator and
+// stage through shared memory -- the cross-check build, slower.
+#ifndef STAGE_B
+#define STAGE_B 0
+#endif
+// Stage the slice's (scale, zero) pairs in shared memory and have the decode
+// callback read them from there. ON by default: it is the difference between a
+// scattered global read per element and a shared read, i.e. 442 -> 208 us at
+// 4096x4096 (see the header). 0 keeps the direct global lookup for the A/B.
+#ifndef SH_SCALE
+#define SH_SCALE 1
+#endif
+
+#if (GROUP % 32) != 0
+#error "matmul_decode_vec_w4: GROUP must be a multiple of 32"
+#endif
+
+layout(set = 0, binding = 0) writeonly buffer Out { uint o[]; } uOut;
+layout(set = 0, binding = 1) readonly buffer Act { float16_t a[]; } uAct;
+// Packed kq4 weights: K/32 contiguous 16-byte blocks per column, typed uint
+// here only so the tensor layout can index it; the strides are in blocks (see
+// the header and layB below).
+layout(set = 0, binding = 2) readonly buffer Wts { uint w[]; } uWts;
+// fp16 [N, K / group, 2] = (scale, zero), one uint per pair.
+layout(set = 0, binding = 3) readonly buffer Scl { uint sw[]; } uScl;
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int group;  // must equal GROUP; carried so a host/shader mismatch is visible
+} pc;
+
+// The callback's first parameter must be PhysicalStorageBuffer, so the weight
+// buffer needs a buffer-reference view of the same binding. The pointer the
+// driver hands the callback is the BLOCK start (matrixCoordToTensorElement only
+// adds blockCoord*stride, never the in-block offset), so the pointee has to be
+// exactly one 16-byte block: four dwords, one per 8 k.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer BlkRef {
+    uvec4 blk;
+};
+
+// One (scale, zero) pair as (scale, zero). `block` is the payload block index
+// along K (32 k per block, fixed by the kq4 format), so the scale group is
+// block*32 / group -- the GROUP knob can be any multiple of 32 without moving
+// the block granularity.
+vec2 scale_zero(uint block, uint n) {
+    const int groups = pc.K / pc.group;
+    const int nn = min(int(n), pc.N - 1);
+    const int gi = min(int(block * 32u) / pc.group, groups - 1);
+    return unpackHalf2x16(uScl.sw[nn * groups + gi]);
+}
+
+// Scalar decode, required by the extension. Nibble position of k inside a
+// GROUP: word (k % GROUP) / 8 holds k 8j..8j+7, byte b = k % 4 in bits
+// 8b..8b+7 and nibble p = (k % 8) / 4 as its low (p = 0) or high (p = 1) half.
+//
+// Both callbacks are split per component type: the scalar/vector return type
+// has to match the fragment's, so the fp32-accumulator staging path needs
+// float/vec4 while the direct path needs float16_t/f16vec4.
+#if STAGE_B
+#define DEC_T float
+#define DEC_V4 vec4
+#define TO_DEC(x) (x)
+#else
+#define DEC_T float16_t
+#define DEC_V4 f16vec4
+#define TO_DEC(x) float16_t(x)
+#endif
+
+#if SH_SCALE
+// One (scale, zero) per (block along K, column) for the CURRENT k slice: (1,
+// CK/32, WG_N) fp16 pairs. Loaded once per slice by all 256 lanes, then read
+// by the decode callback out of shared memory. Without this the callback does
+// a scattered global read per ELEMENT, which was the whole 150 -> 442 us gap
+// (llama.cpp's cm2 dequant does the same staging).
+shared vec2 shW_scale[(CK / 32) * WG_N];
+#endif
+
+DEC_T decode_w(const in BlkRef bl, const in uint block_coords[2],
+               const in uint coord_in_block[2]) {
+    const uint p = coord_in_block[1];
+    const uint word = p >> 3;
+    const uint sh = 8u * (p & 3u) + 4u * ((p & 4u) >> 2);
+    const uint q = (bl.blk[word] >> sh) & 15u;
+#if SH_SCALE
+    // Staged per-slice scales: index by the tile-local (column, block), so the
+    // callback never touches the global scale table (see the header).
+    const uint lc = block_coords[0] % uint(WG_N);
+    const uint lb = block_coords[1] % uint(CK / 32);
+    const vec2 sz = shW_scale[lb * uint(WG_N) + lc];
+#else
+    const vec2 sz = scale_zero(block_coords[1], block_coords[0]);
+#endif
+    return TO_DEC((float(q) - sz.y) * sz.x);
+}
+
+#if VEC_DECODE
+// Four block-adjacent k at a time. A 4-aligned group lies inside one dword:
+// k%8 in 0..3 is the low nibble of bytes 0..3, 4..7 the high nibble.
+DEC_V4 decode_w_v(const in BlkRef bl, const in uint block_coords[2],
+                  const in uint coord_in_block[2]) {
+    const uint p = coord_in_block[1];
+    const uint word = p >> 3;
+    const uint sh = ((p & 4u) != 0u) ? 4u : 0u;
+    const uint q4 = (bl.blk[word] >> sh) & 0x0F0F0F0Fu;
+    const vec2 sz = scale_zero(block_coords[1], block_coords[0]);
+    return DEC_V4(TO_DEC((float(q4 & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float((q4 >> 8) & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float((q4 >> 16) & 0xFFu) - sz.y) * sz.x),
+                  TO_DEC((float(q4 >> 24) - sz.y) * sz.x));
+}
+#endif
+
+shared float shC[WG_M * WG_N];
+#if STAGE_B
+shared float shW[CK * WG_N];
+shared float16_t shWh[CK * WG_N];
+#endif
+
+void main() {
+    const int m0 = int(gl_WorkGroupID.y) * WG_M;
+    const int n0 = int(gl_WorkGroupID.x) * WG_N;
+    const uint tid = gl_LocalInvocationIndex;
+
+    // A: [M, K] row-major fp16, no decode.
+    tensorLayoutNV<2, 1> layA = createTensorLayoutNV(2, 1);
+    layA = setTensorLayoutDimensionNV(layA, uint(pc.M), uint(pc.K));
+    layA = setTensorLayoutStrideNV(layA, uint(pc.K), 1u);
+    layA = setTensorLayoutClampValueNV(layA, 0u);
+
+    // B: column-major packed kq4, dims (N, K), blockSize (1, GROUP).
+    //
+    // The strides are in BLOCKS, not dwords. A column of the payload is a run
+    // of K/32 contiguous 16-byte blocks, so adjacent blocks are one block
+    // apart (stride[1] = 1) and adjacent columns are K/32 blocks apart
+    // (stride[0] = K/32). With a dword stride here the driver only decoded
+    // BN/stride[1] of the fragment's columns before it ran out of block
+    // coordinate range; stride[1]=1 fills all of them. The pointee is the
+    // whole block (BlkRef), which is what makes "one block" the segment unit.
+    tensorLayoutNV<2, 1> layB = createTensorLayoutNV(2, 1);
+    layB = setTensorLayoutBlockSizeNV(layB, 1u, 32u);
+    layB = setTensorLayoutDimensionNV(layB, uint(pc.N), uint(pc.K));
+    layB = setTensorLayoutStrideNV(layB, uint(pc.K) / 32u, 1u);
+    layB = setTensorLayoutClampValueNV(layB, 0u);
+    const tensorViewNV<2, false, 1, 0> view_t = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<float16_t, gl_ScopeWorkgroup, WG_M, CK, gl_MatrixUseA> matA;
+    coopmat<float16_t, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseB> matB;
+    coopmat<float, gl_ScopeWorkgroup, WG_M, WG_N, gl_MatrixUseAccumulator> matC =
+        coopmat<float, gl_ScopeWorkgroup, WG_M, WG_N, gl_MatrixUseAccumulator>(0.0);
+#if STAGE_B
+    coopmat<float, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseAccumulator> bacc;
+#endif
+
+    for (int k0 = 0; k0 < pc.K; k0 += CK) {
+#if SH_SCALE
+        // Stage this slice's (scale, zero) pairs into shared: (CK/32) payload
+        // blocks x WG_N columns. Straight global reads, coalesced by column.
+        const int groups = pc.K / pc.group;
+        for (int i = int(tid); i < (CK / 32) * WG_N; i += 256) {
+            const int lb = i / WG_N;
+            const int lc = i % WG_N;
+            const int gc = n0 + lc;
+            const int gi = min((k0 + lb * 32) / pc.group, groups - 1);
+            shW_scale[i] =
+                (gc < pc.N) ? unpackHalf2x16(uScl.sw[gc * groups + gi])
+                            : vec2(0.0);
+        }
+        barrier();
+#endif
+        coopMatLoadTensorNV(
+            matA, uAct.a, uint(0),
+            sliceTensorLayoutNV(layA, uint(m0), WG_M, uint(k0), CK));
+#if STAGE_B
+        coopMatLoadTensorNV(
+            bacc, uWts.w, uint(0),
+            sliceTensorLayoutNV(layB, uint(n0), WG_N, uint(k0), CK), view_t,
+            decode_w
+#if VEC_DECODE
+            , decode_w_v
+#endif
+        );
+        coopMatStore(bacc, shW, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        // shW holds fp32; a float16_t fragment read straight from it would
+        // reinterpret the bits, so narrow elementwise first.
+        for (int i = int(tid) * 2; i < CK * WG_N; i += 256 * 2) {
+            shWh[i] = float16_t(shW[i]);
+            shWh[i + 1] = float16_t(shW[i + 1]);
+        }
+        barrier();
+        coopMatLoad(matB, shWh, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+#else
+        coopMatLoadTensorNV(
+            matB, uWts.w, uint(0),
+            sliceTensorLayoutNV(layB, uint(n0), WG_N, uint(k0), CK), view_t,
+            decode_w
+#if VEC_DECODE
+            , decode_w_v
+#endif
+        );
+#endif
+        matC = coopMatMulAdd(matA, matB, matC);
+    }
+
+    coopMatStore(matC, shC, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // One lane per even output element, so each owns a whole half2 word.
+    const int per_wg = WG_M * WG_N;
+    for (int idx = int(tid) * 2; idx < per_wg; idx += 256 * 2) {
+        const int row = idx / WG_N;
+        const int col = idx % WG_N;
+        const int gr = m0 + row;
+        const int gc = n0 + col;
+        if (gr < pc.M && gc + 1 < pc.N) {
+            uOut.o[(gr * pc.N + gc) >> 1] =
+                packHalf2x16(vec2(shC[idx], shC[idx + 1]));
+        }
+    }
+}
