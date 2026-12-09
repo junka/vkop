@@ -351,24 +351,30 @@ void main() {
     int a_off = b * M * K;
     int b_off = bmap_b * ((uPC.transB != 0) ? N * K : K * N);
 
-    for (int k0 = 0; k0 < K; k0 += CK) {
-        coopMatLoadTensorNV(
-            matA, uInputA.data, uint(a_off),
-            sliceTensorLayoutNV(layA, m0, WG_M, k0, CK));
-        // The slice is in the LAYOUT's own dimension order, and it is what
-        // selects the tile (see the header block: configure dimensions, then
-        // slice to the tile). transB slices (n0, K) and takes the swapping
-        // view; the direct layout slices (k0, n0).
-        if (uPC.transB != 0) {
+    // transB is uniform across the whole dispatch (it describes the weight's
+    // storage layout), so the branch belongs outside the K walk rather than in
+    // it. Kept as two loops rather than hoisting a bool: the body is short and
+    // this is what lets each copy hold one slice spelling.
+    if (uPC.transB != 0) {
+        for (int k0 = 0; k0 < K; k0 += CK) {
+            coopMatLoadTensorNV(
+                matA, uInputA.data, uint(a_off),
+                sliceTensorLayoutNV(layA, m0, WG_M, k0, CK));
             coopMatLoadTensorNV(
                 matB, uInputB.data, uint(b_off),
                 sliceTensorLayoutNV(layB, n0, WG_N, k0, CK), viewBT);
-        } else {
+            matC = coopMatMulAdd(matA, matB, matC);
+        }
+    } else {
+        for (int k0 = 0; k0 < K; k0 += CK) {
+            coopMatLoadTensorNV(
+                matA, uInputA.data, uint(a_off),
+                sliceTensorLayoutNV(layA, m0, WG_M, k0, CK));
             coopMatLoadTensorNV(
                 matB, uInputB.data, uint(b_off),
                 sliceTensorLayoutNV(layB, k0, CK, n0, WG_N));
+            matC = coopMatMulAdd(matA, matB, matC);
         }
-        matC = coopMatMulAdd(matA, matB, matC);
     }
 
     coopMatStore(matC, shC, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
