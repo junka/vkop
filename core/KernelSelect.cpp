@@ -1244,6 +1244,10 @@ bool tiled_w8a8_dp4a2_applies(const Ctx &c) {
 // claim the same node (this one needs f.a_int8, that one needs a float A).
 //
 // Gates, in the order they can fail:
+//   GEOMETRY        (kCoopmatI8Cm2TileM, kCoopmatI8Cm2TileK, kCoopmatI8Cm2TileN)
+//                   is a multiple of the device's cm2 flexible-dimensions
+//                   granularities -- checked first, because every other gate is
+//                   meaningless if the tile itself is not listed
 //   cm2_enabled     opt-in (VKOP_CM2) until a DeviceProfile row carries the
 //                   shape gate; see MatmulKnobs::cm2_enabled
 //   coopmat2        BOTH device features enabled (tensor addressing AND
@@ -1264,6 +1268,21 @@ bool tiled_w8a8_dp4a2_applies(const Ctx &c) {
 bool coopmat_i8_cm2_applies(const Ctx &c) {
     const MatmulShape &s = *c.s;
     const MatmulFeatures &f = *c.f;
+    // The GEOMETRY gate. Being specialized to (64, 32, 64) is only legal if the
+    // device's flexible-dimensions table lists granularities that divide it --
+    // and "it ran and gave the right answer" is NOT evidence, because a
+    // geometry the driver did not list is undefined behaviour that can silently
+    // agree. A -DCK=64 build of this very kernel was 3.4% faster and
+    // numerically correct on Ada, whose workgroup-scope rows stop at K%32.
+    //
+    // Checked against the kernel's own compile-time tile, so a WG_M/WG_N/CK
+    // change the table does not cover fails here instead of at dispatch.
+    if (!cooperative_matrix_geometry_ok(*c.dev, kCoopmatI8Cm2TileM,
+                                        kCoopmatI8Cm2TileN,
+                                        kCoopmatI8Cm2TileK,
+                                        /*sint8=*/true)) {
+        return false;
+    }
     return c.kn->cm2_enabled &&
            c.dev->coopmat2 &&
            c.av->coopmat2_i8 &&
@@ -1906,6 +1925,19 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.coopmat2 = dev.is_support_cm2_tensor_addressing() &&
                  dev.is_support_cm2_workgroup_scope();
     t.coopmat2_max_workgroup = dev.cm2_workgroup_scope_max_workgroup_size();
+    // The geometry the kernel may be specialized to, from the cm2
+    // flexible-dimensions table (NOT the KHR property list -- see
+    // DeviceTraits::coopmat2_flex_m). Read unconditionally: the accessors
+    // return 0 when nothing was enumerated, which
+    // cooperative_matrix_geometry_ok() treats as "no geometry", so a device
+    // without cm2 needs no separate branch.
+    t.coopmat2_flex_m = dev.cm2_flex_m_granularity();
+    t.coopmat2_flex_n = dev.cm2_flex_n_granularity();
+    t.coopmat2_flex_k = dev.cm2_flex_k_granularity(/*sint8=*/true);
+    t.coopmat2_flex_k_f16 = dev.cm2_flex_k_granularity(/*sint8=*/false);
+    t.coopmat2_flex_max_dim = dev.cm2_flexible_max_dimension();
+    t.coopmat2_int8_geometry = t.coopmat2_flex_k != 0;
+    t.coopmat2_fp16_geometry = t.coopmat2_flex_k_f16 != 0;
 #ifdef VK_NV_cooperative_vector
     t.cooperative_vector = dev.is_support_cooperative_vector();
     // The fp16 weight-GEMV combo (Thor combo 0): F16 in/matrix/bias/result.

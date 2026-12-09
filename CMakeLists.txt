@@ -1063,10 +1063,20 @@ execute_process(
             -fshader-stage=compute --target-env=vulkan1.3 -o ${SPIRV_FILE_CM2}
     RESULT_VARIABLE _cm2_result OUTPUT_QUIET ERROR_QUIET)
 if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
-    # WG_M=64 WG_N=64 is the measured winner at 4096^3 and the shipped
-    # default. The grid is (n/64, m/64, batch), so this tile is also what
-    # core::kCoopmatI8Cm2TileM/N must equal -- the two disagreeing would skip
-    # tiles silently.
+    # NO -D geometry here, on purpose. WG_M/WG_N/CK are the shader's own
+    # literals, and the host constants (core::kCoopmatI8Cm2TileM/N/K) are fixed
+    # the same way. Passing -D from CMake would not remove the duplication --
+    # the numbers would still be typed in twice -- it would only move them, and
+    # it would make the archive's geometry depend on a build variable that the
+    # C++ side cannot read at configure time.
+    #
+    # The coupling that DOES need enforcing is checked where it can actually be
+    # seen:
+    #   - the shader's #error rejects any CK the device would not list;
+    #   - cooperative_matrix_geometry_ok() rejects a tile the device does not
+    #     list, using the same constants the dispatch grid uses;
+    #   - the probe validates the built .spv against the host's tile.
+    # A mismatch therefore fails loudly instead of silently skipping tiles.
     add_custom_command(
         OUTPUT ${SPIRV_FILE_CM2}
         COMMAND ${GLSLC_EXECUTABLE} -c

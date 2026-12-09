@@ -132,7 +132,63 @@ struct DeviceTraits {
     // needs local_size_x <= this; 0 when cm2 is absent. The cm2 kernel's tile
     // is 256 threads, so a device reporting less cannot run it at all.
     uint32_t coopmat2_max_workgroup = 0;
+    // The geometry the cm2 kernel may be SPECIALIZED to. These are the
+    // GRANULARITIES from VK_NV_cooperative_matrix2's flexible-dimensions table
+    // (not the fixed shapes of VkCooperativeMatrixPropertiesKHR -- on Ada that
+    // table contributes no workgroup-scope row at all). A legal (M, N, K) is
+    // any multiple of them that also fits coopmat2_flex_max_dim.
+    //
+    // They are carried here rather than behind a VulkanDevice call because
+    // select_matmul() is a PURE function of DeviceTraits: the selector has no
+    // device handle, and a geometry gate that could not see the table would be
+    // exactly the hole this exists to close. 0 means "nothing enumerated",
+    // which every cooperative_matrix_geometry_ok() query rejects.
+    //
+    // MEASURED (Ada, driver 620.73.04): workgroup-scope rows are
+    //   M%16 N%16 K%16   (float)
+    //   M%16 N%16 K%32   (SINT8/UINT8/fp8)
+    // so the int8 kernel's CK=32 is listed and CK=64 is NOT -- a -DCK=64 build
+    // still ran and was 3.4% faster, i.e. undefined behaviour that happened to
+    // agree. That is why the gate below exists rather than a comment.
+    uint32_t coopmat2_flex_m = 0;
+    uint32_t coopmat2_flex_n = 0;
+    uint32_t coopmat2_flex_k = 0;   // the int8 (SINT8->SINT32) K granularity
+    uint32_t coopmat2_flex_k_f16 = 0; // the fp16->fp32 K granularity
+    uint32_t coopmat2_flex_max_dim = 0; // flexibleDimensionsMaxDimension
+    // True when the SINT8/SINT8->SINT32 workgroup row was enumerated at all.
+    // Distinct from `coopmat2` (the feature bits): a driver can enable the
+    // features and list no integer workgroup geometry.
+    bool coopmat2_int8_geometry = false;
+    bool coopmat2_fp16_geometry = false;
 };
+
+// Does the device list (M, N, K) as a legal workgroup-scope cm2 geometry for
+// this dtype? Mirrors VulkanDevice::supports_cm2_tile but is pure over traits,
+// so the selector can call it.
+//
+// A geometry is legal when it is a multiple of every granularity and no
+// dimension exceeds flexibleDimensionsMaxDimension. Granularity 0 means nothing
+// was enumerated, so the answer is "no" rather than a divide-by-zero.
+inline bool cooperative_matrix_geometry_ok(const DeviceTraits &t, uint32_t M,
+                                           uint32_t N, uint32_t K,
+                                           bool sint8) {
+    const uint32_t gm = t.coopmat2_flex_m, gn = t.coopmat2_flex_n;
+    const uint32_t gk = sint8 ? t.coopmat2_flex_k : t.coopmat2_flex_k_f16;
+    if (gm == 0 || gn == 0 || gk == 0) {
+        return false;
+    }
+    if (!(sint8 ? t.coopmat2_int8_geometry : t.coopmat2_fp16_geometry)) {
+        return false;
+    }
+    if (M % gm != 0 || N % gn != 0 || K % gk != 0) {
+        return false;
+    }
+    const uint32_t lim = t.coopmat2_flex_max_dim;
+    if (lim != 0 && (M > lim || N > lim || K > lim)) {
+        return false;
+    }
+    return true;
+}
 
 // Device matcher: a data description of the traits a profile row claims.
 //
@@ -515,11 +571,28 @@ constexpr int kCoopvecMBlkWide = VKOP_COOPVEC_MBLK_WIDE;
 constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
 
 // The cm2 int8 tile, matching shaders/buffer/matmul_coop_i8_cm2.comp's WG_M /
-// WG_N defaults. The dispatch grid is (n/WG_N, m/WG_M, batch), so the host and
-// the module must agree or tiles are silently skipped -- the same contract
-// every tile route in this file has.
+// WG_N / CK. The dispatch grid is (n/WG_N, m/WG_M, batch), so the host and the
+// module must agree or tiles are silently skipped -- the same contract every
+// tile route in this file has.
+//
+// TileK is not part of the grid: it is the cooperative matrix's K extent, which
+// the shader declares as CK and the geometry gate below checks against the
+// device's workgroup-scope K granularity. Keeping it a named constant is what
+// stops "the gate checks 32" from drifting away from "the shader compiles 32" --
+// a mismatch there would pass the gate for one geometry while dispatching
+// another, which is exactly the class of silent-wrong-answer bug this file has
+// been bitten by before.
+//
+// MEASURED (Ada, driver 620.73.04): workgroup-scope K granularity is 32 for
+// SINT8 and 16 for fp16, so 32 is the only legal int8 choice -- a -DCK=64 build
+// ran, was 3.4% faster, and returned the right answer, all under undefined
+// behaviour. Do not raise this without re-reading the device's
+// flexible-dimensions table; cooperative_matrix_geometry_ok() will refuse the
+// route if you do, which is the intended failure.
 constexpr int kCoopmatI8Cm2TileM = 64;
 constexpr int kCoopmatI8Cm2TileN = 64;
+constexpr int kCoopmatI8Cm2TileK = 32;
+
 // Workgroup width (local_size_x) of the VMM module. The kernel must return
 // BEFORE coopVecMatMulNV for a lane whose activation row is >= M, and that op
 // is collective across the workgroup -- a partial workgroup (M not a multiple

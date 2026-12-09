@@ -1610,6 +1610,17 @@ void test_coopmat_i8_cm2_route() {
     DeviceTraits dev = traits_dp4a();
     dev.coopmat2 = true;
     dev.coopmat2_max_workgroup = 256;
+    // The cm2 flexible-dimensions geometry, as Ada reports it: M%16 N%16 with
+    // K%32 for SINT8 (and K%16 for fp16), max dimension 1024. The selector
+    // gates on this, so a DeviceTraits without it selects nothing -- which is
+    // the point of pinning it here rather than hiding it behind a device call.
+    dev.coopmat2_flex_m = 16;
+    dev.coopmat2_flex_n = 16;
+    dev.coopmat2_flex_k = 32;
+    dev.coopmat2_flex_k_f16 = 16;
+    dev.coopmat2_flex_max_dim = 1024;
+    dev.coopmat2_int8_geometry = true;
+    dev.coopmat2_fp16_geometry = true;
     MatmulAvailability av = dp4a_modules();
     av.coopmat2_i8 = true;
     const MatmulShape prefill = sh(1, 256, 2048, 2048);
@@ -1666,6 +1677,47 @@ void test_coopmat_i8_cm2_route() {
     // here yet (see the shader's header).
     p = select_matmul(dev, prefill, w8a8(true), av, on_dp4a);
     CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // ---- the GEOMETRY gate ------------------------------------------------
+    // Everything above ran on a device that lists M%16 N%16 K%32. The checks
+    // below are the reason the granularities live in DeviceTraits at all, and
+    // they are the difference between this and a comment.
+    //
+    // Ada's workgroup-scope rows stop at K%32, which is why the kernel's CK is
+    // 32. A build with CK=64 measured 3.4% FASTER and numerically correct --
+    // undefined behaviour that happened to agree. A device that only lists
+    // K%32 must therefore NOT select a kernel specialized to CK=64; here the
+    // kernel is CK=32 and the device lists K%64, which is fine, so instead
+    // this pins the reverse: a device with NO enumerated geometry must refuse
+    // even when every other gate passes.
+    DeviceTraits no_geom = dev;
+    no_geom.coopmat2_flex_k = 0;
+    no_geom.coopmat2_int8_geometry = false;
+    p = select_matmul(no_geom, prefill, w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // A granularity the tile cannot satisfy must also refuse: M%32 with the
+    // kernel's WG_M = 64 still divides, so use a granularity that does not.
+    DeviceTraits bad_m = dev;
+    bad_m.coopmat2_flex_m = 48; // 64 % 48 != 0
+    p = select_matmul(bad_m, prefill, w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // The dimension ceiling is part of the gate too: a 1024 max with a 64x64
+    // tile is fine, but a device claiming a 32 ceiling cannot fit it.
+    DeviceTraits small_dim = dev;
+    small_dim.coopmat2_flex_max_dim = 32;
+    p = select_matmul(small_dim, prefill, w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // And the pure predicate, directly: the shipped tile is legal, a K that is
+    // not a multiple of 32 is not, and the dtype flag picks the right row --
+    // the fp16 K granularity here is 16, so K=48 passes for fp16 while it
+    // fails for SINT8.
+    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 32, true));
+    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true));
+    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 48, false));
+    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true));
 }
 
 int main() {

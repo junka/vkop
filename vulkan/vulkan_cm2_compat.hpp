@@ -64,6 +64,34 @@ typedef struct VkPhysicalDeviceCooperativeMatrix2PropertiesNV {
     uint32_t cooperativeMatrixWorkgroupScopeReservedSharedMemory;
 } VkPhysicalDeviceCooperativeMatrix2PropertiesNV;
 
+// The FLEXIBLE-DIMENSIONS property row. This is where a cm2 kernel's legal
+// geometry actually lives: unlike VkCooperativeMatrixPropertiesKHR, which
+// enumerates fixed (M, N, K) triples, this lists GRANULARITIES -- any M/N/K
+// that is a multiple of them is legal, bounded by
+// cooperativeMatrixFlexibleDimensionsMaxDimension. On Ada the KHR table has
+// ZERO workgroup-scope rows (measured), so a query written against it reports
+// that no workgroup geometry exists while the kernel plainly runs; this table
+// is the correct source.
+typedef struct VkCooperativeMatrixFlexibleDimensionsPropertiesNV {
+    VkStructureType sType;
+    void *pNext;
+    uint32_t MGranularity;
+    uint32_t NGranularity;
+    uint32_t KGranularity;
+    VkComponentTypeKHR AType;
+    VkComponentTypeKHR BType;
+    VkComponentTypeKHR CType;
+    VkComponentTypeKHR ResultType;
+    VkBool32 saturatingAccumulation;
+    VkScopeKHR scope;
+    uint32_t workgroupInvocations;
+} VkCooperativeMatrixFlexibleDimensionsPropertiesNV;
+
+typedef VkResult(VKAPI_PTR *
+                 PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV)(
+    VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
+    VkCooperativeMatrixFlexibleDimensionsPropertiesNV *pProperties);
+
 #endif // no cm2 in the build headers
 
 #endif // VKOP_VULKAN_CM2_COMPAT_HPP

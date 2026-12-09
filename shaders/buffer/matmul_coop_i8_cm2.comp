@@ -123,6 +123,17 @@ layout(local_size_x = 256) in;
 // K=2048/N=1024 band. BOTH are workgroup-scope cooperative matrices, which the
 // device must report (cooperativeMatrixWorkgroupScope) and which need the
 // dimension to be <= cooperativeMatrixFlexibleDimensionsMaxDimension.
+//
+// These are built-in literals, NOT build parameters: the archive build passes
+// no -D for them, so what ships is exactly what is written here. The #ifndef
+// guards only let a hand run of glslc try another geometry during measurement
+// (the archive is unaffected), and the #error pairs below reject a CK the
+// device would not list even then.
+//
+// The host's twins are core::kCoopmatI8Cm2TileM/N/K, fixed to these values. The
+// two are kept in step by the checks, not by a variable: a disagreement makes
+// the geometry gate refuse the route (grid mismatch would skip tiles silently),
+// and the probe reports the tile it actually dispatches.
 #ifndef WG_M
 #define WG_M 64
 #endif
@@ -132,10 +143,54 @@ layout(local_size_x = 256) in;
 
 #ifdef F16W
 #define ET float16_t
+#ifndef CK
 #define CK 16
+#endif
+#if CK != 16
+#error "fp16 cm2 tile: CK must be 16, the K granularity Ada lists for fp16"
+#endif
 #else
 #define ET int8_t
+#ifndef CK
 #define CK 32
+#endif
+// 32 is the ONLY legal int8 K here: the device's workgroup-scope rows carry
+// K%32 for SINT8. A CK=64 build compiles, runs, and is numerically correct --
+// which is why this is an #error and not a comment. core::kCoopmatI8Cm2TileK is
+// the host-side twin of this value and the geometry gate checks it.
+#if CK != 32
+#error "int8 cm2 tile: CK must be 32, the K granularity Ada lists for SINT8; a larger CK is unlisted geometry"
+#endif
+#endif
+
+// -DSC_DIMS: take the coopmat geometry from SPECIALIZATION constants instead of
+// compile-time literals, so ONE module serves every (WG_M, CK, WG_N) the device
+// lists. The host passes them via VkSpecializationInfo (constant_id 0/1/2).
+//
+// Why this has to be a specialization constant and not a push constant: the
+// shape is an OPERAND OF A TYPE. glslang emits
+//   OpTypeCooperativeMatrixKHR %int %uint_2 %SC_WGM %SC_WGN %uint_2
+// and those must be Id constants, not the result of an OpLoad. A spec constant
+// is folded to a literal before pipeline creation (the same mechanism
+// matmul_coop_i8.comp uses for its shared stride); a push constant cannot be.
+//
+// Verified on Ada (driver 620.73.04): one .spv, three --dims values
+// (64x32x64 / 64x64x64 / 64x128x64), all correct and each taking the time its
+// geometry predicts -- so the driver does re-specialize per pipeline rather
+// than ignoring the values. Note the cost: specialization happens at
+// vkCreatePipeline, so each geometry is still its own compiled pipeline. This
+// buys source/archive convenience and a cheap geometry search, not a runtime
+// knob.
+#ifdef SC_DIMS
+layout(constant_id = 0) const int SC_WGM = WG_M;
+layout(constant_id = 1) const int SC_CK = CK;
+layout(constant_id = 2) const int SC_WGN = WG_N;
+#undef WG_M
+#undef CK
+#undef WG_N
+#define WG_M SC_WGM
+#define CK SC_CK
+#define WG_N SC_WGN
 #endif
 
 layout(set = 0, binding = 0) buffer Out { uint data[]; } uOutput;

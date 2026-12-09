@@ -278,6 +278,8 @@ int main(int argc, char **argv) {
     const char *spv_path = nullptr;
     int M = 256, K = 2048, N = 1024, iters = 16;
     int batch = 1;
+    int dims_wgm = 64, dims_ck = 32, dims_wgn = 64;
+    bool dims_given = false;
     int CM = 16, CN = 16, SGM = 2, SGN = 4;
     bool transb = false, fp16 = false;
     uint32_t seed = 0x1234u;
@@ -310,6 +312,12 @@ int main(int argc, char **argv) {
                     die("--tile wants CMxCNxSGMxSGN or WGMxWGN");
                 }
             }
+        } else if (!std::strcmp(a, "--dims")) {
+            const char *v = next();
+            if (std::sscanf(v, "%dx%dx%d", &dims_wgm, &dims_ck, &dims_wgn) != 3) {
+                die("--dims wants WGMxCKxWGN");
+            }
+            dims_given = true;
         } else if (!std::strcmp(a, "--batch")) {
             batch = std::atoi(next());
             if (batch < 1) die("--batch wants >= 1");
@@ -727,12 +735,35 @@ int main(int argc, char **argv) {
     if (vkCreateShaderModule(dev, &smci, nullptr, &sm) != VK_SUCCESS) {
         die("vkCreateShaderModule");
     }
+    // --dims WGMxCKxWGN: specialize a -DSC_DIMS build's geometry. Three uint
+    // specialization constants, ids 0/1/2, matching the shader's declaration
+    // order. This is what tells a driver that the OpTypeCooperativeMatrixKHR
+    // shape operands are constants -- if it refuses, the extension cannot be
+    // driven from one module.
+    VkSpecializationMapEntry spec_entries[3] = {};
+    uint32_t spec_data[3] = {64u, 32u, 64u};
+    VkSpecializationInfo spec_info{};
+    if (dims_given) {
+        spec_data[0] = static_cast<uint32_t>(dims_wgm);
+        spec_data[1] = static_cast<uint32_t>(dims_ck);
+        spec_data[2] = static_cast<uint32_t>(dims_wgn);
+        for (int i = 0; i < 3; i++) {
+            spec_entries[i].constantID = static_cast<uint32_t>(i);
+            spec_entries[i].offset = static_cast<uint32_t>(i * sizeof(uint32_t));
+            spec_entries[i].size = sizeof(uint32_t);
+        }
+        spec_info.mapEntryCount = 3;
+        spec_info.pMapEntries = spec_entries;
+        spec_info.dataSize = sizeof(spec_data);
+        spec_info.pData = spec_data;
+    }
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = sm;
     cpci.stage.pName = "main";
+    cpci.stage.pSpecializationInfo = dims_given ? &spec_info : nullptr;
     cpci.layout = layout;
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult pr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci,

@@ -14,6 +14,11 @@
 
 #include "core/KernelSelect.hpp"
 #include "vulkan/VMA.hpp"
+// The cm2 property structs, for the same reason the .cpp includes it: this
+// project builds against 1.3.275 headers that predate VK_NV_cooperative_matrix2,
+// and the workgroup-scope query below names them. The header collapses to
+// nothing on a 1.4+ toolchain.
+#include "vulkan/vulkan_cm2_compat.hpp"
 
 namespace vkop {
 
@@ -195,6 +200,11 @@ class VulkanDevice {
 #ifdef VK_KHR_cooperative_matrix
     void queryCooperativeMatrixProperties();
 #endif
+    // Enumerate VK_NV_cooperative_matrix2's flexible-dimensions table: the
+    // granulariy rows that say which (M, N, K) a workgroup-scope cm2 kernel may
+    // be specialized to. Not the same source as queryCooperativeMatrixProperties
+    // -- measured on Ada, the KHR table contributes zero workgroup-scope rows.
+    void queryCm2FlexibleProperties();
 #ifdef VK_NV_cooperative_vector
     // Enumerate the VkCooperativeVectorPropertiesNV combo list. Prefers the
     // loader's vkGetPhysicalDeviceCooperativeVectorPropertiesNV; falls back to
@@ -597,6 +607,105 @@ class VulkanDevice {
         return false;
     }
 #endif
+    // WORKGROUP-scope cooperative matrix eligibility, the query the cm2 kernel
+    // must pass before any geometry is chosen.
+    //
+    // The supports_coopmat_*_tile helpers above all match
+    // VK_SCOPE_SUBGROUP_KHR, which is what the KHR kernels declare. A cm2
+    // kernel declares gl_ScopeWorkgroup, and a workgroup-scope matrix is a
+    // DIFFERENT property row -- so a geometry can be listed for subgroups and
+    // absent for workgroups, and keying a cm2 kernel on the subgroup query
+    // would admit tiles the driver cannot run.
+    //
+    // This is the query that makes "is (M, K, N) legal?" answerable before
+    // changing a geometry, which is the check 8x8x32 on Ada taught us to make:
+    // that shape compiles, creates a pipeline, and returns zeros.
+    //
+    // The geometry comes from the FLEXIBLE-DIMENSIONS table,
+    // not from VkCooperativeMatrixPropertiesKHR. Measured on Ada (driver
+    // 620.73.04): the KHR table has ZERO workgroup-scope rows, so a query
+    // written against it answers "no workgroup geometry exists" while the
+    // kernel plainly runs. The cm2 table lists GRANULARITIES instead of fixed
+    // shapes -- any M/N/K that is a multiple of them is legal, up to
+    // cooperativeMatrixFlexibleDimensionsMaxDimension.
+    //
+    // `sint8` picks the SINT8/SINT8->SINT32 row; false picks fp16->fp32.
+    bool supports_cm2_tile(uint32_t M, uint32_t N, uint32_t K,
+                           bool sint8) const {
+        for (const auto &p : cm2_flex_props_) {
+            if (p.scope != VK_SCOPE_WORKGROUP_KHR) {
+                continue;
+            }
+            if (p.MGranularity == 0 || p.NGranularity == 0 ||
+                p.KGranularity == 0) {
+                continue;
+            }
+            const bool type_ok =
+                sint8 ? (p.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                         p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                         p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+                      : (p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                         p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                         p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR);
+            if (!type_ok) {
+                continue;
+            }
+            if (M % p.MGranularity == 0 && N % p.NGranularity == 0 &&
+                K % p.KGranularity == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // The raw flexible-dimensions rows, for [devcaps] and for a caller that
+    // wants to enumerate granularities rather than test one shape.
+    const std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> &
+    cm2_flexible_props() const {
+        return cm2_flex_props_;
+    }
+    // The K granularity for a dtype. core/KernelSelect's DeviceTraits carries
+    // these as scalars (the selector is pure and has no device handle), so this
+    // is what device_traits_from() reads. 0 = no such row was enumerated.
+    uint32_t cm2_flex_k_granularity(bool sint8) const {
+        for (const auto &p : cm2_flex_props_) {
+            if (p.scope != VK_SCOPE_WORKGROUP_KHR || p.KGranularity == 0) {
+                continue;
+            }
+            if (sint8) {
+                if (p.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+                    return p.KGranularity;
+                }
+            } else if (p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                       p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                return p.KGranularity;
+            }
+        }
+        return 0;
+    }
+    // The M/N granularity (identical across the workgroup rows on every device
+    // seen so far, but read from the table rather than assumed).
+    uint32_t cm2_flex_m_granularity() const {
+        for (const auto &p : cm2_flex_props_) {
+            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.MGranularity != 0) {
+                return p.MGranularity;
+            }
+        }
+        return 0;
+    }
+    uint32_t cm2_flex_n_granularity() const {
+        for (const auto &p : cm2_flex_props_) {
+            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.NGranularity != 0) {
+                return p.NGranularity;
+            }
+        }
+        return 0;
+    }
+    uint32_t cm2_flexible_max_dimension() const {
+        return m_cm2_flexible_max_dim_;
+    }
     bool is_support_descriptor_update_after_bind() const {
         return m_support_descriptor_update_after_bind_;
     }
@@ -716,6 +825,11 @@ class VulkanDevice {
     // headers (this project builds against 1.3.275, see vulkan_cm2_compat.hpp).
     //   max_wg: the local-size ceiling a gl_ScopeWorkgroup matrix imposes.
     //   reserved_shared: shared memory the driver takes out of the budget.
+    // The cm2 flexible-dimensions rows (granularities per dtype/scope),
+    // enumerated once at device init. See supports_cm2_tile.
+    std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV>
+        cm2_flex_props_;
+    uint32_t m_cm2_flexible_max_dim_ = 0;
     uint32_t m_cm2_workgroup_scope_max_wg_ = 0;
     uint32_t m_cm2_workgroup_scope_reserved_smem_ = 0;
     // deviceID from the loader's VkPhysicalDeviceProperties, kept so the

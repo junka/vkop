@@ -578,9 +578,12 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         cm2_properties.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize;
     m_cm2_workgroup_scope_reserved_smem_ =
         cm2_properties.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+    m_cm2_flexible_max_dim_ =
+        cm2_properties.cooperativeMatrixFlexibleDimensionsMaxDimension;
     LOG_INFO("cm2 workgroup-scope max workgroup %u, reserved shared %u B",
              m_cm2_workgroup_scope_max_wg_,
              m_cm2_workgroup_scope_reserved_smem_);
+    queryCm2FlexibleProperties();
 #ifdef VK_NV_cuda_kernel_launch
     LOG_INFO("CUDA kernel launch compute capability %u.%u",
              cuda_properties.computeCapabilityMajor,
@@ -643,6 +646,76 @@ void VulkanDevice::queryCooperativeMatrixProperties() {
     }
 }
 #endif
+
+// VK_NV_cooperative_matrix2's geometry table. This -- not
+// vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR -- is what a workgroup-
+// scope kernel has to be checked against: the KHR table enumerates fixed
+// shapes and, on Ada, contains no workgroup-scope row at all, so a query
+// written against it reports "nothing legal" for a kernel that runs fine.
+//
+// The rows carry GRANULARITIES (MGranularity/NGranularity/KGranularity): any
+// M/N/K that is a multiple of them is legal, bounded by
+// cooperativeMatrixFlexibleDimensionsMaxDimension. supports_cm2_tile() does
+// that division test.
+void VulkanDevice::queryCm2FlexibleProperties() {
+    // Nothing to enumerate when the extension did not arrive or the driver
+    // reported no flexible-dimensions support: the trampoline for the NV query
+    // may still be non-NULL on an old loader, and calling it tail-jumps into
+    // an empty dispatch slot (same failure mode the coopmat query documents).
+    if (m_cm2_workgroup_scope_max_wg_ == 0) {
+        return;
+    }
+#if defined(VK_NV_cooperative_matrix2) ||     defined(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME)
+    auto fn =
+        reinterpret_cast<
+            PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV>(
+            vkGetInstanceProcAddr(
+                VulkanInstance::getVulkanInstance().getInstance(),
+                "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV"));
+    if (!fn) {
+        LOG_WARN("cm2: flexible-dimensions entry point unavailable");
+        return;
+    }
+    uint32_t count = 0;
+    if (fn(physicalDevice_, &count, nullptr) != VK_SUCCESS || count == 0) {
+        LOG_WARN("cm2: no flexible-dimensions rows");
+        return;
+    }
+    VkCooperativeMatrixFlexibleDimensionsPropertiesNV blank = {};
+    blank.sType =
+        VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV;
+    cm2_flex_props_.assign(count, blank);
+    if (fn(physicalDevice_, &count, cm2_flex_props_.data()) != VK_SUCCESS) {
+        cm2_flex_props_.clear();
+        return;
+    }
+    for (const auto &p : cm2_flex_props_) {
+        // NDEBUG compiles LOG_INFO away, which would leave `p` unused under
+        // -Werror. Same guard queryCooperativeMatrixProperties uses.
+        (void)p;
+        LOG_INFO("cm2 flex: M%%%u N%%%u K%%%u A=%d B=%d C=%d R=%d scope=%d wg=%u",
+                 p.MGranularity, p.NGranularity, p.KGranularity,
+                 static_cast<int>(p.AType), static_cast<int>(p.BType),
+                 static_cast<int>(p.CType), static_cast<int>(p.ResultType),
+                 static_cast<int>(p.scope), p.workgroupInvocations);
+    }
+    if (const char *env = std::getenv("VKOP_DEVCAPS");
+        env != nullptr && std::strcmp(env, "1") == 0) {
+        std::fprintf(stderr, "[devcaps] cm2 flexible rows: %zu\n",
+                     cm2_flex_props_.size());
+        for (const auto &p : cm2_flex_props_) {
+            std::fprintf(stderr,
+                         "[devcaps]   M%%%u N%%%u K%%%u A=%d B=%d C=%d R=%d "
+                         "scope=%d wg=%u\n",
+                         p.MGranularity, p.NGranularity, p.KGranularity,
+                         static_cast<int>(p.AType), static_cast<int>(p.BType),
+                         static_cast<int>(p.CType),
+                         static_cast<int>(p.ResultType),
+                         static_cast<int>(p.scope), p.workgroupInvocations);
+        }
+    }
+#endif
+}
 
 #ifdef VK_NV_cooperative_vector
 void VulkanDevice::queryCooperativeVectorProperties() {
@@ -1653,6 +1726,17 @@ void VulkanDevice::dumpShaderCapabilities() const {
                  "[devcaps] %-30s max_wg=%u reserved_shared=%u B\n",
                  "cm2_facts", m_cm2_workgroup_scope_max_wg_,
                  m_cm2_workgroup_scope_reserved_smem_);
+    // The geometry the cm2 kernel may be specialized to, as the traits the
+    // selector gates on -- printed next to the facts so "why did the route
+    // refuse" is answerable without a debugger.
+    std::fprintf(stderr,
+                 "[devcaps] %-30s M%%%u N%%%u K%%%u(int8)/%u(fp16) "
+                 "max_dim=%u int8=%s fp16=%s\n",
+                 "cm2_geometry", t.coopmat2_flex_m, t.coopmat2_flex_n,
+                 t.coopmat2_flex_k, t.coopmat2_flex_k_f16,
+                 t.coopmat2_flex_max_dim,
+                 t.coopmat2_int8_geometry ? "yes" : "no",
+                 t.coopmat2_fp16_geometry ? "yes" : "no");
 #ifdef VK_NV_cooperative_vector
     std::fprintf(stderr,
                  "[devcaps] %-30s stages=0x%x components=%u combos=%zu "
