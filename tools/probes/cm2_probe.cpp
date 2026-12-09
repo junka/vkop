@@ -847,17 +847,24 @@ int main(int argc, char **argv) {
     pc.epi_scale = a_scale;
     pc.rep = 1;
     pc.b_shared = 0;
-    // --tile also accepts WGMxWGN (two numbers) for a workgroup-scope kernel:
-    // the grid is then N/WGN x M/WGM with one workgroup tile.
+    // --tile also accepts WGMxWGN (two numbers) for a workgroup-scope kernel.
+    //
+    // GRID ORDER MUST MATCH THE SHADER: x is M, y is N. The kernel maps
+    // m0 = WorkGroupID.x * WG_M and n0 = WorkGroupID.y * WG_N (a deliberate
+    // transpose of the obvious mapping -- it is what keeps one weight column
+    // block resident in L2, see the GRID ORDER note in
+    // matmul_coop_i8_cm2.comp). Send this the other way round and every
+    // workgroup computes a tile at the wrong origin: the first row block comes
+    // out right by luck and everything past the first tile is zero.
     const bool wg_scope = SGM == 0;
     const uint32_t gx = wg_scope
-                            ? (static_cast<uint32_t>(N) + CN - 1) / CN
-                            : (static_cast<uint32_t>(N) + CN * SGN - 1) /
-                                  (CN * SGN);
-    const uint32_t gy = wg_scope
                             ? (static_cast<uint32_t>(M) + CM - 1) / CM
                             : (static_cast<uint32_t>(M) + CM * SGM - 1) /
                                   (CM * SGM);
+    const uint32_t gy = wg_scope
+                            ? (static_cast<uint32_t>(N) + CN - 1) / CN
+                            : (static_cast<uint32_t>(N) + CN * SGN - 1) /
+                                  (CN * SGN);
     // Workgroup scope has one tile per dispatch; the subgroup-scope form
     // covers CM*SGM by CN*SGN.
     const int tile_m = wg_scope ? CM : CM * SGM;

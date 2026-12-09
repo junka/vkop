@@ -1088,7 +1088,13 @@ int main(int argc, char **argv) {
         return 2;
     }
     Logger::getInstance().setLevel(LOG_ERROR);
-    vkop::dev::seed_shader_archive_from_build_tree();
+    // b3 cannot read the CMake-baked local path (/home/gwm is unreadable by
+    // the wjj account), so allow an explicit archive like the probes do.
+    if (const char *archive = std::getenv("VKOP_ADA_ARCHIVE")) {
+        vkop::core::ShaderArchive::set_process_default(archive);
+    } else {
+        vkop::dev::seed_shader_archive_from_build_tree();
+    }
     const auto &phydevs = VulkanInstance::getVulkanInstance().getPhysicalDevices();
     if (args.dev < 0 || args.dev >= static_cast<int>(phydevs.size())) {
         std::printf("no vulkan device %d\n", args.dev);
