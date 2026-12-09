@@ -352,6 +352,59 @@ struct DeviceProfile {
     // is refused by the module probe rather than clamped.
     int coop_shared_stride_align = 16;
 
+    // Whether the cm2 fp16 route may REPLACE the split-K cooperative matrix
+    // automatically on this class. false = opt-in only (VKOP_CM2), which is the
+    // shipped default for every device that has not run the measurement.
+    //
+    // It is a bool and not a rows threshold on purpose. The measured win is not
+    // a function of one shape dimension: cm2 beats coopmat1 by 1.2-7.3x wherever
+    // coopmat1 falls back to its SPLIT-K form, and is a wash (0.98-1.01x) or a
+    // small loss against the non-split form -- m=1024 breaks a pure m floor
+    // (coopmat1 is non-split there yet cm2 still wins 1.4x on the wider shapes),
+    // and m=512/N=2048 has cm2 LOSING. A fitted rows threshold would therefore
+    // claim shapes it ties or loses on.
+    //
+    // What the two groups DO separate on is the engine's own reason for
+    // splitting: coopmat_select_smart() splits when the tile grid cannot fill
+    // the device. So the takeover is keyed on that decision directly -- see
+    // select_matmul's cm2 arm -- and this flag only says "this class measured
+    // it and wants the takeover". No number to drift.
+    //
+    // Measured on b3 / RTX 4000 Ada (620.73, bench_route --rounds 1, fp16,
+    // m=64..1024 x N=1024..4096; coopmat1 via VKOP_NO_TILE, cm2 via VKOP_CM2,
+    // same run; err identical route for route at 2.7e-04..4.2e-04):
+    //   coopmat1 takes sklast: 156->125 357->125 562->134 763->265   (m=64)
+    //                          919->125 571->125 1105->135 1505->267 (m=128)
+    //                          578->124 1116->131                     (m=256)
+    //                          1124->128                             (m=512)
+    //   coopmat1 takes plain:  283 vs 281 550 vs 559                   (m=256)
+    //                          289 vs 277 607 vs 427 1187->866        (m=512)
+    //                          297 vs 271 587->425 1239->833
+    //                          2432->1676                            (m=1024)
+    bool coop_f16_cm2_auto = false;
+
+    // Whether the cm2 INT8 route may replace what the byte cascade would
+    // otherwise pick. false = opt-in only (VKOP_CM2), the shipped default.
+    //
+    // Simpler than the fp16 flag above, because the measurement is simple: cm2
+    // int8 beats its alternative on EVERY m and every prefill projection. b3 /
+    // RTX 4000 Ada (bench_route --rounds 1, int8 A x int8 B, W8A8, err equal
+    // route for route at 2.8e-03..3.4e-03):
+    //
+    //   m      k/v    q/o    down   gate_up  sq4k     (cm2/dp4a speedup)
+    //   16    1.45x  1.40x  1.32x   1.59x    1.38x
+    //   64    1.39x  1.36x  1.37x   1.60x    1.37x
+    //   256   1.50x  1.59x  1.53x   1.58x    1.34x
+    //   1024  1.72x  1.61x  1.57x   1.68x    1.69x
+    //
+    // And against what the engine ACTUALLY picks when VKOP_DP4A is off (the
+    // shipped default, tiled): 4.2-4.8x, since dp4a is itself opt-in. So unlike
+    // the fp16 flag there is no shape band to carve out -- only the operand
+    // contract the route already enforces (int8 A from a QuantizeLinear, even
+    // N, K % 32) and the decode floor (batch*m > 8) separating it from the
+    // split-K GEMV.
+    bool coop_i8_cm2_auto = false;
+
     // coopvec shared-matrix VMM tile ladder. The module is built in three M_BLK
     // variants (32/64/128 columns of W per invocation, kCoopvecMBlk / Mid /
     // Wide); the selector picks the WIDEST rung whose m threshold is met AND
@@ -397,6 +450,7 @@ struct DeviceProfile {
 
 // First matching row wins; the last row is the generic default.
 const DeviceProfile &device_profile_for(const DeviceTraits &traits);
+
 
 // Built-in row lookup by profile name, for a CSV row's `base` column.
 // Returns nullptr when the name is not a built-in profile.
@@ -593,12 +647,22 @@ constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
 // behaviour. Do not raise this without re-reading the device's
 // flexible-dimensions table; cooperative_matrix_geometry_ok() will refuse the
 // route if you do, which is the intended failure.
-constexpr int kCoopmatI8Cm2TileM = 64;
-constexpr int kCoopmatI8Cm2TileN = 64;
+// M and N come from CMake so the host grid and the .spv the archive carries are
+// the SAME numbers by construction (the coopvec M_BLK rungs use this pattern).
+// Hard-coding them here and passing them to glslc separately is what would let
+// the two drift; a drift skips or double-covers tiles and the only symptom is a
+// wrong answer on some shapes.
+#ifndef VKOP_CM2_TILE_M
+#define VKOP_CM2_TILE_M 64
+#endif
+#ifndef VKOP_CM2_TILE_N
+#define VKOP_CM2_TILE_N 64
+#endif
+constexpr int kCoopmatI8Cm2TileM = VKOP_CM2_TILE_M;
+constexpr int kCoopmatI8Cm2TileN = VKOP_CM2_TILE_N;
+// K is NOT a build switch: 32 is the only granularity Ada lists for SINT8 and
+// 16 for fp16 (see the shader's #error and DeviceTraits::coopmat2_flex_k).
 constexpr int kCoopmatI8Cm2TileK = 32;
-// The fp16 build's K extent. 16, not 32: the device lists K%16 for the fp16
-// workgroup rows (and K%32 for SINT8), so the two dtypes have different tiles
-// from the same source. M/N stay 64x64.
 constexpr int kCoopmatF16Cm2TileK = 16;
 
 // Workgroup width (local_size_x) of the VMM module. The kernel must return
@@ -847,6 +911,11 @@ struct MatmulKnobs {
     // switch that keeps the features off the device entirely; this one only
     // tells the selector whether to prefer the route when the module did build.
     bool cm2_enabled = false;
+    // VKOP_NO_CM2_AUTO: keep the DeviceProfile's automatic takeover off, so an
+    // A/B against the route cm2 replaces stays possible on a class that has
+    // turned it on. Distinct from VKOP_NO_CM2 (VulkanDevice) which removes the
+    // feature bits entirely and from VKOP_CM2 which forces the route ON.
+    bool cm2_auto_disabled = false;
     // VKOP_COOP_SPLITK=1: opt-in coopmat + split-K hybrid kernel. When set,
     // the selector may route fp16 coopmat shapes through kCoopmatSplitK,
     // which dispatches multiple K slices of the coopmat main pass + one
@@ -862,6 +931,33 @@ struct MatmulKnobs {
     // a test can pin it by value, like every other switch here.
     bool trace = false;
 };
+
+// Should the cm2 fp16 route be OFFERED (probed, built, selectable)? Two ways
+// in, and they must agree wherever they are asked:
+//   - VKOP_CM2, the opt-in switch, which works on any device that exposes the
+//     features and is how a class is measured before it has a profile row;
+//   - the class's DeviceProfile, once that class has run that measurement.
+//
+// This lives here rather than in the selector because the two callers sit on
+// opposite sides of the selection: ops/MatMul.hpp decides whether to BUILD and
+// PROBE the module (MatmulAvailability), and core/KernelSelect.cpp decides
+// whether to PICK it. When only the selector knew about the profile, the
+// module was never built and every gate downstream saw an unavailable route --
+// the route could not fire however the selector was written.
+inline bool cm2_f16_route_offered(const DeviceProfile &prof,
+                                  const MatmulKnobs &knobs) {
+    if (knobs.cm2_auto_disabled) return false;
+    return knobs.cm2_enabled || prof.coop_f16_cm2_auto;
+}
+
+// Same question for the int8 sibling. A separate function rather than a
+// parameter because the two arms are enabled by separate measurements and a
+// class may have run one and not the other.
+inline bool cm2_i8_route_offered(const DeviceProfile &prof,
+                                 const MatmulKnobs &knobs) {
+    if (knobs.cm2_auto_disabled) return false;
+    return knobs.cm2_enabled || prof.coop_i8_cm2_auto;
+}
 
 MatmulKnobs matmul_knobs_from_env();
 

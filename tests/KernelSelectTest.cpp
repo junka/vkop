@@ -1610,6 +1610,10 @@ void test_coopmat_i8_cm2_route() {
     DeviceTraits dev = traits_dp4a();
     dev.coopmat2 = true;
     dev.coopmat2_max_workgroup = 256;
+    // Match the native-mma16 (Ada) profile row, which is the one carrying the
+    // cm2 flags: DriverKind::kOther + discrete + the 16x16x16 fp16 tile.
+    dev.coopmat = true;
+    dev.coopmat_fp16_16x16x16 = true;
     // The cm2 flexible-dimensions geometry, as Ada reports it: M%16 N%16 with
     // K%32 for SINT8 (and K%16 for fp16), max dimension 1024. The selector
     // gates on this, so a DeviceTraits without it selects nothing -- which is
@@ -1630,10 +1634,16 @@ void test_coopmat_i8_cm2_route() {
     MatmulKnobs on_dp4a = on;
     on_dp4a.dp4a_enabled = true;
 
-    // Default OFF: same device/shape/availability, the dp4a tile keeps it.
+    // This device carries the profile flag, so the route is ON by default --
+    // that is the flag's whole purpose (a class that measured it should not
+    // need an env var). The kill switch is what turns it back off for an A/B.
     MatmulPlan def = select_matmul(dev, prefill, w8a8(), av, MatmulKnobs());
-    CHECK(def.route != MatmulRoute::kCoopmatI8Cm2);
-    // Opted in: cm2 claims the shape, and it sits above the dp4a row.
+    CHECK_ROUTE(def, kCoopmatI8Cm2);
+    MatmulKnobs km2_off;
+    km2_off.cm2_auto_disabled = true;
+    MatmulPlan off = select_matmul(dev, prefill, w8a8(), av, km2_off);
+    CHECK(off.route != MatmulRoute::kCoopmatI8Cm2);
+    // Opted in alongside dp4a: cm2 still wins, and it sits above that row.
     CHECK_ROUTE(select_matmul(dev, prefill, w8a8(), av, on_dp4a),
                 kCoopmatI8Cm2);
 
@@ -1677,6 +1687,36 @@ void test_coopmat_i8_cm2_route() {
     // here yet (see the shader's header).
     p = select_matmul(dev, prefill, w8a8(true), av, on_dp4a);
     CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // ---- the DeviceProfile arms -------------------------------------------
+    // A class that has measured the route offers it WITHOUT VKOP_CM2. That is
+    // the whole point of the profile flag, and it has to be asserted on both
+    // dtypes: the flag is what makes ops/MatMul probe and build the module, so
+    // a selector that ignored it would look for a pipeline nobody created (the
+    // exact failure the fp16 arm hit before cm2_*_route_offered was shared).
+    CHECK(device_profile_for(dev).coop_f16_cm2_auto);
+    CHECK(device_profile_for(dev).coop_i8_cm2_auto);
+    const MatmulKnobs plain;  // no VKOP_CM2
+    CHECK(cm2_f16_route_offered(device_profile_for(dev), plain));
+    CHECK(cm2_i8_route_offered(device_profile_for(dev), plain));
+    // VKOP_NO_CM2_AUTO is the kill switch an A/B needs on such a class.
+    MatmulKnobs killed;
+    killed.cm2_auto_disabled = true;
+    CHECK(!cm2_f16_route_offered(device_profile_for(dev), killed));
+    CHECK(!cm2_i8_route_offered(device_profile_for(dev), killed));
+    // And VKOP_CM2 forces it on regardless of the profile.
+    MatmulKnobs forced;
+    forced.cm2_enabled = true;
+    CHECK(cm2_f16_route_offered(device_profile_for(dev), forced));
+
+    // fp16 via the profile alone (no knob): the takeover only fires where the
+    // cooperative path would have split K, so a shape with plenty of workgroups
+    // keeps plain coopmat.
+    MatmulAvailability f16av = coop_modules();
+    f16av.coopmat2_f16 = true;
+    CHECK_ROUTE(select_matmul(dev, sh(1, 256, 2048, 2048), fp16_w(), f16av,
+                              plain),
+                kCoopmatF16Cm2);
 
     // ---- the GEOMETRY gate ------------------------------------------------
     // Everything above ran on a device that lists M%16 N%16 K%32. The checks

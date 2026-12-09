@@ -263,9 +263,26 @@ shared int shC[WG_M * WG_N];
 #endif
 
 void main() {
+    // GRID ORDER: x = M, y = N. This is the transpose of the obvious mapping
+    // (x = N), and it exists to keep ONE weight block resident across a whole
+    // column of M tiles.
+    //
+    // The device dispatches workgroups in x-fastest order, so with x = N a
+    // wavefront is a single M row reading many different B blocks: A is shared
+    // (good) but every B block is touched once and evicted. The reuse that
+    // matters is the other one -- B's N-block is read by EVERY M tile, so
+    // scheduling the M tiles of one N column together lets B stay in L2 for the
+    // whole column instead of being re-fetched per M row.
+    //
+    // Measured on b3 / RTX 4000 Ada, and the reason this matters at all: the
+    // route is L2-capacity bound, not compute or DRAM bound. N=8192 (B = 33.6
+    // MB, inside the 48 MB L2) runs 22.1 TF/s; N=12288 (B = 50.3 MB, past it)
+    // collapses to 14.1 while doing only 1.5x the work. A shapes column's
+    // weight block being reused is what decides which side of that cliff a
+    // shape lands on.
     int b = int(gl_WorkGroupID.z);
-    int m0 = int(gl_WorkGroupID.y) * WG_M;
-    int n0 = int(gl_WorkGroupID.x) * WG_N;
+    int m0 = int(gl_WorkGroupID.x) * WG_M;
+    int n0 = int(gl_WorkGroupID.y) * WG_N;
     uint tid = gl_LocalInvocationIndex;
 
     int M = uPC.M;

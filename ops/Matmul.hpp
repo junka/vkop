@@ -995,15 +995,29 @@ class MatMulBuffer : public BufferFactory {
         // Which input the kernels bind as A this round. Stays 0 (the int8 one)
         // while DP4A is reachable; see the fallback switch after selection.
         int a_index = 0;
-        // DP4A off for this process or this weight: the float fallback is the
-        // only kernel that can run, so take it before the gates read A.
-        if (a_int8_raw && a_fallback_ok &&
-            !(core::matmul_knobs().dp4a_enabled && weight_int8)) {
+        // Switch to the float fallback only when NOTHING can consume an int8 A.
+        // Two routes can: the DP4A pair, and the cm2 int8 kernel -- which was
+        // keyed on VKOP_CM2 but could never be reached, because this test only
+        // asked about dp4a. With VKOP_CM2 set and VKOP_DP4A unset the fallback
+        // was taken unconditionally and every int8 gate downstream saw a float
+        // activation: the route was unreachable however its own predicate was
+        // written, and the symptom was a silent slide onto the fp32 tile.
+        const bool any_int8_route = (core::matmul_knobs().dp4a_enabled ||
+                                     core::cm2_i8_route_offered(
+                                         core::device_profile_for(
+                                             m_dev_->device_traits()),
+                                         core::matmul_knobs())) &&
+                                    weight_int8;
+        if (a_int8_raw && a_fallback_ok && !any_int8_route) {
             a_index = 3;
         }
         const bool a_int8 = a_int8_raw && a_index == 0;
-        const bool a_int8_candidate =
-            a_int8 && core::matmul_knobs().dp4a_enabled && weight_int8;
+        // "Some int8-A route may serve this node" -- the guard for the
+        // require_float_elem check below, not a routing decision. It has to
+        // name every route that can read an int8 A, or the check fires on a
+        // node one of them was about to take: with VKOP_CM2 on and VKOP_DP4A
+        // off this was false and the op threw before selection ever ran.
+        const bool a_int8_candidate = a_int8 && weight_int8 && any_int8_route;
         // A bf16 ACTIVATION (--act bf16). Operator::onExecute has
         // already held every float operand of this node to bf16 (so B is a
         // bf16 weight or activation, the output is bf16, and nothing is
@@ -1679,8 +1693,20 @@ class MatMulBuffer : public BufferFactory {
         // archive carries the module and the driver accepted it. A refusal
         // clears the bit and re-runs the table, which falls through to
         // tiled_w8a8_dp4a / the fp32 tile.
-        sel_av.coopmat2_i8 = core::matmul_knobs().cm2_enabled;
-        sel_av.coopmat2_f16 = core::matmul_knobs().cm2_enabled;
+        // Offered by VKOP_CM2 or by the class's DeviceProfile, exactly as the
+        // fp16 arm below -- this flag is what makes the module get probed and
+        // built, so a selector-only gate would look for a missing pipeline.
+        sel_av.coopmat2_i8 = core::cm2_i8_route_offered(
+            core::device_profile_for(m_dev_->device_traits()),
+            core::matmul_knobs());
+        // The fp16 route is also offered by a class's DeviceProfile, once that
+        // class has measured it. It has to be asked HERE as well as in the
+        // selector: this flag is what makes ops/MatMul probe and build the
+        // module, so a selector-only gate would look for a pipeline that was
+        // never created.
+        sel_av.coopmat2_f16 = core::cm2_f16_route_offered(
+            core::device_profile_for(m_dev_->device_traits()),
+            core::matmul_knobs());
 
         // Process-wide: the env knobs are resolved once, by core/KernelSelect.
         const core::MatmulKnobs &sel_knobs = core::matmul_knobs();
@@ -3384,8 +3410,11 @@ class MatMulBuffer : public BufferFactory {
             pipe->updateDescriptorSets(ds_writes_);
             m_cmd_->bind(*pipe, dset[m_id_]);
             m_cmd_->push_constants(*pipe, sizeof(para_), &para_);
-            dispatch_and_record(UP_DIV(n, core::kCoopmatI8Cm2TileN),
-                                UP_DIV(m, core::kCoopmatI8Cm2TileM), batch,
+            // x = M, y = N: matches the kernel's grid mapping, which puts the
+            // M tiles of one N column adjacent in dispatch order so the weight
+            // block they share stays in L2 (see the shader's GRID ORDER note).
+            dispatch_and_record(UP_DIV(m, core::kCoopmatI8Cm2TileM),
+                                UP_DIV(n, core::kCoopmatI8Cm2TileN), batch,
                                 &para_);
             return;
         }

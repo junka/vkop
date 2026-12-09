@@ -166,6 +166,13 @@ set(VKOP_COOPVEC_MBLK 32 CACHE STRING "coopvec VMM base rows per invocation")
 set(VKOP_COOPVEC_MBLK_MID 64 CACHE STRING "coopvec VMM mid rung rows")
 set(VKOP_COOPVEC_MBLK_WIDE 128 CACHE STRING "coopvec VMM wide rung rows")
 set(VKOP_COOPVEC_KBLK 256 CACHE STRING "coopvec VMM K step per vector MMA")
+# cm2 MatMul workgroup tile. One definition feeds both sides: glslc gets
+# -DWG_M/-DWG_N for the .spv the archive carries, and core/KernelSelect.hpp
+# reads VKOP_CM2_TILE_* so the host's dispatch grid and geometry gate use the
+# same numbers. They cannot drift, which is what a hand-synchronised pair
+# would do -- and a drift silently skips or double-covers tiles.
+set(VKOP_CM2_TILE_M 64 CACHE STRING "cm2 MatMul tile rows (WG_M)")
+set(VKOP_CM2_TILE_N 64 CACHE STRING "cm2 MatMul tile columns (WG_N)")
 # The SwiGLU sibling emits M_BLK/2 output columns per band (each output column
 # pairs a gate row with its up row), so its result-vector width is M_BLK/2.
 # Derived, not settable: a mismatch with M_BLK would fail the shader's own
@@ -1136,28 +1143,21 @@ file(REMOVE ${SPIRV_FILE_CM2})
 execute_process(
     COMMAND ${GLSLC_EXECUTABLE} -c
             ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
-            -fshader-stage=compute --target-env=vulkan1.3 -o ${SPIRV_FILE_CM2}
+            -fshader-stage=compute --target-env=vulkan1.3
+            -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+            -o ${SPIRV_FILE_CM2}
     RESULT_VARIABLE _cm2_result OUTPUT_QUIET ERROR_QUIET)
 if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
-    # NO -D geometry here, on purpose. WG_M/WG_N/CK are the shader's own
-    # literals, and the host constants (core::kCoopmatI8Cm2TileM/N/K) are fixed
-    # the same way. Passing -D from CMake would not remove the duplication --
-    # the numbers would still be typed in twice -- it would only move them, and
-    # it would make the archive's geometry depend on a build variable that the
-    # C++ side cannot read at configure time.
-    #
-    # The coupling that DOES need enforcing is checked where it can actually be
-    # seen:
-    #   - the shader's #error rejects any CK the device would not list;
-    #   - cooperative_matrix_geometry_ok() rejects a tile the device does not
-    #     list, using the same constants the dispatch grid uses;
-    #   - the probe validates the built .spv against the host's tile.
-    # A mismatch therefore fails loudly instead of silently skipping tiles.
+    # The tile is -D'd from the cache values above so the .spv and the C++ side
+    # read the same numbers (see VKOP_CM2_TILE_M). CK is deliberately NOT one of
+    # them: 32 is the only K granularity Ada lists for SINT8, the shader
+    # #errors on any other, and the geometry gate checks the same constant.
     add_custom_command(
         OUTPUT ${SPIRV_FILE_CM2}
         COMMAND ${GLSLC_EXECUTABLE} -c
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3
+                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
                 -o ${SPIRV_FILE_CM2}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 int8) to SPIR-V")
@@ -1175,6 +1175,7 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
         COMMAND ${GLSLC_EXECUTABLE} -c
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3 -DF16W
+                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
                 -o ${SPIRV_FILE_CM2_F16}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 fp16) to SPIR-V")
@@ -2055,7 +2056,11 @@ target_compile_definitions(vkop PUBLIC
     VKOP_COOPVEC_MBLK=${VKOP_COOPVEC_MBLK}
     VKOP_COOPVEC_MBLK_MID=${VKOP_COOPVEC_MBLK_MID}
     VKOP_COOPVEC_MBLK_WIDE=${VKOP_COOPVEC_MBLK_WIDE}
-    VKOP_COOPVEC_KBLK=${VKOP_COOPVEC_KBLK})
+    VKOP_COOPVEC_KBLK=${VKOP_COOPVEC_KBLK}
+    # Same reason as the coopvec rungs above: the shader, the geometry gate and
+    # the dispatch grid must agree, so one cache value feeds all three.
+    VKOP_CM2_TILE_M=${VKOP_CM2_TILE_M}
+    VKOP_CM2_TILE_N=${VKOP_CM2_TILE_N})
 
 option(USE_VALIDATION_LAYERS "Enable validation layers" OFF)
 option(USE_DEBUG_LAYERS "Enable debug layers" OFF)

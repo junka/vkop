@@ -1737,6 +1737,12 @@ void VulkanDevice::dumpShaderCapabilities() const {
                  t.coopmat2_flex_max_dim,
                  t.coopmat2_int8_geometry ? "yes" : "no",
                  t.coopmat2_fp16_geometry ? "yes" : "no");
+    // The profile's cm2 arms: this is what the selector and ops/MatMul both
+    // read, so printing it here settles "did the flag take effect?" without a
+    // debugger. A class that has not measured the route reads "no" for both.
+    std::fprintf(stderr, "[devcaps] %-30s f16_auto=%s i8_auto=%s\n",
+                 "cm2_profile", prof.coop_f16_cm2_auto ? "yes" : "no",
+                 prof.coop_i8_cm2_auto ? "yes" : "no");
 #ifdef VK_NV_cooperative_vector
     std::fprintf(stderr,
                  "[devcaps] %-30s stages=0x%x components=%u combos=%zu "

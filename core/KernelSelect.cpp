@@ -161,6 +161,16 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          // probe skips builds whose stride violates this, and the _p16 builds
          // are the ones that survive.
          p.coop_shared_stride_align = 16;
+         // Measured on b3 (the RTX 4000 Ada this class is named for): cm2 beats
+         // the split-K cooperative path by 1.2-7.3x on every shape that reaches
+         // it, and ties or slightly loses to the non-split path. The takeover
+         // is keyed on the engine's own split decision, so this flag only says
+         // the class wants it -- see DeviceProfile::coop_f16_cm2_auto.
+         p.coop_f16_cm2_auto = true;
+         // int8: cm2 beats dp4a by 1.23-1.72x on every shape measured and the
+         // shipped tiled fallback by 4.2-4.8x, with no shape band where it
+         // loses -- see DeviceProfile::coop_i8_cm2_auto for the table.
+         p.coop_i8_cm2_auto = true;
          return p;
      }()},
     // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists
@@ -800,17 +810,42 @@ bool coopmat_i8_applies(const Ctx &c) {
 bool coopmat_gate(const Ctx &c) {
     // Opt-in bypass for PoC — forces coopmat regardless of shape thresholds.
     if (c.kn->force_coop) return true;
-    // A shape the 128x128 fp16 tile serves is faster on that tile than on any
-    // cooperative-matrix build. Measured on b3 / RTX 4000 Ada (K=2048, min of
-    // 3, 12-30 reps): the tile wins every shape it covers by 1.2x - 2.1x over
-    // coopmat, across N 4096..16384 and m 128..512. That is the tile128
-    // kernel's 8x8 sub-tile (128 FMAs per 16 shared words, against 32 per 8),
-    // not a property of cooperative matrices -- which is why the rule defers
-    // only where MatMul would really dispatch tile128 (see c.tile128). A
-    // device whose coopmat build beats the tile is unaffected as long as its
-    // crossover sits inside these floors.
-    if (c.tile128) return false;
+    // The 128x128 fp16 SIMT tile vs cooperative matrices, re-measured after
+    // the coopMatLoad stride fix (see matmul_coop16.comp): the tile only wins
+    // where coopmat would have SPLIT K, and loses badly everywhere else.
+    //
+    // b3 / RTX 4000 Ada, K=2048, fp16, m=64..512 x N=2048..8192, one run,
+    // default vs VKOP_NO_TILE:
+    //
+    //   coopmat's path       tile128    coopmat     winner
+    //   sklast (cs > 1)      463-1132   357-1132    wash, or tile by 2.4x at
+    //                                              m=256/N=2048 (the one row
+    //                                              where coopmat was still
+    //                                              splitting)
+    //   plain (cs == 1)      470-2521   202-1193    coopmat by 1.6-3.5x, in
+    //                                              25 of the 26 rows
+    //
+    // The old unconditional `if (c.tile128) return false;` came from a
+    // measurement taken while matmul_coop16.comp returned a WRONG matrix, so
+    // the "tile wins by 1.2-2.1x" it recorded was a comparison against a broken
+    // kernel. Deferring only on the split-K condition keeps the one case the
+    // tile really does win and hands back everything else.
+    //
+    // `cs > 1` is the same test coopmat_select_smart uses: the tile grid cannot
+    // fill the device. Computed here from the probed tile so the gate and the
+    // selector cannot disagree about what "cannot fill" means.
+    // Defer ONLY when coopmat would split K -- that is the one case the tile
+    // measurably wins. Above the target the tile grid fills the device, coopmat
+    // takes the plain path, and the tile loses by 1.6-3.5x.
     const MatmulShape &s = *c.s;
+    if (c.tile128) {
+        const long waves =
+            static_cast<long>(up_div(s.n, c.av->coop_bn > 0 ? c.av->coop_bn : 64)) *
+            up_div(s.m, c.av->coop_bm > 0 ? c.av->coop_bm : 32) * s.batch;
+        if (waves < ks_target_blocks(c)) {
+            return false;
+        }
+    }
     if (c.av->coop_bm < 32) {
         // 8x8x16: a 16x32 workgroup tile. Below one full TILE_M of rows the
         // shared-memory tile pads most of its block, so coop keeps that band;
@@ -1233,6 +1268,29 @@ bool tiled_w8a8_dp4a2_applies(const Ctx &c) {
            c.av->w8a8_dp4a_tiled2;
 }
 
+// Is the cm2 family available for selection at all? Two ways in:
+//   - VKOP_CM2, the opt-in switch, which works on any device that exposes the
+//     features and is how a new class is measured before it has a profile row
+//     of its own;
+//   - the class's DeviceProfile, once that class has run the measurement.
+// Kept as one function so the two routes into the family cannot drift apart,
+// and so a profile can never enable a route on a device whose feature bits are
+// missing (every caller still ANDs coopmat2 + the module availability after it).
+//
+// Only the fp16 route has a profile flag so far: it is the one with a measured
+// competitor to displace (the split-K cooperative matrix). The int8 route's
+// competitor is the dp4a tile, it is still opt-in for the same reason, and it
+// gets its flag when it has that table.
+bool cm2_route_enabled(const Ctx &c) {
+    return cm2_f16_route_offered(*c.prof, *c.kn);
+}
+
+// The int8 arm's own enable. Kept separate because a class can have measured
+// one dtype and not the other.
+bool cm2_i8_route_enabled(const Ctx &c) {
+    return cm2_i8_route_offered(*c.prof, *c.kn);
+}
+
 // The cm2 int8 prefill route: int8 x int8 with the tensor-addressing load and a
 // workgroup-scope accumulator.
 //
@@ -1283,7 +1341,7 @@ bool coopmat_i8_cm2_applies(const Ctx &c) {
                                         /*sint8=*/true)) {
         return false;
     }
-    return c.kn->cm2_enabled &&
+    return cm2_i8_route_enabled(c) &&
            c.dev->coopmat2 &&
            c.av->coopmat2_i8 &&
            c.fused &&                    // fp16 out, even N (see below)
@@ -1321,7 +1379,7 @@ bool coopmat_f16_cm2_applies(const Ctx &c) {
                                         /*sint8=*/false)) {
         return false;
     }
-    return c.kn->cm2_enabled &&
+    return cm2_route_enabled(c) &&
            c.dev->coopmat2 &&
            c.av->coopmat2_f16 &&
            c.fused &&                  // fp16 out, even N
@@ -1740,6 +1798,22 @@ static MatmulPlan coopmat_select_smart(Ctx &c) {
         return p;
     }
 
+    // cs > 1 means the tile grid could not fill the device, so this shape is
+    // bound for the split-K cooperative matrix -- which is the ONE form cm2
+    // measurably beats (1.2-7.3x; against the non-split form above it is a wash
+    // or a small loss). Take the shape here, at the decision that identifies it,
+    // rather than from a rows threshold that cannot separate the two groups
+    // (see DeviceProfile::coop_f16_cm2_auto for the table).
+    //
+    // Gated on the class having measured it, so the default behaviour is
+    // unchanged and VKOP_CM2 remains the opt-in.
+    if (c.prof->coop_f16_cm2_auto && coopmat_f16_cm2_applies(c)) {
+        p.route = MatmulRoute::kCoopmatF16Cm2;
+        p.tag = "coopmat_f16_cm2";
+        p.route_reason = "cm2 replaces split-K coopmat (waves below target)";
+        return p;
+    }
+
     // cs > 1 but SplitK dispatch path in ops/Matmul.hpp is not wired
     // (kCoopmatSplitK has no dispatch branch + no pipeline init). The rule
     // table's applies() check would let it win and then dispatch would run
@@ -2139,6 +2213,7 @@ MatmulKnobs matmul_knobs_from_env() {
     // features off the device (VulkanDevice), so with it set the module cannot
     // build and this flag has nothing to select.
     k.cm2_enabled = flag("VKOP_CM2");
+    k.cm2_auto_disabled = flag("VKOP_NO_CM2_AUTO");
     if (const char *e = std::getenv("VKOP_COOP_SPLITK_FORCE")) {
         const int v = std::atoi(e);
         if (v >= 0) {
