@@ -20,18 +20,75 @@
 //      driver never called it" -- DV_COUNT answers that directly.
 //   4. How does it compare with the shipped lowbit cooperative-matrix kernel
 //      (-DDEC_BLK / matmul_lowbit_coop)? Pass --baseline <lowbit_coop.spv>
-//      (built with -DTILE=16 -DBITS=4 -DKB=2 -DPC_V1) and the same weight
-//      bytes are timed through both.
+//      (built with -DTILE=16 -DBITS=4 -DPC_V1; KB is deliberately NOT passed --
+//      the shader defaults it to 1, and the shipped key
+//      buffer_matmul_lowbit_coop16_kq4 is that same build, see CMakeLists.txt
+//      line ~1488) and the same weight bytes are timed through both.
 //
-// MEASURED RESULT (b3, RTX 4000 Ada, driver 620.73.04, 2026-12-08): the
-// extension is exposed and the feature bit is accepted, but (a) the driver
-// never invokes DecodeVectorFunc (DV_COUNT: vector=0 for every fragment kind),
-// (b) a float16_t fragment is only 1/4 filled by the decode, and (c) the
-// only correct form (decode into an fp32 accumulator, stage, reload as fp16)
-// is ~4-6x slower than matmul_lowbit_coop. See the kernel header for the
-// numbers. The probe stays because it is the only end-to-end validation of
-// the extension, and re-running it after a driver update is how the verdict
-// gets revisited.
+//      The shipped route for small grids is not the PC_V1 build but the split-K
+//      _ks variant (the same source without -DPC_V1, CMakeLists line ~1490), so
+//      a --baseline comparison against PC_V1 alone UNDERSTATES the incumbent.
+//      See the A/B verdict below for what that means when comparing.
+//
+// MEASURED RESULT (b3, RTX 4000 Ada, driver 620.73.04): the extension is
+// exposed, the feature bit is accepted, and the DIRECT form (STAGE_B 0, decode
+// straight into the fp16 UseB fragment) is CORRECT -- 0 wrong of 32768 at
+// 1024x512, holding across 256x256..4096x1024 and group 32/64/128, and
+// 4096x4096 m=64 in 208 us with the (scale, zero) pairs staged in shared. It is
+// the fastest form of THIS kernel. It is not, however, fast enough to replace
+// the shipped kq4 route -- see the A/B verdict below before reading anything
+// into that 208 us.
+//
+// This paragraph used to claim the opposite -- that a float16_t fragment comes
+// back only 1/4 filled and that the only correct form is the fp32-accumulator
+// round trip, 4-6x slower than matmul_lowbit_coop. Both were symptoms of ONE
+// bug, since fixed: the B tensor layout carried a DWORD-granular stride
+// ((K/8, GROUP/8)) where the extension wants BLOCKS -- blockSize (1, 32) with
+// stride (K/32, 1) and the whole 16-byte block as the pointee. With the dword
+// stride the driver decoded only BN/stride[1] of the fragment's columns, which
+// reads as "partially filled" but is really wrong block addressing. The kernel
+// header (shaders/buffer/matmul_decode_vec_w4.comp, "THE TENSOR LAYOUT") is the
+// authority; if you are reading this probe header for the verdict, read that
+// one too -- this file is where the stale version survived.
+//
+// DecodeVectorFunc is still declined (DV_COUNT: scalar=294912, vector=0 for one
+// dispatch, with the vector operand present in the SPIR-V). That is a LEGAL
+// fallback, not a dead path: SPV_NV_cooperative_matrix_decode_vector issue 2
+// lets an implementation invoke the scalar DecodeFunc per element at any call
+// site, and "the V return components do not naturally map to adjacent registers
+// at that site" is exactly the direct-register-load case. The per-element
+// scalar callback is what does the work, and it works. VEC_DECODE=1 only adds
+// the unused vector operand for the A/B.
+//
+// MEASURED: the like-for-like A/B against the SHIPPED kq4 route has now been
+// run (2026-12-09, interleaved arms, min-of-3, GPU serialized on b3, SM clock
+// flat at 1500 MHz). VERDICT: decode_vector is CORRECT but LOSES on every
+// shape -- do NOT route kq4 through it. The 208-vs-219 us above was against
+// the cm2 fp16-WEIGHT GEMM, which reads four times the weight bytes, and that
+// favorable framing does not survive contact with the real comparison:
+//
+//   shape        M    vec us   lowbit_coop  ratio
+//   4096x4096   64     207.9        159.0   0.77x
+//   4096x4096  256     555.8        339.9   0.61x
+//   2048x2048   64      80.9         62.9   0.78x
+//   2048x2048  256     171.7         93.2   0.54x
+//   2048x12288  64     207.0        111.2   0.54x
+//   2048x12288 256     734.7        387.3   0.53x
+//   512x8192    64      46.0         25.2   0.55x
+// and m = 1/32/128/512 at 4096x4096 are 0.52-0.76x. Groups 32/64/128 and
+// DV_COPIES=4 (L2 residency defeated) leave the ratio unmoved. wrong=0
+// everywhere for all three kernels.
+//
+// The comparison UNDERSTATES the incumbent: the engine dispatches the split-K
+// _ks build for grids short of workgroups, and that arm is faster still
+// (4096x4096 m=64: 94.0 us, 0.45x; 2048x2048 m=64: 35.5 us, 0.44x).
+//
+// The negative is clean and mechanistic: DV_COUNT still shows the driver
+// declining DecodeVectorFunc, so 208 us is the per-element SCALAR fallback
+// cost, and it does not beat a dedicated coopmat kernel that has its own
+// staging, epilogue and SwiGLU fold. Also note the two kernels are not
+// drop-in equivalent -- matmul_lowbit_coop carries pc.swiglu gate/up folding
+// and a bf16-activation build; matmul_decode_vec_w4 has neither.
 //
 // Like cm2_probe, this owns its own VkDevice: vkop's VulkanDevice never puts
 // the cm2 tensor-addressing or decode-vector feature structs in the
@@ -57,8 +114,10 @@
 //                      weight W[r][n]; the probe dumps a window against the
 //                      payload reference to name any permutation.
 //   DV_FILL=1          with DV_PROBE_W, count the fragment elements that came
-//                      back non-zero. A partially filled tile (the fp16
-//                      component-type bug) is one number.
+//                      back non-zero. When this dipped below the full tile the
+//                      cause was the block-stride bug (see the verdict above),
+//                      not the component type; it stays as the regression check
+//                      that catches a layout change re-introducing it.
 //   DV_TRACE=1         the kernel is expected to be a coordinate recorder
 //                      (out[0] counter + records) rather than this kernel.
 //   DV_TIME_ONLY=1     skip the host reference; for prefill-sized shapes.

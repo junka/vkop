@@ -1036,10 +1036,15 @@ endmacro()
 # glslc exits 0 on a compile error, so the .spv's existence is the signal.
 #
 # MEASURED RESULT (b3, RTX 4000 Ada, driver 620.73.04): the direct form (decode
-# into the fp16 UseB fragment, scales staged in shared) is correct and beats the
-# cm2 fp16-weight GEMM while reading 1/4 the weight bytes -- 4096x4096 m=64:
-# 208 us vs 219 us. The driver declines DecodeVectorFunc (legal per the
-# extension), so VEC_DECODE is a no-op there. No runtime route selects these
+# into the fp16 UseB fragment, scales staged in shared) is CORRECT and beats the
+# cm2 fp16-WEIGHT GEMM while reading 1/4 the weight bytes -- 4096x4096 m=64:
+# 208 us vs 219 us. That is NOT the comparison that decides routing, and the
+# one that does has since been run: against the shipped kq4 route
+# (matmul_lowbit_coop) on identical weight bytes the direct form LOSES on every
+# shape, 0.44-0.78x -- so kq4 must NOT route through decode_vector. See the
+# probe header for the table. The driver declines DecodeVectorFunc (legal per
+# the extension -- the scalar per-element callback does the work, and 208 us is
+# that fallback's cost). No runtime route selects these
 # keys yet; they are for tools/probes/decode_vec_probe and the A/B. Gated ON
 # like the float8 / dp4a / coopvec / cm2 blocks so every build re-checks the
 # toolchain and keeps the keys packed; switch this OFF to drop them.
