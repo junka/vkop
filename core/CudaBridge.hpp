@@ -36,20 +36,32 @@ class VulkanDevice;
 
 namespace cuda {
 
-// C[M, N] = A[M, K] * B[K, N], fp16 in, fp32 accumulate, fp16 out, row-major
-// (transB == false). Split-K: the K axis is cut into `ks` slices, each slice's
-// block writes an fp32 partial into `ws` ([ks, M, N]), and a second kernel
-// sums the slices into C. ks == 1 skips the partials entirely (the main kernel
-// writes fp16 C directly).
+// C[M, N] = A[M, K] * B[K, N], 16-bit in, fp32 accumulate, 16-bit out,
+// row-major (transB == false). Split-K: the K axis is cut into `ks` slices,
+// each slice's block writes an fp32 partial into `ws` ([ks, M, N]), and a
+// second kernel sums the slices into C. ks == 1 skips the partials entirely
+// (the main kernel writes C directly).
+//
+// Two 16-bit dtypes, and they are byte-identical tiles: the mma shape is
+// m16n8k16 either way, the fragments, the swizzle and every address are the
+// same, and the operand width is 2 bytes -- only the mma mnemonic (f16 vs
+// bf16) and the output conversion differ. So one kernel body serves both and
+// the dtype rides along as a selector. This mirrors the device: on b3 the
+// coopmat table offers fp16 (16x16x16) and bf16 (16x16x16) with the same
+// geometry. 8-bit (e4m3/e5m2/s8) is a DIFFERENT tile -- mma.m16n8k32 with B
+// read [N][K], not [K][N] -- and is not a drop-in; see the kernel's header.
 //
 // The operand addresses are VkDeviceAddress values (BDA). vkop's tensors are
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
+enum class GemmDType { kF16, kBF16 };
+
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
     VkDeviceAddress ws = 0;  // [ks, M, N] fp32 partials; unused when ks == 1
     int M = 0, N = 0, K = 0;
     int ks = 1;
+    GemmDType dtype = GemmDType::kF16;
 };
 
 #if defined(VKOP_CUDA_BRIDGE)

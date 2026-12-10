@@ -5505,16 +5505,37 @@ class MatMulBuffer : public BufferFactory {
         }();
         const int rows = batch * m;
         static const bool cuda_diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
-        // Dense fp16 only: no quantized weight, no bf16, no folded epilogue,
-        // and the plain 2-D [K, N] (transB == false) weight the kernel reads
+        // The 16-bit dtypes the cp.async kernel takes, as a matched triple of
+        // input/input/output ElemKind. fp16 and bf16 are byte-identical tiles
+        // (m16n8k16, same fragments and swizzle, 2-byte operands) so they share
+        // one kernel body; all three operands must agree. int8/fp8 are NOT
+        // here: they arrive as a quantized weight + a dequant epilogue, not a
+        // dense A/B pair, and their mma (m16n8k32) reads B [N][K].
+        const core::ElemKind ak = inputs[0]->elem_kind();
+        const core::ElemKind bk = inputs[1]->elem_kind();
+        const core::ElemKind ck = outputs[0]->elem_kind();
+        cuda::GemmDType dt;
+        bool dtype_ok;
+        if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
+            ck == core::ElemKind::kFloat16) {
+            dt = cuda::GemmDType::kF16;
+            dtype_ok = true;
+        } else if (ak == core::ElemKind::kBFloat16 &&
+                   bk == core::ElemKind::kBFloat16 &&
+                   ck == core::ElemKind::kBFloat16) {
+            dt = cuda::GemmDType::kBF16;
+            dtype_ok = true;
+        } else {
+            dt = cuda::GemmDType::kF16;
+            dtype_ok = false;
+        }
+        // Dense 16-bit only: no quantized weight, no folded epilogue, and the
+        // plain 2-D [K, N] (transB == false) weight the kernel reads
         // row-major. transB would need B read column-major, which this kernel
         // does not do.
-        if (weight_4bit || weight_byte || act_bf16 || transB_ || rank_b != 2 ||
+        if (!dtype_ok || weight_4bit || weight_byte || transB_ || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             inputs.size() != 2 || batch < 1 ||
-            outputs[0]->elem_kind() != core::ElemKind::kFloat16 ||
-            inputs[0]->elem_kind() != core::ElemKind::kFloat16 ||
-            inputs[1]->elem_kind() != core::ElemKind::kFloat16 ||
             rows < min_rows || !cuda::supported(m_dev_.get())) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
@@ -5528,8 +5549,7 @@ class MatMulBuffer : public BufferFactory {
                         (int)transB_, rank_b, (int)epi_bias_, (int)down_act_,
                         (int)attn_softmax_, (int)col_bias_, (int)swiglu_,
                         inputs.size(), batch, rows, min_rows,
-                        (int)outputs[0]->elem_kind(),
-                        (int)inputs[0]->elem_kind(), (int)inputs[1]->elem_kind(),
+                        (int)ck, (int)ak, (int)bk,
                         (int)cuda::supported(m_dev_.get()));
             return false;
         }
@@ -5562,6 +5582,7 @@ class MatMulBuffer : public BufferFactory {
         g.N = n;
         g.K = k;
         g.ks = ks;
+        g.dtype = dt;
         // objs_[0..2] = output, A, B, bound at the call site (same as the
         // Metal route reads them).
         auto a = as_vk_buffer(objs_[1]);
@@ -5603,7 +5624,10 @@ class MatMulBuffer : public BufferFactory {
         // The kernel reads A/B and writes C through raw BDA inside the op's own
         // recording, so the surrounding dispatches see it as one more pass.
         m_cmd_->fullMemoryBarrier();
-        set_route(ks > 1 ? "cuda_f16_sk" : "cuda_f16", batch, m, n, k, 1);
+        const char *tag = dt == cuda::GemmDType::kBF16
+                              ? (ks > 1 ? "cuda_bf16_sk" : "cuda_bf16")
+                              : (ks > 1 ? "cuda_f16_sk" : "cuda_f16");
+        set_route(tag, batch, m, n, k, 1);
         return true;
     }
 

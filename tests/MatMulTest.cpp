@@ -2607,4 +2607,12 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // Declines on this device unless it exposes the extension (ARL/llvmpipe do
     // not); the point is that asking is safe and never throws.
     EXPECT_FALSE(vkop::cuda::supported(nullptr));
+
+    // The dtype selector is a matched-triple choice, not a geometry: the
+    // eligibility contract above is identical for fp16 and bf16 (same tile).
+    // A default-constructed GemmF16 must mean fp16 -- the route builds one and
+    // fills only what it needs, so a reordered enum would silently send a bf16
+    // operand read down the fp16 kernel.
+    vkop::cuda::GemmF16 g;
+    EXPECT_EQ(g.dtype, vkop::cuda::GemmDType::kF16);
 }

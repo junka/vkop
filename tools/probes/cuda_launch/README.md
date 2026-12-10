@@ -245,6 +245,77 @@ route is untouched (`bench_matmul` and the MatMulTest suite route identically �
 `fc8be39` too, pre-existing ARL flakies). `MatMulTest.CudaBridgeGeometryGate`
 pins the 128x128x32 eligibility contract.
 
+### Multi-precision: bf16 beside fp16 (2026-12-10)
+
+The kernel is now templated on the 16-bit operand type, and bf16 rides the same
+body as fp16. The reason is that on the device side the two are the *same
+tile*: b3's coopmat table offers fp16 and bf16 both as 16x16x16, and for a
+hand-written mma kernel the geometry is byte-identical too — `mma.m16n8k16`,
+the same `ldmatrix.x4` (A, `[M][K]`) and `ldmatrix.x2.trans` (B, `[K][N]`)
+fragments, the same XOR swizzle, 2-byte operands. **Only the mma mnemonic
+(`...f16.f16.f32` vs `...bf16.bf16.f32`) and the output conversion differ**, so
+one templated body serves both (`gemm16_body<E,OUT>`); the fp16 entry's PTX is
+unchanged (the reduce kernel diffs byte-identical against HEAD; the main
+kernel's only delta is instruction scheduling in the pipeline tail).
+
+`GemmF16` grew a `dtype` field (`cuda::GemmDType::kF16 | kBF16`), the module
+loader creates both function pairs, and `try_cuda` accepts a matched
+`(A, B, out)` triple of `kFloat16` *or* `kBFloat16` — which is exactly what the
+`--act bf16` form produces (A, B and the output all bf16, nothing quantized).
+Wired 2026-12-10; the `dtype_probe.cpp` correctness run on b3 (module loads,
+launch, compare against a reference computed from the same rounded operands):
+
+| shape (M,N,K) | ks | dtype | result |
+|---|---|---|---|
+| 256,256,128 | 1 | f16 | ok (0/2000, 2.4e-04) |
+| 256,256,128 | 2 | f16 | ok (0/2000, 2.4e-04) |
+| 512,512,256 | 1 | bf16 | ok (0/2000, 2.0e-03) |
+| 512,512,256 | 2 | bf16 | ok (0/2000, 2.0e-03) |
+| 256,256,256 | 4 | bf16 | ok (0/2000, 3.4e-03) |
+| 1024,1024,512 | 1 | bf16 | ok (0/2000, 3.6e-03) |
+| 128,4096,4096 | 1 | bf16 | ok (0/2000, 3.8e-03) |
+| 128,4096,4096 | 8 | bf16 | ok (0/2000, 3.8e-03) |
+| 128,151936,4096 | 1 | bf16 | ok (0/2000, 3.7e-03) |
+
+bf16's worst relative error is ~4e-3 against fp16's ~2.4e-04, which is the
+dtype's 8-bit mantissa, not the kernel.
+
+**In-engine A/B (b3, 2026-12-10), `bench_matmul` with `VKOP_MATMUL_ROUTE=1`,
+interleaved in one binary** (`BENCH_ACT_BF16=1` makes A/B/out all bf16;
+`VKOP_CUDA=0` forces the Vulkan route). The bench's own probe — A all-ones,
+B = ramp, so every output must equal `K*wpat(j)` exactly — passed on every row:
+
+| shape (K, N) | M | fp16 cuda | fp16 coopmat | bf16 cuda | bf16 Vulkan | bf16 win |
+|---|---|---|---|---|---|---|
+| 4096,4096 | 4096 | 2.48 | 5.35 (2.16x) | 2.48 | 17.31 (tiled128) | **7.0x** |
+| 4096,4096 | 1024 | 0.70 | 1.41 (2.02x) | 0.70 | 5.06 (tiled128) | **7.2x** |
+| 4096,4096 | 256 | 0.31 | 0.40 (1.29x) | 0.32 | 1.72 (tiled128) | **5.4x** |
+| 4096,4096 | 128 | 0.19 | 0.21 (1.10x) | 0.19 | 0.94 (tiled128) | **4.8x** |
+| 4096,2048 | 1024 | 0.37 | 0.71 (1.94x) | 0.37 | 2.58 (tiled128) | **7.0x** |
+| 4096,2048 | 128 | 0.09 | 0.16 (1.72x) | 0.09 | 0.88 (tiled_ks) | **9.6x** |
+
+The bf16 win is far larger than fp16's because the Vulkan side has **no coopmat
+route for bf16 activations** — it falls all the way to the scalar `tiled128`
+tile (17.3 ms vs fp16-coopmat's 5.35 at 4096³). The bridge runs bf16 at *fp16
+speed* (the same kernel, the same tile), so it lands 4.8-9.6x ahead of what the
+engine does without it. fp16 is unregressed: same routes, same times as the
+2026-12-10 table above.
+
+
+**8-bit (e4m3 / e5m2 / s8) is a different tile and is NOT a drop-in.** Its mma
+is `m16n8k32`, and the B fragment is not the fp16 one: `ldmatrix.x2` *without*
+`.trans` over a `[N][K]` shared tile (verified 0/128 bad against a scalar
+reference; the fp16 form's `x2.trans` reads 0/128 here, and a `[K][N]` layout
+mis-aligns). That means the shared B tile is N-major while the weight arrives
+`[K][N]` row-major, so a 16-byte cp.async chunk would gather 16 separate rows —
+an uncoalesced load cp.async cannot express. Shipping 8-bit needs either a
+transposed load path or a pre-transposed weight, so it is deliberately left
+out. It is also not the shape the op hands the bridge: int8/fp8 arrive as a
+*quantized weight plus a dequant epilogue* (`weight_byte`, `para_.weight_int8`,
+a scale carrier), not a dense A/B pair, so the dense bridge is not the route
+they want anyway — vkop's W8A8/dp4a kernels are.
+
+
 ## THE TRAP (cost a whole session)
 
 **The `VkDevice` MUST be created with at least one queue

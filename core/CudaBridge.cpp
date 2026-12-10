@@ -41,9 +41,22 @@ const char *ptx_text() { return reinterpret_cast<const char *>(kGemmF16SwzPtx); 
 struct Module {
     VkCudaModuleNV mod = VK_NULL_HANDLE;
     VkCudaFunctionNV gemm = VK_NULL_HANDLE;
+    VkCudaFunctionNV gemm_bf16 = VK_NULL_HANDLE;
     VkCudaFunctionNV red = VK_NULL_HANDLE;
+    VkCudaFunctionNV red_bf16 = VK_NULL_HANDLE;
     PFN_vkCmdCudaLaunchKernelNV launch = nullptr;
     bool ok = false;
+
+    const void *gemm_handle(GemmDType dt) const {
+        if (dt == GemmDType::kBF16)
+            return reinterpret_cast<const void *>(gemm_bf16);
+        return reinterpret_cast<const void *>(gemm);
+    }
+    const void *red_handle(GemmDType dt) const {
+        if (dt == GemmDType::kBF16)
+            return reinterpret_cast<const void *>(red_bf16);
+        return reinterpret_cast<const void *>(red);
+    }
 };
 
 // One module/function pair per VkDevice. Never destroyed: static destruction
@@ -105,9 +118,13 @@ Module *module_for(VulkanDevice *dev) {
         return r == VK_SUCCESS;
     };
     if (!make_fn("vkop_gemm_f16_swz", &m.gemm) ||
-        !make_fn("vkop_gemm_f16_red", &m.red)) {
+        !make_fn("vkop_gemm_f16_red", &m.red) ||
+        !make_fn("vkop_gemm_bf16_swz", &m.gemm_bf16) ||
+        !make_fn("vkop_gemm_bf16_red", &m.red_bf16)) {
         m.gemm = VK_NULL_HANDLE;
         m.red = VK_NULL_HANDLE;
+        m.gemm_bf16 = VK_NULL_HANDLE;
+        m.red_bf16 = VK_NULL_HANDLE;
         return &m;
     }
     m.ok = true;
@@ -147,12 +164,15 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // they can be stack temporaries here.
     uint64_t pa = g.a, pb = g.b, pws = g.ws, pc = g.c;
     int32_t pM = g.M, pN = g.N, pK = g.K, pKTP = ktp, pKS = g.ks;
+    const void *gemm_fn = m->gemm_handle(g.dtype);
+    const void *red_fn = m->red_handle(g.dtype);
 
     // Main kernel: grid (N/128, M/128, ks).
     const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
     VkCudaLaunchInfoNV li{};
     li.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
-    li.function = m->gemm;
+    li.function =
+        reinterpret_cast<VkCudaFunctionNV>(const_cast<void *>(gemm_fn));
     li.gridDimX = (uint32_t)(g.N / kTileN);
     li.gridDimY = (uint32_t)(g.M / kTileM);
     li.gridDimZ = (uint32_t)g.ks;
@@ -177,7 +197,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
-        // Reduction: sum the ks fp32 partials into fp16 C. One element per
+        // Reduction: sum the ks fp32 partials into fp16/bf16 C. One element per
         // thread.
         const size_t mn = (size_t)g.M * (size_t)g.N;
         uint64_t pws2 = g.ws, pc2 = g.c;
@@ -187,7 +207,8 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         constexpr int kRedThreads = 256;
         VkCudaLaunchInfoNV ri{};
         ri.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
-        ri.function = m->red;
+        ri.function =
+            reinterpret_cast<VkCudaFunctionNV>(const_cast<void *>(red_fn));
         ri.gridDimX = (uint32_t)((mn + kRedThreads - 1) / kRedThreads);
         ri.gridDimY = 1;
         ri.gridDimZ = 1;
