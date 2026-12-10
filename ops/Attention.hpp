@@ -243,6 +243,18 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_BF16_COOP")) {
             flash_bf16_coop_ = e[0] != '0';
         }
+        // Select the in-fragment softmax build (`bf16_frag=1` or
+        // VKOP_ATTN_BF16_FRAG=1) vs the shipped shared-memory one over the
+        // SAME bf16 coopmat kernel. Both are gated on their device
+        // capabilities; this knob only breaks the tie when both are
+        // available. Default is the shared-memory build (see flash_bf16_frag_).
+        if (attributes.find("bf16_frag") != attributes.end()) {
+            flash_bf16_frag_ =
+                static_cast<int>(std::stol(attributes.at("bf16_frag"))) != 0;
+        }
+        if (const char *e = getenv("VKOP_ATTN_BF16_FRAG")) {
+            flash_bf16_frag_ = e[0] != '0';
+        }
         // Split-KV decode (see split_route). `kv_split=0` or
         // VKOP_ATTN_SPLIT=0 keeps the one-workgroup-per-row kernel;
         // VKOP_ATTN_SPLIT_WGS=<n> sets the workgroup count it aims for.
@@ -900,7 +912,9 @@ class AttentionBuffer : public BufferFactory {
             !use_flash && split_route(rows, head_dim, has_cache,
                                       half_q(inputs[0]));
         split_last_ = use_split;
-        route_tag_ = use_flash ? (flash_is_bf16_coop_ ? "flash_bf16_coop"
+        route_tag_ = use_flash ? (flash_is_bf16_coop_ ? (flash_bf16_is_frag_
+                                                            ? "flash_bf16_frag"
+                                                            : "flash_bf16_coop")
                                   : flash_is_coop8_  ? "flash_coop8"
                                                      : "flash")
                      : use_split ? "split_kv"
@@ -1267,6 +1281,22 @@ class AttentionBuffer : public BufferFactory {
         return ok;
     }
 
+    // Whether this device can run the -DATTN_FRAG_SOFTMAX build of the same
+    // kernel (in-fragment softmax). Everything bf16_coop_device_ok requires,
+    // PLUS the three VK_EXT_cooperative_matrix_maintenance1 fragment bits the
+    // module's OpCapability set carries (reductions, perElement,
+    // conversions). Those are enabled on the logical device by VulkanDevice's
+    // feature chain and surfaced as DeviceTraits::coopmat1_fragments; this
+    // does NOT accept `coopmat2` in their place, because the conversions
+    // capability is maintenance1-only (see vulkan_cm2_compat.hpp). Read once.
+    bool bf16_frag_device_ok() {
+        if (bf16_frag_caps_ != 0) return bf16_frag_caps_ > 0;
+        const bool ok = bf16_coop_device_ok() &&
+                        m_dev_->device_traits().coopmat1_fragments;
+        bf16_frag_caps_ = ok ? 1 : -1;
+        return ok;
+    }
+
     // The BF16 16x16x16 cooperative-matrix flash build (attention_flash_bf16_
     // coop.comp) serves the cache-less prefill form only: that is the whole DiT
     // Attention of MiniMax-H3 (52 calls at 1080p, no KV cache). The cache form
@@ -1345,27 +1375,46 @@ class AttentionBuffer : public BufferFactory {
         // the SIMT tiled kernel, so a non-supporting device is unaffected.
         if (!wide && flash_bf16_coop_ && fp16_ == 2 && !has_cache_ &&
             bf16_coop_device_ok()) {
-            std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
-            try {
-                bc = resolve_spv("buffer_attention_flash_bf16_coop");
-            } catch (const std::exception &) {
-                // Archive built by an older glslc: no key, keep SIMT.
-            }
-            if (bc.first != nullptr) try {
-                flash_wg_base_ = spv_names(bc, "wg_base");
-                flash_pipe_ = std::make_unique<VulkanPipeline>(
-                    m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
-                    bc.first, static_cast<int>(bc.second), use_uab, 0,
-                    pipeline_cache_);
-                flash_is_bf16_coop_ = true;
-                return flash_pipe_.get();
-            } catch (const std::exception &e) {
-                flash_pipe_.reset();
-                std::fprintf(stderr,
-                             "[vkop] BF16 coopmat tiled Attention rejected "
-                             "(%s); using the SIMT tiled kernel\n",
-                             e.what());
-                flash_is_bf16_coop_ = false;
+            // Two archive keys for one source. The fragment build is a separate
+            // module because its OpCapability set is wider (maintenance1's
+            // reductions / perElement / conversions), so it can only be handed
+            // to a device that enabled those. Prefer it only when the device
+            // has them AND the archive carries it; a driver that refuses it
+            // falls through to the shared-memory build of the SAME kernel, not
+            // to a different algorithm, so the fallback is still the right
+            // answer numerically.
+            const char *keys[2] = {"buffer_attention_flash_bf16_coop_frag",
+                                   "buffer_attention_flash_bf16_coop"};
+            const bool frag_ok = bf16_frag_device_ok() && flash_bf16_frag_;
+            for (int k = 0; k < 2; ++k) {
+                if (k == 0 && !frag_ok) continue;
+                std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
+                try {
+                    bc = resolve_spv(keys[k]);
+                } catch (const std::exception &) {
+                    // Archive built by an older glslc or without the fragment
+                    // build: no key, try the next one.
+                    continue;
+                }
+                if (bc.first == nullptr) continue;
+                try {
+                    flash_wg_base_ = spv_names(bc, "wg_base");
+                    flash_pipe_ = std::make_unique<VulkanPipeline>(
+                        m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
+                        bc.first, static_cast<int>(bc.second), use_uab, 0,
+                        pipeline_cache_);
+                    flash_is_bf16_coop_ = true;
+                    flash_bf16_is_frag_ = (k == 0);
+                    return flash_pipe_.get();
+                } catch (const std::exception &e) {
+                    flash_pipe_.reset();
+                    std::fprintf(stderr,
+                                 "[vkop] BF16 coopmat tiled Attention (%s) "
+                                 "rejected (%s); trying the next build\n",
+                                 keys[k], e.what());
+                    flash_is_bf16_coop_ = false;
+                    flash_bf16_is_frag_ = false;
+                }
             }
         }
         // MoltenVK does not advertise VK_KHR_cooperative_matrix but lowers an
@@ -2188,6 +2237,31 @@ class AttentionBuffer : public BufferFactory {
     bool flash_bf16_coop_ = true;
     // Per-instance memo of bf16_coop_device_ok(): 0 unknown, 1 yes, -1 no.
     int bf16_coop_caps_ = 0;
+    // Per-instance memo of bf16_frag_device_ok() (the maintenance1 fragment
+    // build's gate): 0 unknown, 1 yes, -1 no.
+    int bf16_frag_caps_ = 0;
+    // The resolved module is the fragment build (buffer_attention_flash_bf16_
+    // coop_frag, -DATTN_FRAG_SOFTMAX). Only affects the route tag, so an A/B
+    // can tell the two apart in bench_route's route column.
+    bool flash_bf16_is_frag_ = false;
+    // Whether the fragment build may be PREFERRED over the shared-memory one
+    // when both are available. DEFAULT OFF: it is opt-in (`bf16_frag=1` /
+    // VKOP_ATTN_BF16_FRAG=1), like every route in this repo whose win is not a
+    // clean sweep. MEASURED on b3 / RTX 4000 Ada (bench_attention
+    // BENCH_BF16_FRAG=1, 15 interleaved samples, min of 3 runs, clock pinned
+    // 1500 MHz, fragment vs shared-memory build of the SAME kernel):
+    //   dit 1024x1088 D128 H32   1.06x   (the H3 DiT shape -- the target)
+    //   dit_seqmaj               1.06x
+    //   vit 1024 D64             1.07x
+    //   llm 2048 (causal / mask) 1.00-1.03x
+    //   h3_2687                  1.01x
+    //   s16..s64 (grid under-filled)  0.92x
+    //   vit D80 / s128 / small   0.97-1.01x  (noise)
+    // The win is one barrier per KV tile plus the register-space bf16 convert,
+    // so it grows with tiles per row block and shrinks to a LOSS when the grid
+    // has too few row blocks to hide the extra live accumulators. It is a
+    // marginal route, not a default one.
+    bool flash_bf16_frag_ = false;
     // kv16 (prepare_kv16): the resolved bf16 coop8 module has the fields,
     // the converter pipeline, and this op's handle on the shared scratch.
     bool flash_kv16_ = false;

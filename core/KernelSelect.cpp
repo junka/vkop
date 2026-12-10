@@ -2057,6 +2057,12 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.coopmat2_flex_max_dim = dev.cm2_flexible_max_dimension();
     t.coopmat2_int8_geometry = t.coopmat2_flex_k != 0;
     t.coopmat2_fp16_geometry = t.coopmat2_flex_k_f16 != 0;
+    // VK_EXT_cooperative_matrix_maintenance1's three fragment bits, ANDed --
+    // the same "enabled, not advertised" rule as coopmat2 above, and the same
+    // reason: an OpCapability is module-wide, so a bit the device chain left
+    // off makes the module uncreatable even though the extension enumerates.
+    // NOT derived from coopmat2: see DeviceTraits::coopmat1_fragments.
+    t.coopmat1_fragments = dev.is_support_cm1_fragments();
 #ifdef VK_NV_cooperative_vector
     t.cooperative_vector = dev.is_support_cooperative_vector();
     // The fp16 weight-GEMV combo (Thor combo 0): F16 in/matrix/bias/result.

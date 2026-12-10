@@ -160,6 +160,20 @@ struct DeviceTraits {
     // features and list no integer workgroup geometry.
     bool coopmat2_int8_geometry = false;
     bool coopmat2_fp16_geometry = false;
+    // VK_EXT_cooperative_matrix_maintenance1's three fragment bits the
+    // in-fragment softmax needs, ANDed and ENABLED on the logical device:
+    // cooperativeMatrixReductions (coopMatReduceEXT),
+    // cooperativeMatrixPerElementOperations (coopMatPerElementEXT) and
+    // cooperativeMatrixConversions (the ACC(float)->UseA(bf16) constructor).
+    //
+    // Three bits, not "the extension is present": a device can report the
+    // extension and any subset, and the kernel's module carries all three
+    // OpCapabilities, so one bit missing makes the module uncreatable. NOT
+    // satisfiable by `coopmat2` alone -- reductions/perElement are shared
+    // between the two extensions, but the conversions capability is
+    // maintenance1-only (cm2's conversions bit is a different capability).
+    // See vulkan_cm2_compat.hpp and addFeatureProbes.
+    bool coopmat1_fragments = false;
 };
 
 // Does the device list (M, N, K) as a legal workgroup-scope cm2 geometry for

@@ -143,6 +143,16 @@ bool cm2_disabled() {
     return disabled;
 }
 
+// VKOP_NO_M1: keep VK_EXT_cooperative_matrix_maintenance1's feature struct out
+// of vkCreateDevice, so the fragment-softmax Attention module can be A/B'd
+// against a device that does not carry it. Same shape as VKOP_NO_CM2: an
+// OpCapability is module-wide, so the switch that removes the feature is also
+// the switch that makes the module uncreatable. Read once.
+bool m1_disabled() {
+    static const bool disabled = std::getenv("VKOP_NO_M1") != nullptr;
+    return disabled;
+}
+
 // VKOP_NO_COOPVEC: keep the coopvec feature out of vkCreateDevice, so a coopvec
 // module can be exercised against a device that reports the extension without
 // the kernel being built (the same shape as VKOP_NO_SUBGROUP_ARITH). Read once.
@@ -1632,6 +1642,49 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
                            e.cooperativeMatrixWorkgroupScope);
             });
     }
+    // VK_EXT_cooperative_matrix_maintenance1: the fragment primitives the
+    // in-fragment softmax needs (shaders/common/attn_softmax.comp). Enables
+    // EXACTLY the three bits that module's OpCapability set carries --
+    // reductions, per-element operations, conversions -- and leaves
+    // properties2 / getCoordinate off, because the kernel uses neither and
+    // every enabled bit is a requirement.
+    //
+    // Why not reuse cm2's struct, which is already enabled: reductions and
+    // perElement are shared (the registry enables 5430 / 5432 from either
+    // extension), but the fp32->bf16 P convert's capability,
+    // CooperativeMatrixConversionsEXT (5429), is enable-able from maintenance1
+    // only. cm2's conversions bit maps to CooperativeMatrixConversionsNV
+    // (5431), a different capability. Pixel-identical modules reject under the
+    // cm2 struct -- measured on b3: the module is ACCEPTed under the
+    // maintenance1 struct and REJECTed under cm2's. So this is its own entry.
+    if (has(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME)) {
+        sc.m1_available.available = true;
+        sc.m1_reductions.available = true;
+        sc.m1_per_element.available = true;
+        sc.m1_conversions.available = true;
+        fc.add<VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT,
+            VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
+                const bool off = m1_disabled();
+                recordCap(shader_caps_.m1_reductions,
+                          off ? VK_FALSE : q.cooperativeMatrixReductions);
+                recordCap(shader_caps_.m1_per_element,
+                          off ? VK_FALSE
+                              : q.cooperativeMatrixPerElementOperations);
+                recordCap(shader_caps_.m1_conversions,
+                          off ? VK_FALSE : q.cooperativeMatrixConversions);
+                e.cooperativeMatrixReductions =
+                    off ? VK_FALSE : q.cooperativeMatrixReductions;
+                e.cooperativeMatrixPerElementOperations =
+                    off ? VK_FALSE : q.cooperativeMatrixPerElementOperations;
+                e.cooperativeMatrixConversions =
+                    off ? VK_FALSE : q.cooperativeMatrixConversions;
+                return any(e.cooperativeMatrixReductions,
+                           e.cooperativeMatrixPerElementOperations,
+                           e.cooperativeMatrixConversions);
+            });
+    }
 #ifdef VK_NV_cooperative_vector
     // The vector MMA (coopVecMatMul). Never promoted to core, so no api_version
     // branch; gated on the header and the extension. OpCapability
@@ -1795,6 +1848,16 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("cooperative_vector_training", c.cooperative_vector_training);
     pr("cm2_tensor_addressing", c.cm2_tensor_addressing);
     pr("cm2_workgroup_scope", c.cm2_workgroup_scope);
+    // The three maintenance1 fragment bits the Attention kernel needs, plus
+    // the ANDED verdict the selector actually reads. Printed individually so
+    // "why did the fragment route refuse" is answerable: a device with the
+    // extension and reductions but no conversions is the interesting case
+    // (cm2 cannot substitute for that bit).
+    pr("m1_reductions", c.m1_reductions);
+    pr("m1_per_element", c.m1_per_element);
+    pr("m1_conversions", c.m1_conversions);
+    std::fprintf(stderr, "[devcaps] %-30s fragments=%s\n",
+                 "m1_attention_gate", yes_no(is_support_cm1_fragments()));
     std::fprintf(stderr,
                  "[devcaps] %-30s max_wg=%u reserved_shared=%u B\n",
                  "cm2_facts", m_cm2_workgroup_scope_max_wg_,

@@ -158,6 +158,23 @@ struct ShaderCapabilities {
     // advertised".
     DeviceCap cm2_tensor_addressing;
     DeviceCap cm2_workgroup_scope;
+    // VK_EXT_cooperative_matrix_maintenance1: the fragment primitives. Three
+    // bits, individually, because the fragment-softmax Attention module needs
+    // exactly these three and enabling any other is a requirement with no
+    // consumer (see vulkan_cm2_compat.hpp). The module's OpCapability set is
+    // what defines "this kernel can run":
+    //   m1_reductions    -- coopMatReduceEXT (CooperativeMatrixReductionsEXT)
+    //   m1_per_element   -- coopMatPerElementEXT (...PerElementOperationsEXT)
+    //   m1_conversions   -- the ACC(float)->UseA(bf16) constructor
+    //                       (CooperativeMatrixConversionsEXT). NOT shared with
+    //                       cm2: its conversions bit is a different capability.
+    // The combined verdict ops/Attention keys on ANDs the three; m1_available
+    // says the extension enumerated at all, so [devcaps] can tell "extension
+    // absent" from "driver reported a bit 0".
+    DeviceCap m1_available;
+    DeviceCap m1_reductions;
+    DeviceCap m1_per_element;
+    DeviceCap m1_conversions;
 };
 
 // Device-scoped VK_EXT_descriptor_buffer state, resolved once in the
@@ -478,6 +495,26 @@ class VulkanDevice {
     }
     bool is_support_cm2_workgroup_scope() const {
         return shader_caps_.cm2_workgroup_scope.enabled;
+    }
+    // VK_EXT_cooperative_matrix_maintenance1's three enabled fragment bits,
+    // ANDed: this is what a maintenance1 module (the fragment-softmax
+    // Attention) requires to be creatable. False on a device with the
+    // extension absent OR with any one bit 0 -- both mean the module cannot
+    // run, and the selector treats them the same. The individual accessors
+    // below exist so [devcaps] and a probe can say which one is missing.
+    bool is_support_cm1_fragments() const {
+        return shader_caps_.m1_reductions.enabled &&
+               shader_caps_.m1_per_element.enabled &&
+               shader_caps_.m1_conversions.enabled;
+    }
+    bool is_support_m1_reductions() const {
+        return shader_caps_.m1_reductions.enabled;
+    }
+    bool is_support_m1_per_element() const {
+        return shader_caps_.m1_per_element.enabled;
+    }
+    bool is_support_m1_conversions() const {
+        return shader_caps_.m1_conversions.enabled;
     }
     // cooperativeMatrixWorkgroupScopeMaxWorkgroupSize: a workgroup-scope
     // cooperative matrix requires local size <= this. Reported as a property

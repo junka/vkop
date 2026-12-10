@@ -1129,6 +1129,33 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
     vkop_shader_variant(buffer_attention_flash_bf16_coop
                         buffer/attention_flash_bf16_coop
                         --target-env=vulkan1.3 -O)
+    # The SAME kernel with the in-fragment softmax (-DATTN_FRAG_SOFTMAX, see
+    # shaders/common/attn_softmax.comp): the row max / exp2 / bf16 P convert run
+    # on the accumulator fragments through VK_EXT_cooperative_matrix_maintenance1
+    # instead of through shared. A separate key because the module's
+    # OpCapability set is wider (reductions + perElement + conversions), which
+    # the op gates on DeviceTraits::coopmat1_fragments; an archive without this
+    # key costs the route, not the build, and the op falls back to the key
+    # above. Probed on the real source, like its sibling: glslc exits 0 on a
+    # compile error, so the .spv's existence is the signal.
+    set(SPIRV_FILE_ATTN_FRAG
+        ${SPIRV_DIR}/buffer_attention_flash_bf16_coop_frag.spv)
+    file(REMOVE ${SPIRV_FILE_ATTN_FRAG})
+    execute_process(
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/attention_flash_bf16_coop.comp
+                -fshader-stage=compute --target-env=vulkan1.3
+                -DATTN_FRAG_SOFTMAX -o ${SPIRV_FILE_ATTN_FRAG}
+        RESULT_VARIABLE _attn_frag_result OUTPUT_QUIET ERROR_QUIET)
+    if(_attn_frag_result EQUAL 0 AND EXISTS ${SPIRV_FILE_ATTN_FRAG})
+        vkop_shader_variant(buffer_attention_flash_bf16_coop_frag
+                            buffer/attention_flash_bf16_coop
+                            --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX)
+    else()
+        message(STATUS "glslc cannot emit GL_EXT_cooperative_matrix_maintenance1: "
+                       "the in-fragment softmax Attention build is NOT made "
+                       "(bf16 Attention keeps the shared-memory path)")
+    endif()
 endif()
 
 # VK_NV_cooperative_matrix2 MatMul (shaders/buffer/matmul_coop_i8_cm2.comp).
@@ -1436,6 +1463,13 @@ vkop_shader_variant(buffer_matmul_pack_bda buffer/matmul_pack -DBDA)
 # Primary coop pipelines: one table descriptor, same 128 B PC.
 vkop_shader_variant(buffer_matmul_coop_bda buffer/matmul_coop -DBDA)
 vkop_shader_variant(buffer_matmul_coop16_bda buffer/matmul_coop16 -DBDA)
+# transB direct-load build: B comes straight from global with ColumnMajor
+# instead of being assembled into shared (matmul_coop16.comp DIRECT_B_TRANSB,
+# which documents the measurement -- bf16 1024^3, 3.9x, bitwise identical).
+# A SEPARATE key so the default module keeps its byte-identical code; the op
+# picks this one only for a transB weight and only when the run asks for it.
+vkop_shader_variant(buffer_matmul_coop16_transb_direct_bda buffer/matmul_coop16
+                    -DBDA -DDIRECT_B_TRANSB=1)
 # Alternative coop tile geometries (same table layout).
 vkop_shader_variant(buffer_matmul_coop16_16x8x16_bda buffer/matmul_coop16
                     -DCM=16 -DCN=8 -DCK=16 -DBDA)
@@ -1742,6 +1776,19 @@ vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_cs4_bda buffer/matmul_coop1
                     -DSK_LASTBLOCK -DSK_CS=4 -DSK_KFLOOR=256 -DBDA)
 vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_cs8_bda buffer/matmul_coop16_sklast
                     -DSK_LASTBLOCK -DSK_CS=8 -DSK_KFLOOR=256 -DBDA)
+# transB direct-load builds: B comes straight from global with ColumnMajor
+# instead of being assembled into shared (DIRECT_B_TRANSB, see
+# common/coop16_shared.comp). Same cs ladder, so whoever picks a cs build can
+# pick its direct sibling. The transB-coop16 route measured 3.9x on the load
+# path; the default builds stay byte-identical (the code is behind the #if).
+vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_dbda buffer/matmul_coop16_sklast
+                    -DSK_LASTBLOCK -DBDA -DDIRECT_B_TRANSB=1)
+vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_cs2_dbda buffer/matmul_coop16_sklast
+                    -DSK_LASTBLOCK -DSK_CS=2 -DSK_KFLOOR=256 -DBDA -DDIRECT_B_TRANSB=1)
+vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_cs4_dbda buffer/matmul_coop16_sklast
+                    -DSK_LASTBLOCK -DSK_CS=4 -DSK_KFLOOR=256 -DBDA -DDIRECT_B_TRANSB=1)
+vkop_shader_variant(buffer_matmul_coop16_sklast_fp32_cs8_dbda buffer/matmul_coop16_sklast
+                    -DSK_LASTBLOCK -DSK_CS=8 -DSK_KFLOOR=256 -DBDA -DDIRECT_B_TRANSB=1)
 
 # Subgroup-arithmetic reductions (_sg) for the ops whose workgroup reduce sits
 # in a hot loop or on every transformer block: attention's per-tile max/sum,

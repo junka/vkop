@@ -6,6 +6,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_bfloat16 : require
+// -DATTN_FRAG_SOFTMAX runs the softmax on the fragments instead of through
+// shared (shaders/common/attn_softmax.comp). It is a SEPARATE ARCHIVE KEY, not
+// a switch on the shipped one, because it changes the module's OpCapability
+// set: CooperativeMatrixConversionsEXT / ReductionsEXT / PerElementOperationsEXT
+// become requirements the device must enable, and a device that has none of
+// them must never be handed this module. Off unless CMake built it.
+#ifdef ATTN_FRAG_SOFTMAX
+#extension GL_EXT_cooperative_matrix_maintenance1 : require
+#define ATTN_FRAG_PRIMITIVES 1
+#endif
 
 // attention_flash.comp on 16x16x16 BF16 cooperative matrices, for NVIDIA
 // (VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16 + GL_EXT_bfloat16).
@@ -139,13 +149,16 @@ layout(push_constant) uniform PC_ATTN {
 } uA;
 
 #include "../common/bf16.comp"
+// The score transform / lazy reference / final 1/l, shared with
+// attention_flash_coop8.comp. The macro spellings it exports are used below;
+// ATTN_LOG2E and ATTN_RESCALE_LOG2 are the two constants this kernel used to
+// spell locally as LOG2E / RESCALE_LOG2.
+#include "../common/attn_softmax.comp"
 
 int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 
 #define BR 64        // query rows per workgroup (4 subgroups x 16)
 #define BC 32        // KV positions per tile
-#define LOG2E 1.4426950408889634
-#define RESCALE_LOG2 8.0
 #define STR 16       // uvec4 per staged row: 128 bf16, the D ceiling
 
 #define FRA coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -164,6 +177,50 @@ int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 #define A_O (P_O + 4 * 64)             // 1792
 #define POOL (A_O + 4 * 4)             // 1808 uvec4 = 28.25 KiB
 shared uvec4 sPool[POOL];
+
+#ifdef ATTN_FRAG_SOFTMAX
+// ---- state the per-element functors read ------------------------------
+// A cooperative-matrix per-element op is collective across the subgroup and
+// its functor takes no arguments beyond the element and its (row, col), so
+// everything position-dependent comes from these. They MUST be uniform across
+// the subgroup when a primitive runs; all of them are, because every field is
+// derived from the tile (t0), the subgroup id and the push constant -- never
+// from the lane. attn_frag_score resolves (row, col) to the global position
+// and then defers to the shared ATTN_SCORE, so the mask ordering trap stays
+// fixed in one place.
+int g_frag_col0;     // this block's first column (t0, or t0 + 16)
+int g_frag_mask_base;// (b*S + r0 + sg*16) * kv
+int g_frag_lim;      // causal limit of the tile's FIRST row (past + row0)
+int g_frag_causal;
+int g_frag_kv;
+int g_frag_seq;
+int g_frag_row0;     // r0 + sg*16
+int g_frag_has_mask;
+float g_frag_scale;
+
+// Scale + mask + causal bound + log2, at (row, col) of the fragment.
+float attn_frag_score(const in uint r, const in uint c, const in float s) {
+    const int j = g_frag_col0 + int(c);   // GLOBAL column = tile + block-local
+    const int srow = g_frag_row0 + int(r);
+    float mk = 0.0;
+    if (g_frag_has_mask != 0 && srow < g_frag_seq && j < g_frag_kv) {
+        // The mask is indexed by the GLOBAL column (j), not the block-local one
+        // (c): this runs once per 16-wide block, and the second block's
+        // columns start at t0+16. Indexing by c read the first block's mask
+        // columns again for the second block, which silently mis-masked every
+        // tile past its first 16 positions (caught by the masked A/B: err 1.8).
+        const int e = g_frag_mask_base + int(r) * g_frag_kv + j;
+        mk = unpackBF16x2(uMask.data[e >> 1])[e & 1];
+    }
+    // causal: row r's diagonal is past + row0 + r. g_frag_lim holds past +
+    // row0, so the add is bounded by kv and cannot overflow.
+    const bool visible =
+        j < g_frag_kv && (g_frag_causal == 0 || j <= g_frag_lim + int(r));
+    float v;
+    ATTN_SCORE(v, s, g_frag_scale, mk, visible, (-1.0 / 0.0));
+    return v;
+}
+#endif
 
 void main() {
     const int lid = int(gl_LocalInvocationIndex);
@@ -228,6 +285,14 @@ void main() {
     const int al = A_O + sg * 4;
     float m_ref = -3.402823466e38;
     float l = 0.0;
+#ifdef ATTN_FRAG_SOFTMAX
+    // The same two quantities, as full-row-broadcast fragments: every element
+    // of a row holds that row's value, which is what lets the reduction and
+    // the exp2 stay on the fragments (a per-element op sees the row value in
+    // all 16 columns). m_ref starts at -FLT_MAX, l at 0.
+    ACC m_ref_f = ACC(-3.402823466e38);
+    ACC l_f = ACC(0.0);
+#endif
 
     int t_end = kv;
     if (uA.causal != 0 || uA.mask_causal != 0) {
@@ -239,6 +304,16 @@ void main() {
 
     for (int t0 = 0; t0 < t_end; t0 += BC) {
         barrier();  // previous tile's readers are done
+#ifdef ATTN_FRAG_SOFTMAX
+        g_frag_scale = uA.scale;
+        g_frag_kv = kv;
+        g_frag_seq = S;
+        g_frag_has_mask = uA.has_mask;
+        g_frag_mask_base = (b * S + srow - lr) * kv;  // row lr == 0 of the block
+        g_frag_row0 = srow - lr;
+        g_frag_causal = uA.causal;
+        g_frag_lim = past + (srow - lr);
+#endif
         // ---- stage K and V tiles ----
         for (int e = lid; e < BC * HQ; e += 128) {
             int rr = e / HQ;
@@ -266,6 +341,83 @@ void main() {
         s0 = coopMatMulAdd(q##i, ka, s0); \
         s1 = coopMatMulAdd(q##i, kb, s1); }
         FOR16(QK)
+
+        // Both softmax paths end here holding this tile's P as two bf16 UseA
+        // fragments (p0 = columns t0..t0+15, p1 = t0+16..t0+31), so the P.V
+        // below and the O accumulator are identical for both.
+#ifdef ATTN_FRAG_SOFTMAX
+        // ============ in-fragment softmax (maintenance1) ============
+        // The same arithmetic as the shared path, done ON the accumulator
+        // fragments: mask+scale through coopMatPerElementEXT, the row max and
+        // row sum through coopMatReduceEXT, exp2 through coopMatPerElementEXT,
+        // and fp32->bf16 P through the maintenance1 ACC(float)->UseA(bf16)
+        // constructor. Nothing spills to shared, so the S store, the indexed
+        // read-back, the P pack and the barriers between them are gone; what
+        // replaces them is the primitives themselves.
+        //
+        // Reference: the SAME lazy band scheme as the shared path above,
+        // expressed as fragment ops instead of a scalar. m_ref_f only moves
+        // when this tile's row max outgrows it by more than RESCALE_LOG2
+        // (attn_frag_lazy_max is that test elementwise), P therefore stays
+        // <= 2^RESCALE_LOG2 (inside bf16), and O/l are rescaled by
+        // exp2(old - new) -- exactly 1.0, so the identity, on the tiles where
+        // the reference did not move. So this is not a different algorithm:
+        // it is the same numbers computed on the accumulator instead of
+        // through sPool.
+        //
+        // BC == 32 is the only build (two 16-wide blocks); the second block is
+        // folded into the row max, the reference and the row sum.
+        FRA p0f; FRA p1f;
+        {
+            ACC m_in0;
+            g_frag_col0 = t0;
+            coopMatPerElementEXT(m_in0, s0, attn_frag_score);
+            ACC tilemax = ACC(0.0);
+            coopMatReduceEXT(tilemax, m_in0, gl_CooperativeMatrixReduceRowEXT,
+                             attn_frag_max);
+            ACC m_in1;
+            g_frag_col0 = t0 + 16;
+            coopMatPerElementEXT(m_in1, s1, attn_frag_score);
+            ACC tmax1 = ACC(0.0);
+            coopMatReduceEXT(tmax1, m_in1, gl_CooperativeMatrixReduceRowEXT,
+                             attn_frag_max);
+            coopMatPerElementEXT(tilemax, tilemax, attn_frag_max2, tmax1);
+            // m_old = m_ref; m_ref = max(m_ref, tilemax); alpha = exp2(old-new).
+            ACC old = m_ref_f;
+            coopMatPerElementEXT(m_ref_f, old, attn_frag_lazy_max, tilemax);
+            ACC alpha;
+            coopMatPerElementEXT(alpha, old, attn_frag_exp2sub, m_ref_f);
+            // l *= alpha; O *= alpha (register multiplies, identity when the
+            // reference did not move).
+            coopMatPerElementEXT(l_f, l_f, attn_frag_mul, alpha);
+#define RESCF(i) if (i < nd) { \
+            ACC t; coopMatPerElementEXT(t, o##i, attn_frag_mul, alpha); \
+            o##i = t; }
+            FOR16(RESCF)
+            // P = exp2(masked - m_ref), then the register bf16 conversion.
+            ACC p_acc0; ACC p_acc1;
+            coopMatPerElementEXT(p_acc0, m_in0, attn_frag_exp2sub, m_ref_f);
+            coopMatPerElementEXT(p_acc1, m_in1, attn_frag_exp2sub, m_ref_f);
+            p0f = FRA(p_acc0);
+            p1f = FRA(p_acc1);
+            // l from the ROUNDED bf16 P, exactly as the shared path does: the
+            // row sum of the fragments as the P.V MMA will multiply them.
+            ACC rp0 = ACC(p0f);
+            coopMatReduceEXT(rp0, rp0, gl_CooperativeMatrixReduceRowEXT,
+                             attn_frag_sum);
+            ACC rp1 = ACC(p1f);
+            coopMatReduceEXT(rp1, rp1, gl_CooperativeMatrixReduceRowEXT,
+                             attn_frag_sum);
+            coopMatPerElementEXT(l_f, l_f, attn_frag_add, rp0);
+            coopMatPerElementEXT(l_f, l_f, attn_frag_add, rp1);
+        }
+        FRA p0 = p0f;
+        FRA p1 = p1f;
+#else
+        // ---- shared round trip: S -> scratch -> scores / row max -> P ----
+        // The shipped path. Kept byte-identical when the fragment build is off,
+        // which is the default: see the header for why the fragment path's win
+        // is too small to turn on without a per-device measurement.
         coopMatStore(s0, sPool, uint(scr), 4u,
                      gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(s1, sPool, uint(scr + 64), 4u,
@@ -292,7 +444,11 @@ void main() {
                 int e = mrow + j;
                 mk = unpackBF16x2(uMask.data[e >> 1])[e & 1];
             }
-            float v = (x[c] * s_scale + mk) * LOG2E;
+            // The same rule as common/attn_softmax.comp's ATTN_SCORE, spelled
+            // inline: this path is the SHIPPED one and is kept literally as it
+            // was, so a change here cannot alter the default kernel's code.
+            // The fragment path below is the site that consumes the macro.
+            float v = (x[c] * s_scale + mk) * ATTN_LOG2E;
             // a finite mask (finfo(bf16).min) that overflowed: clamp, not -inf
             if (isinf(v) && !isinf(mk)) v = -3.4e38;
             if (j > lim || j >= kv) v = -1.0 / 0.0;
@@ -302,8 +458,10 @@ void main() {
         // Row max across the two halves of the row (lh pairs).
         tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
 
-        // Lazy reference (same scheme as attention_flash_coop8.comp).
-        const bool need = tmax > m_ref + RESCALE_LOG2;
+        // Lazy reference (same scheme as attention_flash_coop8.comp; the
+        // fragment path below states it as a fragment op). Held inline here
+        // for the same byte-for-byte reason as the score above.
+        const bool need = tmax > m_ref + ATTN_RESCALE_LOG2;
         float alpha = 1.0;
         if (need) {
             alpha = exp2(m_ref - tmax);
@@ -354,12 +512,15 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
 
-        // ---- O += P . V : two 16-row KV blocks, nd d-blocks ----
+        // ---- P back from the tile as fragments ----
         FRA p0; FRA p1;
         coopMatLoad(p0, sPool, uint(pb + 0), 4u,
                     gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(p1, sPool, uint(pb + 2), 4u,
                     gl_CooperativeMatrixLayoutRowMajor);
+#endif  // ATTN_FRAG_SOFTMAX
+
+        // ---- O += P . V : two 16-row KV blocks, nd d-blocks ----
 #define PV(i) if (i < nd) { \
         FRB v0; FRB v1; \
         coopMatLoad(v0, sPool, uint(V_O + 0 * STR + i * 2), uint(STR), \
@@ -371,7 +532,34 @@ void main() {
         FOR16(PV)
     }
 
-    // ---- row sums and the Y store, one O fragment at a time ----
+    // ---- row sums and the Y store ----
+#ifdef ATTN_FRAG_SOFTMAX
+    // l_f is a row-broadcast fragment: every column of a row holds the row's
+    // sum, so it needs no shuffle. Fold it to 1/l with the shared epsilon and
+    // scale O in registers, then store. There is no scratch pass and therefore
+    // no barrier -- which also matters for order: the shared path's OUT loop
+    // reuses sPool[scr], and on this path sPool still holds the V tile the
+    // last P.V is reading.
+    const bool row_ok = srow < S;
+    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+    ACC inv_f;
+    coopMatPerElementEXT(inv_f, l_f, attn_frag_inv);
+#define OUT(i) if (i < nd) { \
+        ACC yf; coopMatPerElementEXT(yf, o##i, attn_frag_mul, inv_f); \
+        coopMatStore(yf, sPool, uint(scr), 4u, \
+                     gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); \
+        if (row_ok) { \
+            vec4 y0 = uintBitsToFloat(sPool[scr + lr * 4 + lh * 2 + 0]); \
+            vec4 y1 = uintBitsToFloat(sPool[scr + lr * 4 + lh * 2 + 1]); \
+            int w = yw + i * 8 + lh * 4; \
+            uOutput.data[w + 0] = packBF16x2(y0.xy); \
+            uOutput.data[w + 1] = packBF16x2(y0.zw); \
+            uOutput.data[w + 2] = packBF16x2(y1.xy); \
+            uOutput.data[w + 3] = packBF16x2(y1.zw); } \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); }
+    FOR16(OUT)
+#else
     l += subgroupShuffleXor(l, 1u);
     const float inv = 1.0 / (l + 1e-30);
     const bool row_ok = srow < S;
@@ -390,4 +578,5 @@ void main() {
             uOutput.data[w + 3] = packBF16x2(y1.zw); } \
         subgroupMemoryBarrierShared(); subgroupBarrier(); }
     FOR16(OUT)
+#endif
 }

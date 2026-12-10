@@ -1747,6 +1747,96 @@ TEST(Bf16ActivationTest, H3AttentionBf16CoopCausalMasked) {
     }
 }
 
+// The in-fragment softmax build (attention_flash_bf16_coop.comp with
+// -DATTN_FRAG_SOFTMAX) against the shared-memory build of the SAME kernel. The
+// two compute the same softmax by different means (cooperative-matrix
+// primitives vs an S spill / indexed read / P pack), so they must agree on
+// masked, unmasked and causal forms. The masked form is the one that caught a
+// real bug: the per-element functor indexed the mask by the BLOCK-LOCAL column
+// instead of the global one, so every tile past its first 16 positions read the
+// wrong mask columns and the output diverged to err 1.8 while the unmasked form
+// looked fine.
+TEST(Bf16ActivationTest, H3AttentionBf16FragMatchesShared) {
+    Env e;
+    const auto &caps = e.dev->shader_caps();
+    const bool coop_ok =
+        e.dev->is_support_cooperate_matrix() &&
+        caps.shader_bfloat16.enabled && caps.shader_bfloat16_coopmat.enabled &&
+        caps.vulkan_memory_model.enabled &&
+        e.dev->device_traits().subgroup_size == 32 &&
+        e.dev->supports_coopmat_bf16_tile(16, 16, 16);
+    // The fragment build needs maintenance1's three bits on top. If the device
+    // lacks them the route is never taken and the A/B is a no-op, which the
+    // tag checks below express.
+    const bool frag_ok = coop_ok && e.dev->device_traits().coopmat1_fragments;
+    const int H = 16, S = 384, D = 128;
+    const std::vector<int> shape{1, H, S, D};
+    const size_t n = static_cast<size_t>(H) * S * D;
+    auto qv = bf16_values(n, 501);
+    auto kv = bf16_values(n, 502);
+    auto vv = bf16_values(n, 503);
+    auto mask = attn_mask(S, S, /*neg_inf_row=*/true);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+    struct Case {
+        const char *why;
+        bool masked;
+        bool causal;
+    } cases[] = {
+        {"unmasked", false, false},
+        {"additive mask", true, false},
+        {"causal attribute", false, true},
+    };
+    for (const Case &c : cases) {
+        auto run = [&](const char *frag) {
+            std::vector<std::shared_ptr<ITensor>> ins{
+                bf16_in(e, shape, qv), bf16_in(e, shape, kv),
+                bf16_in(e, shape, vv)};
+            if (c.masked) ins.push_back(bf16_in(e, {1, 1, S, S}, mask));
+            auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"num_heads", std::to_string(H)},
+                    {"num_kv_heads", std::to_string(H)},
+                    {"causal", c.causal ? "1" : "0"},
+                    {"flash", "1"},
+                    {"flash_min_rows", "1"},
+                    {"flash_min_wgs", "1"},
+                    {"bf16_coop", "1"},
+                    {"bf16_frag", frag}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute(ins, {y}, 0);
+            submit(e, op.get());
+            return std::make_pair(read_bf16(e, y), op->route_tag());
+        };
+        const auto ref = run("0");   // shared-memory build
+        const auto got = run("1");   // in-fragment build
+        if (frag_ok) {
+            EXPECT_EQ(ref.second, std::string("flash_bf16_coop")) << c.why;
+            EXPECT_EQ(got.second, std::string("flash_bf16_frag")) << c.why;
+        } else {
+            // No maintenance1: the frag arm falls back to the same module.
+            EXPECT_EQ(got.second, ref.second) << c.why;
+        }
+        // The two agree to P-stage precision: both round P to bf16, so the
+        // difference is the accumulation order, not the algorithm. A relative
+        // L2 well under the 3% the SIMT-vs-coop test allows is the bar.
+        double num = 0.0, den = 0.0;
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < ref.first.size(); ++i) {
+            const double a = ref.first[i], b = got.first[i];
+            if (!std::isfinite(a) || !std::isfinite(b)) { ++nonfinite; continue; }
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        EXPECT_EQ(nonfinite, 0u) << c.why;
+        const double rel_l2 = std::sqrt(num / std::max(den, 1.0));
+        std::fprintf(stderr, "bf16 frag-vs-shared %-16s rel_l2=%g\n", c.why,
+                     rel_l2);
+        EXPECT_LT(rel_l2, 1e-2) << c.why << " rel L2 " << rel_l2;
+    }
+}
+
 TEST(Bf16ActivationTest, H3AttentionRejectsMismatchedDynamicShapes) {
     Env e;
     auto q = bf16_in(e, {1, 2, 4, 128}, bf16_values(2 * 4 * 128, 211));

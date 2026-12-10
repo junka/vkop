@@ -94,4 +94,52 @@ typedef VkResult(VKAPI_PTR *
 
 #endif // no cm2 in the build headers
 
+// VK_EXT_cooperative_matrix_maintenance1 (the fragment primitives:
+// coopMatReduceEXT / coopMatPerElementEXT / coopMatGetCoordinateEXT /
+// coopMatTransposeEXT, and the register-space ACC->UseA element conversion).
+//
+// Same reason as the cm2 block above: the 1.3.275 registry predates it, so the
+// struct has to be nameable to be queried and enabled. The sType is FIXED at
+// 1000659000 (extension 660) and a wrong value is silently left zeroed by the
+// loader, which reads as "feature absent" -- the safe direction, but the whole
+// reason not to re-derive it.
+//
+// WHICH BITS THE ENGINE ENABLES, AND WHY IT IS THREE, NOT FIVE
+// addFeatureProbes() enables exactly cooperativeMatrixReductions,
+// cooperativeMatrixConversions and cooperativeMatrixPerElementOperations --
+// the three OpCapabilities the fragment-softmax Attention module actually
+// carries (see shaders/common/attn_softmax.comp). properties2 and getCoordinate
+// stay OFF: the kernel uses neither, and every enabled bit is a hard
+// requirement some driver must satisfy.
+//
+// WHY THIS STRUCT AT ALL, WHEN VK_NV_cooperative_matrix2 IS ALREADY ENABLED
+// Reductions and perElement are shared: the registry enables their
+// capabilities (5430 / 5432) from EITHER extension, so cm2 alone satisfies
+// them. CONVERSIONS is NOT shared. The capability this kernel needs for the
+// fp32->bf16 P convert (CooperativeMatrixConversionsEXT, 5429) is enable-able
+// from maintenance1 only; cm2's conversions bit maps to a different capability
+// (CooperativeMatrixConversionsNV, 5431) that glslang emits only for
+// coopMatTransposeNV. So the kernel's OpCapability set cannot be satisfied by
+// the cm2 struct, and reusing cm2 would produce a module the driver rejects at
+// pipeline creation -- the exact class of silent gate bug this file exists to
+// prevent. See VulkanDevice's addFeatureProbes.
+#ifndef VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME
+#define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME                \
+    "VK_EXT_cooperative_matrix_maintenance1"
+#define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_SPEC_VERSION 1
+
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT \
+    ((VkStructureType)1000659000)
+
+typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 cooperativeMatrixProperties2;
+    VkBool32 cooperativeMatrixReductions;
+    VkBool32 cooperativeMatrixConversions;
+    VkBool32 cooperativeMatrixPerElementOperations;
+    VkBool32 cooperativeMatrixGetCoordinate;
+} VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
+#endif // no maintenance1 in the build headers
+
 #endif // VKOP_VULKAN_CM2_COMPAT_HPP

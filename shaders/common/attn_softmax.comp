@@ -1,0 +1,183 @@
+#ifndef VKOP_ATTN_SOFTMAX_COMP
+#define VKOP_ATTN_SOFTMAX_COMP
+
+// The flash-attention softmax bookkeeping that the tiled kernels repeat, in
+// one place: the score transform (scale / mask / causal bound / log2 domain),
+// the lazy running-reference update, and the final 1/l.
+//
+// WHY THIS FILE EXISTS
+// The flash-attention kernels repeat this arithmetic. buffer/
+// attention_flash_bf16_coop.comp consumes it today on its fragment-softmax
+// path (the macros below and the fragment functors), and the same file used to
+// spell every line of it inline. The point is that the rule, the sentinel
+// clamp and the mask-before-reduce ordering live in ONE place, so a second
+// kernel can adopt it without re-deriving them.
+//
+// WHAT IS NOT SHARED, AND WHY THE SHIPPED SCALAR PATHS KEEP THEIR OWN COPY
+// Factoring a SHIPPED path is not free here: the cooperative builds are
+// compiled without -O, and glslang's front end emits the whole module in
+// source order, so even a `do { ... } while (0)` wrapper around three
+// statements changes the OpLabel / OpLoopMerge / OpBranch counts and therefore
+// the generated code. buffer/attention_flash_coop8.comp and the shipped
+// (shared-memory) branch of attention_flash_bf16_coop.comp are both kept
+// literally as they were for that reason -- ATTN_SCORE / ATTN_LAZY_REF expand
+// to the same STATEMENTS, but a macro that groups them still moves a label, and
+// the repo's rule is that a shipped module stays byte-identical unless a
+// measurement says otherwise. So the abstraction is consumed by the NEW
+// fragment path, which has no prior bytes to preserve, and the shipped paths
+// carry an inline copy with a comment pointing here. See the bf16 kernel's
+// ATTN_SCORE call site: that path is the one honest consumer.
+//
+// The row reduce / P.V / O-rescale structure is not shared either, and cannot
+// be without parameterizing over the data container (cooperative-matrix
+// fragments vs per-lane float arrays vs simdgroup_matrix, which Apple's
+// SPIRV-Cross will not let you index), and pretending those are one is how
+// silent-wrong cooperative-matrix kernels happen.
+//
+// ---- THE TRAP THIS FILE EXISTS TO PREVENT --------------------------------
+// The causal/mask term must be applied BEFORE the row reduction, not folded
+// into the exp2 afterwards. A row max taken over UNMASKED scores includes
+// positions the row must not see, so exp2(x - m) scales every visible term by
+// the wrong factor and the row sum l -- and therefore the whole output -- is
+// silently wrong while still looking like a plausible attention result. This
+// was measured on the fragment path: applying the mask after the reduce gave l
+// wrong by whichever factor the masked column had, on exactly the rows whose
+// max sat in the masked part of the tile. ATTN_SCORE applies the mask; call
+// it, then reduce.
+//
+// These are macros, not functions: the cooperative builds are compiled without
+// -O, and a GLSL function the front end does not inline becomes a real
+// OpFunctionCall in the hot loop (see common/lowbit_decode.comp for the
+// measurement behind that rule).
+#ifndef ATTN_LOG2E
+// exp2-domain softmax: x * log2(e). A pure rescale of the same softmax.
+#define ATTN_LOG2E 1.4426950408889634
+#endif
+
+// The lazy-reference threshold, in the log2 domain.
+#define ATTN_RESCALE_LOG2 8.0
+
+// One score in the log2 domain: scale, add the mask, clamp a finite mask that
+// overflowed, and mask out everything the row must not see.
+//
+// V        destination (must not alias X: X is read twice)
+// X        the raw Q.K^T accumulator element
+// SCALE    the score scale
+// MK       this position's additive mask term (0 when there is no mask)
+// INRANGE  false when the position is causally future or past kv
+// NEGINF   the caller's "contributes nothing" encoding
+#define ATTN_SCORE(V, X, SCALE, MK, INRANGE, NEGINF)                          \
+    do {                                                                      \
+        float vkop_mk_ = (MK);                                                \
+        float vkop_x_ = ((X) * (SCALE) + vkop_mk_) * ATTN_LOG2E;              \
+        if (isinf(vkop_x_) && !isinf(vkop_mk_)) vkop_x_ = -3.4e38;            \
+        if (!(INRANGE)) vkop_x_ = (NEGINF);                                   \
+        (V) = vkop_x_;                                                        \
+    } while (false)
+
+// The lazy running reference: P = exp2(x - MREF), and MREF only moves when
+// this tile's row max outgrows it by more than 2^ATTN_RESCALE_LOG2. Every term
+// is scaled by the same exp2(-MREF), so the result is the same softmax; P stays
+// <= 2^ATTN_RESCALE_LOG2, which is what keeps it inside fp16/bf16. After the
+// first tile a move is rare.
+//
+// NEED and ALPHA must be declared by the caller (e.g. `bool need; float
+// alpha;`); this assigns them, so it expands to the same statements the
+// kernels already write by hand -- which is what lets a shipped kernel adopt
+// it without changing a byte of its generated code.
+#define ATTN_LAZY_REF(MAXV, MREF, L, NEED, ALPHA)                             \
+    do {                                                                      \
+        (NEED) = (MAXV) > (MREF) + ATTN_RESCALE_LOG2;                         \
+        (ALPHA) = 1.0;                                                        \
+        if (NEED) {                                                           \
+            (ALPHA) = exp2((MREF) - (MAXV));                                  \
+            (MREF) = (MAXV);                                                  \
+            (L) *= (ALPHA);                                                   \
+        }                                                                     \
+    } while (false)
+
+// The final 1/l. The epsilon keeps an all-masked row (l == 0) finite: its O is
+// zero, so the output is zero rather than a NaN.
+#define ATTN_FINAL_INV(L, INV) ((INV) = 1.0 / ((L) + 1e-30))
+
+// ---------------------------------------------------------------------------
+// Cooperative-matrix fragment functors (maintenance1)
+// ---------------------------------------------------------------------------
+// Only a kernel that declares GL_EXT_cooperative_matrix_maintenance1 and uses
+// the primitives should include these; it sets ATTN_FRAG_PRIMITIVES first.
+//
+// WHICH FEATURE BITS THE FRAGMENT PATH NEEDS, AND WHY IT IS NOT ONE BIT
+// glslang picks the capability from the PRIMITIVE, not from the #extension
+// line, and the three things this math needs are three DIFFERENT bits:
+//
+//   coopMatReduceEXT            -> CooperativeMatrixReductionsEXT (5430)
+//   coopMatPerElementEXT        -> CooperativeMatrixPerElementOperationsEXT (5432)
+//   ACC(float) -> UseA(bf16)    -> CooperativeMatrixConversionsEXT (5429)
+//
+// The third is easy to miss: it is not a primitive call, it is the constructor
+// `coopmat<bfloat16_t, ..., UseA> p = p_f32_accumulator;`, and glslang emits
+// the CONVERSIONS capability for it (measured: a module whose only
+// cooperative-matrix operation is that constructor still carries
+// CooperativeMatrixConversionsEXT). That constructor is also why the path is
+// faster at all -- it converts fp32 scores to bf16 P in registers instead of
+// packing them through shared -- so it is not optional.
+//
+// 5430 and 5432 are shared aliases: the registry enables them from EITHER
+// VK_EXT_cooperative_matrix_maintenance1 OR VK_NV_cooperative_matrix2, and
+// glslang emits the same capability value under either spelling. 5429 is NOT
+// shared: the registry maps it to maintenance1 only, and cm2's conversions bit
+// is a different capability (CooperativeMatrixConversionsNV, 5431) that
+// glslang emits only for coopMatTransposeNV. So there is no cm2-only spelling
+// of this path -- the register-space bf16 convert has no NV form. That is why
+// the device route enables maintenance1's own feature struct instead of
+// reusing cm2's.
+//
+// The gate is derived from the emitted SPIR-V (ops/Attention.hpp scans
+// OpCapability and OpExtension), so it cannot drift from what this file
+// compiles to; the paragraph above explains why, not what to hardcode.
+#ifdef ATTN_FRAG_PRIMITIVES
+// Every parameter is `const in` and the component types are exact: the spec
+// requires it, and a `max(float, float)` written for a float16_t fragment is
+// rejected with "parameter types must match cooperative matrix component
+// type". These are the fp32-accumulator spelling the 16x16 bf16 kernel needs.
+// A functor may read file-scope state the caller set up, but that state must
+// be uniform across the subgroup: a per-element op is collective.
+float attn_frag_max(const in float a, const in float b) { return max(a, b); }
+float attn_frag_sum(const in float a, const in float b) { return a + b; }
+// Result = A * B (the O rescale by a row-broadcast alpha).
+float attn_frag_mul(const in uint r, const in uint c, const in float a,
+                    const in float b) {
+    return a * b;
+}
+// Result = A + B (fold a second block's row sum in).
+float attn_frag_add(const in uint r, const in uint c, const in float a,
+                    const in float b) {
+    return a + b;
+}
+// Result = max(A, B): the two 16-wide column blocks of a 32-wide row.
+float attn_frag_max2(const in uint r, const in uint c, const in float a,
+                     const in float b) {
+    return max(a, b);
+}
+// Result = exp2(A - B): the softmax numerator against the row-broadcast
+// reference, and the running alpha exp2(m_old - m_new).
+float attn_frag_exp2sub(const in uint r, const in uint c, const in float a,
+                        const in float b) {
+    return exp2(a - b);
+}
+// The lazy reference as a row-broadcast fragment: result = B when B outgrows
+// the current reference A by more than 2^ATTN_RESCALE_LOG2, else A. This is
+// ATTN_LAZY_REF's decision with no scalar and no branch, which is what lets
+// the online step stay in registers. A = m_ref, B = this tile's row max.
+float attn_frag_lazy_max(const in uint r, const in uint c, const in float a,
+                         const in float b) {
+    return (b > a + ATTN_RESCALE_LOG2) ? b : a;
+}
+// Result = 1/(A + eps): the final row normalization, as a row-broadcast
+// fragment so it can be applied to O in registers (ATTN_FINAL_INV's epsilon).
+float attn_frag_inv(const in uint r, const in uint c, const in float a) {
+    return 1.0 / (a + 1e-30);
+}
+#endif // ATTN_FRAG_PRIMITIVES
+
+#endif // VKOP_ATTN_SOFTMAX_COMP

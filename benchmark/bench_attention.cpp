@@ -220,7 +220,8 @@ int main(int argc, char **argv) {
         // bf16 copies of every input (same values, bf16-rounded), for the
         // BENCH_ACT_BF16 arm.
         std::vector<std::shared_ptr<core::ITensor>> in_bf;
-        if (act_bf16) {
+        const bool need_bf = act_bf16 || std::getenv("BENCH_BF16_FRAG") != nullptr;
+        if (need_bf) {
             for (const auto &t : in) {
                 auto src = std::dynamic_pointer_cast<T16>(t);
                 auto b = std::make_shared<T16>(src->getShape());
@@ -258,7 +259,9 @@ int main(int argc, char **argv) {
             auto at = attrs;
             // BENCH_COOP8=1: arm 0 is the SIMT tiled kernel, arm 1 the
             // coopmat one (MoltenVK). Default: row kernel against tiled.
-            const bool bf_arm = act_bf16 && a == 1;
+            const bool bf_arm =
+                (act_bf16 && a == 1) ||
+                (std::getenv("BENCH_BF16_FRAG") != nullptr);
             if (act_bf16) {
                 at["flash"] = "1";
                 if (a == 0 && f16c8 != nullptr) at["flash_coop8"] = f16c8;
@@ -268,8 +271,24 @@ int main(int argc, char **argv) {
             } else {
                 at["flash"] = a == 0 ? "0" : "1";
             }
+            // BENCH_BF16_FRAG=1: BOTH arms are the bf16 op; arm 0 pins the
+            // shared-memory softmax build (bf16_frag=0) and arm 1 the
+            // in-fragment one. That is the only way to A/B the two softmax
+            // paths of attention_flash_bf16_coop.comp on one device -- the
+            // usual bf16-vs-fp16 pair changes the algorithm as well.
+            const bool frag_ab = std::getenv("BENCH_BF16_FRAG") != nullptr;
+            if (frag_ab) {
+                at["flash"] = "1";
+                // The bf16 coop route sits behind the same thresholds the
+                // flash route does; force them so a small shape still reaches
+                // it, as BENCH_ACT_BF16 does.
+                at["flash_min_rows"] = "1";
+                at["flash_min_wgs"] = "1";
+                at["bf16_coop"] = "1";
+                at["bf16_frag"] = a == 0 ? "0" : "1";
+            }
             arm.op = ops::create_from_type(ops::OpType::ATTENTION,
-                                           bf_arm ? 2 : 1, 0, true);
+                                           (bf_arm || frag_ab) ? 2 : 1, 0, true);
             arm.op->set_runtime_device(dev, cmdpool);
             arm.op->setAttribute(at);
             arm.op->enable_replay(true);
@@ -285,7 +304,7 @@ int main(int argc, char **argv) {
             const auto &ins = bf_arm ? in_bf : in;
             arm.op->onExecute(ins, out, 0);
             arm.op->onExecute(ins, out, 0);
-            if (act_bf16) {
+            if (act_bf16 || std::getenv("BENCH_BF16_FRAG")) {
                 printf("  arm %d (%s): route %s\n", a, bf_arm ? "bf16" : "fp16",
                        arm.op->route_tag().c_str());
             }
@@ -329,7 +348,7 @@ int main(int argc, char **argv) {
             auto &dst = a == 0 ? yo : yn;
             dst.resize(static_cast<size_t>(arms[a].out->num_elements()));
             for (size_t i = 0; i < dst.size(); ++i)
-                dst[i] = (act_bf16 && a == 1)
+                dst[i] = arms[a].out->elem_kind() == core::ElemKind::kBFloat16
                              ? core::bf16_to_float(arms[a].out->data()[i])
                              : core::ITensor::fp16_to_fp32(arms[a].out->data()[i]);
         }
