@@ -602,7 +602,36 @@ TEST(Bf16ActivationTest, MatMulRoutesMatchFp32) {
         const Attrs attrs{{"transB", c.transB ? "1" : "0"}};
         const std::string want = fp16_route(e, ashape, bshape, yshape, attrs);
         const MMRun r = run_matmul(e, true, ashape, av, bshape, bv, yshape, attrs);
-        EXPECT_EQ(r.route, want) << c.why << ": bf16 and fp16 routes differ";
+        // bf16 does NOT have to agree with fp16 here, and asserting that it
+        // did was wrong. `matmul_route_takes_bf16_act` gates bf16 to the
+        // kernels that actually carry a `-DBF16` / `-DACT_BF16` build, and
+        // the KHR-cooperative-matrix family has none: there is no bf16 build
+        // of matmul_coop16, matmul_coop16_sklast or matmul_coop_i8_cm2 (only
+        // coop8 got `-DACT_BF16`). So fp16 takes `coopmat`/`coopmat_f16_cm2`
+        // where bf16 must fall back to the tile family, and "they differ" is
+        // the CORRECT outcome. The contract this test pins is therefore that
+        // bf16 lands on a route that can decode bf16 words -- never on the
+        // coopmat family.
+        //
+        // (e0bcddf asserted exactly this. 4e950a6 flipped it to route equality
+        // when it added the coop8 bf16 build, which made the test assert a
+        // property the whitelist contradicts; it fails on any device whose
+        // fp16 route is a coopmat one.)
+        const bool bf16_route_ok =
+            r.route.rfind("coopmat", 0) != 0 &&
+            r.route.rfind("coopvec", 0) != 0;
+        EXPECT_TRUE(bf16_route_ok)
+            << c.why << ": bf16 took a co-operative-matrix route that has no "
+            << "bf16 build (got \"" << r.route << "\", fp16 \"" << want
+            << "\") b=" << c.batch << " m=" << c.m << " k=" << c.k
+            << " n=" << c.n << " transB=" << (c.transB ? 1 : 0);
+        // When fp16 stays off the coopmat family too, the two must agree --
+        // that part of the old assertion was meaningful and is kept.
+        if (want.rfind("coopmat", 0) != 0) {
+            EXPECT_EQ(r.route, want)
+                << c.why << ": neither dtype may take a coopmat route, so the "
+                << "bf16 and fp16 routes must match";
+        }
         if (apple && std::string(c.why).find("coop8") != std::string::npos) {
             EXPECT_EQ(r.route, "coop8") << c.why;
         }
@@ -1182,7 +1211,20 @@ TEST(Bf16ActivationTest, MatMulSwigluFoldMatchesFp32) {
             fp16_route(e, {c.m, c.k}, {c.k, n}, {c.m, c.nup}, attrs);
         const MMRun r = run_matmul(e, true, {c.m, c.k}, av, {c.k, n}, bv,
                                    {c.m, c.nup}, attrs);
-        EXPECT_EQ(r.route, want) << c.why;
+        // Same contract as MatMulRoutesMatchFp32: bf16 must not land on a
+        // co-operative-matrix route (none of them has a bf16 build), but it
+        // does not have to match fp16's route -- fp16 may take coopmat where
+        // bf16 takes the tile family.
+        EXPECT_TRUE(r.route.rfind("coopmat", 0) != 0 &&
+                    r.route.rfind("coopvec", 0) != 0)
+            << c.why << ": bf16 took a co-operative-matrix route that has no "
+            << "bf16 build (got \"" << r.route << "\", fp16 \"" << want
+            << "\") m=" << c.m << " k=" << c.k << " n=" << c.nup;
+        if (want.rfind("coopmat", 0) != 0) {
+            EXPECT_EQ(r.route, want)
+                << c.why << " (bf16 got \"" << r.route << "\", fp16 \"" << want
+                << "\") m=" << c.m << " k=" << c.k << " n=" << c.nup;
+        }
         std::vector<double> ref, mag;
         mm_ref(1, 1, c.m, c.k, n, false, av, bv, &ref, &mag);
         std::vector<double> h(static_cast<size_t>(c.m) * c.nup);
