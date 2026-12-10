@@ -173,6 +173,24 @@ set(VKOP_COOPVEC_KBLK 256 CACHE STRING "coopvec VMM K step per vector MMA")
 # would do -- and a drift silently skips or double-covers tiles.
 set(VKOP_CM2_TILE_M 64 CACHE STRING "cm2 MatMul tile rows (WG_M)")
 set(VKOP_CM2_TILE_N 64 CACHE STRING "cm2 MatMul tile columns (WG_N)")
+# How many K steps the cm2 kernel unrolls per iteration (matmul_coop_i8_cm2's
+# -DKUNROLL). Measured on b3 / RTX 4000 Ada (probe, warm, interleaved, clock
+# flat at 1500 MHz, int8, WG 64x64, wrong=0 everywhere):
+#
+#   shape        m      u1      u2      u4      u8
+#   2048x2048    256    95.8    89.0    86.0    84.7
+#   2048x2048    1024   307.3   --      --      290.1
+#   4096x4096    256    340.5   --      --      317.3
+#   4096x4096    1024   1114.3  --      --      1079.1
+#   512x8192     256    84.7    --      --      80.8
+#
+# 1.07-1.13x, saturating by 8. The win is that declaring the A/B fragments
+# INSIDE the unrolled body makes consecutive loads independent instead of
+# sharing one loop-carried pair, which is how llama.cpp's mul_mm_cm2.comp
+# writes it (its author's note: the compiler is expected to stage these loads;
+# it can only overlap them if they are independent). 1 keeps the original open
+# loop and is byte-identical to the pre-KUNROLL module.
+set(VKOP_CM2_KUNROLL 8 CACHE STRING "cm2 MatMul K-loop unroll factor")
 # The SwiGLU sibling emits M_BLK/2 output columns per band (each output column
 # pairs a gate row with its up row), so its result-vector width is M_BLK/2.
 # Derived, not settable: a mismatch with M_BLK would fail the shader's own
@@ -1176,7 +1194,7 @@ execute_process(
     COMMAND ${GLSLC_EXECUTABLE} -c
             ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
             -fshader-stage=compute --target-env=vulkan1.3
-            -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+            -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N} -DKUNROLL=${VKOP_CM2_KUNROLL}
             -o ${SPIRV_FILE_CM2}
     RESULT_VARIABLE _cm2_result OUTPUT_QUIET ERROR_QUIET)
 if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
@@ -1189,7 +1207,7 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
         COMMAND ${GLSLC_EXECUTABLE} -c
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3
-                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N} -DKUNROLL=${VKOP_CM2_KUNROLL}
                 -o ${SPIRV_FILE_CM2}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 int8) to SPIR-V")
@@ -1208,6 +1226,7 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3 -DF16W
                 -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+                -DKUNROLL=${VKOP_CM2_KUNROLL}
                 -o ${SPIRV_FILE_CM2_F16}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 fp16) to SPIR-V")

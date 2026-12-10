@@ -110,6 +110,7 @@
 // surplus rows/columns. Their results are discarded by the store guard.
 
 #extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
@@ -161,6 +162,24 @@ layout(local_size_x = 256) in;
 #if CK != 32
 #error "int8 cm2 tile: CK must be 32, the K granularity Ada lists for SINT8; a larger CK is unlisted geometry"
 #endif
+#endif
+
+// -DKUNROLL=<n>: unroll the K walk n times and declare the A/B fragments INSIDE
+// the unrolled body, so each step's loads are independent of the previous
+// step's rather than sharing one loop-carried fragment pair.
+//
+// This is how llama.cpp's mul_mm_cm2.comp is written: `[[unroll]] for (uint j =
+// 0; j < unroll_count; ++j)` with `coopmat<...> mat_a;` declared per iteration
+// and UNROLL_K = BK * 8. Its author's note on the extension is that the
+// compiler is EXPECTED to stage these loads; whether consecutive loads can
+// overlap depends on whether they are independent, and one shared matA/matB
+// across iterations makes each load wait on the previous MMA's use of the same
+// registers.
+//
+// Default 1 = the original open loop, so the shipped module is byte-identical.
+// The accumulator stays the same fragment; only operand lifetimes change.
+#ifndef KUNROLL
+#define KUNROLL 1
 #endif
 
 // -DSC_DIMS: take the coopmat geometry from SPECIALIZATION constants instead of
@@ -355,6 +374,11 @@ void main() {
     // storage layout), so the branch belongs outside the K walk rather than in
     // it. Kept as two loops rather than hoisting a bool: the body is short and
     // this is what lets each copy hold one slice spelling.
+    //
+    // KUNROLL == 1 is spelled as the original open loop so the shipped build
+    // stays byte-identical; the unrolled form adds a second (inner) loop level
+    // that is pure overhead when it is not unrolled away.
+#if KUNROLL == 1
     if (uPC.transB != 0) {
         for (int k0 = 0; k0 < K; k0 += CK) {
             coopMatLoadTensorNV(
@@ -376,6 +400,41 @@ void main() {
             matC = coopMatMulAdd(matA, matB, matC);
         }
     }
+#else
+    if (uPC.transB != 0) {
+        for (int k0 = 0; k0 < K; k0 += CK * KUNROLL) {
+            // One fragment pair per unrolled step, declared here so the steps'
+            // lifetimes do not overlap (see KUNROLL above).
+            [[unroll]] for (int u = 0; u < KUNROLL; ++u) {
+                const int kk = k0 + u * CK;
+                coopmat<ET, gl_ScopeWorkgroup, WG_M, CK, gl_MatrixUseA> matA;
+                coopmat<ET, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseB> matB;
+                coopMatLoadTensorNV(
+                    matA, uInputA.data, uint(a_off),
+                    sliceTensorLayoutNV(layA, m0, WG_M, kk, CK));
+                coopMatLoadTensorNV(
+                    matB, uInputB.data, uint(b_off),
+                    sliceTensorLayoutNV(layB, n0, WG_N, kk, CK), viewBT);
+                matC = coopMatMulAdd(matA, matB, matC);
+            }
+        }
+    } else {
+        for (int k0 = 0; k0 < K; k0 += CK * KUNROLL) {
+            [[unroll]] for (int u = 0; u < KUNROLL; ++u) {
+                const int kk = k0 + u * CK;
+                coopmat<ET, gl_ScopeWorkgroup, WG_M, CK, gl_MatrixUseA> matA;
+                coopmat<ET, gl_ScopeWorkgroup, CK, WG_N, gl_MatrixUseB> matB;
+                coopMatLoadTensorNV(
+                    matA, uInputA.data, uint(a_off),
+                    sliceTensorLayoutNV(layA, m0, WG_M, kk, CK));
+                coopMatLoadTensorNV(
+                    matB, uInputB.data, uint(b_off),
+                    sliceTensorLayoutNV(layB, kk, CK, n0, WG_N));
+                matC = coopMatMulAdd(matA, matB, matC);
+            }
+        }
+    }
+#endif // KUNROLL == 1
 
     coopMatStore(matC, shC, 0, WG_N, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
