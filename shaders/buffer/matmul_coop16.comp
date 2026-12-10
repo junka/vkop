@@ -442,10 +442,34 @@ void fetch_a(int a_base, int m0, int k_base, int M, int K,
         int kk = k_base + e % K_BLOCK;
         uint v = 0u;
         if (h < M) {
-            if (kk + 1 < K) {
-                v = uInputA.data[(a_base + h * K + kk) >> 1];
-            } else if (kk < K) {
-                v = uInputA.data[(a_base + h * K + kk) >> 1] & 0xffffu;
+            // Element (h, kk) of A is at half index h*K + kk, which is odd
+            // whenever (h*K + kk) is -- NOT always even. A whole-word read is
+            // only valid when that index is even AND both halves are in range;
+            // otherwise each half has to be picked by ITS OWN parity.
+            //
+            // The old code assumed the index was always even: it took the word
+            // whole when kk+1 < K, and `& 0xffff` otherwise. For an odd K the
+            // row stride flips parity every row, so the last k of HALF the rows
+            // came back as the previous element -- and the whole-word branch
+            // read across the row boundary. Measured on b3: K=2001 (one past a
+            // tile boundary) returns err 1.4e+00 for both weight layouts, while
+            // K=2000 is clean.
+            const int ia = a_base + h * K + kk;
+            const bool pair_ok = ((ia & 1) == 0) && (kk + 1 < K);
+            if (pair_ok) {
+                v = uInputA.data[ia >> 1];
+            } else {
+                const uint wa = uInputA.data[ia >> 1];
+                const uint lo = ((ia & 1) != 0) ? (wa >> 16) : (wa & 0xffffu);
+                if (kk + 1 < K) {
+                    const int ib = ia + 1;
+                    const uint wb = uInputA.data[ib >> 1];
+                    const uint hi =
+                        ((ib & 1) != 0) ? (wb >> 16) : (wb & 0xffffu);
+                    v = lo | (hi << 16);
+                } else {
+                    v = lo;
+                }
             }
         }
         va[i] = v;
@@ -479,10 +503,28 @@ void fetch_b(int b_base, int n0, int k_base, int N, int K,
         uint v = 0u;
         if (kk < K) {
             // Row-major K x N: (kk, w) and (kk, w+1) are adjacent, so one word
-            // carries both. The transposed weight layout [batch, N, K] puts
-            // them K apart, so the pair must be assembled half by half.
+            // carries both -- but ONLY when that word's index is even. For the
+            // transposed [batch, N, K] layout the pair is K apart and each half
+            // has to be picked by its own parity.
+            //
+            // The non-transposed branch is left whole-word on purpose: kk*N + w
+            // is even whenever BN and N are (the column is a multiple of the
+            // tile width and the row stride is even), which the even-N gate
+            // this kernel already requires guarantees. The transposed form has
+            // no such guarantee, which is why it is spelled out.
             if (uPC.transB == 0 && w + 1 < N) {
-                v = uInputB.data[(b_base + kk * N + w) >> 1];
+                const int ia = b_base + kk * N + w;
+                if ((ia & 1) == 0) {
+                    v = uInputB.data[ia >> 1];
+                } else {
+                    const uint wa = uInputB.data[ia >> 1];
+                    const uint lo = wa >> 16;
+                    const int ib = ia + 1;
+                    const uint wb = uInputB.data[ib >> 1];
+                    const uint hi = ((ib & 1) != 0) ? (wb >> 16)
+                                                    : (wb & 0xffffu);
+                    v = lo | (hi << 16);
+                }
             } else if (w < N) {
                 // A LONE element: pick its half by the PARITY of its index.
                 //
