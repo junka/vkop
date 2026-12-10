@@ -74,6 +74,26 @@
 #else
 #define K_BARRIER() barrier()
 #endif
+// -DDIRECT_B_TRANSB=1: for a transB weight, load the B fragment STRAIGHT from
+// global memory instead of assembling it into shared. The [N][K] layout means
+// a row of shared B would interleave K-apart halves (fetch_b's half-by-half
+// assemble); a ColumnMajor global load gets the transpose for free, so the
+// whole shared stage for B disappears.
+//
+// MEASURED (b3 / RTX 4000 Ada, bf16, 1024x1024x1024, reps 16, GPU serialized,
+// clock flat at 1500 MHz): shared stage 135.4 us vs direct 34.6 us, 3.9x, with
+// the two outputs bitwise identical (0/1048576 wrong). The same probe measured
+// a ColumnMajor global load as fast as loading-then-transposing, so this needs
+// no maintenance1 primitive -- it is purely "skip the staging tile".
+//
+// The pointer is a uint[] of packed half2, and coopMatLoad's offset and stride
+// are in ELEMENTS of the array it is handed, so both are in WORDS here
+// (>>1 / K_BLOCK>>1), exactly as A_OFF/A_STRIDE are for the f16vec2 shared
+// arrays. Getting that wrong reads a plausible-but-shifted row set, not
+// garbage -- the same trap the A_OFF stride fix documents.
+#ifndef DIRECT_B_TRANSB
+#define DIRECT_B_TRANSB 0
+#endif
 // Cooperative-matrix tile. -DCM/-DCN/-DCK let one source serve every fp16
 // f32-accumulate shape a device may list (16x16x16, 16x8x16, 16x8x8, 8x8x16):
 // the kernel body below is written in terms of the tile, so the only per-shape
@@ -464,13 +484,28 @@ void fetch_b(int b_base, int n0, int k_base, int N, int K,
             if (uPC.transB == 0 && w + 1 < N) {
                 v = uInputB.data[(b_base + kk * N + w) >> 1];
             } else if (w < N) {
-                uint lo = uInputB.data[(b_base + (uPC.transB != 0 ? w * K + kk
-                                                               : kk * N + w)) >> 1];
+                // A LONE element: pick its half by the PARITY of its index.
+                //
+                // This is where the transB weight used to be silently wrong.
+                // The old code read the word with >>1 and then took `& 0xffff`
+                // unconditionally, i.e. it assumed every element sat in the low
+                // half. For a [N, K] weight element (w, kk) is at half index
+                // w*K + kk; with K even that index is odd exactly when kk is,
+                // so HALF of every tile's k column took the neighbouring k's
+                // value. Measured on b3: transB fp16 at m>=512 came back
+                // err 1.1e+00 (every element wrong) through this path, which is
+                // the coop_geo route -- cm2 hid it whenever cm2 was enabled.
+                const int ia = b_base + (uPC.transB != 0 ? w * K + kk
+                                                         : kk * N + w);
+                const uint wa = uInputB.data[ia >> 1];
+                const uint ha = ((ia & 1) != 0) ? (wa >> 16) : (wa & 0xffffu);
                 if (uPC.transB != 0 && w + 1 < N) {
-                    uint hi = uInputB.data[(b_base + (w + 1) * K + kk) >> 1];
-                    v = (lo & 0xffffu) | (hi << 16);
+                    const int ib = b_base + (w + 1) * K + kk;
+                    const uint wb = uInputB.data[ib >> 1];
+                    const uint hb = ((ib & 1) != 0) ? (wb >> 16) : (wb & 0xffffu);
+                    v = ha | (hb << 16);
                 } else {
-                    v = lo & 0xffffu;
+                    v = ha;
                 }
             }
         }
@@ -753,6 +788,46 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #error "matmul_coop16: unsupported ACC_N"
 #endif
 
+// DIRECT_B_TRANSB: the B fragment for accumulator column aj, loaded straight
+// out of the global [N][K] weight -- no shared tile.
+//
+// Kept entirely inside #if DIRECT_B_TRANSB. Even with the guard folded to a
+// constant false, leaving these macros *used* in the source put extra
+// OpCooperativeMatrixLoadKHR / barriers in the DEFAULT build's SPIR-V (the
+// compiler did not eliminate the `DIRECT_B_TRANSB != 0` branch), which is
+// exactly the kind of silent change to the shipped path this kernel must not
+// have. With the definitions absent, the default build is byte-identical.
+#if DIRECT_B_TRANSB
+// The fragment wants B[k][n] with k the K_BLOCK row index and n the column.
+// Global is [N][K] row-major, so element (n, k) lives at half-index
+// n*K + k. Asking for ColumnMajor with element offset (n_col, 0) and row
+// stride K makes the load read down the N axis for each k the fragment asks
+// for -- i.e. it hands back the transpose, which is exactly B[k][n]. This is
+// the same "layout does the transpose for free" trick the attention kernels
+// use for K, and it is why no maintenance1 transpose primitive is needed.
+//
+// Offsets and strides are in ELEMENTS OF THE ARRAY uInputB.data, which is
+// uint (packed half2), so both are in WORDS: >>1 on the half index, and
+// K>>1 on the [N][K] row stride. b_base is a half index, folded the same way.
+#define B_DIRECT_OFF(aj, n0_, k0_)                                          \
+    (((b_base + (n0_ + (sgx * ACC_N + (aj)) * N_BLOCK) * K + (k0_)) >> 1))
+#define LOAD_B_DIRECT(aj, k0_)                                              \
+    DECL_B(aj)                                                              \
+    coopMatLoad(matB##aj, uInputB.data,                                     \
+                uint(B_DIRECT_OFF(aj, n0, k0_)),                            \
+                uint(K) >> 1, gl_CooperativeMatrixLayoutColumnMajor);
+#if ACC_N == 1
+#define LOAD_BS_DIRECT(k0_) LOAD_B_DIRECT(0, k0_)
+#elif ACC_N == 2
+#define LOAD_BS_DIRECT(k0_) LOAD_B_DIRECT(0, k0_) LOAD_B_DIRECT(1, k0_)
+#elif ACC_N == 4
+#define LOAD_BS_DIRECT(k0_) LOAD_B_DIRECT(0, k0_) LOAD_B_DIRECT(1, k0_) \
+                            LOAD_B_DIRECT(2, k0_) LOAD_B_DIRECT(3, k0_)
+#else
+#error "matmul_coop16: unsupported ACC_N"
+#endif
+#endif // DIRECT_B_TRANSB
+
 // One accumulator row: its A fragment, then every MMA that reads it.
 #if ACC_N == 1
 #define ROW(i) A_ONE(i) MMA(i, 0)
@@ -816,6 +891,13 @@ void main() {
     // that does not fit, which the prefill shapes never are.
     const bool fast = (m0 + BM <= M) && (n0 + BN <= N) &&
                       (K % K_BLOCK == 0) && (uPC.transB == 0);
+#if DIRECT_B_TRANSB
+    // The transB direct-load copy's guard: same fit test, but transB == 1.
+    // Inside the guard so the default build carries neither this bool nor the
+    // loop copy below (see the DIRECT_B_TRANSB block for why that matters).
+    const bool direct_b = (m0 + BM <= M) && (n0 + BN <= N) &&
+                          (K % K_BLOCK == 0) && (uPC.transB != 0);
+#endif
 #define GEMM_K_LOOP(FETCH_A_FN, FETCH_B_FN)                                  \
     if (t + 1 < k_tiles) {                                                   \
         /* In flight while this tile's fragments load and MMAs run. */       \
@@ -842,6 +924,26 @@ void main() {
     K_BARRIER();                                                             \
     buf ^= 1;
 
+    // transB direct-load copy: A still stages through shared (it needs the
+    // barrier anyway for the double buffer), but B is never staged -- each
+    // tile's B fragments come straight from global with ColumnMajor. See the
+    // DIRECT_B_TRANSB block near the top. Guarded like the rest of this path.
+#if DIRECT_B_TRANSB
+#define GEMM_K_LOOP_DIRECT()                                                 \
+    if (t + 1 < k_tiles) {                                                   \
+        fetch_a_fast(a_base, m0, (t + 1) * K_BLOCK, M, K, va);               \
+    }                                                                        \
+                                                                             \
+    LOAD_BS_DIRECT(t * K_BLOCK)                                              \
+    LOAD_ROWS                                                                \
+                                                                             \
+    if (t + 1 < k_tiles) {                                                   \
+        store_a(va, buf ^ 1);                                                \
+    }                                                                        \
+    K_BARRIER();                                                             \
+    buf ^= 1;
+#endif
+
     if (fast) {
         // Prologue: tile 0 straight into buffer 0, then start rotating.
         fetch_a_fast(a_base, m0, 0, M, K, va);
@@ -853,7 +955,21 @@ void main() {
         for (int t = 0; t < k_tiles; t++) {
             GEMM_K_LOOP(fetch_a_fast, fetch_b_fast)
         }
-    } else {
+    }
+#if DIRECT_B_TRANSB
+    else if (direct_b) {
+        // transB direct: only A is staged (buffer 0 prologue), B comes from
+        // global per tile.
+        fetch_a_fast(a_base, m0, 0, M, K, va);
+        store_a(va, 0);
+        barrier();
+        int buf = 0;
+        for (int t = 0; t < k_tiles; t++) {
+            GEMM_K_LOOP_DIRECT()
+        }
+    }
+#endif
+    else {
         fetch_a(a_base, m0, 0, M, K, va);
         fetch_b(b_base, n0, 0, N, K, vb);
         store_a(va, 0);

@@ -382,6 +382,45 @@ void run_mma_slice(int m0, int n0, int a_base, int b_base, KRange kr,
 #define COOP16_LOAD_B_COLS DECL_B(0) LOAD_B(0) DECL_B(1) LOAD_B(1)
 #endif
 
+// DIRECT_B_TRANSB: B fragment straight from global, no shared stage.
+//
+// A transB weight is [N][K], so a shared B row interleaves K-apart halves and
+// fetch_b has to assemble it half by half. A ColumnMajor load straight from
+// global reads down the N axis instead and hands back the transpose for
+// nothing -- the same trick the attention kernels use for K -- so the entire
+// shared stage for B disappears.
+//
+// MEASURED (b3 / RTX 4000 Ada, bf16, 1024x1024x1024, reps 16, GPU serialized,
+// clock flat at 1500 MHz): shared stage 135.4 us vs direct 34.6 us, 3.9x,
+// outputs bitwise identical (0/1048576 wrong). Loading-then-transposing with
+// the maintenance1 primitive measured the same as this plain ColumnMajor load,
+// so no extension is needed -- the win is purely "skip the staging tile".
+//
+// Offsets and strides are in ELEMENTS OF THE ARRAY uInputB.data, which is
+// uint (packed half2): >>1 on the half index, K>>1 on the [N][K] row stride.
+// K0 carries the caller's split-K offset, so this works for the sklast build
+// and the plain one alike.
+//
+// Kept inside the #if: leaving these macros *used* with the guard folded to
+// false still put the extra loads in the default build's SPIR-V (measured --
+// the compiler does not eliminate the branch), which would silently change the
+// shipped path. Absent definitions keep it byte-identical.
+#if DIRECT_B_TRANSB
+#define COOP16_B_DIRECT_OFF(aj, K0_)                                        \
+    (((b_base + (n0 + (sgx * ACC_N + (aj)) * N_BLOCK) * K + (K0_)) >> 1))
+#define COOP16_LOAD_B_DIRECT(aj, K0_)                                       \
+    DECL_B(aj)                                                              \
+    coopMatLoad(matB##aj, uInputB.data,                                     \
+                uint(COOP16_B_DIRECT_OFF(aj, K0_)),                         \
+                uint(K) >> 1, gl_CooperativeMatrixLayoutColumnMajor);
+#if ACC_N == 1
+#define COOP16_LOAD_B_COLS_DIRECT(K0_) COOP16_LOAD_B_DIRECT(0, K0_)
+#else
+#define COOP16_LOAD_B_COLS_DIRECT(K0_) \
+    COOP16_LOAD_B_DIRECT(0, K0_) COOP16_LOAD_B_DIRECT(1, K0_)
+#endif
+#endif // DIRECT_B_TRANSB
+
 #define COOP16_DB_K_LOOP(K_TILES, K0)                                      \
     int buf = 0;                                                           \
     for (int t = 0; t < (K_TILES); t++) {                                  \
@@ -397,5 +436,45 @@ void run_mma_slice(int m0, int n0, int a_base, int b_base, KRange kr,
         barrier();                                                         \
         buf ^= 1;                                                          \
     }
+
+// Same loop with B taken straight from global. Only A is staged (and its
+// double buffer still needs the barrier). UNSAFE unless the caller has checked
+// the tile is fully in range -- there is no bounds guard on the direct load.
+#if DIRECT_B_TRANSB
+#define COOP16_DB_K_LOOP_DIRECT_B(K_TILES, K0)                             \
+    int buf = 0;                                                           \
+    for (int t = 0; t < (K_TILES); t++) {                                  \
+        if (t + 1 < (K_TILES)) {                                           \
+            fetch_a(a_base, m0, (K0) + (t + 1) * K_BLOCK, M, K, va);       \
+        }                                                                  \
+        COOP16_LOAD_A_ROWS                                                 \
+        COOP16_LOAD_B_COLS_DIRECT((K0) + t * K_BLOCK)                      \
+        ACC_TILES(MMA)                                                     \
+        if (t + 1 < (K_TILES)) { store_a(va, buf ^ 1); }                   \
+        barrier();                                                         \
+        buf ^= 1;                                                          \
+    }
+
+// Choose the B source for a transB weight at runtime. A caller passes the
+// fit test it already computes; when the tile can fit and transB is set, B
+// skips shared. Otherwise the ordinary staged loop runs unchanged, so a
+// partial edge tile keeps the bounds-guarded fetch_b.
+//
+// The prologue and the loop both have to switch together, so this wraps the
+// whole thing rather than just the loop body.
+#define COOP16_PROLOGUE_AND_LOOP(USE_DIRECT, K_TILES, K0)                  \
+    if (USE_DIRECT) {                                                      \
+        fetch_a(a_base, m0, (K0), M, K, va);                               \
+        store_a(va, 0);                                                    \
+        barrier();                                                         \
+        COOP16_DB_K_LOOP_DIRECT_B(K_TILES, K0)                             \
+    } else {                                                               \
+        fetch_a(a_base, m0, (K0), M, K, va);                               \
+        fetch_b(b_base, n0, (K0), N, K, vb);                               \
+        store_a(va, 0); store_b(vb, 0);                                    \
+        barrier();                                                         \
+        COOP16_DB_K_LOOP(K_TILES, K0)                                      \
+    }
+#endif // DIRECT_B_TRANSB
 
 #endif // COOP16_SHARED_COMP

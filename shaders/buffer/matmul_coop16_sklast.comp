@@ -279,12 +279,22 @@ void main() {
             float16_t va[A_ELEMS];
             float16_t vb[B_ELEMS];
 
+#if DIRECT_B_TRANSB
+            // transB + fully-in-range tile: B comes straight from global (see
+            // common/coop16_shared.comp). A split-K slice is an interior
+            // [k0, k0+k_per_slice) run, so the K axis is in range by
+            // construction; the M/N fit test is the same one the caller used.
+            const bool direct_b = (uPC.transB != 0) && (m0 + BM <= M) &&
+                                  (n0 + BN <= N) && (K % K_BLOCK == 0);
+            COOP16_PROLOGUE_AND_LOOP(direct_b, k_tiles_per_slice, k0)
+#else
             fetch_a(a_base, m0, k0, M, K, va);
             fetch_b(b_base, n0, k0, N, K, vb);
             store_a(va, 0); store_b(vb, 0);
             barrier();
 
             COOP16_DB_K_LOOP(k_tiles_per_slice, k0)
+#endif
 
         // coopMatStore → shC, then accumulate into shC_acc.
         #define STORE_MMA_TO_SH(ai, aj)                                      \
@@ -414,11 +424,19 @@ void main() {
     int kstop = K;
     int k_tiles_slice = (kstop - k0 + K_BLOCK - 1) / K_BLOCK;
     float16_t va[A_ELEMS], vb[B_ELEMS];
+#if DIRECT_B_TRANSB
+    {
+        const bool direct_b = (uPC.transB != 0) && (m0 + BM <= M) &&
+                              (n0 + BN <= N) && (K % K_BLOCK == 0);
+        COOP16_PROLOGUE_AND_LOOP(direct_b, k_tiles_slice, k0)
+    }
+#else
     fetch_a(a_base, m0, k0, M, K, va);
     fetch_b(b_base, n0, k0, N, K, vb);
     store_a(va, 0); store_b(vb, 0);
     barrier();
     COOP16_DB_K_LOOP(k_tiles_slice, k0)
+#endif
 
     #define STORE_C_APPLY(ai, aj) STORE_C(ai, aj, false, false, 0, 0, b)
     ACC_TILES(STORE_C_APPLY)
@@ -471,12 +489,20 @@ void main() {
     int k_tiles_slice = (kstop - k0 + K_BLOCK - 1) / K_BLOCK;
 
     float16_t va[A_ELEMS], vb[B_ELEMS];
+#if DIRECT_B_TRANSB
+    {
+        const bool direct_b = (uPC.transB != 0) && (m0 + BM <= M) &&
+                              (n0 + BN <= N) && (K % K_BLOCK == 0);
+        COOP16_PROLOGUE_AND_LOOP(direct_b, k_tiles_slice, k0)
+    }
+#else
     fetch_a(a_base, m0, k0, M, K, va);
     fetch_b(b_base, n0, k0, N, K, vb);
     store_a(va, 0); store_b(vb, 0);
     barrier();
 
     COOP16_DB_K_LOOP(k_tiles_slice, k0)
+#endif
 
     #define STORE_C_APPLY(ai, aj) \
         STORE_C(ai, aj, has_half2_epi, split_k, ks_slice, coop_split, b)
