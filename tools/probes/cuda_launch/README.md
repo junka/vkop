@@ -41,18 +41,22 @@ Measured what the remaining ~35 TF/s is, and what it is not:
   falsified hypothesis.
 - **It is copy/mma latency hiding.** Compute-only (loads elided) = 79.5 TF/s vs
   full = 61.0 for the same tile: the global->smem pipeline costs 23% even with
-  the best tile. Deeper stages do not recover it because they do not fit smem
-  (128x256x32 s4 = 106 KiB, above the 99 KiB opt-in max — a 4-stage pipeline
-  would need a 92 KiB tile like BN=192). One CTA/SM at 255 registers makes it
-  irreducible without a shared-memory tile smaller than the reuse wants.
+  the best tile. Deeper stages do not recover it — not because they do not fit
+  (see the corrected note below: the Vulkan path allows up to ~99 KiB, and a
+  BK=16 4-6 stage pipeline fits 48 KiB at 2 CTA/SM), but because they do not
+  help: measured 4/5/6 stages are *slower* than 3. One CTA/SM at 255 registers
+  makes it irreducible without a shared-memory tile smaller than the reuse
+  wants.
 - Ruled out by sweep: tile geometry (128x128/192/256/512, wt32/48/64/128), stage
   count 2-6, BK=64, 2-CTA low-register builds (`--maxrregcount=128`), and
   issuing the next tile *before* compute (late-issue is correct: 61 vs 52).
 
 60 TF/s is 63% of cuBLAS and 1.5x the vkop Vulkan coopmat path — enough to
-establish that the bridge works and pays. Closing the last 35 needs a 4+ stage
-pipeline inside the smem budget (cubin with a smaller padded stride, or a
-different opt-in), not a different dispatch mechanism.
+establish that the bridge works and pays. Closing the last 35 is not a pipeline
+problem: the winner (swizzled 128x128x32, 2 CTA/SM) is at 213 registers with a
+91 TF/s mma-only ceiling for its shape, so it needs fewer live operands — a
+smaller accumulator tile or a register-budgeted epilogue (the cuBLAS structure)
+— not more stages or more smem.
 
 ### Decomposition of the full-kernel gap (gemm_decomp.cu)
 
@@ -128,7 +132,8 @@ best-padded big tile. This is the cuBLAS direction and it lands.
 
 What is still not cuBLAS: the sweep shows 3-4 CTA/SM is slower (reuse drops
 faster than occupancy helps: 46.7 at 64x64/4-CTA), 2 CTA/SM is the sweet spot,
-and stage depth still cannot exceed 3 (s4 = 65536 B -> back to 1 CTA -> 55.4).
+and 3 stages is the best stage count (s4 at 65536 B drops to 1 CTA -> 55.4; a
+BK=16 pipeline that keeps 2 CTA at 4-6 stages fits but is slower still, 54-56).
 Reaching 96 needs the real cuBLAS structure — per-warp 64x64 tiles with a
 register-budgeted epilogue, split-K/stream-K to fill the machine at every M —
 not more tuning of this shape. But the *direction* is now confirmed: swizzle +
@@ -258,11 +263,54 @@ groups, so skipping `commit` near the K tail made the wait a no-op and the last
 tiles were read before their copy landed — a race that only showed at large K
 (L2 hid it at small K). Commit unconditionally.
 
-Third trap for a future route: 256x128x32 3-stage needs 85 KiB dynamic smem,
-which is **above the 48 KiB default** and needs `cudaFuncSetAttribute(...Optin)`.
-That call exists on the CUDA-runtime path (`gemm_cp_native.cu`) but has no
-equivalent for `VkCudaFunctionNV`, so a Vulkan route must pick a tile that fits
-in 48 KiB (128x128x32 3-stage = 48 KiB) or find another opt-in mechanism.
+Third trap (or rather, NOT a trap — corrected 2026-12-10): the earlier note here
+claimed the Vulkan path cannot exceed the 48 KiB default because
+`cudaFuncSetAttribute(...Optin)` has no `VkCudaFunctionNV` equivalent. **That is
+false, and this probe's own `gemm_bridge_probe` had been disproving it all
+along**: it passes the 256x128x32 3-stage tile's 85.5 KiB straight through
+`VkCudaLaunchInfoNV::sharedMemBytes` and runs (57.7 TF/s). The opt-in *is*
+`sharedMemBytes` — `vkCmdCudaLaunchKernelNV` takes the dynamic size as a launch
+parameter, so there is no separate attribute call to miss. Measured ceiling on
+b3 (RTX 4000 Ada, `sharedMemPerBlockOptin` = 99 KiB, `sharedMemPerMultiprocessor`
+= 100 KiB):
+
+| smem requested | result |
+|---|---|
+| 85.5 KiB (256x128x32 s3) | ok, 57.7 TF/s |
+| 92.5 KiB (128x128x32 s5) | ok, 50.1 TF/s |
+| 114 KiB (256x128x32 s4) | **VK_ERROR_DEVICE_LOST** at queue wait |
+| 142/171 KiB (s5/s6) | "runs" but returns garbage (silent corruption) |
+
+So the real limit is the ~99 KiB device opt-in, not 48 KiB, and it fails hard
+(`-4`) past it — worth knowing that the failure is DEVICE_LOST, not a clean
+reject, and that some oversize configs corrupt silently instead.
+
+But the deeper point is that **raising smem would not have helped**: the gap is
+not stage depth. Decomposition of the winning config (128x128x32 swizzle, 2
+CTA/SM, 65.7 TF/s) with each mechanism elided in isolation:
+
+| variant | TF/s |
+|---|---|
+| full | 65.7 |
+| no ldmatrix (loads on) | 74.7 |
+| no cp.async (ldmatrix on) | 89.5 |
+| neither (mma only) | 91.0 |
+| pure-MMA no smem (`mma_peak.cu`) | 105-107 |
+
+and a real 4-8 stage pipeline *that fits* — BK=16 rows with a 32-byte-group
+swizzle, so 128x128 **4/5/6 stages = 32/40/48 KiB at 2 CTA/SM** — measures
+55.7 / 54.1 / 55.9 TF/s, i.e. **below** the 3-stage 66.5. Same story with BK=32
+at s2 vs s3 (60.0 vs 66.5): the win is 2→3 stages, and nothing beyond. So "the
+last gap needs a 4+ stage pipeline inside 48 KiB" is doubly wrong: 4+ stages fit
+(and the Vulkan path even allows >48 KiB), and they are slower.
+
+What actually separates 66 from 96 is the ldmatrix path (65.7 → 74.7 without it,
+~15%) and the cp.async issue path, both of which are register-pressure-bound:
+the winner is **213 registers**, no spills, and the mma-only ceiling for this
+tile is 91 — so this kernel shape cannot reach the 105-107 pure-MMA number no
+matter the pipeline depth. Closing it needs fewer live operands (a smaller
+accumulator tile or a register-budgeted epilogue), i.e. the cuBLAS structure,
+not more stages.
 
 ## Build & run (b3)
 
@@ -297,9 +345,14 @@ export LD_LIBRARY_PATH=$CUDALIB:/data2/wjjdata/cuda132/libcublas/targets/x86_64-
   `.cu -> .ptx -> archive`, keyed the same way (`core/ShaderKeys.hpp`,
   `tools/spv_to_archive.py`). nvcc must run at convert time for the target's
   arch; the PTX is the portable artifact.
-- A tile that fits the 48 KiB no-opt-in limit (or a way to opt in).
+- No 48 KiB constraint on the Vulkan path after all: the launch's
+  `sharedMemBytes` *is* the opt-in, good to the ~99 KiB device max (the 256x128
+  tile's 85.5 KiB has always run). Requesting more is a hard
+  VK_ERROR_DEVICE_LOST. So the tile choice is free; the limit that matters is
+  occupancy.
 - Kernel-side epilogue parity with the routes it replaces (bias, SwiGLU,
   low-bit weight decode, bf16).
-- The remaining gap to cuBLAS (61 -> 96) is a smem-budget problem, not a
-  dispatch one: it needs a 4+ stage pipeline inside ~99 KiB. See the tuning
-  notes above for everything already ruled out.
+- The remaining gap to cuBLAS (66 -> 96) is a register-pressure problem, not a
+  pipeline or smem one: the winner is 213 regs with a 91 TF/s mma-only ceiling,
+  so it needs a smaller accumulator tile / register-budgeted epilogue. See the
+  corrected tuning notes above for what is ruled out.
