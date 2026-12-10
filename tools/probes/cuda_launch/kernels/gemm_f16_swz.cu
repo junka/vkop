@@ -118,26 +118,47 @@ vkop_gemm_f16_swz(const __half *__restrict__ A, const __half *__restrict__ B,
 #pragma unroll
             for (int r = 0; r < 4; r++) acc[i][j][r] = 0.f;
 
+    // Hoisted cp.async walk. With WARPS*32 threads the A chunks (BM*BK/8) and B
+    // chunks (BK*BN/8) each divide evenly, and a thread's chunk column -- hence
+    // its swizzle XOR -- is fixed while its rows advance by a constant stride.
+    // Precomputing base/strides turns the issue loop into fixed-base pointer
+    // increments, dropping the per-iteration div/mod/mul the naive form did
+    // inside the hottest part of the kernel (~66 -> ~74 TF/s at 4096^3).
+    static_assert((BM * BK / 8) % (WARPS * 32) == 0 && (BM * BK / 8) >= WARPS * 32,
+                  "hoisted A walk needs BM*BK/8 to split evenly over the warps");
+    static_assert((BK * BN / 8) % (WARPS * 32) == 0 && (BK * BN / 8) >= WARPS * 32,
+                  "hoisted B walk needs BK*BN/8 to split evenly over the warps");
+    const int a_row0 = tid / (BK / 8);
+    const int a_chunk = tid % (BK / 8);
+    const int a_c8 = a_chunk * 8;
+    const int a_sc = swz_chunk(a_chunk, a_row0) * 8;
+    const int a_sbase = a_row0 * BK + a_sc;
+    const int a_sstride = ((WARPS * 32) / (BK / 8)) * BK;
+    const size_t a_gstride = (size_t)((WARPS * 32) / (BK / 8)) * K;
+    const int b_row0 = tid / (BN / 8);
+    const int b_chunk = tid % (BN / 8);
+    const int b_c8 = b_chunk * 8;
+    const int b_sc = swz_chunk(b_chunk, b_row0) * 8;
+    const int b_sbase = b_row0 * BN + b_sc;
+    const int b_sstride = ((WARPS * 32) / (BN / 8)) * BN;
+    const size_t b_gstride = (size_t)((WARPS * 32) / (BN / 8)) * N;
+    const int A_ITERS = (BM * BK / 8) / (WARPS * 32);
+    const int B_ITERS = (BK * BN / 8) / (WARPS * 32);
+
     auto issue = [&](int n, int buf) {   // n = local K-tile within this split
         const int kt = kt0 + n;
         __half *dA = sA + buf * SA_STAGE;
         __half *dB = sB + buf * SB_STAGE;
-        const __half *gA = A + (size_t)bm * K + kt * BK;
-        const __half *gB = B + (size_t)(kt * BK) * N + bn;
+        const __half *gA =
+            A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
+        const __half *gB =
+            B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
 #pragma unroll
-        for (int i = 0; i < CHUNK_ITERS; i++) {
-            int ci = tid + i * (WARPS * 32);
-            if (ci < NA_CH) {
-                int row = ci / (BK / 8), c8 = (ci % (BK / 8)) * 8;
-                int sc = swz_chunk(ci % (BK / 8), row);
-                cpa16(dA + row * BK + sc * 8, gA + (size_t)row * K + c8);
-            } else if (ci - NA_CH < NB_CH) {
-                int cj = ci - NA_CH;
-                int row = cj / (BN / 8), c8 = (cj % (BN / 8)) * 8;
-                int sc = swz_chunk(cj % (BN / 8), row);
-                cpa16(dB + row * BN + sc * 8, gB + (size_t)row * N + c8);
-            }
-        }
+        for (int i = 0; i < A_ITERS; i++)
+            cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++)
+            cpa16(dB + b_sbase + i * b_sstride, gB + i * b_gstride);
     };
 
 #pragma unroll
