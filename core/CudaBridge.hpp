@@ -66,7 +66,9 @@ struct GemmF16 {
 
 #if defined(VKOP_CUDA_BRIDGE)
 // The bridge is usable: this build embedded the PTX and this device exposes
-// VK_NV_cuda_kernel_launch with the feature enabled. VKOP_CUDA=0 forces false.
+// one of the two extensions that load a CUDA module -- VK_NV_cuda_kernel_launch
+// (Ada-class x86) or VK_NVX_binary_import (Tegra/Thor, which has only the
+// older one). VKOP_CUDA=0 forces false.
 bool supported(VulkanDevice *dev);
 
 // Shapes the fp16 swizzled GEMM takes. Both tiles are 128x128 and the K stage

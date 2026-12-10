@@ -5483,7 +5483,7 @@ class MatMulBuffer : public BufferFactory {
         return true;
     }
 
-    // ---- CUDA bridge (VK_NV_cuda_kernel_launch) -------------------------
+    // ---- CUDA bridge (VK_NV_cuda_kernel_launch / VK_NVX_binary_import) ---
     // A dense fp16 [M,K] x [K,N] GEMM through the cp.async kernel in
     // core/CudaBridge: the Vulkan coopmat path's coopMatLoad is a synchronous
     // gather that stalls on its own weight loads, while an async pipeline
@@ -5494,7 +5494,8 @@ class MatMulBuffer : public BufferFactory {
     // the per-op and the graph-submit mode), so unlike the Metal bridge it
     // needs no foreign queue and works outside graph mode. The kernel is a
     // prefill shape: VKOP_CUDA_MIN_ROWS (default 128) keeps it off decode,
-    // VKOP_CUDA=0 turns it off.
+    // VKOP_CUDA=0 turns it off; VKOP_NO_CUDA_LAUNCH keeps the device from
+    // exposing either extension at all.
     bool try_cuda(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
                   const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                   bool weight_4bit, bool weight_byte, bool act_bf16,

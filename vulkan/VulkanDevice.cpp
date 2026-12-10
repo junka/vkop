@@ -1722,6 +1722,16 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
             });
     }
 #endif
+#ifdef VK_NVX_binary_import
+    // The older sibling of VK_NV_cuda_kernel_launch: same driver path, NVX
+    // entry points, and no feature struct to chain -- so its whole gate is
+    // "the extension enumerated". Tegra (Thor) exposes this one and NOT the
+    // NV one, which is why the GEMM bridge needs both. Whether it or the NV
+    // extension is the one in use is decided by cuda_launch_uses_nvx().
+    if (has(VK_NVX_BINARY_IMPORT_EXTENSION_NAME)) {
+        m_support_cu_binary_import_ = true;
+    }
+#endif
 #ifdef VK_EXT_descriptor_buffer
     // Descriptor buffers remove descriptor pools, vkAllocateDescriptorSets and
     // vkUpdateDescriptorSets from the per-dispatch path. Added LAST: its pick
@@ -1999,6 +2009,16 @@ bool VulkanDevice::createLogicalDevice(
             enabled_extensions.push_back(name);
         }
     }
+#ifdef VK_NVX_binary_import
+    // NVX binary import has no feature struct, so it is enabled like a plain
+    // extension -- but only when it is the API core/CudaBridge will use, i.e.
+    // when the modern NV extension (which does carry a feature bit) is not
+    // present. That bit was resolved by features.enable() above.
+    if (m_support_cu_binary_import_ && !m_support_cuda_kernel_launch_ &&
+        std::getenv("VKOP_NO_CUDA_LAUNCH") == nullptr) {
+        enabled_extensions.push_back(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
+    }
+#endif
 #ifdef VK_EXT_memory_budget
     m_support_memory_budget_ =
         extensions.count(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) > 0;

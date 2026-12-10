@@ -466,8 +466,22 @@ class VulkanDevice {
     bool is_support_timeline_semaphore() const {
         return m_support_timeline_semaphore_;
     }
+    // "A CUDA module can be loaded and launched inside this device's command
+    // buffers." Two drivers expose that under different names: the modern
+    // VK_NV_cuda_kernel_launch (Ada, feature bit + NV entry points) and the
+    // older VK_NVX_binary_import (Tegra/Thor, NVX entry points, no feature
+    // struct). core/CudaBridge picks the entry points off this flag, so this
+    // is the one gate; VKOP_NO_CUDA_LAUNCH keeps both out.
     bool is_support_cuda_kernel_launch() const {
-        return m_support_cuda_kernel_launch_;
+        static const bool disabled = std::getenv("VKOP_NO_CUDA_LAUNCH") != nullptr;
+        if (disabled) return false;
+        return m_support_cuda_kernel_launch_ || m_support_cu_binary_import_;
+    }
+    // Which of the two APIs backed the flag above (NVX when the modern one is
+    // absent). Only CudaBridge reads it, and only after
+    // is_support_cuda_kernel_launch() is true.
+    bool cuda_launch_uses_nvx() const {
+        return !m_support_cuda_kernel_launch_ && m_support_cu_binary_import_;
     }
     bool is_support_nv_tensor_core() const { return m_support_nv_tensor_core_; }
     bool is_support_cooperate_matrix() const {
@@ -915,6 +929,7 @@ class VulkanDevice {
     PFN_vkGetBufferDeviceAddress get_buffer_device_address_fn_ = nullptr;
     bool m_support_timeline_semaphore_ = false;
     bool m_support_cuda_kernel_launch_ = false;
+    bool m_support_cu_binary_import_ = false;
     bool m_support_nv_tensor_core_ = false;
     bool m_support_cooperate_matrix_ = false;
     uint32_t m_coopmat_supported_stages_ = 0;

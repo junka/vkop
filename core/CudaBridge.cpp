@@ -38,24 +38,89 @@ constexpr int kSmemBytes = 49152;         // (128*32 + 32*128) * 3 * 2
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() { return reinterpret_cast<const char *>(kGemmF16SwzPtx); }
 
+// Two driver APIs can load and launch a CUDA module from a Vulkan command
+// buffer:
+//   * VK_NV_cuda_kernel_launch (Ada and later x86 parts): vkCreateCudaModuleNV
+//     / vkCreateCudaFunctionNV / vkCmdCudaLaunchKernelNV, plus a feature bit.
+//   * VK_NVX_binary_import (Tegra/Thor; also present on Ada): the NVX
+//     spellings vkCreateCuModuleNVX / vkCreateCuFunctionNVX /
+//     vkCmdCuLaunchKernelNVX, no feature bit, structures otherwise identical.
+// VulkanDevice decides which one is usable; this file resolves that API's
+// entry points. The launch infos differ only in type, and VkCuLaunchInfoNVX
+// carries two trailing fields (extraCount/pExtras) that stay zero -- so one
+// `Launch` feeds either path.
+struct Launch {
+    uint32_t gx = 1, gy = 1, gz = 1;
+    uint32_t bx = 1, by = 1, bz = 1;
+    uint32_t smem = 0;
+    size_t param_count = 0;
+    const void *const *params = nullptr;
+};
+
 struct Module {
+    bool nvx = false;
     VkCudaModuleNV mod = VK_NULL_HANDLE;
     VkCudaFunctionNV gemm = VK_NULL_HANDLE;
     VkCudaFunctionNV gemm_bf16 = VK_NULL_HANDLE;
     VkCudaFunctionNV red = VK_NULL_HANDLE;
     VkCudaFunctionNV red_bf16 = VK_NULL_HANDLE;
-    PFN_vkCmdCudaLaunchKernelNV launch = nullptr;
+    VkCuModuleNVX mod_x = VK_NULL_HANDLE;
+    VkCuFunctionNVX gemm_x = VK_NULL_HANDLE;
+    VkCuFunctionNVX gemm_bf16_x = VK_NULL_HANDLE;
+    VkCuFunctionNVX red_x = VK_NULL_HANDLE;
+    VkCuFunctionNVX red_bf16_x = VK_NULL_HANDLE;
+    PFN_vkCmdCudaLaunchKernelNV launch_nv = nullptr;
+    PFN_vkCmdCuLaunchKernelNVX launch_nvx = nullptr;
     bool ok = false;
 
+    // One entry for both paths: the function handle is that API's own opaque
+    // handle, carried through as void*.
+    void launch(VkCommandBuffer cmd, const void *fn, const Launch &l) const {
+        if (nvx) {
+            VkCuLaunchInfoNVX li{};
+            li.sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX;
+            li.function =
+                reinterpret_cast<VkCuFunctionNVX>(const_cast<void *>(fn));
+            li.gridDimX = l.gx;
+            li.gridDimY = l.gy;
+            li.gridDimZ = l.gz;
+            li.blockDimX = l.bx;
+            li.blockDimY = l.by;
+            li.blockDimZ = l.bz;
+            li.sharedMemBytes = l.smem;
+            li.paramCount = l.param_count;
+            li.pParams = l.params;
+            launch_nvx(cmd, &li);
+            return;
+        }
+        VkCudaLaunchInfoNV li{};
+        li.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
+        li.function =
+            reinterpret_cast<VkCudaFunctionNV>(const_cast<void *>(fn));
+        li.gridDimX = l.gx;
+        li.gridDimY = l.gy;
+        li.gridDimZ = l.gz;
+        li.blockDimX = l.bx;
+        li.blockDimY = l.by;
+        li.blockDimZ = l.bz;
+        li.sharedMemBytes = l.smem;
+        li.paramCount = l.param_count;
+        li.pParams = l.params;
+        launch_nv(cmd, &li);
+    }
     const void *gemm_handle(GemmDType dt) const {
         if (dt == GemmDType::kBF16)
-            return reinterpret_cast<const void *>(gemm_bf16);
-        return reinterpret_cast<const void *>(gemm);
+            return nvx ? reinterpret_cast<const void *>(gemm_bf16_x)
+                       : reinterpret_cast<const void *>(gemm_bf16);
+        return nvx ? reinterpret_cast<const void *>(gemm_x)
+                   : reinterpret_cast<const void *>(gemm);
     }
     const void *red_handle(GemmDType dt) const {
         if (dt == GemmDType::kBF16)
-            return reinterpret_cast<const void *>(red_bf16);
-        return reinterpret_cast<const void *>(red);
+            return nvx ? reinterpret_cast<const void *>(red_bf16_x)
+                       : reinterpret_cast<const void *>(red_bf16);
+        return nvx ? reinterpret_cast<const void *>(red_x)
+                   : reinterpret_cast<const void *>(red);
     }
 };
 
@@ -84,16 +149,68 @@ Module *module_for(VulkanDevice *dev) {
     if (const char *e = std::getenv("VKOP_CUDA"))
         if (e[0] == '0') return &m;  // opt-out: stays !ok
 
+    // The device chose the API (VulkanDevice::cuda_launch_uses_nvx): NV on
+    // Ada-class x86 parts, NVX on Tegra/Thor, which exposes only the older
+    // extension. Both driver paths take the same PTX and do the same work.
+    m.nvx = dev->cuda_launch_uses_nvx();
+    if (m.nvx) {
+        auto CM = reinterpret_cast<PFN_vkCreateCuModuleNVX>(
+            vkGetDeviceProcAddr(vk, "vkCreateCuModuleNVX"));
+        auto CF = reinterpret_cast<PFN_vkCreateCuFunctionNVX>(
+            vkGetDeviceProcAddr(vk, "vkCreateCuFunctionNVX"));
+        m.launch_nvx = reinterpret_cast<PFN_vkCmdCuLaunchKernelNVX>(
+            vkGetDeviceProcAddr(vk, "vkCmdCuLaunchKernelNVX"));
+        if (diag)
+            fprintf(stderr, "[cuda] nvx procs CM=%p CF=%p launch=%p\n",
+                    (void *)CM, (void *)CF, (void *)m.launch_nvx);
+        if (!CM || !CF || !m.launch_nvx) return &m;
+        VkCuModuleCreateInfoNVX mci{};
+        mci.sType = VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX;
+        mci.pData = ptx_text();
+        mci.dataSize = std::strlen(ptx_text()) + 1;
+        VkResult mr = CM(vk, &mci, nullptr, &m.mod_x);
+        if (diag)
+            fprintf(stderr, "[cuda] createModuleNVX res=%d (%zu B PTX)\n",
+                    (int)mr, std::strlen(ptx_text()));
+        if (mr != VK_SUCCESS) {
+            m.mod_x = VK_NULL_HANDLE;
+            return &m;
+        }
+        auto make_fn = [&](const char *name, VkCuFunctionNVX *out) {
+            VkCuFunctionCreateInfoNVX fci{};
+            fci.sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX;
+            fci.module = m.mod_x;
+            fci.pName = name;
+            VkResult r = CF(vk, &fci, nullptr, out);
+            if (diag && r != VK_SUCCESS)
+                fprintf(stderr, "[cuda] functionNVX %s failed res=%d\n", name,
+                        (int)r);
+            return r == VK_SUCCESS;
+        };
+        if (!make_fn("vkop_gemm_f16_swz", &m.gemm_x) ||
+            !make_fn("vkop_gemm_f16_red", &m.red_x) ||
+            !make_fn("vkop_gemm_bf16_swz", &m.gemm_bf16_x) ||
+            !make_fn("vkop_gemm_bf16_red", &m.red_bf16_x)) {
+            m.gemm_x = VK_NULL_HANDLE;
+            m.red_x = VK_NULL_HANDLE;
+            m.gemm_bf16_x = VK_NULL_HANDLE;
+            m.red_bf16_x = VK_NULL_HANDLE;
+            return &m;
+        }
+        m.ok = true;
+        return &m;
+    }
+
     auto CM = reinterpret_cast<PFN_vkCreateCudaModuleNV>(
         vkGetDeviceProcAddr(vk, "vkCreateCudaModuleNV"));
     auto CF = reinterpret_cast<PFN_vkCreateCudaFunctionNV>(
         vkGetDeviceProcAddr(vk, "vkCreateCudaFunctionNV"));
-    m.launch = reinterpret_cast<PFN_vkCmdCudaLaunchKernelNV>(
+    m.launch_nv = reinterpret_cast<PFN_vkCmdCudaLaunchKernelNV>(
         vkGetDeviceProcAddr(vk, "vkCmdCudaLaunchKernelNV"));
     if (diag)
-        fprintf(stderr, "[cuda] proc addrs CM=%p CF=%p launch=%p\n", (void *)CM,
-                (void *)CF, (void *)m.launch);
-    if (!CM || !CF || !m.launch) return &m;
+        fprintf(stderr, "[cuda] nv procs CM=%p CF=%p launch=%p\n", (void *)CM,
+                (void *)CF, (void *)m.launch_nv);
+    if (!CM || !CF || !m.launch_nv) return &m;
 
     VkCudaModuleCreateInfoNV mci{};
     mci.sType = VK_STRUCTURE_TYPE_CUDA_MODULE_CREATE_INFO_NV;
@@ -159,30 +276,23 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     const int ktp = (g.K / kTileK) / g.ks;  // K tiles per split
 
     // The launch's pParams is read at *record* time by the driver (it copies
-    // the argument block), so these locals only need to live across the
-    // vkCmdCudaLaunchKernelNV calls below -- not until submit. That is why
-    // they can be stack temporaries here.
+    // the argument block), so these locals only need to live across the launch
+    // calls below -- not until submit. That is why they can be stack
+    // temporaries here.
     uint64_t pa = g.a, pb = g.b, pws = g.ws, pc = g.c;
     int32_t pM = g.M, pN = g.N, pK = g.K, pKTP = ktp, pKS = g.ks;
-    const void *gemm_fn = m->gemm_handle(g.dtype);
-    const void *red_fn = m->red_handle(g.dtype);
 
     // Main kernel: grid (N/128, M/128, ks).
     const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
-    VkCudaLaunchInfoNV li{};
-    li.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
-    li.function =
-        reinterpret_cast<VkCudaFunctionNV>(const_cast<void *>(gemm_fn));
-    li.gridDimX = (uint32_t)(g.N / kTileN);
-    li.gridDimY = (uint32_t)(g.M / kTileM);
-    li.gridDimZ = (uint32_t)g.ks;
-    li.blockDimX = kThreads;
-    li.blockDimY = 1;
-    li.blockDimZ = 1;
-    li.sharedMemBytes = kSmemBytes;
-    li.paramCount = sizeof(params) / sizeof(params[0]);
-    li.pParams = params;
-    m->launch(cmd, &li);
+    Launch li;
+    li.gx = (uint32_t)(g.N / kTileN);
+    li.gy = (uint32_t)(g.M / kTileM);
+    li.gz = (uint32_t)g.ks;
+    li.bx = kThreads;
+    li.smem = kSmemBytes;
+    li.param_count = sizeof(params) / sizeof(params[0]);
+    li.params = params;
+    m->launch(cmd, m->gemm_handle(g.dtype), li);
 
     if (g.ks > 1) {
         // The reduce reads the main kernel's fp32 partials: order them. The
@@ -197,7 +307,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
-        // Reduction: sum the ks fp32 partials into fp16/bf16 C. One element per
+        // Reduction: sum the ks fp32 partials into fp16 C. One element per
         // thread.
         const size_t mn = (size_t)g.M * (size_t)g.N;
         uint64_t pws2 = g.ws, pc2 = g.c;
@@ -205,20 +315,13 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         int32_t pKS2 = g.ks;
         const void *rparams[] = {&pws2, &pc2, &pmn, &pKS2};
         constexpr int kRedThreads = 256;
-        VkCudaLaunchInfoNV ri{};
-        ri.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
-        ri.function =
-            reinterpret_cast<VkCudaFunctionNV>(const_cast<void *>(red_fn));
-        ri.gridDimX = (uint32_t)((mn + kRedThreads - 1) / kRedThreads);
-        ri.gridDimY = 1;
-        ri.gridDimZ = 1;
-        ri.blockDimX = kRedThreads;
-        ri.blockDimY = 1;
-        ri.blockDimZ = 1;
-        ri.sharedMemBytes = 0;
-        ri.paramCount = sizeof(rparams) / sizeof(rparams[0]);
-        ri.pParams = rparams;
-        m->launch(cmd, &ri);
+        Launch ri;
+        ri.gx = (uint32_t)((mn + kRedThreads - 1) / kRedThreads);
+        ri.bx = kRedThreads;
+        ri.smem = 0;
+        ri.param_count = sizeof(rparams) / sizeof(rparams[0]);
+        ri.params = rparams;
+        m->launch(cmd, m->red_handle(g.dtype), ri);
     }
 }
 

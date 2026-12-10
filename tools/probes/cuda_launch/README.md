@@ -179,19 +179,26 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   C header, so no CUDA runtime is linked — the PTX is the artifact, the driver
   JITs it. Gated by `-DVKOP_CUDA_BRIDGE=ON` (needs nvcc at configure time);
   off (default) leaves the header's stubs, exactly like MetalBridge.
-- `core/CudaBridge.{hpp,cpp}` — `supported()` (device has the extension +
-  feature, and the module compiled), `gemm_f16_eligible(M,N,K,ks)` (the
-  128x128x32 geometry contract), and `gemm_f16()`, which records the launch(es)
-  into the op's own VkCommandBuffer. Unlike MetalBridge there is no foreign
-  queue or semaphore handoff: `vkCmdCudaLaunchKernelNV` records into the same
-  buffer the op is already recording into. Module/function are created once per
-  VkDevice and cached.
-- `ops/Matmul.hpp::try_cuda` — the route. Dense fp16 only (`transB == 0`,
-  rank-2, no quantized/bf16 weight, no folded epilogue), gated at
-  `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its GEMV. Split-K is
-  enabled only when the `(N/128)*(M/128)` grid underfills `VKOP_CUDA_FULL_GRID`
-  (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M lm_head shape — where
-  the probe measured +51%. `VKOP_CUDA=0` turns the whole route off.
+- `core/CudaBridge.{hpp,cpp}` — `supported()` (device has one of the two
+  extensions that load a CUDA module, and the module compiled),
+  `gemm_f16_eligible(M,N,K,ks)` (the 128x128x32 geometry contract), and
+  `gemm_f16()`, which records the launch(es) into the op's own VkCommandBuffer.
+  Unlike MetalBridge there is no foreign queue or semaphore handoff: the launch
+  records into the same buffer the op is already recording into. Module/function
+  are created once per VkDevice and cached. **Two driver APIs are resolved
+  here**: `VK_NV_cuda_kernel_launch` (`vkCreateCudaModuleNV` family, Ada-class
+  x86) and its older sibling `VK_NVX_binary_import` (`vkCreateCuModuleNVX`
+  family, which Tegra/Thor exposes *instead*). `VulkanDevice` picks which and
+  enables that extension; the structures differ only in type, so one launch
+  path feeds both. See "Thor / Tegra" below.
+- `ops/Matmul.hpp::try_cuda` — the route. Dense **fp16 or bf16** (`transB == 0`,
+  rank-2, unquantized, no folded epilogue, and a matched `(A, B, out)` dtype
+  triple), gated at `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its
+  GEMV. Split-K is enabled only when the `(N/128)*(M/128)` grid underfills
+  `VKOP_CUDA_FULL_GRID` (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M
+  lm_head shape — where the probe measured +51%. `VKOP_CUDA=0` turns the whole
+  route off. The route tag is `cuda_f16`/`cuda_f16_sk` or `cuda_bf16`/
+  `cuda_bf16_sk` by dtype.
 
 Two things the wiring had to get right, both invisible in the probe:
 
@@ -315,6 +322,60 @@ out. It is also not the shape the op hands the bridge: int8/fp8 arrive as a
 a scale carrier), not a dense A/B pair, so the dense bridge is not the route
 they want anyway — vkop's W8A8/dp4a kernels are.
 
+
+### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
+
+Thor (GB10B, `cc 10.1`, 14 SM, driver 581.4.0, standard Vulkan 1.4.311) does
+**not** expose `VK_NV_cuda_kernel_launch` — but it does expose
+`VK_NVX_binary_import`, the older API for the same driver path. Probe:
+`vkCreateCuModuleNVX` / `vkCreateCuFunctionNVX` / `vkCmdCuLaunchKernelNVX` load
+and run the *same* PTX inside a normal command buffer, exactly like the NV
+path (a `scale2` kernel and the shipped cp.async GEMM both work, the GEMM
+bit-exact). So the bridge resolves whichever the device has; `VulkanDevice`
+enables NV when present, else NVX, and `VKOP_NO_CUDA_LAUNCH=1` keeps both out.
+
+`bench_matmul` on Thor, `VKOP_MATMUL_ROUTE=1`, interleaved A/B in one binary
+(`VKOP_NO_CUDA_LAUNCH=1` forces the Vulkan routes; N=K=4096 fp16):
+
+| m | cuda route | cuda ms | Vulkan route (ms) | speedup |
+|---|---|---|---|---|
+| 128 | cuda_f16_sk | 0.392 | 4.456 (coopmat_sklast) | **11.4x** |
+| 256 | cuda_f16_sk | 0.768 | 1.686 (coopmat) | **2.2x** |
+| 1024 | cuda_f16 | 1.743 | 7.032 (coopmat) | **4.0x** |
+| 4096 | cuda_f16 | 6.731 | 25.979 (coopmat) | **3.9x** |
+| 128,151936 | cuda_f16 | 8.572 | 28.526 (coopmat) | **3.3x** |
+| 1024,151936 | cuda_f16 | 67.868 | 241.063 (coopmat) | **3.6x** |
+
+Absolute throughput is **~19-21 TF/s** at 4096³, against a *pure-mma* ceiling of
+**41.5-43 TF/s** measured on the same 14-SM part (8 independent accumulators,
+no loads; 14/28/42-block grids all land at 41.5-42, so it is SM-count x clock,
+not issue or occupancy). That is the expected shape for this device: Thor is a
+UMA iGPU, so the same 128x128x32 / 3-stage kernel that hits 54-58 TF/s on a
+24-SM Ada sits at ~47% of its own mma ceiling. The comparison that matters is
+against vkop's own Vulkan routes, where the cuda path wins by 2-11x.
+
+**There is no smem headroom to buy more.** The NVX path's dynamic shared memory
+is capped by the Vulkan `maxComputeSharedMemorySize` = **49152 B** on this
+device — *not* CUDA's `sharedMemPerBlockOptin` = 228 KiB (that is the
+cuLaunchKernel path's, and Vulkan does not honour it). A `STAGES=4` build
+(65536 B) is a hard `VK_ERROR_DEVICE_LOST` (-4) at `vkQueueSubmit`; 3 stages
+fits exactly. So the 4096³ number cannot be raised by a deeper pipeline here —
+only by the fewer-live-operands route b3 already identified. Correctness uses the same bit-exact probe
+(A all-ones, B[k][j]=wpat(j) → `K*wpat(j)`): 0 bad samples on every shape,
+`ks=1` and `ks=2`.
+
+Note the A/B has to run with a **fresh `vkop_shaders.bin`** pushed to the
+board. The Thor tree's archive was a month stale; with it, the *Vulkan* coopmat
+routes returned `-7024..` instead of `-12288..` (the class of silent-wrong-answer
+from a stale shader archive), which initially looked like a bridge
+regression. Rebuild `make shader_archive` and push it before reading any Thor
+A/B.
+
+`MINBLK` (CTA/SM via `__launch_bounds__`) does **not** transfer: b3's winner
+was `MINBLK=2` (2 CTA/SM, 64.9 vs 50.4), but on Thor `MINBLK=2` measures
+19.8 TF/s vs 20.7 for the shipped `MINBLK=1`. The shipped kernel keeps
+`MINBLK=1`; a per-arch override would be the follow-up if Thor prefill ever
+becomes a target.
 
 ## THE TRAP (cost a whole session)
 
