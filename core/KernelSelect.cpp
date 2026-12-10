@@ -543,12 +543,79 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
 using Pred = bool (*)(const Ctx &);
 using Configure = void (*)(Ctx &);
 
+// Declarative constraints a rule row can carry, so a predicate does not have
+// to spell the same handful of shape/dtype tests out as an && chain.
+//
+// WHY THIS EXISTS: every route used to be one hand-written `*_applies` with
+// its own && chain over the same dimensions. Fifteen of them meant fifteen
+// copies of "fp16? transB? which weight kind? which Ctx flag?", each free to
+// drift -- and they did: `coopmat_applies` silently forgot transB (which the
+// transB parity bug then hid), the bf16 whitelist and the route-equality test
+// disagreed for months, and an int8 route keyed on the wrong switch became
+// unreachable. A row that states its dimensions in one place cannot drift
+// against a sibling row that states them in the same place.
+//
+// These are HARD constraints checked before `applies`, so `applies` stays the
+// only place with real logic (measured crossovers, device gates, module
+// availability) and the dimensions are visible in the table.
+//
+// Sentinels follow DeviceMatch's convention: -1 means "either" for the tri-state
+// bools, and a WeightKind of kAnyWeight means "any weight kind".
+struct RuleDims {
+    // tri-state: 0 = require false, 1 = require true, -1 = don't care.
+    int8_t transB = -1;
+    int8_t fused = -1;      // c.fused: fp16 activation, even N
+    int8_t tiled = -1;      // c.tiled
+    int8_t ksplit_ok = -1;  // c.ksplit_ok
+    int8_t weight_byte = -1;
+    int8_t weight_4bit = -1;
+    int8_t l2_resident = -1;
+    // Minimum batch*m; 0 = no floor. The decode/crossover split, which several
+    // predicates currently repeat as `s.batch * s.m <= 8` (max) or `> 8` (min).
+    int min_batch_m = 0;
+    int max_batch_m = 0;  // 0 = no ceiling
+};
+
 struct MatmulRule {
     MatmulRoute route;
     const char *tag;
+    RuleDims dims;
     Pred applies;
     Configure configure;
 };
+
+// Checks the declarative part. Returns false the moment a required dimension
+// disagrees, so `applies` never runs for a row that cannot match.
+bool rule_dims_ok(const RuleDims &d, const Ctx &c) {
+    // VKOP_NO_RULE_DIMS=1 bypasses the declarative constraints. It exists for
+    // exactly one purpose: an A/B that proves the table is behaviour-preserving
+    // (the route must be identical with the dims on and off). It is NOT a
+    // tuning knob and must not be shipped as one -- with the dims off a row can
+    // match on a shape its predicate was written to exclude.
+    static const bool off = [] {
+        const char *e = std::getenv("VKOP_NO_RULE_DIMS");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (off) return true;
+    const auto want = [](int8_t v, bool have) {
+        return v < 0 || (v != 0) == have;
+    };
+    if (!want(d.transB, c.f->transB)) return false;
+    if (!want(d.fused, c.fused)) return false;
+    if (!want(d.tiled, c.tiled)) return false;
+    if (!want(d.ksplit_ok, c.ksplit_ok)) return false;
+    if (!want(d.weight_byte, c.weight_byte)) return false;
+    if (!want(d.weight_4bit, c.weight_4bit)) return false;
+    if (!want(d.l2_resident, c.l2_resident)) return false;
+    if (d.min_batch_m > 0 || d.max_batch_m > 0) {
+        const long long bm =
+            static_cast<long long>(c.s->batch) * c.s->m;
+        if (d.min_batch_m > 0 && bm < d.min_batch_m) return false;
+        if (d.max_batch_m > 0 && bm > d.max_batch_m) return false;
+    }
+    return true;
+}
+
 
 bool attn_softmax_applies(const Ctx &c) {
     const MatmulShape &s = *c.s;
@@ -1490,12 +1557,12 @@ void q_byte_wide(Ctx &c) {
 const MatmulRule kMatmulRules[] = {
     // 1. The fused QK^T+Softmax epilogue owns the dispatch; it pre-empts
     //    coopmat (which cannot reduce a row) and the split-K GEMV.
-    {MatmulRoute::kAttnSoftmax, "attn_softmax", attn_softmax_applies, nullptr},
+    {MatmulRoute::kAttnSoftmax, "attn_softmax", {-1, 1, -1, -1, 0, -1, -1, 0, 0}, attn_softmax_applies, nullptr},
     // 2. W8A8 SINT8 MMA. Opt-in with VKOP_COOP_I8 on any device; otherwise
     //    auto above 16 rows, where it beats the 64x64 tile on Thor by 1.7-2.0x
     //    and below which the WIDE byte GEMV wins by 2-6x. See
     //    coopmat_i8_applies for the measured table and the crossover.
-    {MatmulRoute::kCoopmatI8, "coopmat_i8", coopmat_i8_applies, nullptr},
+    {MatmulRoute::kCoopmatI8, "coopmat_i8", {-1, -1, -1, -1, 1, -1, -1, 0, 0}, coopmat_i8_applies, nullptr},
     // 3. SwiGLU down fold: a different module and a different shape mapping,
     //    so it must pre-empt coopmat. A folded node's MatMul carries Wg/Wu as
     //    bindings 7/8 and its result is silu(x.Wg)*(x.Wu) . Wd -- the coopmat
@@ -1504,7 +1571,7 @@ const MatmulRule kMatmulRules[] = {
     //    returns silently wrong logits. That only bites once the shape is
     //    large enough for coopmat to apply (M >= the tile minimum) -- at
     //    M <= 8 the table fell through to here by accident and was right.
-    {MatmulRoute::kDownActFold, "down_act_gemv", down_act_applies, nullptr},
+    {MatmulRoute::kDownActFold, "down_act_gemv", {0, -1, -1, -1, -1, -1, -1, 0, 0}, down_act_applies, nullptr},
     // 4. fp16 cooperative-matrix routes. Priority order (first match wins):
     //    SK_LASTBLOCK (parallel grid.z) > INWG (workgroup serial) > splitK
     //    (DEPOSIT/FOLD two dispatch) > plain coopmat (catch-all).
@@ -1512,17 +1579,17 @@ const MatmulRule kMatmulRules[] = {
     //    lands; when enabled, it takes priority over INWG.
     // 4a. coopmat + split-K grid-parallel "last block reduce" (opt-in via
     //     VKOP_COOP_SK_LAST / VKOP_COOP_SK).
-    {MatmulRoute::kCoopmatSkLast, "coopmat_sklast", sk_last_applies,
+    {MatmulRoute::kCoopmatSkLast, "coopmat_sklast", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, sk_last_applies,
      sk_last_configure},
     // 4b. coopmat + split-K in-workgroup (opt-in via VKOP_COOP_INWG / _K).
-    {MatmulRoute::kCoopmatInwg, "coopmat_inwg", coopmat_inwg_applies,
+    {MatmulRoute::kCoopmatInwg, "coopmat_inwg", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, coopmat_inwg_applies,
      coop_inwg_configure},
     // 4c. coopmat + split-K DEPOSIT/FOLD hybrid (opt-in via VKOP_COOP_SPLITK
     //     / _FORCE). Split across grid.z + global scratch round-trip.
-    {MatmulRoute::kCoopmatSplitK, "coopmat_splitk", coopmat_splitk_applies,
+    {MatmulRoute::kCoopmatSplitK, "coopmat_splitk", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, coopmat_splitk_applies,
      coop_splitk_configure},
     // 4d. Plain coopmat, no K split.
-    {MatmulRoute::kCoopmat, "coopmat", coopmat_applies, nullptr},
+    {MatmulRoute::kCoopmat, "coopmat", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, coopmat_applies, nullptr},
     // 4f. coopvec shared-matrix VMM (auto: device capability + shape gate).
     //     Placed above the tile rows on purpose: its gate is narrow (fp16 x
     //     transB=1, m >= 32, N/K tile-aligned) and it must reach a prefill shape
@@ -1538,31 +1605,31 @@ const MatmulRule kMatmulRules[] = {
     //     future walk-based reach have a home; an entrance here would only fire
     //     on a shape the pre-empt did not take, which is harmless (it means the
     //     pre-empt's gate was narrower).
-    {MatmulRoute::kCoopvecVmm, "coopvec_vmm", coopvec_vmm_applies, nullptr},
+    {MatmulRoute::kCoopvecVmm, "coopvec_vmm", {1, -1, -1, -1, 0, 0, -1, 0, 0}, coopvec_vmm_applies, nullptr},
     // 4g. The SwiGLU-folded sibling. Like kCoopvecVmm, in practice reached via
     //     the pre-empt in select_matmul() (the smart selector owns the m>=128
     //     fp16 prefill band), not this walk. It must sit ABOVE the coopmat rows
     //     for the same reason: a folded node that the coopmat selector claimed
     //     would compute a plain GEMM over a folded node's inputs.
-    {MatmulRoute::kCoopvecSwiglu, "coopvec_swiglu", coopvec_swiglu_applies,
+    {MatmulRoute::kCoopvecSwiglu, "coopvec_swiglu", {1, -1, -1, -1, 0, 0, -1, 0, 0}, coopvec_swiglu_applies,
      nullptr},
     // 4h. The int8 coopvec W8A8 route. Above the coopmat rows because
     //     coopmat_i8 is its direct competitor and owns the same band (int8
     //     weight, m>8 prefill); measured 1.8-2.1x faster than coopmat_i8 on
     //     Thor across m=64..1024. Auto: device int8 coopvec combo + shape gate.
-    {MatmulRoute::kCoopvecW8A8, "coopvec_w8a8", coopvec_w8a8_applies, nullptr},
+    {MatmulRoute::kCoopvecW8A8, "coopvec_w8a8", {-1, -1, -1, -1, 1, -1, -1, 0, 0}, coopvec_w8a8_applies, nullptr},
     // 4d-cm2. The cm2 prefill route. Same operand contract and same shape band
     //     as 4e, so the two are direct competitors; it sits FIRST only because
     //     both are opt-in (VKOP_CM2 vs VKOP_DP4A) and a run that sets both is
     //     explicitly asking to compare them. It must stay ABOVE the tile rows
     //     for the same reason 4e does: c.tiled is true for exactly these
     //     shapes, so kTiled would claim them before the flag could fire.
-    {MatmulRoute::kCoopmatI8Cm2, "coopmat_i8_cm2", coopmat_i8_cm2_applies,
+    {MatmulRoute::kCoopmatI8Cm2, "coopmat_i8_cm2", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, coopmat_i8_cm2_applies,
      nullptr},
     // The fp16 sibling, in the same opt-in band and for the same reason: it is
     // measured-adjacent to coopmat_sklast, not yet swept. Both read
     // VKOP_CM2, so one switch turns the family on for an A/B.
-    {MatmulRoute::kCoopmatF16Cm2, "coopmat_f16_cm2", coopmat_f16_cm2_applies,
+    {MatmulRoute::kCoopmatF16Cm2, "coopmat_f16_cm2", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, coopmat_f16_cm2_applies,
      nullptr},
     // 4e. The prefill form of the DP4A route: the same int8 x int8 gate with
     //     the 64x64 tile launch. It has to sit ABOVE the tile rows -- c.tiled
@@ -1574,14 +1641,14 @@ const MatmulRule kMatmulRules[] = {
     //     it wins over the 64-row tile when the opt-in is set and the grid
     //     floor holds; every other int8-A shape falls to 4e1 unchanged.
     {MatmulRoute::kTiledW8A8Dp4a2, "tiled_w8a8_dp4a2",
-     tiled_w8a8_dp4a2_applies, nullptr},
+     {-1, -1, 1, -1, 1, -1, -1, 0, 0}, tiled_w8a8_dp4a2_applies, nullptr},
     {MatmulRoute::kTiledW8A8Dp4aK32, "tiled_w8a8_dp4a_k32",
-     tiled_w8a8_dp4a_k32_applies, nullptr},
+     {-1, -1, 1, -1, 1, -1, -1, 0, 0}, tiled_w8a8_dp4a_k32_applies, nullptr},
     {MatmulRoute::kTiledW8A8Dp4a, "tiled_w8a8_dp4a",
-     tiled_w8a8_dp4a_applies, nullptr},
+     {-1, -1, 1, -1, 1, -1, -1, 0, 0}, tiled_w8a8_dp4a_applies, nullptr},
     // 5. The shared-memory tile, split across K when the grid is too shallow.
-    {MatmulRoute::kTiledKs, "tiled_ks", tiled_ks_applies, nullptr},
-    {MatmulRoute::kTiled, "tiled", tiled_applies, nullptr},
+    {MatmulRoute::kTiledKs, "tiled_ks", {-1, -1, 1, -1, -1, -1, -1, 0, 0}, tiled_ks_applies, nullptr},
+    {MatmulRoute::kTiled, "tiled", {-1, -1, 1, -1, -1, -1, -1, 0, 0}, tiled_applies, nullptr},
     // 6. Split-K GEMV. The WIDE variants are per-N auto-enabled; a driver that
     //    refused their module falls through to the 4-column kernel below.
     //
@@ -1595,30 +1662,30 @@ const MatmulRule kMatmulRules[] = {
     //    built) that it cannot reach a tile, coopmat or fp16 shape. Default
     //    off, so this ordering only decides what happens when an operator asks
     //    for it by name.
-    {MatmulRoute::kKsplitW8A8Dp4a, "ksplit_w8a8_dp4a", ksplit_w8a8_dp4a_applies,
+    {MatmulRoute::kKsplitW8A8Dp4a, "ksplit_w8a8_dp4a", {0, -1, -1, 1, 1, -1, -1, 0, 0}, ksplit_w8a8_dp4a_applies,
      q_dp4a},
     {MatmulRoute::kKsplitW8Wide512, "ksplit_w8wide512",
-     ksplit_w8_wide512_applies, q_byte_wide},
-    {MatmulRoute::kKsplitW8Wide, "ksplit_w8wide", ksplit_w8_wide_applies,
+     {-1, -1, -1, 1, 1, -1, -1, 0, 0}, ksplit_w8_wide512_applies, q_byte_wide},
+    {MatmulRoute::kKsplitW8Wide, "ksplit_w8wide", {-1, -1, -1, 1, 1, -1, -1, 0, 0}, ksplit_w8_wide_applies,
      q_byte_wide},
     // 4-bit WIDE, ahead of the fp16 WIDE row: both build from the -DW8_WIDE
     // module and both use an 8-column launch, so the 4-bit predicate has to be
     // reached first. fp16_wide_ok excludes weight_4bit, which keeps the two
     // from overlapping either way.
     {MatmulRoute::kKsplitW4Wide512, "ksplit_w4wide512",
-     ksplit_w4_wide512_applies, q_fp16_wide},
-    {MatmulRoute::kKsplitW4Wide, "ksplit_w4wide", ksplit_w4_wide_applies,
+     {-1, -1, -1, 1, 0, 1, -1, 0, 0}, ksplit_w4_wide512_applies, q_fp16_wide},
+    {MatmulRoute::kKsplitW4Wide, "ksplit_w4wide", {-1, -1, -1, 1, 0, 1, -1, 0, 0}, ksplit_w4_wide_applies,
      q_fp16_wide},
-    {MatmulRoute::kKsplitWide512, "ksplit_wide512", ksplit_wide512_applies,
+    {MatmulRoute::kKsplitWide512, "ksplit_wide512", {-1, -1, -1, 1, -1, -1, -1, 0, 0}, ksplit_wide512_applies,
      q_fp16_wide},
-    {MatmulRoute::kKsplitWide, "ksplit_wide", ksplit_wide_applies, q_fp16_wide},
-    {MatmulRoute::kKsplit512, "ksplit512", ksplit_512_applies, q_plain},
-    {MatmulRoute::kKsplit, "ksplit", ksplit_applies, q_plain},
+    {MatmulRoute::kKsplitWide, "ksplit_wide", {-1, -1, -1, 1, -1, -1, -1, 0, 0}, ksplit_wide_applies, q_fp16_wide},
+    {MatmulRoute::kKsplit512, "ksplit512", {-1, -1, -1, 1, -1, -1, -1, 0, 0}, ksplit_512_applies, q_plain},
+    {MatmulRoute::kKsplit, "ksplit", {-1, -1, -1, 1, -1, -1, -1, 0, 0}, ksplit_applies, q_plain},
     // 7. Column-parallel fallbacks, one kernel per (dtype, N parity) pair.
-    {MatmulRoute::kQuad4, "quad4", quad4_applies, nullptr},
-    {MatmulRoute::kFusedFp16, "fused_fp16", fused_applies, nullptr},
-    {MatmulRoute::kReducePack, "reduce_pack", reduce_pack_applies, nullptr},
-    {MatmulRoute::kReduce, "reduce", reduce_applies, nullptr},
+    {MatmulRoute::kQuad4, "quad4", {-1, 1, -1, -1, -1, -1, -1, 0, 0}, quad4_applies, nullptr},
+    {MatmulRoute::kFusedFp16, "fused_fp16", {-1, 1, -1, -1, -1, -1, -1, 0, 0}, fused_applies, nullptr},
+    {MatmulRoute::kReducePack, "reduce_pack", {-1, 0, -1, -1, -1, -1, -1, 0, 0}, reduce_pack_applies, nullptr},
+    {MatmulRoute::kReduce, "reduce", {-1, -1, -1, -1, -1, -1, -1, 0, 0}, reduce_applies, nullptr},
 };
 
 // --------------------------------------------------------------------------
@@ -2322,7 +2389,7 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
             if (!matmul_route_takes_bf16_act(rule.route)) {
                 continue;
             }
-            const bool a = rule.applies(c);
+            const bool a = rule_dims_ok(rule.dims, c) && rule.applies(c);
             if (knobs.trace) {
                 std::fprintf(stderr, "[ksel] bf16 rule %s -> %d\n", rule.tag,
                              a);
@@ -2468,7 +2535,7 @@ MatmulPlan select_matmul(const DeviceTraits &traits, const MatmulShape &shape,
         return smart;
     }
     for (const MatmulRule &rule : kMatmulRules) {
-        bool a = rule.applies(c);
+        bool a = rule_dims_ok(rule.dims, c) && rule.applies(c);
         if (knobs.trace) {
             std::fprintf(stderr, "[ksel] rule %s -> %d\n", rule.tag, a);
         }
