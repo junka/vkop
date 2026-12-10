@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "setup.hpp"
+#include "core/CudaBridge.hpp"
 #include "core/Tensor.hpp"
 #include "include/logger.hpp"
 
@@ -2578,4 +2579,32 @@ TEST(MatMulTest, MatMulBf16WideWeightAvoidsTileRoutes) {
         GTEST_LOG_(INFO) << "this device does not tile M=64 (route "
                          << plain.route << "); clamping not demonstrated";
     }
+}
+
+// The CUDA bridge (core/CudaBridge) is a device feature: its routing decisions
+// are gated on VK_NV_cuda_kernel_launch, so a device without it must decline.
+// This pins the pure-logic half -- the kernel's geometry contract -- which is
+// what a drift between the host gate and the shader's grid would silently
+// break (rows/tiles skipped, wrong answer, no error).
+TEST(MatMulTest, CudaBridgeGeometryGate) {
+    using vkop::cuda::gemm_f16_eligible;
+    // The kernel is 128x128 tile, 32-K stage.
+    EXPECT_TRUE(gemm_f16_eligible(128, 128, 32, 1));
+    EXPECT_TRUE(gemm_f16_eligible(256, 256, 64, 1));
+    EXPECT_TRUE(gemm_f16_eligible(512, 2048, 4096, 1));
+    // Split-K must divide the K-tile count and stay in [1, 8].
+    EXPECT_TRUE(gemm_f16_eligible(256, 256, 256, 2));
+    EXPECT_TRUE(gemm_f16_eligible(256, 256, 256, 8));
+    EXPECT_FALSE(gemm_f16_eligible(256, 256, 256, 0));
+    EXPECT_FALSE(gemm_f16_eligible(256, 256, 256, 9));
+    // (K/32) % ks != 0 is refused (a K slice would not end on a stage).
+    EXPECT_FALSE(gemm_f16_eligible(128, 128, 64, 4));  // 2 % 4
+    // Non-multiples of the tile are refused, not rounded.
+    EXPECT_FALSE(gemm_f16_eligible(100, 128, 32, 1));
+    EXPECT_FALSE(gemm_f16_eligible(128, 100, 32, 1));
+    EXPECT_FALSE(gemm_f16_eligible(128, 128, 16, 1));
+    EXPECT_FALSE(gemm_f16_eligible(0, 128, 32, 1));
+    // Declines on this device unless it exposes the extension (ARL/llvmpipe do
+    // not); the point is that asking is safe and never throws.
+    EXPECT_FALSE(vkop::cuda::supported(nullptr));
 }

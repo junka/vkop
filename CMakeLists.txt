@@ -2052,6 +2052,89 @@ if(VKOP_METAL_BRIDGE)
     target_compile_definitions(vkop PUBLIC VKOP_METAL_BRIDGE=1)
     target_link_libraries(vkop PUBLIC "-framework Metal" "-framework Foundation")
 endif()
+
+# CUDA bridge (core/CudaBridge.cpp): compile the cp.async GEMM kernel to PTX
+# with nvcc at build time and embed it as a header the bridge includes. The PTX
+# is the portable artifact (the driver JITs it for the device); no CUDA runtime
+# is linked, so the .cu source is never part of the library -- it is a
+# custom-command input. gated on finding nvcc; -DVKOP_CUDA_BRIDGE=OFF (default)
+# or a host without nvcc leaves the header's stubs, exactly like MetalBridge.
+if(VKOP_CUDA_BRIDGE)
+    find_program(VKOP_NVCC_EXECUTABLE nvcc)
+    if(NOT VKOP_NVCC_EXECUTABLE)
+        message(FATAL_ERROR "VKOP_CUDA_BRIDGE=ON but nvcc was not found")
+    endif()
+    # The arch the PTX targets. sm_89 (Ada) is what the probe was validated on;
+    # override on another target (the PTX JITs, but the .target decides which
+    # instructions nvcc emits, and cp.async needs sm_80+).
+    if(NOT VKOP_CUDA_ARCH)
+        set(VKOP_CUDA_ARCH sm_89)
+    endif()
+    set(VKOP_CUDA_GEMM_PTX ${CMAKE_CURRENT_BINARY_DIR}/gemm_f16_swz.ptx)
+    set(VKOP_CUDA_GEMM_PTX_H ${CMAKE_CURRENT_BINARY_DIR}/gemm_f16_swz_ptx.h)
+    set(VKOP_CUDA_GEMM_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_f16_swz.cu)
+    # nvcc from the split "cuda_nvcc" package does not carry the runtime headers
+    # (cuda_runtime.h lives in cuda_cudart, cuda_fp16.h in cuda_cccl), so the
+    # kernel's includes fail unless those sibling include/ dirs are on the
+    # search path. The split layout is <root>/{cuda_nvcc,cuda_cudart,...}/bin
+    # and .../targets/x86_64-linux/include; look two and three levels up from
+    # the executable for both that and the unified <root>/targets/... form. A
+    # normal unified toolkit already finds its own headers and needs nothing.
+    get_filename_component(VKOP_CUDA_NVCC_BIN "${VKOP_NVCC_EXECUTABLE}" DIRECTORY)
+    get_filename_component(VKOP_CUDA_NVCC_PKG "${VKOP_CUDA_NVCC_BIN}" DIRECTORY)
+    get_filename_component(VKOP_CUDA_NVCC_ROOT "${VKOP_CUDA_NVCC_PKG}" DIRECTORY)
+    set(VKOP_CUDA_INCLUDE_FLAGS "")
+    set(VKOP_CUDA_SPLIT_INCLUDES "")
+    foreach(_pkg cudart cccl crt)
+        foreach(_base "${VKOP_CUDA_NVCC_ROOT}" "${VKOP_CUDA_NVCC_PKG}")
+            set(_inc "${_base}/cuda_${_pkg}/targets/x86_64-linux/include")
+            if(IS_DIRECTORY "${_inc}")
+                list(APPEND VKOP_CUDA_SPLIT_INCLUDES "${_inc}")
+            endif()
+        endforeach()
+    endforeach()
+    if(VKOP_CUDA_SPLIT_INCLUDES)
+        list(REMOVE_DUPLICATES VKOP_CUDA_SPLIT_INCLUDES)
+        foreach(_inc ${VKOP_CUDA_SPLIT_INCLUDES})
+            list(APPEND VKOP_CUDA_INCLUDE_FLAGS -I${_inc})
+        endforeach()
+        message(STATUS "CUDA bridge: extra headers from ${VKOP_CUDA_SPLIT_INCLUDES}")
+    endif()
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_GEMM_PTX}
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -o ${VKOP_CUDA_GEMM_PTX} ${VKOP_CUDA_GEMM_SRC}
+        DEPENDS ${VKOP_CUDA_GEMM_SRC}
+        COMMENT "Compiling the CUDA GEMM kernel to PTX (${VKOP_CUDA_ARCH})"
+    )
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_GEMM_PTX_H}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+                --input ${VKOP_CUDA_GEMM_PTX}
+                --output ${VKOP_CUDA_GEMM_PTX_H}
+                --array kGemmF16SwzPtx
+        DEPENDS ${VKOP_CUDA_GEMM_PTX}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+        COMMENT "Embedding the GEMM PTX as a C header"
+    )
+    add_custom_target(cuda_gemm_ptx DEPENDS ${VKOP_CUDA_GEMM_PTX_H})
+    target_include_directories(vkop PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    # PUBLIC, not PRIVATE: ops/Matmul.hpp switches on VKOP_CUDA_BRIDGE to pick
+    # CudaBridge.hpp's real declarations over its inline stubs, and every
+    # translation unit that includes Matmul.hpp (OperatorFactory, the
+    # benchmarks, the tests) compiles that header. PRIVATE left those TUs on
+    # the stubs, so try_cuda always saw cuda::supported() == false and the
+    # route never fired even though libvkop carried the real bridge.
+    target_compile_definitions(vkop PUBLIC VKOP_CUDA_BRIDGE=1)
+    # The generated header path and the embedded PTX itself are only needed by
+    # core/CudaBridge.cpp, so they stay PRIVATE.
+    target_compile_definitions(vkop PRIVATE
+        "VKOP_CUDA_GEMM_PTX_H=\"${VKOP_CUDA_GEMM_PTX_H}\"")
+    add_dependencies(vkop cuda_gemm_ptx)
+endif()
 if(MSVC)
     # The feature descriptors in VulkanDevice.cpp are built with designated
     # initializers; MSVC only accepts those under /std:c++20.
@@ -2122,6 +2205,12 @@ option(ENABLE_EXAMPLE "Enable example" ON)
 option(ENABLE_BENCHMARK "Enable benchmark" ON)
 option(ENABLE_TESTS "Enable testing" ON)
 option(ENABLE_CUDA_LAUNCH "Enable cuda kernel launch" OFF)
+# CUDA bridge (VK_NV_cuda_kernel_launch): cp.async GEMM kernels run inside the
+# Vulkan graph to reach the tensor-core ceiling coopMatLoad's synchronous
+# gather cannot. Needs nvcc at build time (the PTX is embedded, no CUDA runtime
+# link) and VK_NV_cuda_kernel_launch on the device at run time. OFF leaves the
+# header's stubs in place; see core/CudaBridge.hpp.
+option(VKOP_CUDA_BRIDGE "Enable the VK_NV_cuda_kernel_launch GEMM bridge" OFF)
 # Declared here, not next to llm_chat below: the tokenizer subdirectory is
 # added under `if (ENABLE_LLM_CHAT)` before that block, and a fresh configure
 # read the still-undefined option as OFF there (llm_chat then failed to link

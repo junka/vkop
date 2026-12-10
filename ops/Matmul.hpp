@@ -5,8 +5,10 @@
 #include "Operator.hpp"
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
+#include "core/CudaBridge.hpp"
 #include "core/MetalBridge.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -1485,6 +1487,15 @@ class MatMulBuffer : public BufferFactory {
         // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
         if (try_metal4(inputs, outputs, weight_int4, weight_int8, scale_index,
                        rank_b, rep, batch, m, n, k, group_size)) {
+            return;
+        }
+
+        // CUDA bridge (VK_NV_cuda_kernel_launch): a dense fp16 GEMM through the
+        // cp.async kernel, recorded into this op's own command buffer. Placed
+        // after Metal (Apple-only, disjoint there) and before the bf16/coopmat
+        // routes it replaces on an NVIDIA device. See try_cuda.
+        if (try_cuda(inputs, outputs, weight_int4, weight_byte, act_bf16,
+                     rank_b, batch, m, n, k)) {
             return;
         }
 
@@ -5472,6 +5483,130 @@ class MatMulBuffer : public BufferFactory {
         return true;
     }
 
+    // ---- CUDA bridge (VK_NV_cuda_kernel_launch) -------------------------
+    // A dense fp16 [M,K] x [K,N] GEMM through the cp.async kernel in
+    // core/CudaBridge: the Vulkan coopmat path's coopMatLoad is a synchronous
+    // gather that stalls on its own weight loads, while an async pipeline
+    // hides them under the MMA (measured ~40 vs ~67 TF/s fp16 on Ada; see
+    // tools/probes/cuda_launch/README.md). Elevates to the dense route only --
+    // quantized / bf16 weights keep their own kernels. Records into whatever
+    // buffer the op is recording into (m_cmd_, which onExecute sets up in both
+    // the per-op and the graph-submit mode), so unlike the Metal bridge it
+    // needs no foreign queue and works outside graph mode. The kernel is a
+    // prefill shape: VKOP_CUDA_MIN_ROWS (default 128) keeps it off decode,
+    // VKOP_CUDA=0 turns it off.
+    bool try_cuda(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+                  const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                  bool weight_4bit, bool weight_byte, bool act_bf16,
+                  int rank_b, int batch, int m, int n, int k) {
+        static const int min_rows = [] {
+            const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
+            return e ? std::atoi(e) : 128;
+        }();
+        const int rows = batch * m;
+        static const bool cuda_diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+        // Dense fp16 only: no quantized weight, no bf16, no folded epilogue,
+        // and the plain 2-D [K, N] (transB == false) weight the kernel reads
+        // row-major. transB would need B read column-major, which this kernel
+        // does not do.
+        if (weight_4bit || weight_byte || act_bf16 || transB_ || rank_b != 2 ||
+            epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
+            inputs.size() != 2 || batch < 1 ||
+            outputs[0]->elem_kind() != core::ElemKind::kFloat16 ||
+            inputs[0]->elem_kind() != core::ElemKind::kFloat16 ||
+            inputs[1]->elem_kind() != core::ElemKind::kFloat16 ||
+            rows < min_rows || !cuda::supported(m_dev_.get())) {
+            // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
+            // otherwise silent and looks identical to the route never being
+            // reached (the shape/feature gates above are numerous).
+            if (cuda_diag)
+                fprintf(stderr,
+                        "[cuda] decline w4=%d wb=%d bf16=%d tB=%d rb=%d epi=%d "
+                        "da=%d sm=%d cb=%d sw=%d nin=%zu b=%d rows=%d/%d "
+                        "fn=%d,%d,%d sup=%d\n",
+                        (int)weight_4bit, (int)weight_byte, (int)act_bf16,
+                        (int)transB_, rank_b, (int)epi_bias_, (int)down_act_,
+                        (int)attn_softmax_, (int)col_bias_, (int)swiglu_,
+                        inputs.size(), batch, rows, min_rows,
+                        (int)outputs[0]->elem_kind(),
+                        (int)inputs[0]->elem_kind(), (int)inputs[1]->elem_kind(),
+                        (int)cuda::supported(m_dev_.get()));
+            return false;
+        }
+        // Split-K only when the (N/128)*(M/128) grid underfills the machine:
+        // at a full grid the partial + reduce round trip costs ~15-20%, and it
+        // only pays where the K loop is long but there are too few blocks
+        // (tall-N skinny-M, the lm_head shape). 2*(SMs) is the fill point for
+        // 2 CTAs/SM; 96 is a conservative default (48-SM Ada), overridable.
+        static const int blocks_floor = [] {
+            const char *e = std::getenv("VKOP_CUDA_FULL_GRID");
+            return e ? std::atoi(e) : 96;
+        }();
+        const long blocks1 = (long)(n / 128) * (long)(rows / 128);
+        int ks = 1;
+        if (blocks1 < blocks_floor) {
+            // Fill the grid without cutting a split below one K tile stage
+            // (K/32 % ks == 0) or past the kernel's 8-split ceiling.
+            for (int cand = 8; cand >= 2; cand--) {
+                if (cuda::gemm_f16_eligible(rows, n, k, cand) &&
+                    (long)(n / 128) * (long)(rows / 128) * cand >= blocks_floor) {
+                    ks = cand;
+                    break;
+                }
+            }
+        }
+        if (!cuda::gemm_f16_eligible(rows, n, k, ks)) return false;
+
+        cuda::GemmF16 g;
+        g.M = rows;
+        g.N = n;
+        g.K = k;
+        g.ks = ks;
+        // objs_[0..2] = output, A, B, bound at the call site (same as the
+        // Metal route reads them).
+        auto a = as_vk_buffer(objs_[1]);
+        auto b = as_vk_buffer(objs_[2]);
+        auto c = as_vk_buffer(objs_[0]);
+        if (!a || !b || !c) return false;
+        // The kernel takes device addresses, so both operands and the output
+        // must be BDA-capable (vkop makes device buffers addressable whenever
+        // the device enabled BDA, which is the same condition these routes
+        // already lean on). A missing address throws, so probe support first.
+        if (!m_dev_->is_support_buffer_device_address()) return false;
+        g.a = a->getDeviceAddress();
+        g.b = b->getDeviceAddress();
+        g.c = c->getDeviceAddress();
+        if (!g.a || !g.b || !g.c) return false;
+
+        if (ks > 1) {
+            // The fp32 partials are written by the GEMM and read by the reduce
+            // kernel inside the same recording, so they must be DEVICE-LOCAL:
+            // the activation pool's scratch is host-visible (PCIe), and at a
+            // skinny-M shape the ks*M*N*4 partial round trip would dwarf the
+            // GEMM itself (the probe measured host-visible buffers at 11 TF/s
+            // against 58 device-local). A dedicated buffer, not the pool.
+            const size_t ws_bytes = (size_t)ks * rows * (size_t)n * sizeof(float);
+            if (!cuda_ws_ || cuda_ws_bytes_ < ws_bytes) {
+                cuda_ws_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, ws_bytes, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                cuda_ws_bytes_ = ws_bytes;
+            }
+            if (!cuda_ws_) return false;
+            g.ws = cuda_ws_->getDeviceAddress();
+            if (!g.ws) return false;
+        }
+
+        VulkanDevice *dev = m_dev_.get();
+        VkCommandBuffer cmd = m_cmd_->get();
+        cuda::gemm_f16(dev, g, cmd);
+        // The kernel reads A/B and writes C through raw BDA inside the op's own
+        // recording, so the surrounding dispatches see it as one more pass.
+        m_cmd_->fullMemoryBarrier();
+        set_route(ks > 1 ? "cuda_f16_sk" : "cuda_f16", batch, m, n, k, 1);
+        return true;
+    }
+
     bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
                     const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                     bool /*weight_int4*/, bool /*weight_int8*/, size_t scale_index,
@@ -6336,6 +6471,11 @@ class MatMulBuffer : public BufferFactory {
     int da_ks_n_ = 0;
     std::vector<uint32_t> da_words_hdr_;
     size_t scratch_bytes_ = 0;
+    // CUDA bridge split-K partials (fp32 [ks, M, N]). A dedicated DEVICE-LOCAL
+    // buffer, not the activation pool's scratch, which is host-visible -- see
+    // try_cuda. Grow-only across rounds.
+    std::shared_ptr<VulkanBuffer> cuda_ws_;
+    size_t cuda_ws_bytes_ = 0;
     // Tile-split-K's own K range for THIS dispatch, staged into the scratch
     // header (words 1..3) instead of a push constant: four more ints at the PC
     // tail push sizeof past 128 bytes and collapse the push range (see the

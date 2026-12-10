@@ -1,0 +1,305 @@
+# VK_NV_cuda_kernel_launch — feasibility and a cp.async GEMM
+
+Two things live here:
+
+1. `cuda_launch_probe.cpp` — the minimal proof that a CUDA kernel can run inside
+   a Vulkan command buffer on this hardware, against vkop-style BDA buffers, with
+   no CUDA context. (Verified 2026-12-10, b3 = RTX 4000 Ada, driver 620.73.04.)
+2. `gemm_cpasync_kernel.cu` + `gemm_bridge_probe.cpp` — a cp.async pipelined
+   fp16 GEMM, compiled to PTX, loaded through the same extension, and run
+   end-to-end on device-local buffers. It reaches **54-58 TF/s** at 4096^3,
+   matching the native CUDA build and beating vkop's Vulkan coopmat path
+   (~40 TF/s). This is the point of the whole exercise: the MatMul ceiling on
+   the Vulkan side comes from `coopMatLoad`'s synchronous gather, and cp.async's
+   asynchronous global->shared pipeline is what closes it.
+
+## Results (b3, RTX 4000 Ada)
+
+| path | 4096^3 fp16 | note |
+|---|---|---|
+| cuBLAS (ceiling) | 96.4 TF/s | `cublas_baseline.cu` |
+| pure-MMA (no loads) | 105-107 TF/s | `mma_peak.cu`, 8 independent accumulators |
+| cp.async GEMM, native CUDA | 57.4 TF/s | `gemm_cp_native.cu` (tile 128x128x32) |
+| **cp.async GEMM, tuned** | **61.0 TF/s** | tile 128x256x32 wt64x64 s3 |
+| **cp.async GEMM via Vulkan + PTX** | **54-58 TF/s** | `gemm_bridge_probe.cpp`, device-local |
+| vkop Vulkan coopmat (prior) | ~40 TF/s | for reference |
+
+The only thing that mattered for performance was **buffer placement**: the same
+kernel run on host-visible (PCIe) buffers measured 11 TF/s. vkop tensors are
+device-local, so the end-to-end number that counts is the 54-58 one.
+
+### Tuning the gap to cuBLAS (61 vs 96)
+
+Measured what the remaining ~35 TF/s is, and what it is not:
+
+- **Not DRAM bandwidth.** A pure device copy runs at 303 GB/s aggregate; 96
+  TF/s only needs ~150 GB/s of read traffic at this recurrence. The GEMM is at
+  ~37% of achievable DRAM, nowhere near a bandwidth wall.
+- **Not issue-slot contention.** Warp specialization (2-6 producer warps owning
+  `cp.async`, 8 consumer warps doing ldmatrix+mma, asymmetric `bar.arrive`/
+  `bar.sync`) *lost*: 44 TF/s vs 61. It is kept in `../tmp/gemm_ws.cu` only as a
+  falsified hypothesis.
+- **It is copy/mma latency hiding.** Compute-only (loads elided) = 79.5 TF/s vs
+  full = 61.0 for the same tile: the global->smem pipeline costs 23% even with
+  the best tile. Deeper stages do not recover it because they do not fit smem
+  (128x256x32 s4 = 106 KiB, above the 99 KiB opt-in max — a 4-stage pipeline
+  would need a 92 KiB tile like BN=192). One CTA/SM at 255 registers makes it
+  irreducible without a shared-memory tile smaller than the reuse wants.
+- Ruled out by sweep: tile geometry (128x128/192/256/512, wt32/48/64/128), stage
+  count 2-6, BK=64, 2-CTA low-register builds (`--maxrregcount=128`), and
+  issuing the next tile *before* compute (late-issue is correct: 61 vs 52).
+
+60 TF/s is 63% of cuBLAS and 1.5x the vkop Vulkan coopmat path — enough to
+establish that the bridge works and pays. Closing the last 35 needs a 4+ stage
+pipeline inside the smem budget (cubin with a smaller padded stride, or a
+different opt-in), not a different dispatch mechanism.
+
+### Decomposition of the full-kernel gap (gemm_decomp.cu)
+
+Each mechanism elided in isolation (4096^3, tile 128x256x32 wt64x64 s3):
+
+| variant | TF/s | what it removes |
+|---|---|---|
+| full | 59.8 | — |
+| `-DNOLDSM` (loads on, no ldmatrix) | 79.2 | the smem read path |
+| `-DNOLOAD` (ldmatrix on, no cp.async) | 79.5 | the global->smem path |
+| `-DNOLDSM -DNOLOAD` (mma only) | 89.4 | both |
+| pure-MMA (`mma_peak.cu`, no smem at all) | 105-107 | everything |
+
+Read it as: loads and ldmatrix each cost ~20 TF/s *when the other is present*,
+and ~10 TF/s each when both are present — i.e. they overlap well. The surprise
+is that the **mma-only ceiling for this tile is only 89.4, not 107**, and it is
+occupancy-bound:
+
+| mma-only tile | regs | warps | TF/s |
+|---|---|---|---|
+| 128x256 wt64x64 | 138 | 8 (1 CTA) | 89.4 |
+| 128x128 wt64x32 | 74 | 8 (1 CTA) | 91.4 |
+| 64x128 wt64x32 | 74 | 4 | 98.8 |
+| 64x64 wt64x32 | 74 | 2 | **102.7** |
+
+So 8 warps at 211 registers (1 CTA/SM, 16.7% occupancy) cannot hide mma+load+
+ldsm latency simultaneously. But the small tiles that reach 2 CTAs and the mma
+ceiling lose on reuse (53-55 TF/s full), and forcing 2 CTAs onto the good tile
+via `__launch_bounds__(..., 2)` spills 444 B and collapses to 24.5 TF/s.
+
+**The binding constraint is occupancy vs tilesize, and it is a real wall on
+Ada for this kernel shape**: 128x256 wants 211 regs (1 CTA); 2 CTAs needs <=128
+regs which does not fit the 128 accumulators + fragments. Padding is already
+optimal (SB stride 256+8 beats +0 by 13 TF/s; +16/+24 no better), so it is not
+bank conflicts. The staged path to cuBLAS would be a cubin with a swizzled
+layout that drops the padded stride and frees smem for stages, or an absract
+epilogue that lets the accumulator tile shrink. Neither is a dispatch change.
+
+Also confirmed there is no **tail effect** to chase: 3072 -> 61.1, 3584 -> 56.7,
+4096 -> 60.7, 6656 -> 54.3, 8192 -> 54.0 TF/s — the dip at 3584 is the non-
+multiple-of-grid boundary, not a systematic tail.
+
+### Probe 2: XOR swizzle + 2 CTA/SM — 65 TF/s (gemm_swz_probe.cu)
+
+The occupancy conclusion above says the fix is a small warp-tile (low registers)
+AND a conflict-free layout that does not eat smem with padding. cuBLAS does the
+latter with an XOR swizzle. Built it:
+
+```
+chunk' = (chunk & ~3) | ((chunk ^ row) & 3)     // 64-byte (4x 16B) groups
+```
+
+A 16-byte-chunk XOR within each 64-byte group of a row. Valid when the row is a
+multiple of 64 B (BK, BN a multiple of 32 halfs). This makes ldmatrix reads
+conflict-free with **zero padded stride**, so the whole smem budget is real.
+
+| config | smem | regs | CTA/SM | 4096^3 |
+|---|---|---|---|---|
+| 128x256x32 wt64x64, padded stride (probe 1) | 81408 | 211 | 1 | 60.2 |
+| 128x128x**64** swizzle, no pad | 98304 | 130 | 1 | 58.9 (plain row-major: 28.7) |
+| **128x128x32 swizzle 64B, `__launch_bounds__(...,2)`** | **49152** | **126** | **2** | **64.9** |
+| 128x128x32 swizzle, same tile, MINBLK=1 | 49152 | 126 | 1 | 50.4 |
+| 64x64x32 swizzle, 4 CTA/SM | 24576 | 96 | 4 | 46.7 |
+
+**64.9 TF/s = 67% of cuBLAS**, and the A/B is clean: the identical tile gets
+50.4 at 1 CTA and 64.9 at 2 CTA. The swizzle is load-bearing too (58.9 swizzled
+vs 28.7 plain at BK=64 — a 2x swing that padding was hiding).
+
+So the earlier "padding compression loses" result was only true because plain
+row-major without padding has brutal conflicts (40.5 TF/s). With an XOR swizzle
+the compression works: 2 CTA/SM **and** conflict-free, +15 TF/s over the
+best-padded big tile. This is the cuBLAS direction and it lands.
+
+What is still not cuBLAS: the sweep shows 3-4 CTA/SM is slower (reuse drops
+faster than occupancy helps: 46.7 at 64x64/4-CTA), 2 CTA/SM is the sweet spot,
+and stage depth still cannot exceed 3 (s4 = 65536 B -> back to 1 CTA -> 55.4).
+Reaching 96 needs the real cuBLAS structure — per-warp 64x64 tiles with a
+register-budgeted epilogue, split-K/stream-K to fill the machine at every M —
+not more tuning of this shape. But the *direction* is now confirmed: swizzle +
+occupancy beats padded big-tile, 65 vs 60.
+
+### Probe 3: per-warp 64x64 + split-K (gemm_swz_splitk.cu)
+
+**per-warp 64x64** (4-warp CTA, 213 reg, 128 accumulators/warp, still 2 CTA/SM
+because 4x213x32x2 = 54528 < 65536): **66.8 TF/s** at 4096^3, vs 63.1 for the
+64x32 warp tile. Small but real. The 8-warp variant spills 456 B -> 22.8.
+
+**split-K** (grid.z = KS, fp32 partials + a `reduce_k` pass; KS=1 writes fp16 C
+directly to avoid the round trip). It is a *targeted* fix, not a general win —
+it only pays when the block grid underfills the machine. Ada: 24 SMs x 2 CTA =
+48 resident blocks.
+
+| shape | blocks (KS=1) | KS=1 | KS=2 |
+|---|---|---|---|
+| M=128, N=K=4096 | 32 (< 48, underfilled) | 31.9 | **48.1** (+51%) |
+| M=256 | 64 (>= 48) | 53.5 | 45.0 |
+| M=1024 | 256 | 63.8 | 52.3 |
+| M=4096 (full) | 1024 | **65.2** | 52.9 |
+
+At M=128 the grid is 32 blocks so half the SM slots idle; KS=2 -> 64 blocks
+fills them, +51%. At M>=256 the grid already fills and split-K only adds the
+partial/reduce cost (-15 to -20%). So the router should enable KS=2 (or 4) only
+when `(N/BN)*(M/BM) < 2*num_SMs` — i.e. the tall-N skinny-M lm_head shape,
+which is exactly where vkop's coopmat path was weak anyway.
+
+Honest ceiling: 66-67 TF/s (69% of cuBLAS) is where this kernel family tops out.
+The remaining 30 needs the parts I did not build — a register-budgeted 64x64
+epilogue and stream-K (work-stealing K across the whole grid, not a fixed
+KS slice). Those are a rewrite of the producer/consumer structure, not a probe.
+
+## Wired into the engine (core/CudaBridge, ops/Matmul.hpp)
+
+The probe kernel is now a shipped MatMul route. Anatomy:
+
+- `tools/probes/cuda_launch/kernels/gemm_f16_swz.cu` — the device-only source
+  (the probe harness stripped; entries renamed `vkop_gemm_f16_swz` /
+  `vkop_gemm_f16_red`). CMake compiles it to PTX at build time (nvcc, arch
+  `VKOP_CUDA_ARCH`, default sm_89) and `tools/ptx_to_header.py` embeds it as a
+  C header, so no CUDA runtime is linked — the PTX is the artifact, the driver
+  JITs it. Gated by `-DVKOP_CUDA_BRIDGE=ON` (needs nvcc at configure time);
+  off (default) leaves the header's stubs, exactly like MetalBridge.
+- `core/CudaBridge.{hpp,cpp}` — `supported()` (device has the extension +
+  feature, and the module compiled), `gemm_f16_eligible(M,N,K,ks)` (the
+  128x128x32 geometry contract), and `gemm_f16()`, which records the launch(es)
+  into the op's own VkCommandBuffer. Unlike MetalBridge there is no foreign
+  queue or semaphore handoff: `vkCmdCudaLaunchKernelNV` records into the same
+  buffer the op is already recording into. Module/function are created once per
+  VkDevice and cached.
+- `ops/Matmul.hpp::try_cuda` — the route. Dense fp16 only (`transB == 0`,
+  rank-2, no quantized/bf16 weight, no folded epilogue), gated at
+  `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its GEMV. Split-K is
+  enabled only when the `(N/128)*(M/128)` grid underfills `VKOP_CUDA_FULL_GRID`
+  (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M lm_head shape — where
+  the probe measured +51%. `VKOP_CUDA=0` turns the whole route off.
+
+Two things the wiring had to get right, both invisible in the probe:
+
+1. **Split-K partials must be device-local.** The activation pool's scratch is
+   host-visible (PCIe); at a skinny-M shape the `ks*M*N*4` partial round trip
+   would dominate the GEMM (the probe measured host-visible at 11 TF/s against
+   58 device-local). The route keeps its own device-local `cuda_ws_` buffer.
+2. **The main and reduce launches need a barrier between them** — the reduce
+   reads the main kernel's fp32 partials. CudaBridge records it directly, since
+   it holds the raw handle; the op brackets the pair with its own barrier for
+   the graph.
+
+**b3-validated (2026-12-10).** `bench_matmul` with `VKOP_MATMUL_ROUTE=1` picks
+`cuda_f16` / `cuda_f16_sk`, and the exact-equality probe (A all-ones, B[k][j] =
+wpat(j), so every output must be `K*wpat(j)` bit-exact) matches the coopmat
+route on every shape tried — 4096³, 1024³, the skinny-M lm_head shapes, and the
+narrow-N ones. Interleaved A/B, same binary, `VKOP_CUDA=0` to force coopmat:
+
+| shape (M,N,K) | route (cuda) | cuda ms | coopmat ms | speedup |
+|---|---|---|---|---|
+| 4096,4096,4096 | cuda_f16 | 2.541 | 5.222 | **2.06x** |
+| 1024,4096,4096 | cuda_f16 | 0.710 | 1.391 | **1.96x** |
+| 256,4096,4096 | cuda_f16_sk | 0.318 | 0.401 | 1.26x |
+| 128,2048,8192 | cuda_f16_sk | 0.152 | — | — |
+| 256,2048,2048 | cuda_f16_sk | 0.123 | — | — |
+| 2048,2048,512 | cuda_f16 | 0.160 | 0.191 | 1.19x |
+| 1024,4096,256 | cuda_f16 | 0.122 | 0.104 | **0.85x** |
+
+4096³ lands at **54.1 TF/s** (stable across repeats), matching the standalone
+probe's 54-58 and 56% of cuBLAS, where the coopmat route sits at ~40 TF/s
+(2.06x here). The one loss is K=256 (0.85x): a shallow K does not amortise the
+pipeline warm-up, and both are submit-bound at that size (0.12 ms kernel on a
+0.0075 ms empty submit), so the router could raise `VKOP_CUDA_MIN_ROWS` or gate
+on K, but the shapes that matter (the projection GEMMs, lm_head) are deep-K.
+
+**The wiring trap the probe could not have shown: `VKOP_CUDA_BRIDGE` must be a
+PUBLIC compile definition on the `vkop` target, not PRIVATE.** `ops/Matmul.hpp`
+switches on the macro to choose `core/CudaBridge.hpp`'s real declarations over
+its inline stubs, and every TU that includes Matmul.hpp (`OperatorFactory`, the
+benchmarks, the tests) compiles that header. As PRIVATE, libvkop carried the
+real bridge while `try_cuda` in the consumer TU saw only the stubs — so
+`cuda::supported()` was a constant `false`, the route never fired, and the
+bench printed the *coopmat* route with no error anywhere. The b3 symptom was a
+`[route] custom coopmat_f16_cm2 ...` line with `VKOP_CUDA_BRIDGE=ON` in the
+build; `VKOP_CUDA_DIAG=1` (prints the declining gate) is what localised it.
+
+Verified locally: builds with `-DVKOP_CUDA_BRIDGE=ON` and `OFF`; on a device
+without the extension (Intel ARL) the route declines and every existing MatMul
+route is untouched (`bench_matmul` and the MatMulTest suite route identically —
+`MatMulSplitKGemvTransB` and `MatMulInt8SwigluGateUp` fail at baseline HEAD
+`fc8be39` too, pre-existing ARL flakies). `MatMulTest.CudaBridgeGeometryGate`
+pins the 128x128x32 eligibility contract.
+
+## THE TRAP (cost a whole session)
+
+**The `VkDevice` MUST be created with at least one queue
+(`queueCreateInfoCount >= 1`).** With a zero-queue device, `vkCreateCudaModuleNV`
+returns `VK_ERROR_INITIALIZATION_FAILED` (-3) for *every* payload — PTX 6.0..9.2,
+cubin, fatbin, with or without a live CUDA context. One compute queue flips it to
+`VK_SUCCESS` and nothing else changes. The Khronos validation layer surfaced it:
+`VUID-VkDeviceCreateInfo-queueCreateInfoCount-arraylength`.
+
+Enable via: `VK_NV_cuda_kernel_launch` in device extensions +
+`VkPhysicalDeviceCudaKernelLaunchFeaturesNV{cudaKernelLaunchFeatures=VK_TRUE}`
+chained into `VkPhysicalDeviceFeatures2`.
+
+Second trap, in the first GEMM version: `cp.async.wait_group` counts *committed*
+groups, so skipping `commit` near the K tail made the wait a no-op and the last
+tiles were read before their copy landed — a race that only showed at large K
+(L2 hid it at small K). Commit unconditionally.
+
+Third trap for a future route: 256x128x32 3-stage needs 85 KiB dynamic smem,
+which is **above the 48 KiB default** and needs `cudaFuncSetAttribute(...Optin)`.
+That call exists on the CUDA-runtime path (`gemm_cp_native.cu`) but has no
+equivalent for `VkCudaFunctionNV`, so a Vulkan route must pick a tile that fits
+in 48 KiB (128x128x32 3-stage = 48 KiB) or find another opt-in mechanism.
+
+## Build & run (b3)
+
+```bash
+INC=""; for d in /data2/wjjdata/cuda132/*/targets/x86_64-linux/include; do INC="$INC -I$d"; done
+NVCC=/data2/wjjdata/cuda132/cuda_nvcc/bin/nvcc
+CUDALIB=/data2/wjjdata/cuda132/cuda_cudart/targets/x86_64-linux/lib
+
+# natives
+$NVCC $INC -O3 -arch=sm_89 -std=c++17 -o gemm_cp    gemm_cp_native.cu  -L$CUDALIB -lcudart
+$NVCC $INC -O3 -arch=sm_89 -std=c++17 -o cublas_base cublas_baseline.cu \
+      -L$CUDALIB -L/data2/wjjdata/cuda132/libcublas/targets/x86_64-linux/lib -lcudart -lcublas
+
+# the bridge
+$NVCC $INC -ptx -arch=sm_89 -std=c++17 -o gemm_cpasync.ptx gemm_cpasync_kernel.cu
+g++ -O2 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS gemm_bridge_probe.cpp -lvulkan -o gemm_bridge_probe
+
+export LD_LIBRARY_PATH=$CUDALIB:/data2/wjjdata/cuda132/libcublas/targets/x86_64-linux/lib
+./gemm_cp 4096 4096 4096 50            # native reference
+./cublas_base 4096 4096 4096 50        # ceiling
+./gemm_bridge_probe gemm_cpasync.ptx 4096 4096 4096   # the point
+#   memory: device-local (staged)
+#   correctness: ok (0/800 bad, worst rel 1.60e-03)
+#   gemm_bridge ...: 2.380 ms/launch 57.8 TF/s
+```
+
+`VKOP_PROBE_HOSTVIS=1` forces host-visible buffers (the 11 TF/s contrast case).
+
+## What is left for a shipped route
+
+- PTX artifact pipeline: mirror `.comp -> .spv -> VKSP archive` with
+  `.cu -> .ptx -> archive`, keyed the same way (`core/ShaderKeys.hpp`,
+  `tools/spv_to_archive.py`). nvcc must run at convert time for the target's
+  arch; the PTX is the portable artifact.
+- A tile that fits the 48 KiB no-opt-in limit (or a way to opt in).
+- Kernel-side epilogue parity with the routes it replaces (bias, SwiGLU,
+  low-bit weight decode, bf16).
+- The remaining gap to cuBLAS (61 -> 96) is a smem-budget problem, not a
+  dispatch one: it needs a 4+ stage pipeline inside ~99 KiB. See the tuning
+  notes above for everything already ruled out.

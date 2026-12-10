@@ -1,0 +1,207 @@
+// Copyright 2026 @junka
+// VK_NV_cuda_kernel_launch GEMM bridge for MatMul. See core/CudaBridge.hpp.
+//
+// The PTX is embedded at build time (VKOP_CUDA_GEMM_PTX_H) from the nvcc
+// output of tools/probes/cuda_launch/kernels/gemm_f16_swz.cu. If a translation
+// unit is built without that define (or without nvcc), everything here
+// compiles to the header's stubs.
+#include "core/CudaBridge.hpp"
+
+#if defined(VKOP_CUDA_BRIDGE)
+
+#include "vulkan/VulkanDevice.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include VKOP_CUDA_GEMM_PTX_H
+
+namespace vkop {
+namespace cuda {
+namespace {
+
+// Tile geometry, mirroring the #defines in gemm_f16_swz.cu. The host must
+// agree with the kernel's grid or rows/tiles are silently skipped: same
+// contract every tile route in the engine has.
+constexpr int kTileM = 128;
+constexpr int kTileN = 128;
+constexpr int kTileK = 32;
+constexpr int kThreads = 4 * 32;          // WM(2) * WN(2) warps, 64x64 each
+constexpr int kSmemBytes = 49152;         // (128*32 + 32*128) * 3 * 2
+
+// The embedded PTX text (NUL-terminated by the generator).
+const char *ptx_text() { return reinterpret_cast<const char *>(kGemmF16SwzPtx); }
+
+struct Module {
+    VkCudaModuleNV mod = VK_NULL_HANDLE;
+    VkCudaFunctionNV gemm = VK_NULL_HANDLE;
+    VkCudaFunctionNV red = VK_NULL_HANDLE;
+    PFN_vkCmdCudaLaunchKernelNV launch = nullptr;
+    bool ok = false;
+};
+
+// One module/function pair per VkDevice. Never destroyed: static destruction
+// would run after the VkDevice is gone (the Metal bridge's reasoning, and the
+// same VkDevice-lifetime hazard).
+std::unordered_map<VkDevice, std::unique_ptr<Module>> &cache() {
+    static auto *all = new std::unordered_map<VkDevice, std::unique_ptr<Module>>();
+    return *all;
+}
+std::mutex &cache_mu() {
+    static auto *m = new std::mutex();
+    return *m;
+}
+
+Module *module_for(VulkanDevice *dev) {
+    VkDevice vk = dev->getLogicalDevice();
+    std::lock_guard<std::mutex> lk(cache_mu());
+    auto &slot = cache()[vk];
+    if (slot) return slot.get();
+    slot = std::make_unique<Module>();
+    Module &m = *slot;
+
+    const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+
+    if (const char *e = std::getenv("VKOP_CUDA"))
+        if (e[0] == '0') return &m;  // opt-out: stays !ok
+
+    auto CM = reinterpret_cast<PFN_vkCreateCudaModuleNV>(
+        vkGetDeviceProcAddr(vk, "vkCreateCudaModuleNV"));
+    auto CF = reinterpret_cast<PFN_vkCreateCudaFunctionNV>(
+        vkGetDeviceProcAddr(vk, "vkCreateCudaFunctionNV"));
+    m.launch = reinterpret_cast<PFN_vkCmdCudaLaunchKernelNV>(
+        vkGetDeviceProcAddr(vk, "vkCmdCudaLaunchKernelNV"));
+    if (diag)
+        fprintf(stderr, "[cuda] proc addrs CM=%p CF=%p launch=%p\n", (void *)CM,
+                (void *)CF, (void *)m.launch);
+    if (!CM || !CF || !m.launch) return &m;
+
+    VkCudaModuleCreateInfoNV mci{};
+    mci.sType = VK_STRUCTURE_TYPE_CUDA_MODULE_CREATE_INFO_NV;
+    mci.pData = ptx_text();
+    mci.dataSize = std::strlen(ptx_text()) + 1;  // include the NUL
+    VkResult mr = CM(vk, &mci, nullptr, &m.mod);
+    if (diag)
+        fprintf(stderr, "[cuda] createModule res=%d (%zu B PTX)\n", (int)mr,
+                std::strlen(ptx_text()));
+    if (mr != VK_SUCCESS) {
+        m.mod = VK_NULL_HANDLE;
+        return &m;
+    }
+    auto make_fn = [&](const char *name, VkCudaFunctionNV *out) {
+        VkCudaFunctionCreateInfoNV fci{};
+        fci.sType = VK_STRUCTURE_TYPE_CUDA_FUNCTION_CREATE_INFO_NV;
+        fci.module = m.mod;
+        fci.pName = name;
+        VkResult r = CF(vk, &fci, nullptr, out);
+        if (diag && r != VK_SUCCESS)
+            fprintf(stderr, "[cuda] function %s failed res=%d\n", name, (int)r);
+        return r == VK_SUCCESS;
+    };
+    if (!make_fn("vkop_gemm_f16_swz", &m.gemm) ||
+        !make_fn("vkop_gemm_f16_red", &m.red)) {
+        m.gemm = VK_NULL_HANDLE;
+        m.red = VK_NULL_HANDLE;
+        return &m;
+    }
+    m.ok = true;
+    return &m;
+}
+
+} // namespace
+
+bool supported(VulkanDevice *dev) {
+    // VKOP_CUDA_DIAG=1: a decline is otherwise silent (try_cuda just returns
+    // false and the shape/feature gates above make "which one" non-obvious).
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!dev || !dev->is_support_cuda_kernel_launch()) {
+        if (diag) fprintf(stderr, "[cuda] unsupported: ext=%d\n",
+                          dev ? (int)dev->is_support_cuda_kernel_launch() : -1);
+        return false;
+    }
+    return module_for(dev)->ok;
+}
+
+bool gemm_f16_eligible(int M, int N, int K, int ks) {
+    if (M <= 0 || N <= 0 || K <= 0) return false;
+    if (M % kTileM || N % kTileN || K % kTileK) return false;
+    if (ks < 1 || ks > 8) return false;
+    if ((K / kTileK) % ks) return false;
+    return true;
+}
+
+void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
+    Module *m = module_for(dev);
+    if (!m->ok) return;
+    const int ktp = (g.K / kTileK) / g.ks;  // K tiles per split
+
+    // The launch's pParams is read at *record* time by the driver (it copies
+    // the argument block), so these locals only need to live across the
+    // vkCmdCudaLaunchKernelNV calls below -- not until submit. That is why
+    // they can be stack temporaries here.
+    uint64_t pa = g.a, pb = g.b, pws = g.ws, pc = g.c;
+    int32_t pM = g.M, pN = g.N, pK = g.K, pKTP = ktp, pKS = g.ks;
+
+    // Main kernel: grid (N/128, M/128, ks).
+    const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
+    VkCudaLaunchInfoNV li{};
+    li.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
+    li.function = m->gemm;
+    li.gridDimX = (uint32_t)(g.N / kTileN);
+    li.gridDimY = (uint32_t)(g.M / kTileM);
+    li.gridDimZ = (uint32_t)g.ks;
+    li.blockDimX = kThreads;
+    li.blockDimY = 1;
+    li.blockDimZ = 1;
+    li.sharedMemBytes = kSmemBytes;
+    li.paramCount = sizeof(params) / sizeof(params[0]);
+    li.pParams = params;
+    m->launch(cmd, &li);
+
+    if (g.ks > 1) {
+        // The reduce reads the main kernel's fp32 partials: order them. The
+        // launch inside a Vulkan command buffer is just another dispatch to the
+        // barrier system, but CudaBridge has only the raw handle, so this is a
+        // plain full barrier (the op brackets the pair with its own barrier for
+        // the graph, this one is the intra-pair dependency).
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        // Reduction: sum the ks fp32 partials into fp16 C. One element per
+        // thread.
+        const size_t mn = (size_t)g.M * (size_t)g.N;
+        uint64_t pws2 = g.ws, pc2 = g.c;
+        uint64_t pmn = mn;
+        int32_t pKS2 = g.ks;
+        const void *rparams[] = {&pws2, &pc2, &pmn, &pKS2};
+        constexpr int kRedThreads = 256;
+        VkCudaLaunchInfoNV ri{};
+        ri.sType = VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV;
+        ri.function = m->red;
+        ri.gridDimX = (uint32_t)((mn + kRedThreads - 1) / kRedThreads);
+        ri.gridDimY = 1;
+        ri.gridDimZ = 1;
+        ri.blockDimX = kRedThreads;
+        ri.blockDimY = 1;
+        ri.blockDimZ = 1;
+        ri.sharedMemBytes = 0;
+        ri.paramCount = sizeof(rparams) / sizeof(rparams[0]);
+        ri.pParams = rparams;
+        m->launch(cmd, &ri);
+    }
+}
+
+} // namespace cuda
+} // namespace vkop
+
+#endif // VKOP_CUDA_BRIDGE
