@@ -1803,7 +1803,14 @@ TEST(Bf16ActivationTest, H3AttentionBf16FragMatchesShared) {
                     {"flash_min_rows", "1"},
                     {"flash_min_wgs", "1"},
                     {"bf16_coop", "1"},
-                    {"bf16_frag", frag}};
+                    {"bf16_frag", frag},
+                    // The fragment route is shape-gated (frag_shape_ok): it
+                    // loses ~8% on an under-filled grid, so the opt-in only
+                    // takes shapes with >= 32 workgroups. These A/B cases are
+                    // deliberately small, so the gate is forced off here --
+                    // this test is about numerical agreement between the two
+                    // builds, not about the selection policy.
+                    {"bf16_frag_shape_gate", "0"}};
             auto op = make_op(e, OpType::ATTENTION, 2, a);
             op->onExecute(ins, {y}, 0);
             submit(e, op.get());
@@ -2169,4 +2176,66 @@ TEST(Bf16ActivationTest, LoadModelMovesBf16BitsThroughByteMovers) {
                 << "y r=" << r << " c=" << c;
         }
     }
+}
+
+// The fragment route is opt-in AND shape-gated: it measured 0.92x on an
+// under-filled grid (16 workgroups) and 1.04-1.06x once the grid has enough
+// concurrent blocks, and the discriminator is the workgroup count rather than
+// the KV length (s64 has 34 KV tiles and still loses; s256 has 8 and wins).
+// This pins the policy so a retune of the route cannot silently start taking
+// the losing band, and so `bf16_frag_shape_gate=0` keeps working for A/Bs.
+TEST(Bf16ActivationTest, H3AttentionBf16FragShapeGate) {
+    Env e;
+    const auto &caps = e.dev->shader_caps();
+    const bool coop_ok =
+        e.dev->is_support_cooperate_matrix() &&
+        caps.shader_bfloat16.enabled && caps.shader_bfloat16_coopmat.enabled &&
+        caps.vulkan_memory_model.enabled &&
+        e.dev->device_traits().subgroup_size == 32 &&
+        e.dev->supports_coopmat_bf16_tile(16, 16, 16) &&
+        e.dev->device_traits().coopmat1_fragments;
+    if (!coop_ok) GTEST_SKIP() << "no maintenance1 fragment support";
+    const int D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(static_cast<double>(D)));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+
+    // BR is 64 for this envelope, so one head of S rows is ceil(S/64)
+    // workgroups. H heads multiplies it. The gate's threshold is 32.
+    auto tag_for = [&](int H, int S, const char *gate) {
+        const std::vector<int> shape{1, H, S, D};
+        const size_t n = static_cast<size_t>(H) * S * D;
+        std::vector<std::shared_ptr<ITensor>> ins{
+            bf16_in(e, shape, bf16_values(n, 601)),
+            bf16_in(e, shape, bf16_values(n, 602)),
+            bf16_in(e, shape, bf16_values(n, 603))};
+        auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"causal", "0"},
+                {"flash", "1"},
+                {"flash_min_rows", "1"},
+                {"flash_min_wgs", "1"},
+                {"bf16_coop", "1"},
+                {"bf16_frag", "1"},
+                {"bf16_frag_shape_gate", gate}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        op->onExecute(ins, {y}, 0);
+        submit(e, op.get());
+        return op->route_tag();
+    };
+
+    // Under-filled: H=4, S=64 -> 1 row tile x 4 heads = 4 workgroups. The
+    // fragment build loses here, so the opt-in must NOT take it.
+    EXPECT_EQ(tag_for(4, 64, "1"), std::string("flash_bf16_coop"))
+        << "under-filled grid must stay on the shared-memory build";
+    // ...but the A/B escape hatch still reaches it, which is how the route was
+    // measured in the first place.
+    EXPECT_EQ(tag_for(4, 64, "0"), std::string("flash_bf16_frag"))
+        << "bf16_frag_shape_gate=0 must still select the fragment build";
+    // Well-filled: H=16, S=384 -> 6 row tiles x 16 = 96 workgroups, above the
+    // 32 threshold, so the gate admits it.
+    EXPECT_EQ(tag_for(16, 384, "1"), std::string("flash_bf16_frag"))
+        << "well-filled grid must take the fragment build";
 }

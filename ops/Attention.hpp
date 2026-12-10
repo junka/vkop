@@ -255,6 +255,18 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_BF16_FRAG")) {
             flash_bf16_frag_ = e[0] != '0';
         }
+        // The shape gate on that route (see frag_shape_ok). On by default:
+        // the fragment build loses 8% on an under-filled grid, so opting in
+        // should not mean taking that loss on short prefill chunks.
+        // `bf16_frag_shape_gate=0` forces it everywhere, which is what a
+        // measurement A/B wants.
+        if (attributes.find("bf16_frag_shape_gate") != attributes.end()) {
+            frag_shape_gate_ =
+                static_cast<int>(std::stol(attributes.at("bf16_frag_shape_gate"))) != 0;
+        }
+        if (const char *e = getenv("VKOP_ATTN_BF16_FRAG_GATE")) {
+            frag_shape_gate_ = e[0] != '0';
+        }
         // Split-KV decode (see split_route). `kv_split=0` or
         // VKOP_ATTN_SPLIT=0 keeps the one-workgroup-per-row kernel;
         // VKOP_ATTN_SPLIT_WGS=<n> sets the workgroup count it aims for.
@@ -1237,6 +1249,10 @@ class AttentionBuffer : public BufferFactory {
         }
         if (base_wgs <= 0)
             base_wgs = batch * heads * flash_row_tiles(seq, head_dim);
+        // Stash it for the fragment build's shape gate (frag_shape_ok), which
+        // is decided inside flash_pipeline -- the same lazy-build path a
+        // missing key or a driver refusal lives on, so the two must agree.
+        flash_base_wgs_ = base_wgs;
         if (base_wgs < flash_min_wgs_) {
             // One workgroup per row block walks the whole KV axis, so a handful
             // of blocks leaves the device idle. A KV split multiplies that grid
@@ -1296,6 +1312,37 @@ class AttentionBuffer : public BufferFactory {
         bf16_frag_caps_ = ok ? 1 : -1;
         return ok;
     }
+
+    // Whether THIS shape is one the fragment build measured ahead on.
+    //
+    // The discriminator is the WORKGROUP COUNT, not the KV length. Measured on
+    // b3 (16 heads, BR=64, 5 repeats of 21 samples, spread < 0.5%, clock
+    // pinned at 1500 MHz):
+    //
+    //   case   wgs  kv-tiles   frag/shared
+    //   s16     16      33     0.92x   <- loss
+    //   s32     16      33     0.92x   <- loss
+    //   s48     16      34     0.92x   <- loss
+    //   s64     16      34     0.92x   <- loss
+    //   s128    32      36     0.99x   <- flat
+    //   s256    64       8     1.04x   <- win
+    //   dit     512+    34     1.06x   <- win
+    //
+    // Note s64 has 34 KV tiles and still loses while s256 has 8 and wins, so
+    // "tiles per row block" is NOT the mechanism -- the extra live
+    // accumulators the fragment path holds need enough concurrent workgroups
+    // to hide. The threshold is therefore on the grid, set at 2x the worst
+    // losing point (16) so the flat band is included but the loss is not:
+    // 32 workgroups. A caller can force either way with
+    // `bf16_frag_shape_gate=0`.
+    bool frag_shape_ok(int base_wgs) const {
+        if (!frag_shape_gate_) return true;
+        return base_wgs >= kFragMinWgs;
+    }
+    // 32 = 2x the largest workgroup count measured at a loss (16). The band
+    // between 16 and 32 was not swept (s128, at 32, is flat), so the constant
+    // is deliberately conservative rather than tuned.
+    static constexpr int kFragMinWgs = 32;
 
     // The BF16 16x16x16 cooperative-matrix flash build (attention_flash_bf16_
     // coop.comp) serves the cache-less prefill form only: that is the whole DiT
@@ -1385,7 +1432,8 @@ class AttentionBuffer : public BufferFactory {
             // answer numerically.
             const char *keys[2] = {"buffer_attention_flash_bf16_coop_frag",
                                    "buffer_attention_flash_bf16_coop"};
-            const bool frag_ok = bf16_frag_device_ok() && flash_bf16_frag_;
+            const bool frag_ok = bf16_frag_device_ok() && flash_bf16_frag_ &&
+                                 frag_shape_ok(flash_base_wgs_);
             for (int k = 0; k < 2; ++k) {
                 if (k == 0 && !frag_ok) continue;
                 std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
@@ -2245,16 +2293,15 @@ class AttentionBuffer : public BufferFactory {
     // can tell the two apart in bench_route's route column.
     bool flash_bf16_is_frag_ = false;
     // Whether the fragment build may be PREFERRED over the shared-memory one
-    // when both are available. DEFAULT OFF: it is opt-in (`bf16_frag=1` /
-    // VKOP_ATTN_BF16_FRAG=1), like every route in this repo whose win is not a
-    // clean sweep. MEASURED on b3 / RTX 4000 Ada (bench_attention
-    // BENCH_BF16_FRAG=1, 15 interleaved samples, min of 3 runs, clock pinned
+    // when both are available. Opt-in (`bf16_frag=1` / VKOP_ATTN_BF16_FRAG=1),
+    // and even then only on shapes where it measured ahead -- see
+    // frag_shape_ok(). MEASURED on b3 / RTX 4000 Ada (bench_attention
+    // BENCH_BF16_FRAG=1, 15-21 interleaved samples, min of 3 runs, clock pinned
     // 1500 MHz, fragment vs shared-memory build of the SAME kernel):
     //   dit 1024x1088 D128 H32   1.06x   (the H3 DiT shape -- the target)
     //   dit_seqmaj               1.06x
     //   vit 1024 D64             1.07x
     //   llm 2048 (causal / mask) 1.00-1.03x
-    //   h3_2687                  1.01x
     //   s16..s64 (grid under-filled)  0.92x
     //   vit D80 / s128 / small   0.97-1.01x  (noise)
     // The win is one barrier per KV tile plus the register-space bf16 convert,
@@ -2262,6 +2309,15 @@ class AttentionBuffer : public BufferFactory {
     // has too few row blocks to hide the extra live accumulators. It is a
     // marginal route, not a default one.
     bool flash_bf16_frag_ = false;
+    // Frag shape gate. Set by `bf16_frag_shape_gate=0` (or
+    // VKOP_ATTN_BF16_FRAG_GATE=0) to disable; on by default so the opt-in
+    // route only takes the shapes it wins. See frag_shape_ok().
+    bool frag_shape_gate_ = true;
+    // The tiled route's workgroup count for this execution, recorded by
+    // flash_route so flash_pipeline can shape-gate the fragment build on it
+    // (frag_shape_ok). 0 = not computed yet, which the gate treats as "no
+    // shape information" and refuses the fragment build.
+    int flash_base_wgs_ = 0;
     // kv16 (prepare_kv16): the resolved bf16 coop8 module has the fields,
     // the converter pipeline, and this op's handle on the shared scratch.
     bool flash_kv16_ = false;
