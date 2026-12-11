@@ -672,20 +672,34 @@ in one process/clock window: **cuBLAS 132.6 vs mma.sync 22.8 = 5.8×** (the
 absolute HMMA peak varies 22–44 TF/s run to run — this part's SM clock swings
 under load; only the interleaved ratio is stable).
 
-**tcgen05 works through libcuda, not through the NVX path.** Measured directly:
+**tcgen05 works through libcuda, not through the NVX path.** Measured directly.
+The two layers of the stack reject it in *different* places, which is why the
+earlier write-up blamed the wrong one:
 
-| tcgen05 module, launched via | module | function | submit | run |
-|---|---|---|---|---|
-| libcuda `cuLaunchKernel` (cubin) | ok | ok | ok | **works** (TMEM alloc, base=0) |
-| `vkCreateCuModuleNVX` (**.ptx**) | **-3** | – | – | – |
-| `vkCreateCuModuleNVX` (**.cubin**) | 0 | 0 | **-4 DEVICE_LOST** | – |
-| plain sm_101a cubin via NVX (control) | 0 | 0 | 0 | works |
+| load path | what happens |
+|---|---|
+| `cuModuleLoad` **PTX** via **libcuda** | **218 `CUDA_ERROR_INVALID_PTX`** — the driver JIT (581.1.0) refuses to compile the tcgen05 *instruction*, even though the header (`.version 8.7 / .target sm_101a`) is byte-identical to a plain kernel it accepts |
+| `cuModuleLoad` **cubin** via **libcuda** | ok — nvcc's offline `ptxas` already compiled it; runs, TMEM alloc base=0 |
+| `vkCreateCuModuleNVX` **PTX** | **-3** at module create |
+| `vkCreateCuModuleNVX` **cubin** | module 0, function 0, **submit → -4 DEVICE_LOST** at queue wait |
+| either loader, plain sm_101a **cubin/PTX** (control) | 0/0/0, works |
 
-So the driver's NVX PTX-JIT rejects the tcgen05 opcode outright, and a
-pre-JIT'd tcgen05 cubin loads but dies at submit. cuBLAS sidesteps both because
-it launches through libcuda with precompiled SASS. **vkop launches inside a
-Vulkan command buffer via NVX, so the bridge cannot run tcgen05 on Thor at
-all** — its ceiling is the legacy-HMMA one, and 19–21 TF/s already sits close
+**So there are two independent walls, both stack, not silicon:**
+1. **The driver's PTX JIT cannot compile tcgen05.** `libnvidia-ptxjitcompiler.so.581.1.0`
+   ships `tcgen05.*` parsetables and `sm_100/101` in its target list, yet it
+   emits `INVALID_PTX` for every tcgen05 op — `alloc`, `dealloc`, and even the
+   `fence`/`wait`. I bisected to single-instruction kernels: all rejected;
+   `trivial` with the same header accepted. This happens inside `libcuda`, the
+   same library cuBLAS uses. cuBLAS is unaffected only because it bypasses the
+   JIT entirely with precompiled SASS in its `.cask_resource`.
+2. **The NVX (Vulkan) loader won't run a precompiled tcgen05 cubin.** It *loads*
+   it (module/function 0) but the queue dies with `DEVICE_LOST` at submit. Even
+   if the JIT could compile tcgen05, the path vkop launches through would not
+   execute it.
+
+**vkop launches inside a Vulkan command buffer via NVX, so the bridge cannot
+run tcgen05 on Thor at all** — its ceiling is the legacy-HMMA one, and 19–21
+TF/s already sits close
 to that (the shipped kernel pipelines HMMA well; there is little left above it
 on this path). Reaching cuBLAS's 130 would need a separate CUDA-stream bridge
 that abandons the same-command-buffer property (see the header comment).
