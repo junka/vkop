@@ -447,6 +447,56 @@ scale; reference in double from the same codes and scales). Correctness on b3 �
 | 128,128,64 | 1 | 6.7e-04 |
 
 
+### L2 workgroup swizzle (default, band 16), 2026-12-11
+
+Every main kernel takes a runtime `l2swiz` (band width in N tiles, 0 = the
+plain row-major launch). The mapping is `vk_cooperative_matrix_perf`'s
+`swizzleWorkgroup()` with `gl_WorkGroupID/gridN/gridM` -> `blockIdx/gridDim`;
+band 16 is also that project's `--swizzle` default.
+
+Why it helps: row-major launches x-fastest, so one wavefront of CTAs spans
+many N tiles over few M rows. A given B column block is then read by every M
+row, but evicted long before the next row arrives — B is re-read once per M
+tile, a factor of the grid's M extent. Remapping a concurrent band onto a
+compact `gridM x band` rectangle keeps that B block resident across the M
+rows.
+
+`GemmF16::l2swiz` carries it; `try_cuda` sets 16 for every dtype (each kernel
+body has the swizzle compiled in) and `VKOP_CUDA_L2SWIZ=<n>` overrides
+(0 disables, for A/B).
+
+b3 / RTX 4000 Ada, `bench_matmul`, GPU lock held, band 0 vs 16, ms:
+
+| dtype | K, N, M | band 0 | band 16 | |
+|---|---|---|---|---|
+| fp16 | 2048, 151936, 2048 | 31.44 | **23.76** | 1.32x (lm_head-like) |
+| fp16 | 4096, 16384, 1024 | 3.50 | **2.60** | 1.35x |
+| fp16 | 4096, 12288, 512 | 1.29 | **0.96** | 1.35x |
+| fp16 | 4096, 4096, 4096 | 2.51 | 2.51 | 1.00x, B resident |
+| fp16 | 4096, 2048, 32768 | 9.69 | 9.70 | 1.00x, A-heavy |
+| fp16 | 2048, 4096, 128 | 0.115 | 0.118 | 0.97x |
+| bf16 | (the three above) | | | 1.28–1.35x / 1.00x |
+| int8 | 2048, 151936, 1024 | 15.15 | 14.33 | 1.06x (3 runs each) |
+| int8 | 4096, 4096, 4096 | 2.96 | 2.99 | 0.99x |
+| nvfp4 | 4096, 16384, 1024 | 3.99 | 3.89 | 1.03x |
+
+Two measurements worth keeping:
+
+- **Band 2 is the only width that loses.** An earlier version keyed the
+  swizzle on "B does not fit L2" (a 32 MiB `cache_resident_bytes` budget) and
+  defaulted to band 2; square grids then measured 27% slower (K4096 N8192
+  M8192: 9.90 -> 12.59 ms). Bands 4, 8 and 16 all tie or win there (9.70,
+  9.71, 9.70). So the L2-capacity gate was measuring the band width, not the
+  cache — at band 16 there is no losing regime to gate on.
+- **The mapping is a bijection.** Exhaustively checked over 21528
+  `(gridM, gridN, band)` combinations up to 39x69x8: every tile is visited
+  exactly once.
+
+Correctness is bit-identical with the swizzle on — the probes take `l2swiz`
+as a trailing argument (default 0, so recorded probe numbers stay comparable)
+and report the same error either way: f16 4.76e-04, bf16 3.77e-03, s8
+4.77e-04, fp8 0.00e+00, nvfp4 8.14e-04, 0/2000 bad on all.
+
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
 Thor (GB10B, `cc 10.1`, 14 SM, driver 581.4.0, standard Vulkan 1.4.311) does
