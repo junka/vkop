@@ -435,9 +435,15 @@ void fetch_a_fast(int a_base, int m0, int k_base, int M, int K,
 
 void fetch_a(int a_base, int m0, int k_base, int M, int K,
              out uint va[A_WORDS]) {
-    int e0 = int(gl_LocalInvocationIndex) * A_ELEMS;
     for (int i = 0; i < A_WORDS; ++i) {
-        int e = e0 + i * 2;
+#if defined(INTERLEAVED_STAGE)
+        // The thread->word map must match store_a's (tile word
+        // t + i*NTHREADS under INTERLEAVED_STAGE), for the same reason
+        // fetch_b's guarded path explains below.
+        const int e = int(IWORD(i)) * 2;
+#else
+        const int e = int(gl_LocalInvocationIndex) * A_ELEMS + i * 2;
+#endif
         int h = m0 + e / K_BLOCK;
         int kk = k_base + e % K_BLOCK;
         uint v = 0u;
@@ -495,9 +501,20 @@ void fetch_b_fast(int b_base, int n0, int k_base, int N, int K,
 
 void fetch_b(int b_base, int n0, int k_base, int N, int K,
              out uint vb[B_WORDS]) {
-    int e0 = int(gl_LocalInvocationIndex) * B_ELEMS;
     for (int i = 0; i < B_WORDS; ++i) {
-        int e = e0 + i * 2;
+#if defined(INTERLEAVED_STAGE)
+        // The thread->word map must match store_b's, which writes tile word
+        // t + i*NTHREADS under INTERLEAVED_STAGE. Reading the contiguous
+        // layout and storing interleaved permutes the tile, and the MMAs then
+        // read a different but plausible row set -- the silent-wrong-answer
+        // shape this kernel has been bitten by before. This is the path a
+        // shape whose N is not a multiple of BN takes (Ada: N=151936 against
+        // 4x4i's 256-wide tile), and it was silently wrong until the two maps
+        // were made to agree.
+        const int e = int(IWORD(i)) * 2;
+#else
+        const int e = int(gl_LocalInvocationIndex) * B_ELEMS + i * 2;
+#endif
         int kk = k_base + e / BN;
         int w = n0 + e % BN;
         uint v = 0u;
