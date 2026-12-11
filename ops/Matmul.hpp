@@ -4196,7 +4196,11 @@ class MatMulBuffer : public BufferFactory {
         if (coop_geo_pipeline(g) == nullptr) {
             return nullptr;
         }
-        const std::string key = std::string(g.key) + "_selfpack";
+        const std::string key = std::string(coop_geo_key(g)) + "_selfpack";
+        if (std::getenv("VKOP_COOP_SWIZ_DIAG") != nullptr) {
+            std::fprintf(stderr, "[coopmat] selfpack module = %s\n",
+                         key.c_str());
+        }
         std::pair<const uint32_t *, uint32_t> spv;
         try {
             spv = resolve_spv(key);
@@ -4232,6 +4236,34 @@ class MatMulBuffer : public BufferFactory {
         return g.pipe_sp;
     }
 
+    // The key this geometry's module is looked up under. Normally g.key; with
+    // VKOP_COOP_SWIZ=<band> it names the L2-scheduled twin instead
+    // (buffer_matmul_coop16_<geo>_s<band>, built from the same source with
+    // -DSWIZ; see shaders/common/swizzle.comp). The twins differ from their
+    // base module ONLY in the tile->workgroup map, so this is an A/B of the
+    // scheduler alone.
+    //
+    // Deliberately an env var and not a profile field yet: the schedule has
+    // not been measured on enough classes to be policy. VKOP_COOP_SWIZ=0 is
+    // the shipped identity schedule.
+    const char *coop_geo_key(CoopGeo &g) {
+        static const int band = [] {
+            const char *v = std::getenv("VKOP_COOP_SWIZ");
+            return v ? std::atoi(v) : 0;
+        }();
+        if (band != 16) {
+            return g.key;
+        }
+        // Only the geometries that have a _s16 twin built (CMakeLists).
+        if (std::strcmp(g.key, "buffer_matmul_coop16_4x4i") == 0) {
+            return "buffer_matmul_coop16_4x4i_s16";
+        }
+        if (std::strcmp(g.key, "buffer_matmul_coop16_8x2") == 0) {
+            return "buffer_matmul_coop16_8x2_s16";
+        }
+        return g.key;
+    }
+
     VulkanPipeline *coop_geo_pipeline(CoopGeo &g) {
         if (g.pipe != nullptr) {
             return g.pipe;
@@ -4242,7 +4274,7 @@ class MatMulBuffer : public BufferFactory {
         }
         std::pair<const uint32_t *, uint32_t> spv;
         try {
-            spv = resolve_spv(g.key);
+            spv = resolve_spv(coop_geo_key(g));
         } catch (const std::exception &e) {
             g.no_bytes = true;
             std::fprintf(stderr,

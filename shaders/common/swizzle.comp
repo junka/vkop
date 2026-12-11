@@ -1,0 +1,78 @@
+#ifndef SWIZZLE_COMP
+#define SWIZZLE_COMP
+
+// L2-aware workgroup scheduling for the buffer MatMul kernels.
+//
+// A row-major launch is x-fastest, so one wavefront of CTAs spans many N tiles
+// over few M rows. The B column block a wavefront touches is then read by
+// every M tile, and evicted long before the next M row reaches it -- B is
+// re-read once per M tile, a factor of the grid's M extent. Remapping the
+// concurrent band onto a compact gridM x SWIZ band makes that B block survive
+// across the M rows instead.
+//
+// The mapping is vk_cooperative_matrix_perf's swizzleWorkgroup(), the same one
+// the CUDA cp.async GEMM uses (core/CudaBridge's l2swiz) -- kept here as one
+// copy so the Vulkan and CUDA routes cannot drift into different schedules.
+//
+// SWIZ is a compile-time band width in N tiles:
+//   SWIZ == 0  the identity (row-major). Every shipped module today.
+//   SWIZ  > 0  bands of SWIZ N-tiles.
+// 2 is the only width measured to LOSE on square grids (it is what made the
+// CUDA swizzle look unprofitable before it moved to 16); 4 and up tie there.
+// The CUDA route runs 16.
+//
+// Usage, in a main():
+//   uvec2 t = SWIZZLE_TILE(uvec2(gl_WorkGroupID.xy));
+//   int tx = int(t.x), ty = int(t.y);   // output tile indices
+// The caller must NOT have derived anything from the ids yet.
+//
+// Returns uvec2 rather than taking `inout int` parameters: glslc rejects
+// inout ints at --target-spv=spv1.3 (GL_NV_explicit_typecast), which is the
+// target every buffer shader here is built with.
+//
+// Bijection: for any (gridN, gridM, SWIZ) with SWIZ < gridN the map is a
+// permutation of the tile grid (exhaustively checked over 21528
+// (gridM, gridN, band) combinations up to 39x69x8, every tile visited once).
+// A gridN <= SWIZ means the whole grid already fits one band, so it takes the
+// identity path.
+#ifndef SWIZ
+#define SWIZ 0
+#endif
+
+//
+// SWIZZLE_TILE_X / SWIZZLE_TILE_Y are the pieces a caller uses to turn
+// gl_WorkGroupID into a tile index. They are MACROS on purpose: a function --
+// even one that returns its argument -- is emitted by glslc and adds an
+// OpFunctionCall at every site, and an intermediate `uvec2 tile` variable
+// perturbs register allocation. Either would change the SPIR-V of every
+// shipped module, whose schedule is not changing. As macros, SWIZ == 0 leaves
+// the expression as exactly `gl_WorkGroupID.x` / `.y`.
+//
+// Usage, in a main(), before anything reads the ids:
+//   int tx = SWIZZLE_TILE_X; int ty = SWIZZLE_TILE_Y;
+#if SWIZ > 0
+// Rewrite the id pair so that consecutively launched workgroups fill a
+// gridM x SWIZ band instead of a row of gridN tiles.
+uvec2 swizzle_band(uvec2 id) {
+    const uint gridN = gl_NumWorkGroups.x;
+    if (gridN <= uint(SWIZ)) {
+        return id; // whole grid is one band: identity
+    }
+    const uint gridM = gl_NumWorkGroups.y;
+    const uint lin = id.y * gridN + id.x;
+    const uint bandSz = uint(SWIZ) * gridM;
+    const uint band = lin / bandSz;
+    const uint bandN0 = band * uint(SWIZ);
+    const uint bandW = min(uint(SWIZ), gridN - bandN0);
+    const uint idx = lin - band * bandSz;
+    const uint tileM = idx / bandW;
+    return uvec2(bandN0 + idx - tileM * bandW, tileM);
+}
+#define SWIZZLE_TILE_X int(swizzle_band(uvec2(gl_WorkGroupID.xy)).x)
+#define SWIZZLE_TILE_Y int(swizzle_band(uvec2(gl_WorkGroupID.xy)).y)
+#else
+#define SWIZZLE_TILE_X int(gl_WorkGroupID.x)
+#define SWIZZLE_TILE_Y int(gl_WorkGroupID.y)
+#endif
+
+#endif // SWIZZLE_COMP

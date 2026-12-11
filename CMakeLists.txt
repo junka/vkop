@@ -1619,6 +1619,21 @@ vkop_shader_variant(buffer_matmul_coop16_4x4c buffer/matmul_coop16
 # costs the same whatever K is, so a K sweeps it out of the comparison.
 vkop_shader_variant(buffer_matmul_coop16_4x4i_selfpack buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE -DSELF_PACK)
+# L2-scheduled twin of the two geometries that matter, for the swizzle A/B
+# (common/swizzle.comp). SWIZ is the band width in N tiles; the host selects
+# these only when asked (see pick_coop_geo), so the shipped modules above stay
+# the identity schedule. Built because a swizzle is a scheduler change, not a
+# tile change: it must be measured against the SAME geometry, which is why
+# these are paired with 4x4i, not with a different ACC.
+vkop_shader_variant(buffer_matmul_coop16_4x4i_s16 buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE -DSWIZ=16)
+vkop_shader_variant(buffer_matmul_coop16_4x4i_s16_selfpack buffer/matmul_coop16
+                    -DACC_M=4 -DACC_N=4 -DINTERLEAVED_STAGE -DSWIZ=16
+                    -DSELF_PACK)
+vkop_shader_variant(buffer_matmul_coop16_8x2_s16 buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2 -DSWIZ=16)
+vkop_shader_variant(buffer_matmul_coop16_8x2_s16_selfpack buffer/matmul_coop16
+                    -DACC_M=8 -DACC_N=2 -DSWIZ=16 -DSELF_PACK)
 vkop_shader_variant(buffer_matmul_coop16_4x4c_selfpack buffer/matmul_coop16
                     -DACC_M=4 -DACC_N=4 -DSELF_PACK)
 # SELF_PACK builds of both: the epilogue packs half2 straight into the output
@@ -1868,6 +1883,12 @@ vkop_shader_variant(buffer_moe_down_fp16_sg buffer/moe_down -DFP16 -DSUBGROUP)
 # function's reduce swapped, so the host may prefer it for every MatMul.
 vkop_shader_variant(buffer_matmul_sg buffer/matmul -DSUBGROUP)
 vkop_shader_variant(buffer_matmul_fp16_sg buffer/matmul -DFP16 -DSUBGROUP)
+# The plain shared-memory tile with the L2 band schedule, for the swizzle A/B on
+# the NON-coopmat path (common/swizzle.comp). Same -DFP16 as buffer_matmul_fp16,
+# so the only difference from that module is the tile->workgroup map. Selected
+# only when asked; the shader clamps the store to the real M/N either way, so a
+# remapped dispatch computes the same output.
+vkop_shader_variant(buffer_matmul_fp16_s16 buffer/matmul -DFP16 -DSWIZ=16)
 # BDA builds of every subgroup variant. The runtime picks <key>_sg whenever
 # the device advertises subgroup arithmetic and the archive has it, so the BDA
 # path must offer the same reduction -- otherwise VKOP_BDA silently downgrades

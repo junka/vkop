@@ -111,6 +111,12 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+// L2 row/column reuse schedule. SWIZ == 0 (every shipped module) is the
+// identity, so the default build is unchanged; a -DSWIZ build is an A/B for
+// the scheduler alone. See common/swizzle.comp for the mapping and why it
+// exists.
+#include "../common/swizzle.comp"
+
 #ifdef BDA
 #include "../common/matmul_coop_bda_table.comp"
 #else
@@ -912,8 +918,10 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 
 void main() {
     int  b    = int(gl_WorkGroupID.z);     // batch index
-    int  m0   = int(gl_WorkGroupID.y) * BM;
-    int  n0   = int(gl_WorkGroupID.x) * BN;
+    // Tile origin. Under -DSWIZ the id pair is remapped first: the default
+    // build's swizzle_tile is the identity, and nothing above has read them.
+    int  m0   = SWIZZLE_TILE_Y * BM;
+    int  n0   = SWIZZLE_TILE_X * BN;
     uint sg   = gl_SubgroupID;             // 0..SG_M*SG_N-1
     uint lane = gl_SubgroupInvocationID;   // 0..31
     int  sgx  = int(sg % SG_N);            // subgroup col (N)
