@@ -631,23 +631,23 @@ vkop_gemm_e5m2_swz(const __half *__restrict__ A,
 }
 
 // ===========================================================================
-// NVFP4 weight GEMM: [A_fp16, B_nibble, block_scale, global_scale].
+// Packed-nibble weight GEMM: NVFP4 and the plain 4-bit family (int4 / uint4 /
+// nf4) share one body. The payload, staging and the swizzled fp16 tile are
+// identical -- two nibbles per byte along N (element 2i low, 2i+1 high), the
+// weight [K][N/2] bytes -- and only the DECODE (what a nibble means) and the
+// SCALE (how fine the table is) differ:
 //
-// NVFP4 is the byte family's shape with two differences that both land on B:
-//   * the code is an E2M1 nibble (16-entry table, no Inf/NaN), packed two per
-//     byte along N -- element 2i in the low nibble, element 2i+1 in the high,
-//     ONNX's FLOAT4E2M1 order, exactly what matmul.comp's unpack_w4 reads;
-//   * the scale is TWO levels. A per-tensor fp32 global factor, and one e4m3
-//     BYTE per (16-value K block, column) in a [K/16][N] row-major table. Both
-//     are folded into the dequant to fp16 (never the epilogue -- unlike the
-//     per-column byte scale, an NVFP4 block scale VARIES with K, so it has to
-//     multiply the decoded weight before the mma).
+//   NVFP4 : E2M1 code; one fp8-e4m3 byte per (16-value K block, column) in a
+//           [K/16][N] table, times one fp32 global factor. Varies with K, so it
+//           must fold into the dequant, never the epilogue.
+//   int4  : signed nibble [-8,7]; one fp32 per (K group, column), [K/g][N].
+//   uint4 : unsigned nibble [0,15]; same fp32 group table.
+//   nf4   : an INDEX into the 16-value NF4 codebook; same fp32 group table.
 //
-// So B is staged as packed nibbles (half the bytes of the byte family's raw
-// stage) and dequantized into the SAME swizzled fp16 tile gemm16_body builds;
-// the block scale is looked up per (k, column) inside that dequant. The 16-K
-// block boundary never straddles a BK=32 stage (32 % 16 == 0), so a thread
-// dequantizing one 8-column chunk of one row needs exactly two scale bytes.
+// For int4/uint4/nf4 the fp32 group table is constant across one BK=32 stage
+// (a stage never straddles a group when group % BK == 0, host-checked), so its
+// scale is a per-column constant over the stage. It rides the same dequant path
+// as NVFP4 so every nibble format is one code path.
 //
 // smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB. NVSTAGES mirrors
 // BSTAGES: 3 stages = 54 KiB (b3 99 KiB opt-in), 2 = 36 KiB (48 KiB-class).
@@ -683,34 +683,96 @@ __device__ __forceinline__ float e4m3_byte(unsigned char b) {
     return (float)e;
 }
 
+// The NF4 16-value codebook (quantiles of a normal distribution). A FILE-SCOPE
+// `__device__ const` table lowers to a `.global` constant read (0 local-memory
+// ops), unlike a function-local `const float cb[16]` indexed by a runtime code,
+// which nvcc spills to local memory -- the same trap the E2M1 note above hit.
+__device__ const float k_nf4_cb[16] = {
+    -1.0f,      -0.6961928009986877f, -0.5250730514526367f,
+    -0.39491748809814453f, -0.28444138169288635f, -0.18477343022823334f,
+    -0.09105003625154495f, 0.0f,     0.07958029955625534f,
+    0.16093020141124725f,  0.24611230194568634f, 0.33791524171829224f,
+    0.44070982933044434f,  0.5626170039176941f,  0.7229568362236023f,
+    1.0f};
+__device__ __forceinline__ float nf4_code(unsigned c) {
+    return k_nf4_cb[c & 15u];
+}
+
+// ---- format policy: decode one nibble, and read a chunk's 8 column scales ---
+// `scale8` fills s[0..7] for an 8-column chunk. Both scale layouts are constant
+// over one BK=32 stage (NVFP4's 16-K block and the group table's K group both
+// divide BK), so this is a single row lookup. kScaleElem is the table's element
+// size (1 for NVFP4's e4m3 bytes, 4 for the fp32 group tables) so the caller
+// can form the row address uniformly; `sc` is a byte pointer and the group
+// policies reinterpret it as fp32.
+struct FmtNvfp4 {
+    static constexpr int kScaleElem = 1;
+    static __device__ __forceinline__ float dec(unsigned n) { return e2m1_val(n); }
+    static __device__ __forceinline__ void scale8(const unsigned char *sc,
+                                                  float g, float (&s)[8]) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) s[j] = e4m3_byte(sc[j]) * g;
+    }
+};
+struct FmtInt4 {
+    static constexpr int kScaleElem = 4;
+    static __device__ __forceinline__ float dec(unsigned n) {
+        return float((int)(n & 15u) - (int)((n & 8u) ? 16 : 0));  // sign-extend
+    }
+    static __device__ __forceinline__ void scale8(const unsigned char *sc,
+                                                  float /*g*/, float (&s)[8]) {
+        const float *f = reinterpret_cast<const float *>(sc);
+#pragma unroll
+        for (int j = 0; j < 8; j++) s[j] = f[j];
+    }
+};
+struct FmtUint4 {
+    static constexpr int kScaleElem = 4;
+    static __device__ __forceinline__ float dec(unsigned n) { return float(n & 15u); }
+    static __device__ __forceinline__ void scale8(const unsigned char *sc,
+                                                  float /*g*/, float (&s)[8]) {
+        const float *f = reinterpret_cast<const float *>(sc);
+#pragma unroll
+        for (int j = 0; j < 8; j++) s[j] = f[j];
+    }
+};
+struct FmtNf4 {
+    static constexpr int kScaleElem = 4;
+    static __device__ __forceinline__ float dec(unsigned n) { return nf4_code(n); }
+    static __device__ __forceinline__ void scale8(const unsigned char *sc,
+                                                  float /*g*/, float (&s)[8]) {
+        const float *f = reinterpret_cast<const float *>(sc);
+#pragma unroll
+        for (int j = 0; j < 8; j++) s[j] = f[j];
+    }
+};
+
 // Four nibble-packed bytes (an 8-column chunk of one K row) -> 8 halves in a
-// uint4, with the per-column block scale applied. Byte i holds column 2i in
-// its low nibble and column 2i+1 in its high (ONNX FLOAT4E2M1 order), so byte i
-// becomes output word i directly. `sc` points at the 8 e4m3 block-scale bytes
-// for this row's K block, columns col..col+7; `gscale` is the per-tensor fp32.
-__device__ __forceinline__ uint4 deq4_8(const unsigned char *p,
-                                        const unsigned char *sc, float gscale) {
-    uint4 out;
+// uint4, each code decoded by FMT and scaled by its column factor s[j]. Byte i
+// holds column 2i in its low nibble and column 2i+1 in its high.
+template <class FMT>
+__device__ __forceinline__ uint4 deq_nib8(const unsigned char *p,
+                                          const float (&s)[8]) {
     unsigned w[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        const unsigned lo = p[i] & 15u, hi = (p[i] >> 4) & 15u;
-        const __half v0 = __float2half_rn(e2m1_val(lo) * e4m3_byte(sc[2 * i]) * gscale);
+        const __half v0 = __float2half_rn(FMT::dec(p[i] & 15u) * s[2 * i]);
         const __half v1 =
-            __float2half_rn(e2m1_val(hi) * e4m3_byte(sc[2 * i + 1]) * gscale);
+            __float2half_rn(FMT::dec((p[i] >> 4) & 15u) * s[2 * i + 1]);
         w[i] = (unsigned)__half_as_ushort(v0) | ((unsigned)__half_as_ushort(v1) << 16);
     }
-    out.x = w[0]; out.y = w[1]; out.z = w[2]; out.w = w[3];
-    return out;
+    return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
 // Same 128x128 CTA / 64x64 warp tile as gemm16_body, but B is a packed-nibble
-// NVFP4 weight [K][N/2] with the two-level scale.
-__device__ __forceinline__ void gemm_nvfp4_body(
+// weight [K][N/2]. FMT picks the decode and the scale layout; Gs is the
+// per-tensor factor (NVFP4 only; ignored by the group-scale formats).
+template <class FMT>
+__device__ __forceinline__ void gemm_nib_body(
     const __half *__restrict__ A, const unsigned char *__restrict__ Bn,
     float *__restrict__ Ws, __half *__restrict__ C,
     const unsigned char *__restrict__ Sc, const float *__restrict__ Gs, int M,
-    int N, int K, int KTP, int KS, int l2swiz) {
+    int N, int K, int KTP, int KS, int l2swiz, int group) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
     __half *sA = reinterpret_cast<__half *>(base);
@@ -757,7 +819,9 @@ __device__ __forceinline__ void gemm_nvfp4_body(
         }
     }
     const int kt0 = blockIdx.z * KTP;
-    const float gscale = Gs[0];
+    // NVFP4's per-tensor factor; the group-scale formats pass Gs == nullptr, so
+    // never dereference it for them (FmtNvfp4 is the only policy that reads g).
+    const float gscale = Gs ? Gs[0] : 1.0f;
 
     float acc[MT][NT][4];
 #pragma unroll
@@ -810,9 +874,10 @@ __device__ __forceinline__ void gemm_nvfp4_body(
 
     // Dequant one stage's packed nibbles into the swizzled fp16 tile. Each
     // thread converts BK*(BN/8)/(WARPS*32) 8-half chunks; chunk c of row r
-    // lands at swizzled column c' = swz_chunk(c, r). The block-scale table is
-    // [K/16][N] row-major BYTES (what matmul.comp reads as four-per-uint), so
-    // the 8 bytes for a chunk are at kb*N + column.
+    // lands at swizzled column c' = swz_chunk(c, r). The scale table is
+    // [K/group][N] row-major (group == 16 for NVFP4's e4m3 blocks, the K group
+    // otherwise), so a chunk's 8 factors are at row (kblock0+r)/group, column.
+    // group % BK == 0 is a host-side contract, so one stage is one row.
     const int D_ITERS = (BK * (BN / 8)) / (WARPS * 32);
     auto dequant = [&](int n, int buf) {
         const unsigned char *raw = sBraw + (size_t)buf * SNB_STAGE;
@@ -825,11 +890,14 @@ __device__ __forceinline__ void gemm_nvfp4_body(
             const int r = ci / (BN / 8);
             const int c = ci % (BN / 8);             // 8-column chunk
             const unsigned char *src = raw + r * (BN / 2) + c * 4;
-            const int kb = (kblock0 + r) >> 4;       // K/16 block index
+            const int grp = (kblock0 + r) / group;   // scale-table row
             const int col = bn + c * 8;              // first column of chunk
+            const size_t sc_off =
+                (size_t)grp * N * FMT::kScaleElem + (size_t)col * FMT::kScaleElem;
+            float s[8];
+            FMT::scale8(scb + sc_off, gscale, s);
             const int c2 = swz_chunk(c, r);
-            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) =
-                deq4_8(src, scb + (size_t)kb * N + col, gscale);
+            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) = deq_nib8<FMT>(src, s);
         }
     };
 
@@ -925,15 +993,46 @@ __device__ __forceinline__ void gemm_nvfp4_body(
         }
 }
 
-// NVFP4 keeps its two scale pointers in the byte slots: Sc is the e4m3 block
-// table (read as a byte pointer) and the per-tensor fp32 factor rides in as an
-// extra trailing arg. 11 params.
+// Packed-nibble entries. NVFP4 and the group formats share the arg list: Sc is
+// the scale table (e4m3 bytes for NVFP4, fp32 for the group formats), Gs the
+// per-tensor factor (NVFP4 only), and `group` the scale row length in K (16 for
+// NVFP4, the K group for int4/uint4/nf4). 12 params.
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_nvfp4_swz(const __half *__restrict__ A,
                     const unsigned char *__restrict__ Bn,
                     float *__restrict__ Ws, __half *__restrict__ C,
                     const unsigned char *__restrict__ Sc,
                     const float *__restrict__ Gs, int M, int N, int K, int KTP,
-                    int KS, int l2swiz) {
-    gemm_nvfp4_body(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz);
+                    int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtNvfp4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_int4_swz(const __half *__restrict__ A,
+                   const unsigned char *__restrict__ Bn,
+                   float *__restrict__ Ws, __half *__restrict__ C,
+                   const unsigned char *__restrict__ Sc,
+                   const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                   int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtInt4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_uint4_swz(const __half *__restrict__ A,
+                    const unsigned char *__restrict__ Bn,
+                    float *__restrict__ Ws, __half *__restrict__ C,
+                    const unsigned char *__restrict__ Sc,
+                    const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                    int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtUint4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_nf4_swz(const __half *__restrict__ A,
+                  const unsigned char *__restrict__ Bn,
+                  float *__restrict__ Ws, __half *__restrict__ C,
+                  const unsigned char *__restrict__ Sc,
+                  const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                  int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtNf4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
 }

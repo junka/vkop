@@ -10,15 +10,21 @@
 #if defined(VKOP_CUDA_BRIDGE)
 
 #include "vulkan/VulkanDevice.hpp"
+#include "vulkan/VulkanBuffer.hpp"
+#include "vulkan/VulkanCommandBuffer.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 #if defined(__unix__) || defined(__APPLE__)
 #define VKOP_HAVE_DLOPEN 1
@@ -210,7 +216,7 @@ struct Module {
     // entries (f16/bf16 -- the byte and NVFP4 dtypes reuse the f16 reduce: it
     // only sums already-scaled fp32 partials). One array per driver API; a slot
     // is null if that function failed to create.
-    enum { kNFn = 6 };
+    enum { kNFn = 9 };
     VkCudaFunctionNV gemm_nv[kNFn] = {};
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
@@ -354,6 +360,9 @@ Module *module_for(VulkanDevice *dev) {
             !make_fn("vkop_gemm_e4m3_swz", &m.gemm_nvx[3]) ||
             !make_fn("vkop_gemm_e5m2_swz", &m.gemm_nvx[4]) ||
             !make_fn("vkop_gemm_nvfp4_swz", &m.gemm_nvx[5]) ||
+            !make_fn("vkop_gemm_int4_swz", &m.gemm_nvx[6]) ||
+            !make_fn("vkop_gemm_uint4_swz", &m.gemm_nvx[7]) ||
+            !make_fn("vkop_gemm_nf4_swz", &m.gemm_nvx[8]) ||
             !make_fn("vkop_gemm_f16_red", &m.red_nvx[0]) ||
             !make_fn("vkop_gemm_bf16_red", &m.red_nvx[1])) {
             for (auto &h : m.gemm_nvx)
@@ -435,6 +444,9 @@ Module *module_for(VulkanDevice *dev) {
         !make_fn("vkop_gemm_e4m3_swz", &m.gemm_nv[3]) ||
         !make_fn("vkop_gemm_e5m2_swz", &m.gemm_nv[4]) ||
         !make_fn("vkop_gemm_nvfp4_swz", &m.gemm_nv[5]) ||
+        !make_fn("vkop_gemm_int4_swz", &m.gemm_nv[6]) ||
+        !make_fn("vkop_gemm_uint4_swz", &m.gemm_nv[7]) ||
+        !make_fn("vkop_gemm_nf4_swz", &m.gemm_nv[8]) ||
         !make_fn("vkop_gemm_f16_red", &m.red_nv[0]) ||
         !make_fn("vkop_gemm_bf16_red", &m.red_nv[1])) {
         for (auto &h : m.gemm_nv)
@@ -450,6 +462,172 @@ Module *module_for(VulkanDevice *dev) {
     // address is a separate space and an encode against it could silently
     // produce a wrong descriptor. The NV path keeps the cp.async kernel only.
     return &m;
+}
+
+// ---- libcuda fallback (last resort) ---------------------------------------
+//
+// Everything below runs the gemm on a real libcuda context, not inside a
+// Vulkan command buffer. It exists because the in-command-buffer path (NVX/NV)
+// is capped at 49152 B dynamic smem and cannot execute tcgen05; a libcuda
+// context has the full 228 KiB opt-in and can run tcgen05 from a cubin. The
+// operands are shared zero-copy: each buffer is allocated exportable (the
+// device gate VKOP_CUDA_FALLBACK), its dmabuf fd is imported with the VMM API
+// cuMemImportFromShareableHandle (the legacy cuImportExternalMemory returns
+// 201 for a Vulkan fd on this driver), mapped, and used in place.
+//
+// The kernel is the SAME cp.async PTX the NVX route loads -- libcuda JITs it
+// fine (only tcgen05 PTX is rejected by the JIT). So the fallback adds no new
+// kernel: its win is the deeper pipeline (STAGES=4, 64 KiB) the smem cap
+// forbade, bit-identical because it is the same code.
+struct CudaShim {
+    bool ok = false;
+    // Context / device.
+    int (*init)(unsigned) = nullptr;
+    int (*device_get)(void **, int) = nullptr;
+    int (*ctx_create)(void **, unsigned, void *) = nullptr;
+    int (*ctx_set_current)(void *) = nullptr;
+    // Module from PTX (embedded) -- JIT'd by libcuda.
+    int (*module_load_data)(void **, const void *) = nullptr;
+    int (*module_get_function)(void **, void *, const char *) = nullptr;
+    int (*func_set_attr)(void *, int, int) = nullptr;
+    int (*launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned,
+                  unsigned, unsigned, void *, void **, void **) = nullptr;
+    int (*ctx_synchronize)(void) = nullptr;
+    // VMM import of a dmabuf fd (the working direction on Thor).
+    int (*import_shareable)(unsigned long long *, void *, int) = nullptr;
+    int (*mem_address_reserve)(unsigned long long *, unsigned long long,
+                               unsigned long long, unsigned long long,
+                               unsigned long long) = nullptr;
+    int (*mem_map)(unsigned long long, unsigned long long, unsigned long long,
+                   unsigned long long, unsigned long long) = nullptr;
+    int (*mem_set_access)(unsigned long long, unsigned long long,
+                          const void *, unsigned long long) = nullptr;
+    int (*mem_unmap)(unsigned long long, unsigned long long) = nullptr;
+    int (*mem_release)(unsigned long long) = nullptr;
+    int (*address_free)(unsigned long long, unsigned long long) = nullptr;
+
+    template <class T> void get(void *lib, T &fn, const char *name) {
+        fn = reinterpret_cast<T>(dlsym(lib, name));
+        if (!fn) ok = false;
+    }
+};
+
+CudaShim &cuda_shim() {
+    static CudaShim *sh = [] {
+        auto *s = new CudaShim();
+        s->ok = true;
+        void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+        if (!lib)
+            lib = dlopen("libcuda.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!lib) {
+            s->ok = false;
+            return s;
+        }
+        s->get(lib, s->init, "cuInit");
+        s->get(lib, s->device_get, "cuDeviceGet");
+        s->get(lib, s->ctx_create, "cuCtxCreate_v2");
+        if (!s->ctx_create)
+            s->get(lib, s->ctx_create, "cuCtxCreate");
+        s->get(lib, s->ctx_set_current, "cuCtxSetCurrent");
+        s->get(lib, s->module_load_data, "cuModuleLoadData");
+        s->get(lib, s->module_get_function, "cuModuleGetFunction");
+        s->get(lib, s->func_set_attr,
+               "cuFuncSetAttribute");
+        s->get(lib, s->launch, "cuLaunchKernel");
+        s->get(lib, s->ctx_synchronize, "cuCtxSynchronize");
+        s->get(lib, s->import_shareable,
+               "cuMemImportFromShareableHandle");
+        s->get(lib, s->mem_address_reserve, "cuMemAddressReserve");
+        s->get(lib, s->mem_map, "cuMemMap");
+        s->get(lib, s->mem_set_access, "cuMemSetAccess");
+        s->get(lib, s->mem_unmap, "cuMemUnmap");
+        s->get(lib, s->mem_release, "cuMemRelease");
+        s->get(lib, s->address_free, "cuMemAddressFree");
+        return s;
+    }();
+    return *sh;
+}
+
+// One imported dmabuf: the CUdeviceptr the kernel sees plus its VMM handle so
+// it can be released. A raw pointer is enough for the kernel; the handle/VA
+// are kept for teardown.
+struct Imported {
+    unsigned long long devptr = 0;
+    unsigned long long handle = 0;
+    unsigned long long va = 0;
+    unsigned long long size = 0;
+};
+
+// Import a Vulkan-exported dmabuf fd into the CUDA context and map it. Round
+// the size up to the 2 MiB VMM granularity (the whole buffer is bigger than the
+// tensor, which is fine -- the kernel indexes by shape, not allocation size).
+bool cuda_import_fd(int fd, unsigned long long bytes, Imported *out,
+                    CudaShim &s) {
+    const unsigned long long GRAN = 2ull << 20;
+    unsigned long long sz = ((bytes + GRAN - 1) / GRAN) * GRAN;
+    unsigned long long handle = 0;
+    // CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
+    if (s.import_shareable(&handle, (void *)(long)fd, 1) != 0)
+        return false;
+    unsigned long long va = 0;
+    if (s.mem_address_reserve(&va, sz, GRAN, 0, 0) != 0) {
+        s.mem_release(handle);
+        return false;
+    }
+    if (s.mem_map(va, sz, 0, handle, 0) != 0) {
+        s.address_free(va, sz);
+        s.mem_release(handle);
+        return false;
+    }
+    // CUmemAccessDesc { CUmemLocation{ DEVICE=1, id=0 }, flags=READWRITE=3 }
+    struct {
+        int type;
+        int id;
+        int flags;
+    } access_desc = {1, 0, 3};
+    if (s.mem_set_access(va, sz, &access_desc, 1) != 0) {
+        s.mem_unmap(va, sz);
+        s.address_free(va, sz);
+        s.mem_release(handle);
+        return false;
+    }
+    out->devptr = va;
+    out->handle = handle;
+    out->va = va;
+    out->size = sz;
+    return true;
+}
+
+void cuda_release(Imported &im, CudaShim &s) {
+    if (im.va) {
+        s.mem_unmap(im.va, im.size);
+        s.address_free(im.va, im.size);
+    }
+    if (im.handle)
+        s.mem_release(im.handle);
+    im = Imported{};
+}
+
+// Per-device fallback state: one libcuda context, the module JIT'd from the
+// embedded cp.async PTX, and the two dense 16-bit entry points. Built once,
+// on the first fallback GEMM; teardown never frees the context (it may outlive
+// the VkDevice, the same lifetime hazard the module cache has). Per-call
+// imports are NOT cached: a tensor's buffer can be recycled by the shape pool
+// between rounds, so an fd-keyed import would go stale.
+struct Fallback {
+    bool ready = false;
+    void *ctx = nullptr;
+    void *module = nullptr;
+    void *fn_f16 = nullptr;
+    void *fn_bf16 = nullptr;
+};
+std::unordered_map<VkDevice, std::unique_ptr<Fallback>> &fallback_cache() {
+    static auto *m = new std::unordered_map<VkDevice, std::unique_ptr<Fallback>>();
+    return *m;
+}
+std::mutex &fallback_mu() {
+    static auto *m = new std::mutex();
+    return *m;
 }
 
 } // namespace
@@ -522,18 +700,24 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
 
     // Three operand shapes: the 16-bit dtypes have no scale (9 args); the byte
     // dtypes take a per-column fp32 scale (10); NVFP4 takes the e4m3 block
-    // table plus the fp32 global factor (11) and stages B as packed nibbles,
-    // hence its own smem size.
+    // table plus the fp32 global factor; the packed-nibble formats (NVFP4,
+    // int4, uint4, nf4) share one 13-arg list -- scale table, per-tensor factor
+    // (0 for the group formats), and the scale row's K group -- and stage B as
+    // packed nibbles, hence their own smem size.
     const bool byte = g.dtype == GemmDType::kS8 ||
                       g.dtype == GemmDType::kE4M3 ||
                       g.dtype == GemmDType::kE5M2;
-    const bool nvfp4 = g.dtype == GemmDType::kNvfp4;
+    const bool nib = g.dtype == GemmDType::kNvfp4 ||
+                     g.dtype == GemmDType::kInt4 ||
+                     g.dtype == GemmDType::kUint4 ||
+                     g.dtype == GemmDType::kNf4;
+    int32_t pGrp = g.group;
     const void *params16[] = {&pa, &pb, &pws,  &pc,  &pM,
                               &pN, &pK, &pKTP, &pKS, &pL2};
     const void *params_byte[] = {&pa, &pb, &pws,  &pc,  &psc, &pM,
                                  &pN, &pK, &pKTP, &pKS, &pL2};
-    const void *params_nvfp4[] = {&pa, &pb, &pws, &pc,   &psc, &pgs,
-                                  &pM, &pN, &pK,  &pKTP, &pKS, &pL2};
+    const void *params_nib[] = {&pa, &pb, &pws, &pc,   &psc, &pgs,
+                                &pM, &pN, &pK,  &pKTP, &pKS, &pL2, &pGrp};
 
     // Main kernel: grid (N/128, M/128, ks).
     Launch li;
@@ -541,9 +725,9 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.gy = (uint32_t)(g.M / kTileM);
     li.gz = (uint32_t)g.ks;
     li.bx = kThreads;
-    li.smem = nvfp4 ? kSmemBytesNvfp4 : byte ? kSmemBytesByte : kSmemBytes;
-    li.param_count = nvfp4 ? 12 : byte ? 11 : 10;
-    li.params = nvfp4 ? params_nvfp4 : byte ? params_byte : params16;
+    li.smem = nib ? kSmemBytesNvfp4 : byte ? kSmemBytesByte : kSmemBytes;
+    li.param_count = nib ? 13 : byte ? 11 : 10;
+    li.params = nib ? params_nib : byte ? params_byte : params16;
     m->launch(cmd, m->gemm_handle(g.dtype), li);
 
     if (g.ks > 1) {
@@ -578,6 +762,215 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         ri.params = rparams;
         m->launch(cmd, m->red_handle(g.dtype), ri);
     }
+}
+
+// ---- libcuda fallback: public entry ---------------------------------------
+//
+// Ordering contract, conservative on purpose: when the op is recording in
+// graph mode the work rides foreign_queue_hook (which closes and submits the
+// open Vulkan segment, then hands us the timeline value it signalled). We
+// host-wait for that value, run the CUDA GEMM to completion, and the hook
+// resumes the recording in a fresh segment that already sees the result. That
+// serializes the fallback against the neighbouring Vulkan work -- the price of
+// being the last resort, not the hot path. Outside graph mode (no hook) the
+// caller's buffers are already idle, so we just run.
+bool fallback_available(VulkanDevice *dev) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!dev || std::getenv("VKOP_CUDA_FALLBACK") == nullptr)
+        return false;
+    if (!dev->is_support_external_fd() || !dev->allocate_exportable()) {
+        if (diag)
+            fprintf(stderr,
+                    "[cuda] fallback decline: ext_fd=%d exportable=%d\n",
+                    dev->is_support_external_fd(), dev->allocate_exportable());
+        return false;
+    }
+    CudaShim &s = cuda_shim();
+    if (!s.ok && diag)
+        fprintf(stderr, "[cuda] fallback decline: libcuda missing\n");
+    return s.ok;
+}
+
+namespace {
+// Build the per-device context + module once. Returns nullptr on any failure
+// (no CUDA device, PTX JIT error); the caller keeps the NVX route.
+Fallback *fallback_for(VulkanDevice *dev) {
+    VkDevice vk = dev->getLogicalDevice();
+    std::lock_guard<std::mutex> lk(fallback_mu());
+    auto &slot = fallback_cache()[vk];
+    if (slot)
+        return slot->ready ? slot.get() : nullptr;
+    slot = std::make_unique<Fallback>();
+    CudaShim &s = cuda_shim();
+    Fallback &f = *slot;
+    if (s.init(0) != 0)
+        return nullptr;
+    void *cdev = nullptr;
+    // cuDeviceGet wants an int ordinal; the shim's void** is fine for the
+    // first device.
+    int ordinal = 0;
+    if (s.device_get(&cdev, ordinal) != 0)
+        return nullptr;
+    if (s.ctx_create(&f.ctx, 0, cdev) != 0)
+        return nullptr;
+    if (s.ctx_set_current(f.ctx) != 0)
+        return nullptr;
+    // The embedded cp.async PTX -- the SAME artifact the NVX route loads. The
+    // fallback's one difference is where the memory comes from (dmabuf-imported
+    // rather than libcuda-owned) and that it runs off a host-completed stream;
+    // the kernel itself is identical. The PTX text already ends in a NUL
+    // (ptx_to_header appends one).
+    if (s.module_load_data(&f.module, (const void *)ptx_text()) != 0)
+        return nullptr;
+    if (s.module_get_function(&f.fn_f16, f.module, "vkop_gemm_f16_swz") != 0)
+        return nullptr;
+    // bf16 sibling is optional (a build could omit it); leave null on failure.
+    if (s.module_get_function(&f.fn_bf16, f.module, "vkop_gemm_bf16_swz") != 0)
+        f.fn_bf16 = nullptr;
+    f.ready = true;
+    return &f;
+}
+} // namespace
+
+bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
+                       int stages) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!fallback_available(dev))
+        return false;
+    // Dense 16-bit only, single split (the deeper-stage win is a plain GEMM;
+    // split-K would need the reduce too). Shapes match the shipped tile.
+    if (g.ks != 1 ||
+        !(g.dtype == GemmDType::kF16 || g.dtype == GemmDType::kBF16))
+        return false;
+    if (!g.a_buf || !g.b_buf || !g.c_buf) {
+        if (diag)
+            fprintf(stderr, "[cuda] fallback decline: no buffer objects\n");
+        return false;
+    }
+    if (!gemm_f16_eligible(g.M, g.N, g.K, 1))
+        return false;
+    Fallback *f = fallback_for(dev);
+    if (!f) {
+        if (diag)
+            fprintf(stderr, "[cuda] fallback decline: no libcuda context\n");
+        return false;
+    }
+    // The module is the STAGES=3 kernel, so the dynamic smem must be its 48 KiB
+    // tile: 3 stages of (128x32 + 32x128) halves. The `stages` argument is the
+    // caller's intent and is accepted only at 3, the depth this blob carries;
+    // an STAGES=4 launch over/under-subscribes the shared tile and reads the
+    // wrong bytes. (A deeper blob was measured on Thor and does not help -- see
+    // the cuda_launch README's dmabuf-import note -- so only the shipped depth
+    // is offered.)
+    if (stages != 3)
+        return false;
+    void *fn = g.dtype == GemmDType::kBF16 ? f->fn_bf16 : f->fn_f16;
+    if (!fn)
+        return false;
+    const int smem =
+        (kTileM * kTileK + kTileK * kTileN) * stages * 2; // 16-bit stages
+    CudaShim &s = cuda_shim();
+
+    // The whole fallback body: import, launch, sync, release. Run it now if
+    // recording is not graph-chained; otherwise the hook serializes first.
+    auto run = [&]() -> bool {
+        if (s.ctx_set_current(f->ctx) != 0)
+            return false;
+        auto ti0 = std::chrono::steady_clock::now();
+        Imported ia, ib, ic;
+        const int fda = g.a_buf->getMemoryFd();
+        const int fdb = g.b_buf->getMemoryFd();
+        const int fdc = g.c_buf->getMemoryFd();
+        bool ok = fda >= 0 && fdb >= 0 && fdc >= 0 &&
+                  cuda_import_fd(fda, (unsigned long long)(size_t)g.M * g.K * 2,
+                                 &ia, s) &&
+                  cuda_import_fd(fdb, (unsigned long long)(size_t)g.K * g.N * 2,
+                                 &ib, s) &&
+                  cuda_import_fd(fdc, (unsigned long long)(size_t)g.M * g.N * 2,
+                                 &ic, s);
+        int la = fda, lb = fdb, lc = fdc;
+        if (la >= 0) close(la);
+        if (lb >= 0) close(lb);
+        if (lc >= 0) close(lc);
+        if (!ok) {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+            return false;
+        }
+        // A fresh device buffer for the (unused, ks==1) partials slot: the
+        // kernel signature still takes the pointer.
+        unsigned long long ws = ic.devptr;
+        // Attribute: raise the dynamic smem ceiling to what this launch wants.
+        const int kFuncAttrMaxDynSmem = 8; // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        s.func_set_attr(fn, kFuncAttrMaxDynSmem, smem);
+        const int ktp = g.K / kTileK;
+        const int M = g.M, N = g.N, K = g.K, KS = 1, L2 = g.l2swiz;
+        void *params[] = {(void *)&ia.devptr, (void *)&ib.devptr,
+                          (void *)&ws,          (void *)&ic.devptr,
+                          (void *)&M,           (void *)&N,
+                          (void *)&K,           (void *)&ktp,
+                          (void *)&KS,          (void *)&L2};
+        const unsigned gx = (unsigned)(g.N / kTileN);
+        const unsigned gy = (unsigned)(g.M / kTileM);
+        auto tl0 = std::chrono::steady_clock::now();
+        int lr = s.launch(fn, gx, gy, 1, kThreads, 1, 1, smem, 0, params, 0);
+        if (lr != 0) {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+            return false;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double kern = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - tl0)
+                                    .count();
+            const double imp = std::chrono::duration<double, std::milli>(
+                                   tl0 - ti0)
+                                   .count();
+            const double tf = 2.0 * g.M * g.N * g.K / kern / 1e9;
+            fprintf(stderr,
+                    "[cuda] fallback M=%d N=%d K=%d stages=%d smem=%d: "
+                    "import %.3f ms, kernel %.3f ms %.1f TF/s\n",
+                    g.M, g.N, g.K, stages, smem, imp, kern, tf);
+        }
+        cuda_release(ia, s);
+        cuda_release(ib, s);
+        cuda_release(ic, s);
+        return true;
+    };
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        // Graph mode: submit the open segment first (the hook does that), wait
+        // for its signal, then run. The hook resumes recording afterwards.
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                (void)after;
+                (void)after_val;
+                // The hook closed and submitted the open segment, which
+                // SIGNALS `after` at `after_val`. The CUDA kernel must not run
+                // until that segment's writes land, so block the host on it.
+                if (after != VK_NULL_HANDLE && after_val != 0) {
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi,
+                                     UINT64_MAX);
+                }
+                // We do not export a sync fd; the CUDA work completes on the
+                // host before we return, so the next segment needs no wait.
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                done = run();
+            });
+    } else {
+        done = run();
+    }
+    return done;
 }
 
 } // namespace cuda

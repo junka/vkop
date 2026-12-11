@@ -38,7 +38,8 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
     // undefined bytes, which shows up as silently zeroed outputs rather than as
     // an error. Fail loudly instead, with the size that did not fit.
     if (!allocMemory(mem_requirements, requireProperties, ext_fd,
-                     /*allow_buffer_device_address=*/true)) {
+                     /*allow_buffer_device_address=*/true,
+                     /*export_dmabuf=*/m_vdev_->allocate_exportable())) {
         throw std::runtime_error(
             "vkop: vkAllocateMemory failed for a " +
             std::to_string(mem_requirements.size) + "-byte buffer (usage=" +
@@ -55,6 +56,35 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
     }
 #else
     (void)ext_fd;
+#endif
+}
+
+int VulkanBuffer::getMemoryFd() const {
+    if (parent_)
+        return parent_->getMemoryFd();
+    if (host_imported_)
+        throw std::runtime_error(
+            "vkop: getMemoryFd on a host-imported buffer (no dmabuf to export)");
+#ifndef USE_VMA
+    auto getfd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+        vkGetDeviceProcAddr(m_vdev_->getLogicalDevice(), "vkGetMemoryFdKHR"));
+    if (!getfd)
+        throw std::runtime_error(
+            "vkop: vkGetMemoryFdKHR missing (VK_KHR_external_memory_fd not "
+            "enabled) but the CUDA fallback asked for a dmabuf fd");
+    VkMemoryGetFdInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    info.memory = getMemory();
+    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    VkResult r = getfd(m_vdev_->getLogicalDevice(), &info, &fd);
+    if (r != VK_SUCCESS)
+        throw std::runtime_error(
+            "vkop: vkGetMemoryFdKHR failed vkret=" + std::to_string(r));
+    return fd;
+#else
+    throw std::runtime_error(
+        "vkop: getMemoryFd is only implemented for the non-VMA backend");
 #endif
 }
 
@@ -311,6 +341,17 @@ void VulkanBuffer::createBuffer(VkBufferUsageFlags usage,
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         buffer_info.queueFamilyIndexCount = 0;
         buffer_info.pQueueFamilyIndices = nullptr;
+    }
+    // The fallback bridge shares these bytes with a libcuda context: declare
+    // the dmabuf handle at creation and export the allocation below. Only when
+    // VKOP_CUDA_FALLBACK is set (device gate), so no other run pays for it.
+    VkExternalMemoryBufferCreateInfo ext_buf_info{};
+    ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    const bool exportable = m_vdev_->allocate_exportable();
+    if (exportable) {
+        ext_buf_info.pNext = buffer_info.pNext;
+        buffer_info.pNext = &ext_buf_info;
     }
 #ifdef USE_VMA
     auto ret = m_vdev_->getVMA()->createBuffer(

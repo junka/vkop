@@ -81,6 +81,11 @@ class VulkanBuffer : public VulkanResource {
     // this buffer (view offsets included) within it. Metal interop maps the
     // memory to its MTLBuffer (core/MetalBridge).
     void memory_range(VkDeviceMemory *mem, VkDeviceSize *offset) const;
+    // Export this buffer's memory as a dmabuf fd for the libcuda fallback
+    // (core/CudaBridge). Only valid when the device allocated exportable
+    // (is_support_external_fd() and VKOP_CUDA_FALLBACK set); throws otherwise.
+    // The caller owns the fd (close()s it). For a view it exports the root.
+    int getMemoryFd() const;
     VkDeviceSize abs_offset() const {
         return range_offset_ + (parent_ ? parent_->abs_offset() : 0);
     }

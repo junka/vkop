@@ -33,6 +33,7 @@
 
 namespace vkop {
 class VulkanDevice;
+class VulkanBuffer;
 
 namespace cuda {
 
@@ -63,24 +64,32 @@ namespace cuda {
 //     dequantized to fp16 during staging with BOTH scales applied -- unlike
 //     the per-column byte scale, a block scale varies with K, so it cannot
 //     wait for the epilogue.
+//   * int4 / uint4 / nf4 (plain 4-bit): the contract [A_fp16, B_nibble,
+//     scale(n_groups*N)]. Same packed-nibble staging as NVFP4, but one fp32
+//     scale per (K group, column) and a plain decode -- signed [-8,7], unsigned
+//     [0,15], or the 16-value NF4 codebook. group % 32 == 0 keeps one BK=32
+//     stage inside a single group.
 //
 // The operand addresses are VkDeviceAddress values (BDA). vkop's tensors are
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
-enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4 };
+enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kNf4 };
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
     VkDeviceAddress ws = 0;  // [ks, M, N] fp32 partials; unused when ks == 1
-    // Per-output-column dequant scale (fp32[N]) for the byte dtypes, or the
-    // [K/16][N] e4m3 block-scale table for NVFP4. The 16-bit dtypes ignore it
-    // (may be 0).
+    // Per-output-column dequant scale (fp32[N]) for the byte dtypes, the
+    // [K/16][N] e4m3 block-scale table for NVFP4, or the [K/group][N] fp32
+    // table for int4/uint4/nf4. The 16-bit dtypes ignore it (may be 0).
     VkDeviceAddress scale = 0;
     // The per-tensor fp32 factor NVFP4's block scales ride on (one float).
     // Read only by kNvfp4; other dtypes ignore it (may be 0).
     VkDeviceAddress gscale = 0;
     int M = 0, N = 0, K = 0;
     int ks = 1;
+    // K group of the scale table: 16 for NVFP4's e4m3 blocks, the weight's
+    // group (e.g. 64) for int4/uint4/nf4. Unused by the 16-bit and byte dtypes.
+    int group = 0;
     // L2 band width in N tiles for the workgroup schedule, 0 = plain
     // row-major. Set it only when the WEIGHT (B, K*N*2 bytes) does not fit the
     // device's L2 -- that is the only regime where it measured ahead (b3 /
@@ -91,6 +100,11 @@ struct GemmF16 {
     // pick because it also behaves at small gridN.
     int l2swiz = 0;
     GemmDType dtype = GemmDType::kF16;
+    // The VulkanBuffer each address came from, for the libcuda fallback: it
+    // needs the buffer to export a dmabuf fd (the raw address is enough for
+    // the NVX/NV route). Null on that route; set by the caller when it may
+    // take the fallback. A view forwards to its root allocation.
+    VulkanBuffer *a_buf = nullptr, *b_buf = nullptr, *c_buf = nullptr;
 };
 
 #if defined(VKOP_CUDA_BRIDGE)
@@ -118,10 +132,41 @@ bool gemm_f16_eligible(int M, int N, int K, int ks);
 // missing; the shared tile is SWIZZLE_NONE. Bit-exact on Thor, ~2x slower than
 // cp.async at this identity single-stage layout (see the cuda_launch README).
 void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd);
+
+// The libcuda fallback (last resort). When VKOP_CUDA_FALLBACK is set, the
+// GEMM can run on a real libcuda context instead of the NVX/NV in-command-
+// buffer launch: the operands' dmabuf fds are imported into CUDA (zero-copy),
+// the SAME cp.async PTX is JIT'd by libcuda, and the kernel launches on a
+// dedicated CUDA stream. That stream has the full sharedMemPerBlockOptin
+// (228 KiB on Thor, against NVX's 49152 cap) and can run tcgen05 from a cubin
+// -- the two things the in-command-buffer path cannot. The work is ordered
+// against the surrounding Vulkan dispatches through VulkanCommandBuffer's
+// foreign-queue hook (a timeline-semaphore handoff, the Metal bridge's
+// mechanism), so the caller records it like any other route.
+//
+// Measured on Thor, warm (min of 20 launches), the imported operands cost
+// nothing: 4096^3 runs 8.8 ms on dmabuf-imported memory against 9.3 ms on
+// cudaMalloc (2048^3 and 1024^3 identical), bit-exact -- the same kernel at the
+// same speed as the NVX route. It is NOT a speed win over NVX for cp.async, and
+// STAGES=3 vs STAGES=4 measure the same, so the deeper pipeline is not the
+// point here. The gate is that it serializes: the CUDA launch host-completes
+// inside the round (see the foreign-queue hook below), so it costs a host wait
+// and a segment split the in-buffer NVX route does not. What it uniquely buys
+// is a real CUDA stream -- full sharedMemPerBlockOptin (228 KiB) and tcgen05
+// from a cubin -- which the in-command-buffer path cannot reach. Returns false
+// (caller keeps the NVX route) when the fallback is not requested, not
+// available, or the shape/dtype is unsupported. `stages` must be 3, the depth
+// the embedded PTX carries.
+bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd,
+                       int stages);
+bool fallback_available(VulkanDevice *dev);
 #else
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_f16_eligible(int, int, int, int) { return false; }
 inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
+inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
+                              int) { return false; }
+inline bool fallback_available(VulkanDevice *) { return false; }
 #endif
 
 } // namespace cuda

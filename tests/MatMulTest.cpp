@@ -2625,7 +2625,11 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE4M3), 3);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE5M2), 4);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kNvfp4), 5);
-    // A default-constructed GemmF16 carries no NVFP4 scale pointers either.
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kInt4), 6);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kUint4), 7);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kNf4), 8);
+    // A default-constructed GemmF16 carries no scale pointers and no group.
     EXPECT_EQ(g.scale, 0u);
     EXPECT_EQ(g.gscale, 0u);
+    EXPECT_EQ(g.group, 0);
 }

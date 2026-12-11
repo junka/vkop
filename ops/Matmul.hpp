@@ -5580,7 +5580,7 @@ class MatMulBuffer : public BufferFactory {
         const core::ElemKind bk = inputs[1]->elem_kind();
         const core::ElemKind ck = outputs[0]->elem_kind();
         cuda::GemmDType dt = cuda::GemmDType::kF16;
-        bool dense16 = false, byte = false, nvfp4 = false;
+        bool dense16 = false, byte = false, nvfp4 = false, nib_grp = false;
         if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
@@ -5593,12 +5593,16 @@ class MatMulBuffer : public BufferFactory {
         } else if (ak == core::ElemKind::kFloat16 &&
                    ck == core::ElemKind::kFloat16) {
             // Quantized weight only: fp16 A, fp16 out. A byte weight carries a
-            // per-column scale; an NVFP4 weight carries the two-level table.
+            // per-column scale; a 4-bit weight carries either the NVFP4
+            // two-level table or one fp32 scale per (K group, column).
             switch (bk) {
             case core::ElemKind::kInt8: dt = cuda::GemmDType::kS8; byte = true; break;
             case core::ElemKind::kFloat8E4M3FN: dt = cuda::GemmDType::kE4M3; byte = true; break;
             case core::ElemKind::kFloat8E5M2: dt = cuda::GemmDType::kE5M2; byte = true; break;
             case core::ElemKind::kFloat4E2M1: dt = cuda::GemmDType::kNvfp4; nvfp4 = true; break;
+            case core::ElemKind::kInt4: dt = cuda::GemmDType::kInt4; nib_grp = true; break;
+            case core::ElemKind::kUint4: dt = cuda::GemmDType::kUint4; nib_grp = true; break;
+            case core::ElemKind::kNF4: dt = cuda::GemmDType::kNf4; nib_grp = true; break;
             default: break;
             }
         }
@@ -5620,8 +5624,18 @@ class MatMulBuffer : public BufferFactory {
             inputs[2] != nullptr && inputs[3] != nullptr &&
             inputs[2]->elem_kind() == core::ElemKind::kFloat8E4M3FN &&
             inputs[3]->elem_kind() == core::ElemKind::kFloat32;
-        if ((!byte_ok && !dense_ok && !nvfp4_ok) ||
-            (weight_4bit && !nvfp4) || transB_ || rank_b != 2 ||
+        // int4/uint4/nf4 are the byte contract at half the bits: [A, B_nibble,
+        // scale(n_groups*N)] -- an fp32 table, one per (K group, column). The
+        // kernel folds the group scale into the dequant, so a group must divide
+        // one BK=32 stage (group % 32 == 0); the op already derived group_size
+        // from the table, and the Vulkan path takes the same table.
+        const bool nib_ok =
+            nib_grp && !col_bias_ && inputs.size() == 3 && group_size > 0 &&
+            (group_size % 32) == 0 && (k % group_size) == 0 &&
+            scale_index < inputs.size() && inputs[scale_index] != nullptr &&
+            inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok) ||
+            (weight_4bit && !nvfp4 && !nib_grp) || transB_ || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
@@ -5669,6 +5683,10 @@ class MatMulBuffer : public BufferFactory {
         g.K = k;
         g.ks = ks;
         g.dtype = dt;
+        // The scale table's K group: 16 for NVFP4's e4m3 blocks, the weight's
+        // group for int4/uint4/nf4 (the kernel walks [K/group][N]).
+        if (nvfp4) g.group = 16;
+        else if (nib_grp) g.group = group_size;
         // L2-aware workgroup swizzle. The kernel's default row-major launch
         // makes one wavefront of CTAs span many N tiles over few M rows, so a
         // given B column block is touched by every M row and evicted long
@@ -5758,6 +5776,18 @@ class MatMulBuffer : public BufferFactory {
             if (!gsc) return false;
             g.gscale = gsc->getDeviceAddress();
             if (!g.gscale) return false;
+        } else if (nib_grp) {
+            // int4/uint4/nf4: one fp32 scale per (K group, column) at the
+            // appended-scale slot. g.group (the K group) was set above so the
+            // kernel walks [K/group][N]; gscale stays 0 (no per-tensor factor).
+            dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
+            });
+            auto sc = as_vk_buffer(objs_.back());
+            if (!sc) return false;
+            g.scale = sc->getDeviceAddress();
+            if (!g.scale) return false;
         }
 
         if (ks > 1) {
@@ -5781,19 +5811,44 @@ class MatMulBuffer : public BufferFactory {
 
         VulkanDevice *dev = m_dev_.get();
         VkCommandBuffer cmd = m_cmd_->get();
-        cuda::gemm_f16(dev, g, cmd);
-        // The kernel reads A/B and writes C through raw BDA inside the op's own
-        // recording, so the surrounding dispatches see it as one more pass.
-        m_cmd_->fullMemoryBarrier();
+        // Last-resort fallback: run the same kernel on a real libcuda context.
+        // Bit-exact and the same speed as NVX (warm 4096^3: 8.8 vs 9.3 ms over
+        // cudaMalloc; the dmabuf import is free). It exists for a real CUDA
+        // stream -- full smem and tcgen05 reachable -- but it host-completes
+        // inside the round, so it is off unless VKOP_CUDA_FALLBACK is set. Only
+        // the dense 16-bit, ks==1 shape it supports.
+        bool via_fallback = false;
+        if (ks == 1 && dense16 && cuda::fallback_available(dev)) {
+            g.a_buf = a.get();
+            g.b_buf = b.get();
+            g.c_buf = c.get();
+            via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/3);
+            g.a_buf = g.b_buf = g.c_buf = nullptr;
+        }
+        if (!via_fallback) {
+            cuda::gemm_f16(dev, g, cmd);
+            // The kernel reads A/B and writes C through raw BDA inside the op's
+            // own recording, so the surrounding dispatches see it as one more
+            // pass.
+            m_cmd_->fullMemoryBarrier();
+        } else {
+            set_did_host_work_last_round(true);
+        }
         const char *base =
             dt == cuda::GemmDType::kBF16    ? "cuda_bf16"
             : dt == cuda::GemmDType::kS8    ? "cuda_s8"
             : dt == cuda::GemmDType::kE4M3  ? "cuda_e4m3"
             : dt == cuda::GemmDType::kE5M2  ? "cuda_e5m2"
             : dt == cuda::GemmDType::kNvfp4 ? "cuda_nvfp4"
+            : dt == cuda::GemmDType::kInt4  ? "cuda_int4"
+            : dt == cuda::GemmDType::kUint4 ? "cuda_uint4"
+            : dt == cuda::GemmDType::kNf4   ? "cuda_nf4"
                                             : "cuda_f16";
         char tag[32];
-        snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
+        if (via_fallback)
+            snprintf(tag, sizeof(tag), "%s_fb", base);
+        else
+            snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
         set_route(tag, batch, m, n, k, 1);
         return true;
     }

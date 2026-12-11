@@ -96,7 +96,8 @@ class VulkanResource {
     }
     bool allocMemory(VkMemoryRequirements memoryRequirements,
                      VkMemoryPropertyFlags requiredProperties, int ext_fd = -1,
-                     bool allow_buffer_device_address = false) {
+                     bool allow_buffer_device_address = false,
+                     bool export_dmabuf = false) {
         VkPhysicalDeviceMemoryProperties memory_properties;
         vkGetPhysicalDeviceMemoryProperties(m_vdev_->getPhysicalDevice(),
                                             &memory_properties);
@@ -119,6 +120,15 @@ class VulkanResource {
         importfdinfo.fd = ext_fd;
         if (ext_fd != -1)
             pnext = &importfdinfo;
+        // The fallback bridge exports this allocation as a dmabuf fd. Dedicated
+        // allocation is required for a single-buffer export on most drivers.
+        VkExportMemoryAllocateInfo exportinfo = {};
+        exportinfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exportinfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        if (export_dmabuf && ext_fd == -1) {
+            exportinfo.pNext = pnext;
+            pnext = &exportinfo;
+        }
 #endif
         // Only legal for BUFFER memory, and only when the bufferDeviceAddress
         // feature was enabled. VulkanImage shares this helper and must not

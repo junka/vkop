@@ -2030,6 +2030,42 @@ bool VulkanDevice::createLogicalDevice(
         LOG_INFO("host import alignment %u", m_host_import_alignment_);
     }
 #endif
+    // dmabuf export for the libcuda fallback: BOTH the memory and the
+    // semaphore fd extensions, so a buffer and a timeline can cross to a CUDA
+    // context. Plain extensions (no feature struct of their own).
+#ifdef VK_KHR_external_memory_fd
+    if (extensions.count(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) > 0 &&
+        extensions.count(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) > 0)
+        m_external_memory_fd_ok = true;
+#endif
+#ifdef VK_KHR_external_semaphore_fd
+    if (extensions.count(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) > 0 &&
+        extensions.count(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) > 0)
+        m_external_semaphore_fd_ok = true;
+#endif
+    m_support_external_fd_ = m_external_memory_fd_ok && m_external_semaphore_fd_ok;
+    if (m_support_external_fd_) {
+#ifdef VK_KHR_external_memory_fd
+        enabled_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        enabled_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+#endif
+#ifdef VK_KHR_external_semaphore_fd
+        enabled_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+        enabled_extensions.push_back(
+            VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
+#endif
+    }
+    LOG_INFO("external fd export %s available",
+             m_support_external_fd_ ? "is" : "is not");
+    // Only the fallback asks every allocation to be dmabuf-exportable. That is
+    // a real (small) cost on every buffer, so it stays off unless requested.
+    // VKOP_CUDA_EXPORTABLE=1 forces it independently, to measure what the
+    // exportable allocation itself costs a plain Vulkan route (the fallback
+    // otherwise conflates that with the dmabuf-import read penalty).
+    m_allocate_exportable_ =
+        m_support_external_fd_ &&
+        (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
+         std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr);
     LOG_INFO("timeline semaphore %s supported",
              (m_support_timeline_semaphore_ ? "is" : "not"));
     LOG_INFO("host image copy %s supported",

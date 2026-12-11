@@ -427,6 +427,14 @@ class VulkanDevice {
     // device memory; see VulkanBuffer's host-import ctor and
     // Tensor::as_host_imported_buffer.
     bool is_support_host_import() const { return m_support_host_import_; }
+    // VK_KHR_external_memory_fd + external_semaphore_fd enabled: buffers can be
+    // exported as dmabuf fds for a foreign context (core/CudaBridge fallback).
+    bool is_support_external_fd() const { return m_support_external_fd_; }
+    // Allocate buffers EXPORTABLE as dmabuf, so a libcuda context can import
+    // the exact tensor bytes (the fallback bridge's zero-copy path). On only
+    // when VKOP_CUDA_FALLBACK is set AND the device has the fd extensions, so
+    // default runs keep the byte-for-byte allocation they had.
+    bool allocate_exportable() const { return m_allocate_exportable_; }
     // VK_EXT_memory_budget enabled on the logical device.
     bool is_support_memory_budget() const { return m_support_memory_budget_; }
     // limits.nonCoherentAtomSize: vkFlush/InvalidateMappedMemoryRanges ranges
@@ -936,6 +944,14 @@ class VulkanDevice {
     // enabled). alignment = minImportedHostPointerAlignment (4096 on
     // MoltenVK); imported host blocks must start at a multiple of it.
     bool m_support_host_import_ = false;
+    // VK_KHR_external_memory_fd + VK_KHR_external_semaphore_fd: a buffer's
+    // memory can be exported as a dmabuf fd and a timeline semaphore as a
+    // sync fd, so a separate libcuda context can share both with vkop (the
+    // core/CudaBridge fallback). Enabled only when both extensions are present.
+    bool m_support_external_fd_ = false;
+    bool m_external_memory_fd_ok = false;
+    bool m_external_semaphore_fd_ok = false;
+    bool m_allocate_exportable_ = false;
     uint32_t m_host_import_alignment_ = 4096;
     bool m_support_memory_budget_ = false;
     VkDeviceSize non_coherent_atom_size_ = 256;

@@ -142,6 +142,22 @@ int main(int argc,char**argv){
   CUresult lr=cuLaunchKernel(fn,N/128,M/128,1,T,1,1,dyn_smem,0,params,0);
   printf("launch(smem=%d)=%d\n",dyn_smem,(int)lr);
   DRV(cuCtxSynchronize());
+  // Warm timing over the SAME dmabuf-imported pointers, min of 20 -- the
+  // comparable number to libcuda_gemm_runner's cudaMalloc control. If this is
+  // slower at equal kernel/warmth, the import path (Tegra sysmem) is the cost.
+  {
+    cudaEvent_t e0,e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    int reps=20; float best=1e9f;
+    for(int r=0;r<reps;r++){
+      cudaEventRecord(e0);
+      cuLaunchKernel(fn,N/128,M/128,1,T,1,1,dyn_smem,0,params,0);
+      cudaEventRecord(e1); cudaEventSynchronize(e1);
+      float ms; cudaEventElapsedTime(&ms,e0,e1); if(ms<best)best=ms;
+    }
+    double tf=2.0*M*N*K/best/1e9;
+    printf("TIMING dmabuf-import %dx%dx%d: %.3f ms %.1f TF/s (min of %d)\n",
+           M,N,K,best,tf,reps);
+  }
 
   // ---- read C back via Vulkan copy to host, verify ----
   std::vector<__half> hC(cN);

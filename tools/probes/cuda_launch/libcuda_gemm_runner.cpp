@@ -52,5 +52,21 @@ int main(int argc,char**argv){
     double e=std::fabs(got-want); if(e>maxe)maxe=e; if(e>0.05f)bad++;
   }
   printf("%s  M=%d N=%d K=%d KS=%d : bad=%d maxerr=%.4f\n",cub,M,N,K,KS,bad,maxe);
+  // Time the same shape over the SAME cudaMalloc'd buffers, so the number is
+  // comparable to the bridge's dmabuf-imported launch: if they differ, the
+  // import path (Tegra sysmem) is the cost, not the kernel.
+  {
+    cudaEvent_t e0,e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    int reps=20; float best=1e9f;
+    for(int r=0;r<reps;r++){
+      cudaEventRecord(e0);
+      cuLaunchKernel(fn,N/128,M/128,1,T,1,1,65536,0,params,0);
+      cudaEventRecord(e1); cudaEventSynchronize(e1);
+      float ms; cudaEventElapsedTime(&ms,e0,e1); if(ms<best)best=ms;
+    }
+    double tf=2.0*M*N*K/best/1e9;
+    printf("TIMING cudaMalloc %dx%dx%d: %.3f ms %.1f TF/s (min of %d)\n",
+           M,N,K,best,tf,reps);
+  }
   return bad?3:0;
 }
