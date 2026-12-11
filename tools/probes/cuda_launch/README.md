@@ -779,8 +779,46 @@ DEVICE_LOST** (its cap is 49152). So the fallback's concrete win over the
 current bridge is the deeper pipeline the smem cap forbade, not a new kernel;
 it is bit-identical because it is the same code. (tcgen05 through libcuda is
 possible too — a precompiled cubin runs — but the shipped kernel does not use
-it; that would be a separate kernel, and is what would close the gap to cuBLAS's
-130 TF/s.)
+it; that would be a separate kernel. **Measured below: it is NOT what closes
+the gap to cuBLAS's 130 TF/s.**)
+
+### The tcgen05 offline-cubin path, measured: it reaches 9% of cuBLAS (2026-12-11)
+
+Path 1 of the "can tcgen05 reach cuBLAS" question: a minimal but **correct**
+tcgen05 fp16 GEMM, compiled to a cubin offline and loaded through libcuda
+(bypassing the JIT wall above), timed interleaved with cuBLAS in one process.
+`kernels/gemm_tcgen05.cu` + `tcgen05_gemm_bench.cpp`. One 128×128 CTA tile,
+BK=64, cp.async staging, no pipeline, no cluster, no TMA — the floor.
+
+| shape | tcgen05 | cuBLAS | ratio |
+|---|---|---|---|
+| 1024³ | 0.319 ms / 6.7 TF/s | 59.2 TF/s | 11% |
+| 2048³ | 1.745 ms / 9.8 TF/s | 126.9 TF/s | **8%** |
+| 4096³ | 11.666 ms / 11.8 TF/s | 133.9 TF/s | 9% |
+
+Correctness (max-abs vs an fp32 CPU reference, tight tol): **bad=0** on every
+shape tested — 128², 128×256, 256², 512², 512×1024, 1024×512, K up to 512.
+
+**The limit is HBM bandwidth, not the instruction.** A 128×128 tile has an
+arithmetic intensity of exactly 64 FLOP/byte (independent of BK — only M×N sets
+it). 4096³ moves ~2 GB in 11.7 ms ≈ **171 GB/s**, i.e. Thor's HBM peak, so the
+tensor core sits idle behind a serial load. Matching 134 TF/s at that intensity
+would need ~2 TB/s. cuBLAS's 130+ comes entirely from **2-CTA cluster (M=256,
+which doubles intensity to 128 FLOP/byte) + TMA + a deep pipeline + L2 reuse** —
+`cutlass3x_sm100_bstensorop_s256x256x64`. So tcgen05 alone, 1 SM, single tile is
+a dead end for throughput; closing the gap is path 2 (cluster + TMA pipeline),
+not a faster instruction.
+
+**Two bugs cost a board reboot and are worth recording.** (1) `cute::gemm`'s
+SM100 atom self-elects **one lane per warp**, so an issue loop run by all 4
+warps fires the MMA 4× and arrives a barrier initialized for 1 four times —
+phase parity never lines up and `mbarrier.try_wait` spins forever. Confine the
+issue + `tcgen05.commit` to **one warp** and **bound the try_wait** (an unbounded
+spin is unkillable in D-state and needs a reboot). (2) The epilogue wrote C at a
+row stride of the *tile* width (`kN`) instead of the matrix width (`N`); that is
+accidentally right only at N=128 and corrupts every row when N>128. Full notes:
+the `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
+memory files.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
