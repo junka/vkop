@@ -171,6 +171,19 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          // shipped tiled fallback by 4.2-4.8x, with no shape band where it
          // loses -- see DeviceProfile::coop_i8_cm2_auto for the table.
          p.coop_i8_cm2_auto = true;
+         // And the 16x16x16 geometry order: 8x2 is NOT the best tile here.
+         // Measured on b3 at 4096^3 and the 1024-row prefill shapes, that
+         // build is 1.34-1.47x behind 128x128 (4x2) and further behind 128x256
+         // (4x4i) on every shape tried, including the square one it was tuned
+         // on -- its 100-byte spill on 202 vector registers costs more than
+         // the halved A traffic buys. See DeviceProfile::coop_big_geo for the
+         // table. PPU measured the opposite, which is why this is per class.
+         p.coop_big_geo = 0;
+         // ... and the widest tile wins even more clearly: 128x256 (4x4i) is a
+         // further 1.36-1.55x ahead of 4x2 on every shape measured, and 1.55x
+         // ahead of its own contiguous-staging sibling. See
+         // DeviceProfile::coop_wide_geo.
+         p.coop_wide_geo = 1;
          return p;
      }()},
     // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists

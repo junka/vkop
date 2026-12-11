@@ -445,6 +445,59 @@ struct DeviceProfile {
     // split-K GEMV.
     bool coop_i8_cm2_auto = false;
 
+    // Which 16x16x16 coopmat geometry this device class wants when the shape
+    // admits more than one. The accumulator tile is the largest lever on the
+    // non-cm2 prefill path, and the right answer is NOT the same on every
+    // class -- the two measured parts disagree.
+    //
+    // 0 = 128x128 (4x2), 1 = prefer the 256x128 (8x2) big tile. Any shape the
+    // preferred one does not fit still falls back down the ladder; this only
+    // decides the order.
+    //
+    // b3 / RTX 4000 Ada (bench_matmul, VKOP_CUDA=0 so the cuda route stays out,
+    // VKOP_NO_CM2_AUTO=1, GPU lock held, interleaved A/B, ms):
+    //
+    //   K     N       M     8x2    4x2    4x4i
+    //   2048  4096   1024   1.240  0.928  0.655
+    //   2048  4096   4096   4.597  3.176  2.377
+    //   2048  6144   4096   6.876  4.720  3.488
+    //   2048  12288  4096  13.483 10.116  6.973
+    //   2048  16384  4096  17.688 12.835  9.418
+    //   4096  4096   4096   9.019  6.105  4.490
+    //   4096  12288  1024   6.698  4.972  3.311
+    //   2048  151936 1024  40.666 30.490 21.679
+    //
+    // 8x2 is never fastest there -- it is 1.35-1.88x behind 4x4i and 1.34-1.47x
+    // behind 4x2 on every shape measured, including the square 4096^3 it was
+    // tuned on. The 100-byte spill on its 202 vector registers costs more than
+    // its halved A traffic buys.
+    //
+    // PPU measured the opposite: 8x2 1740/3125 us against 4x2 2061/3722 at
+    // m=1024/2048, 4096 cubed (see pick_coop_geo's comment in ops/Matmul.hpp),
+    // so that class keeps 8x2. Hence a profile field rather than one order for
+    // both: neither measurement is wrong, they are different devices.
+    int coop_big_geo = 1;
+
+    // Whether this class wants the 128x256 (4x4i) tile ahead of everything
+    // else. Same reason as coop_big_geo: the tile that wins is a property of
+    // the device's register file, not of the shape.
+    //
+    // Ada (b3, same sessions and method as the table above) prefers 4x4i by
+    // another 1.36-1.55x over 4x2 -- 4096^3 2.377 vs 3.176 ms, N=12288/m=4096
+    // 6.973 vs 10.116, lm_head 2048x151936/m=1024 21.679 vs 30.490. It is also
+    // 1.55x ahead of its own contiguous-staging control (4x4c 3.760), which is
+    // what the interleaved store/fetch mapping buys when both sides agree.
+    //
+    // PPU measured 4x4i exactly TYING 8x2 (1490.6 vs 1490.8 us at m=2048,
+    // K=N=4096) and never beating it, so that class leaves this 0 and keeps its
+    // existing order.
+    //
+    // 4x4i's guarded path (N not a multiple of the 256-wide tile) was silently
+    // wrong until the fetch was made to use the same thread->word map as the
+    // interleaved store; see fetch_a/fetch_b in matmul_coop16.comp. That fix is
+    // not Ada-specific, so this flag does not guard against it.
+    int coop_wide_geo = 0;
+
     // coopvec shared-matrix VMM tile ladder. The module is built in three M_BLK
     // variants (32/64/128 columns of W per invocation, kCoopvecMBlk / Mid /
     // Wide); the selector picks the WIDEST rung whose m threshold is met AND

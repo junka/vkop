@@ -4434,7 +4434,33 @@ class MatMulBuffer : public BufferFactory {
             const char *v = std::getenv("VKOP_COOP_BIG");
             return v != nullptr && v[0] == '0';
         }();
-        if (!big_off && m >= big.bm && n >= big.bn &&
+        // Whether this device class wants the 256x128 tile FIRST. Per class,
+        // not global: Ada measures 8x2 behind 128x128 on every shape
+        // (1.34-1.47x, see DeviceProfile::coop_big_geo for the table) while
+        // PPU measured it ahead (1.18-1.19x, the numbers below). The ladder
+        // itself is unchanged -- a shape the preferred tile does not fit still
+        // falls through to the narrower ones.
+        const bool prefer_big =
+            !big_off &&
+            core::device_profile_for(m_dev_->device_traits()).coop_big_geo != 0;
+        // 128x256 (4x4i): the widest footprint, and on Ada the fastest by
+        // 1.36-1.55x. Tried first when the class asks for it. It needs the
+        // same two-workgroup occupancy floor as 4x2 -- its 256-wide output
+        // footprint halves the N grid -- so the ladder below still applies.
+        CoopGeo &wide4 = coop_geos_[4];
+        static const bool wide4_off = [] {
+            const char *v = std::getenv("VKOP_COOP_WIDE4");
+            return v != nullptr && v[0] == '0';
+        }();
+        const bool prefer_wide4 =
+            !wide4_off &&
+            core::device_profile_for(m_dev_->device_traits()).coop_wide_geo != 0;
+        if (prefer_wide4 && m >= wide4.bm &&
+            waves(wide4) >= kBigMinWaves &&
+            coop_geo_pipeline(wide4) != nullptr) {
+            return &wide4;
+        }
+        if (prefer_big && m >= big.bm && n >= big.bn &&
             waves(big) >= kBigMinWaves256 &&
             coop_geo_pipeline(big) != nullptr) {
             return &big;
