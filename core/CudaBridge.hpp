@@ -42,23 +42,32 @@ namespace cuda {
 // second kernel sums the slices into C. ks == 1 skips the partials entirely
 // (the main kernel writes C directly).
 //
-// Two 16-bit dtypes, and they are byte-identical tiles: the mma shape is
-// m16n8k16 either way, the fragments, the swizzle and every address are the
-// same, and the operand width is 2 bytes -- only the mma mnemonic (f16 vs
-// bf16) and the output conversion differ. So one kernel body serves both and
-// the dtype rides along as a selector. This mirrors the device: on b3 the
-// coopmat table offers fp16 (16x16x16) and bf16 (16x16x16) with the same
-// geometry. 8-bit (e4m3/e5m2/s8) is a DIFFERENT tile -- mma.m16n8k32 with B
-// read [N][K], not [K][N] -- and is not a drop-in; see the kernel's header.
+// Two operand families:
+//   * 16-bit (fp16, bf16): the dense [A, B] pair. The two dtypes are
+//     byte-identical tiles -- the mma shape is m16n8k16 either way, the
+//     fragments, the swizzle and every address are the same, and the operand
+//     width is 2 bytes -- so only the mma mnemonic (f16 vs bf16) and the
+//     output conversion differ, and one kernel body serves both. This mirrors
+//     the device: b3's coopmat table offers fp16 and bf16 at the same 16x16x16
+//     geometry.
+//   * byte weight (int8 / fp8-e4m3 / fp8-e5m2): the op's quantized-weight
+//     contract [A_fp16, B_byte, scale(N)] -- a per-output-column dequant
+//     scale, NOT a dense 8-bit activation. The byte is dequantized to fp16
+//     during staging and the scale folds into the epilogue, so the MMA is
+//     still plain fp16 (m16n8k16). This is deliberately NOT the 8-bit mma
+//     (m16n8k32), which would need both operands 8-bit and a [N][K] B tile.
 //
 // The operand addresses are VkDeviceAddress values (BDA). vkop's tensors are
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
-enum class GemmDType { kF16, kBF16 };
+enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2 };
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
     VkDeviceAddress ws = 0;  // [ks, M, N] fp32 partials; unused when ks == 1
+    // Per-output-column dequant scale (fp32[N]). Read only by the byte dtypes;
+    // the 16-bit dtypes ignore it (may be 0).
+    VkDeviceAddress scale = 0;
     int M = 0, N = 0, K = 0;
     int ks = 1;
     GemmDType dtype = GemmDType::kF16;

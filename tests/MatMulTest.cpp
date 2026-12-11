@@ -2612,7 +2612,15 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // eligibility contract above is identical for fp16 and bf16 (same tile).
     // A default-constructed GemmF16 must mean fp16 -- the route builds one and
     // fills only what it needs, so a reordered enum would silently send a bf16
-    // operand read down the fp16 kernel.
+    // operand read down the fp16 kernel. The byte dtypes (kS8/kE4M3/kE5M2)
+    // share the same 128x128x32 geometry but take a per-column scale and stage
+    // B as raw bytes; their enum values are pinned too (the module's function
+    // table is indexed by them).
     vkop::cuda::GemmF16 g;
     EXPECT_EQ(g.dtype, vkop::cuda::GemmDType::kF16);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kF16), 0);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kBF16), 1);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kS8), 2);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE4M3), 3);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE5M2), 4);
 }

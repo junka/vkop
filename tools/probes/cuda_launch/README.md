@@ -191,14 +191,16 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   family, which Tegra/Thor exposes *instead*). `VulkanDevice` picks which and
   enables that extension; the structures differ only in type, so one launch
   path feeds both. See "Thor / Tegra" below.
-- `ops/Matmul.hpp::try_cuda` — the route. Dense **fp16 or bf16** (`transB == 0`,
-  rank-2, unquantized, no folded epilogue, and a matched `(A, B, out)` dtype
-  triple), gated at `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its
+- `ops/Matmul.hpp::try_cuda` — the route. Two operand families (`transB == 0`,
+  rank-2, unquantized, no folded epilogue): **dense fp16/bf16** (a matched
+  `(A, B, out)` 16-bit triple, no scale) and **byte weight** (fp16 A, int8 /
+  fp8-e4m3 / fp8-e5m2 B, a per-output-column fp32 scale — the op's quantized
+  contract). Gated at `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its
   GEMV. Split-K is enabled only when the `(N/128)*(M/128)` grid underfills
   `VKOP_CUDA_FULL_GRID` (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M
   lm_head shape — where the probe measured +51%. `VKOP_CUDA=0` turns the whole
-  route off. The route tag is `cuda_f16`/`cuda_f16_sk` or `cuda_bf16`/
-  `cuda_bf16_sk` by dtype.
+  route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` / `cuda_s8[_sk]` /
+  `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype.
 
 Two things the wiring had to get right, both invisible in the probe:
 
@@ -309,18 +311,71 @@ engine does without it. fp16 is unregressed: same routes, same times as the
 2026-12-10 table above.
 
 
-**8-bit (e4m3 / e5m2 / s8) is a different tile and is NOT a drop-in.** Its mma
-is `m16n8k32`, and the B fragment is not the fp16 one: `ldmatrix.x2` *without*
-`.trans` over a `[N][K]` shared tile (verified 0/128 bad against a scalar
-reference; the fp16 form's `x2.trans` reads 0/128 here, and a `[K][N]` layout
-mis-aligns). That means the shared B tile is N-major while the weight arrives
-`[K][N]` row-major, so a 16-byte cp.async chunk would gather 16 separate rows —
-an uncoalesced load cp.async cannot express. Shipping 8-bit needs either a
-transposed load path or a pre-transposed weight, so it is deliberately left
-out. It is also not the shape the op hands the bridge: int8/fp8 arrive as a
-*quantized weight plus a dequant epilogue* (`weight_byte`, `para_.weight_int8`,
-a scale carrier), not a dense A/B pair, so the dense bridge is not the route
-they want anyway — vkop's W8A8/dp4a kernels are.
+### Byte weights (int8 / fp8-e4m3 / fp8-e5m2), 2026-12-10
+
+The 8-bit family, and why it is *not* an 8-bit mma. The op hands the bridge a
+**quantized weight**, not a dense 8-bit activation: the contract is
+`[A_fp16, B_byte, scale(N)]` — A is fp16, B is one byte per element `[K, N]`,
+and `scale` is one fp32 per output column (`ops/Matmul.hpp:915`, and the header
+of `shaders/buffer/matmul_coop_i8.comp`). So after dequantization the mma is
+**still fp16 (`m16n8k16`)**, and the kernel is the fp16 body with two changes:
+
+- B is staged as **raw bytes** (cp.async, half the fp16 traffic) and dequantized
+  into the *same* XOR-swizzled fp16 tile the fp16 kernel builds — so the
+  ldmatrix/mma path is byte-for-byte the fp16 one (`gemm_byte_body<FMT>`,
+  `FMT` = s8 / e4m3 / e5m2). The dequant is `__int2half_rn` for s8 and the
+  `cuda_fp8.h` casts for e4m3/e5m2, applied to 8 bytes -> one `uint4` per thread
+  chunk.
+- the per-column scale folds into the **epilogue** (one multiply per output
+  element, out of the K loop), which is the whole point of separating it. Split-K
+  is linear in the scale, so the fp16 reduce kernel sums the already-scaled fp32
+  partials unchanged — the byte dtypes reuse `vkop_gemm_f16_red`.
+
+The 8-bit mma (`m16n8k32`) is **not** used and would be the wrong tool: it needs
+*both* operands 8-bit, and the activation here is fp16. (Its fragment layout is
+also hostile — B wants `ldmatrix.x2` non-transposed over an `[N][K]` tile, which
+forces an uncoalesced offline-transpose of a `[K][N]` weight; verified 0/128 bad
+for the fp16-style `x2.trans`, and a `[K][N]` layout mis-aligns.)
+
+smem: a byte stage is A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB, so the byte body
+has its own stage knob (`BSTAGES`, default 2 = 40 KiB, which also fits a 48 KiB
+device and gives 2 CTA/SM; 3 = 60 KiB). Register use 214-216, zero spills.
+
+**Why it matters: the shipped int8/fp8 prefill route is *scalar*.** With a byte
+weight and no int8 A, the engine falls to the `tiled` fp32 kernel. The opt-in
+arms (`VKOP_COOP_I8`, `VKOP_DP4A`, `VKOP_CM2`) need an **int8 A** the default
+contract does not carry, so none of them touch this.
+
+**In-engine A/B (b3, 2026-12-10), `bench_matmul` with `VKOP_MATMUL_ROUTE=1`,
+`BENCH_INT8=1` (int8) / `bench_matmul_fp8` (e4m3), K=N=4096, interleaved in one
+binary** (`VKOP_CUDA=0` forces the Vulkan `tiled` route). The bench's own ramp
+probe passed on every row:
+
+| shape (K, N) | M | dtype | cuda ms | `tiled` ms | speedup |
+|---|---|---|---|---|---|
+| 4096,4096 | 4096 | int8 | 2.986 | 26.836 | **9.0x** |
+| 4096,4096 | 1024 | int8 | 0.810 | 6.955 | **8.6x** |
+| 4096,4096 | 128 | int8 | 0.178 | 1.049 | **5.9x** |
+| 4096,4096 | 1024 | fp8-e4m3 | 0.817 | 7.259 | **8.9x** |
+| 4096,4096 | 128 | fp8-e4m3 | 0.212 | 1.151 | **5.4x** |
+
+Against fp16 the byte weight is ~20% *slower* at the same shape (2.99 vs 2.48 ms
+at 4096³) — expected: half the B traffic, but the extra dequant pass and the
+20 KiB/stage budget cost more than the bytes save at this size. The point is the
+9x over what the engine does *today* for a quantized weight.
+
+`byte_probe.cpp` pins the contract (A fp16, B byte, scale fp32[N]; reference in
+double from the same bytes). Correctness on b3 — 0/2000 bad on every row:
+
+| shape (M,N,K) | ks | fmt | worst rel |
+|---|---|---|---|
+| 256,256,128 | 1 | s8 | 4.8e-04 |
+| 256,256,128 | 2 | s8 | 4.8e-04 |
+| 512,512,256 | 1 | e4m3 | 4.7e-04 |
+| 512,512,256 | 2 | e4m3 | 4.7e-04 |
+| 256,256,256 | 4 | e5m2 | 0 |
+| 128,4096,4096 | 1 | s8 | 6.6e-04 |
+| 128,4096,4096 | 8 | e4m3 | 0 |
 
 
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10

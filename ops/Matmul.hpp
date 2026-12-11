@@ -1495,7 +1495,7 @@ class MatMulBuffer : public BufferFactory {
         // after Metal (Apple-only, disjoint there) and before the bf16/coopmat
         // routes it replaces on an NVIDIA device. See try_cuda.
         if (try_cuda(inputs, outputs, weight_int4, weight_byte, act_bf16,
-                     rank_b, batch, m, n, k)) {
+                     scale_index, rank_b, batch, m, n, k)) {
             return;
         }
 
@@ -5499,45 +5499,60 @@ class MatMulBuffer : public BufferFactory {
     bool try_cuda(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
                   const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                   bool weight_4bit, bool weight_byte, bool act_bf16,
-                  int rank_b, int batch, int m, int n, int k) {
+                  size_t scale_index, int rank_b, int batch, int m, int n,
+                  int k) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
             return e ? std::atoi(e) : 128;
         }();
         const int rows = batch * m;
         static const bool cuda_diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
-        // The 16-bit dtypes the cp.async kernel takes, as a matched triple of
-        // input/input/output ElemKind. fp16 and bf16 are byte-identical tiles
-        // (m16n8k16, same fragments and swizzle, 2-byte operands) so they share
-        // one kernel body; all three operands must agree. int8/fp8 are NOT
-        // here: they arrive as a quantized weight + a dequant epilogue, not a
-        // dense A/B pair, and their mma (m16n8k32) reads B [N][K].
+        const bool supported = cuda::supported(m_dev_.get());
+        // The dtype the bridge will run, from the operand kinds:
+        //   * 16-bit dense: A, B and the output are the SAME 16-bit type
+        //     (fp16 or bf16), no scale. The two are byte-identical tiles.
+        //   * byte weight: A is fp16, B is one byte (int8 / fp8-e4m3 /
+        //     fp8-e5m2) with a per-output-column dequant scale (the op's
+        //     quantized-weight contract). The kernel dequantizes B to fp16 in
+        //     shared and folds the scale into the epilogue, so the MMA is
+        //     still fp16 -- this is NOT the 8-bit m16n8k32 mma.
         const core::ElemKind ak = inputs[0]->elem_kind();
         const core::ElemKind bk = inputs[1]->elem_kind();
         const core::ElemKind ck = outputs[0]->elem_kind();
-        cuda::GemmDType dt;
-        bool dtype_ok;
+        cuda::GemmDType dt = cuda::GemmDType::kF16;
+        bool dense16 = false, byte = false;
         if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
-            dtype_ok = true;
+            dense16 = true;
         } else if (ak == core::ElemKind::kBFloat16 &&
                    bk == core::ElemKind::kBFloat16 &&
                    ck == core::ElemKind::kBFloat16) {
             dt = cuda::GemmDType::kBF16;
-            dtype_ok = true;
-        } else {
-            dt = cuda::GemmDType::kF16;
-            dtype_ok = false;
+            dense16 = true;
+        } else if (ak == core::ElemKind::kFloat16 &&
+                   ck == core::ElemKind::kFloat16) {
+            // Byte weight only (weight_byte is checked below): fp16 A, byte B,
+            // fp16 out, plus the per-column scale.
+            switch (bk) {
+            case core::ElemKind::kInt8: dt = cuda::GemmDType::kS8; byte = true; break;
+            case core::ElemKind::kFloat8E4M3FN: dt = cuda::GemmDType::kE4M3; byte = true; break;
+            case core::ElemKind::kFloat8E5M2: dt = cuda::GemmDType::kE5M2; byte = true; break;
+            default: break;
+            }
         }
-        // Dense 16-bit only: no quantized weight, no folded epilogue, and the
-        // plain 2-D [K, N] (transB == false) weight the kernel reads
-        // row-major. transB would need B read column-major, which this kernel
-        // does not do.
-        if (!dtype_ok || weight_4bit || weight_byte || transB_ || rank_b != 2 ||
+        // The byte contract needs exactly [A, B, scale] (scale_index names the
+        // scale slot, 2 with no column bias); the 16-bit dense pair is exactly
+        // [A, B]. Neither takes a folded epilogue or a transposed weight -- the
+        // kernel reads a row-major [K, N] B.
+        const bool byte_ok =
+            byte && !col_bias_ && inputs.size() == 3 &&
+            scale_index < inputs.size() && inputs[scale_index] != nullptr &&
+            inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        const bool dense_ok = dense16 && inputs.size() == 2;
+        if ((!byte_ok && !dense_ok) || weight_4bit || transB_ || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
-            inputs.size() != 2 || batch < 1 ||
-            rows < min_rows || !cuda::supported(m_dev_.get())) {
+            batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
             // reached (the shape/feature gates above are numerous).
@@ -5550,8 +5565,7 @@ class MatMulBuffer : public BufferFactory {
                         (int)transB_, rank_b, (int)epi_bias_, (int)down_act_,
                         (int)attn_softmax_, (int)col_bias_, (int)swiglu_,
                         inputs.size(), batch, rows, min_rows,
-                        (int)ck, (int)ak, (int)bk,
-                        (int)cuda::supported(m_dev_.get()));
+                        (int)ck, (int)ak, (int)bk, (int)supported);
             return false;
         }
         // Split-K only when the (N/128)*(M/128) grid underfills the machine:
@@ -5600,6 +5614,21 @@ class MatMulBuffer : public BufferFactory {
         g.c = c->getDeviceAddress();
         if (!g.a || !g.b || !g.c) return false;
 
+        if (byte) {
+            // The per-output-column dequant scale (fp32[N]). objs_ holds
+            // [output, A, B] at this point and the scale is not yet bound, so
+            // bind it exactly as try_metal4 does (append to objs_, take the
+            // buffer just added) -- same convention, same slot order.
+            dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
+            });
+            auto sc = as_vk_buffer(objs_.back());
+            if (!sc) return false;
+            g.scale = sc->getDeviceAddress();
+            if (!g.scale) return false;
+        }
+
         if (ks > 1) {
             // The fp32 partials are written by the GEMM and read by the reduce
             // kernel inside the same recording, so they must be DEVICE-LOCAL:
@@ -5625,9 +5654,14 @@ class MatMulBuffer : public BufferFactory {
         // The kernel reads A/B and writes C through raw BDA inside the op's own
         // recording, so the surrounding dispatches see it as one more pass.
         m_cmd_->fullMemoryBarrier();
-        const char *tag = dt == cuda::GemmDType::kBF16
-                              ? (ks > 1 ? "cuda_bf16_sk" : "cuda_bf16")
-                              : (ks > 1 ? "cuda_f16_sk" : "cuda_f16");
+        const char *base =
+            dt == cuda::GemmDType::kBF16   ? "cuda_bf16"
+            : dt == cuda::GemmDType::kS8   ? "cuda_s8"
+            : dt == cuda::GemmDType::kE4M3 ? "cuda_e4m3"
+            : dt == cuda::GemmDType::kE5M2 ? "cuda_e5m2"
+                                           : "cuda_f16";
+        char tag[32];
+        snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
         set_route(tag, batch, m, n, k, 1);
         return true;
     }

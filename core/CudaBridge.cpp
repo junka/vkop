@@ -33,7 +33,10 @@ constexpr int kTileM = 128;
 constexpr int kTileN = 128;
 constexpr int kTileK = 32;
 constexpr int kThreads = 4 * 32;          // WM(2) * WN(2) warps, 64x64 each
-constexpr int kSmemBytes = 49152;         // (128*32 + 32*128) * 3 * 2
+constexpr int kSmemBytes = 49152;         // 16-bit: (128*32 + 32*128) * 3 * 2
+// Byte weight: per stage A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB; the kernel's
+// BSTAGES defaults to 2, so 40 KiB (which also fits a 48 KiB-class device).
+constexpr int kSmemBytesByte = 40960;
 
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() { return reinterpret_cast<const char *>(kGemmF16SwzPtx); }
@@ -60,18 +63,25 @@ struct Launch {
 struct Module {
     bool nvx = false;
     VkCudaModuleNV mod = VK_NULL_HANDLE;
-    VkCudaFunctionNV gemm = VK_NULL_HANDLE;
-    VkCudaFunctionNV gemm_bf16 = VK_NULL_HANDLE;
-    VkCudaFunctionNV red = VK_NULL_HANDLE;
-    VkCudaFunctionNV red_bf16 = VK_NULL_HANDLE;
     VkCuModuleNVX mod_x = VK_NULL_HANDLE;
-    VkCuFunctionNVX gemm_x = VK_NULL_HANDLE;
-    VkCuFunctionNVX gemm_bf16_x = VK_NULL_HANDLE;
-    VkCuFunctionNVX red_x = VK_NULL_HANDLE;
-    VkCuFunctionNVX red_bf16_x = VK_NULL_HANDLE;
     PFN_vkCmdCudaLaunchKernelNV launch_nv = nullptr;
     PFN_vkCmdCuLaunchKernelNVX launch_nvx = nullptr;
     bool ok = false;
+
+    // GEMM entry functions, indexed by GemmDType (0..4), plus the two reduce
+    // entries (f16/bf16 -- the byte dtypes reuse the f16 reduce: it only sums
+    // already-scaled fp32 partials). One array per driver API; a slot is null
+    // if that function failed to create.
+    enum { kNFn = 5 };
+    VkCudaFunctionNV gemm_nv[kNFn] = {};
+    VkCudaFunctionNV red_nv[2] = {};
+    VkCuFunctionNVX gemm_nvx[kNFn] = {};
+    VkCuFunctionNVX red_nvx[2] = {};
+
+    static int dtype_idx(GemmDType dt) { return static_cast<int>(dt); }
+    static int red_idx(GemmDType dt) {
+        return dt == GemmDType::kBF16 ? 1 : 0;  // byte dtypes sum via f16
+    }
 
     // One entry for both paths: the function handle is that API's own opaque
     // handle, carried through as void*.
@@ -109,18 +119,12 @@ struct Module {
         launch_nv(cmd, &li);
     }
     const void *gemm_handle(GemmDType dt) const {
-        if (dt == GemmDType::kBF16)
-            return nvx ? reinterpret_cast<const void *>(gemm_bf16_x)
-                       : reinterpret_cast<const void *>(gemm_bf16);
-        return nvx ? reinterpret_cast<const void *>(gemm_x)
-                   : reinterpret_cast<const void *>(gemm);
+        return nvx ? reinterpret_cast<const void *>(gemm_nvx[dtype_idx(dt)])
+                   : reinterpret_cast<const void *>(gemm_nv[dtype_idx(dt)]);
     }
     const void *red_handle(GemmDType dt) const {
-        if (dt == GemmDType::kBF16)
-            return nvx ? reinterpret_cast<const void *>(red_bf16_x)
-                       : reinterpret_cast<const void *>(red_bf16);
-        return nvx ? reinterpret_cast<const void *>(red_x)
-                   : reinterpret_cast<const void *>(red);
+        return nvx ? reinterpret_cast<const void *>(red_nvx[red_idx(dt)])
+                   : reinterpret_cast<const void *>(red_nv[red_idx(dt)]);
     }
 };
 
@@ -187,14 +191,15 @@ Module *module_for(VulkanDevice *dev) {
                         (int)r);
             return r == VK_SUCCESS;
         };
-        if (!make_fn("vkop_gemm_f16_swz", &m.gemm_x) ||
-            !make_fn("vkop_gemm_f16_red", &m.red_x) ||
-            !make_fn("vkop_gemm_bf16_swz", &m.gemm_bf16_x) ||
-            !make_fn("vkop_gemm_bf16_red", &m.red_bf16_x)) {
-            m.gemm_x = VK_NULL_HANDLE;
-            m.red_x = VK_NULL_HANDLE;
-            m.gemm_bf16_x = VK_NULL_HANDLE;
-            m.red_bf16_x = VK_NULL_HANDLE;
+        if (!make_fn("vkop_gemm_f16_swz", &m.gemm_nvx[0]) ||
+            !make_fn("vkop_gemm_bf16_swz", &m.gemm_nvx[1]) ||
+            !make_fn("vkop_gemm_s8_swz", &m.gemm_nvx[2]) ||
+            !make_fn("vkop_gemm_e4m3_swz", &m.gemm_nvx[3]) ||
+            !make_fn("vkop_gemm_e5m2_swz", &m.gemm_nvx[4]) ||
+            !make_fn("vkop_gemm_f16_red", &m.red_nvx[0]) ||
+            !make_fn("vkop_gemm_bf16_red", &m.red_nvx[1])) {
+            for (auto &h : m.gemm_nvx) h = VK_NULL_HANDLE;
+            for (auto &h : m.red_nvx) h = VK_NULL_HANDLE;
             return &m;
         }
         m.ok = true;
@@ -234,14 +239,15 @@ Module *module_for(VulkanDevice *dev) {
             fprintf(stderr, "[cuda] function %s failed res=%d\n", name, (int)r);
         return r == VK_SUCCESS;
     };
-    if (!make_fn("vkop_gemm_f16_swz", &m.gemm) ||
-        !make_fn("vkop_gemm_f16_red", &m.red) ||
-        !make_fn("vkop_gemm_bf16_swz", &m.gemm_bf16) ||
-        !make_fn("vkop_gemm_bf16_red", &m.red_bf16)) {
-        m.gemm = VK_NULL_HANDLE;
-        m.red = VK_NULL_HANDLE;
-        m.gemm_bf16 = VK_NULL_HANDLE;
-        m.red_bf16 = VK_NULL_HANDLE;
+    if (!make_fn("vkop_gemm_f16_swz", &m.gemm_nv[0]) ||
+        !make_fn("vkop_gemm_bf16_swz", &m.gemm_nv[1]) ||
+        !make_fn("vkop_gemm_s8_swz", &m.gemm_nv[2]) ||
+        !make_fn("vkop_gemm_e4m3_swz", &m.gemm_nv[3]) ||
+        !make_fn("vkop_gemm_e5m2_swz", &m.gemm_nv[4]) ||
+        !make_fn("vkop_gemm_f16_red", &m.red_nv[0]) ||
+        !make_fn("vkop_gemm_bf16_red", &m.red_nv[1])) {
+        for (auto &h : m.gemm_nv) h = VK_NULL_HANDLE;
+        for (auto &h : m.red_nv) h = VK_NULL_HANDLE;
         return &m;
     }
     m.ok = true;
@@ -279,19 +285,27 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // the argument block), so these locals only need to live across the launch
     // calls below -- not until submit. That is why they can be stack
     // temporaries here.
-    uint64_t pa = g.a, pb = g.b, pws = g.ws, pc = g.c;
+    uint64_t pa = g.a, pb = g.b, pws = g.ws, pc = g.c, psc = g.scale;
     int32_t pM = g.M, pN = g.N, pK = g.K, pKTP = ktp, pKS = g.ks;
 
+    // The byte dtypes take a 10th argument (the per-column dequant scale) and
+    // stage B as raw bytes + a dequantized fp16 tile, hence a different smem
+    // size. The 16-bit dtypes have no scale.
+    const bool byte = g.dtype == GemmDType::kS8 || g.dtype == GemmDType::kE4M3 ||
+                      g.dtype == GemmDType::kE5M2;
+    const void *params16[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
+    const void *params_byte[] = {&pa, &pb,     &pws,     &pc,     &psc,
+                                 &pM, &pN,     &pK,      &pKTP,   &pKS};
+
     // Main kernel: grid (N/128, M/128, ks).
-    const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
     Launch li;
     li.gx = (uint32_t)(g.N / kTileN);
     li.gy = (uint32_t)(g.M / kTileM);
     li.gz = (uint32_t)g.ks;
     li.bx = kThreads;
-    li.smem = kSmemBytes;
-    li.param_count = sizeof(params) / sizeof(params[0]);
-    li.params = params;
+    li.smem = byte ? kSmemBytesByte : kSmemBytes;
+    li.param_count = byte ? 10 : 9;
+    li.params = byte ? params_byte : params16;
     m->launch(cmd, m->gemm_handle(g.dtype), li);
 
     if (g.ks > 1) {
