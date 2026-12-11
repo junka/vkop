@@ -2139,7 +2139,44 @@ if(VKOP_CUDA_BRIDGE)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
         COMMENT "Embedding the GEMM PTX as a C header"
     )
-    add_custom_target(cuda_gemm_ptx DEPENDS ${VKOP_CUDA_GEMM_PTX_H})
+    # TMA GEMM: a second PTX, compiled for an sm_90+ target only. Its source is
+    # wrapped in `#if __CUDA_ARCH__ >= 900`, so an sm_89 build of it is empty --
+    # that is intentional: b3 (Ada, sm_89) has no TMA and keeps the cp.async
+    # kernel above. VKOP_CUDA_ARCH_TMA defaults to the same arch, so a b3 build
+    # embeds nothing extra. For Thor (cc 10.1) set VKOP_CUDA_ARCH_TMA=sm_90:
+    # nvcc has no sm_101 target (13.3 tops out at sm_100/103/110/120), and the
+    # driver JITs a .version 8.0 / .target sm_90 blob to cc 10.1 correctly --
+    # that is the exact artifact the TMA probe validated on the board. Both PTX
+    # blobs are embedded; the bridge picks at runtime by whether the TMA entry
+    # points exist and VKOP_CUDA_TMA is set.
+    if(NOT VKOP_CUDA_ARCH_TMA)
+        set(VKOP_CUDA_ARCH_TMA ${VKOP_CUDA_ARCH})
+    endif()
+    set(VKOP_CUDA_TMA_PTX ${CMAKE_CURRENT_BINARY_DIR}/gemm_tma.ptx)
+    set(VKOP_CUDA_TMA_PTX_H ${CMAKE_CURRENT_BINARY_DIR}/gemm_tma_ptx.h)
+    set(VKOP_CUDA_TMA_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tma.cu)
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_TMA_PTX}
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH_TMA}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -o ${VKOP_CUDA_TMA_PTX} ${VKOP_CUDA_TMA_SRC}
+        DEPENDS ${VKOP_CUDA_TMA_SRC}
+        COMMENT "Compiling the TMA GEMM kernel to PTX (${VKOP_CUDA_ARCH_TMA})"
+    )
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_TMA_PTX_H}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+                --input ${VKOP_CUDA_TMA_PTX}
+                --output ${VKOP_CUDA_TMA_PTX_H}
+                --array kGemmTmaPtx
+        DEPENDS ${VKOP_CUDA_TMA_PTX}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+        COMMENT "Embedding the TMA GEMM PTX as a C header"
+    )
+    add_custom_target(cuda_gemm_ptx DEPENDS ${VKOP_CUDA_GEMM_PTX_H}
+                      ${VKOP_CUDA_TMA_PTX_H})
     target_include_directories(vkop PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     # PUBLIC, not PRIVATE: ops/Matmul.hpp switches on VKOP_CUDA_BRIDGE to pick
     # CudaBridge.hpp's real declarations over its inline stubs, and every
@@ -2152,6 +2189,8 @@ if(VKOP_CUDA_BRIDGE)
     # core/CudaBridge.cpp, so they stay PRIVATE.
     target_compile_definitions(vkop PRIVATE
         "VKOP_CUDA_GEMM_PTX_H=\"${VKOP_CUDA_GEMM_PTX_H}\"")
+    target_compile_definitions(vkop PRIVATE
+        "VKOP_CUDA_TMA_PTX_H=\"${VKOP_CUDA_TMA_PTX_H}\"")
     add_dependencies(vkop cuda_gemm_ptx)
 endif()
 if(MSVC)

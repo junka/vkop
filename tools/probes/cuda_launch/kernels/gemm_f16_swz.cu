@@ -25,6 +25,10 @@
 #include <type_traits>
 
 #ifndef BM
+#ifndef L2SWIZ
+#define L2SWIZ 0
+#endif
+
 #define BM 128
 #endif
 #ifndef BN
@@ -111,7 +115,7 @@ __device__ __forceinline__ int swz_chunk(int chunk, int row) {
 template <typename E, typename OUT>
 __device__ __forceinline__ void gemm16_body(
     const E *__restrict__ A, const E *__restrict__ B, float *__restrict__ Ws,
-    OUT *__restrict__ C, int M, int N, int K, int KTP, int KS) {
+    OUT *__restrict__ C, int M, int N, int K, int KTP, int KS, int l2swiz) {
     extern __shared__ __half smem_raw[];
     E *sA = reinterpret_cast<E *>(smem_raw);
     E *sB = sA + SA_STAGE * STAGES;
@@ -123,8 +127,36 @@ __device__ __forceinline__ void gemm16_body(
     const int wn = warp / WM;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int bm = blockIdx.y * BM;
-    const int bn = blockIdx.x * BN;
+    int bm = blockIdx.y * BM;
+    int bn = blockIdx.x * BN;
+    // L2-aware workgroup scheduling (NVIDIA vk_cooperative_matrix_perf's
+    // swizzleWorkgroup, adapted to blockIdx/gridDim). Row-major launch is
+    // x-fastest, so one wavefront of CTAs spans many N tiles of few M rows:
+    // B's column block is read by every M row but evicted before the next one
+    // arrives. Remapping so a concurrent band covers a compact
+    // gridM x l2swiz rectangle lets a B block stay resident across M rows.
+    //
+    // The host passes l2swiz = 0 unless B does not fit L2, which is the only
+    // case it measured ahead (b3 / RTX 4000 Ada, cp.async GEMM, warm,
+    // interleaved, clock flat):
+    //     B fits L2 (48MB):  4096^3 61.8 -> 59.6,  8192x2048 62.0 -> 62.1
+    //     B does not:        1024x16384 39.1 -> 61.0,  512x32768 36.9 -> 55.6
+    // The branch is uniform across the block and the division happens once per
+    // CTA, so a device that never enables it pays nothing measurable.
+    if (l2swiz > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y;
+        if (gN_ > (uint)l2swiz) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = (uint)l2swiz * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * (uint)l2swiz;
+            const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            bm = tm_ * BM;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
+        }
+    }
     const int kt0 = blockIdx.z * KTP;   // this block's first K tile
 
     float acc[MT][NT][4];
@@ -283,16 +315,16 @@ __device__ __forceinline__ void gemm16_body(
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_f16_swz(const __half *__restrict__ A, const __half *__restrict__ B,
                   float *__restrict__ Ws, __half *__restrict__ C, int M, int N,
-                  int K, int KTP, int KS) {
-    gemm16_body<__half, __half>(A, B, Ws, C, M, N, K, KTP, KS);
+                  int K, int KTP, int KS, int l2swiz) {
+    gemm16_body<__half, __half>(A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
 }
 // bf16 entry points: same body, mma.bf16 + bf16 output.
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_bf16_swz(const __nv_bfloat16 *__restrict__ A,
                    const __nv_bfloat16 *__restrict__ B, float *__restrict__ Ws,
                    __nv_bfloat16 *__restrict__ C, int M, int N, int K, int KTP,
-                   int KS) {
-    gemm16_body<__nv_bfloat16, __nv_bfloat16>(A, B, Ws, C, M, N, K, KTP, KS);
+                   int KS, int l2swiz) {
+    gemm16_body<__nv_bfloat16, __nv_bfloat16>(A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
 }
 
 extern "C" __global__ void vkop_gemm_f16_red(const float *__restrict__ Ws,
@@ -364,7 +396,8 @@ template <int FMT>
 __device__ __forceinline__ void gemm_byte_body(
     const __half *__restrict__ A, const unsigned char *__restrict__ Bb,
     float *__restrict__ Ws, __half *__restrict__ C,
-    const float *__restrict__ Sc, int M, int N, int K, int KTP, int KS) {
+    const float *__restrict__ Sc, int M, int N, int K, int KTP, int KS,
+    int l2swiz) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
     __half *sA = reinterpret_cast<__half *>(base);
@@ -380,8 +413,36 @@ __device__ __forceinline__ void gemm_byte_body(
     const int wn = warp / WM;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int bm = blockIdx.y * BM;
-    const int bn = blockIdx.x * BN;
+    int bm = blockIdx.y * BM;
+    int bn = blockIdx.x * BN;
+    // L2-aware workgroup scheduling (NVIDIA vk_cooperative_matrix_perf's
+    // swizzleWorkgroup, adapted to blockIdx/gridDim). Row-major launch is
+    // x-fastest, so one wavefront of CTAs spans many N tiles of few M rows:
+    // B's column block is read by every M row but evicted before the next one
+    // arrives. Remapping so a concurrent band covers a compact
+    // gridM x l2swiz rectangle lets a B block stay resident across M rows.
+    //
+    // The host passes l2swiz = 0 unless B does not fit L2, which is the only
+    // case it measured ahead (b3 / RTX 4000 Ada, cp.async GEMM, warm,
+    // interleaved, clock flat):
+    //     B fits L2 (48MB):  4096^3 61.8 -> 59.6,  8192x2048 62.0 -> 62.1
+    //     B does not:        1024x16384 39.1 -> 61.0,  512x32768 36.9 -> 55.6
+    // The branch is uniform across the block and the division happens once per
+    // CTA, so a device that never enables it pays nothing measurable.
+    if (l2swiz > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y;
+        if (gN_ > (uint)l2swiz) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = (uint)l2swiz * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * (uint)l2swiz;
+            const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            bm = tm_ * BM;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
+        }
+    }
     const int kt0 = blockIdx.z * KTP;
 
     float acc[MT][NT][4];
@@ -547,8 +608,8 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_s8_swz(const __half *__restrict__ A,
                  const unsigned char *__restrict__ Bb, float *__restrict__ Ws,
                  __half *__restrict__ C, const float *__restrict__ Sc, int M,
-                 int N, int K, int KTP, int KS) {
-    gemm_byte_body<kFmtS8>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS);
+                 int N, int K, int KTP, int KS, int l2swiz) {
+    gemm_byte_body<kFmtS8>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS, l2swiz);
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
@@ -556,8 +617,8 @@ vkop_gemm_e4m3_swz(const __half *__restrict__ A,
                    const unsigned char *__restrict__ Bb,
                    float *__restrict__ Ws, __half *__restrict__ C,
                    const float *__restrict__ Sc, int M, int N, int K, int KTP,
-                   int KS) {
-    gemm_byte_body<kFmtE4M3>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS);
+                   int KS, int l2swiz) {
+    gemm_byte_body<kFmtE4M3>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS, l2swiz);
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
@@ -565,6 +626,314 @@ vkop_gemm_e5m2_swz(const __half *__restrict__ A,
                    const unsigned char *__restrict__ Bb,
                    float *__restrict__ Ws, __half *__restrict__ C,
                    const float *__restrict__ Sc, int M, int N, int K, int KTP,
-                   int KS) {
-    gemm_byte_body<kFmtE5M2>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS);
+                   int KS, int l2swiz) {
+    gemm_byte_body<kFmtE5M2>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS, l2swiz);
+}
+
+// ===========================================================================
+// NVFP4 weight GEMM: [A_fp16, B_nibble, block_scale, global_scale].
+//
+// NVFP4 is the byte family's shape with two differences that both land on B:
+//   * the code is an E2M1 nibble (16-entry table, no Inf/NaN), packed two per
+//     byte along N -- element 2i in the low nibble, element 2i+1 in the high,
+//     ONNX's FLOAT4E2M1 order, exactly what matmul.comp's unpack_w4 reads;
+//   * the scale is TWO levels. A per-tensor fp32 global factor, and one e4m3
+//     BYTE per (16-value K block, column) in a [K/16][N] row-major table. Both
+//     are folded into the dequant to fp16 (never the epilogue -- unlike the
+//     per-column byte scale, an NVFP4 block scale VARIES with K, so it has to
+//     multiply the decoded weight before the mma).
+//
+// So B is staged as packed nibbles (half the bytes of the byte family's raw
+// stage) and dequantized into the SAME swizzled fp16 tile gemm16_body builds;
+// the block scale is looked up per (k, column) inside that dequant. The 16-K
+// block boundary never straddles a BK=32 stage (32 % 16 == 0), so a thread
+// dequantizing one 8-column chunk of one row needs exactly two scale bytes.
+//
+// smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB. NVSTAGES mirrors
+// BSTAGES: 3 stages = 54 KiB (b3 99 KiB opt-in), 2 = 36 KiB (48 KiB-class).
+#ifndef NVSTAGES
+#define NVSTAGES 2
+#endif
+#define SNB_STAGE (BK * (BN / 2))   // packed nibbles: 2 codes per byte
+// A(2B) + B_raw(1/2B) + B_fp16(2B) bytes per stage.
+#define NVS_MEM_BYTES                                                          \
+    (NVSTAGES * (SA_STAGE * 2 + SNB_STAGE + SB_STAGE * 2))
+
+// E2M1 nibble -> float, arithmetic -- NOT a table. A `const float cb[16]`
+// indexed by a per-lane code lowers to LOCAL memory on nvcc (161 ld/st.local in
+// this kernel's PTX), which made the whole GEMM local-memory-bound and slower
+// than the very route it replaces. The magnitude is E1E0.M with bias 1, so for
+// the two subnormals (E==0: 0 and 0.5) it is 0.5*m and otherwise the fp32 fields
+// slide directly: exp = (m>>1)+126, mantissa top bit = m&1. `e ? norm : sub` is
+// one selp; there is no memory in the path.
+__device__ __forceinline__ float e2m1_val(unsigned c) {
+    const unsigned m = c & 7u, e = m >> 1, mant = m & 1u;
+    const float norm = __uint_as_float(((e + 126u) << 23) | (mant << 22));
+    const float sub = 0.5f * (float)m;
+    const float mag = e ? norm : sub;      // e==0 is the subnormal row
+    return (c & 8u) ? -mag : mag;
+}
+
+// One byte of the [K/16][N] e4m3 block-scale table, four of them per uint.
+// The op's epilogue/table convention (matmul.comp's e4m3_val) decodes the byte
+// itself; the table is read as e4m3 regardless of any target-format quirk.
+__device__ __forceinline__ float e4m3_byte(unsigned char b) {
+    __nv_fp8_e4m3 e;
+    e.__x = b;
+    return (float)e;
+}
+
+// Four nibble-packed bytes (an 8-column chunk of one K row) -> 8 halves in a
+// uint4, with the per-column block scale applied. Byte i holds column 2i in
+// its low nibble and column 2i+1 in its high (ONNX FLOAT4E2M1 order), so byte i
+// becomes output word i directly. `sc` points at the 8 e4m3 block-scale bytes
+// for this row's K block, columns col..col+7; `gscale` is the per-tensor fp32.
+__device__ __forceinline__ uint4 deq4_8(const unsigned char *p,
+                                        const unsigned char *sc, float gscale) {
+    uint4 out;
+    unsigned w[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned lo = p[i] & 15u, hi = (p[i] >> 4) & 15u;
+        const __half v0 = __float2half_rn(e2m1_val(lo) * e4m3_byte(sc[2 * i]) * gscale);
+        const __half v1 =
+            __float2half_rn(e2m1_val(hi) * e4m3_byte(sc[2 * i + 1]) * gscale);
+        w[i] = (unsigned)__half_as_ushort(v0) | ((unsigned)__half_as_ushort(v1) << 16);
+    }
+    out.x = w[0]; out.y = w[1]; out.z = w[2]; out.w = w[3];
+    return out;
+}
+
+// Same 128x128 CTA / 64x64 warp tile as gemm16_body, but B is a packed-nibble
+// NVFP4 weight [K][N/2] with the two-level scale.
+__device__ __forceinline__ void gemm_nvfp4_body(
+    const __half *__restrict__ A, const unsigned char *__restrict__ Bn,
+    float *__restrict__ Ws, __half *__restrict__ C,
+    const unsigned char *__restrict__ Sc, const float *__restrict__ Gs, int M,
+    int N, int K, int KTP, int KS, int l2swiz) {
+    extern __shared__ __half smem_raw[];
+    char *base = reinterpret_cast<char *>(smem_raw);
+    __half *sA = reinterpret_cast<__half *>(base);
+    unsigned char *sBraw = reinterpret_cast<unsigned char *>(
+        base + (size_t)NVSTAGES * SA_STAGE * 2);
+    __half *sB = reinterpret_cast<__half *>(
+        base + (size_t)NVSTAGES * (SA_STAGE * 2 + SNB_STAGE));
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp % WM;
+    const int wn = warp / WM;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    int bm = blockIdx.y * BM;
+    int bn = blockIdx.x * BN;
+    // L2-aware workgroup scheduling (NVIDIA vk_cooperative_matrix_perf's
+    // swizzleWorkgroup, adapted to blockIdx/gridDim). Row-major launch is
+    // x-fastest, so one wavefront of CTAs spans many N tiles of few M rows:
+    // B's column block is read by every M row but evicted before the next one
+    // arrives. Remapping so a concurrent band covers a compact
+    // gridM x l2swiz rectangle lets a B block stay resident across M rows.
+    //
+    // The host passes l2swiz = 0 unless B does not fit L2, which is the only
+    // case it measured ahead (b3 / RTX 4000 Ada, cp.async GEMM, warm,
+    // interleaved, clock flat):
+    //     B fits L2 (48MB):  4096^3 61.8 -> 59.6,  8192x2048 62.0 -> 62.1
+    //     B does not:        1024x16384 39.1 -> 61.0,  512x32768 36.9 -> 55.6
+    // The branch is uniform across the block and the division happens once per
+    // CTA, so a device that never enables it pays nothing measurable.
+    if (l2swiz > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y;
+        if (gN_ > (uint)l2swiz) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = (uint)l2swiz * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * (uint)l2swiz;
+            const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            bm = tm_ * BM;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
+        }
+    }
+    const int kt0 = blockIdx.z * KTP;
+    const float gscale = Gs[0];
+
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; i++)
+#pragma unroll
+        for (int j = 0; j < NT; j++)
+#pragma unroll
+            for (int r = 0; r < 4; r++) acc[i][j][r] = 0.f;
+
+    // ---- A staging: same as gemm16_body / the byte body ----
+    static_assert((BM * BK / 8) % (WARPS * 32) == 0 && (BM * BK / 8) >= WARPS * 32,
+                  "hoisted A walk needs BM*BK/8 to split evenly over the warps");
+    const int a_row0 = tid / (BK / 8);
+    const int a_chunk = tid % (BK / 8);
+    const int a_c8 = a_chunk * 8;
+    const int a_sc = swz_chunk(a_chunk, a_row0) * 8;
+    const int a_sbase = a_row0 * BK + a_sc;
+    const int a_sstride = ((WARPS * 32) / (BK / 8)) * BK;
+    const size_t a_gstride = (size_t)((WARPS * 32) / (BK / 8)) * K;
+    const int A_ITERS = (BM * BK / 8) / (WARPS * 32);
+
+    // ---- B staging: cp.async packed nibbles, [BK][BN/2] bytes, 16-byte
+    // (32-column) chunks. BK*BN/2/16 chunks over WARPS*32 threads.
+    static_assert((BK * (BN / 2) / 16) % (WARPS * 32) == 0,
+                  "nvfp4 B walk needs BK*(BN/2)/16 to split evenly over the warps");
+    const int B_ITERS = (BK * (BN / 2) / 16) / (WARPS * 32);
+    const int b_row0 = tid / (BN / 32);           // row this thread starts on
+    const int b_col32 = tid % (BN / 32);          // 32-column (16-byte) chunk
+    const int b_sstride = ((WARPS * 32) / (BN / 32)) * (BN / 2);
+
+    auto issue = [&](int n, int buf) {
+        const int kt = kt0 + n;
+        __half *dA = sA + buf * SA_STAGE;
+        unsigned char *dB = sBraw + (size_t)buf * SNB_STAGE;
+        const __half *gA =
+            A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
+        // The weight's row stride is N/2 BYTES (N nibble columns), so a
+        // 16-byte chunk at column 32*c advances N/2 bytes per row.
+        const unsigned char *gB =
+            Bn + (size_t)(kt * BK) * (N / 2) + (bn / 2) + (size_t)b_row0 * (N / 2) +
+            b_col32 * 16;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++)
+            cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++)
+            cpa16(dB + b_row0 * (BN / 2) + b_col32 * 16 + i * b_sstride,
+                  gB + (size_t)i * ((size_t)((WARPS * 32) / (BN / 32)) * (N / 2)));
+    };
+
+    // Dequant one stage's packed nibbles into the swizzled fp16 tile. Each
+    // thread converts BK*(BN/8)/(WARPS*32) 8-half chunks; chunk c of row r
+    // lands at swizzled column c' = swz_chunk(c, r). The block-scale table is
+    // [K/16][N] row-major BYTES (what matmul.comp reads as four-per-uint), so
+    // the 8 bytes for a chunk are at kb*N + column.
+    const int D_ITERS = (BK * (BN / 8)) / (WARPS * 32);
+    auto dequant = [&](int n, int buf) {
+        const unsigned char *raw = sBraw + (size_t)buf * SNB_STAGE;
+        __half *dst = sB + buf * SB_STAGE;
+        const int kblock0 = (kt0 + n) * BK;          // this stage's first K
+        const unsigned char *scb = reinterpret_cast<const unsigned char *>(Sc);
+#pragma unroll
+        for (int i = 0; i < D_ITERS; i++) {
+            const int ci = tid + i * (WARPS * 32);
+            const int r = ci / (BN / 8);
+            const int c = ci % (BN / 8);             // 8-column chunk
+            const unsigned char *src = raw + r * (BN / 2) + c * 4;
+            const int kb = (kblock0 + r) >> 4;       // K/16 block index
+            const int col = bn + c * 8;              // first column of chunk
+            const int c2 = swz_chunk(c, r);
+            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) =
+                deq4_8(src, scb + (size_t)kb * N + col, gscale);
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < NVSTAGES - 1; s++) {
+        if (s < KTP) issue(s, s);
+        cpa_commit();
+    }
+
+    const int a3 = (lane & 15) & 3;
+    unsigned rowA[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++)
+        rowA[mt] = (unsigned)(wm * WTM + mt * 16 + (lane & 15)) * BK;
+    const unsigned colAbase = (unsigned)(lane >> 4);
+    const int b3 = (lane & 15) & 3;
+    unsigned colB[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        int chunk = wn * (WTN / 8) + nt;
+        colB[nt] = (unsigned)swz_chunk(chunk, b3) * 8;
+    }
+    const unsigned rowB0 = (unsigned)(lane & 15) * BN;
+
+    auto compute = [&](int buf) {
+        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+        unsigned a[2][MT][4], b[2][NT][2];
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++) {
+            unsigned sc = swz_chunk((int)colAbase + 0, a3) * 8;
+            ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+        }
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++)
+            ldsm_x2_trans(b[0][nt], smem_u32(sB) + oB + rowB0 * 2 + colB[nt] * 2);
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; k16++) {
+            const int cur = k16 & 1, nxt = cur ^ 1;
+            if (k16 + 1 < BK / 16) {
+                const int k1 = k16 + 1;
+#pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    unsigned sc = swz_chunk((int)colAbase + 2 * k1, a3) * 8;
+                    ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+                }
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    unsigned rowB = rowB0 + (unsigned)k1 * 16 * BN;
+                    ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + oB + rowB * 2 + colB[nt] * 2);
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) mma_f16(acc[mt][nt], a[cur][mt], b[cur][nt]);
+        }
+    };
+
+    int buf = 0;
+    for (int n = 0; n < KTP; n++) {
+        cpa_wait<NVSTAGES - 2>();
+        __syncthreads();
+        dequant(n, buf);        // packed nibbles + block scales -> fp16 tile
+        __syncthreads();
+        compute(buf);
+        int nxt = n + NVSTAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % NVSTAGES);
+        cpa_commit();
+        buf = (buf + 1) % NVSTAGES;
+    }
+
+    // No scale in the epilogue: the block scale already multiplied the weight
+    // in the dequant, and the per-tensor factor rode along with it.
+    float *W = Ws + (size_t)blockIdx.z * M * N;
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            const int row0 = bm + wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            if (KS == 1) {
+                C[(size_t)row0 * N + col0] = __float2half(acc[mt][nt][0]);
+                C[(size_t)row0 * N + col0 + 1] = __float2half(acc[mt][nt][1]);
+                C[(size_t)(row0 + 8) * N + col0] = __float2half(acc[mt][nt][2]);
+                C[(size_t)(row0 + 8) * N + col0 + 1] = __float2half(acc[mt][nt][3]);
+            } else {
+                W[(size_t)row0 * N + col0] = acc[mt][nt][0];
+                W[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1];
+                W[(size_t)(row0 + 8) * N + col0] = acc[mt][nt][2];
+                W[(size_t)(row0 + 8) * N + col0 + 1] = acc[mt][nt][3];
+            }
+        }
+}
+
+// NVFP4 keeps its two scale pointers in the byte slots: Sc is the e4m3 block
+// table (read as a byte pointer) and the per-tensor fp32 factor rides in as an
+// extra trailing arg. 11 params.
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_nvfp4_swz(const __half *__restrict__ A,
+                    const unsigned char *__restrict__ Bn,
+                    float *__restrict__ Ws, __half *__restrict__ C,
+                    const unsigned char *__restrict__ Sc,
+                    const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                    int KS, int l2swiz) {
+    gemm_nvfp4_body(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz);
 }

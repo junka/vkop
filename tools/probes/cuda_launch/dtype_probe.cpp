@@ -75,6 +75,10 @@ int main(int argc, char **argv) {
     int K = argc > 4 ? atoi(argv[4]) : 128;
     int KS = argc > 5 ? atoi(argv[5]) : 1;
     const bool bf16 = argc > 6 && strcmp(argv[6], "bf16") == 0;
+    // The L2 band width. Default 0 (plain row-major) so the probe's numbers
+    // stay comparable to the ones already recorded for this kernel; the
+    // production route runs 16.
+    const int l2swiz = argc > 7 ? atoi(argv[7]) : 0;
     std::vector<char> ptx = slurp(ptx_path);
 
     if (M % 128 || N % 128 || K % 32 || (K / 32) % KS) {
@@ -237,13 +241,14 @@ int main(int argc, char **argv) {
 
     const int KTP = (K / 32) / KS;
     uint64_t pa = aA, pb = aB, pws = aW, pc = aC;
-    int32_t pM = M, pN = N, pK = K, pKTP = KTP, pKS = KS;
-    const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS};
+    int32_t pM = M, pN = N, pK = K, pKTP = KTP, pKS = KS, pL2 = l2swiz;
+    const void *params[] = {&pa,     &pb, &pws, &pc, &pM,
+                            &pN,     &pK, &pKTP, &pKS, &pL2};
     VkCudaLaunchInfoNV li{VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV};
     li.function = fn_gemm;
     li.gridDimX = N / 128; li.gridDimY = M / 128; li.gridDimZ = KS;
     li.blockDimX = 128; li.blockDimY = 1; li.blockDimZ = 1;
-    li.sharedMemBytes = 49152; li.paramCount = 9; li.pParams = params;
+    li.sharedMemBytes = 49152; li.paramCount = 10; li.pParams = params;
 
     VkCudaLaunchInfoNV ri{VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV};
     uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;

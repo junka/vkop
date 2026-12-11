@@ -2614,8 +2614,9 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // fills only what it needs, so a reordered enum would silently send a bf16
     // operand read down the fp16 kernel. The byte dtypes (kS8/kE4M3/kE5M2)
     // share the same 128x128x32 geometry but take a per-column scale and stage
-    // B as raw bytes; their enum values are pinned too (the module's function
-    // table is indexed by them).
+    // B as raw bytes; kNvfp4 takes the two-level table and stages packed
+    // nibbles. All their enum values are pinned too (the module's function
+    // table is indexed by them, so a new member MUST be appended, not inserted).
     vkop::cuda::GemmF16 g;
     EXPECT_EQ(g.dtype, vkop::cuda::GemmDType::kF16);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kF16), 0);
@@ -2623,4 +2624,8 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kS8), 2);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE4M3), 3);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE5M2), 4);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kNvfp4), 5);
+    // A default-constructed GemmF16 carries no NVFP4 scale pointers either.
+    EXPECT_EQ(g.scale, 0u);
+    EXPECT_EQ(g.gscale, 0u);
 }

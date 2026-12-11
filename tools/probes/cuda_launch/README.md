@@ -178,7 +178,10 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   `VKOP_CUDA_ARCH`, default sm_89) and `tools/ptx_to_header.py` embeds it as a
   C header, so no CUDA runtime is linked — the PTX is the artifact, the driver
   JITs it. Gated by `-DVKOP_CUDA_BRIDGE=ON` (needs nvcc at configure time);
-  off (default) leaves the header's stubs, exactly like MetalBridge.
+  off (default) leaves the header's stubs, exactly like MetalBridge. A second
+  kernel, `kernels/gemm_tma.cu`, is compiled the same way against
+  `VKOP_CUDA_ARCH_TMA` (defaults to `VKOP_CUDA_ARCH`) and embedded beside it;
+  see "TMA staging" below.
 - `core/CudaBridge.{hpp,cpp}` — `supported()` (device has one of the two
   extensions that load a CUDA module, and the module compiled),
   `gemm_f16_eligible(M,N,K,ks)` (the 128x128x32 geometry contract), and
@@ -200,7 +203,10 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   `VKOP_CUDA_FULL_GRID` (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M
   lm_head shape — where the probe measured +51%. `VKOP_CUDA=0` turns the whole
   route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` / `cuda_s8[_sk]` /
-  `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype.
+  `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype. A separate **TMA arm** (dense
+  16-bit, `ks == 1`, `VKOP_CUDA_TMA=1`, sm_90+ builds only) can serve the same
+  shape; see "TMA staging" below. It keeps the same route tags because it is
+  still the fp16/bf16 dtype, not a new path.
 
 Two things the wiring had to get right, both invisible in the probe:
 
@@ -378,6 +384,69 @@ double from the same bytes). Correctness on b3 — 0/2000 bad on every row:
 | 128,4096,4096 | 8 | e4m3 | 0 |
 
 
+### NVFP4 weights (E2M1 nibbles, two scale levels), 2026-12-11
+
+The byte family's shape with two differences, both on B. The op's contract is
+`[A_fp16, B_nibble, block_scale, global_scale]` (`ops/Matmul.hpp:918`):
+
+- **B is E2M1 nibbles**, two per byte along N (element 2i in the low nibble,
+  2i+1 in the high — ONNX `FLOAT4E2M1` order), `[K][N/2]` bytes. The decode is
+  the 16-entry table the Vulkan kernels share; here it is arithmetic (below).
+- **Two scale levels.** One fp32 for the whole tensor, and one e4m3 **byte** per
+  (16-value K block, column) in a `[K/16][N]` table. Both fold into the *dequant*,
+  not the epilogue: unlike the byte family's per-column scale, an NVFP4 block
+  scale **varies with K**, so it has to multiply the decoded weight before the
+  mma. The 16-K block boundary never straddles the BK=32 stage (32 % 16 == 0).
+
+So B is staged as packed nibbles (`[BK][BN/2]` bytes, half the byte family's raw
+stage) and dequantized into the *same* swizzled fp16 tile; the block scale is
+looked up per 8-column chunk inside that dequant (`gemm_nvfp4_body`,
+`deq4_8`). smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB (`NVSTAGES`,
+default 2 = 36 KiB). Registers 218, zero spills.
+
+**THE TRAP this cost: a `const float cb[16]` E2M1 table indexed by a per-lane
+code lowers to LOCAL memory on nvcc** (161 `ld.local`/`st.local` in the PTX),
+which made the whole GEMM local-memory-bound — it ran *slower* than the very
+`tiled` route it replaces (2.87 vs 1.79 ms at M=1024). The fix is arithmetic:
+the magnitude is `E1E0.M` with bias 1, so the fp32 fields slide directly
+(`exp = (m>>1)+126`, mantissa `m&1`), `e ? norm : 0.5*m` is one `selp`, and the
+sign is code bit 3. Local memory dropped to 0 and the kernel beat Vulkan by 5x+.
+A per-kernel `grep -c ld.local` on the PTX is the check — this table pattern is
+the same shape of bug `lowbit_decode.comp` notes for the Metal WIDE GEMV.
+
+**In-engine A/B (b3, 2026-12-11), `bench_matmul` with `BENCH_W4=nvfp4`,
+`VKOP_MATMUL_ROUTE=1`, interleaved in one binary** (`VKOP_CUDA=0` = Vulkan
+`tiled`). The bench's ramp probe passed on every row (O[1]=1024, O[N-1]=-12288,
+`down` 3072/-36864 — identical to `tiled`, so the decode is column-exact):
+
+| shape (K, N) | M | cuda ms | `tiled` ms | speedup |
+|---|---|---|---|---|
+| 2048,2048 | 128 | 0.088 | 0.335 | **3.8x** |
+| 2048,151936 | 128 | 2.722 | 16.070 | **5.9x** |
+| 2048,2048 | 1024 | 0.335 | 1.785 | **5.3x** |
+| 2048,151936 | 1024 | 18.44 | 94.00 | **5.1x** |
+| 2048,2048 | 4096 | 1.072 | 6.828 | **6.4x** |
+| 2048,6144 | 4096 | 2.979 | 18.17 | **6.1x** |
+
+Against fp16 the NVFP4 weight is ~1.6x *slower* at the same shape (0.335 vs
+0.207 ms at 1024/K=2048/N=2048) — the dequant does two scale multiplies and a
+`selp` decode per element, and the halved B traffic does not repay it at these
+sizes. The point is the 5-6x over what the engine does *today* for an NVFP4
+weight (the scalar `tiled` fp32 kernel).
+
+`nvfp4_probe.cpp` pins the contract (A fp16, B nibbles, block table, global
+scale; reference in double from the same codes and scales). Correctness on b3 —
+0/2000 bad on every row, including odd N=384 and all four split-K values:
+
+| shape (M,N,K) | ks | worst rel |
+|---|---|---|
+| 256,256,128 | 1 | 6.9e-04 |
+| 256,384,256 | 2 | 7.0e-04 |
+| 512,512,512 | 8 | 7.2e-04 |
+| 384,256,256 | 4 | 7.5e-04 |
+| 128,128,64 | 1 | 6.7e-04 |
+
+
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
 Thor (GB10B, `cc 10.1`, 14 SM, driver 581.4.0, standard Vulkan 1.4.311) does
@@ -431,6 +500,50 @@ was `MINBLK=2` (2 CTA/SM, 64.9 vs 50.4), but on Thor `MINBLK=2` measures
 19.8 TF/s vs 20.7 for the shipped `MINBLK=1`. The shipped kernel keeps
 `MINBLK=1`; a per-arch override would be the follow-up if Thor prefill ever
 becomes a target.
+
+### TMA staging (sm_90+ only), 2026-12-11
+
+`kernels/gemm_tma.cu` is a second, arch-guarded kernel that stages both tiles
+with `cp.async.bulk.tensor.2d` + `mbarrier` instead of the `cp.async.cg` walk.
+The whole file is inside `#if __CUDA_ARCH__ >= 900`, so an **sm_89 (b3/Ada)
+build compiles it to nothing**: the embedded PTX has no `.entry`, the bridge's
+function-create fails, and b3 stays on the cp.async kernel with zero TMA code
+(verified: b3's binary has no `vkop_gemm_tma_*` entry, and its 1024x4096x4096
+time is flat at 0.716 ms with `VKOP_CUDA_TMA` 0 or 1).
+
+**Routing through the real bridge (not the probe).** `gemm_f16` dispatches the
+TMA kernel for dense fp16/bf16 when all of: `VKOP_CUDA_TMA` is set, the TMA
+module loaded (`createModule(tma)` + both entries succeed, so only on a device
+whose build embedded an sm_90+ blob), and `ks == 1` (the kernel has no split-K
+arm). It builds the two `CUtensorMap`s on the host with `cuTensorMapEncodeTiled`
+from a lazily-`dlopen`'d `libcuda.so.1` — a runtime dependency the NVX cp.async
+path does not have, so it is loaded **only** on an explicit request. Any failure
+(no libcuda, more than one CUDA device, or a BDA the driver will not take as a
+CUDA pointer) falls straight back to cp.async with no state changed. Descriptors
+use `SWIZZLE_NONE` (identity row-major shared), the layout the kernel was
+validated against.
+
+**Validated on Thor (nv118, cc 10.1, NVX):** bit-exact on the `bench_matmul`
+probe (`A` all ones, `B[k][j]=wpat(j)` → `K*wpat(j)`) for fp16 and bf16 at
+m=1024 and 2048, N=K=4096: `O[0]=-12288, O[1]=-8192, O[N-1]=-12288`, exactly
+`4096*(0,1,6 mod 7 - 3)`. Not split-K, so the route tag stays `cuda_f16` /
+`cuda_bf16` (no `_sk`).
+
+**It is a correctness milestone, not a perf win yet.** Identity layout at a
+single stage measures **9.0-9.3 TF/s** at 4096³ vs the shipped cp.async
+pipeline's **19.3 TF/s** (measured back-to-back on the same board) — bank
+conflicts in the unswizzled shared tile and no copy/compute overlap. The
+measured TMA swizzles (A 64 B rows `seg ^= (row>>1)&3`, B 128 B rows
+`seg ^= row&7`) and a multi-stage mbarrier pipeline are the step that would make
+it a route; that pipelined draft was not bit-clean and is not shipped.
+
+**Building the TMA PTX for Thor uses `sm_90`, not `sm_101`.** nvcc has no
+`sm_101` target (CUDA 13.3 tops out at sm_100/103/110/120), and a `.version 8.0
+/ .target sm_90` blob JITs to cc 10.1 correctly — that is the exact artifact
+validated on the board. So `-DVKOP_CUDA_ARCH=sm_89 -DVKOP_CUDA_ARCH_TMA=sm_90`.
+The `.version 8.7` ceiling (the driver's embedded ptxas) applies to *every*
+target including sm_89; CUDA 12.0's `-ptx` emits `.version 8.0`, which loads
+fine.
 
 ## THE TRAP (cost a whole session)
 

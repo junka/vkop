@@ -1495,7 +1495,7 @@ class MatMulBuffer : public BufferFactory {
         // after Metal (Apple-only, disjoint there) and before the bf16/coopmat
         // routes it replaces on an NVIDIA device. See try_cuda.
         if (try_cuda(inputs, outputs, weight_int4, weight_byte, act_bf16,
-                     scale_index, rank_b, batch, m, n, k)) {
+                     scale_index, rank_b, batch, m, n, k, group_size)) {
             return;
         }
 
@@ -5500,7 +5500,7 @@ class MatMulBuffer : public BufferFactory {
                   const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                   bool weight_4bit, bool weight_byte, bool act_bf16,
                   size_t scale_index, int rank_b, int batch, int m, int n,
-                  int k) {
+                  int k, int group_size) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
             return e ? std::atoi(e) : 128;
@@ -5520,7 +5520,7 @@ class MatMulBuffer : public BufferFactory {
         const core::ElemKind bk = inputs[1]->elem_kind();
         const core::ElemKind ck = outputs[0]->elem_kind();
         cuda::GemmDType dt = cuda::GemmDType::kF16;
-        bool dense16 = false, byte = false;
+        bool dense16 = false, byte = false, nvfp4 = false;
         if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
@@ -5532,12 +5532,13 @@ class MatMulBuffer : public BufferFactory {
             dense16 = true;
         } else if (ak == core::ElemKind::kFloat16 &&
                    ck == core::ElemKind::kFloat16) {
-            // Byte weight only (weight_byte is checked below): fp16 A, byte B,
-            // fp16 out, plus the per-column scale.
+            // Quantized weight only: fp16 A, fp16 out. A byte weight carries a
+            // per-column scale; an NVFP4 weight carries the two-level table.
             switch (bk) {
             case core::ElemKind::kInt8: dt = cuda::GemmDType::kS8; byte = true; break;
             case core::ElemKind::kFloat8E4M3FN: dt = cuda::GemmDType::kE4M3; byte = true; break;
             case core::ElemKind::kFloat8E5M2: dt = cuda::GemmDType::kE5M2; byte = true; break;
+            case core::ElemKind::kFloat4E2M1: dt = cuda::GemmDType::kNvfp4; nvfp4 = true; break;
             default: break;
             }
         }
@@ -5550,7 +5551,17 @@ class MatMulBuffer : public BufferFactory {
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
         const bool dense_ok = dense16 && inputs.size() == 2;
-        if ((!byte_ok && !dense_ok) || weight_4bit || transB_ || rank_b != 2 ||
+        // NVFP4 needs all four operands: [A, B_nibble, block_scale, global_scale]
+        // with the block table an e4m3 byte per (16-K block, column) and the
+        // global scale a single fp32. The kernel dequantizes nibbles with both
+        // scales in the B stage, so it never reaches the epilogue.
+        const bool nvfp4_ok =
+            nvfp4 && !col_bias_ && inputs.size() == 4 && group_size == 16 &&
+            inputs[2] != nullptr && inputs[3] != nullptr &&
+            inputs[2]->elem_kind() == core::ElemKind::kFloat8E4M3FN &&
+            inputs[3]->elem_kind() == core::ElemKind::kFloat32;
+        if ((!byte_ok && !dense_ok && !nvfp4_ok) ||
+            (weight_4bit && !nvfp4) || transB_ || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
@@ -5560,12 +5571,12 @@ class MatMulBuffer : public BufferFactory {
                 fprintf(stderr,
                         "[cuda] decline w4=%d wb=%d bf16=%d tB=%d rb=%d epi=%d "
                         "da=%d sm=%d cb=%d sw=%d nin=%zu b=%d rows=%d/%d "
-                        "fn=%d,%d,%d sup=%d\n",
+                        "fn=%d,%d,%d g=%d sup=%d\n",
                         (int)weight_4bit, (int)weight_byte, (int)act_bf16,
                         (int)transB_, rank_b, (int)epi_bias_, (int)down_act_,
                         (int)attn_softmax_, (int)col_bias_, (int)swiglu_,
                         inputs.size(), batch, rows, min_rows,
-                        (int)ck, (int)ak, (int)bk, (int)supported);
+                        (int)ck, (int)ak, (int)bk, group_size, (int)supported);
             return false;
         }
         // Split-K only when the (N/128)*(M/128) grid underfills the machine:
@@ -5598,6 +5609,47 @@ class MatMulBuffer : public BufferFactory {
         g.K = k;
         g.ks = ks;
         g.dtype = dt;
+        // L2-aware workgroup swizzle. The kernel's default row-major launch
+        // makes one wavefront of CTAs span many N tiles over few M rows, so a
+        // given B column block is touched by every M row and evicted long
+        // before the next row arrives -- B is then re-read once per M tile, a
+        // factor of the grid's M extent. Remapping a concurrent band onto a
+        // compact rectangle keeps that B block hot across the M rows.
+        //
+        // On by default for the weight-bearing dtypes (dense 16-bit and the
+        // byte weights). Measured on b3 / RTX 4000 Ada (cp.async GEMM, warm,
+        // interleaved, GPU lock held), ms at band 0 vs band 16:
+        //     fp16  K2048 N151936 M1024   15.83 -> 12.37   1.28x  lm_head-like
+        //     fp16  K4096 N16384  M1024    3.50 ->  2.61   1.34x
+        //     fp16  K4096 N12288  M512     1.29 ->  0.96   1.35x
+        //     fp16  K4096 N4096   M4096    2.51 ->  2.51   1.00x  B resident
+        //     fp16  K4096 N2048   M32768   9.70 ->  9.69   1.00x  A-heavy
+        //     fp16  K2048 N4096   M128     0.115 -> 0.118  0.97x
+        //     bf16  (same three as above)         1.28-1.34x / 1.00x
+        //     int8  K2048 N151936 M1024   15.15 -> 14.33   1.06x  (3 runs each)
+        //     int8  K4096 N16384  M1024    3.18 ->  3.09   1.03x
+        //     int8  K4096 N4096   M4096    2.96 ->  2.99   0.99x
+        //     nvfp4 K4096 N16384  M1024    3.99 ->  3.89   1.03x
+        // No shape measured worse than ~3%, so this is not gated on the working
+        // set. An earlier version keyed it on B not fitting L2, but that made
+        // the loss come from the narrow band it picked: band 2 is the only
+        // width that loses on square grids, 4 and up tie there.
+        //
+        // 16 matches vk_cooperative_matrix_perf's default (--swizzle=16).
+        // VKOP_CUDA_L2SWIZ overrides (0 = off, for A/B runs).
+        {
+            static const int swiz_env = [] {
+                const char *e = std::getenv("VKOP_CUDA_L2SWIZ");
+                return e ? std::atoi(e) : -1;
+            }();
+            if (swiz_env >= 0) {
+                g.l2swiz = swiz_env;
+            } else {
+                // Every kernel this bridge dispatches has the swizzle compiled
+                // in, and every dtype measured neutral-or-better.
+                g.l2swiz = 16;
+            }
+        }
         // objs_[0..2] = output, A, B, bound at the call site (same as the
         // Metal route reads them).
         auto a = as_vk_buffer(objs_[1]);
@@ -5627,6 +5679,25 @@ class MatMulBuffer : public BufferFactory {
             if (!sc) return false;
             g.scale = sc->getDeviceAddress();
             if (!g.scale) return false;
+        } else if (nvfp4) {
+            // NVFP4's two scale levels: the [K/16][N] e4m3 block table in the
+            // B-scale slot and the one fp32 global factor. Same binds as
+            // try_metal4's nvfp4 arm (inputs[2] and inputs[3]).
+            const auto bind = [&](size_t i) {
+                dispatch_by_dtype(inputs[i]->dtype(), [&](auto dummy) {
+                    using T = decltype(dummy);
+                    bind_ssbo<T>(inputs[i], /*is_output=*/false);
+                });
+                return as_vk_buffer(objs_.back());
+            };
+            auto blk = bind(2);
+            if (!blk) return false;
+            g.scale = blk->getDeviceAddress();
+            if (!g.scale) return false;
+            auto gsc = bind(3);
+            if (!gsc) return false;
+            g.gscale = gsc->getDeviceAddress();
+            if (!g.gscale) return false;
         }
 
         if (ks > 1) {
@@ -5655,11 +5726,12 @@ class MatMulBuffer : public BufferFactory {
         // recording, so the surrounding dispatches see it as one more pass.
         m_cmd_->fullMemoryBarrier();
         const char *base =
-            dt == cuda::GemmDType::kBF16   ? "cuda_bf16"
-            : dt == cuda::GemmDType::kS8   ? "cuda_s8"
-            : dt == cuda::GemmDType::kE4M3 ? "cuda_e4m3"
-            : dt == cuda::GemmDType::kE5M2 ? "cuda_e5m2"
-                                           : "cuda_f16";
+            dt == cuda::GemmDType::kBF16    ? "cuda_bf16"
+            : dt == cuda::GemmDType::kS8    ? "cuda_s8"
+            : dt == cuda::GemmDType::kE4M3  ? "cuda_e4m3"
+            : dt == cuda::GemmDType::kE5M2  ? "cuda_e5m2"
+            : dt == cuda::GemmDType::kNvfp4 ? "cuda_nvfp4"
+                                            : "cuda_f16";
         char tag[32];
         snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
         set_route(tag, batch, m, n, k, 1);

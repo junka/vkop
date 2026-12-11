@@ -56,20 +56,40 @@ namespace cuda {
 //     during staging and the scale folds into the epilogue, so the MMA is
 //     still plain fp16 (m16n8k16). This is deliberately NOT the 8-bit mma
 //     (m16n8k32), which would need both operands 8-bit and a [N][K] B tile.
+//   * NVFP4 weight (E2M1 nibbles): the contract [A_fp16, B_nibble,
+//     block_scale, global_scale]. Two scale levels: one fp32 for the whole
+//     tensor, and one e4m3 byte per (16-value K block, column) in a [K/16][N]
+//     table. B is two nibbles per byte along N (ONNX FLOAT4E2M1 order) and is
+//     dequantized to fp16 during staging with BOTH scales applied -- unlike
+//     the per-column byte scale, a block scale varies with K, so it cannot
+//     wait for the epilogue.
 //
 // The operand addresses are VkDeviceAddress values (BDA). vkop's tensors are
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
-enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2 };
+enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4 };
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
     VkDeviceAddress ws = 0;  // [ks, M, N] fp32 partials; unused when ks == 1
-    // Per-output-column dequant scale (fp32[N]). Read only by the byte dtypes;
-    // the 16-bit dtypes ignore it (may be 0).
+    // Per-output-column dequant scale (fp32[N]) for the byte dtypes, or the
+    // [K/16][N] e4m3 block-scale table for NVFP4. The 16-bit dtypes ignore it
+    // (may be 0).
     VkDeviceAddress scale = 0;
+    // The per-tensor fp32 factor NVFP4's block scales ride on (one float).
+    // Read only by kNvfp4; other dtypes ignore it (may be 0).
+    VkDeviceAddress gscale = 0;
     int M = 0, N = 0, K = 0;
     int ks = 1;
+    // L2 band width in N tiles for the workgroup schedule, 0 = plain
+    // row-major. Set it only when the WEIGHT (B, K*N*2 bytes) does not fit the
+    // device's L2 -- that is the only regime where it measured ahead (b3 /
+    // RTX 4000 Ada, 48 MB L2, cp.async GEMM, warm, interleaved):
+    //     B fits:      4096x4096x4096 61.8 -> 59.6,  8192x2048x4096 62.0 -> 62.1
+    //     B does not:  1024x16384x4096 39.1 -> 61.0, 512x32768x2048 36.9 -> 55.6
+    // 2-8 all measured within a few percent of each other; 2 is the default
+    // pick because it also behaves at small gridN.
+    int l2swiz = 0;
     GemmDType dtype = GemmDType::kF16;
 };
 
@@ -90,6 +110,13 @@ bool gemm_f16_eligible(int M, int N, int K, int ks);
 // current command buffer); the caller orders it against the surrounding
 // dispatches. No host work beyond the vkCmdCudaLaunchKernelNV calls: the
 // module/function are created once per device and cached.
+//
+// A dense fp16/bf16, ks == 1 shape may instead take the TMA kernel
+// (gemm_tma.cu), on an NVX device and only when VKOP_CUDA_TMA is set and the
+// build embedded an sm_90+ blob. It encodes two CUtensorMaps via libcuda
+// (dlopen'd lazily) and falls back to the cp.async kernel if anything is
+// missing; the shared tile is SWIZZLE_NONE. Bit-exact on Thor, ~2x slower than
+// cp.async at this identity single-stage layout (see the cuda_launch README).
 void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd);
 #else
 inline bool supported(VulkanDevice *) { return false; }
