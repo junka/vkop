@@ -20,7 +20,8 @@ int main(int argc,char**argv){
   int KS=1; int l2=0;
   DRV(cuInit(0));
   CUdevice dev; DRV(cuDeviceGet(&dev,0));
-  CUcontext ctx; DRV(cuCtxCreate(&ctx,0,dev));
+  CUcontext ctx;
+  DRV(cuDevicePrimaryCtxRetain(&ctx, dev));   // CUDA 13: cuCtxCreate is v4
   CUmodule mod; DRV(cuModuleLoad(&mod,cub));
   CUfunction fn; DRV(cuModuleGetFunction(&fn,mod,"vkop_gemm_f16_swz"));
   // opt in to the full 228 KiB dynamic smem (the point of this path)
