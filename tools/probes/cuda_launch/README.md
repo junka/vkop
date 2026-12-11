@@ -733,6 +733,67 @@ trustworthy. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
 function/submit results above; run it with
 `VK_ICD_FILENAMES=$HOME/vkstdlib14/nvidia.json LD_PRELOAD=$HOME/vkstdlib/libvulkan.so.1`.
 
+### The libcuda fallback bridge: proven end to end (2026-12-11)
+
+The NVX path is capped at `maxComputeSharedMemorySize = 49152` and cannot run
+tcgen05, so its best GEMM tops out at the legacy-HMMA range. A **last-resort**
+bridge can escape both: launch the SAME cp.async kernel from a real libcuda
+context (a separate CUDA stream), which has the full `sharedMemPerBlockOptin`
+(228 KiB) and can run `tcgen05` from a precompiled cubin. The whole chain is
+proven on Thor; the probes are here so it can be re-run.
+
+**The one hard problem was memory, not compute.** A libcuda context has its
+own GPU page tables, so it cannot touch a Vulkan BDA address directly — the two
+runtimes happen to share physical UMA, but not virtual addresses:
+
+| approach | result |
+|---|---|
+| libcuda kernel writes a **Vulkan BDA address** | ✗ `cuCtxSynchronize` = **700 `ILLEGAL_ADDRESS`** |
+| Vulkan dmabuf → CUDA **legacy** `cuImportExternalMemory` | ✗ **201 `INVALID_VALUE`** |
+| Vulkan dmabuf → CUDA **VMM** `cuMemImportFromShareableHandle` | ✓ imports, bytes match |
+| CUDA dmabuf (VMM `cuMemCreate` + export) → Vulkan `vkAllocateMemory` import | ✓ imports, bytes match |
+
+So **both directions of dmabuf sharing work through the VMM API**; only the
+legacy `cuImportExternalMemory` entry point is broken on this driver. That means
+the fallback can use vkop's existing device buffers in place (no copy): the
+buffer is allocated exportable (`VkExportMemoryAllocateInfo`,
+`DMA_BUF`), `vkGetMemoryFdKHR` gives an fd, and libcuda imports it with
+`cuMemImportFromShareableHandle` + `cuMemAddressReserve`/`cuMemMap`/
+`cuMemSetAccess`. Buffers must be **2 MiB-aligned** (`cuMemGetAllocationGranularity`).
+
+**The payload — `fallback_e2e.cpp` — is the shipped kernel, unchanged.** It
+exports A/B/C from Vulkan as dmabuf, imports them into libcuda, and runs
+`vkop_gemm_f16_swz` (the shipped cp.async kernel, compiled to a cubin) at
+`STAGES=4`:
+
+```
+Vulkan exportable buffers: A fd=26(2 MiB) B fd=27 C fd=28
+CUDA imported A=0xfb1800000 B=0xfb1a00000 C=0xfb1c00000
+launch(smem=65536)=0
+RESULT gemm_swz_s4.cubin M=512 N=512 K=512 smem=65536: bad=0 maxerr=0.0000
+FALLBACK END-TO-END OK
+```
+
+That launch uses **65536 B of dynamic shared memory — which NVX rejects with
+DEVICE_LOST** (its cap is 49152). So the fallback's concrete win over the
+current bridge is the deeper pipeline the smem cap forbade, not a new kernel;
+it is bit-identical because it is the same code. (tcgen05 through libcuda is
+possible too — a precompiled cubin runs — but the shipped kernel does not use
+it; that would be a separate kernel, and is what would close the gap to cuBLAS's
+130 TF/s.)
+
+**Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
+foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
+ordered after its timeline value, and makes the next segment wait on the
+returned value — exactly the semaphore handoff a libcuda stream needs. The
+fallback adds: a `cuCtx`/stream created once per device; import each operand's
+dmabuf fd on the host before the launch; `cuLaunchKernel` on the CUDA stream,
+which waits on the incoming Vulkan timeline semaphore (exported as a CUDA
+external semaphore) and signals one the next Vulkan submit waits on. It is
+strictly a fallback: only when the NVX route is unavailable or the shape wants
+the deeper pipeline, and gated behind an env flag, so the shipped path is
+unchanged.
+
 ## THE TRAP (cost a whole session)
 
 **The `VkDevice` MUST be created with at least one queue
