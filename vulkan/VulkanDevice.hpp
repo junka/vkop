@@ -741,10 +741,14 @@ class VulkanDevice {
     // cooperativeMatrixFlexibleDimensionsMaxDimension.
     //
     // `sint8` picks the SINT8/SINT8->SINT32 row; false picks fp16->fp32.
-    bool supports_cm2_tile(uint32_t M, uint32_t N, uint32_t K,
-                           bool sint8) const {
+    // `wg` is the kernel's local_size_x. The table lists granularities per
+    // workgroup size, so a row for a different size is not a match -- Ada
+    // answers wg=32 with M%16 N%16 and wg=256 with M%32 N%32.
+    bool supports_cm2_tile(uint32_t M, uint32_t N, uint32_t K, bool sint8,
+                           uint32_t wg) const {
         for (const auto &p : cm2_flex_props_) {
-            if (p.scope != VK_SCOPE_WORKGROUP_KHR) {
+            if (p.scope != VK_SCOPE_WORKGROUP_KHR ||
+                p.workgroupInvocations != wg) {
                 continue;
             }
             if (p.MGranularity == 0 || p.NGranularity == 0 ||
@@ -774,12 +778,21 @@ class VulkanDevice {
     cm2_flexible_props() const {
         return cm2_flex_props_;
     }
-    // The K granularity for a dtype. core/KernelSelect's DeviceTraits carries
-    // these as scalars (the selector is pure and has no device handle), so this
-    // is what device_traits_from() reads. 0 = no such row was enumerated.
-    uint32_t cm2_flex_k_granularity(bool sint8) const {
+    // The K granularity for a dtype at a given local workgroup size.
+    // core/KernelSelect's DeviceTraits carries these as scalars (the selector is
+    // pure and has no device handle), so this is what device_traits_from()
+    // reads. 0 = no such row was enumerated.
+    //
+    // `wg` is REQUIRED, not defaulted: the table is keyed on it (the spec calls
+    // workgroupInvocations "the number of invocations in the local workgroup
+    // when this combination of values is supported" and provides several rows
+    // when several sizes are), and on Ada the granularities differ between
+    // them. A default would let a caller silently pick whichever row the driver
+    // happens to return first, which is the hole this parameter closes.
+    uint32_t cm2_flex_k_granularity(bool sint8, uint32_t wg) const {
         for (const auto &p : cm2_flex_props_) {
-            if (p.scope != VK_SCOPE_WORKGROUP_KHR || p.KGranularity == 0) {
+            if (p.scope != VK_SCOPE_WORKGROUP_KHR || p.KGranularity == 0 ||
+                p.workgroupInvocations != wg) {
                 continue;
             }
             if (sint8) {
@@ -796,19 +809,23 @@ class VulkanDevice {
         }
         return 0;
     }
-    // The M/N granularity (identical across the workgroup rows on every device
-    // seen so far, but read from the table rather than assumed).
-    uint32_t cm2_flex_m_granularity() const {
+    // The M/N granularity at a given local workgroup size. Was "identical
+    // across the workgroup rows on every device seen so far" -- that is not
+    // true on Ada, where wg=32 lists M%16 and wg=256 lists M%32, so this reads
+    // the row for the kernel's actual size rather than the first one.
+    uint32_t cm2_flex_m_granularity(uint32_t wg) const {
         for (const auto &p : cm2_flex_props_) {
-            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.MGranularity != 0) {
+            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.MGranularity != 0 &&
+                p.workgroupInvocations == wg) {
                 return p.MGranularity;
             }
         }
         return 0;
     }
-    uint32_t cm2_flex_n_granularity() const {
+    uint32_t cm2_flex_n_granularity(uint32_t wg) const {
         for (const auto &p : cm2_flex_props_) {
-            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.NGranularity != 0) {
+            if (p.scope == VK_SCOPE_WORKGROUP_KHR && p.NGranularity != 0 &&
+                p.workgroupInvocations == wg) {
                 return p.NGranularity;
             }
         }

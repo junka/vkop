@@ -4791,8 +4791,10 @@ class MatMulBuffer : public BufferFactory {
             return nullptr;
         }
         // A workgroup-scope cooperative matrix requires local size <= the
-        // reported ceiling; both tiles are 256 threads.
-        if (tr.coopmat2_max_workgroup < 256) {
+        // reported ceiling; both tiles are kCoopmatCm2WorkgroupSize threads.
+        // The same constant is the flexible-dimensions table key the selector
+        // reads, so this cannot disagree with the geometry gate.
+        if (tr.coopmat2_max_workgroup < core::kCoopmatCm2WorkgroupSize) {
             return nullptr;
         }
         if (refused || no_bytes) {

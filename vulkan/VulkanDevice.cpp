@@ -1877,10 +1877,10 @@ void VulkanDevice::dumpShaderCapabilities() const {
     // refuse" is answerable without a debugger.
     std::fprintf(stderr,
                  "[devcaps] %-30s M%%%u N%%%u K%%%u(int8)/%u(fp16) "
-                 "max_dim=%u int8=%s fp16=%s\n",
+                 "max_dim=%u wg=%u int8=%s fp16=%s\n",
                  "cm2_geometry", t.coopmat2_flex_m, t.coopmat2_flex_n,
                  t.coopmat2_flex_k, t.coopmat2_flex_k_f16,
-                 t.coopmat2_flex_max_dim,
+                 t.coopmat2_flex_max_dim, t.coopmat2_flex_wg,
                  t.coopmat2_int8_geometry ? "yes" : "no",
                  t.coopmat2_fp16_geometry ? "yes" : "no");
     // The profile's cm2 arms: this is what the selector and ops/MatMul both

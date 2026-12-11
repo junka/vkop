@@ -145,16 +145,32 @@ struct DeviceTraits {
     // which every cooperative_matrix_geometry_ok() query rejects.
     //
     // MEASURED (Ada, driver 620.73.04): workgroup-scope rows are
-    //   M%16 N%16 K%16   (float)
-    //   M%16 N%16 K%32   (SINT8/UINT8/fp8)
+    //   M%16 N%16 K%16   (float)            wg=0 (subgroup) and wg=32/64
+    //   M%16 N%16 K%32   (SINT8/UINT8/fp8)  wg=0 and wg=32/64
+    //   M%32 N%16 K%16/K%32                 wg=128
+    //   M%32 N%32 K%16/K%32                 wg=256
     // so the int8 kernel's CK=32 is listed and CK=64 is NOT -- a -DCK=64 build
     // still ran and was 3.4% faster, i.e. undefined behaviour that happened to
     // agree. That is why the gate below exists rather than a comment.
+    //
+    // These are the granularities for the kernel's OWN workgroup size
+    // (kCoopmatCm2WorkgroupSize), not for the first row the driver returns.
+    // The spec makes workgroupInvocations an exact match, and lists separate
+    // rows per supported size precisely because the granularities differ --
+    // answering from the wg=32 row would check M%16 N%16 against a
+    // local_size_x = 256 kernel that the driver only admits at M%32 N%32.
+    // The shipped 64x64 tile happens to satisfy both, which is why this was
+    // latent; a 16-multiple-not-32 tile would have slipped through.
     uint32_t coopmat2_flex_m = 0;
     uint32_t coopmat2_flex_n = 0;
     uint32_t coopmat2_flex_k = 0;   // the int8 (SINT8->SINT32) K granularity
     uint32_t coopmat2_flex_k_f16 = 0; // the fp16->fp32 K granularity
     uint32_t coopmat2_flex_max_dim = 0; // flexibleDimensionsMaxDimension
+    // The local workgroup size those three were read for. 0 means no row for
+    // this size was enumerated, which cooperative_matrix_geometry_ok treats as
+    // "no geometry" -- a device that lists wg=128 only must not admit a
+    // 256-invocation kernel on the strength of the 128 row.
+    uint32_t coopmat2_flex_wg = 0;
     // True when the SINT8/SINT8->SINT32 workgroup row was enumerated at all.
     // Distinct from `coopmat2` (the feature bits): a driver can enable the
     // features and list no integer workgroup geometry.
@@ -183,9 +199,19 @@ struct DeviceTraits {
 // A geometry is legal when it is a multiple of every granularity and no
 // dimension exceeds flexibleDimensionsMaxDimension. Granularity 0 means nothing
 // was enumerated, so the answer is "no" rather than a divide-by-zero.
+//
+// `wg` is the kernel's local_size_x, and it has to match: the driver lists
+// granularities PER WORKGROUP SIZE (the spec: workgroupInvocations is "the
+// number of invocations in the local workgroup when this combination of values
+// is supported", with multiple rows when several sizes are). A missing wg row
+// is a "no", not an "any size will do" -- testing the wg=32 row for a
+// 256-invocation kernel checks a granularity the driver never promised it.
 inline bool cooperative_matrix_geometry_ok(const DeviceTraits &t, uint32_t M,
-                                           uint32_t N, uint32_t K,
-                                           bool sint8) {
+                                           uint32_t N, uint32_t K, bool sint8,
+                                           uint32_t wg) {
+    if (wg == 0 || t.coopmat2_flex_wg != wg) {
+        return false;
+    }
     const uint32_t gm = t.coopmat2_flex_m, gn = t.coopmat2_flex_n;
     const uint32_t gk = sint8 ? t.coopmat2_flex_k : t.coopmat2_flex_k_f16;
     if (gm == 0 || gn == 0 || gk == 0) {
@@ -672,12 +698,28 @@ constexpr int kCoopvecKBlk = VKOP_COOPVEC_KBLK;
 #ifndef VKOP_CM2_TILE_N
 #define VKOP_CM2_TILE_N 64
 #endif
+#ifndef VKOP_CM2_WG_SIZE
+#define VKOP_CM2_WG_SIZE 256
+#endif
 constexpr int kCoopmatI8Cm2TileM = VKOP_CM2_TILE_M;
 constexpr int kCoopmatI8Cm2TileN = VKOP_CM2_TILE_N;
 // K is NOT a build switch: 32 is the only granularity Ada lists for SINT8 and
 // 16 for fp16 (see the shader's #error and DeviceTraits::coopmat2_flex_k).
 constexpr int kCoopmatI8Cm2TileK = 32;
 constexpr int kCoopmatF16Cm2TileK = 16;
+// The cm2 kernel's local_size_x (matmul_coop_i8_cm2.comp's `layout(local_size_x
+// = 256)`), from the same CMake cache value the shader is compiled with.
+//
+// This is a GEOMETRY input, not just a launch parameter. VK_NV_cooperative_
+// matrix2's flexible-dimensions table is keyed on it: "workgroupInvocations is
+// the number of invocations in the local workgroup when this combination of
+// values is supported", and "for a given type combination, if multiple
+// workgroup sizes are supported there may be multiple
+// VkCooperativeMatrixFlexibleDimensionsPropertiesNV structures with different
+// granularities". Ada lists three such sets -- 32 | 64 invocations at M%16 N%16,
+// 128 at M%32 N%16, 256 at M%32 N%32 -- so a query answered from the wrong row
+// checks the wrong granularity. See cooperative_matrix_geometry_ok.
+constexpr uint32_t kCoopmatCm2WorkgroupSize = VKOP_CM2_WG_SIZE;
 
 // Workgroup width (local_size_x) of the VMM module. The kernel must return
 // BEFORE coopVecMatMulNV for a lane whose activation row is >= M, and that op

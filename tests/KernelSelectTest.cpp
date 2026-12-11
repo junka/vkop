@@ -1609,20 +1609,30 @@ void test_device_profile_csv() {
 void test_coopmat_i8_cm2_route() {
     DeviceTraits dev = traits_dp4a();
     dev.coopmat2 = true;
-    dev.coopmat2_max_workgroup = 256;
+    dev.coopmat2_max_workgroup = kCoopmatCm2WorkgroupSize;
     // Match the native-mma16 (Ada) profile row, which is the one carrying the
     // cm2 flags: DriverKind::kOther + discrete + the 16x16x16 fp16 tile.
     dev.coopmat = true;
     dev.coopmat_fp16_16x16x16 = true;
-    // The cm2 flexible-dimensions geometry, as Ada reports it: M%16 N%16 with
-    // K%32 for SINT8 (and K%16 for fp16), max dimension 1024. The selector
-    // gates on this, so a DeviceTraits without it selects nothing -- which is
-    // the point of pinning it here rather than hiding it behind a device call.
-    dev.coopmat2_flex_m = 16;
-    dev.coopmat2_flex_n = 16;
+    // The cm2 flexible-dimensions geometry as Ada reports it FOR THIS KERNEL'S
+    // WORKGROUP SIZE: wg=256 answers M%32 N%32 with K%32 for SINT8 (K%16 for
+    // fp16), max dimension 1024. The selector gates on this, so a DeviceTraits
+    // without it selects nothing -- which is the point of pinning it here
+    // rather than hiding it behind a device call.
+    //
+    // Note these are the wg=256 numbers, not the wg=32 ones (M%16 N%16) that
+    // the accessors used to return first. A 48-row tile is legal under M%16
+    // and illegal under M%32, so the values below are what makes the tile
+    // check mean something.
+    dev.coopmat2_flex_m = 32;
+    dev.coopmat2_flex_n = 32;
     dev.coopmat2_flex_k = 32;
     dev.coopmat2_flex_k_f16 = 16;
     dev.coopmat2_flex_max_dim = 1024;
+    // The size these rows were read for. The table is keyed on it (Ada answers
+    // wg=32 with M%16 N%16 and wg=256 with M%32 N%32), so a traits object that
+    // does not carry a matching size must select nothing.
+    dev.coopmat2_flex_wg = kCoopmatCm2WorkgroupSize;
     dev.coopmat2_int8_geometry = true;
     dev.coopmat2_fp16_geometry = true;
     MatmulAvailability av = dp4a_modules();
@@ -1754,10 +1764,36 @@ void test_coopmat_i8_cm2_route() {
     // not a multiple of 32 is not, and the dtype flag picks the right row --
     // the fp16 K granularity here is 16, so K=48 passes for fp16 while it
     // fails for SINT8.
-    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 32, true));
-    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true));
-    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 48, false));
-    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true));
+    const uint32_t wg = kCoopmatCm2WorkgroupSize;
+    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 32, true, wg));
+    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true, wg));
+    CHECK(cooperative_matrix_geometry_ok(dev, 64, 64, 48, false, wg));
+    CHECK(!cooperative_matrix_geometry_ok(dev, 64, 64, 48, true, wg));
+
+    // The workgroup-size dimension. Ada's table really is keyed on it -- wg=32
+    // lists M%16 N%16, wg=256 lists M%32 N%32 -- so a kernel that runs 256
+    // invocations must be checked against the 256 row. Both halves matter:
+    // a traits object whose rows were read for another size must refuse, and
+    // a geometry that only the narrower row admits must refuse at wg=256.
+    DeviceTraits wrong_wg = dev;
+    wrong_wg.coopmat2_flex_wg = 128; // rows were read for a different size
+    CHECK(!cooperative_matrix_geometry_ok(wrong_wg, 64, 64, 32, true, wg));
+    p = select_matmul(wrong_wg, prefill, w8a8(), av, on_dp4a);
+    CHECK(p.route != MatmulRoute::kCoopmatI8Cm2);
+
+    // No row was listed for this size at all.
+    DeviceTraits unlisted_wg = dev;
+    unlisted_wg.coopmat2_flex_wg = 0;
+    CHECK(!cooperative_matrix_geometry_ok(unlisted_wg, 64, 64, 32, true, wg));
+
+    // The Ada wg=256 granularities, which are what the shipped kernel must be
+    // checked against: M%32 N%32 admits 64x64, rejects a 48-row tile that the
+    // wg=32 row (M%16) would have accepted.
+    DeviceTraits ada256 = dev;
+    ada256.coopmat2_flex_m = 32;
+    ada256.coopmat2_flex_n = 32;
+    CHECK(cooperative_matrix_geometry_ok(ada256, 64, 64, 32, true, wg));
+    CHECK(!cooperative_matrix_geometry_ok(ada256, 48, 64, 32, true, wg));
 }
 
 int main() {

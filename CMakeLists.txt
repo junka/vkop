@@ -173,6 +173,15 @@ set(VKOP_COOPVEC_KBLK 256 CACHE STRING "coopvec VMM K step per vector MMA")
 # would do -- and a drift silently skips or double-covers tiles.
 set(VKOP_CM2_TILE_M 64 CACHE STRING "cm2 MatMul tile rows (WG_M)")
 set(VKOP_CM2_TILE_N 64 CACHE STRING "cm2 MatMul tile columns (WG_N)")
+# The cm2 kernel's local_size_x. A geometry input, not just a launch width:
+# VK_NV_cooperative_matrix2's flexible-dimensions table is keyed on it (the spec:
+# workgroupInvocations is "the number of invocations in the local workgroup when
+# this combination of values is supported"), and the granularities differ per
+# size -- Ada lists M%16 N%16 at 32/64 invocations, M%32 N%16 at 128 and
+# M%32 N%32 at 256. So the shader's layout, the dispatch width and the geometry
+# gate all have to read one number; a gate answered from another row's
+# granularity is exactly the hole this closes.
+set(VKOP_CM2_WG_SIZE 256 CACHE STRING "cm2 MatMul local_size_x")
 # How many K steps the cm2 kernel unrolls per iteration (matmul_coop_i8_cm2's
 # -DKUNROLL). Measured on b3 / RTX 4000 Ada (probe, warm, interleaved, clock
 # flat at 1500 MHz, int8, WG 64x64, wrong=0 everywhere):
@@ -1194,7 +1203,8 @@ execute_process(
     COMMAND ${GLSLC_EXECUTABLE} -c
             ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
             -fshader-stage=compute --target-env=vulkan1.3
-            -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N} -DKUNROLL=${VKOP_CM2_KUNROLL}
+            -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+            -DWG_SIZE=${VKOP_CM2_WG_SIZE} -DKUNROLL=${VKOP_CM2_KUNROLL}
             -o ${SPIRV_FILE_CM2}
     RESULT_VARIABLE _cm2_result OUTPUT_QUIET ERROR_QUIET)
 if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
@@ -1207,7 +1217,8 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
         COMMAND ${GLSLC_EXECUTABLE} -c
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3
-                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N} -DKUNROLL=${VKOP_CM2_KUNROLL}
+                -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
+                -DWG_SIZE=${VKOP_CM2_WG_SIZE} -DKUNROLL=${VKOP_CM2_KUNROLL}
                 -o ${SPIRV_FILE_CM2}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 int8) to SPIR-V")
@@ -1226,7 +1237,7 @@ if(_cm2_result EQUAL 0 AND EXISTS ${SPIRV_FILE_CM2})
                 ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp
                 -fshader-stage=compute --target-env=vulkan1.3 -DF16W
                 -DWG_M=${VKOP_CM2_TILE_M} -DWG_N=${VKOP_CM2_TILE_N}
-                -DKUNROLL=${VKOP_CM2_KUNROLL}
+                -DWG_SIZE=${VKOP_CM2_WG_SIZE} -DKUNROLL=${VKOP_CM2_KUNROLL}
                 -o ${SPIRV_FILE_CM2_F16}
         DEPENDS ${SHADER_DIR}/buffer/matmul_coop_i8_cm2.comp ${SHADER_INCLUDES}
         COMMENT "Compiling buffer/matmul_coop_i8_cm2 (cm2 fp16) to SPIR-V")
@@ -2253,7 +2264,8 @@ target_compile_definitions(vkop PUBLIC
     # Same reason as the coopvec rungs above: the shader, the geometry gate and
     # the dispatch grid must agree, so one cache value feeds all three.
     VKOP_CM2_TILE_M=${VKOP_CM2_TILE_M}
-    VKOP_CM2_TILE_N=${VKOP_CM2_TILE_N})
+    VKOP_CM2_TILE_N=${VKOP_CM2_TILE_N}
+    VKOP_CM2_WG_SIZE=${VKOP_CM2_WG_SIZE})
 
 option(USE_VALIDATION_LAYERS "Enable validation layers" OFF)
 option(USE_DEBUG_LAYERS "Enable debug layers" OFF)

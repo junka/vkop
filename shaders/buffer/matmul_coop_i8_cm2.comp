@@ -118,7 +118,18 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
 
-layout(local_size_x = 256) in;
+// The local workgroup size. -DWG_SIZE comes from the same CMake cache value
+// that core/KernelSelect's kCoopmatCm2WorkgroupSize reads, because this number
+// is a GEOMETRY input as well as a launch width: VK_NV_cooperative_matrix2's
+// flexible-dimensions table lists granularities PER workgroup size (the spec:
+// workgroupInvocations is "the number of invocations in the local workgroup when
+// this combination of values is supported"), and they differ -- Ada answers
+// wg=32 with M%16 N%16 and wg=256 with M%32 N%32. A hand-run glslc can
+// override it, but then the host gate must be told the same value.
+#ifndef WG_SIZE
+#define WG_SIZE 256
+#endif
+layout(local_size_x = WG_SIZE) in;
 
 // Workgroup tile. 64x64 is the measured winner at 4096^3; 128x64 wins the
 // K=2048/N=1024 band. BOTH are workgroup-scope cooperative matrices, which the

@@ -1405,7 +1405,8 @@ bool coopmat_i8_cm2_applies(const Ctx &c) {
     if (!cooperative_matrix_geometry_ok(*c.dev, kCoopmatI8Cm2TileM,
                                         kCoopmatI8Cm2TileN,
                                         kCoopmatI8Cm2TileK,
-                                        /*sint8=*/true)) {
+                                        /*sint8=*/true,
+                                        kCoopmatCm2WorkgroupSize)) {
         return false;
     }
     return cm2_i8_route_enabled(c) &&
@@ -1443,7 +1444,8 @@ bool coopmat_f16_cm2_applies(const Ctx &c) {
     if (!cooperative_matrix_geometry_ok(*c.dev, kCoopmatI8Cm2TileM,
                                         kCoopmatI8Cm2TileN,
                                         kCoopmatF16Cm2TileK,
-                                        /*sint8=*/false)) {
+                                        /*sint8=*/false,
+                                        kCoopmatCm2WorkgroupSize)) {
         return false;
     }
     return cm2_route_enabled(c) &&
@@ -2117,10 +2119,18 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     // return 0 when nothing was enumerated, which
     // cooperative_matrix_geometry_ok() treats as "no geometry", so a device
     // without cm2 needs no separate branch.
-    t.coopmat2_flex_m = dev.cm2_flex_m_granularity();
-    t.coopmat2_flex_n = dev.cm2_flex_n_granularity();
-    t.coopmat2_flex_k = dev.cm2_flex_k_granularity(/*sint8=*/true);
-    t.coopmat2_flex_k_f16 = dev.cm2_flex_k_granularity(/*sint8=*/false);
+    //
+    // Keyed on the kernel's own local_size_x, because the table is per
+    // workgroup size: Ada answers wg=32 with M%16 N%16 and wg=256 with
+    // M%32 N%32, so reading the first row would check the wrong granularity
+    // for a 256-invocation kernel.
+    t.coopmat2_flex_wg = kCoopmatCm2WorkgroupSize;
+    t.coopmat2_flex_m = dev.cm2_flex_m_granularity(t.coopmat2_flex_wg);
+    t.coopmat2_flex_n = dev.cm2_flex_n_granularity(t.coopmat2_flex_wg);
+    t.coopmat2_flex_k =
+        dev.cm2_flex_k_granularity(/*sint8=*/true, t.coopmat2_flex_wg);
+    t.coopmat2_flex_k_f16 =
+        dev.cm2_flex_k_granularity(/*sint8=*/false, t.coopmat2_flex_wg);
     t.coopmat2_flex_max_dim = dev.cm2_flexible_max_dimension();
     t.coopmat2_int8_geometry = t.coopmat2_flex_k != 0;
     t.coopmat2_fp16_geometry = t.coopmat2_flex_k_f16 != 0;
