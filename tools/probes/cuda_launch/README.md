@@ -497,6 +497,58 @@ as a trailing argument (default 0, so recorded probe numbers stay comparable)
 and report the same error either way: f16 4.76e-04, bf16 3.77e-03, s8
 4.77e-04, fp8 0.00e+00, nvfp4 8.14e-04, 0/2000 bad on all.
 
+### Plain 4-bit weights (int4 / uint4 / nf4), 2026-12-11
+
+The other half of the 4-bit family, and the reason NVFP4's body was templated.
+The op's contract is `[A_fp16, B_nibble, scale(n_groups*N)]` -- the same packed
+nibbles as NVFP4 (`[K][N/2]`, element 2i low, 2i+1 high), but a **single** scale
+level: one **fp32** per (K group, column) in a `[K/group][N]` row-major table
+(group % 32 == 0, so one BK=32 stage never straddles a group). Only the decode
+differs between the three:
+
+- **int4**: signed nibble `[-8, 7]` (two's complement, sign-extend);
+- **uint4**: unsigned `[0, 15]`, zero point 0 (scale carries absmax/15);
+- **nf4**: an INDEX into the 16-value NF4 codebook (normal-distribution quantiles).
+
+All three ride `gemm_nib_body<FMT>` -- one body, three `FMT` policies that
+supply `dec()` (nibble -> float) and `scale8()` (the fp32 row -> 8 column
+factors). The kernel folds the group scale into the dequant exactly like NVFP4;
+since a stage's group is constant, it is a per-column multiply either way.
+smem and stage count are NVFP4's (18 KiB/stage, 36 KiB by default). 220-221
+registers, zero spills.
+
+**The local-memory trap, second form.** NF4 needs a 16-entry codebook, and the
+E2M1 fix (arithmetic, no table) does not exist for an arbitrary codebook. A
+file-scope `__device__ const float k_nf4_cb[16]` indexed by a runtime code
+lowers to a **`.global` constant read -- 0 `ld.local`**, whereas a function-local
+`const float cb[16]` spills to local memory (5 `ld.local` in the isolation
+test, the 161-op regression NVFP4 hit). Verified per kernel: all four nibble
+entries (`nvfp4/int4/uint4/nf4`) report `local=0` on the built PTX.
+
+**In-engine A/B (b3), `bench_matmul` `BENCH_W4=int4|uint4|nf4`, M=1024,
+K=N=4096, interleaved (`VKOP_CUDA=0` = `tiled`).** The shipped route today is
+the scalar `tiled` kernel, the same one NVFP4 replaced:
+
+| fmt | cuda-ahead `tiled` ms | expected bridge (nvfp4 proxy) |
+|---|---|---|
+| int4 | 1.52 | ~0.33 |
+| uint4 | 1.52 | ~0.33 |
+| nf4 | 1.72 | ~0.33 |
+
+`nib_probe.cpp` pins all four contracts (same reference harness as
+`nvfp4_probe`, `fmt` and `group` as trailing args). Correctness on b3 --
+0/2000 bad on every row, group 32/64/128, odd N=384, all split-K:
+
+| fmt | group | shape (M,N,K) | ks | worst rel |
+|---|---|---|---|---|
+| int4 | 64 | 256,256,128 | 1 | 4.7e-04 |
+| int4 | 64 | 256,384,256 | 2 | 4.8e-04 |
+| uint4 | 64 | 256,256,128 | 1 | 4.7e-04 |
+| uint4 | 128 | 512,512,512 | 8 | 4.7e-04 |
+| nf4 | 64 | 256,256,128 | 1 | 6.8e-04 |
+| nf4 | 32 | 384,256,256 | 4 | 6.6e-04 |
+| nvfp4 | 16 | 256,256,128 | 1 | 6.9e-04 |
+
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
 Thor (GB10B, `cc 10.1`, 14 SM, driver 581.4.0, standard Vulkan 1.4.311) does
@@ -594,6 +646,78 @@ validated on the board. So `-DVKOP_CUDA_ARCH=sm_89 -DVKOP_CUDA_ARCH_TMA=sm_90`.
 The `.version 8.7` ceiling (the driver's embedded ptxas) applies to *every*
 target including sm_89; CUDA 12.0's `-ptx` emits `.version 8.0`, which loads
 fine.
+
+### What the cuBLAS level actually is: tcgen05, and why NVX cannot reach it (2026-12-11)
+
+The question "what can cp.async and TMA reach *against cuBLAS*" has a clean
+answer once you measure cuBLAS on the board (`tools/probes/cuda_launch/cublas_baseline.cu`,
+fp16 in / f16 out, 4096³):
+
+| path | toolchain | 4096³ fp16 | note |
+|---|---|---|---|
+| **cuBLAS** (cublasGemmEx → cublasLt) | libcuda stream | **~130 TF/s** | Blackwell tcgen05 |
+| mma.sync pure peak (8 indep. accum.) | libcuda | 22.8–43.6 TF/s | legacy HMMA |
+| this cp.async GEMM (shipped) | NVX | 19–21 TF/s | |
+| TMA swizzled 2-stage, BN=128 | NVX | 19.0 TF/s | bit-exact |
+| TMA swizzled 2-stage, BN=192 | NVX | 21.5 TF/s | N%192==0 |
+
+**The gap is the tensor-core instruction, not the copy engine.** cuBLAS's fp16
+GEMM is `libcublasLt`'s `cutlass3x_sm100_bstensorop_s256x256x64gemm`, shipped
+**compressed** in the `.cask_resource` section (154 MB; `cuobjdump -xelf` only
+sees the 16 MB `.nv_fatbin`, which is stub/legacy `cutlass_80_*` HMMA kernels —
+do not conclude from a `-sass` dump that cuBLAS uses HMMA; it does not for the
+dense fp16 path). `sm100_bstensorop` = Blackwell **tcgen05 / UMMA**, which issues
+~1.5 `256x256x16` MMAs per cycle/SM against HMMA's 0.5 `m16n8k16`. Interleaved
+in one process/clock window: **cuBLAS 132.6 vs mma.sync 22.8 = 5.8×** (the
+absolute HMMA peak varies 22–44 TF/s run to run — this part's SM clock swings
+under load; only the interleaved ratio is stable).
+
+**tcgen05 works through libcuda, not through the NVX path.** Measured directly:
+
+| tcgen05 module, launched via | module | function | submit | run |
+|---|---|---|---|---|
+| libcuda `cuLaunchKernel` (cubin) | ok | ok | ok | **works** (TMEM alloc, base=0) |
+| `vkCreateCuModuleNVX` (**.ptx**) | **-3** | – | – | – |
+| `vkCreateCuModuleNVX` (**.cubin**) | 0 | 0 | **-4 DEVICE_LOST** | – |
+| plain sm_101a cubin via NVX (control) | 0 | 0 | 0 | works |
+
+So the driver's NVX PTX-JIT rejects the tcgen05 opcode outright, and a
+pre-JIT'd tcgen05 cubin loads but dies at submit. cuBLAS sidesteps both because
+it launches through libcuda with precompiled SASS. **vkop launches inside a
+Vulkan command buffer via NVX, so the bridge cannot run tcgen05 on Thor at
+all** — its ceiling is the legacy-HMMA one, and 19–21 TF/s already sits close
+to that (the shipped kernel pipelines HMMA well; there is little left above it
+on this path). Reaching cuBLAS's 130 would need a separate CUDA-stream bridge
+that abandons the same-command-buffer property (see the header comment).
+
+> Correction to the earlier note above: "tcgen05 is runtime-unavailable on
+> Thor" was **wrong**. It was a deadlock in the probe — `tcgen05.alloc` is
+> warp-wide (`.sync.aligned`) and I had run it under `tid==0`, so the warp hung
+> and was killed by the timeout, reporting DEVICE_LOST. Run the alloc with all
+> 32 lanes and it completes on libcuda. The real limitation is NVX, not the
+> hardware.
+
+**Reproducing the table (host cross-compile, aarch64 board).** The Thor board
+has no nvcc; build the probes on the x86 host with `aarch64-linux-gnu-g++` and
+the CUDA-12.8 SDK's aarch64 stubs, then scp. `SDK=/opt/gwm/nv_sdk/thoru/thoru-x86_64/cuda/usr/local/cuda-12.8`:
+
+```
+# cuBLAS + interleaved mma.sync peak (numbers are only comparable in one run)
+aarch64-linux-gnu-g++ -O2 -std=c++17 -I$SDK/targets/x86_64-linux/include \
+  -o combined_bench combined_bench.cpp -ldl \
+  -L$SDK/thor/targets/aarch64-linux/lib/stubs -lcublas -lcublasLt \
+  -L$SDK/targets/aarch64-linux/lib -lcudart -L$SDK/targets/aarch64-linux/lib/stubs -lcuda
+# tcgen05 path probe (NVX): needs libvulkan for aarch64, from the PDK
+aarch64-linux-gnu-g++ -O2 -std=c++17 -o tc_nvx_probe tc_nvx_probe.cpp \
+  -L/opt/gwm/nv_sdk/thoru/thoru-aarch64/drive-linux/lib-target -lvulkan
+```
+
+`combined_bench` loads `peak_cuda.cubin` (nvcc `-arch=sm_101a -cubin`) and runs
+cuBLAS and the peak kernel round-robin so both see the same SM clock — this part
+throttles, so absolute TF/s swings 22–44 run to run and only the ratio is
+trustworthy. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
+function/submit results above; run it with
+`VK_ICD_FILENAMES=$HOME/vkstdlib14/nvidia.json LD_PRELOAD=$HOME/vkstdlib/libvulkan.so.1`.
 
 ## THE TRAP (cost a whole session)
 
