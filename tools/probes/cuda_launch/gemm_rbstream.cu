@@ -84,11 +84,11 @@ __device__ __forceinline__ int swz_chunk(int chunk, int row) {
 // compile-time shape
 // ---------------------------------------------------------------------------
 template <int BM_, int BN_, int BK_, int STAGES_, int WM_, int WN_, int WTM_,
-          int WTN_, int PIPE_, int MINBLK_>
+          int WTN_, int PIPE_, int MINBLK_, int EPI_ = 0>
 struct Cfg {
     static constexpr int BM = BM_, BN = BN_, BK = BK_, STAGES = STAGES_;
     static constexpr int WM = WM_, WN = WN_, WTM = WTM_, WTN = WTN_;
-    static constexpr int PIPE = PIPE_, MINBLK = MINBLK_;
+    static constexpr int PIPE = PIPE_, MINBLK = MINBLK_, EPI = EPI_;
     static constexpr int WARPS = WM * WN;
     static constexpr int THREADS = WARPS * 32;
     static constexpr int MT = WTM / 16;
@@ -98,11 +98,20 @@ struct Cfg {
     static constexpr int SMEM = (SA_STAGE + SB_STAGE) * STAGES * 2;
     static constexpr int A_ITERS = (BM * BK / 8) / THREADS;
     static constexpr int B_ITERS = (BK * BN / 8) / THREADS;
+    // Epilogue scratch: the CTA's C tile, row stride padded by 8 halfs (16 B)
+    // so the mma-layout write is conflict-free (without it all 8 rows a warp
+    // writes land on one bank).
+    static constexpr int EPAD = 8;
+    static constexpr int EPI_HALFS = BM * (BN + EPAD);
     static_assert(WM * WTM == BM, "warp grid must cover BM");
     static_assert(WN * WTN == BN, "warp grid must cover BN");
     static_assert((BM * BK / 8) % THREADS == 0, "A walk must split evenly");
     static_assert((BK * BN / 8) % THREADS == 0, "B walk must split evenly");
     static_assert(BK % 16 == 0, "BK must be a multiple of 16 halfs");
+    // The epilogue reuses the pipeline smem after the K loop, so its scratch
+    // must not exceed it (true whenever BK <= BN).
+    static_assert(!EPI || EPI_HALFS <= (SA_STAGE + SB_STAGE) * STAGES,
+                  "epilogue scratch must fit the pipeline smem");
 };
 
 // Run the cp.async pipeline for K tiles [kt0, ktend) into `acc`. Shared memory
@@ -269,6 +278,45 @@ __device__ __forceinline__ void store_direct(__half *__restrict__ C, int N,
         }
 }
 
+// Epilogue landing through smem: the per-thread acc tile is first written into
+// the (reused) pipeline smem in a row-padded layout, then streamed out as
+// coalesced 16-byte chunks. The direct store above writes 2 halfs (4 B) per
+// lane at stride 8 -> the 32 lanes of a row scatter across 8 sectors; this
+// stages them so one warp's row is read back contiguous.
+template <class Cf>
+__device__ __forceinline__ void store_epi(__half *__restrict__ C, int N, int bm,
+                                          int bn, int wm, int wn, __half *smem,
+                                          const float (&acc)[Cf::MT][Cf::NT][4]) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int ST = Cf::BN + Cf::EPAD;
+    // 1) scatter the mma fragment into smem (padded rows -> no bank conflict)
+#pragma unroll
+    for (int mt = 0; mt < Cf::MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < Cf::NT; nt++) {
+            const int lr = wm * Cf::WTM + mt * 16 + gid;
+            const int lc = wn * Cf::WTN + nt * 8 + tig * 2;
+            smem[(size_t)lr * ST + lc] = __float2half(acc[mt][nt][0]);
+            smem[(size_t)lr * ST + lc + 1] = __float2half(acc[mt][nt][1]);
+            smem[(size_t)(lr + 8) * ST + lc] = __float2half(acc[mt][nt][2]);
+            smem[(size_t)(lr + 8) * ST + lc + 1] = __float2half(acc[mt][nt][3]);
+        }
+    __syncthreads();
+    // 2) stream it back out: 8 halfs (16 B) per op, lanes cover BN/8 chunks of
+    //    successive rows -> each warp writes a contiguous 16-B run per lane.
+    const int chunks = Cf::BN / 8;          // 16-B chunks per row
+    const int total = Cf::BM * chunks;
+    for (int ci = tid; ci < total; ci += Cf::THREADS) {
+        const int r = ci / chunks;
+        const int c8 = (ci % chunks) * 8;
+        *reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * N + (bn + c8)) =
+            *reinterpret_cast<const uint4 *>(smem + (size_t)r * ST + c8);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // scheduler A: classic split-K grid (N/BN, M/BM, KS), fp32 partials + reduce
 // ---------------------------------------------------------------------------
@@ -310,7 +358,10 @@ gemm_classic(const __half *__restrict__ A, const __half *__restrict__ B,
     const int wm = warp % Cf::WM, wn = warp / Cf::WM;
     const int gid = lane >> 2, tig = lane & 3;
     if (KS == 1) {
-        store_direct<Cf>(C, N, bm, bn, wm, wn, acc);
+        if constexpr (Cf::EPI)
+            store_epi<Cf>(C, N, bm, bn, wm, wn, smem, acc);
+        else
+            store_direct<Cf>(C, N, bm, bn, wm, wn, acc);
     } else {
         float *W = Ws + (size_t)blockIdx.z * M * N;
 #pragma unroll
@@ -434,6 +485,14 @@ typedef Cfg<128, 128, 32, 3, 2, 2, 64, 64, 1, 2> CFG_OLD;   // shipped: 4w 64x64
 typedef Cfg<128, 128, 32, 3, 2, 4, 64, 32, 0, 2> CFG_N8;    // 8w 64x32 PIPE0
 typedef Cfg<128, 128, 32, 3, 2, 4, 64, 32, 1, 2> CFG_N8P;   // 8w 64x32 PIPE1
 typedef Cfg<128, 128, 32, 3, 2, 4, 64, 32, 0, 1> CFG_N8_1;  // 8w 64x32 1 CTA
+// Epilogue-through-smem variants (cuBLAS's coalesced C landing).
+typedef Cfg<128, 128, 32, 3, 2, 2, 64, 64, 1, 2, 1> CFG_OLD_EPI;
+typedef Cfg<128, 128, 32, 3, 2, 4, 64, 32, 0, 2, 1> CFG_N8_EPI;
+// Bigger CTA tile, same 64x64 warp tile, 8 warps -> 1 CTA/SM: 8 warps resident
+// like the shipped kernel, but each SM stages BM+BN per K tile instead of
+// 128+128, i.e. 25% less smem/global traffic per output. Reuse, not occupancy.
+typedef Cfg<256, 128, 32, 3, 4, 2, 64, 64, 1, 1> CFG_BIG_M;   // 256x128, 8w
+typedef Cfg<128, 256, 32, 3, 2, 4, 64, 64, 1, 1> CFG_BIG_N;   // 128x256, 8w
 
 struct Shape { int M, N, K; };
 
@@ -453,6 +512,8 @@ struct Ctx {
 enum Config {
     kOldKs1, kOldKs4, kN8Ks1, kN8PKs1, kN8_1Ks1,    // classic split-K grid
     kN8Ks2, kN8Ks4, kN8Ks8,                          // 8w split-K sweep
+    kOldEpi, kN8Epi,                                 // smem epilogue variants
+    kBigM, kBigN,                                    // bigger CTA tile (reuse)
     kN8Stream, kN8PStream,                           // stream-K
     kNumConfigs
 };
@@ -461,11 +522,13 @@ static const char *kConfigName[kNumConfigs] = {
     "old-4w64x64-ks1", "old-4w64x64-ks4", "new8-64x32-sb-ks1",
     "new8-64x32-pipe-ks1", "new8-64x32-sb-1cta",
     "new8-64x32-sb-ks2", "new8-64x32-sb-ks4", "new8-64x32-sb-ks8",
+    "old-4w64x64-epi", "new8-64x32-sb-epi",
+    "big-256x128-8w", "big-128x256-8w",
     "new8-64x32-sb-streamK", "new8-64x32-pipe-streamK"};
 
 template <class Cf>
 static void launch_classic(const Ctx &c, int ks) {
-    dim3 grid(c.N / 128, c.M / 128, ks);
+    dim3 grid(c.N / Cf::BN, c.M / Cf::BM, ks);
     const int ktp = c.ksteps / ks;
     gemm_classic<Cf><<<grid, Cf::THREADS, Cf::SMEM>>>(
         c.dA, c.dB, c.dWsC, c.dC, c.M, c.N, c.K, ktp, ks, 0);
@@ -493,6 +556,10 @@ static void launch_config(const Ctx &c, int cfg) {
         case kN8Ks2:    launch_classic<CFG_N8>(c, 2); break;
         case kN8Ks4:    launch_classic<CFG_N8>(c, 4); break;
         case kN8Ks8:    launch_classic<CFG_N8>(c, 8); break;
+        case kOldEpi:   launch_classic<CFG_OLD_EPI>(c, 1); break;
+        case kN8Epi:    launch_classic<CFG_N8_EPI>(c, 1); break;
+        case kBigM:     launch_classic<CFG_BIG_M>(c, 1); break;
+        case kBigN:     launch_classic<CFG_BIG_N>(c, 1); break;
         case kN8Stream: launch_stream<CFG_N8>(c); break;
         case kN8PStream:launch_stream<CFG_N8P>(c); break;
     }
@@ -542,6 +609,10 @@ int main(int argc, char **argv) {
     setup_kernel<CFG_N8>((const void *)gemm_classic<CFG_N8>, CFG_N8::SMEM);
     setup_kernel<CFG_N8P>((const void *)gemm_classic<CFG_N8P>, CFG_N8P::SMEM);
     setup_kernel<CFG_N8_1>((const void *)gemm_classic<CFG_N8_1>, CFG_N8_1::SMEM);
+    setup_kernel<CFG_OLD_EPI>((const void *)gemm_classic<CFG_OLD_EPI>, CFG_OLD_EPI::SMEM);
+    setup_kernel<CFG_N8_EPI>((const void *)gemm_classic<CFG_N8_EPI>, CFG_N8_EPI::SMEM);
+    setup_kernel<CFG_BIG_M>((const void *)gemm_classic<CFG_BIG_M>, CFG_BIG_M::SMEM);
+    setup_kernel<CFG_BIG_N>((const void *)gemm_classic<CFG_BIG_N>, CFG_BIG_N::SMEM);
     setup_kernel<CFG_N8>((const void *)gemm_stream<CFG_N8>, CFG_N8::SMEM);
     setup_kernel<CFG_N8P>((const void *)gemm_stream<CFG_N8P>, CFG_N8P::SMEM);
 
@@ -596,12 +667,23 @@ int main(int argc, char **argv) {
     std::vector<int> sel;
     auto want = [&](const char *s) { return !strcmp(which, "all") || !strcmp(which, s); };
     const bool ab = !strcmp(which, "ab");
+    // "epiab": the epilogue question in one interleaved run -- shipped direct
+    // store vs the same kernel landing C through smem, plus the 8w variant.
+    if (!strcmp(which, "epiab")) {
+        sel.push_back(kOldKs1); sel.push_back(kOldEpi);
+        sel.push_back(kN8Ks1);  sel.push_back(kN8Epi);
+    }
     if (want("old") || ab) { sel.push_back(kOldKs1); sel.push_back(kOldKs4); }
     if (want("new") || ab) { sel.push_back(kN8Ks1); }
     if (want("new")) { sel.push_back(kN8PKs1); sel.push_back(kN8_1Ks1);
                        if (ksteps % 2 == 0) sel.push_back(kN8Ks2);
                        if (ksteps % 4 == 0) sel.push_back(kN8Ks4);
                        if (ksteps % 8 == 0) sel.push_back(kN8Ks8); }
+    if (want("epi")) { sel.push_back(kOldEpi); sel.push_back(kN8Epi); }
+    if (want("big")) {
+        if (M % 256 == 0) sel.push_back(kBigM);
+        if (N % 256 == 0) sel.push_back(kBigN);
+    }
     if (want("stream")) { sel.push_back(kN8Stream); sel.push_back(kN8PStream); }
     if (sel.empty()) {
         // default "all"
