@@ -62,6 +62,14 @@
 
 #include "qwen_image.hpp"
 
+// vulkan.h pulls in X11/Xlib.h when VK_USE_PLATFORM_XLIB_KHR is set, and X.h
+// defines BadRequest as the X protocol error code 1. This file uses that name
+// for its RPC exception type. Keep the local name, drop the macro; nothing
+// here uses the Xlib error constants.
+#ifdef BadRequest
+#undef BadRequest
+#endif
+
 using namespace qimg;
 using vkop::VulkanInstance;
 

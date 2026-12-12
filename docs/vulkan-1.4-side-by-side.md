@@ -4,6 +4,14 @@ This note covers preparing a Vulkan toolchain newer than the 1.3.275 stack
 that both the dev box and `b3` ship, without disturbing it, and using that
 toolchain to exercise `VK_EXT_shader_float8`.
 
+> The Vulkan *headers* are now vendored under `include/`
+> (`vulkan-sdk-1.4.363.0`), so the "headers" row below describes the
+> pre-vendoring state. The loader row still matters: a 1.3.275 loader caps the
+> instance at 1.3, which is what this note's side-by-side setup is for when
+> exercising 1.4 *core* features. Extension-only paths (DGC, float8) can still
+> be reached through `vkGetDeviceProcAddr` on the old loader, as
+> `vkop_probes dgc` does.
+
 ## What is actually missing
 
 The driver is not the problem. NVIDIA 595.99.02 on the RTX 4000 Ada reports:

@@ -208,7 +208,26 @@ math(EXPR VKOP_COOPVEC_SWIGLU_OUT "${VKOP_COOPVEC_MBLK} / 2")
 math(EXPR VKOP_COOPVEC_SWIGLU_OUT_MID "${VKOP_COOPVEC_MBLK_MID} / 2")
 math(EXPR VKOP_COOPVEC_SWIGLU_OUT_WIDE "${VKOP_COOPVEC_MBLK_WIDE} / 2")
 
-if(DEFINED ENV{VULKAN_SDK})
+# Vulkan headers are vendored under include/ (vulkan-sdk-1.4.363.0) so the
+# build does not follow whatever header package happens to sit next to the
+# runtime loader. The loader is dlopen'd at runtime (VulkanLib.cpp), so newer
+# headers only raise the compile-time ceiling: every capability still goes
+# through the existing instance/device apiVersion gates and proc-addr checks.
+# An explicit -DVulkan_INCLUDE_DIRS overrides the vendored copy; VULKAN_SDK and
+# find_package stay as fallbacks for trees without it.
+set(VKOP_VENDORED_VULKAN_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(DEFINED Vulkan_INCLUDE_DIRS)
+    message(STATUS "Using custom Vulkan include directory: ${Vulkan_INCLUDE_DIRS}")
+    set(Vulkan_FOUND TRUE)
+    # Verify that the provided include path is valid
+    if(NOT EXISTS ${Vulkan_INCLUDE_DIRS}/vulkan/vulkan.h)
+        message(FATAL_ERROR "Vulkan header not found at ${Vulkan_INCLUDE_DIRS}/vulkan/vulkan.h")
+    endif()
+elseif(EXISTS ${VKOP_VENDORED_VULKAN_INCLUDE}/vulkan/vulkan.h)
+    set(Vulkan_INCLUDE_DIRS ${VKOP_VENDORED_VULKAN_INCLUDE})
+    set(Vulkan_FOUND TRUE)
+    message(STATUS "Using vendored Vulkan headers: ${Vulkan_INCLUDE_DIRS}")
+elseif(DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK_PATH $ENV{VULKAN_SDK})
     message(STATUS "VULKAN_SDK env var found: ${VULKAN_SDK_PATH}")
     set(CMAKE_PREFIX_PATH ${VULKAN_SDK_PATH} ${CMAKE_PREFIX_PATH})
@@ -226,17 +245,8 @@ if(DEFINED ENV{VULKAN_SDK})
         endif()
     endif()
 else()
-    if(DEFINED Vulkan_INCLUDE_DIRS)
-        message(STATUS "Using custom Vulkan include directory: ${Vulkan_INCLUDE_DIRS}")
-        set(Vulkan_FOUND TRUE)
-        # Verify that the provided include path is valid
-        if(NOT EXISTS ${Vulkan_INCLUDE_DIRS}/vulkan/vulkan.h)
-            message(FATAL_ERROR "Vulkan header not found at ${Vulkan_INCLUDE_DIRS}/vulkan/vulkan.h")
-        endif()
-    else()
-        # Fall back to system default paths
-        find_package(Vulkan REQUIRED)
-    endif()
+    # Fall back to system default paths
+    find_package(Vulkan REQUIRED)
 endif()
 include_directories(${Vulkan_INCLUDE_DIRS})
 include_directories(${CMAKE_SOURCE_DIR})
