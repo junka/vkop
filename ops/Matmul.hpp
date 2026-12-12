@@ -2607,13 +2607,19 @@ class MatMulBuffer : public BufferFactory {
             }
 
             scratch_->shaderWriteBarrier(m_cmd_->get());
-            if (submit_pack_bda(total)) {
+            // The coopmat-i8 kernel always deposits the full [rows, n] product
+            // into the fp32 scratch (n = 2*n_up for a SwiGLU fold), while
+            // `total` counts the folded output elements (batch*m*n_out).
+            // Packing only `total` would leave the second half of the scratch
+            // untouched, and the SwiGLU pass then emits zeros for it.
+            const int pack_total = swiglu_ ? total * 2 : total;
+            if (submit_pack_bda(pack_total)) {
                 return;
             }
 
-            int nwords = (total + 1) / 2;
+            int nwords = (pack_total + 1) / 2;
             MatMulPackPC pack_pc{};
-            pack_pc.total = total;
+            pack_pc.total = pack_total;
             fillDescriptorWrites(pack_ds_[m_id_]);
             pack_pipeline_->updateDescriptorSets(ds_writes_);
             m_cmd_->bind(*pack_pipeline_, pack_ds_[m_id_]);
@@ -2908,12 +2914,16 @@ class MatMulBuffer : public BufferFactory {
                                     &para_);
             }
             scratch_->shaderWriteBarrier(m_cmd_->get());
-            if (submit_pack_bda(total)) {
+            // Same unfold as the coopmat-i8 arm: the split-K kernel deposits the
+            // full [rows, n] product, but `total` counts the folded output
+            // elements, so a SwiGLU fold needs the unfolded count here.
+            const int pack_total = swiglu_ ? total * 2 : total;
+            if (submit_pack_bda(pack_total)) {
                 return;
             }
-            int nwords = (total + 1) / 2;
+            int nwords = (pack_total + 1) / 2;
             MatMulPackPC pack_pc{};
-            pack_pc.total = total;
+            pack_pc.total = pack_total;
             fillDescriptorWrites(pack_ds_[m_id_]);
             pack_pipeline_->updateDescriptorSets(ds_writes_);
             m_cmd_->bind(*pack_pipeline_, pack_ds_[m_id_]);
@@ -3734,13 +3744,17 @@ class MatMulBuffer : public BufferFactory {
             // not coopmat (it dispatches its own pack and returns), so the
             // reduce wrote flat fp32 scratch that nothing has repacked.
             scratch_->shaderWriteBarrier(m_cmd_->get());
-            if (submit_pack_bda(total)) {
+            // The reduce wrote the full [rows, n] product; `total` counts the
+            // folded output elements, so unfold it for a SwiGLU fold the same
+            // way the coopmat-i8 arm does.
+            const int pack_total = swiglu_ ? total * 2 : total;
+            if (submit_pack_bda(pack_total)) {
                 return;
             }
 
-            int nwords = (total + 1) / 2;
+            int nwords = (pack_total + 1) / 2;
             MatMulPackPC pack_pc{};
-            pack_pc.total = total;
+            pack_pc.total = pack_total;
             // bit 1: a bf16 activation's output is bf16 (odd N lands here).
             pack_pc.swiglu = fp16_ == 2 ? 2 : 0;
             fillDescriptorWrites(pack_ds_[m_id_]);
