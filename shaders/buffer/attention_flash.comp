@@ -3,10 +3,22 @@
 // ATTN_SG is the reduction-only decomposition of ATTN_FAST: the sRow shared
 // tree is replaced by 16-lane shuffles but Q/K staging stays as shipped, so
 // shared drops from 24.1 KB to 20.1 KB (one more workgroup per SM on a 96 KB
-// part) without the fast build's resident-Q footprint. ATTN_BR32 stacks on
-// the same reductions.
-#if defined(ATTN_FAST) || defined(ATTN_SG) || defined(ATTN_BR32) || \
-    defined(ATTN_BR16)
+// part) without the fast build's resident-Q footprint.
+//
+// The TILE-SIZE builds (ATTN_BR32 -- the default fp16 prefill route -- and
+// ATTN_BR16) deliberately do NOT stack on those reductions. Both need a
+// 16-lane sum, and a 16-lane sum needs a shuffle at distance 8, which is not
+// portable: on the Intel ARL / Mesa part this kernel is developed against the
+// subgroup is reported as 32 lanes but the shader is issued in 8-lane SIMD, so
+// distances 1/2/4 reduce correctly and distance 8 contributes nothing.
+// Measured there (S=64, kv=64, D=64, 8 heads): the sRow build matches the row
+// kernel on all 512 rows, while the shuffle build's row sums cover only lanes
+// 8..15 (a full 16-lane butterfly over the lane index gives 120, that build
+// gives 92) and every row whose l came out short was scaled by ~2x. The shared
+// tree costs 2 KB at 32 rows and is exact everywhere, so the default route
+// takes it. ATTN_SG / ATTN_FAST stay opt-in experiments (VKOP_ATTN_SG /
+// VKOP_ATTN_FAST) that still assume the 16-lane shuffle, and are wrong there.
+#if defined(ATTN_FAST) || defined(ATTN_SG)
 #define ATTN_SG_ON 1
 #endif
 #ifdef ATTN_SG_ON

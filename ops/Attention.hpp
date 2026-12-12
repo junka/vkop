@@ -1368,6 +1368,10 @@ class AttentionBuffer : public BufferFactory {
     // 32-row tile (2 rows per lane) that is now the default for fp16 storage at
     // head_dim <= 128. VKOP_ATTN_BR32=0 is the kill switch; with it set, the
     // SG / FAST experiments can still be selected for A/B.
+    // BR32 keeps the shared sRow tree instead of the 16-lane shuffles: the
+    // distance-8 step of that butterfly is silently dropped on this Intel
+    // (Mesa) part, which halves the row sum and doubles the affected rows
+    // (see the reduction note at the top of attention_flash.comp).
     //   0 = shipped build, 1 = ATTN_FAST, 2 = ATTN_SG, 3 = ATTN_BR32,
     //   4 = ATTN_BR16
     static int attn_simt_mode() {
@@ -1566,9 +1570,9 @@ class AttentionBuffer : public BufferFactory {
                     : (smode == 2
                            ? " (subgroup row reductions)"
                            : (smode == 3
-                                  ? " (32-row tile, 2 rows/lane, subgroup "
+                                  ? " (32-row tile, 2 rows/lane, shared row "
                                     "reductions)"
-                                  : " (16-row tile, 1 row/lane, subgroup "
+                                  : " (16-row tile, 1 row/lane, shared row "
                                     "reductions)")));
         return flash_pipe_.get();
     }
