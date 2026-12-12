@@ -495,7 +495,15 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
                             up_div(s.m, 64);
         const int want = ks_depth_for(c, blocks);
         if (want > 1) {
-            c.ks_n = std::min<int>(want, s.k / 16);
+            int n_split = std::min<int>(want, s.k / 16);
+            // Every slice must be a whole number of TILE_K (16) columns: the
+            // deposit walks its range as `(kstop - k0) / 16` tiles and drops
+            // the remainder, so a cut that is not a multiple of 16 silently
+            // loses K. At K=5632 that is ks_n=64 (88 columns per slice) and
+            // 128 (44), which measured 30-40% short in
+            // MatMulSplitKGemvTransB; ks_n<=32 tiles exactly and passes.
+            while (n_split > 1 && (s.k % (n_split * 16)) != 0) n_split >>= 1;
+            c.ks_n = n_split;
         }
     }
 
