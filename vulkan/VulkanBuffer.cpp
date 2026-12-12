@@ -9,13 +9,14 @@
 namespace vkop {
 VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
                            VkDeviceSize size, VkBufferUsageFlags usage,
-                           VkMemoryPropertyFlags requireProperties, int ext_fd)
+                           VkMemoryPropertyFlags requireProperties, int ext_fd,
+                           const void *pnext)
     : VulkanResource(vdev), m_size_(size) {
     constexpr VkMemoryPropertyFlags kHostRW =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     host_visible_ = (requireProperties & kHostRW) == kHostRW;
-    createBuffer(usage, requireProperties);
+    createBuffer(usage, requireProperties, pnext);
 #ifndef USE_VMA
 #ifdef VK_KHR_get_memory_requirements2
     VkMemoryRequirements2 mem_requirements2 = {};
@@ -313,7 +314,8 @@ VkDeviceAddress VulkanBuffer::getDeviceAddress() const {
 }
 
 void VulkanBuffer::createBuffer(VkBufferUsageFlags usage,
-                                VkMemoryPropertyFlags requireProperties) {
+                                VkMemoryPropertyFlags requireProperties,
+                                const void *pnext) {
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.size = m_size_;
@@ -321,6 +323,7 @@ void VulkanBuffer::createBuffer(VkBufferUsageFlags usage,
     // args): make it addressable only when the device actually enabled BDA.
     // On a non-BDA device the usage flags are byte-for-byte what they were.
     buffer_info.usage = usage;
+    buffer_info.pNext = pnext;
     if (m_vdev_->is_support_buffer_device_address()) {
         buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         bda_capable_ = true;

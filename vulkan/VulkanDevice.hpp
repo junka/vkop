@@ -107,6 +107,14 @@ struct ShaderCapabilities {
     // host-visible descriptor buffer instead of pools/sets when this is
     // enabled.
     DeviceCap descriptor_buffer;
+    // VK_EXT_device_generated_commands: the device can build dispatch
+    // sequences from an indirect commands layout + execution set. Not
+    // promoted into core, so the header guard always stays. `enabled` also
+    // means every entry point resolved and the device reports compute in
+    // supportedIndirectCommandsShaderStages (see initDeviceGeneratedCommands).
+    // Off unless VKOP_DGC is set; DGC and the existing replay path are
+    // independent, so this never changes a run that does not opt in.
+    DeviceCap device_generated_commands;
     // VK_EXT_shader_float8 (NOT core in 1.4 -- it stays an extension, so a 1.4
     // core feature struct never carries it and the header guard has to stay).
     // shader_float8 enables OpTypeFloat 8 plus the float<->fp8 conversion
@@ -205,6 +213,51 @@ struct DescriptorBufferInfo {
     VkDeviceSize sizeFor(VkDescriptorType type) const;
 };
 
+// One sequence of the canonical DGC layout: [EXECUTION_SET u32][PUSH_CONSTANT
+// 128 B][DISPATCH 12 B]. Every engine pipeline caps push constants at 128 B,
+// so one layout can drive any of them; the offsets live next to the struct in
+// vulkan/DgcBatch.cpp.
+constexpr uint32_t kDgcMaxPushConstantBytes = 128;
+constexpr uint32_t kDgcSequenceStride = 4 + kDgcMaxPushConstantBytes + 12;
+
+// Device-scoped VK_EXT_device_generated_commands state. The extension is not
+// core even in 1.4, and the 1.3.275 headers ship no symbols for it, so this
+// struct (and every consumer) is behind the extension guard and the entry
+// points are resolved through vkGetDeviceProcAddr. The old 1.3 loader does not
+// export the new vkCmd* names, but it forwards vkGetDeviceProcAddr to the ICD,
+// which is why resolution follows the descriptor-buffer pattern rather than
+// linking against the symbols.
+struct DeviceGeneratedCommandsInfo {
+#ifdef VK_EXT_device_generated_commands
+    PFN_vkGetGeneratedCommandsMemoryRequirementsEXT getMemoryRequirements =
+        nullptr;
+    PFN_vkCreateIndirectExecutionSetEXT createExecutionSet = nullptr;
+    PFN_vkDestroyIndirectExecutionSetEXT destroyExecutionSet = nullptr;
+    PFN_vkUpdateIndirectExecutionSetPipelineEXT updateExecutionSetPipeline =
+        nullptr;
+    PFN_vkCreateIndirectCommandsLayoutEXT createLayout = nullptr;
+    PFN_vkDestroyIndirectCommandsLayoutEXT destroyLayout = nullptr;
+    PFN_vkCmdPreprocessGeneratedCommandsEXT cmdPreprocess = nullptr;
+    PFN_vkCmdExecuteGeneratedCommandsEXT cmdExecute = nullptr;
+#endif
+    // Device facts copied out of VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT.
+    uint32_t maxPipelineCount = 0;
+    uint32_t maxSequenceCount = 0;
+    uint32_t maxTokenCount = 0;
+    uint32_t maxIndirectStride = 0;
+    VkShaderStageFlags supportedStages = 0;
+
+    bool valid() const {
+#ifdef VK_EXT_device_generated_commands
+        return getMemoryRequirements && createExecutionSet &&
+               destroyExecutionSet && updateExecutionSetPipeline &&
+               createLayout && destroyLayout && cmdPreprocess && cmdExecute;
+#else
+        return false;
+#endif
+    }
+};
+
 class FeatureChain;
 
 class VulkanDevice {
@@ -282,6 +335,12 @@ class VulkanDevice {
     // a descriptor buffer is addressed by VkDeviceAddress. Any failure
     // downgrades the feature so pipelines keep using descriptor sets.
     void initDescriptorBuffer();
+    // Resolve the VK_EXT_device_generated_commands entry points and validate
+    // the properties the DGC batch relies on (compute stages, token count,
+    // stride, pipeline count). Called after initBufferDeviceAddress(), since a
+    // DGC indirect/preprocess address is a VkDeviceAddress. Any failure
+    // downgrades the feature so the replay path is untouched.
+    void initDeviceGeneratedCommands();
 
     // First memory type in `type_bits` whose flags include `want`, or -1.
     int32_t findMemoryType(uint32_t type_bits,
@@ -864,6 +923,14 @@ class VulkanDevice {
         return m_support_descriptor_buffer_ ? &m_descriptor_buffer_info_
                                             : nullptr;
     }
+    // VK_EXT_device_generated_commands, enabled at device creation only when
+    // VKOP_DGC is set, BDA/maintenance5 are usable, and every entry point
+    // resolved. Never implied by "the extension enumerated": a caller must
+    // gate on this and keep the record/replay path otherwise.
+    bool is_support_device_generated_commands() const;
+    const DeviceGeneratedCommandsInfo *device_generated_commands_info() const {
+        return is_support_device_generated_commands() ? &m_dgc_info_ : nullptr;
+    }
     // Device-wide descriptor buffer shared by every descriptor-buffer
     // pipeline. Created lazily on first use; null when unsupported or when the
     // backing buffer could not be allocated. Keeping one buffer (instead of
@@ -1003,6 +1070,16 @@ class VulkanDevice {
     bool m_support_descriptor_buffer_ = false;
     bool m_descriptor_buffer_device_local_memory_ = false;
     DescriptorBufferInfo m_descriptor_buffer_info_;
+    // VK_EXT_device_generated_commands. m_support_ is the hard gate (set only
+    // when the feature was enabled and initDeviceGeneratedCommands validated
+    // the entry points); the properties are cached as plain scalars so the
+    // accessors compile without the extension headers.
+    bool m_support_device_generated_commands_ = false;
+    // VK_KHR_maintenance5 / Vulkan 1.4 core. DGC needs flags2 for the
+    // INDIRECT_BINDABLE pipeline bit and PREPROCESS_BUFFER usage, so it is a
+    // prerequisite for enabling DGC.
+    bool m_support_maintenance5_ = false;
+    DeviceGeneratedCommandsInfo m_dgc_info_;
     // Lazily created; guarded by descriptor_buffer_pool_mutex_.
     std::shared_ptr<DescriptorBufferPool> descriptor_buffer_pool_;
     std::mutex descriptor_buffer_pool_mutex_;

@@ -25,10 +25,12 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
                                int codesize, bool update_after_bind,
                                uint32_t required_subgroup_size,
                                VkPipelineCache cache,
-                               const VkSpecializationInfo *spec)
+                               const VkSpecializationInfo *spec,
+                               bool indirect_bindable)
     : VulkanBasePipeline(device, std::move(types)),
       m_pushconstant_size_(pushconstant_size),
-      required_subgroup_size_(required_subgroup_size), spec_(spec) {
+      required_subgroup_size_(required_subgroup_size), spec_(spec),
+      m_indirect_bindable_(indirect_bindable) {
     const uint64_t t_ctor0 = pipeline_prof_now();
     VulkanShader shader(device, spirv, codesize);
     // Optional VK_EXT_descriptor_buffer backend. This only changes host-side
@@ -81,12 +83,38 @@ void VulkanPipeline::createComputePipeline(VkPipelineLayout pipelineLayout,
     pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipeline_info.stage = shader_stage_create_info;
     pipeline_info.layout = pipelineLayout;
+#ifdef VK_EXT_device_generated_commands
+    // Declared at function scope, not inside the `if` below: its address is
+    // linked into pipeline_info.pNext and must stay alive across
+    // vkCreateComputePipelines.
+    VkPipelineCreateFlags2CreateInfoKHR flags2{};
+#endif
 #ifdef VK_EXT_descriptor_buffer
     if (usesDescriptorBuffer()) {
         // Required for any dispatch that sources descriptors from a buffer
         // bound with vkCmdBindDescriptorBuffersEXT
         // (VUID-vkCmdDispatch-None-08117).
         pipeline_info.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    }
+#endif
+#ifdef VK_EXT_device_generated_commands
+    if (m_indirect_bindable_) {
+        // INDIRECT_BINDABLE is a VkPipelineCreateFlagBits2, so it can only be
+        // expressed through VkPipelineCreateFlags2CreateInfoKHR (maintenance5
+        // / Vulkan 1.4). When that struct is chained, its `flags` replace
+        // VkComputePipelineCreateInfo::flags, so every bit set above has to be
+        // repeated here or the pipeline silently loses its descriptor-buffer
+        // flag.
+        flags2.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
+        flags2.flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+#ifdef VK_EXT_descriptor_buffer
+        if (usesDescriptorBuffer()) {
+            flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+        }
+#endif
+        flags2.pNext = pipeline_info.pNext;
+        pipeline_info.pNext = &flags2;
     }
 #endif
 

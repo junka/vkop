@@ -44,6 +44,9 @@ set(PROBE_SOURCES
     min_max_probe.cpp
     readback_probe.cpp
     weight_paging_probe.cpp
+    # DGC PoC: compiles to a SKIP stub against 1.3.275 headers, exercises
+    # VK_EXT_device_generated_commands when built against 1.4 headers.
+    dgc_probe.cpp
 )
 
 # A bucket count of 1 would be fastest but puts all 26 in one TU. Four keeps
@@ -75,6 +78,27 @@ if(PROBE_BUCKETS GREATER 1)
 else()
     set(PROBE_TU_SOURCES ${PROBE_SOURCES})
 endif()
+
+# DGC probe shaders. They back no engine op, so they stay out of shaders/ and
+# the model archive: two tiny compute modules with the same interface but
+# different bodies, compiled into the probe build tree and passed to the
+# probe as paths.
+set(DGC_PROBE_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/dgc_shaders)
+file(MAKE_DIRECTORY ${DGC_PROBE_SHADER_DIR})
+set(DGC_PROBE_SPV)
+foreach(_dgc_name a b)
+    set(_dgc_src ${CMAKE_CURRENT_SOURCE_DIR}/dgc_${_dgc_name}.comp)
+    set(_dgc_out ${DGC_PROBE_SHADER_DIR}/dgc_${_dgc_name}.spv)
+    add_custom_command(
+        OUTPUT ${_dgc_out}
+        COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.1
+                -fshader-stage=compute ${_dgc_src} -o ${_dgc_out}
+        DEPENDS ${_dgc_src}
+        COMMENT "Compiling dgc probe shader ${_dgc_name}"
+        VERBATIM)
+    list(APPEND DGC_PROBE_SPV ${_dgc_out})
+endforeach()
+add_custom_target(vkop_dgc_probe_shaders DEPENDS ${DGC_PROBE_SPV})
 
 add_executable(vkop_probes EXCLUDE_FROM_ALL main.cpp ${PROBE_TU_SOURCES})
 set_source_files_properties(${PROBE_TU_SOURCES} PROPERTIES GENERATED TRUE)
@@ -108,8 +132,10 @@ endif()
 # The probes build their ops directly, so they need the build tree's shader
 # archive, exactly as the old per-probe targets did.
 target_compile_definitions(vkop_probes PRIVATE
-    VKOP_DEV_SHADER_ARCHIVE="${VKOP_SHADER_ARCHIVE_FILE}")
-add_dependencies(vkop_probes shader_archive)
+    VKOP_DEV_SHADER_ARCHIVE="${VKOP_SHADER_ARCHIVE_FILE}"
+    DGC_PROBE_SPV_A="${DGC_PROBE_SHADER_DIR}/dgc_a.spv"
+    DGC_PROBE_SPV_B="${DGC_PROBE_SHADER_DIR}/dgc_b.spv")
+add_dependencies(vkop_probes shader_archive vkop_dgc_probe_shaders)
 
 # Probes are diagnostics, not a ctest suite (see tests/CMakeLists.txt for the
 # reason). EXCLUDE_FROM_ALL above keeps them out of a plain `make`, so a header

@@ -132,6 +132,14 @@ bool descriptor_buffer_disabled() {
     return disabled;
 }
 
+// VKOP_DGC opts the device into VK_EXT_device_generated_commands. DGC is a
+// PoC: the extension reaches vkCreateDevice only when this is set, so a
+// default run keeps the exact feature chain it had. Read once.
+bool device_generated_commands_requested() {
+    static const bool requested = std::getenv("VKOP_DGC") != nullptr;
+    return requested;
+}
+
 // VKOP_NO_CM2: keep the VK_NV_cooperative_matrix2 features out of
 // vkCreateDevice. OpCapability CooperativeMatrixTensorAddressingNV is
 // module-wide, so a cm2 pipeline can only be created on a device that enabled
@@ -363,6 +371,13 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice physicalDevice)
     initDescriptorBuffer();
     LOG_INFO("descriptor buffer %s supported",
              (is_support_descriptor_buffer() ? "is" : "not"));
+    // After BDA and maintenance5: DGC addresses both the indirect and
+    // preprocess buffers as VkDeviceAddress and builds its layout/pipeline
+    // flags with the maintenance5 flags2 structs. No-op unless VKOP_DGC made
+    // the feature reach vkCreateDevice.
+    initDeviceGeneratedCommands();
+    LOG_INFO("device generated commands %s supported",
+             (is_support_device_generated_commands() ? "is" : "not"));
 #ifdef USE_VMA
     // Conditional on purpose: VMA's BDA allocator flag makes every allocation
     // carry VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, which is invalid when the
@@ -479,6 +494,16 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
     chain(head, db_properties);
 #endif
+#ifdef VK_EXT_device_generated_commands
+    // The DGC limits and the stage mask its layouts may name. Queried even
+    // when VKOP_DGC is off so [devcaps] can report "driver supports, engine
+    // did not ask"; initDeviceGeneratedCommands copies them into m_dgc_info_
+    // only for a usable device.
+    VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT dgc_properties = {};
+    dgc_properties.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT;
+    chain(head, dgc_properties);
+#endif
 #ifdef VK_KHR_shader_integer_dot_product
     // Whether dot() on a packed 4x8 vector is a hardware instruction is a
     // PROPERTY, not a feature: the feature bit only grants permission to put
@@ -532,6 +557,15 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
 #endif
 #ifdef VK_EXT_descriptor_buffer
     m_descriptor_buffer_props_ = db_properties;
+#endif
+#ifdef VK_EXT_device_generated_commands
+    m_dgc_info_.maxPipelineCount = dgc_properties.maxIndirectPipelineCount;
+    m_dgc_info_.maxSequenceCount = dgc_properties.maxIndirectSequenceCount;
+    m_dgc_info_.maxTokenCount = dgc_properties.maxIndirectCommandsTokenCount;
+    m_dgc_info_.maxIndirectStride =
+        dgc_properties.maxIndirectCommandsIndirectStride;
+    m_dgc_info_.supportedStages =
+        dgc_properties.supportedIndirectCommandsShaderStages;
 #endif
 #ifdef VK_EXT_external_memory_host
     // Only meaningful when the extension enumerates; createLogicalDevice()
@@ -1214,6 +1248,7 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
                 e.hostImageCopy = q.hostImageCopy;
                 m_support_host_image_copy_ = q.hostImageCopy;
                 e.maintenance5 = q.maintenance5;
+                m_support_maintenance5_ = q.maintenance5 != VK_FALSE;
                 // Deliberately NOT pushDescriptor: measured host-side only,
                 // see the [dswrite] probe notes.
                 e.shaderSubgroupRotate = q.shaderSubgroupRotate;
@@ -1425,9 +1460,40 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
         has(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
         fc.add<VkPhysicalDeviceMaintenance5FeaturesKHR>(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
-            VK_KHR_MAINTENANCE_5_EXTENSION_NAME, [](const auto &q, auto &e) {
+            VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
                 e.maintenance5 = q.maintenance5;
+                m_support_maintenance5_ = q.maintenance5 != VK_FALSE;
                 return any(e.maintenance5);
+            });
+    }
+#endif
+#ifdef VK_EXT_device_generated_commands
+    // VK_EXT_device_generated_commands (device-side command generation).
+    // Opt-in through VKOP_DGC because it is a PoC and nothing in the runtime
+    // consumes it yet -- without the switch the feature never reaches
+    // vkCreateDevice, so a default device is byte-for-byte unchanged. It also
+    // needs BDA (both addresses in VkGeneratedCommandsInfoEXT are device
+    // addresses) and maintenance5 (VkPipelineCreateFlags2CreateInfoKHR for
+    // INDIRECT_BINDABLE, VkBufferUsageFlags2CreateInfoKHR for the preprocess
+    // buffer), whose picks run above. `supported` still records what the
+    // driver offered so [devcaps] can tell absent from not-asked-for.
+    if (has(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME)) {
+        sc.device_generated_commands.available = true;
+        fc.add<VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT,
+            VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
+            [this](const auto &q, auto &e) {
+                shader_caps_.device_generated_commands.supported =
+                    q.deviceGeneratedCommands != VK_FALSE;
+                const bool use = q.deviceGeneratedCommands &&
+                                 device_generated_commands_requested() &&
+                                 m_support_buffer_device_address_ &&
+                                 m_support_maintenance5_;
+                e.deviceGeneratedCommands = use ? VK_TRUE : VK_FALSE;
+                shader_caps_.device_generated_commands.enabled = use;
+                m_support_device_generated_commands_ = use;
+                return use;
             });
     }
 #endif
@@ -1848,6 +1914,17 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("descriptor_indexing", c.descriptor_indexing);
     pr("descriptor_partially_bound", c.descriptor_partially_bound);
     pr("descriptor_buffer", c.descriptor_buffer);
+    pr("device_generated_commands", c.device_generated_commands);
+    if (c.device_generated_commands.available) {
+        std::fprintf(stderr,
+                     "[devcaps] %-30s max_seq=%u tokens=%u stride=%u "
+                     "pipelines=%u stages=0x%x\n",
+                     "dgc_facts", m_dgc_info_.maxSequenceCount,
+                     m_dgc_info_.maxTokenCount,
+                     m_dgc_info_.maxIndirectStride,
+                     m_dgc_info_.maxPipelineCount,
+                     m_dgc_info_.supportedStages);
+    }
     pr("shader_float8", c.shader_float8);
     pr("shader_float8_coopmat", c.shader_float8_coopmat);
     pr("shader_bfloat16", c.shader_bfloat16);
@@ -2423,6 +2500,87 @@ void VulkanDevice::initDescriptorBuffer() {
              static_cast<unsigned long long>(info.combinedImageSamplerSize));
 #else
     m_support_descriptor_buffer_ = false;
+#endif
+}
+
+bool VulkanDevice::is_support_device_generated_commands() const {
+    return m_support_device_generated_commands_ &&
+           device_generated_commands_requested();
+}
+
+void VulkanDevice::initDeviceGeneratedCommands() {
+#ifdef VK_EXT_device_generated_commands
+    if (!m_support_device_generated_commands_) {
+        return;
+    }
+    // LOG_WARN compiles to nothing under NDEBUG; the attribute keeps `why`
+    // used in Release -Werror builds.
+    auto disable = [this]([[maybe_unused]] const char *why) {
+        m_support_device_generated_commands_ = false;
+        shader_caps_.device_generated_commands.enabled = false;
+        LOG_WARN("VK_EXT_device_generated_commands %s; DGC disabled",
+                 why);
+    };
+    if (!is_support_buffer_device_address()) {
+        disable("enabled but BDA is unusable");
+        return;
+    }
+    if (!m_support_maintenance5_) {
+        // The layout needs VkPipelineCreateFlags2CreateInfoKHR (INDIRECT_BINDABLE
+        // pipeline bit) and the preprocess buffer needs
+        // VkBufferUsageFlags2CreateInfoKHR (PREPROCESS_BUFFER usage).
+        disable("maintenance5 is not enabled");
+        return;
+    }
+    auto load = [this](const char *name) {
+        return vkGetDeviceProcAddr(logicalDevice_, name);
+    };
+    auto &info = m_dgc_info_;
+    info.getMemoryRequirements =
+        reinterpret_cast<PFN_vkGetGeneratedCommandsMemoryRequirementsEXT>(
+            load("vkGetGeneratedCommandsMemoryRequirementsEXT"));
+    info.createExecutionSet =
+        reinterpret_cast<PFN_vkCreateIndirectExecutionSetEXT>(
+            load("vkCreateIndirectExecutionSetEXT"));
+    info.destroyExecutionSet =
+        reinterpret_cast<PFN_vkDestroyIndirectExecutionSetEXT>(
+            load("vkDestroyIndirectExecutionSetEXT"));
+    info.updateExecutionSetPipeline =
+        reinterpret_cast<PFN_vkUpdateIndirectExecutionSetPipelineEXT>(
+            load("vkUpdateIndirectExecutionSetPipelineEXT"));
+    info.createLayout = reinterpret_cast<PFN_vkCreateIndirectCommandsLayoutEXT>(
+        load("vkCreateIndirectCommandsLayoutEXT"));
+    info.destroyLayout =
+        reinterpret_cast<PFN_vkDestroyIndirectCommandsLayoutEXT>(
+            load("vkDestroyIndirectCommandsLayoutEXT"));
+    info.cmdPreprocess = reinterpret_cast<PFN_vkCmdPreprocessGeneratedCommandsEXT>(
+        load("vkCmdPreprocessGeneratedCommandsEXT"));
+    info.cmdExecute = reinterpret_cast<PFN_vkCmdExecuteGeneratedCommandsEXT>(
+        load("vkCmdExecuteGeneratedCommandsEXT"));
+
+    if (!info.valid()) {
+        disable("entry points missing");
+        return;
+    }
+    if ((info.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0) {
+        disable("compute is not an indirect-commands shader stage");
+        return;
+    }
+    // The canonical layout is three tokens and a 144-byte stride. A device
+    // that cannot describe it has no useful compute DGC path, so the gate
+    // stays false instead of failing inside DgcBatch construction.
+    if (info.maxSequenceCount == 0 || info.maxTokenCount < 3 ||
+        info.maxIndirectStride < kDgcSequenceStride ||
+        info.maxPipelineCount < 1) {
+        disable("limits cannot hold the 3-token/144-byte layout");
+        return;
+    }
+    LOG_INFO("device generated commands: maxSequences %u tokens %u stride %u "
+             "pipelines %u stages 0x%x",
+             info.maxSequenceCount, info.maxTokenCount, info.maxIndirectStride,
+             info.maxPipelineCount, info.supportedStages);
+#else
+    m_support_device_generated_commands_ = false;
 #endif
 }
 

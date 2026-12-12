@@ -1,0 +1,15 @@
+#version 450
+// DGC probe pipeline B: out[pc.x] = pc.y * pc.z + 1000.
+// Same interface as dgc_a.comp, different body, so a sequence that selects
+// pipeline 1 is distinguishable from one that selects pipeline 0.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uvec4 v;
+} pc;
+
+layout(std430, binding = 0) buffer Out {
+    uint data[];
+} outbuf;
+
+void main() { outbuf.data[pc.v.x] = pc.v.y * pc.v.z + 1000u; }

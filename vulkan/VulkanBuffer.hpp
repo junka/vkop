@@ -13,7 +13,7 @@ class VulkanBuffer : public VulkanResource {
   public:
     VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev, VkDeviceSize size,
                  VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
-                 int ext_fd = -1);
+                 int ext_fd = -1, const void *pnext = nullptr);
 
     // Host-import ctor (VK_EXT_external_memory_host): bind this buffer to
     // host memory the CALLER owns — `host_ptr` must be aligned to
@@ -328,7 +328,8 @@ class VulkanBuffer : public VulkanResource {
                           VkDeviceSize size = VK_WHOLE_SIZE,
                           VkDeviceSize offset = 0);
     void createBuffer(VkBufferUsageFlags usage,
-                      VkMemoryPropertyFlags requireProperties);
+                      VkMemoryPropertyFlags requireProperties,
+                      const void *pnext = nullptr);
     void createBufferView(VkFormat format, VkDeviceSize offset);
 #ifndef USE_VMA
     VkMappedMemoryRange alignedMappedRange(VkDeviceSize offset,
