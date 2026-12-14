@@ -100,6 +100,15 @@ struct GemmF16 {
     // pick because it also behaves at small gridN.
     int l2swiz = 0;
     GemmDType dtype = GemmDType::kF16;
+    // B is [N][K] (a MatMul with transB=1, which is how a checkpoint stores a
+    // Linear weight). Only the dense 16-bit dtypes have this sibling: the
+    // shared tile becomes [BN][BK] -- already column-major for mma.m16n8k16 --
+    // so the B fragment drops its ldmatrix .trans. Measured on b3 at the
+    // shipped band 16 against the [K][N] arm of the same kernel: 0.96-1.02x on
+    // every shape whose weight fits L2, 1.22x slower on one that does not
+    // (512x32768, 128 MB: the [N][K] walk issues 64 B per row instead of
+    // 256 B). The byte / nibble / NVFP4 arms have no [N][K] staging.
+    bool trans_b = false;
     // The VulkanBuffer each address came from, for the libcuda fallback: it
     // needs the buffer to export a dmabuf fd (the raw address is enough for
     // the NVX/NV route). Null on that route; set by the caller when it may

@@ -90,6 +90,12 @@ __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
+// Plain x2 (no .trans): the [N][K] B tile is already n-major, so this is the
+// fragment mma wants without a transpose (see gemm16_body's TRANSP_B note).
+__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+}
 __device__ __forceinline__ void ldsm_x2_trans(unsigned (&r)[2], unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1]) : "r"(a));
@@ -175,7 +181,17 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
 // One 128x128 CTA tile, per-warp 64x64, XOR-swizzled smem, cp.async pipeline.
 // E and OUT are the operand / output element types (__half or __nv_bfloat16);
 // they have the same 2-byte layout, so the geometry below is shared.
-template <typename E, typename OUT>
+// TRANSP_B: B is [N][K] (the checkpoint layout a transB=1 MatMul keeps for
+// 16-bit weights) instead of [K][N].
+//
+// This is NOT a transpose stage. mma.m16n8k16 wants B column-major, and an
+// [N][K] source row IS a column of the product, so the shared tile is [BN][BK]
+// and the B fragment is one plain ldmatrix.x2 -- the .trans instruction the
+// [K][N] path needs goes away. Measured 0/128 bad both ways in a single-warp
+// probe (mma.m16n8k16, scalar reference). The cp.async walk is still fully
+// coalesced: a 16-byte chunk of an [N][K] row is (n, 8 K-values), exactly what
+// the k8 chunking already reads.
+template <typename E, typename OUT, bool TRANSP_B>
 __device__ __forceinline__ void gemm16_body(
     const E *__restrict__ A, const E *__restrict__ B, float *__restrict__ Ws,
     OUT *__restrict__ C, int M, int N, int K, int KTP, int KS, int l2swiz) {
@@ -247,13 +263,22 @@ __device__ __forceinline__ void gemm16_body(
     const int a_sbase = a_row0 * BK + a_sc;
     const int a_sstride = ((WARPS * 32) / (BK / 8)) * BK;
     const size_t a_gstride = (size_t)((WARPS * 32) / (BK / 8)) * K;
-    const int b_row0 = tid / (BN / 8);
-    const int b_chunk = tid % (BN / 8);
+    // ---- B staging walk. The two layouts differ only in which index names the
+    // shared row: [K][N] -> row is k, chunk is an n-8-group; [N][K] -> row is
+    // n, chunk is a k-8-group. Both rows are a whole number of 16-byte chunks
+    // (BN/8 and BK/8 = 16 and 4), so the same XOR swizzle applies.
+    constexpr int B_CHUNKS_PER_ROW = TRANSP_B ? BK / 8 : BN / 8;
+    constexpr int B_ROW_W = TRANSP_B ? BK : BN;
+    const int b_row0 = tid / B_CHUNKS_PER_ROW;
+    const int b_chunk = tid % B_CHUNKS_PER_ROW;
     const int b_c8 = b_chunk * 8;
     const int b_sc = swz_chunk(b_chunk, b_row0) * 8;
-    const int b_sbase = b_row0 * BN + b_sc;
-    const int b_sstride = ((WARPS * 32) / (BN / 8)) * BN;
-    const size_t b_gstride = (size_t)((WARPS * 32) / (BN / 8)) * N;
+    const int b_sbase = b_row0 * B_ROW_W + b_sc;
+    const int b_sstride = ((WARPS * 32) / B_CHUNKS_PER_ROW) * B_ROW_W;
+    // [K][N] walks K rows (stride N in global); [N][K] walks N rows (stride K).
+    const size_t b_gstride =
+        (size_t)((WARPS * 32) / B_CHUNKS_PER_ROW) *
+        (TRANSP_B ? (size_t)K : (size_t)N);
     const int A_ITERS = (BM * BK / 8) / (WARPS * 32);
     const int B_ITERS = (BK * BN / 8) / (WARPS * 32);
 
@@ -264,7 +289,11 @@ __device__ __forceinline__ void gemm16_body(
         const E *gA =
             A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
         const E *gB =
-            B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
+            TRANSP_B
+                // B is [N][K]: the shared row is an output column, and the
+                // k-tile walks inside that row.
+                ? B + (size_t)(bn + b_row0) * K + (size_t)kt * BK + b_c8
+                : B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
 #pragma unroll
         for (int i = 0; i < A_ITERS; i++)
             cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
@@ -294,6 +323,28 @@ __device__ __forceinline__ void gemm16_body(
     }
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
 
+    // B fragment address. [K][N]: the shared row is k, so a lane names a k row
+    // and the .trans read turns it into the n-major fragment mma wants.
+    // [N][K]: the shared row IS the output column, so the plain (non-trans)
+    // x2 read already yields that fragment -- lanes 0-7 -> output columns
+    // 0-7 at K half 0, lanes 8-15 -> the same columns at K half 8. That is the
+    // 0/128 case in the single-warp probe, and it is why this layout drops an
+    // instruction instead of adding a transpose.
+    auto b_addr = [&](int nt, int k16) -> unsigned {
+        if constexpr (TRANSP_B) {
+            // Shared tile is [BN][BK]: row n, BK/8 = 4 half-chunks of 8 K
+            // values, so the chunk index spans 0..3 and the swizzle is over
+            // those. (The [K][N] tile is [BK][BN], BN/8 = 16 chunks per row --
+            // same total bytes, different chunk count, which is exactly why
+            // the two need separate chunk arithmetic.)
+            const int n_row = wn * WTN + nt * 8 + (lane & 7);
+            const int chunk = k16 * 2 + ((lane >> 3) & 1);
+            return (unsigned)(n_row * BK + swz_chunk(chunk, n_row) * 8);
+        } else {
+            return rowB0 + (unsigned)k16 * 16 * BN + colB[nt];
+        }
+    };
+
     auto compute = [&](int buf) {
         const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
         const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
@@ -304,8 +355,13 @@ __device__ __forceinline__ void gemm16_body(
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
         }
 #pragma unroll
-        for (int nt = 0; nt < NT; nt++)
-            ldsm_x2_trans(b[0][nt], smem_u32(sB) + oB + rowB0 * 2 + colB[nt] * 2);
+        for (int nt = 0; nt < NT; nt++) {
+            const unsigned ad = oB + b_addr(nt, 0) * 2;
+            if constexpr (TRANSP_B)
+                ldsm_x2(b[0][nt], smem_u32(sB) + ad);
+            else
+                ldsm_x2_trans(b[0][nt], smem_u32(sB) + ad);
+        }
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; k16++) {
             const int cur = k16 & 1, nxt = cur ^ 1;
@@ -318,8 +374,11 @@ __device__ __forceinline__ void gemm16_body(
                 }
 #pragma unroll
                 for (int nt = 0; nt < NT; nt++) {
-                    unsigned rowB = rowB0 + (unsigned)k1 * 16 * BN;
-                    ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + oB + rowB * 2 + colB[nt] * 2);
+                    const unsigned ad = oB + b_addr(nt, k1) * 2;
+                    if constexpr (TRANSP_B)
+                        ldsm_x2(b[nxt][nt], smem_u32(sB) + ad);
+                    else
+                        ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + ad);
                 }
             }
 #pragma unroll
@@ -370,7 +429,8 @@ extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_f16_swz(const __half *__restrict__ A, const __half *__restrict__ B,
                   float *__restrict__ Ws, __half *__restrict__ C, int M, int N,
                   int K, int KTP, int KS, int l2swiz) {
-    gemm16_body<__half, __half>(A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
+    gemm16_body<__half, __half, /*TRANSP_B=*/false>(A, B, Ws, C, M, N, K, KTP,
+                                                    KS, l2swiz);
 }
 // bf16 entry points: same body, mma.bf16 + bf16 output.
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
@@ -378,7 +438,27 @@ vkop_gemm_bf16_swz(const __nv_bfloat16 *__restrict__ A,
                    const __nv_bfloat16 *__restrict__ B, float *__restrict__ Ws,
                    __nv_bfloat16 *__restrict__ C, int M, int N, int K, int KTP,
                    int KS, int l2swiz) {
-    gemm16_body<__nv_bfloat16, __nv_bfloat16>(A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
+    gemm16_body<__nv_bfloat16, __nv_bfloat16, /*TRANSP_B=*/false>(
+        A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
+}
+
+// [N][K] (transB=1) siblings. Same tile, same grid, same reduce: only B's
+// staging walk and the B fragment read differ (see gemm16_body). Separate
+// entries rather than a runtime flag so the branch folds away entirely.
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_f16_tb_swz(const __half *__restrict__ A, const __half *__restrict__ B,
+                     float *__restrict__ Ws, __half *__restrict__ C, int M,
+                     int N, int K, int KTP, int KS, int l2swiz) {
+    gemm16_body<__half, __half, /*TRANSP_B=*/true>(A, B, Ws, C, M, N, K, KTP,
+                                                   KS, l2swiz);
+}
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_bf16_tb_swz(const __nv_bfloat16 *__restrict__ A,
+                      const __nv_bfloat16 *__restrict__ B,
+                      float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                      int M, int N, int K, int KTP, int KS, int l2swiz) {
+    gemm16_body<__nv_bfloat16, __nv_bfloat16, /*TRANSP_B=*/true>(
+        A, B, Ws, C, M, N, K, KTP, KS, l2swiz);
 }
 
 extern "C" __global__ void vkop_gemm_f16_red(const float *__restrict__ Ws,

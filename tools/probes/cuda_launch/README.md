@@ -194,12 +194,14 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   family, which Tegra/Thor exposes *instead*). `VulkanDevice` picks which and
   enables that extension; the structures differ only in type, so one launch
   path feeds both. See "Thor / Tegra" below.
-- `ops/Matmul.hpp::try_cuda` — the route. Two operand families (`transB == 0`,
-  rank-2, unquantized, no folded epilogue): **dense fp16/bf16** (a matched
+- `ops/Matmul.hpp::try_cuda` — the route. Two operand families (rank-2,
+  unquantized, no folded epilogue): **dense fp16/bf16** (a matched
   `(A, B, out)` 16-bit triple, no scale) and **byte weight** (fp16 A, int8 /
   fp8-e4m3 / fp8-e5m2 B, a per-output-column fp32 scale — the op's quantized
-  contract). Gated at `VKOP_CUDA_MIN_ROWS` (default 128) so decode keeps its
-  GEMV. Split-K is enabled only when the `(N/128)*(M/128)` grid underfills
+  contract). The dense pair additionally takes `transB == 1`, i.e. B as the
+  checkpoint's `[N, K]`; the byte/4-bit arms still require `transB == 0` (no
+  `[N][K]` staging in those bodies). Gated at `VKOP_CUDA_MIN_ROWS` (default 128)
+  so decode keeps its GEMV. Split-K is enabled only when the `(N/128)*(M/128)` grid underfills
   `VKOP_CUDA_FULL_GRID` (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M
   lm_head shape — where the probe measured +51%. `VKOP_CUDA=0` turns the whole
   route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` / `cuda_s8[_sk]` /
@@ -548,6 +550,55 @@ the scalar `tiled` kernel, the same one NVFP4 replaced:
 | nf4 | 64 | 256,256,128 | 1 | 6.8e-04 |
 | nf4 | 32 | 384,256,256 | 4 | 6.6e-04 |
 | nvfp4 | 16 | 256,256,128 | 1 | 6.9e-04 |
+
+### Transposed weights: B as [N, K] (dense 16-bit), 2026-12-14
+
+A checkpoint stores a Linear weight `[OC, K]`, so a MatMul whose Transpose got
+folded in carries `transB == 1` and B is `[N, K]`. Until now every bridge arm
+declined that (`try_cuda`'s `transB_` gate), which left those nodes on the
+coopmat path: measured on b3, `4096x4096x4096` cuda 344 us vs coopmat 2431 us,
+`2048x12288x2048` 442 vs 2641.
+
+`gemm16_body<E, OUT, TRANSP_B>` now stages both layouts. The point is that
+**no transpose is performed**: mma.m16n8k16 wants B column-major, and an
+`[N, K]` source row *is* a column of the product, so the shared tile is
+`[BN][BK]` and the B fragment is one plain `ldmatrix.x2` — the `.trans`
+instruction the `[K][N]` path needs is *removed*. `SB_STAGE = BK*BN` either
+way, so the shared-memory budget is unchanged, and the cp.async walk stays
+fully coalesced (a 16-byte chunk of an `[N, K]` row is one output column's
+8 K-values).
+
+Fragment recipe proven first in a single-warp probe
+(`$CLAUDE_JOB_DIR/tmp/tbprobe/f16_b_nk.cu`, M=16/N=8/K=16, scalar reference):
+`[N, K]` + non-trans x2 and `[K, N]` + x2.trans both 0/128 bad. Then the real
+body (`gemm_tb_probe.cu`, five shapes incl. odd tile counts and K=160/224),
+fp16 0/327680 bad, bf16 0/327680 bad.
+
+Speed, pure kernel, same tile/grid/smem, `[K][N]` vs `[N][K]` arm of the same
+body on b3, min of 10-30 launches, at the shipped band 16 (ms):
+
+| shape (M,N,K) | [K][N] | [N][K] | ratio |
+|---|---|---|---|
+| 4096, 4096, 4096 | 1.596 | 1.612 | 1.01 |
+| 2048, 12288, 2048 | 1.170 | 1.156 | 0.99 |
+| 8192, 2048, 2048 | 0.807 | 0.780 | 0.97 |
+| 128, 4096, 4096 | 0.093 | 0.094 | 1.01 |
+| 2048, 2048, 8192 | 0.882 | 0.899 | 1.02 |
+| 512, 32768, 2048 | 0.784 | 0.956 | **1.22** |
+
+So the arm is neutral where the weight fits L2 and loses only when it does not.
+The losing row is a 128 MiB weight: the `[N, K]` walk issues 4 chunks per row
+(64 B) where `[K][N]` issues 16 (256 B), so DRAM-bound shapes see shorter
+bursts. That is the one band to watch; it is also why `trans_b` is a per-call
+flag rather than the default (a caller with an already-`[K, N]` weight should
+say so).
+
+Routing: `GemmF16::trans_b`; the entries are `vkop_gemm_f16_tb_swz` /
+`vkop_gemm_bf16_tb_swz`, loaded as *optional* functions so an older embedded
+PTX still loads (the `[K][N]` entries stay required). `try_cuda` admits
+`transB == 1` only for the dense 16-bit pair (`tb_ok`); the byte and 4-bit
+bodies have no `[N][K]` staging, and the TMA / libcuda-fallback arms decline a
+transposed B explicitly (their descriptors and imports assume `[K, N]`).
 
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
@@ -989,8 +1040,115 @@ D at init — `timeout` cannot reap D-state processes. `ps -eo pid,stat,cmd | aw
 (bad=0, maxerr=0.0000) on a fresh boot, so a "regression" in a known-good kernel
 is almost always the harness (check the bench `tile` arg before suspecting the
 GPU).
-Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
-memory files.
+
+#### Step 6: the 2-CTA cluster protocol is PROVEN on Thor — bit-exact (2026-12-14)
+
+The higher-value target from step 5 is now validated end to end.
+`kernels/umma2sm_probe.cu` + `umma2sm_probe.cpp` launch **one** 2-CTA cluster
+(`grid=(2,1,1)`, `cluster=(2,1,1)`) computing a single 256×256×64 fp16 GEMM with
+`SM100_MMA_F16BF16_2x1SM_SS` (`cta_group::2`), and check it against a CPU
+reference. Result on a fresh boot (`nv118`):
+
+```
+launch=0 grid=2 cluster=2
+progress CTA0=6 CTA1=6   (both cleared all milestones; 60 would be a wait-timeout)
+2SM UMMA PROBE 256x256x64: samples=1024 bad=0 maxerr=0.0000
+```
+
+So on Thor: cluster launch works, both CTAs `tcgen05.alloc.cta_group::2` at the
+same offset and get the same base, the leader's single
+`tcgen05.mma.cta_group::2.kind::f16` reads both CTAs' smem halves, the
+`.multicast::cluster` commit (`mask=0b11`) flips **both** full barriers, and each
+CTA reads its own 128-row × 256-col TMEM slab back bit-exact. The mechanics the
+full GEMM depends on all hold; only the K-pipeline (per-slot full/empty barriers)
+remains to be added.
+
+**Three bugs that each hung a fresh boot (only the first is the milestone-3
+stall that motivated this probe):**
+
+1. **B staging used K as the coalescing modulus.** The 16-byte `cp.async` chunks
+   must step by 8 along the tensor's *fast* axis so every smem dst is 16 B
+   aligned. A is K-major (`c = g%kK`); B is MN-major, so N — not K — is the fast
+   axis (`n = g%kNhalf, kk = g/kNhalf`). Writing `n = g/kK, kk = g%kK` makes `n`
+   step by 1, so `&b(n,kk)` lands on a 2 B-aligned shared address; a 16 B
+   `cp.async` to a misaligned dst **never retires**, `cp.async.wait_group 0`
+   spins forever, and both CTAs sit at milestone **3** (before "staged") with no
+   Xid — `progress CTA0=3 CTA1=3`. (The 1-SM 256 kernel already had the right
+   `kk = g/kN, n = g%kN`.)
+2. **`make_tiled_mma` must pin `Tile<_256,_256,_64>`.** The bare
+   `make_tiled_mma(MMA_Atom<2SM>{})` folds K to the atom's 16, so the issue loop
+   runs `size<2>(fA)=1` and computes only K=64/16 of the chunk → silently wrong
+   C. Verify offline with `nvcc -ptx`: exactly **4** `tcgen05.mma.cta_group::2`
+   for a K=64 chunk.
+3. **A cluster barrier is required between staging and the MMA.** The 2-SM MMA
+   reads *both* CTAs' smem halves, but `__syncthreads` only orders this CTA; the
+   leader can issue before the follower's staging lands and read stale peer
+   smem. CUTLASS doubles the full barrier's tx-bytes across the pair; a bare pair
+   just needs `barrier.cluster.arrive.release.aligned` +
+   `barrier.cluster.wait.acquire.aligned` after staging.
+
+Non-issues confirmed against CUTLASS: `Allocator2Sm::free` is a plain per-CTA
+`tcgen05.dealloc.cta_group::2` (the `mapa` handshake is only the pipeline's
+TmemBarrier path — the probe deallocs without it and does not wedge), and the
+readback is the same 128-row `Stride<_65536,_1>` tmem tensor the 1-SM 128-row
+kernels use (do not go through 2SM `partition_C`; its fragment rank trips a
+CUTE assert).
+
+**Reboot recipe (documented because `setstate Restart` silently did nothing):**
+`smtool setstate Restart` was killed by the ssh-session timeout before it fired.
+Use `smtool machinerestart`, launched detached —
+`setsid nohup /gwm/adcos/tools/smtool machinerestart >/tmp/r.log 2>&1 </dev/null &`
+— and confirm the reboot by `cat /proc/uptime` resetting to a small value
+(not by ssh returning).
+
+#### Step 7: the full pipelined 2SM GEMM is correct — and the cluster still loses (2026-12-14)
+
+Building on the probe, `kernels/gemm_tcgen05_2sm.cu` (256×256 cluster tile) and
+`kernels/gemm_tcgen05_2sm_512.cu` (256×512, each CTA's full 512-col TMEM, two
+256-N atoms at accumulator offset `+ni*256`), driven by
+`gemm_tcgen05_2sm_bench.cpp` (grid `(2, N/tile, M/256)`, cluster `(2,1,1)`).
+Both are **bit-exact** (bad=0, maxerr=0) at 1024³ and 4096³. Speed at 4096³:
+
+| kernel | cluster tile | intensity FLOP/B | TF/s | % HBM |
+|---|---|---|---|---|
+| 2SM cluster | 256×256 | 128 | 20.2 | 64% |
+| 2SM cluster | 256×512 | 170 | **24.6** | 59% |
+| single-CTA tcgen05 (step 3) | 256×256 | 128 | **29.6** | 94% |
+| shipped cp.async mma.sync (step 4) | — | — | **36** | — |
+| cuBLAS | — | — | 134 | — |
+
+**The surprise: raising intensity (256×512, 128→170 FLOP/B) did not close the
+gap** — it helped (20.2→24.6) but the wide tile is *still* slower than a single
+256 CTA, and it runs at only **59% of HBM** (144 GB/s) while the single CTA hits
+94%. So the cluster is **not DRAM-bound**: it's latency/sync-bound.
+
+The overhead is the **per-chunk `barrier.cluster` round-trip** — mandatory,
+because the 2-SM MMA reads the peer CTA's smem half, and a tcgen05 CTA is
+hard-capped at 1 CTA/SM (step 5), so there is no co-resident CTA to fill the
+bubbles while the two SMs rendezvous. The A/B proved the barrier is not optional
+overhead you can drop: **compiling it out (flags bit 0) wedges the board** —
+`CU 719 LAUNCH_FAILED` plus a D-state thread, not a fast-but-wrong answer.
+
+How cuBLAS escapes this: it does **not** use a standalone cluster barrier. Its
+`PipelineTmaUmmaAsync` full barrier is armed with `TmaTransactionBytes`
+**doubled** across the pair — both CTAs' TMA arrivals report to the *leader's*
+full barrier, so the MMA's own completion signal already implies "both halves
+landed," with no separate rendezvous. Reproducing that means a TMA (or
+async-proxy mbarrier-with-tx-count) pipeline, not the bare `barrier.cluster`
+used here. That is the only remaining route to close the cluster gap; the naive
+hand-written cluster pipeline measured here cannot beat the shipped 2-CTA/SM
+mma.sync kernel.
+
+**Implementation bugs hit building the pipelined version (all fixed):**
+`Tensor a = mkA(), b = mkB();` on one line lets CTAD deduce `b` with `a`'s
+layout type → compile error (split the declarations); the readback slab needs a
+**tmem iterator** (`tCbase.data() + ni*256`), not a raw `uint32_t` base
+(`make_tensor(uint32_t,...)` triggers "Dynamic owning tensors not supported");
+the wide tile stages 3× 16 KiB per K-step (A + two B atoms), so 2 stages = 96
+KiB + 1024 slack.
+
+Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor` /
+`tcgen05-2sm-cluster-protocol` memory files.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work

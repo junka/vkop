@@ -5656,14 +5656,20 @@ class MatMulBuffer : public BufferFactory {
         }
         // The byte contract needs exactly [A, B, scale] (scale_index names the
         // scale slot, 2 with no column bias); the 16-bit dense pair is exactly
-        // [A, B]. Neither takes a folded epilogue or a transposed weight -- the
-        // kernel reads a row-major [K, N] B. Counts are against n_ops, so a
-        // --w8a8 node's trailing fp16 A does not read as a fourth operand.
+        // [A, B]. Neither takes a folded epilogue. B is row-major [K, N] except
+        // for the dense 16-bit transB=1 arm below, which reads the checkpoint's
+        // [N, K] weight in place. Counts are against n_ops, so a --w8a8 node's
+        // trailing fp16 A does not read as a fourth operand.
         const bool byte_ok =
             byte && !col_bias_ && n_ops == 3 &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
         const bool dense_ok = dense16 && n_ops == 2;
+        // A Transpose folded into this MatMul leaves B as the checkpoint's
+        // [N, K], which the dense 16-bit kernel also reads -- its shared tile
+        // becomes [BN][BK] and the B fragment drops ldmatrix's .trans. The
+        // quantized arms have no such staging, so transB stays a decline there.
+        const bool tb_ok = transB_ && dense_ok;
         // NVFP4 needs all four operands: [A, B_nibble, block_scale, global_scale]
         // with the block table an e4m3 byte per (16-K block, column) and the
         // global scale a single fp32. The kernel dequantizes nibbles with both
@@ -5684,7 +5690,8 @@ class MatMulBuffer : public BufferFactory {
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
         if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok) ||
-            (weight_4bit && !nvfp4 && !nib_grp) || transB_ || rank_b != 2 ||
+            (weight_4bit && !nvfp4 && !nib_grp) ||
+            (transB_ && !tb_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
@@ -5733,6 +5740,9 @@ class MatMulBuffer : public BufferFactory {
         g.K = k;
         g.ks = ks;
         g.dtype = dt;
+        // B is the checkpoint's [N, K]: only reachable for the dense 16-bit
+        // pair, where the kernel has an [N][K] staging walk.
+        g.trans_b = tb_ok;
         // The scale table's K group: 16 for NVFP4's e4m3 blocks, the weight's
         // group for int4/uint4/nf4 (the kernel walks [K/group][N]).
         if (nvfp4) g.group = 16;
@@ -5895,9 +5905,16 @@ class MatMulBuffer : public BufferFactory {
             : dt == cuda::GemmDType::kUint4 ? "cuda_uint4"
             : dt == cuda::GemmDType::kNf4   ? "cuda_nf4"
                                             : "cuda_f16";
+        // The [N][K] arm is named, not folded into cuda_f16: it is the same
+        // arithmetic down a different staging walk, so a benchmark or a diag
+        // run has to be able to tell which one a node took. It composes with
+        // the split-K suffix (`cuda_f16_tb_sk`), which it does take: the
+        // [N][K] walk and the small-grid K split are independent knobs.
         char tag[32];
         if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
+        else if (tb_ok)
+            snprintf(tag, sizeof(tag), ks > 1 ? "%s_tb_sk" : "%s_tb", base);
         else
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
         set_route(tag, batch, m, n, k, 1);

@@ -2632,4 +2632,6 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(g.scale, 0u);
     EXPECT_EQ(g.gscale, 0u);
     EXPECT_EQ(g.group, 0);
+    // B is [K, N] unless the caller asks for the [N, K] arm explicitly.
+    EXPECT_FALSE(g.trans_b);
 }

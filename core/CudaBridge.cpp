@@ -216,10 +216,17 @@ struct Module {
     // entries (f16/bf16 -- the byte and NVFP4 dtypes reuse the f16 reduce: it
     // only sums already-scaled fp32 partials). One array per driver API; a slot
     // is null if that function failed to create.
+    //
+    // tb_nv/tb_nvx are the [N][K] B siblings of the two dense 16-bit entries
+    // (slot 0 fp16, 1 bf16), kept out of gemm_nv so dtype_idx stays the
+    // enum's index. An older embedded PTX has no such entry and leaves them
+    // null -- the caller then declines a transB node.
     enum { kNFn = 9 };
     VkCudaFunctionNV gemm_nv[kNFn] = {};
+    VkCudaFunctionNV tb_nv[2] = {};
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
+    VkCuFunctionNVX tb_nvx[2] = {};
     VkCuFunctionNVX red_nvx[2] = {};
 
     // TMA entries (fp16, bf16), loaded from the second module only when the
@@ -271,7 +278,15 @@ struct Module {
         li.pParams = l.params;
         launch_nv(cmd, &li);
     }
-    const void *gemm_handle(GemmDType dt) const {
+    // The gemm entry for this dtype and B layout. Only the dense 16-bit dtypes
+    // have a trans_b sibling; the caller's gate is what keeps the byte / nibble
+    // families on trans_b == false.
+    const void *gemm_handle(GemmDType dt, bool trans_b) const {
+        if (trans_b) {
+            const int i = dt == GemmDType::kBF16 ? 1 : 0;
+            return nvx ? reinterpret_cast<const void *>(tb_nvx[i])
+                       : reinterpret_cast<const void *>(tb_nv[i]);
+        }
         return nvx ? reinterpret_cast<const void *>(gemm_nvx[dtype_idx(dt)])
                    : reinterpret_cast<const void *>(gemm_nv[dtype_idx(dt)]);
     }
@@ -343,13 +358,16 @@ Module *module_for(VulkanDevice *dev) {
             m.mod_x = VK_NULL_HANDLE;
             return &m;
         }
-        auto make_fn = [&](const char *name, VkCuFunctionNVX *out) {
+        // `optional` marks the [N][K] B siblings: an older embedded PTX does
+        // not carry them, and that is not a create failure worth printing.
+        auto make_fn = [&](const char *name, VkCuFunctionNVX *out,
+                           bool optional = false) {
             VkCuFunctionCreateInfoNVX fci{};
             fci.sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX;
             fci.module = m.mod_x;
             fci.pName = name;
             VkResult r = CF(vk, &fci, nullptr, out);
-            if (diag && r != VK_SUCCESS)
+            if (diag && r != VK_SUCCESS && !optional)
                 fprintf(stderr, "[cuda] functionNVX %s failed res=%d\n", name,
                         (int)r);
             return r == VK_SUCCESS;
@@ -371,6 +389,13 @@ Module *module_for(VulkanDevice *dev) {
                 h = VK_NULL_HANDLE;
             return &m;
         }
+        // [N][K] B siblings: present in every PTX built from the transB-aware
+        // source, absent from an older embedded blob. Optional -- a missing
+        // entry just means a transB node keeps the route it has today.
+        if (!make_fn("vkop_gemm_f16_tb_swz", &m.tb_nvx[0], true))
+            m.tb_nvx[0] = VK_NULL_HANDLE;
+        if (!make_fn("vkop_gemm_bf16_tb_swz", &m.tb_nvx[1], true))
+            m.tb_nvx[1] = VK_NULL_HANDLE;
         m.ok = true;
         // Second module: the TMA kernel. Only on an explicit request, only
         // when this build's TMA PTX carries entries (sm_90+ target), and only
@@ -428,13 +453,14 @@ Module *module_for(VulkanDevice *dev) {
         m.mod = VK_NULL_HANDLE;
         return &m;
     }
-    auto make_fn = [&](const char *name, VkCudaFunctionNV *out) {
+    auto make_fn = [&](const char *name, VkCudaFunctionNV *out,
+                       bool optional = false) {
         VkCudaFunctionCreateInfoNV fci{};
         fci.sType = VK_STRUCTURE_TYPE_CUDA_FUNCTION_CREATE_INFO_NV;
         fci.module = m.mod;
         fci.pName = name;
         VkResult r = CF(vk, &fci, nullptr, out);
-        if (diag && r != VK_SUCCESS)
+        if (diag && r != VK_SUCCESS && !optional)
             fprintf(stderr, "[cuda] function %s failed res=%d\n", name, (int)r);
         return r == VK_SUCCESS;
     };
@@ -455,6 +481,11 @@ Module *module_for(VulkanDevice *dev) {
             h = VK_NULL_HANDLE;
         return &m;
     }
+    // [N][K] B siblings -- optional, see the NVX branch above.
+    if (!make_fn("vkop_gemm_f16_tb_swz", &m.tb_nv[0], true))
+        m.tb_nv[0] = VK_NULL_HANDLE;
+    if (!make_fn("vkop_gemm_bf16_tb_swz", &m.tb_nv[1], true))
+        m.tb_nv[1] = VK_NULL_HANDLE;
     m.ok = true;
     // No TMA module on the NV (x86 discrete) path. A TMA descriptor is built
     // from a *CUDA* virtual address; on the UMA Tegra/NVX side a Vulkan BDA is
@@ -661,13 +692,27 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     Module *m = module_for(dev);
     if (!m->ok)
         return;
+    // The transB siblings are optional (an older PTX lacks them), so resolve
+    // the entry first and decline rather than launch a null handle. Only the
+    // dense 16-bit dtypes have that arm; a request on any other dtype is a
+    // caller bug and the gate in Matmul is what prevents it.
+    const void *fn = m->gemm_handle(g.dtype, g.trans_b);
+    if (!fn) {
+        static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+        if (diag)
+            fprintf(stderr, "[cuda] no %s entry for dtype %d\n",
+                    g.trans_b ? "[N][K]" : "[K][N]", (int)g.dtype);
+        return;
+    }
     const int ktp = (g.K / kTileK) / g.ks; // K tiles per split
 
     // TMA route (opt-in, dense 16-bit, no split-K). The kernel takes the two
     // tensor maps instead of addresses, so only the 7-argument shape applies;
     // an encode failure (no libcuda, or a BDA that is not a CUDA pointer) drops
     // straight through to the cp.async path below with no state changed.
-    if (m->tma_ok && g.ks == 1 &&
+    // trans_b declines here: tma_encode declares B as [K][N], and a [N][K]
+    // descriptor would be silently the wrong map.
+    if (m->tma_ok && g.ks == 1 && !g.trans_b &&
         (g.dtype == GemmDType::kF16 || g.dtype == GemmDType::kBF16)) {
         CuTensorMap ta, tb;
         if (tma_encode(&ta, &tb, g.a, g.b, g.M, g.N, g.K, g.dtype)) {
@@ -728,7 +773,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.smem = nib ? kSmemBytesNvfp4 : byte ? kSmemBytesByte : kSmemBytes;
     li.param_count = nib ? 13 : byte ? 11 : 10;
     li.params = nib ? params_nib : byte ? params_byte : params16;
-    m->launch(cmd, m->gemm_handle(g.dtype), li);
+    m->launch(cmd, fn, li);
 
     if (g.ks > 1) {
         // The reduce reads the main kernel's fp32 partials: order them. The
@@ -839,7 +884,9 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
         return false;
     // Dense 16-bit only, single split (the deeper-stage win is a plain GEMM;
     // split-K would need the reduce too). Shapes match the shipped tile.
-    if (g.ks != 1 ||
+    // trans_b declines: the fallback imports B at a fixed K*N*2 length and
+    // binds fn_f16/fn_bf16, the [K][N] entries.
+    if (g.ks != 1 || g.trans_b ||
         !(g.dtype == GemmDType::kF16 || g.dtype == GemmDType::kBF16))
         return false;
     if (!g.a_buf || !g.b_buf || !g.c_buf) {
