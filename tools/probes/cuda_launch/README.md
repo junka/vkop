@@ -551,6 +551,65 @@ the scalar `tiled` kernel, the same one NVFP4 replaced:
 | nf4 | 32 | 384,256,256 | 4 | 6.6e-04 |
 | nvfp4 | 16 | 256,256,128 | 1 | 6.9e-04 |
 
+### int8 x int8 (W8A8) GEMM, 2026-12-14
+
+The byte arm's mma is fp16: it dequantizes a quantized WEIGHT and keeps an fp16
+activation. This is the other contract -- the graph's own int8 activation times
+an int8 weight, `mma.m16n8k32.s32.s8.s8.s32` -- so both operands cost one byte
+and the tensor cores run at their int8 rate. The scale is linear, so the
+per-tensor `a_scale` and the per-column weight scale both fold into the
+epilogue and split-K's fp32 partials go through the existing reduce.
+
+`gemm_s8x8_body` / entry `vkop_gemm_s8x8_swz` (12 params, `a_scale` by value).
+Same 128x128 tile / 64x64 warp / BK=32 / 3 stages as the fp16 body, because
+m16n8k32 covers 32 K per instruction. Operand staging is *simpler* than the
+byte arm's: a 16-byte int8 chunk of A is `(m, khalf)` and of B `[N, K]` is
+`(n, khalf)`, so both cp.async straight into a plane and ldmatrix reads them at
+16-byte strides with no swizzle. 8 KiB per stage -> 24 KiB for three, i.e. two
+CTAs/SM on a 48 KiB-class device.
+
+**B must be `[N, K]`.** The `[K][N]` form needs a shared->shared byte transpose
+(what the scratch prototype used), which costs 2x; the checkpoint layout is the
+fast path, so this arm is gated on `transB == 1` (same as the fp16 `_tb` arm).
+That gate is load-bearing, not a tuning choice: the kernel addresses B as
+`B[n*K + k]`, so a `[K][N]` weight would return a wrong answer with no error --
+it is refused, never staged. The converter does not emit that yet --
+`W8A8ActivationFold` refuses `transB != 0` and `KnWeightLayout` re-lays byte
+weights to `[K, N]` -- so today the kernel is reachable from `bench_route
+--weight int8 --w8a8 --transb`; the converter change is the follow-up. The arm
+is also opt-in on `VKOP_CUDA_W8A8`: on Ada the same nodes have a measured
+winner in cm2/dp4a, and enabling this by default would move them unmeasured.
+
+Correctness (b3, CPU reference in double, scales folded): 11 shapes incl. odd
+tile counts, K=160/224, and ks=1/2/4/8 -- 0 bad on all (worst rel 4.9e-04, fp16
+output rounding; ks=8 5.0e-03 from summing eight fp32 partials).
+
+Speed vs the shipped byte arm, pure kernel, min of 10-30 launches, band 16:
+
+| shape | s8_w fp16A | s8x8 | ratio |
+|---|---|---|---|
+| 128x1024x2048 | 0.080 | 0.034 | **2.4x** |
+| 128x2048x2048 | 0.081 | 0.035 | **2.3x** |
+| 128x2048x6144 | 0.234 | 0.086 | **2.7x** |
+| 128x4096x4096 | 0.158 | 0.070 | **2.3x** |
+| 512x1024x2048 | 0.081 | 0.040 | **2.0x** |
+| 512x2048x2048 | 0.089 | 0.075 | 1.19x |
+| 4096x4096x4096 | 2.009 | 1.862 | 1.08x |
+| 128x12288x2048 | 0.091 | 0.113 | 0.81x |
+| 512x151936x2048 | 4.602 | 4.630 | 1.00x |
+
+The band is the **grid fill**, not N: at `(N/128)*(M/128) < 96` the shipped arm
+is latency-bound and the engine compensates with a split-K reduce, which the
+int8 mma does not need -- so the engine-applied comparison is 2.2-2.9x
+(256x2048 0.093 vs 0.041, 128x4096x4096 0.125 vs 0.068). At a full grid the two
+tie (the int8 arm trades 2x mma rate for 2x B traffic per output tile). So
+`try_cuda` routes to it only in that band and the shipped byte arm keeps the
+rest.
+
+**Split-K loses for this kernel.** ks=2 gained only at 128x2048 (0.030 vs
+0.034); at every other measured shape ks=2/4/8 is slower (256x6144 0.111 ->
+0.286 at ks=8). So the engine keeps ks=1, with that one shape taking ks=2.
+
 ### Transposed weights: B as [N, K] (dense 16-bit), 2026-12-14
 
 A checkpoint stores a Linear weight `[OC, K]`, so a MatMul whose Transpose got
@@ -1149,6 +1208,148 @@ KiB + 1024 slack.
 
 Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor` /
 `tcgen05-2sm-cluster-protocol` memory files.
+
+#### Step 8: CUTLASS's own SM100 kernel MATCHES cuBLAS on Thor (2026-12-14)
+
+Step 7's hand-written cluster pipeline loses because it treats the copy engine,
+the tensor-core instruction, and L2 locality as separate problems, and syncs
+with a bare `barrier.cluster`. **cuBLAS's `cutlass3x_sm100_bstensorop_s256x256x64gemm`
+solves all three together** — TMA feeding UMMA (`PipelineTmaUmmaAsync`, doubled
+tx-bytes, no standalone cluster barrier), warp specialization, and L2-aware CTA
+rasterization. The prior "TMA and tcgen05 are different" framing is the wrong
+lesson: they must be used *together*, and the missing ingredient was
+rasterization, not compatibility.
+
+So we built CUTLASS's actual kernel for Thor and swept tile/cluster/stages/
+swizzle (`cutlass_sm100_sweep.cu`, one binary, 7 configs). **With the 2×2 cluster
+and a per-shape swizzle it matches or beats cuBLAS at every size:**
+
+| shape | best config | CUTLASS SM100 | cuBLAS | % |
+|---|---|---|---|---|
+| 2048³ | 256×256 2SM **2×2**, swz 2–8 | 122.9–125.0 TF/s | 126–127 | **97–99%** |
+| 4096³ | 256×256 2SM **2×2**, swz **4** | 125.7 TF/s | 131 | **96–98%** |
+| 8192³ | 256×256 2SM **2×2**, swz **16** | 96.1 TF/s | 95.2 | **101%** |
+
+All `bad=0`. Against the shipped cp.async mma.sync route (36 TF/s) this is
+**3.4×**. Two measured levers:
+
+1. **cluster 2×2 beats 2×1** — at 4096³ swz4, 2×1 = 121.5 (95%), 2×2 = 125.7–127
+   (96–98%): the 4-CTA cluster reuses L2 better.
+2. **the optimal swizzle is shape-dependent and non-monotonic** — 2048→2–8,
+   4096→**4** (swz6 collapses to 61%, swz8 83%), 8192→**16** (swz4 only 80%,
+   swz12 73%, swz24 57%). This is exactly what cuBLAS autotunes internally; a
+   wrong swizzle drops below the shipped kernel, so it must be chosen per shape.
+
+Other configs at 4096³ swz4 (all `bad=0`): 256×128 2SM 2×1 = 87.3 (65%),
+128×128 1SM 1×1 = 70.4 (53%), 128×256 1SM = 86.3 (65%); explicit `StageCount<4/5>`
+≈ auto (121); stages >5 exceed smem at this tile. **Only the full 256×256 tile
+with a 2-SM 2×2 cluster is the right shape.**
+
+(An intermediate run — 2×1 cluster, fixed swizzle — measured 92% at 4096³ and
+84% at 8192³; those were superseded by the 2×2 + per-shape-swizzle numbers
+above. A separate early `bad=233` was my own B-layout bug, fixed — see traps.)
+
+**Getting CUTLASS to build and run on Thor (the actual work):**
+
+1. **The TVM-bundled CUTLASS is gutted** — only `include/`, and every
+   `builders/*.inl`, all of `util/`, and the examples are stripped, so
+   `collective_builder.hpp` cannot compile. Install the complete one:
+   `pip download --no-deps nvidia-cutlass==4.2.0.0`, unzip the wheel; headers are
+   in `cutlass_library/source/include`, utils in `.../tools/util/include`, and
+   `examples/71_blackwell_gemm_with_collective_builder` is the canonical
+   construction to copy.
+2. **CUTLASS 4.2 natively supports sm_101a** — `CUTLASS_ARCH_MMA_SM101A_ENABLED`
+   is auto-defined from `__CUDA_ARCH_FEAT_SM101_ALL` and gates
+   `TCGEN05_TMEM` / `TMA_SM100` / `LDSM` / `S8`.
+3. **Cross-compile host+device as ONE `.cu`** with
+   `nvcc -ccbin aarch64-linux-gnu-g++ -arch=sm_101a …`. A `.cpp` fails (device
+   intrinsics `threadIdx` / `__syncthreads` are undefined). The aarch64 ELF
+   embeds precompiled SASS, so it runs tcgen05 without the driver JIT that
+   returns 218 `INVALID_PTX` (the wall from step "cuBLAS level").
+   `build_cutlass_sm100.sh` is the exact recipe.
+4. **Drive the standard device adapter** —
+   `GemmUniversalAdapter<GemmUniversal<Shape<int,int,int,int>, CollectiveMainloop,
+   CollectiveEpilogue>>`: host builds `Gemm::Arguments`, then `can_implement` →
+   `initialize` (creates the TMA descriptors) → `run` (cluster launch). No manual
+   `CUtensorMap` or `cuLaunchKernelEx`. Types: `arch::Sm100`,
+   `OpClassTensorOp`, half/half, `LayoutA=RowMajor`, `LayoutB=ColumnMajor`,
+   acc float, `MmaTileMNK=Shape<_256,_256,_64>`, `ClusterShapeMNK=Shape<_2,_1,_1>`,
+   `KernelTmaWarpSpecialized2SmSm100`.
+
+**Traps hit (all fixed, all recorded in the probe):** B must be stored
+**`[N][K]` column-major** (`LayoutB=ColumnMajor` → UMMA `Major::K`); feeding a
+`[K][N]` row-major buffer gave `bad=233` with values partly right — after
+storing `[N][K]` it is `bad=0`. `make_cute_packed_stride` lives in
+`tools/util/include`, not `include/`. A type alias does not emit into the cubin;
+add an `extern "C" __global__` wrapper that forward-calls
+`cutlass::device_kernel<GemmKernel>` (params `CUTLASS_GRID_CONSTANT`) to get a
+launchable symbol. Swizzle is `arguments.scheduler.max_swizzle_size` (0 = none;
+4–8 optimal, 16+ collapses to 46%).
+
+Regression fix note: an earlier run reported `bad=233` at 4096³ and 60 TF/s —
+that was the wrong B layout test, not the kernel; once B was `[N][K]` the same
+tile went `bad=0` and, with swizzle 4, 122.9 TF/s.
+
+Full notes: `cutlass-sm100-tma-umma-reaches-cublas-thor` /
+`tcgen05-2sm-cluster-protocol` / `tcgen05-1sm-floor-measured-thor` memory files.
+
+#### Step 9: the hand-written kernel's gap is STAGING ISSUE, not bandwidth or L2 (2026-12-14)
+
+The question after step 8: can the *hand-written* CUDA kernel (no CUTLASS) reach
+the same cuBLAS level? Steps 4–7 already closed the easy levers (swizzle +3–14%,
+stage depth +/−0, tile 256×512 +intensity). To find what actually remains, measure
+**feed efficiency in isolation** — a *single* 256×256 tile with very deep K, so
+there is one cluster, operands stream once (no re-read, ~42 GB/s = **17 % of HBM**),
+and bandwidth cannot be the limit. Then compare the achieved time to the pure
+MMA time at the measured instruction ceiling (12.4 TF/s/CTA from `microbench.cu`;
+2-CTA cluster ceiling ≈ 24.8 TF/s, i.e. 0.338 µs for a 256×256×64 chunk):
+
+| kernel (1 tile, deep K) | K | measured | ideal MMA | **feed eff** | stall/chunk |
+|---|---|---|---|---|---|
+| v3 (4-stage ring, swz0) | 65536 | 1.642 ms | 0.346 ms | **21.1 %** | 1.27 µs |
+| v3 | 262144 | 6.382 ms | 1.385 ms | **21.7 %** | 1.22 µs |
+| v3 S=6 (5-deep lookahead) | 131072 | 3.34 ms | 0.69 ms | ~21 % | — |
+
+**Decisive:** with infinite bandwidth headroom (17 % of HBM) and operands fully
+streamed, the tensor core is still idle **~79 %** of every chunk, at a *fixed*
+~1.2 µs stall. The stall does not shrink with deeper lookahead (S=6 ≈ S=4), so the
+kernel is **not** latency-starved. It is **staging-issue bound**: each chunk every
+one of the 128 threads issues **16 `cp.async`** (2048 LDGSTS/CTA to move 32 KiB/CTA),
+then `__syncthreads`, then a `cluster_sync`, *before* the next `tcgen05.mma` can
+issue. At ~1.5 GHz that staging burst is ~0.34 µs of pure issue plus latency — and
+a tcgen05 CTA is hard-capped at **1 CTA/SM** (step 5), so there is no co-resident
+CTA to hide it. The MMA itself is already async (PTX shows 4 `tcgen05.mma` then a
+`commit` to an mbarrier, no per-instruction block); the serialization is the
+*producer* side, not the consumer.
+
+Cross-check that this is not the cluster barrier specifically: the **single-CTA**
+coalesced kernel (`gemm_tcgen05_256_coal.cu`, *no* `barrier.cluster` at all) runs
+29.6 TF/s = **17 % tensor-core busy per SM** (29.6/14 / 12.4), the *same* ~80 %
+idle. So the cluster rendezvous is not the main cost either — the staging issue
+loop is. (Attempting the same single-tile deep-K sweep on that single-CTA kernel
+**wedged the board** into a D-state `[tcgen05_gemm_be]` partway through, the known
+unrecoverable mode; rebooted. Use the 2SM kernel — which tolerates deep K — for
+this measurement; the single-CTA number above is its normal 4096³ result.)
+
+**Why cuBLAS/CUTLASS escape it — and why it needs the CUTLASS structure, not a
+parameter:** cuBLAS reaches **72 %** tensor-core busy at 4096³. It does *not* issue
+staging from the compute warps at all. Its `CollectiveMma` uses a dedicated **TMA
+load warp** — one TMA instruction per stage (hardware copies the whole tile, no
+per-thread LDGSTS issue), reported to an mbarrier with doubled tx-bytes, so the
+UMMA consumer warp never blocks on staging issue and never needs a standalone
+cluster barrier (step 7). That is the structural gap: **TMA + warp specialization
+moves the 2048-instruction staging burst off the critical path entirely**, which
+`cp.async` issued by the same 128 threads cannot do. No amount of swizzle, stage
+depth, or tile-shape tuning replaces it — each was swept here and tops out at
+12–17 % tensor-core busy.
+
+**Honest conclusion:** the hand-written `cp.async` + tcgen05 kernel **cannot reach
+cuBLAS with parameter tweaks**; it is staging-issue-bound at ~21 % feed efficiency
+(24 TF/s), while CUTLASS's TMA-producer / UMMA-consumer pipeline reaches 96–101 %
+of cuBLAS (step 8). Closing the gap *by hand* means re-implementing the TMA
+producer + warp-specialized pipeline (the `PipelineTmaUmmaAsync` scheme) — i.e.
+arriving back at CUTLASS. The shipped route therefore is: use the CUTLASS SM100
+kernel (already at/above cuBLAS) rather than a hand-rolled `cp.async` cluster.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
