@@ -1751,6 +1751,64 @@ pipeline) — but the naive persistent variant regressed because round-robin til
 assignment destroyed swizzle locality, so it must use contiguous-chunk assignment;
 (b) 2×2 cluster for more reuse. Everything bit-exact `bad=0`, no wedges.
 
+#### Step 14: The dedicated TMA producer warp — 98–100 TF/s (75 % @4096³), and the true ceiling is 88 % (2026-12-14)
+
+Step 13's remaining 11 % "epilogue" cost was a symptom; the cure is the same one
+CUTLASS uses: **warp specialization**. `gemm_tcgen05_2sm_v19_time2.cu` timed the
+v8 loop and found the mainloop itself stalling ~0.29 µs/chunk on the `full_bar`
+(TMA arrival) — the single-threaded loop paid that *plus* a `__syncthreads` and
+the refill's `mma_bar` wait, all on the MMA-issue critical path. `v20_prodwarp.cu`
+splits the roles:
+
+- **warp 1** (both CTAs) is a dedicated TMA producer, gated only on the slot's
+  `mma_bar` (empty);
+- **warp 0** (leader of the pair) is the MMA consumer, gated only on `full_bar`;
+- a dedicated `done_bar` (`tcgen05.commit.cta_group::2…multicast` mask `0x3`)
+  releases the epilogue. No `__syncthreads` in the loop, so MMA issue never
+  blocks on refill.
+
+The win is real and stage-depth-sensitive (`gemm_v20` at 4096³, G=2, interleaved
+with cuBLAS in the same run):
+
+| 4096³ G=2 | TF/s | vs cuBLAS (≈130) |
+|---|---|---|
+| v17 (single loop), S=4 | 81.3 | 62 % |
+| v20 producer warp, S=3 | 86.8 | 67 % |
+| v20 producer warp, S=4 | 96–98 | 74 % |
+| **v20 producer warp, S=6** | **100.4** | **76 %** |
+
+(Percentage-vs-cuBLAS moves run to run with the board clock; absolute TF/s is the
+stable signal. The committed d610d15 run read 98.6 TF/s = 80 % because cuBLAS
+caught a lower-clock baseline that pass — same kernel, same 96–100 TF/s band.)
+
+`v21_noepi.cu` (`-DNOEPI` on the v20 producer-warp kernel) gives the **true**
+mainloop ceiling with the producer warp in place:
+
+| 4096³ G=2 S=4 | TF/s | vs cuBLAS |
+|---|---|---|
+| **mainloop only (v21)** | **111.3** | **88 %** |
+| with epilogue (v20) | ~98 | ~76 % |
+
+So the producer warp lifted the *mainloop* to 88 % of cuBLAS — the staging/issue
+gap is essentially closed — and the residual ~12 % is the epilogue that still runs
+**after** the mainloop with nothing to overlap against in a non-persistent kernel.
+That is exactly what the double-TMEM-accumulator overlap (pending `v22`) targets;
+the naive persistent variant without contiguous-chunk tile assignment is a
+deferred dead end (Step 13 note).
+
+Shape sweep at S=6 (best stage depth for this kernel):
+
+| size | G | TF/s | vs cuBLAS |
+|---|---|---|---|
+| 2048³ | 2 | 85.8 | 68 % |
+| **4096³** | **2** | **100.4** | **76 %** |
+| 8192³ | 2 | 79.7 | 80 % |
+| 4096³ | 4 | 98.9 | 77 % |
+| 4096³ | 0 | 59.3 | 45 % |
+
+Swizzle still matters (G=0 halves throughput at 4096³); S=6 (192 KiB smem, launch
+`smem = 6·32768+1024 = 197632`) beats S=4 by ~4 %. All builds bit-exact `bad=0`.
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the

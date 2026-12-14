@@ -91,13 +91,14 @@ int main(int argc, char **argv) {
     // non-persistent kernels (v5/v8) index tiles by blockIdx.y/z -> grid over
     // (2, N/kN, M/kM). Argv 9 selects nclusters (0 => non-persistent layout).
     int nclusters = argc > 9 ? atoi(argv[9]) : 0;
+    int nthreads = argc > 10 ? atoi(argv[10]) : 128;
     const bool persistent = nclusters > 0;
     if (persistent) {
         cfg.gridDimX = 2 * nclusters; cfg.gridDimY = 1; cfg.gridDimZ = 1;
     } else {
         cfg.gridDimX = 2; cfg.gridDimY = N / kN; cfg.gridDimZ = M / kM;
     }
-    cfg.blockDimX = 128; cfg.blockDimY = 1; cfg.blockDimZ = 1;
+    cfg.blockDimX = nthreads; cfg.blockDimY = 1; cfg.blockDimZ = 1;
     cfg.sharedMemBytes = smem; cfg.hStream = 0;
     cfg.attrs = attr; cfg.numAttrs = 1;
 
