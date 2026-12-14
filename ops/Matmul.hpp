@@ -1495,7 +1495,8 @@ class MatMulBuffer : public BufferFactory {
         // after Metal (Apple-only, disjoint there) and before the bf16/coopmat
         // routes it replaces on an NVIDIA device. See try_cuda.
         if (try_cuda(inputs, outputs, weight_int4, weight_byte, act_bf16,
-                     scale_index, rank_b, batch, m, n, k, group_size)) {
+                     scale_index, rank_b, batch, m, n, k, group_size,
+                     a_index)) {
             return;
         }
 
@@ -5574,7 +5575,7 @@ class MatMulBuffer : public BufferFactory {
                   const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                   bool weight_4bit, bool weight_byte, bool act_bf16,
                   size_t scale_index, int rank_b, int batch, int m, int n,
-                  int k, int group_size) {
+                  int k, int group_size, int a_index) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
             return e ? std::atoi(e) : 128;
@@ -5582,6 +5583,39 @@ class MatMulBuffer : public BufferFactory {
         const int rows = batch * m;
         static const bool cuda_diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
         const bool supported = cuda::supported(m_dev_.get());
+        // A is whichever slot the op resolved this round (see a_index in
+        // onExecute). It is 3 -- the fp16 tensor the converter's w8a8 fold kept
+        // as a TRAILING input -- exactly when no int8 route is OFFERED on this
+        // device (neither DP4A nor cm2 auto). Reading inputs[0] here made such
+        // a node invisible to the bridge: every arm below tests the A kind, and
+        // int8 is not a kind any of them reads.
+        //
+        // On that population the node does NOT fall to the fp32 tile: the
+        // selector reads the fp16 fallback too and picks coopvec_w8a8. Measured
+        // on b3 with cm2 and dp4a withdrawn (m=128, min of 3), sel -> cuda_s8:
+        //     2048x12288  1158.3 -> 113.2 us   10.2x
+        //     2048x1024    151.6 -> 107.4 us    1.4x
+        //     2048x2048    227.3 ->  73.0 us    3.1x
+        //     6144x2048    640.7 -> 118.0 us    5.4x
+        // and the error goes DOWN (4.0e-04 vs 2.6e-03): coopvec quantizes the
+        // fp16 A itself, while this path feeds the graph's own fp16 A.
+        //
+        // Opt-in (VKOP_CUDA_W8A8), like every other W8A8 arm here. The reason is
+        // the one device this cannot be measured on today: Thor's profile has
+        // coop_i8_cm2_auto off, so a_index is ALREADY 3 there and this would
+        // silently move its w8a8 prefill off coopvec_w8a8 -- which is the
+        // winner on exactly the "cm2/dp4a withdrawn" configuration measured
+        // above. Enabling it from a DeviceProfile row once Thor is measured is
+        // the follow-up, not a default.
+        static const bool w8a8_enabled = [] {
+            const char *e = std::getenv("VKOP_CUDA_W8A8");
+            return e && std::atoi(e) != 0;
+        }();
+        if (a_index == 3 && !w8a8_enabled) return false;
+        const bool has_fallback_slot = a_index == 3 && inputs.size() == 4;
+        // The trailing fallback is not a GEMM operand: [int8 A, W, scale, fp16
+        // A] must satisfy the same arity checks as [A, W, scale].
+        const size_t n_ops = inputs.size() - (has_fallback_slot ? 1 : 0);
         // The dtype the bridge will run, from the operand kinds:
         //   * 16-bit dense: A, B and the output are the SAME 16-bit type
         //     (fp16 or bf16), no scale. The two are byte-identical tiles.
@@ -5590,7 +5624,7 @@ class MatMulBuffer : public BufferFactory {
         //     quantized-weight contract). The kernel dequantizes B to fp16 in
         //     shared and folds the scale into the epilogue, so the MMA is
         //     still fp16 -- this is NOT the 8-bit m16n8k32 mma.
-        const core::ElemKind ak = inputs[0]->elem_kind();
+        const core::ElemKind ak = inputs[a_index]->elem_kind();
         const core::ElemKind bk = inputs[1]->elem_kind();
         const core::ElemKind ck = outputs[0]->elem_kind();
         cuda::GemmDType dt = cuda::GemmDType::kF16;
@@ -5623,18 +5657,19 @@ class MatMulBuffer : public BufferFactory {
         // The byte contract needs exactly [A, B, scale] (scale_index names the
         // scale slot, 2 with no column bias); the 16-bit dense pair is exactly
         // [A, B]. Neither takes a folded epilogue or a transposed weight -- the
-        // kernel reads a row-major [K, N] B.
+        // kernel reads a row-major [K, N] B. Counts are against n_ops, so a
+        // --w8a8 node's trailing fp16 A does not read as a fourth operand.
         const bool byte_ok =
-            byte && !col_bias_ && inputs.size() == 3 &&
+            byte && !col_bias_ && n_ops == 3 &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
-        const bool dense_ok = dense16 && inputs.size() == 2;
+        const bool dense_ok = dense16 && n_ops == 2;
         // NVFP4 needs all four operands: [A, B_nibble, block_scale, global_scale]
         // with the block table an e4m3 byte per (16-K block, column) and the
         // global scale a single fp32. The kernel dequantizes nibbles with both
         // scales in the B stage, so it never reaches the epilogue.
         const bool nvfp4_ok =
-            nvfp4 && !col_bias_ && inputs.size() == 4 && group_size == 16 &&
+            nvfp4 && !col_bias_ && n_ops == 4 && group_size == 16 &&
             inputs[2] != nullptr && inputs[3] != nullptr &&
             inputs[2]->elem_kind() == core::ElemKind::kFloat8E4M3FN &&
             inputs[3]->elem_kind() == core::ElemKind::kFloat32;
@@ -5644,7 +5679,7 @@ class MatMulBuffer : public BufferFactory {
         // one BK=32 stage (group % 32 == 0); the op already derived group_size
         // from the table, and the Vulkan path takes the same table.
         const bool nib_ok =
-            nib_grp && !col_bias_ && inputs.size() == 3 && group_size > 0 &&
+            nib_grp && !col_bias_ && n_ops == 3 && group_size > 0 &&
             (group_size % 32) == 0 && (k % group_size) == 0 &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
@@ -5659,12 +5694,13 @@ class MatMulBuffer : public BufferFactory {
                 fprintf(stderr,
                         "[cuda] decline w4=%d wb=%d bf16=%d tB=%d rb=%d epi=%d "
                         "da=%d sm=%d cb=%d sw=%d nin=%zu b=%d rows=%d/%d "
-                        "fn=%d,%d,%d g=%d sup=%d\n",
+                        "fn=%d,%d,%d g=%d sup=%d ai=%d\n",
                         (int)weight_4bit, (int)weight_byte, (int)act_bf16,
                         (int)transB_, rank_b, (int)epi_bias_, (int)down_act_,
                         (int)attn_softmax_, (int)col_bias_, (int)swiglu_,
                         inputs.size(), batch, rows, min_rows,
-                        (int)ck, (int)ak, (int)bk, group_size, (int)supported);
+                        (int)ck, (int)ak, (int)bk, group_size, (int)supported,
+                        a_index);
             return false;
         }
         // Split-K only when the (N/128)*(M/128) grid underfills the machine:
@@ -5743,7 +5779,8 @@ class MatMulBuffer : public BufferFactory {
             }
         }
         // objs_[0..2] = output, A, B, bound at the call site (same as the
-        // Metal route reads them).
+        // Metal route reads them). objs_[1] holds inputs[a_index], which is
+        // the operand this route declined or accepted on, so the two agree.
         auto a = as_vk_buffer(objs_[1]);
         auto b = as_vk_buffer(objs_[2]);
         auto c = as_vk_buffer(objs_[0]);
