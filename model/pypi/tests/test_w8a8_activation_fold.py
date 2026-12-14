@@ -244,7 +244,6 @@ def assert_unchanged(mx):
     [
         pytest.param({"zero_point": 3}, id="asymmetric-grid"),
         pytest.param({"m": 9}, id="m-above-8"),
-        pytest.param({"m": -1}, id="dynamic-m"),
         pytest.param({"k": 128}, id="k-below-256"),
         pytest.param({"k": 510}, id="k-not-multiple-of-4"),
         pytest.param({"n": 250}, id="n-not-multiple-of-4"),
@@ -268,6 +267,39 @@ def test_refuses_fused_epi_bias():
     mx.nodes["mm"].attributes["epi_bias"] = 1
     assert fold(mx) == 0
     assert_unchanged(mx)
+
+
+def test_folds_a_symbolic_m_and_keeps_the_fp16_fallback():
+    """A symbolic m is the normal LLM geometry, not a refusal.
+
+    The DP4A gate (batch*m <= 8) is a PER-ROUND shape: decode passes it and
+    prefill does not. At conversion time a dynamic export's m is unknown, so
+    refusing would make every dynamic QDQ graph unfoldable. What the fold owes
+    such a graph is the fp16 fallback input, because a round the gate cannot
+    serve has no other float A and ops/Matmul.hpp throws rather than run a
+    float kernel over int8 bytes.
+    """
+    mx = build(m=-1)
+    assert fold(mx) == 1
+
+    mm = mx.nodes["mm"]
+    assert mm.inputs[0]["name"] == "q"
+    assert mm.inputs[0]["dtype"] == TensorProto.INT8
+    assert float(mm.attributes["a_scale"]) == pytest.approx(A_SCALE)
+    # The pre-quantization fp16 tensor is the ONLY thing that makes a dynamic
+    # fold safe; without it prefill is a hard runtime error.
+    assert mm.inputs[3]["name"] == "x"
+    assert mm.inputs[3]["dtype"] == TensorProto.FLOAT16
+    assert "dq" not in mx.nodes
+
+
+def test_a_symbolic_m_on_a_non_fp16_pair_is_refused():
+    """The relaxation above is gated on the fallback being constructible. A pair
+    that quantized an fp32 tensor has no fp16 A to fall back to, so a dynamic m
+    there would produce a model that loads and then throws on prefill."""
+    mx = build(m=-1)
+    mx.nodes["q"].inputs[0]["dtype"] = TensorProto.FLOAT
+    assert fold(mx) == 0
 
 
 def test_refuses_a_swiglu_down_act_node():

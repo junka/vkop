@@ -102,6 +102,16 @@ _PRIMARY: Dict[str, Dict[str, object]] = {
     "Pad": (None, "pad", False, True),
     "Pow": ("pow", "pow", False, True),
     "PRelu": ("prelu", "prelu", False, True),
+    # One format-polymorphic module covers both directions and every byte
+    # format; its float side's width comes from the push constant's
+    # in_fp32/out_fp32, which ops/QuantizeLinear.hpp derives from the actual
+    # tensor dtype. So there is no -DFP16 build to point at (keep the dual
+    # flag False -- asking for "..._fp16" would resolve to the fp32 key), but
+    # the op IS dtype-driven and may sit inside an FP16 domain. Without that
+    # second half an external QDQ graph could never enter the domain at all,
+    # which in turn made every --w8a8 DP4A gate (fp16 output) unreachable.
+    # tests/QuantizeLinearTest.cpp pins the fp16 float side (RoundTripFp16Fp8Fp16,
+    # Int8AsymmetricRoundTrip); core/runtime.cpp's op_shader_fp16 lists the op.
     "QuantizeLinear": (None, "quantize_linear", False, False),
     "DequantizeLinear": (None, "quantize_linear", False, False),
     "Range": (None, "range", False, False),
@@ -301,6 +311,18 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # shaderc 2023.8, so an old glslc has no such key. Handled as a group
         # -- see DP4A_KEYS.
         "buffer_matmul_ksplit_w8a8_dp4a",
+        # The three prefill halves of the same -DDP4A source: the 64-row motif
+        # tile (-DDP4A_TILED), its 32-k stage (-DDP4A_K32), and the 128-row
+        # double-buffered twin (-DDP4A_TILED2). Each is probed lazily by its
+        # own MatMulBuffer::dp4a_tiled*_pipeline behind the same device gate as
+        # the GEMV, so a converted model must carry all of them or the only
+        # --w8a8 route that reaches a real graph is the decode GEMV: prefill
+        # would log "VKOP_DP4A is on but <key> is not in this model's archive"
+        # and silently keep the fp32 tile. All three are in DP4A_KEYS, so the
+        # glslc gate that can omit the GEMV omits them together.
+        "buffer_matmul_dp4a_tiled_fp16",
+        "buffer_matmul_dp4a_tiled32_fp16",
+        "buffer_matmul_dp4a_tiled2_fp16",
         # The -DSUBGROUP build of the base module: only matmul16_softmax's row
         # reduce differs (subgroupMax/subgroupAdd instead of the two 8-round
         # shared trees). The host swaps the primary key for this one when the
@@ -778,15 +800,39 @@ FP8_HW_KEYS: tuple = (
     "buffer_conv2d_fp8_hw_fp16",
 )
 
-# The DP4A int8 GEMV, conditional on a DIFFERENT build gate than the fp8 group
-# above and for a different reason: CMake emits it only when the configure-time
+# The DP4A int8 routes, conditional on a DIFFERENT build gate than the fp8 group
+# above and for a different reason: CMake emits them only when the configure-time
 # glslc accepts GL_EXT_integer_dot_product (VKOP_GLSLC_HAS_INTEGER_DOT_PRODUCT),
-# which shaderc before ~2024 does not. It is a one-key group today; it is
-# spelled as a tuple and handled as a group so adding the BDA/512 spelling
-# later does not need a second special case. Unlike FP8_HW_KEYS it is also
-# gated at RUN time on VKOP_DP4A, so a model that carries it and a device that
+# which shaderc before ~2024 does not. It is all-or-nothing: the decode GEMV
+# (`ksplit_w8a8_dp4a`) and the three prefill tiles (`dp4a_tiled`, `_tiled32`,
+# `_tiled2`) are emitted under that one gate, so a master with some of them is a
+# partial rebuild and fails the archive test. Unlike FP8_HW_KEYS it is also
+# gated at RUN time on VKOP_DP4A, so a model that carries them and a device that
 # lacks the feature are both harmless: the route simply is not selected.
-DP4A_KEYS: tuple = ("buffer_matmul_ksplit_w8a8_dp4a",)
+DP4A_KEYS: tuple = (
+    "buffer_matmul_ksplit_w8a8_dp4a",
+    "buffer_matmul_dp4a_tiled_fp16",
+    "buffer_matmul_dp4a_tiled32_fp16",
+    "buffer_matmul_dp4a_tiled2_fp16",
+)
+
+# The RETIRED two-variant int8 coopmat builds (`_p16`), kept alive in the master
+# archive and in ops/Matmul.hpp's kI8Modules table only so one binary can A/B
+# them against the runtime-stride form behind VKOP_COOP_FORCE_P16 (see the
+# comment above CMakeLists' vkop_shader_variant(buffer_matmul_coop_i8_p16 ...)).
+# Nothing selects them by default, so a converted model must NOT carry them:
+# they are six ~41 KiB modules that no graph would ever dispatch. The coopmat
+# probe test in tests/test_shader_map_agrees.py excludes this group explicitly
+# rather than declaring them, which is why they are named here (the test imports
+# this tuple) instead of living only in a test-local literal.
+COOP_P16_CONTROL_KEYS: tuple = (
+    "buffer_matmul_coop_i8_p16",
+    "buffer_matmul_coop_i8_16x16x32_p16",
+    "buffer_matmul_coop_i8_16x8x32_p16",
+    "buffer_matmul_coop_u8_p16",
+    "buffer_matmul_coop_u8_16x16x32_p16",
+    "buffer_matmul_coop_u8_16x8x32_p16",
+)
 # Compiled only when glslc supports native BF16 cooperative matrices
 # (BFloat16CooperativeMatrixKHR), which needs Vulkan headers that declare
 # VK_KHR_shader_bfloat16 and a shaderc that accepts GL_EXT_bfloat16 inside a
@@ -1016,7 +1062,23 @@ _FP16_DTYPE_DRIVEN: Set[str] = {
     "GatedDeltaNet", "ArgmaxEmbed", "KVCompact",
     # MoE expert ops: x / h / y and the expert pools share one float width.
     "MoeGateUp", "MoeDown",
+    # Q/DQ read their float side's width from the push constant, which
+    # ops/QuantizeLinear.hpp derives from the live tensor dtype. The module is
+    # format-polymorphic, so it has no -DFP16 build -- see
+    # _SINGLE_BUILD_DTYPE_DRIVEN below for why that is still an FP16-domain op.
+    "QuantizeLinear", "DequantizeLinear",
 }
+
+# Ops whose ONE build covers both float widths, so `_PRIMARY` carries no
+# `_fp16` key for them and `plan_for_op` repeats the base key in its
+# `buffer_fp16` cell. They are nevertheless dtype-driven: the shader reads
+# `in_fp32`/`out_fp32` from its push constant, which the op sets from the
+# tensor's actual dtype at execute time (ops/QuantizeLinear.hpp). Treating a
+# missing dual build as "cannot enter the FP16 domain" (the default below) is
+# right for an op whose fp16 path is a separate module, and wrong here: it held
+# every external QDQ graph in FP32, which in turn made every --w8a8 DP4A gate
+# (they all require an fp16 output) provably unreachable.
+_SINGLE_BUILD_DTYPE_DRIVEN: Set[str] = {"QuantizeLinear", "DequantizeLinear"}
 
 
 def fp16_dtype_driven(op_type: str) -> bool:
@@ -1024,20 +1086,25 @@ def fp16_dtype_driven(op_type: str) -> bool:
 
     True needs both halves: the runtime must choose this op's build from the
     tensor dtype (the list above), and the op must actually HAVE a distinct
-    fp16 buffer build. Either one missing means the graph stays in the FP32
-    domain at this node.
+    fp16 buffer build -- or one build that handles both widths itself
+    (_SINGLE_BUILD_DTYPE_DRIVEN). Either one missing means the graph stays in
+    the FP32 domain at this node.
 
     TopK is the case the second half exists for: it IS in the dispatch switch,
     so declaring its tensors fp16 sends the runtime looking for a build the
     archive never carried -- `plan_for_op` returns the fp32 key in its
     `buffer_fp16` cell when the op has no dual build, and an op that reads
     half-typed storage through the fp32 kernel is the failure this whole
-    question is trying to avoid.
+    question is trying to avoid. Q/DQ are not that case: their single module
+    reads the width from a push constant, so the repeated key is the correct
+    one rather than a fallback that decodes halves as floats.
     """
     spec = _PRIMARY.get(op_type)
     if spec is None:
         return False
-    return op_type in _FP16_DTYPE_DRIVEN and bool(spec[3])
+    if op_type not in _FP16_DTYPE_DRIVEN:
+        return False
+    return bool(spec[3]) or op_type in _SINGLE_BUILD_DTYPE_DRIVEN
 
 
 # Spellings `_PRIMARY` accepts for the archive filter but that the runtime's

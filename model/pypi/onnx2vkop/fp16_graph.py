@@ -203,6 +203,22 @@ _BF16_WEIGHT_SLOTS = {"MatMul": (1,), "Gemm": (1,), "Gather": (0,)}
 # (reduce + a bf16-encoding pack pass) -- Bf16ActivationTest covers each.
 _BF16_MATMUL_FOLDS = ("down_act",)
 
+# Q/DQ operands that are quantisation METADATA, not activation data: the scale
+# (input 1) and the zero point (input 2). They are read through the op's push
+# constant by ops/QuantizeLinear.hpp, so their width is the op's own contract,
+# not the graph's activation width -- and every consumer of a scale wants fp32:
+#   * the scalar readback widens/decodes it (it already handles fp32 and fp16);
+#   * the weight fold (PreQuantizedWeights) demands a FLOAT scale table, and a
+#     folded Q/DQ pair's scale becomes MatMul's `a_scale` attribute;
+#   * a scale near its format's smallest grid (an activation absmax under
+#     ~1e-4 on an int8 grid) is in fp16's subnormal range, where the relative
+#     error of the whole quantization is the subnormal's.
+# Leaving them in the domain retyped `a_s` to fp16 on every external QDQ graph.
+_QDQ_METADATA_SLOTS = {
+    "QuantizeLinear": (1, 2),
+    "DequantizeLinear": (1, 2),
+}
+
 # The qwen3_5 linear-attention ops take mixed widths by design: their DATA
 # tensors follow the artifact's dtype while their recurrent state is fp32
 # (HF runs the whole gated-delta recurrence in fp32, and a half state drifts
@@ -440,6 +456,12 @@ class GraphFp16:
             for i in out_idx:
                 if i < len(node.outputs):
                     candidates.discard(node.outputs[i].get("name"))
+        # A Q/DQ scale and zero point are quantisation metadata read by the
+        # op's push constant, not activation data; see _QDQ_METADATA_SLOTS.
+        for node in dag_model.nodes.values():
+            for i in _QDQ_METADATA_SLOTS.get(node.op_type, ()):
+                if i < len(node.inputs):
+                    candidates.discard(node.inputs[i].get("name"))
         return candidates
 
     @staticmethod
@@ -788,6 +810,12 @@ class GraphFp16:
                 for i in out_idx:
                     if i < len(node.outputs):
                         exempt.add(node.outputs[i].get("name"))
+            # A Q/DQ's scale and zero point stay fp32 by contract while its
+            # data flows at the activation width: a mixed operand set is what
+            # the op is FOR, not the corruption this audit refuses.
+            for i in _QDQ_METADATA_SLOTS.get(node.op_type, ()):
+                if i < len(node.inputs):
+                    exempt.add(node.inputs[i].get("name"))
             wide, narrow = [], []
             halves16, halvesbf = [], []
             for entry in list(node.inputs) + list(node.outputs):

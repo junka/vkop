@@ -275,6 +275,13 @@ def test_every_coop_module_key_is_declared():
 
     buffer_matmul_coop_i8_16x8x32 was exactly this case — CMake built it,
     kI8Modules probed it, and only the _bda spelling was declared.
+
+    The retired `_p16` A/B controls are the exception: the table keeps them so
+    VKOP_COOP_FORCE_P16 can measure the old two-variant scheme against the
+    runtime-stride form on one binary, but no default route selects them. They
+    are named in shader_map.COOP_P16_CONTROL_KEYS and must NOT ship in a
+    converted model — six dead ~41 KiB modules per model. Excluded here so the
+    table's A/B rows do not force them back into every archive.
     """
     txt = open(os.path.join(REPO_ROOT, "ops", "Matmul.hpp")).read()
     probed = set()
@@ -283,6 +290,14 @@ def test_every_coop_module_key_is_declared():
             txt, re.DOTALL):
         probed.update(re.findall(r'"([^"]+)"', table.group(2)))
     assert probed, "could not locate the CoopModule tables in Matmul.hpp"
+    # Guard the exclusion: a key must be a real probed table row, or the
+    # control list is stale and silently exempting something it should not.
+    unknown_controls = sorted(set(shader_map.COOP_P16_CONTROL_KEYS) - probed)
+    assert not unknown_controls, (
+        f"shader_map.COOP_P16_CONTROL_KEYS names {unknown_controls}, which no "
+        "CoopModule table in ops/Matmul.hpp probes -- the list is stale"
+    )
+    probed -= set(shader_map.COOP_P16_CONTROL_KEYS)
     declared = {k for keys in shader_map._SECONDARY.values() for k in keys}
     missing = sorted(probed - declared)
     assert not missing, (
@@ -486,6 +501,23 @@ def test_dtype_driven_also_requires_a_real_fp16_build():
         shader_map.plan_for_op("TopK")["buffer"]
     for op in ("Conv", "MatMul", "GlobalAveragePool", "MaxPool", "Add"):
         assert shader_map.fp16_dtype_driven(op), op
+    # Q/DQ are the other direction: no distinct fp16 build at all, but one
+    # format-polymorphic module whose float width comes from the push constant
+    # the op fills from the tensor dtype. They must be in the domain or an
+    # external QDQ graph never reaches --w8a8's fp16-output gates.
+    for op in ("QuantizeLinear", "DequantizeLinear"):
+        assert op in shader_map._SINGLE_BUILD_DTYPE_DRIVEN, op
+        assert shader_map.fp16_dtype_driven(op), op
+        assert shader_map.plan_for_op(op)["buffer_fp16"] == \
+            shader_map.plan_for_op(op)["buffer"]
+    # Every single-build member must actually lack a dual build; otherwise the
+    # exemption would be silently hiding an "asks for a key the archive never
+    # carried" case the second half of fp16_dtype_driven exists to prevent.
+    for op in shader_map._SINGLE_BUILD_DTYPE_DRIVEN:
+        spec = shader_map._PRIMARY[op]
+        assert not spec[3], (
+            f"{op} is in _SINGLE_BUILD_DTYPE_DRIVEN but _PRIMARY says it has "
+            "an fp16 buffer build; drop the exemption")
     # An op the switch does not even list cannot be in the domain either.
     for op in ("Gemm", "BatchNormalization", "AveragePool", "Where", "NotAnOp"):
         assert not shader_map.fp16_dtype_driven(op), op

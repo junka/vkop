@@ -14143,16 +14143,23 @@ class W8A8ActivationFold:
 
     The pass is deliberately conservative, because the runtime does NOT fall
     back for an int8 A: ops/Matmul.hpp throws when the DP4A route is not
-    selected. It therefore rewrites a MatMul only when the *conversion-time*
-    shape already satisfies every gate in core/KernelSelect.cpp — static
-    batch*m <= 8, K >= 256, K % 4 == 0, N % 4 == 0, transB == 0, int8 weight,
-    fp16 output. Anything else keeps its Q/DQ pair and runs the float route.
+    selected. It therefore rewrites a MatMul only when the gates in
+    core/KernelSelect.cpp can be met. A static shape is checked at
+    conversion time (batch*m <= 8, K >= 256, K % 4 == 0, N % 4 == 0,
+    transB == 0, int8 weight, fp16 output); a symbolic m (every LLM geometry
+    is [-1, -1, K]) cannot be, because batch*m is a PER-ROUND shape -- decode
+    passes and prefill does not -- so it is folded only when the fp16 fallback
+    below is constructible, and those prefill rounds take a float kernel off
+    that trailing input. Anything else keeps its Q/DQ pair and runs the float
+    route.
 
     The A operand is re-pointed at the QuantizeLinear output, so the runtime
     still does the float -> int8 quantization on the GPU. The activation scale
     travels as the ``a_scale`` attribute and Matmul.hpp folds it into the
     epilogue. A symmetric grid (zero point == 0) is required: the kernel has
-    no zero-point correction term.
+    no zero-point correction term. (This matches TensorRT's explicit-
+    quantization contract, where Q/DQ zero_point must be 0; a non-zero zp is
+    ORT's asymmetric static quantize and stays on the float route.)
 
     Pure shape views (Reshape / Squeeze / Unsqueeze) may sit between the pair
     and the MatMul: they are buffer aliases with no element math, so the pair
@@ -14283,12 +14290,27 @@ class W8A8ActivationFold:
             if k <= 0 or n <= 0:
                 continue
             m = 1
+            dynamic_m = False
             for d in a_shape[:-1]:
                 if d <= 0:
+                    dynamic_m = True
                     m = -1
                     break
                 m *= d
-            if m <= 0 or m > W8A8ActivationFold.MAX_M:
+            if dynamic_m:
+                # The export's m is symbolic (every LLM geometry: [-1, -1, K]).
+                # The DP4A gate is a PER-ROUND shape -- decode's batch*m <= 8
+                # passes and prefill's does not -- so a conversion-time unknown
+                # is the normal case, not a reason to refuse. What the fold must
+                # then guarantee is the fp16 fallback: a round the gate cannot
+                # serve has no other float A, and ops/Matmul.hpp throws rather
+                # than run a float kernel over int8 bytes. So only fold when the
+                # pair quantized an FLOAT16 (or undeclared) tensor, which is
+                # exactly what the append site below can turn into that fallback.
+                pre_dtype_m = int(q.inputs[0].get("dtype", -1))
+                if pre_dtype_m not in (-1, TensorProto.FLOAT16):
+                    continue
+            elif m > W8A8ActivationFold.MAX_M:
                 continue
             if k < W8A8ActivationFold.MIN_K or k % 4 or n % 4:
                 continue
@@ -14358,9 +14380,10 @@ class W8A8ActivationFold:
             dead_dq.extend((cast, graph_outputs) for cast in casts)
 
         if not folded:
-            print("[w8a8] no MatMul satisfied the DP4A gates (static batch*m<=8, "
-                  "K>=256, K%4==0, N%4==0, transB=0, int8 weight, fp16 output); "
-                  "the graph is unchanged")
+            print("[w8a8] no MatMul satisfied the DP4A gates (batch*m<=8 static "
+                  "or symbolic-m with an fp16 fallback, K>=256, K%4==0, N%4==0, "
+                  "transB=0, int8 weight, symmetric zp, fp16 output); the graph "
+                  "is unchanged")
             return 0
 
         dag_model.build_dependencies()
@@ -14382,7 +14405,8 @@ class W8A8ActivationFold:
 
         print(f"[w8a8] folded {len(folded)} MatMul activation Q/DQ pair(s) to int8 A:")
         for name, m, k, n, s in folded:
-            print(f"[w8a8]   {name}: A[{m},{k}] x W[{k},{n}]  a_scale={s:.9g}")
+            a_desc = "A[?,%d]" % k if m < 0 else "A[%d,%d]" % (m, k)
+            print(f"[w8a8]   {name}: {a_desc} x W[{k},{n}]  a_scale={s:.9g}")
         if folded_with_fallback:
             print(f"[w8a8] {len(folded_with_fallback)} of them also carry the "
                   f"fp16 A as a trailing input, for the rounds the DP4A "

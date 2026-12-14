@@ -440,10 +440,14 @@ Examples:
         help="Fold a QuantizeLinear/DequantizeLinear pair on a MatMul's A input "
              "into an int8 A operand for the DP4A route (VKOP_DP4A at run "
              "time). Only MatMuls that already satisfy the kernel's gates are "
-             "rewritten: int8 weight, fp16 output, transB=0, static batch*m<=8, "
-             "K>=256, K%%4==0, N%%4==0, int8 scale with zero point 0. "
-             "Everything else keeps its Q/DQ pair and runs the float route, "
-             "since the runtime has no int8-A fallback.",
+             "rewritten: int8 weight, fp16 output, transB=0, K>=256, K%%4==0, "
+             "N%%4==0, int8 scale with zero point 0, and either a static "
+             "batch*m<=8 or a symbolic m whose fp16 A can ride along as the "
+             "prefill fallback (the DP4A gate is a per-round shape, so a "
+             "symbolic m is folded and decode takes the DP4A kernel while "
+             "prefill uses the float tile). Everything else keeps its Q/DQ "
+             "pair and runs the float route, since the runtime has no int8-A "
+             "fallback.",
     )
     parser.add_argument(
         "-u", "--unify", action="store_true", help="Convert initializers to a single memory block"

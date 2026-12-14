@@ -140,6 +140,8 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
     case ops::OpType::MOE_DOWN:
     case ops::OpType::PAD:
     case ops::OpType::INSTANCENORM:
+    case ops::OpType::QUANTIZE_LINEAR:
+    case ops::OpType::DEQUANTIZE_LINEAR:
         // TopK's k-even padding, unpacking and value packing are keyed on true
         // fp16 data (para_.fp16), while the MoE router runs fp32 softmax
         // probabilities through it. GlobalAveragePool packs two halfs per word

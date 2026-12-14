@@ -33,6 +33,7 @@ set(PROBE_SOURCES
     linear_attn_probe.cpp
     matmul_probe.cpp
     matmul_i8_probe.cpp
+    matmul_w8a8_probe.cpp
     matmul_ada_probe.cpp
     matmul_route_probe.cpp
     descriptor_buffer_probe.cpp
