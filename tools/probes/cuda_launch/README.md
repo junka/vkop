@@ -1672,6 +1672,36 @@ rows), and 50→59 TF/s is the last 19 % of epilogue-overlap. Pushing past 59 ne
 the true persistent L2-tiled scheduler; the epilogue fix was the prerequisite
 that makes its payoff real.
 
+**The swizzle comes back — it was masked by the spill.** Once the epilogue no
+longer dominates, the 2-D super-group rasterization that "did nothing" in Step 10
+now bites hard. `l2swiz` = G (a G×G group of tiles visited contiguously so its
+A-rows and B-cols stay in L2):
+
+| size | G=0 | best G | TF/s | % cuBLAS |
+|---|---|---|---|---|
+| 2048³ | 45.4 | any | 45.4–45.6 | 36 % |
+| **4096³** | 50.4 | **2** | **63.0–63.3** | **50 %** |
+| **8192³** | 47.0 | **2** | **58–60.5** | **63 %** |
+
+2048³ is swizzle-insensitive because its whole A+B (16 MB) already fits the 24 MB
+L2. For 4096³/8192³ the working set exceeds L2, and G=2 beats row-major by ~25 %
+(7 co-resident clusters + a 2×2 group ⇒ each group's 4 tiles share one A row and
+one B col). G grows worse (8/16) because a bigger group overruns the 7-cluster
+concurrency. This mirrors Step 10's CUTLASS observation (optimal swizzle is
+shape-dependent, non-monotone) — it only looked inert while the epilogue spilled.
+
+**Persistent variant** (`gemm_tcgen05_2sm_v13_persist_epi.cu` = v10 + v12's fixed
+epilogue) was tried and still loses to non-persistent (45.9–48.7 vs 63 at 4096³):
+per-tile `epi_bar`+`cluster_sync` cost plus round-robin round-trips exceed the
+reuse a good per-launch swizzle already recovers. **The shipped recipe is
+non-persistent v12 + shape-chosen swizzle (G=2 for 4096/8192, G=0 for 2048).**
+
+Net hand-written arc: **cp.async v3 19 % → TMA v5 23 % → 2SM-TMA barrier v8 26 %
+→ fixed epilogue v12 40 % → +swizzle 50 % @4096³ (63 % @8192³)**, all bit-exact,
+no wedges. The last big lever left is a *true* persistent tile scheduler with
+per-tile epilogue overlap (accumulator pipeline); the epilogue-spill fix and the
+swizzle re-discovery above are the two that moved the needle most.
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
