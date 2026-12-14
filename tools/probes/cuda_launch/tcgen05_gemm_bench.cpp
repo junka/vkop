@@ -24,6 +24,10 @@ int main(int argc, char **argv) {
     int N = argc > 3 ? atoi(argv[3]) : 4096;
     int K = argc > 4 ? atoi(argv[4]) : 4096;
     int reps = argc > 5 ? atoi(argv[5]) : 20;
+    // optional: entry name (argv[6]) and dynamic smem bytes (argv[7]) so the
+    // same driver runs the single-stage (32 KiB) and pipelined (64 KiB) kernels.
+    const char *entry = argc > 6 ? argv[6] : "vkop_tcgen05_gemm_f16";
+    int smem = argc > 7 ? atoi(argv[7]) : 32768;
     if (M % 128 || N % 128) { printf("M,N must be %%128\n"); return 1; }
 
     DRV(cuInit(0));
@@ -49,15 +53,15 @@ int main(int argc, char **argv) {
     DRV(cuMemsetD8(dC, 0, cN * 2));
 
     CUmodule mod; DRV(cuModuleLoad(&mod, cub));
-    CUfunction fn; DRV(cuModuleGetFunction(&fn, mod, "vkop_tcgen05_gemm_f16"));
+    CUfunction fn; DRV(cuModuleGetFunction(&fn, mod, entry));
     // 32 KiB dynamic smem (A 128*64 + B 128*64 halves = 32 KiB)
-    DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304));
     int aM = M, aN2 = N, aK = K;
     void *params[] = {&dA, &dB, &dC, &aM, &aN2, &aK};
     dim3 grid(N / 128, M / 128, 1);
 
     // one launch (warmup), sync
-    CUresult lr = cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, 32768, 0, params, 0);
+    CUresult lr = cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, smem, 0, params, 0);
     printf("launch=%d grid=(%d,%d)\n", (int)lr, grid.x, grid.y);
     DRV(cuCtxSynchronize());
 
@@ -189,7 +193,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < reps; ++r) {
         // tcgen05  (record time around a single launch)
         cuEventRecord(e0, 0);
-        cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, 32768, 0, params, 0);
+        cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, smem, 0, params, 0);
         cuEventRecord(e1, 0); cuEventSynchronize(e1);
         float ms; cuEventElapsedTime(&ms, e0, e1); if (ms < bestTc) bestTc = ms;
         // cuBLAS

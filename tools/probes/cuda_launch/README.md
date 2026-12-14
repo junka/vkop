@@ -782,42 +782,64 @@ possible too — a precompiled cubin runs — but the shipped kernel does not us
 it; that would be a separate kernel. **Measured below: it is NOT what closes
 the gap to cuBLAS's 130 TF/s.**)
 
-### The tcgen05 offline-cubin path, measured: it reaches 9% of cuBLAS (2026-12-11)
+### The tcgen05 offline-cubin path, measured: 9% of cuBLAS, and why (2026-12-14)
 
-Path 1 of the "can tcgen05 reach cuBLAS" question: a minimal but **correct**
-tcgen05 fp16 GEMM, compiled to a cubin offline and loaded through libcuda
-(bypassing the JIT wall above), timed interleaved with cuBLAS in one process.
-`kernels/gemm_tcgen05.cu` + `tcgen05_gemm_bench.cpp`. One 128×128 CTA tile,
-BK=64, cp.async staging, no pipeline, no cluster, no TMA — the floor.
+Path 1 of the "can tcgen05 reach cuBLAS" question: correct tcgen05 fp16 GEMMs,
+compiled to a cubin offline and loaded through libcuda (bypassing the JIT wall
+above), timed interleaved with cuBLAS in one process. `kernels/gemm_tcgen05.cu`
+(single-stage) and `kernels/gemm_tcgen05_pipe.cu` (two-stage double buffer), plus
+`kernels/microbench.cu` (the attributing probes). 128×128 CTA tile, BK=64.
 
-| shape | tcgen05 | cuBLAS | ratio |
-|---|---|---|---|
-| 1024³ | 0.319 ms / 6.7 TF/s | 59.2 TF/s | 11% |
-| 2048³ | 1.745 ms / 9.8 TF/s | 126.9 TF/s | **8%** |
-| 4096³ | 11.666 ms / 11.8 TF/s | 133.9 TF/s | 9% |
+**First, the two ceilings, measured in isolation (microbench.cu):**
 
-Correctness (max-abs vs an fp32 CPU reference, tight tol): **bad=0** on every
-shape tested — 128², 128×256, 256², 512², 512×1024, 1024×512, K up to 512.
+| probe | result |
+|---|---|
+| HBM bandwidth (float4 copy, read+write) | **250 GB/s** |
+| tcgen05 instruction, 1 CTA | 12.4 TF/s |
+| tcgen05 instruction, all 14 SMs | **173 TF/s** |
+| cuBLAS dense fp16 | 133.9 TF/s |
 
-**The limit is HBM bandwidth, not the instruction.** A 128×128 tile has an
-arithmetic intensity of exactly 64 FLOP/byte (independent of BK — only M×N sets
-it). 4096³ moves ~2 GB in 11.7 ms ≈ **171 GB/s**, i.e. Thor's HBM peak, so the
-tensor core sits idle behind a serial load. Matching 134 TF/s at that intensity
-would need ~2 TB/s. cuBLAS's 130+ comes entirely from **2-CTA cluster (M=256,
-which doubles intensity to 128 FLOP/byte) + TMA + a deep pipeline + L2 reuse** —
-`cutlass3x_sm100_bstensorop_s256x256x64`. So tcgen05 alone, 1 SM, single tile is
-a dead end for throughput; closing the gap is path 2 (cluster + TMA pipeline),
-not a faster instruction.
+So **the instruction is not the limit — it reaches 173, above cuBLAS's 133.**
 
-**Two bugs cost a board reboot and are worth recording.** (1) `cute::gemm`'s
-SM100 atom self-elects **one lane per warp**, so an issue loop run by all 4
-warps fires the MMA 4× and arrives a barrier initialized for 1 four times —
-phase parity never lines up and `mbarrier.try_wait` spins forever. Confine the
-issue + `tcgen05.commit` to **one warp** and **bound the try_wait** (an unbounded
-spin is unkillable in D-state and needs a reboot). (2) The epilogue wrote C at a
-row stride of the *tile* width (`kN`) instead of the matrix width (`N`); that is
-accidentally right only at N=128 and corrupts every row when N>128. Full notes:
-the `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
+**The GEMM is 8–11× slower than cuBLAS, and double-buffering barely moves it:**
+
+| shape | single-stage | pipelined (2-stage) | cuBLAS | pip ratio |
+|---|---|---|---|---|
+| 1024³ | 6.8 TF/s | 7.5 | 59.2 | 13% |
+| 2048³ | 9.9 TF/s | 11.6 | 126.9 | 9% |
+| 4096³ | 11.8 TF/s | **14.5** | 133.9 | 11% |
+
+Correctness (max-abs vs fp32 CPU reference, tight tol): **bad=0** on every shape
+tested — 128², 128×256, 256², 512², 512×1024, 1024×512, K up to 512.
+
+**The gap is arithmetic intensity + L2 reuse, not the instruction and not merely
+"no pipeline".** A 128×128 tile is exactly **64 FLOP/byte** (only M×N sets it,
+not BK). 4096³ uses 4096 tiles, so A and B are each re-read `grid` times →
+**~2 GB of raw traffic**. The pipelined kernel does 4096³ in 9.5 ms = **211 GB/s,
+84% of the measured HBM copy bandwidth** — it is moving essentially the full raw
+traffic through DRAM. The decisive check: **cuBLAS does the same shape in 1.03 ms,
+8× faster than the zero-L2-reuse DRAM floor (~8 ms at 250 GB/s)** — so cuBLAS
+*must* be cutting the traffic with its **24 MB L2**. Double buffering only buys
++23% because overlapping load with MMA hides *latency*, not *volume*.
+
+cuBLAS's 133 therefore comes from all of: **256×256 2-CTA cluster** (intensity
+64→128 FLOP/byte), **TMA** (frees registers / issue slots), and **L2-aware CTA
+rasterization** (adjacent CTAs share the same B tile in L2). Reaching it needs
+all three plus a geometry that fits 14 SMs — a single-tile or single-pipeline
+change alone has now been measured to stay at 12–14 TF/s.
+
+**Three bugs, two board reboots, all worth recording.** (1) `cute::gemm`'s SM100
+atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
+and arrives a barrier init'd for 1 four times — parity never flips and
+`mbarrier.try_wait` spins forever. Issue + `tcgen05.commit` in **one warp**, and
+**bound the try_wait**. (2) The epilogue wrote C at the *tile* width row stride
+instead of the matrix width `N`: right only at N=128, corrupts N>128. (3) **A
+runtime `Tensor t = cond ? tA1 : tA0` that selects a CUTE smem tensor drops the
+swizzle pointer flag → a bad UMMA descriptor → engine fault → channel wedge**;
+rebuild the tensor from the raw stage pointer each iteration instead
+(`mkA(stage)`). A bounded mbarrier wait cannot save you from faults or
+`__syncthreads` deadlocks — a bad descriptor still wedges the whole board.
+Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
 memory files.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
