@@ -19,13 +19,27 @@ pip install -e .
 ```
 
 ## Usage
-quantize with fp16
+quantize with one scheme name
 
 ```
-onnx2vkop -i model.onnx -q fp16
+onnx2vkop -i model.onnx --quant-scheme fp16
+onnx2vkop -i model.onnx --quant-scheme w4a16     # int4 weight, fp16 activation
+onnx2vkop -i model.onnx --quant-scheme w8a8      # int8 weight + int8 activation
+onnx2vkop -i model.onnx --quant-scheme nf4a16    # nf4 codebook weight
+onnx2vkop -i model.onnx --quant-scheme help      # list every name
 ```
 
-`-q fp16` produces an FP16 artifact. `onnx2vkop/fp16_graph.py` computes the
+`--quant-scheme` states the whole quantization intent: the weight format AND
+whether the activation is quantized, so the combinations that used to be
+spelled across `-q`, `--awq-format`, `--w8a8` and `--group-size` become one
+name (`awq-nf4`, `w8a8`, `nvfp4a16`, ...). The older flags still work and print
+the scheme they map to; `--act` (the float activation width) and `--group-size`
+(the group) refine either spelling. A combination the kernels cannot run -- an
+int8 activation over a non-int8 weight, nvfp4 with a group other than 16 -- now
+fails at argument resolution instead of converting a graph that then does
+nothing.
+
+`fp16` produces an FP16 artifact. `onnx2vkop/fp16_graph.py` computes the
 graph's FP16 domain and rewrites the activation declarations and the weight
 bytes together, because the runtime picks each op's shader from the dtype of
 the tensors it is handed -- an FP16 weight behind an FP32 Conv reads a 384-byte
@@ -37,12 +51,17 @@ node allowed to sit between the two widths), and the run names the op and the
 reason. An export that already declares FP16 activations but ships FP32 weights
 is handled by the older per-weight pass afterwards.
 
+An ONNX file that already carries quantized weights (a QDQ graph) is imported
+with the bytes it stores and is never re-quantized; `--quant-scheme fp32` (or
+`-q fp32`) says "keep the file's own format", and an explicit `-q` naming a
+different format warns that those weights cannot be re-encoded.
+
 Hold one layer's weights at their source precision, to localize the accuracy a
 byte format cost (`onnx2vkop/exclusion.py`):
 
 ```
-onnx2vkop -i model.onnx -q int4 --exclude-scope model.layers.0
-onnx2vkop -i model.onnx -q int8 --exclude-node '*/attn/v_proj/MatMul' \
+onnx2vkop -i model.onnx --quant-scheme w4a16 --exclude-scope model.layers.0
+onnx2vkop -i model.onnx --quant-scheme w8a16 --exclude-node '*/attn/v_proj/MatMul' \
     --exclude-downstream-of /embed
 ```
 
@@ -54,8 +73,8 @@ the flag named. See the accuracy-loop section of the repository README.
 ### Straight from a Hugging Face checkpoint (`--hf-checkpoint`)
 
 ```
-onnx2vkop --hf-checkpoint ~/models/Qwen3-4B -o qwen3_4b.vkopbin -q int4 \
-    --extra-shaders TopK --master-archive build/vkop_shaders.bin
+onnx2vkop --hf-checkpoint ~/models/Qwen3-4B -o qwen3_4b.vkopbin \
+    --quant-scheme w4a16 --extra-shaders TopK --master-archive build/vkop_shaders.bin
 ```
 
 No separate ONNX export step and no copy of the weights. `onnx2vkop/hf_import.py`

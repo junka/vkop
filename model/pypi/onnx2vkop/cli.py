@@ -19,14 +19,14 @@ if _osp.isdir(_TOOLS) and _TOOLS not in sys.path:
 try:
     from .converter import (
         ModelConverter, resolve_precision, parse_quant_scheme,
-        quant_scheme_names,
+        quant_scheme_names, scheme_name_for_flags,
     )
     from . import shader_map
     from . import weight_stream
 except ImportError:
     from converter import (
         ModelConverter, resolve_precision, parse_quant_scheme,
-        quant_scheme_names,
+        quant_scheme_names, scheme_name_for_flags,
     )
     import shader_map
     import weight_stream
@@ -265,27 +265,25 @@ Examples:
   # Basic conversion
   onnx2vkop -i model.onnx
 
-  # One name for the whole quantization intent (preferred over combining flags)
+  # One name for the whole quantization intent. This replaces -q: one string
+  # states the weight format AND whether the activation is quantized.
   onnx2vkop -i model.onnx --quant-scheme w8a8      # int8 weight + int8 activation
   onnx2vkop -i model.onnx --quant-scheme w4a16     # int4 weight, fp16 activation
   onnx2vkop -i model.onnx --quant-scheme nvfp4a16  # nvfp4 weight (g16), fp16 act
+  onnx2vkop -i model.onnx --quant-scheme nf4a16    # nf4 codebook weight
+  onnx2vkop -i model.onnx --quant-scheme kq4a16    # streamed K-major 4-bit
+  onnx2vkop -i model.onnx --quant-scheme awq-nf4   # AWQ rescale + nf4 grid
+  onnx2vkop -i model.onnx --quant-scheme awq-nf4 --awq-stats stats.npz
   onnx2vkop -i model.onnx --quant-scheme w4a16 --act bf16   # scheme + width
   onnx2vkop -i model.onnx --quant-scheme help      # list the names
 
-  # Two independent precision knobs (the older spelling; still supported)
-  #   -q    weight format       --act  activation dtype (default fp16)
-  onnx2vkop -i model.onnx -q fp16
-  onnx2vkop -i model.onnx -q int4 --act bf16     # int4 weights, bf16 activations
+  # The older spelling (-q and friends) still works and names the scheme it
+  # maps to; --act and --group-size refine either spelling.
+  onnx2vkop -i model.onnx -q int4 --act bf16     # == --quant-scheme w4a16 --act bf16
+  onnx2vkop -i model.onnx -q int8 --w8a8         # == --quant-scheme w8a8
+  onnx2vkop -i model.onnx -q awq --awq-format nf4 --group-size 64  # == awq-nf4
+  onnx2vkop -i model.onnx -q fp16                # == --quant-scheme fp16
   onnx2vkop -i model.onnx -q int8 --act fp32     # weight-only, export's fp32 activations
-  onnx2vkop -i model.onnx --act fp32             # keep the export's widths (= -q fp32)
-  onnx2vkop -i model.onnx -q int8
-  onnx2vkop -i model.onnx -q int8 --w8a8         # int8 weights AND int8 activations
-  onnx2vkop -i model.onnx -q fp8e4m3
-  onnx2vkop -i model.onnx -q int4 --group-size 64
-  onnx2vkop -i model.onnx -q nf4
-  onnx2vkop -i model.onnx -q nvfp4
-  onnx2vkop -i model.onnx -q awq --awq-format int4 --group-size 64
-  onnx2vkop -i model.onnx -q awq --awq-format nf4 --awq-stats stats.npz
 
   # An ONNX file that already carries quantized weights (QDQ): the import keeps
   # the file's bytes; `--quant-scheme fp32` / -q fp32 says so explicitly, and an
@@ -377,19 +375,22 @@ Examples:
     )
     parser.add_argument(
         "--quant-scheme", metavar="SCHEME",
-        help="The whole quantization intent in one name, instead of combining "
-             "-q / --act / --w8a8 / --group-size. Accepted schemes: "
+        help="The whole quantization intent in one name. This REPLACES -q, "
+             "--awq-format, --w8a8 and --group-size: -q still works but is the "
+             "older spelling of one of these. Accepted schemes: "
              + ", ".join(quant_scheme_names()) + ". Each name is "
-             "W<bits>A<bits>[-<granularity>][-sym] resolved against what a "
-             "kernel can actually run: w8a16/w4a16/nf4a16/nvfp4a16/fp8a16 are "
-             "weight-only (float activations), w8a8 is int8 weight AND int8 "
-             "activation for the DP4A route, fp32/fp16/bf16 are float "
-             "artifacts. This is checked against the other flags: passing "
-             "--quant-scheme alongside an explicit -q, --act, --w8a8 or "
-             "--group-size that disagrees is an error rather than one silently "
-             "winning. A file that already ships quantized weights (a QDQ "
-             "graph) keeps them regardless; `--quant-scheme fp32` is the "
-             "spelling that says so explicitly.",
+             "W<bits>A<bits> resolved against what a kernel can actually run: "
+             "w8a16/w4a16/nf4a16/nvfp4a16/fp8a16/fp8e5m2a16 are weight-only "
+             "(float activations), kq2a16/kq3a16/kq4a16 are the streamed "
+             "K-major codebooks, awq-<grid> is AWQ's rescale in front of that "
+             "grid, w8a8 is int8 weight AND int8 activation for the DP4A "
+             "route, and fp32/fp16/bf16 are float artifacts. Combining it with "
+             "an explicit -q/--awq-format/--w8a8 that disagrees is an error "
+             "rather than one silently winning; --act (the float width) and "
+             "--group-size (the group) refine the scheme instead. A file that "
+             "already ships quantized weights (a QDQ graph) keeps them "
+             "regardless; `--quant-scheme fp32` is the spelling that says so "
+             "explicitly.",
     )
     parser.add_argument(
         "--expert-quant", choices=("none", "int8", "kq2", "kq3", "kq4"),
@@ -682,15 +683,20 @@ Examples:
 
 
 def _apply_quant_scheme(args):
-    """Map a `--quant-scheme` onto -q/--act/--w8a8/--group-size.
+    """Map a `--quant-scheme` onto -q/--act/--w8a8/--group-size/--awq-format.
 
-    The scheme states the WEIGHT format and whether the activation is
-    quantized; those two it owns, and an explicit `-q`/`--w8a8` that disagrees
-    is an error rather than a silent winner. The float activation WIDTH (fp16
-    vs bf16 vs fp32) is orthogonal to the quantized format, so an explicit
-    `--act` refines the scheme instead of conflicting with it. `--group-size`
-    is likewise a tunable for int4/nf4 (its default 64 counts as "not given"),
-    while nvfp4's fixed 16 is the scheme's to state.
+    The scheme states the WEIGHT format (and, for AWQ, its target grid) and
+    whether the activation is quantized; those it owns, and an explicit
+    `-q`/`--w8a8`/`--awq-format` that disagrees is an error rather than a
+    silent winner. The float activation WIDTH (fp16 vs bf16 vs fp32) is
+    orthogonal to the quantized format, so an explicit `--act` refines the
+    scheme instead of conflicting with it. `--group-size` is likewise a
+    tunable for the group-quantized formats (its default 64 counts as "not
+    given"), while nvfp4's fixed 16 is the scheme's to state.
+
+    The EFFECTIVE combination is validated, not just the table entry, so
+    `--quant-scheme kq2a16 --group-size 50` fails here rather than at the
+    streamed encode.
 
     Returns the resolved QuantScheme, or None when no scheme was asked for.
     """
@@ -703,6 +709,11 @@ def _apply_quant_scheme(args):
                          f"{scheme.weight or 'unquantized'}")
     if args.w8a8 and scheme.act_bits is None:
         conflicts.append("--w8a8 vs a scheme whose activation is a float")
+    if (scheme.weight == "awq" and args.awq_format is not None
+            and args.awq_format != scheme.awq_format
+            and args.awq_format != "int4"):  # int4 is --awq-format's default
+        conflicts.append(f"--awq-format {args.awq_format} vs scheme grid "
+                         f"{scheme.awq_format}")
     if (scheme.weight == "nvfp4" and args.group_size != 64
             and args.group_size != 16):
         conflicts.append(f"--group-size {args.group_size} vs nvfp4's fixed 16")
@@ -710,22 +721,31 @@ def _apply_quant_scheme(args):
         raise ValueError(
             f"--quant-scheme {scheme.name} contradicts " + "; ".join(conflicts)
             + " -- state the quantization one way only")
-    scheme.validate()
+
     args.quant = scheme.weight or args.quant
+    if scheme.weight == "awq":
+        args.awq_format = scheme.awq_format
     if args.act is None:
         args.act = scheme.act
     args.w8a8 = scheme.act_bits is not None
-    if scheme.weight_granularity == "group" and scheme.weight != "nvfp4":
-        # A 4-bit group is a real tuning knob; the scheme's 64 is its default.
+    if scheme.weight == "nvfp4":
+        args.group_size = 16
+    elif scheme.weight_granularity == "group":
+        # A group size is a real tuning knob; the scheme's 64 is its default,
+        # so an explicit flag wins, and an untouched 64 takes the scheme's.
         if args.group_size == 64:
             args.group_size = scheme.group_size
-    elif scheme.weight == "nvfp4":
-        args.group_size = 16
+    # Validate what will actually be built, not the table's own default: a
+    # `--group-size 50` beside a kq scheme has to fail here.
+    from dataclasses import replace
+    scheme = replace(scheme, group_size=(
+        args.group_size if scheme.weight_granularity == "group"
+        else scheme.group_size))
     if args.act is not None and args.act != scheme.act:
         # The banner should describe what will actually be built, so fold the
         # explicit activation width back into the returned scheme.
-        from dataclasses import replace
         scheme = replace(scheme, act=args.act)
+    scheme.validate()
     return scheme
 
 
@@ -801,9 +821,27 @@ def main():
     try:
         args.quant, args.act = resolve_precision(
             args.quant, args.act, args.half_precision,
-            w8a8=args.w8a8, group_size=args.group_size)
+            w8a8=args.w8a8, group_size=args.group_size,
+            awq_format=args.awq_format)
     except ValueError as e:
         sys.exit(f"Error: {e}")
+    if scheme is None and (args.quant is not None or args.w8a8):
+        # -q is the OLD spelling of what a scheme now states. It keeps working
+        # unchanged; the message just names the one string that replaces it,
+        # which is also the only spelling that gets the cross-flag validation.
+        # Printed only after the combination was accepted, so a rejected
+        # command does not also get a migration hint.
+        replacement = scheme_name_for_flags(args.quant, args.w8a8,
+                                            args.awq_format)
+        if args.w8a8 and args.quant in (None, "", "int8"):
+            hint = "--quant-scheme w8a8"
+        elif replacement:
+            hint = f"--quant-scheme {replacement}"
+        else:
+            hint = "a --quant-scheme name"
+        print(f"[precision] -q/--w8a8 are the older spelling of --quant-scheme; "
+              f"state this quantization as {hint} (see --quant-scheme help)",
+              file=sys.stderr)
     if scheme is not None:
         print(f"[precision] scheme {scheme.name}: {scheme.describe()}")
     print(f"[precision] weights: {args.quant or 'follow --act'}, "

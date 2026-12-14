@@ -186,6 +186,7 @@ class QuantScheme:
     act_bits: Optional[int] = None         # None = activation is a float
     act_granularity: str = "tensor"        # tensor | channel (per-axis)
     symmetric: bool = True                 # zero_point == 0 on the quantized side
+    awq_format: str = ""                   # -q awq's target grid (int4/nf4/...)
     name: str = ""                         # the spelling this came from
 
     def describe(self) -> str:
@@ -195,7 +196,10 @@ class QuantScheme:
         else:
             gran = {"tensor": "", "channel": "/ch",
                     "group": f"/g{self.group_size}"}[self.weight_granularity]
-            w = f"W={self.weight}{gran}"
+            if self.weight == "awq":
+                w = f"W=awq->{self.awq_format}{gran}"
+            else:
+                w = f"W={self.weight}{gran}"
         if self.act_bits is None:
             a = f"A={self.act}(float)"
         else:
@@ -255,26 +259,35 @@ class QuantScheme:
                     f"the DP4A fold requires a float16 MatMul output, but the "
                     f"activation dtype is {self.act}. Use --act fp16, or drop "
                     f"w8a8 and keep the weights-only format")
-        if self.weight_bits == 4 and self.weight_granularity == "group":
+        if self.weight_bits in (2, 3, 4) and self.weight_granularity == "group":
             if self.group_size <= 0:
                 raise ValueError(
-                    f"a 4-bit group-quantized weight needs a positive "
-                    f"group_size, got {self.group_size}")
-            if self.weight in ("nvfp4",) and self.group_size != 16:
+                    f"a {self.weight_bits}-bit group-quantized weight needs a "
+                    f"positive group_size, got {self.group_size}")
+            if (self.weight in ("nvfp4",)
+                    or self.awq_format == "nvfp4") and self.group_size != 16:
                 raise ValueError(
                     f"nvfp4 has a fixed 16-value block scale, got "
                     f"group_size={self.group_size}")
+            if self.weight.startswith("kq") and self.group_size % 32:
+                raise ValueError(
+                    f"{self.weight} writes a (scale, zero) pair per group, and "
+                    f"the codec packs it in 32-value units; group_size="
+                    f"{self.group_size} is not a multiple of 32")
         return self
 
 
-# The quantization schemes `--quant-scheme` accepts, as (weight, act, bits...)
-# fields of a QuantScheme. Kept as a dict so the CLI's choices list and the
-# resolver read the SAME table -- a name in one and not the other is exactly
-# the drift this option exists to stop.
+# The quantization schemes `--quant-scheme` accepts, as QuantScheme fields.
+# Kept as a dict so the CLI's list and the resolver read the SAME table -- a
+# name in one and not the other is exactly the drift this option exists to stop.
 #
-# A scheme name is lower-case and reads W<bits>A<bits>-<granularity>-<symmetry>
-# where the trailing parts default to per-tensor symmetric. Only schemes a
+# A scheme name is lower-case and reads W<bits>A<bits>; a trailing format tag
+# disambiguates the formats that share a width (w4a16/nf4a16/nvfp4a16, the two
+# fp8 grids) and the low-bit codebook families (kq2/kq3/kq4). Only schemes a
 # kernel can actually run are listed; `--quant-scheme help` prints this table.
+#
+# Every -q value has a scheme here, so `-q` can be read as a shorter spelling
+# of one of these (see scheme_from_flags): the table is a strict superset.
 _QUANT_SCHEMES = {
     # Float artifacts: no quantized tensors, both axes are a width.
     "fp32": dict(weight="fp32", act="fp32"),
@@ -292,6 +305,35 @@ _QUANT_SCHEMES = {
                      weight_granularity="group", group_size=16),
     "fp8a16": dict(weight="fp8e4m3", act="fp16", weight_bits=8,
                    weight_granularity="channel"),
+    # The e5m2 grid: same contract and width as e4m3, a wider exponent and a
+    # coarser mantissa. Only a different -q spelling.
+    "fp8e5m2a16": dict(weight="fp8e5m2", act="fp16", weight_bits=8,
+                       weight_granularity="channel"),
+    # K-major affine low-bit codes (--group-size inputs per (scale, zero) pair).
+    # Streamed-only: a weight that cannot stream keeps its float payload.
+    "kq2a16": dict(weight="kq2", act="fp16", weight_bits=2,
+                   weight_granularity="group", group_size=64),
+    "kq3a16": dict(weight="kq3", act="fp16", weight_bits=3,
+                   weight_granularity="group", group_size=64),
+    "kq4a16": dict(weight="kq4", act="fp16", weight_bits=4,
+                   weight_granularity="group", group_size=64),
+    # AWQ: a real-valued weight rescale in front of another grid. The grid is
+    # the scheme's own field, so `-q awq --awq-format nf4` is one name here.
+    "awq-int4": dict(weight="awq", act="fp16", weight_bits=4,
+                     weight_granularity="group", group_size=64,
+                     awq_format="int4"),
+    "awq-nf4": dict(weight="awq", act="fp16", weight_bits=4,
+                    weight_granularity="group", group_size=64,
+                    awq_format="nf4"),
+    "awq-nvfp4": dict(weight="awq", act="fp16", weight_bits=4,
+                      weight_granularity="group", group_size=16,
+                      awq_format="nvfp4"),
+    "awq-int8": dict(weight="awq", act="fp16", weight_bits=8,
+                     weight_granularity="channel", awq_format="int8"),
+    "awq-fp8e4m3": dict(weight="awq", act="fp16", weight_bits=8,
+                        weight_granularity="channel", awq_format="fp8e4m3"),
+    "awq-fp8e5m2": dict(weight="awq", act="fp16", weight_bits=8,
+                        weight_granularity="channel", awq_format="fp8e5m2"),
     # W8A8: int8 weight AND int8 activation, the DP4A contract. Symmetric and
     # per-tensor on the activation side because that is what the instruction
     # computes (acc * a_scale * w_scale); there is no per-block A8 kernel.
@@ -324,26 +366,38 @@ def quant_scheme_names():
     return sorted(_QUANT_SCHEMES)
 
 
-def scheme_from_flags(quant, act, w8a8: bool, group_size: int) -> QuantScheme:
-    """Resolve the OLD flag spelling (-q, --act, --w8a8, --group-size) into a
-    QuantScheme, raising when the flags contradict each other.
+def scheme_from_flags(quant, act, w8a8: bool, group_size: int,
+                      awq_format: str = "int4") -> QuantScheme:
+    """Resolve the OLD flag spelling (-q, --act, --w8a8, --group-size,
+    --awq-format) into a QuantScheme, raising when the flags contradict.
 
     This is the placement that kills the silent-no-op class of bug: the flags
     are translated into the same struct a `--quant-scheme` produces, and then
     checked by `QuantScheme.validate`. A conflict that used to print "no
     MatMul satisfied the DP4A gates" after doing nothing now fails loudly
-    before any work starts."""
+    before any work starts.
+
+    Every -q value has a scheme in `_QUANT_SCHEMES`, so `scheme_name_for_flags`
+    can point a deprecated -q at the exact name that replaces it."""
     bits = {"int8": 8, "fp8e4m3": 8, "fp8e5m2": 8,
-            "int4": 4, "nf4": 4, "nvfp4": 4, "awq": 4}.get(quant or "")
-    if quant in ("awq",):
-        gran = "group"
+            "int4": 4, "nf4": 4, "nvfp4": 4, "kq2": 2, "kq3": 3, "kq4": 4
+            }.get(quant or "")
+    if quant == "awq":
+        # AWQ's grid is a second flag; the scheme holds both, so read the grid's
+        # own width and granularity rather than guessing from the "awq" name.
+        bits = {"int8": 8, "fp8e4m3": 8, "fp8e5m2": 8,
+                "int4": 4, "nf4": 4, "nvfp4": 4}.get(awq_format, 4)
+        gran = "channel" if bits == 8 else "group"
     elif bits == 8:
         gran = "channel"
-    elif bits == 4:
+    elif bits in (2, 3, 4):
         gran = "group"
     else:
         gran = "tensor"
-    group = 16 if quant == "nvfp4" else (group_size if bits == 4 else 0)
+    if quant == "nvfp4" or (quant == "awq" and awq_format == "nvfp4"):
+        group = 16
+    else:
+        group = group_size if gran == "group" else 0
     act_bits = 8 if w8a8 else None
     return QuantScheme(
         weight=quant or "", act=act or "",
@@ -352,8 +406,28 @@ def scheme_from_flags(quant, act, w8a8: bool, group_size: int) -> QuantScheme:
         act_bits=act_bits,
         act_granularity="tensor",
         symmetric=True,
+        awq_format=(awq_format if quant == "awq" else ""),
         name=f"flags(-q={quant},act={act},w8a8={w8a8})",
     )
+
+
+def scheme_name_for_flags(quant, w8a8=False, awq_format="int4"):
+    """The `--quant-scheme` name that means the same thing as these flags.
+
+    Used only to point a deprecated -q spelling at its replacement, so the
+    mapping has to be exact: a -q this table cannot name returns None and the
+    warning simply omits the pointer."""
+    if quant in (None, "", "fp32", "fp16", "bf16"):
+        return quant or None
+    if w8a8:
+        return "w8a8" if quant == "int8" else None
+    if quant == "awq":
+        return f"awq-{awq_format}" if f"awq-{awq_format}" in _QUANT_SCHEMES \
+            else None
+    for name, spec in _QUANT_SCHEMES.items():
+        if spec.get("weight") == quant and not spec.get("act_bits"):
+            return name
+    return None
 
 
 # A pre-quantized payload's on-disk format (as PreQuantizedWeights records it
@@ -413,7 +487,7 @@ def check_prequantized_agreement(dag_model, quant, awq_format="int4"):
 
 
 def resolve_precision(quant, act=None, legacy_half=None, w8a8=False,
-                      group_size=64):
+                      group_size=64, awq_format="int4"):
     """Settle (-q, --act, --w8a8) into one consistent pair, or raise ValueError.
 
     `legacy_half` is the deprecated --half-precision spelling of --act.
@@ -456,7 +530,7 @@ def resolve_precision(quant, act=None, legacy_half=None, w8a8=False,
     # Contradictions between the weight format and an int8 activation (or a
     # 4-bit group size) fail here, before any graph work, rather than leaving
     # the DP4A fold to skip silently later.
-    scheme_from_flags(quant, act, w8a8, group_size).validate()
+    scheme_from_flags(quant, act, w8a8, group_size, awq_format).validate()
     return quant, act
 
 

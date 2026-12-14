@@ -100,25 +100,34 @@ python3 -m onnx2vkop.cli -i resnet18-v2-7.onnx
 模型文件使用 FlatBuffers 格式（file identifier `VKOP`，version 1）。旧版
 `struct.pack` 格式不再生成；已有的旧 `.vkopbin` 需用本命令重新转换。
 
-- 支持量化：fp16, int8 对称量化
-  （`-q fp16` 产出真正的 fp16 模型：`fp16_graph.py` 算出整图的 FP16 域，把激活声明和
+- 支持量化：用 `--quant-scheme` 一个名字描述完整量化意图（取代过去分散在
+  `-q` / `--awq-format` / `--w8a8` / `--group-size` 里的拼法）。名字形如
+  `W<bits>A<bits>`：`fp32/fp16/bf16` 是浮点制品；`w8a16/w4a16/nf4a16/nvfp4a16/
+  fp8a16/fp8e5m2a16` 是权重 low-bit + 浮点激活；`kq2a16/kq3a16/kq4a16` 是流式
+  K-major codebook；`awq-<grid>` 是 AWQ 重缩放 + 该网格；`w8a8` 是 int8 权重 +
+  int8 激活（DP4A）。`--act`（浮点激活宽度）和 `--group-size`（分组大小）是对
+  scheme 的精化，`-q` 等旧拼法仍然可用但会打印替换它的 scheme 名。
+  （`fp16` 产出真正的 fp16 模型：`fp16_graph.py` 算出整图的 FP16 域，把激活声明和
   权重字节一起改成 fp16。只有「shader 按张量 dtype 选择」且「确实有 fp16 构建」的 op
   能进这个域；进不了的 op 连同它读写的张量整体留在 fp32（这个判定会沿数据流传播，
   Cast 是唯一允许横跨两种宽度的节点），日志按节点名给出原因。运行时按数据输入选
   shader，半宽权重配 fp32 shader 是错模型，不是省空间）
+- 兼容 ONNX 里已经量化好的权重（QDQ 图）：导入时保留文件里的字节、不二次量化；显式
+  `-q` 与文件格式不符时打印告警，`--quant-scheme fp32` 表示「沿用文件自带格式」。
 - 支持指定batch size
 - 支持针对3D,4D NCHW to RGBA转换到模型
 - 支持tensor合并，以便节约内存
 ```
-usage: cli.py [-h] [-q QUANT] -i INPUT [-u] [-b BATCH] [-r]
+usage: cli.py [-h] -i INPUT [--quant-scheme SCHEME] [--act ACT] [-u] [-b BATCH] [-r]
 
 options:
-  -h, --help         show this help message and exit
-  -q, --quant QUANT  Override input_model
-  -i, --input INPUT  input_model file
-  -u, --unify        convert initializers to a single memory block
-  -b, --batch BATCH  batch size for inference
-  -r, --rgba         nchw to rgba conversion for initializers
+  -h, --help            show this help message and exit
+  --quant-scheme SCHEME the whole quantization intent in one name (replaces -q)
+  --act ACT             activation float width: fp16 (default), bf16, fp32
+  -i, --input INPUT     input_model file
+  -u, --unify           convert initializers to a single memory block
+  -b, --batch BATCH     batch size for inference
+  -r, --rgba            nchw to rgba conversion for initializers
 
 ```
 
@@ -126,14 +135,14 @@ options:
 `--exclude-scope`（模块路径前缀，按 `/` 和 `.` 切 token，故 `layers.0` 不会命中
 `layers.01`）、`--exclude-downstream-of`（命中节点及其全部下游）。被点名的权重保持
 原始 dtype、不追加 scale，其余照常量化，因此两次转换之间只有那一层的精度不同。
-只对 byte 格式（`-q int8/fp8e4m3/fp8e5m2/int4/nf4/nvfp4/awq`）生效：`-q fp16` 下
-单个 fp32 权重需要一个 Cast 节点，不是精度开关，会显式告警。匹配不到任何节点的
-pattern 直接失败——悄悄选空的 flag 会交出未排除的模型却报告成功。详见
-`model/pypi/onnx2vkop/exclusion.py`。
+只对 byte 权重格式（`--quant-scheme w8a16/w4a16/nf4a16/nvfp4a16/fp8a16/.../awq-*`）
+生效：`--quant-scheme fp16` 下单个 fp32 权重需要一个 Cast 节点，不是精度开关，会显式告警。
+匹配不到任何节点的 pattern 直接失败——悄悄选空的 flag 会交出未排除的模型却报告成功。
+详见 `model/pypi/onnx2vkop/exclusion.py`。
 
 ```bash
-python3 -m onnx2vkop.cli -i llm.onnx -q int4 --exclude-scope model.layers.0
-python3 -m onnx2vkop.cli -i llm.onnx -q awq --awq-format nf4 \
+python3 -m onnx2vkop.cli -i llm.onnx --quant-scheme w4a16 --exclude-scope model.layers.0
+python3 -m onnx2vkop.cli -i llm.onnx --quant-scheme awq-nf4 \
     --exclude-node '*/layers.1/attn/*' --exclude-downstream-of /embed
 ```
 
@@ -148,7 +157,7 @@ python3 -m onnx2vkop.cli -i llm.onnx -q awq --awq-format nf4 \
 
 ```bash
 # LLM 驱动的 GPU argmax（RegisterPostProcess TopK k=1）
-python3 -m onnx2vkop.cli -i llm.onnx -q int8 --extra-shaders TopK
+python3 -m onnx2vkop.cli -i llm.onnx --quant-scheme w8a16 --extra-shaders TopK
 # resnet 式分类器（softmax + topk 都手动注册时）
 python3 -m onnx2vkop.cli -i resnet18.onnx --extra-shaders Softmax,TopK
 ```
@@ -160,7 +169,7 @@ python3 -m onnx2vkop.cli -i resnet18.onnx --extra-shaders Softmax,TopK
 
 ```bash
 python3 benchmark/resnet.py resnet18.onnx dog.jpg --dump-input   # dump 真实输入
-python3 -m onnx2vkop.cli -i resnet18.onnx -q int8                # 转换
+python3 -m onnx2vkop.cli -i resnet18.onnx --quant-scheme w8a16   # 转换
 python3 tools/vkop_vs_ort.py resnet18.vkopbin --inputs DIR --topk 5
 ```
 
@@ -189,9 +198,9 @@ cos≥0.999 / atol 1e-3 / rtol 1e-2 / 越带 ≤0.1%）：
 
 | 产物 | maxabs | relL2 | cos | 越带元素 | top-1 | top-5 重合 |
 |---|---|---|---|---|---|---|
-| `-q fp16`（整图 FP16 域） | 8.811e-03 | 7.449e-04 | 1.000000 | 0.0000% | 1.000 | 1.0000 |
-| `-q int8`（权重-only） | 3.678e-01 | 3.923e-02 | 0.999329 | 33.80% | 0.000 | 0.8000 |
-| `-q int8 --exclude-scope /layer4/` | 3.766e-01 | 3.785e-02 | 0.999394 | 31.70% | 1.000 | 0.8000 |
+| `--quant-scheme fp16`（整图 FP16 域） | 8.811e-03 | 7.449e-04 | 1.000000 | 0.0000% | 1.000 | 1.0000 |
+| `--quant-scheme w8a16`（权重-only） | 3.678e-01 | 3.923e-02 | 0.999329 | 33.80% | 0.000 | 0.8000 |
+| `--quant-scheme w8a16 --exclude-scope /layer4/` | 3.766e-01 | 3.785e-02 | 0.999394 | 31.70% | 1.000 | 0.8000 |
 
 第一行过 gate；第二行在默认 gate 下 FAIL 是回环给出的结论，不是回环坏了——maxabs 3.7e-01
 已经大到换掉 top-1，把 gate 放宽去「通过」等于放弃这次测量。第三行是它的使用方法：把
@@ -387,8 +396,16 @@ Model files use the FlatBuffers format (file identifier `VKOP`, version 1). The
 legacy `struct.pack` format is no longer produced; existing old `.vkopbin`
 files must be reconverted with this command.
 
-- Supports quantization: fp16, int8 symmetric quantization
-  (`-q fp16` produces a real FP16 artifact: `fp16_graph.py` computes the graph's
+- Supports quantization: one `--quant-scheme` names the whole intent, replacing
+  the combinations that used to be spelled across `-q` / `--awq-format` /
+  `--w8a8` / `--group-size`. Names read `W<bits>A<bits>`: `fp32/fp16/bf16` are
+  float artifacts; `w8a16/w4a16/nf4a16/nvfp4a16/fp8a16/fp8e5m2a16` are low-bit
+  weights with float activations; `kq2a16/kq3a16/kq4a16` are the streamed
+  K-major codebooks; `awq-<grid>` is AWQ's rescale in front of that grid;
+  `w8a8` is int8 weight AND int8 activation (DP4A). `--act` (float activation
+  width) and `--group-size` refine the scheme; the old flags still work and
+  print the scheme they map to.
+  (`fp16` produces a real FP16 artifact: `fp16_graph.py` computes the graph's
   FP16 domain and rewrites the activation declarations together with the weight
   bytes. Only an op whose shader build follows the tensor dtype, and that has a
   real dual FP16 build, may enter it; an op that cannot keeps itself and every
@@ -396,19 +413,24 @@ files must be reconverted with this command.
   Cast is the only node allowed between the two widths -- and the run names the
   op and the reason. The runtime picks each op's shader from its data input, so
   an FP16 weight behind an FP32 shader is a wrong model, not a smaller one)
+- Imports weights that an ONNX file already ships quantized (a QDQ graph)
+  byte-for-byte, never re-quantizing them; `--quant-scheme fp32` means "keep
+  the file's own format", and an explicit `-q` naming a different format warns
+  that those bytes cannot be re-encoded.
 - Supports specifying batch size
 - Supports 3D/4D NCHW to RGBA model conversion
 - Supports tensor merging to save memory
 ```
-usage: cli.py [-h] [-q QUANT] -i INPUT [-u] [-b BATCH] [-r]
+usage: cli.py [-h] -i INPUT [--quant-scheme SCHEME] [--act ACT] [-u] [-b BATCH] [-r]
 
 options:
-    -h, --help         show this help message and exit
-    -q, --quant QUANT  Override input_model
-    -i, --input INPUT  input_model file
-    -u, --unify        convert initializers to a single memory block
-    -b, --batch BATCH  batch size for inference
-    -r, --rgba         nchw to rgba conversion for initializers
+    -h, --help            show this help message and exit
+    --quant-scheme SCHEME the whole quantization intent in one name (replaces -q)
+    --act ACT             float activation width: fp16 (default), bf16, fp32
+    -i, --input INPUT     input_model file
+    -u, --unify           convert initializers to a single memory block
+    -b, --batch BATCH     batch size for inference
+    -r, --rgba            nchw to rgba conversion for initializers
 
 ```
 
@@ -418,16 +440,16 @@ prefix, tokenized on both `/` and `.`, so `layers.0` covers `layers.0.attn` and
 not `layers.01`) and `--exclude-downstream-of` (the matched node plus everything
 that reads its output). A named weight keeps the dtype it arrived with and gets
 no scale input, while the rest of the model quantizes as usual -- so the two
-conversions differ in exactly that layer. Only the byte formats honor it
-(`-q int8/fp8e4m3/fp8e5m2/int4/nf4/nvfp4/awq`): under `-q fp16` a lone fp32
-weight needs a Cast node rather than being a precision knob, and the run says
-so. A pattern that matches no node fails the conversion, because a silently
-empty exclusion list would report success on the un-excluded model. See
-`model/pypi/onnx2vkop/exclusion.py`.
+conversions differ in exactly that layer. Only the byte weight formats honor it
+(`--quant-scheme w8a16/w4a16/nf4a16/nvfp4a16/fp8a16/.../awq-*`): under
+`--quant-scheme fp16` a lone fp32 weight needs a Cast node rather than being a
+precision knob, and the run says so. A pattern that matches no node fails the
+conversion, because a silently empty exclusion list would report success on the
+un-excluded model. See `model/pypi/onnx2vkop/exclusion.py`.
 
 ```bash
-python3 -m onnx2vkop.cli -i llm.onnx -q int4 --exclude-scope model.layers.0
-python3 -m onnx2vkop.cli -i llm.onnx -q awq --awq-format nf4 \
+python3 -m onnx2vkop.cli -i llm.onnx --quant-scheme w4a16 --exclude-scope model.layers.0
+python3 -m onnx2vkop.cli -i llm.onnx --quant-scheme awq-nf4 \
     --exclude-node '*/layers.1/attn/*' --exclude-downstream-of /embed
 ```
 
@@ -445,7 +467,7 @@ GPU wrote against what ONNX Runtime gives for the same input, output by output:
 
 ```bash
 python3 benchmark/resnet.py resnet18.onnx dog.jpg --dump-input   # the real input
-python3 -m onnx2vkop.cli -i resnet18.onnx -q int8                # convert
+python3 -m onnx2vkop.cli -i resnet18.onnx --quant-scheme w8a16   # convert
 python3 tools/vkop_vs_ort.py resnet18.vkopbin --inputs DIR --topk 5
 ```
 
@@ -486,9 +508,9 @@ cos>=0.999 / atol 1e-3 / rtol 1e-2 / out<=0.1%):
 
 | artifact | maxabs | relL2 | cos | elements beyond band | top-1 | top-5 overlap |
 |---|---|---|---|---|---|---|
-| `-q fp16` (whole graph in the FP16 domain) | 8.811e-03 | 7.449e-04 | 1.000000 | 0.0000% | 1.000 | 1.0000 |
-| `-q int8` (weight-only) | 3.678e-01 | 3.923e-02 | 0.999329 | 33.80% | 0.000 | 0.8000 |
-| `-q int8 --exclude-scope /layer4/` | 3.766e-01 | 3.785e-02 | 0.999394 | 31.70% | 1.000 | 0.8000 |
+| `--quant-scheme fp16` (whole graph in the FP16 domain) | 8.811e-03 | 7.449e-04 | 1.000000 | 0.0000% | 1.000 | 1.0000 |
+| `--quant-scheme w8a16` (weight-only) | 3.678e-01 | 3.923e-02 | 0.999329 | 33.80% | 0.000 | 0.8000 |
+| `--quant-scheme w8a16 --exclude-scope /layer4/` | 3.766e-01 | 3.785e-02 | 0.999394 | 31.70% | 1.000 | 0.8000 |
 
 The first row passes; the second failing its gates is the loop's conclusion, not
 a broken loop -- a maxabs of 3.7e-01 is already large enough to flip top-1, and

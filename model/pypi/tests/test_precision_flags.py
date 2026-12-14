@@ -66,6 +66,34 @@ def test_every_scheme_name_parses_and_validates():
         assert scheme.describe()
 
 
+def test_every_q_value_has_a_replacement_scheme():
+    """`--quant-scheme` is meant to REPLACE -q, so the table has to be a strict
+    superset of what -q accepts: every -q value (and every --awq-format) must
+    map to a scheme name, or a caller could not migrate."""
+    from onnx2vkop.converter import scheme_name_for_flags
+    covered = {parse_quant_scheme(n).weight for n in quant_scheme_names()}
+    assert {"fp32", "fp16", "bf16", "int8", "fp8e4m3", "fp8e5m2", "int4",
+            "nf4", "nvfp4", "kq2", "kq3", "kq4", "awq"} <= covered
+    for quant in ("fp32", "fp16", "bf16", "int8", "fp8e4m3", "fp8e5m2",
+                  "int4", "nf4", "nvfp4", "kq2", "kq3", "kq4"):
+        assert scheme_name_for_flags(quant) is not None, quant
+    assert scheme_name_for_flags("int8", w8a8=True) == "w8a8"
+    for awq in ("int4", "nf4", "nvfp4", "int8", "fp8e4m3", "fp8e5m2"):
+        assert scheme_name_for_flags("awq", awq_format=awq) == f"awq-{awq}"
+
+
+def test_scheme_replacement_names_resolve_back_to_the_same_weight():
+    from onnx2vkop.converter import scheme_name_for_flags
+    for quant in ("int8", "fp8e4m3", "fp8e5m2", "int4", "nf4", "nvfp4",
+                  "kq2", "kq3", "kq4"):
+        name = scheme_name_for_flags(quant)
+        assert parse_quant_scheme(name).weight == quant
+    for awq in ("int4", "nf4", "nvfp4", "int8", "fp8e4m3", "fp8e5m2"):
+        name = scheme_name_for_flags("awq", awq_format=awq)
+        s = parse_quant_scheme(name)
+        assert (s.weight, s.awq_format) == ("awq", awq)
+
+
 def test_every_scheme_weight_is_a_known_q_choice():
     """A scheme's weight is fed straight into `-q`, so it has to be a value the
     -q argument takes -- a name in one table and not the other is exactly the
@@ -198,6 +226,50 @@ def test_scheme_accepts_an_explicit_device_act_and_group():
     assert (a.quant, a.group_size) == ("int4", 32)
     a = parse(["--quant-scheme", "w8a8"])
     assert (a.quant, a.w8a8) == ("int8", True)
+
+
+def test_group_scheme_validates_the_effective_group():
+    """`--group-size 50` beside a kq scheme is not a conflict with the table
+    entry -- it is an invalid EFFECTIVE scheme, and must fail here rather than
+    at the streamed encode."""
+    from onnx2vkop import cli
+    import sys as _sys
+
+    saved = _sys.argv
+    try:
+        _sys.argv = ["cli", "-i", "x.onnx", "--quant-scheme", "kq2a16",
+                     "--group-size", "50"]
+        args = cli.parse_args()
+    finally:
+        _sys.argv = saved
+    with pytest.raises(ValueError):
+        cli._apply_quant_scheme(args)
+
+
+@pytest.mark.parametrize("name,want_weight,want_awq", [
+    ("awq-int4", "awq", "int4"),
+    ("awq-nf4", "awq", "nf4"),
+    ("awq-nvfp4", "awq", "nvfp4"),
+    ("awq-int8", "awq", "int8"),
+    ("awq-fp8e4m3", "awq", "fp8e4m3"),
+    ("awq-fp8e5m2", "awq", "fp8e5m2"),
+])
+def test_awq_schemes_name_their_grid(name, want_weight, want_awq):
+    """AWQ is a transform plus a target grid; the scheme holds both, so
+    `-q awq --awq-format X` becomes one name."""
+    s = parse_quant_scheme(name)
+    assert (s.weight, s.awq_format) == (want_weight, want_awq)
+
+
+def test_deprecated_q_names_the_replacement_scheme(tmp_path):
+    """-q keeps working, but prints the one string that replaces it. The hint
+    has to be the scheme's exact name, driven through the real CLI on a tiny
+    model so this is the line a user sees."""
+    src, out = str(tmp_path / "m.onnx"), str(tmp_path / "m.vkopbin")
+    tiny_fp32_model(src)
+    rc, log = run(src, out, "-q", "int8")
+    assert rc == 0, log[-1500:]
+    assert "--quant-scheme w8a16" in log, log[-800:]
 
 
 # --------------------------------------------------------------------------
