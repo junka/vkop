@@ -57,6 +57,9 @@ constexpr int kSmemBytesByte = 40960;
 // NVFP4: per stage A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB; NVSTAGES defaults
 // to 2, so 36 KiB.
 constexpr int kSmemBytesNvfp4 = 36864;
+// int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
+// = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
+constexpr int kSmemBytesS8x8 = 24576;
 
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() {
@@ -221,12 +224,16 @@ struct Module {
     // (slot 0 fp16, 1 bf16), kept out of gemm_nv so dtype_idx stays the
     // enum's index. An older embedded PTX has no such entry and leaves them
     // null -- the caller then declines a transB node.
+    // s8x8_nv/s8x8_nvx are the int8 x int8 entry, also optional for the same
+    // reason (a build from before that kernel leaves them null).
     enum { kNFn = 9 };
     VkCudaFunctionNV gemm_nv[kNFn] = {};
     VkCudaFunctionNV tb_nv[2] = {};
+    VkCudaFunctionNV s8x8_nv = VK_NULL_HANDLE;
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
     VkCuFunctionNVX tb_nvx[2] = {};
+    VkCuFunctionNVX s8x8_nvx = VK_NULL_HANDLE;
     VkCuFunctionNVX red_nvx[2] = {};
 
     // TMA entries (fp16, bf16), loaded from the second module only when the
@@ -282,6 +289,9 @@ struct Module {
     // have a trans_b sibling; the caller's gate is what keeps the byte / nibble
     // families on trans_b == false.
     const void *gemm_handle(GemmDType dt, bool trans_b) const {
+        if (dt == GemmDType::kS8xS8)
+            return nvx ? reinterpret_cast<const void *>(s8x8_nvx)
+                       : reinterpret_cast<const void *>(s8x8_nv);
         if (trans_b) {
             const int i = dt == GemmDType::kBF16 ? 1 : 0;
             return nvx ? reinterpret_cast<const void *>(tb_nvx[i])
@@ -396,6 +406,8 @@ Module *module_for(VulkanDevice *dev) {
             m.tb_nvx[0] = VK_NULL_HANDLE;
         if (!make_fn("vkop_gemm_bf16_tb_swz", &m.tb_nvx[1], true))
             m.tb_nvx[1] = VK_NULL_HANDLE;
+        if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nvx, true))
+            m.s8x8_nvx = VK_NULL_HANDLE;
         m.ok = true;
         // Second module: the TMA kernel. Only on an explicit request, only
         // when this build's TMA PTX carries entries (sm_90+ target), and only
@@ -486,6 +498,8 @@ Module *module_for(VulkanDevice *dev) {
         m.tb_nv[0] = VK_NULL_HANDLE;
     if (!make_fn("vkop_gemm_bf16_tb_swz", &m.tb_nv[1], true))
         m.tb_nv[1] = VK_NULL_HANDLE;
+    if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nv, true))
+        m.s8x8_nv = VK_NULL_HANDLE;
     m.ok = true;
     // No TMA module on the NV (x86 discrete) path. A TMA descriptor is built
     // from a *CUDA* virtual address; on the UMA Tegra/NVX side a Vulkan BDA is
@@ -757,12 +771,19 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
                      g.dtype == GemmDType::kUint4 ||
                      g.dtype == GemmDType::kNf4;
     int32_t pGrp = g.group;
+    // int8 x int8 takes the per-column weight scale in the same slot the byte
+    // arm does, plus the per-tensor activation scale BY VALUE (one fp32, so no
+    // device buffer). 12 args.
+    float pAsc = g.a_scale;
     const void *params16[] = {&pa, &pb, &pws,  &pc,  &pM,
                               &pN, &pK, &pKTP, &pKS, &pL2};
     const void *params_byte[] = {&pa, &pb, &pws,  &pc,  &psc, &pM,
                                  &pN, &pK, &pKTP, &pKS, &pL2};
     const void *params_nib[] = {&pa, &pb, &pws, &pc,   &psc, &pgs,
                                 &pM, &pN, &pK,  &pKTP, &pKS, &pL2, &pGrp};
+    const void *params_s8x8[] = {&pa,  &pb,  &pws,  &pc,  &psc,  &pAsc,
+                                 &pM,  &pN,  &pK,   &pKTP, &pKS, &pL2};
+    const bool s8x8 = g.dtype == GemmDType::kS8xS8;
 
     // Main kernel: grid (N/128, M/128, ks).
     Launch li;
@@ -770,9 +791,13 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.gy = (uint32_t)(g.M / kTileM);
     li.gz = (uint32_t)g.ks;
     li.bx = kThreads;
-    li.smem = nib ? kSmemBytesNvfp4 : byte ? kSmemBytesByte : kSmemBytes;
-    li.param_count = nib ? 13 : byte ? 11 : 10;
-    li.params = nib ? params_nib : byte ? params_byte : params16;
+    li.smem = s8x8   ? kSmemBytesS8x8
+              : nib  ? kSmemBytesNvfp4
+              : byte ? kSmemBytesByte
+                     : kSmemBytes;
+    li.param_count = s8x8 ? 12 : nib ? 13 : byte ? 11 : 10;
+    li.params = s8x8 ? params_s8x8 : nib ? params_nib : byte ? params_byte
+                                         : params16;
     m->launch(cmd, fn, li);
 
     if (g.ks > 1) {

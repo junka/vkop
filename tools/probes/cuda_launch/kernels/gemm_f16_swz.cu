@@ -1166,3 +1166,217 @@ vkop_gemm_nf4_swz(const __half *__restrict__ A,
                   int KS, int l2swiz, int group) {
     gemm_nib_body<FmtNf4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
 }
+
+// ===========================================================================
+// int8 x int8 (W8A8) GEMM: mma.m16n8k32.s32.s8.s8.s32.
+//
+// The byte arm above dequantizes a quantized WEIGHT and keeps an fp16
+// activation, so its mma is m16n8k16 fp16. This is the other contract: the
+// graph's own int8 activation times an int8 weight, with the int8 mma, so both
+// operands cost one byte and the tensor cores run at their int8 rate (~2x
+// fp16). The scale is exactly linear, so a per-tensor a_scale and the existing
+// per-output-column weight scale both fold into the epilogue and split-K's
+// fp32 partials go through the same reduce.
+//
+// Geometry is the fp16 body's (128x128 CTA, 64x64 per warp, BK=32, 3 stages),
+// because m16n8k32 covers 32 K per instruction, so the existing tile
+// arithmetic carries over. What changes is the operand staging:
+//   * A [M][K] int8: a 16-byte source chunk IS (m, khalf), so cp.async writes
+//     it straight into a plane sA[khalf][m][16B] and ldmatrix.x4 reads it at
+//     16-byte strides -- conflict-free, nothing to swizzle.
+//   * B [N][K] int8: a 16-byte chunk is (n, khalf), again exactly the plane
+//     slot sB[khalf][n][16B], and the B fragment is a plain ldmatrix.x2 (the
+//     m16n8k32 B layout, like the fp16 [N][K] arm). This is why the fast path
+//     needs the checkpoint layout: the [K][N] form would need a shared->shared
+//     byte transpose, measured at 2x the cost.
+//
+// smem per stage = A plane (4 KiB) + B plane (4 KiB) = 8 KiB; 3 stages = 24 KiB,
+// so this runs 2 CTAs/SM on a 48 KiB-class device and up to 4 on b3.
+enum { kS8BM = 128, kS8BN = 128, kS8BK = 32 };
+#define S8_WARPS (WM * WN)
+#define S8_MT (WTM / 16)
+#define S8_NT (WTN / 8)
+#define S8_SA_BYTES (kS8BM * kS8BK)   // 4096
+#define S8_SB_BYTES (kS8BN * kS8BK)   // 4096
+#define S8_SMEM_BYTES (STAGES * (S8_SA_BYTES + S8_SB_BYTES))
+
+__device__ __forceinline__ void mma_s8(int (&d)[4], const unsigned (&a)[4],
+                                        const unsigned (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ void gemm_s8x8_body(
+    const signed char *__restrict__ A, const signed char *__restrict__ B,
+    float *__restrict__ Ws, __half *__restrict__ C,
+    const float *__restrict__ Sc, float ascale, int M, int N, int K, int KTP,
+    int KS, int l2swiz) {
+    extern __shared__ char smem8[];
+    signed char *sA = reinterpret_cast<signed char *>(smem8);
+    signed char *sB = sA + (size_t)STAGES * S8_SA_BYTES;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp % WM;
+    const int wn = warp / WM;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    int bm = blockIdx.y * kS8BM;
+    int bn = blockIdx.x * kS8BN;
+    // Same L2 workgroup swizzle as every other body (see gemm16_body).
+    if (l2swiz > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y;
+        if (gN_ > (uint)l2swiz) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = (uint)l2swiz * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * (uint)l2swiz;
+            const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            bm = tm_ * kS8BM;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * kS8BN;
+        }
+    }
+    const int kt0 = blockIdx.z * KTP;
+
+    int acc[S8_MT][S8_NT][4];
+#pragma unroll
+    for (int i = 0; i < S8_MT; i++)
+#pragma unroll
+        for (int j = 0; j < S8_NT; j++)
+#pragma unroll
+            for (int r = 0; r < 4; r++) acc[i][j][r] = 0;
+
+    // Both walks: 256 16-byte chunks per stage, one per (row, khalf); with
+    // WARPS*32 threads each thread issues A_CHUNKS/threads = 2 chunks, offset
+    // 64 rows apart, so a thread's khalf (and hence plane) is fixed.
+    constexpr int A_CHUNKS = kS8BM * kS8BK / 16;   // 256
+    constexpr int R_CHUNKS = kS8BK * kS8BN / 16;   // 256
+    static_assert(A_CHUNKS % (S8_WARPS * 32) == 0 &&
+                      A_CHUNKS / (S8_WARPS * 32) >= 1,
+                  "A chunks must split evenly over the warps");
+    constexpr int A_ITERS = A_CHUNKS / (S8_WARPS * 32);
+    constexpr int R_ITERS = R_CHUNKS / (S8_WARPS * 32);
+    const int a_m0 = tid / 2;
+    const int a_kh = tid & 1;
+    const int b_n0 = tid / 2;
+    const int b_kh = tid & 1;
+
+    auto issue = [&](int n, int buf) {
+        const int kt = kt0 + n;
+        signed char *dA = sA + (size_t)buf * S8_SA_BYTES;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++) {
+            const int m = a_m0 + i * 64;
+            const signed char *g = A + (size_t)(bm + m) * K +
+                                   (size_t)kt * kS8BK + a_kh * 16;
+            signed char *s = dA + (size_t)a_kh * (kS8BM * 16) + (size_t)m * 16;
+            cpa16(s, g);
+        }
+#pragma unroll
+        for (int i = 0; i < R_ITERS; i++) {
+            const int n_ = b_n0 + i * 64;
+            const signed char *g = B + (size_t)(bn + n_) * K +
+                                   (size_t)kt * kS8BK + b_kh * 16;
+            signed char *s = sB + (size_t)buf * S8_SB_BYTES +
+                             (size_t)b_kh * (kS8BN * 16) + (size_t)n_ * 16;
+            cpa16(s, g);
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; s++) {
+        if (s < KTP) issue(s, s);
+        cpa_commit();
+    }
+
+    // A x4: lanes 0-15 are rows 0-15 of the warp's 16-row group at khalf 0,
+    // lanes 16-31 the same rows at khalf 1 (the plane's outer index).
+    const int a_lane_row = lane & 15;
+    const int a_lane_kh = lane >> 4;
+    // B x2: lanes 0-7 are n 0-7 at khalf 0, lanes 8-15 the same n at khalf 1.
+    const int b_lane_n = lane & 7;
+    const int b_lane_kh = (lane >> 3) & 1;
+
+    auto compute = [&](int buf) {
+        const unsigned oA = (unsigned)(buf * S8_SA_BYTES);
+        const unsigned oB = (unsigned)(buf * S8_SB_BYTES);
+        unsigned a[S8_MT][4], b[S8_NT][2];
+#pragma unroll
+        for (int mt = 0; mt < S8_MT; mt++) {
+            const unsigned addr =
+                oA + (unsigned)a_lane_kh * (kS8BM * 16) +
+                (unsigned)(wm * WTM + mt * 16 + a_lane_row) * 16u;
+            ldsm_x4(a[mt], smem_u32(sA) + addr);
+        }
+#pragma unroll
+        for (int nt = 0; nt < S8_NT; nt++) {
+            const unsigned addr =
+                oB + (unsigned)b_lane_kh * (kS8BN * 16) +
+                (unsigned)(wn * WTN + nt * 8 + b_lane_n) * 16u;
+            ldsm_x2(b[nt], smem_u32(sB) + addr);
+        }
+#pragma unroll
+        for (int mt = 0; mt < S8_MT; mt++)
+#pragma unroll
+            for (int nt = 0; nt < S8_NT; nt++)
+                mma_s8(acc[mt][nt], a[mt], b[nt]);
+    };
+
+    int buf = 0;
+    for (int n = 0; n < KTP; n++) {
+        cpa_wait<STAGES - 2>();
+        __syncthreads();
+        compute(buf);
+        int nxt = n + STAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % STAGES);
+        cpa_commit();
+        buf = (buf + 1) % STAGES;
+    }
+
+    // Epilogue: int32 accumulate is exact (K * 127 * 127 < 2^31 for any K this
+    // route admits), so the only rounding is the final fp16 store. sc = the
+    // weight's per-column scale times the activation's per-tensor scale.
+    float *W = Ws ? Ws + (size_t)blockIdx.z * M * N : nullptr;
+#pragma unroll
+    for (int mt = 0; mt < S8_MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < S8_NT; nt++) {
+            const int row0 = bm + wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            const float s0 = Sc[col0] * ascale, s1 = Sc[col0 + 1] * ascale;
+            if (KS == 1) {
+                C[(size_t)row0 * N + col0] =
+                    __float2half((float)acc[mt][nt][0] * s0);
+                C[(size_t)row0 * N + col0 + 1] =
+                    __float2half((float)acc[mt][nt][1] * s1);
+                C[(size_t)(row0 + 8) * N + col0] =
+                    __float2half((float)acc[mt][nt][2] * s0);
+                C[(size_t)(row0 + 8) * N + col0 + 1] =
+                    __float2half((float)acc[mt][nt][3] * s1);
+            } else {
+                W[(size_t)row0 * N + col0] = (float)acc[mt][nt][0] * s0;
+                W[(size_t)row0 * N + col0 + 1] = (float)acc[mt][nt][1] * s1;
+                W[(size_t)(row0 + 8) * N + col0] = (float)acc[mt][nt][2] * s0;
+                W[(size_t)(row0 + 8) * N + col0 + 1] = (float)acc[mt][nt][3] * s1;
+            }
+        }
+}
+
+// int8 x int8 entry. A is int8 [M][K], B int8 [N][K], Sc the per-column weight
+// scale (the same slot the byte arm takes), ascale the per-tensor activation
+// scale (an fp32 scalar by value, so the launcher does not need a device
+// buffer for one number). 12 params.
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_s8x8_swz(const signed char *__restrict__ A,
+                   const signed char *__restrict__ B, float *__restrict__ Ws,
+                   __half *__restrict__ C, const float *__restrict__ Sc,
+                   float ascale, int M, int N, int K, int KTP, int KS,
+                   int l2swiz) {
+    gemm_s8x8_body(A, B, Ws, C, Sc, ascale, M, N, K, KTP, KS, l2swiz);
+}

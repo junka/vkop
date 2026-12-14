@@ -2628,10 +2628,17 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kInt4), 6);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kUint4), 7);
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kNf4), 8);
+    // kS8xS8 must be APPENDED after the arms the gemm_nv table is indexed by:
+    // it has its own entry (s8x8_nv) and gemm_handle() diverts it before the
+    // table index, so a value of 9 is legal but inserting it anywhere earlier
+    // would shift a table slot.
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kS8xS8), 9);
     // A default-constructed GemmF16 carries no scale pointers and no group.
     EXPECT_EQ(g.scale, 0u);
     EXPECT_EQ(g.gscale, 0u);
     EXPECT_EQ(g.group, 0);
+    // The activation scale is neutral until an int8 x int8 node sets it.
+    EXPECT_EQ(g.a_scale, 1.0f);
     // B is [K, N] unless the caller asks for the [N, K] arm explicitly.
     EXPECT_FALSE(g.trans_b);
 }

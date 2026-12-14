@@ -488,12 +488,19 @@ Weight make_weight(WFmt fmt, int K, int N, uint32_t seed,
         B->copyToGPU(pool);
         w.tensors = {B};
     } else if (fmt == WFmt::kInt8) {
-        auto B = std::make_shared<core::Tensor<int8_t>>(std::vector<int>{K, N});
+        // Honor --transb like the fp16 branch: the CUDA bridge's int8 x int8
+        // arm reads B as [N, K] (transB=1 is its operand contract), and an
+        // earlier version kept [K, N] here while the op carried transB=1 -- so
+        // the A/B measured a wrong answer. deq stays [K, N] indexed (the
+        // lambda's fval handles that).
+        auto B = std::make_shared<core::Tensor<int8_t>>(
+            transb ? std::vector<int>{N, K} : std::vector<int>{K, N});
         B->reserveOnCPU();
-        for (size_t i = 0; i < elems; ++i) {
-            const int8_t v = static_cast<int8_t>(lcg(st) & 0xFF);
-            B->data()[i] = v;
-            if (deq) (*deq)[i] = v * kInt8Scale;
+        for (size_t k = 0; k < static_cast<size_t>(K); ++k) {
+            for (size_t n = 0; n < static_cast<size_t>(N); ++n) {
+                const int8_t v = static_cast<int8_t>(lcg(st) & 0xFF);
+                store(B->data(), k, n, v, v * kInt8Scale);
+            }
         }
         auto S = std::make_shared<core::Tensor<float>>(std::vector<int>{N});
         S->reserveOnCPU();

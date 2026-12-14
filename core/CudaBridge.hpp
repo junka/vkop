@@ -73,7 +73,8 @@ namespace cuda {
 // The operand addresses are VkDeviceAddress values (BDA). vkop's tensors are
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
-enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kNf4 };
+enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kNf4,
+                       kS8xS8 };
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
@@ -90,6 +91,11 @@ struct GemmF16 {
     // K group of the scale table: 16 for NVFP4's e4m3 blocks, the weight's
     // group (e.g. 64) for int4/uint4/nf4. Unused by the 16-bit and byte dtypes.
     int group = 0;
+    // The per-tensor ACTIVATION scale of an int8 x int8 node (the converter's
+    // `a_scale` attribute). Read only by kS8xS8, where the epilogue multiplies
+    // acc * scale[n] * a_scale; every other dtype ignores it. One fp32 by
+    // value, so the launcher needs no device buffer for it.
+    float a_scale = 1.0f;
     // L2 band width in N tiles for the workgroup schedule, 0 = plain
     // row-major. Set it only when the WEIGHT (B, K*N*2 bytes) does not fit the
     // device's L2 -- that is the only regime where it measured ahead (b3 /

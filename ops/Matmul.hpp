@@ -804,6 +804,7 @@ class MatMulBuffer : public BufferFactory {
         // consumer of the attribute, so it never touches a float route.
         if (attributes.find("a_scale") != attributes.end()) {
             a_scale_ = std::stof(attributes.at("a_scale"));
+            has_a_scale_ = true;
         }
         if (attributes.find("epi_bias") != attributes.end()) {
             epi_bias_ = std::stol(attributes.at("epi_bias")) != 0;
@@ -5616,6 +5617,17 @@ class MatMulBuffer : public BufferFactory {
         // The trailing fallback is not a GEMM operand: [int8 A, W, scale, fp16
         // A] must satisfy the same arity checks as [A, W, scale].
         const size_t n_ops = inputs.size() - (has_fallback_slot ? 1 : 0);
+        // W8A8ActivationFold appends that fp16 A unconditionally, so a node
+        // whose int8 route IS offered (a_index == 0 on Ada) still arrives with
+        // 4 inputs. That arm needs its own count: everything else keeps the
+        // strictly-measured n_ops == 3, while int8 x int8 admits the trailing
+        // tensor (its kernel reads the int8 A at inputs[0], and skipping the
+        // operand count is what lets the arm see the node at all).
+        const bool s8x8_trailing_a =
+            inputs.size() == 4 && inputs[3] != nullptr &&
+            core::is_float_elem(inputs[3]->elem_kind()) &&
+            inputs[3]->getShape() == inputs[0]->getShape();
+        const bool s8x8_arity_ok = n_ops == 3 || s8x8_trailing_a;
         // The dtype the bridge will run, from the operand kinds:
         //   * 16-bit dense: A, B and the output are the SAME 16-bit type
         //     (fp16 or bf16), no scale. The two are byte-identical tiles.
@@ -5629,6 +5641,7 @@ class MatMulBuffer : public BufferFactory {
         const core::ElemKind ck = outputs[0]->elem_kind();
         cuda::GemmDType dt = cuda::GemmDType::kF16;
         bool dense16 = false, byte = false, nvfp4 = false, nib_grp = false;
+        bool s8x8 = false;
         if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
@@ -5638,6 +5651,15 @@ class MatMulBuffer : public BufferFactory {
                    ck == core::ElemKind::kBFloat16) {
             dt = cuda::GemmDType::kBF16;
             dense16 = true;
+        } else if (ak == core::ElemKind::kInt8 &&
+                   bk == core::ElemKind::kInt8 &&
+                   ck == core::ElemKind::kFloat16) {
+            // int8 x int8: the converter's w8a8 fold (a_scale set) repoints A
+            // at the graph's own QuantizeLinear, so both operands are int8 and
+            // the int8 mma applies. The scale is linear, so the per-tensor
+            // a_scale and the per-column weight scale both ride the epilogue.
+            dt = cuda::GemmDType::kS8xS8;
+            s8x8 = true;
         } else if (ak == core::ElemKind::kFloat16 &&
                    ck == core::ElemKind::kFloat16) {
             // Quantized weight only: fp16 A, fp16 out. A byte weight carries a
@@ -5689,9 +5711,36 @@ class MatMulBuffer : public BufferFactory {
             (group_size % 32) == 0 && (k % group_size) == 0 &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
-        if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok) ||
+        // int8 x int8 needs the same [A_int8, B_int8, scale(N)] shape as the
+        // byte arm plus the fold's a_scale attribute (an attribute that is
+        // absent means no fold ran, which would leave the activation
+        // un-dequantized -- decline). B must be the checkpoint's [N, K]:
+        // transB is not optional here, it is the operand contract. A 16-byte
+        // chunk of an [N][K] int8 weight is exactly one (n, k-half) slot of
+        // the shared B plane, so staging is a cp.async with no transpose; the
+        // [K][N] form would need a shared->shared byte transpose (measured 2x
+        // the cost), so it is refused rather than silently misread -- the
+        // kernel addresses B as B[n*K + k], and a [K][N] weight would return
+        // a wrong answer with no error. Its measured win is the small-grid
+        // band: the byte arm needs split-K below ~96 blocks and pays for it,
+        // while this kernel's int8 mma wins 2-2.9x there; at a full grid the
+        // two tie or the byte arm is slightly ahead.
+        //
+        // Opt-in on VKOP_CUDA_W8A8, the same flag the a_index == 3 population
+        // needs. This arm takes the prefill rounds of an int8 node on devices
+        // where cm2/dp4a are offered (Ada), and those rounds already have a
+        // measured winner -- the shipped tile or coopvec_w8a8. Enabling this by
+        // default would move them unmeasured, so the flag gates it until each
+        // configuration is compared on-device.
+        const long s8x8_blocks = (long)(n / 128) * (long)(rows / 128);
+        const bool s8x8_ok =
+            s8x8 && transB_ && !col_bias_ && s8x8_arity_ok && has_a_scale_ &&
+            s8x8_blocks < 96 && w8a8_enabled &&
+            scale_index < inputs.size() && inputs[scale_index] != nullptr &&
+            inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok) ||
             (weight_4bit && !nvfp4 && !nib_grp) ||
-            (transB_ && !tb_ok) || rank_b != 2 ||
+            (transB_ && !tb_ok && !s8x8_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
@@ -5721,7 +5770,13 @@ class MatMulBuffer : public BufferFactory {
         }();
         const long blocks1 = (long)(n / 128) * (long)(rows / 128);
         int ks = 1;
-        if (blocks1 < blocks_floor) {
+        // int8 x int8 almost never splits K: measured on b3, ks=2/4/8 lose to
+        // ks=1 at every shape but 128x2048 (0.030 vs 0.034), and its whole win
+        // is the small-grid band -- adding a reduce pass there is what the byte
+        // arm already does and is why it needs split-K. Keep the one shape that
+        // gained, and only when the K-depth leaves >= 2 K-tiles per split.
+        if (s8x8_ok && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
+        else if (!s8x8_ok && blocks1 < blocks_floor) {
             // Fill the grid without cutting a split below one K tile stage
             // (K/32 % ks == 0) or past the kernel's 8-split ceiling.
             for (int cand = 8; cand >= 2; cand--) {
@@ -5740,9 +5795,14 @@ class MatMulBuffer : public BufferFactory {
         g.K = k;
         g.ks = ks;
         g.dtype = dt;
-        // B is the checkpoint's [N, K]: only reachable for the dense 16-bit
-        // pair, where the kernel has an [N][K] staging walk.
+        // B is the checkpoint's [N, K]. The dense 16-bit pair reads it through
+        // the kernel's [N][K] staging walk (trans_b); int8 x int8 needs the
+        // same layout and always takes it, so its handle is picked by the dtype
+        // and trans_b stays false (gemm_handle diverts kS8xS8 first).
         g.trans_b = tb_ok;
+        // int8 x int8's per-tensor activation scale (the fold's a_scale). It
+        // rides the launch by value; the other dtypes leave it at 1.0.
+        if (s8x8) g.a_scale = a_scale_;
         // The scale table's K group: 16 for NVFP4's e4m3 blocks, the weight's
         // group for int4/uint4/nf4 (the kernel walks [K/group][N]).
         if (nvfp4) g.group = 16;
@@ -5805,8 +5865,9 @@ class MatMulBuffer : public BufferFactory {
         g.c = c->getDeviceAddress();
         if (!g.a || !g.b || !g.c) return false;
 
-        if (byte) {
-            // The per-output-column dequant scale (fp32[N]). objs_ holds
+        if (byte || s8x8) {
+            // The per-output-column dequant scale (fp32[N]), which int8 x int8
+            // also takes (it multiplies the rest in the epilogue). objs_ holds
             // [output, A, B] at this point and the scale is not yet bound, so
             // bind it exactly as try_metal4 does (append to objs_, take the
             // buffer just added) -- same convention, same slot order.
@@ -5904,6 +5965,7 @@ class MatMulBuffer : public BufferFactory {
             : dt == cuda::GemmDType::kInt4  ? "cuda_int4"
             : dt == cuda::GemmDType::kUint4 ? "cuda_uint4"
             : dt == cuda::GemmDType::kNf4   ? "cuda_nf4"
+            : dt == cuda::GemmDType::kS8xS8 ? "cuda_s8x8"
                                             : "cuda_f16";
         // The [N][K] arm is named, not folded into cuda_f16: it is the same
         // arithmetic down a different staging walk, so a benchmark or a diag
@@ -7106,6 +7168,10 @@ class MatMulBuffer : public BufferFactory {
     // Per-tensor activation scale of the int8 A tensor consumed by the DP4A
     // route (converter-set "a_scale"; 1.0 for every other route).
     float a_scale_ = 1.0f;
+    // Whether the attribute was present at all. The value alone cannot tell: a
+    // graph whose activation absmax happens to be exactly 1.0 sets a_scale=1,
+    // and that node is still an int8 A the fold produced.
+    bool has_a_scale_ = false;
     // Plan B: fuse the trailing Softmax into this MatMul (online softmax in the
     // kernel). Set by the converter via the "attn_softmax" attribute.
     bool attn_softmax_ = false;

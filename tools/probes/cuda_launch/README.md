@@ -601,10 +601,28 @@ Speed vs the shipped byte arm, pure kernel, min of 10-30 launches, band 16:
 The band is the **grid fill**, not N: at `(N/128)*(M/128) < 96` the shipped arm
 is latency-bound and the engine compensates with a split-K reduce, which the
 int8 mma does not need -- so the engine-applied comparison is 2.2-2.9x
-(256x2048 0.093 vs 0.041, 128x4096x4096 0.125 vs 0.068). At a full grid the two
-tie (the int8 arm trades 2x mma rate for 2x B traffic per output tile). So
-`try_cuda` routes to it only in that band and the shipped byte arm keeps the
-rest.
+(256x2048 0.093 vs 0.041, 128x4096x4096 0.125 vs 0.068). At a full grid the
+picture is mixed rather than a tie: the int8 arm trades 2x mma rate for 2x the
+B bytes per output tile, so it wins where A is reused (2048x4096x4096 0.92 vs
+1.03, 1024x4096x8192 0.96 vs 1.08, 256x4096 0.075 vs 0.090) and loses where
+the tile is N-narrow and A-light (512x6144 0.206 vs 0.176, 1024x4096x1024 0.17
+vs 0.136). `try_cuda` therefore takes the small-grid band and leaves the full
+grid to the shipped arms.
+
+**In-engine (b3, `bench_route --weight int8 --w8a8 --transb`, m=128, min of
+samples, err vs fp32 reference):**
+
+| shape | s8x8 on | s8x8 off (selector) | speedup | err on/off |
+|---|---|---|---|---|
+| 2048x1024 | 45.0 us `cuda_s8x8` | 132.8 us `coopvec_w8a8` | **3.0x** | 2.9e-03 / 2.9e-03 |
+| 2048x2048 | 53.2 us `cuda_s8x8` | 206.3 us `coopvec_w8a8` | **3.9x** | 3.0e-03 / 2.6e-03 |
+| 2048x4096 | 91.3 us `cuda_s8x8` | 360.3 us `coopvec_w8a8` | **3.9x** | 3.3e-03 / 3.3e-03 |
+
+Against the fp32 tile the same runs are 254.9 / 372.1 / 558.9 us. With the
+`--transb` flag dropped the route is `coopmat_i8_cm2` and `cuda_s8x8` never
+appears -- the `[N, K]` gate is what keeps a `[K, N]` weight off the kernel.
+(`s8x8_probe` is the correctness pass, `s8x8_bench` the kernel A/B above; both
+`#include "kernels/gemm_f16_swz.cu"` and build with plain `nvcc -arch=sm_89`.)
 
 **Split-K loses for this kernel.** ks=2 gained only at 128x2048 (0.030 vs
 0.034); at every other measured shape ks=2/4/8 is slower (256x6144 0.111 ->
