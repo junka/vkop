@@ -62,15 +62,18 @@ int main(int argc, char **argv) {
     // optional L2-raster group sizes (argv[8], argv[9]); 0 = plain row-major.
     int aGM = argc > 8 ? atoi(argv[8]) : 0;
     int aGN = argc > 9 ? atoi(argv[9]) : 0;
-    // output-tile edge (argv[10]): 128 (default) or 256.
+    // output-tile edge (argv[10]): 128 (default) or 256. argv[11] optionally
+    // overrides the M-tile height when it differs from the N-tile width (e.g.
+    // a 128x256 kernel: tile=256, mtile=128).
     int tile = argc > 10 ? atoi(argv[10]) : 128;
-    if (aGM && aGN && ((M / tile) % aGM || (N / tile) % aGN)) {
+    int mtile = argc > 11 ? atoi(argv[11]) : tile;
+    if (aGM && aGN && ((M / mtile) % aGM || (N / tile) % aGN)) {
         printf("grid %dx%d not divisible by group %dx%d\n",
-               M / tile, N / tile, aGM, aGN);
+               N / tile, M / mtile, aGM, aGN);
         return 1;
     }
     void *params[] = {&dA, &dB, &dC, &aM, &aN2, &aK, &aGM, &aGN};
-    dim3 grid(N / tile, M / tile, 1);
+    dim3 grid(N / tile, M / mtile, 1);
 
     // one launch (warmup), sync
     CUresult lr = cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, smem, 0, params, 0);

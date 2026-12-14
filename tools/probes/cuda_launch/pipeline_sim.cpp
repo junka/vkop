@@ -104,8 +104,51 @@ void run_three_stage(int nchunks) {
     printf("  OK\n");
 }
 
+// Target: keep MULTIPLE MMAs in flight. The 2-stage kernel waits MMA(c-1) every
+// iteration, so only one MMA is ever outstanding and the engine drains -- that
+// is the measured 2.1 TF/s/CTA vs the 12.4 instruction ceiling. With S slots and
+// PER-SLOT mbarriers, chunk c's MMA is only waited when its slot is about to be
+// refilled (at chunk c+S), so up to S-1 MMAs are queued. The key correctness
+// point that wedged the board before: a single barrier cannot express "S-1
+// outstanding" (two commits advance parity by 2, same bit). Per-slot barriers
+// give one arrival each, waited in issue order -> parity is unambiguous.
+//
+// Model: slot_mma_busy[s] is set when MMA(c) is issued into slot s and cleared
+// when that specific MMA is waited. MMA completion is in-order (hardware issues
+// UMMA in order into the same accumulator), so waiting MMA(j) implies MMA(i<j)
+// done; we model that explicitly and assert we never refill a slot whose MMA is
+// still busy.
+void run_per_slot_multi(int nchunks) {
+    printf("per-slot multi-inflight (S=3), nchunks=%d\n", nchunks);
+    Sim sim(3);
+    int pro = nchunks < 2 ? nchunks : 2;      // prefetch 0,1
+    for (int c = 0; c < pro; ++c) sim.stage(c);
+    int inflight = pro;
+    int issued = 0, retired = 0;              // MMA issue/completion counters (in order)
+    for (int c = 0; c < nchunks; ++c) {
+        // Land chunk c's data (keep up to inflight-1 younger groups flying).
+        sim.wait_group(inflight > 0 ? inflight - 1 : 0);
+        if (inflight > 0) inflight--;
+        sim.mma(c); issued++;                 // issue MMA(c) into slot c%3
+        // Refill slot (c+2)%3 with chunk c+2: requires slot free, i.e. MMA of the
+        // chunk that last used that slot (c-1) is done. Wait it before staging.
+        if (c + 2 < nchunks) {
+            int prev = (c - 1 + 3) % 3;       // chunk c-1 used slot (c-1)%3 == (c+2)%3
+            if (c >= 1) {                     // wait MMA(c-1): retires in order
+                while (retired < c) { sim.mma_done(retired); retired++; }
+            }
+            sim.stage(c + 2);
+            inflight++;
+        }
+    }
+    // Drain: everything still in flight completes in order.
+    while (retired < issued) { sim.mma_done(retired); retired++; }
+    printf("  OK (max outstanding MMAs ~%d)\n", 3 - 1);
+}
+
 int main() {
     for (int n : {1, 2, 3, 4, 5, 8, 64}) run_two_stage(n);
     for (int n : {1, 2, 3, 4, 5, 8, 64}) run_three_stage(n);
+    for (int n : {1, 2, 3, 4, 5, 8, 64}) run_per_slot_multi(n);
     return 0;
 }
