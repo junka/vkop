@@ -866,17 +866,29 @@ without the risk.
 wedges the board; do not run it.** It used per-slot barriers with *conditional*
 waits and a drain loop; that divergence from the proven protocol is the fault.
 
-**`gemm_tcgen05_256_s3b.cu` is the low-risk rewrite, compiled and schedule-checked
-but not yet run on hardware (board wedged by the s3 test above).** It keeps the
-*exact* single-mbarrier discipline proven in `gemm_tcgen05_256.cu` — one
-`tcgen05.commit` per iteration and one `wait_bar` of MMA(c-1) at the top of the
-next, so the barrier has ≤1 outstanding arrival and flips once per chunk — and
-only adds a third buffer + prefetch distance 2 (stage chunk c+2 into the slot
-MMA(c-1) just freed, three cp.async groups in flight, `wait_group 2` retires
-chunk c). `pipeline_sim.cpp` validates the data-ready (D) and slot-free (S)
-invariants for nchunks ∈ {1,2,3,4,5,8,64}; SASS has 72 `LDGSTS.E.128`, 3
-`LDGDEPBAR`, `DEPBAR.LE` 2/1/0, 15 `UTCHMMA`. Whether distance-2 prefetch lifts
-the now latency-bound 21.6 TF/s is the open measurement.
+**`gemm_tcgen05_256_s3b.cu` is the low-risk rewrite: correct on hardware, but
+the deeper prefetch does NOT help — it is 3–4% slower.** It keeps the *exact*
+single-mbarrier discipline proven in `gemm_tcgen05_256.cu` — one `tcgen05.commit`
+per iteration and one `wait_bar` of MMA(c-1) at the top of the next, so the
+barrier has ≤1 outstanding arrival and flips once per chunk — and only adds a
+third buffer + prefetch distance 2 (stage chunk c+2 into the slot MMA(c-1) just
+freed, three cp.async groups in flight, `wait_group 2` retires chunk c).
+`pipeline_sim.cpp` validates the data-ready (D) and slot-free (S) invariants for
+nchunks ∈ {1,2,3,4,5,8,64}; SASS has 72 `LDGSTS.E.128`, 3 `LDGDEPBAR`,
+`DEPBAR.LE` 2/1/0, 15 `UTCHMMA`. **Measured (bad=0, K∈{192,256,512,1024,4096}):**
+
+| shape | 2-stage | s3b (distance 2) |
+|---|---|---|
+| 1024³ | 6.4 TF/s | 6.2 |
+| 2048³ | 14.3 | 13.7 |
+| 4096³ | 21.0 | 20.3 |
+
+So the kernel is **not** load-depth-latency bound; a third stage only costs
+shared memory (192 vs 128 KiB). This closes the "deeper ring will lift the
+21.6 TF/s" hypothesis as a negative. (The real ceiling remains the DRAM/L2 story
+above; cuBLAS stays at 132 TF/s.) Note the bench `tile` arg: run the 256-tile
+kernels with a trailing `0 0 256`, or the grid is 4×4 instead of 2×2 and every
+result is garbage — that alone produced a false "bad=123 regression" once.
 
 **Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
@@ -890,7 +902,14 @@ at column offset +256 per tile (`tC(_,mi,0)` collapses to rank-1 and
 pointer flag → bad UMMA descriptor → engine fault → channel wedge**; rebuild from
 the raw stage pointer each iteration (`mkA(stage)`). A bounded mbarrier wait
 cannot save you from faults or `__syncthreads` deadlocks — a bad descriptor or a
-ring-sync mistake still wedges the whole board.
+ring-sync mistake still wedges the whole board. (4) A **wedged board is not a
+degraded GPU**: after a bad kernel leaves a `[tcgen05_gemm_be]` thread in D state,
+every later CUDA context (even a known-good kernel, even a no-arg run) blocks in
+D at init — `timeout` cannot reap D-state processes. `ps -eo pid,stat,cmd | awk
+'$2~/D/'` shows it; only a reboot clears it. The single-stage kernel is bit-exact
+(bad=0, maxerr=0.0000) on a fresh boot, so a "regression" in a known-good kernel
+is almost always the harness (check the bench `tile` arg before suspecting the
+GPU).
 Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
 memory files.
 

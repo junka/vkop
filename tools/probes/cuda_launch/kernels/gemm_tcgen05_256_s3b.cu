@@ -7,6 +7,11 @@
 // per-slot barriers, conditional waits and a drain loop wedged the board; this
 // version deliberately deviates minimally from code already proven on hardware.
 //
+// MEASURED (bad=0, K in {192,256,512,1024,4096}): correct but 3-4% SLOWER than
+// the 2-stage (4096^3 20.3 vs 21.0 TF/s, 2048^3 13.7 vs 14.3, 1024^3 6.2 vs
+// 6.4). The kernel is NOT load-depth-latency bound; a third stage only costs
+// shared memory (192 vs 128 KiB). Deeper prefetch rings are a dead end here.
+//
 // 256x256 CTA tile (M=128 atom tiled 2x in M), BK=64; every descriptor is the
 // SAME type as the verified kernel (no runtime-sliced swizzled layout, which
 // produced a bad smem descriptor and faulted the engine).
