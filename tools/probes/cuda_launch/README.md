@@ -577,6 +577,20 @@ via `GemmF16::act_bf16` -> `Module::qbf_idx`; **split-K selects the bf16 reduce*
 (`vkop_gemm_bf16_red`) too, because an fp16 reduce would store fp16 bytes into
 a bf16 buffer -- a silent wrong answer, not a crash.
 
+**The engine gate had to open as well (nf4 / uint4).** A bridge arm is only
+reachable if the node survives `core/Bf16Gate.cpp::bf16_int8_weight_slot`, which
+runs at `Operator::onExecute` (and at `Runtime::LoadModel`) BEFORE any dispatch.
+Its quantized-weight slot listed only `kInt8`/`kInt4`, so a bf16-activation nf4
+or uint4 node threw `mixes bfloat16 activations with a nf4 input 1` no matter
+what the CUDA and native kernels supported -- on both paths, since one gate
+covers both. All three plain 4-bit formats share the `[A, W_4bit, scale fp32]`
+contract, so admitting them is one predicate (`kUint4`/`kNF4` added beside
+`kInt8`/`kInt4`); no payload logic changes. The native `matmul.comp` decode was
+already format- and bf16-aware (`unpack_w4` / `w4_lut` / `tile_load_b_w4` /
+`W4_WIDE_GROUPS`), so nothing under `shaders/` moved. `MatMulNf4WeightMatchesFp32`
+and `MatMulUint4WeightMatchesFp32` are the regression tests: without the gate
+change they fail on exactly that message.
+
 **Why H3 reaches it now.** An earlier analysis claimed H3's int4 weights are
 `[N][K]` and the nibble arms (which stage `[K][N]` by compile-time walk) could
 not read them. That is wrong: the int4 converter's
@@ -1808,6 +1822,47 @@ Shape sweep at S=6 (best stage depth for this kernel):
 
 Swizzle still matters (G=0 halves throughput at 4096³); S=6 (192 KiB smem, launch
 `smem = 6·32768+1024 = 197632`) beats S=4 by ~4 %. All builds bit-exact `bad=0`.
+
+#### Step 15: Persistent double-accumulator epilogue overlap (v22) — a DEAD END (2026-12-14)
+
+The last 12 % is the epilogue running after the mainloop with nothing to overlap.
+`v22_overlap.cu` attempts the cure: persistent, 2 TMEM accumulator stages
+(cols 0–255 / 256–511), a dedicated epilogue warpgroup (warps 4–7) so tile t's
+epilogue drains while tile t+1's MMA issues. It is **correct** (`bad=0`) but
+**slower, 34–57 TF/s vs v20's 100** — no configuration rescues it:
+
+| v22 config (4096³) | TF/s |
+|---|---|
+| contiguous chunks, G=2 | 34 |
+| round-robin over swizzled order, G=2/4/8/16 | 57 / 57 / 57 / 55 |
+| nclusters = ntiles (1 tile/cluster == v21's work), NOEPI | **56.8** |
+| (v21 reference, 128 threads, NOEPI) | **111.3** |
+
+The nclusters=ntiles row is decisive: with *identical* per-cluster work and the
+epilogue switched off, v22's mainloop is still half of v21's. So the loss is
+**not** persistence, tile assignment, or swizzle — it is the **256-thread / 8-warp
+structure** itself: four epilogue warps busy-poll `acc_ready` through the whole
+mainloop and the MMA/producer share an SM with them. (Round-robin over the
+*swizzled* linear order was still needed to recover L2 locality from 34→57; unlike
+v13's mistake of round-robining the raw index.)
+
+Two mechanical bugs in the first v22 attempt **wedged the board** (needed
+`smtool machinerestart`, ×3 this session) and are fixed in the committed file:
+1. **smem overflow** — v22's epilogue runs *concurrently* with the producer, so it
+   cannot alias the stage ring; it must live *after* it. The ring at S=4 is already
+   128 KiB, so the 64 KiB epilogue buffer started out of bounds → OOB smem writes.
+   Launch smem must be `NSTAGES*32768 + 65536 + 2048` (S=4 = 198656), not 132096.
+2. **thread count** — the epilogue is warps 4–7 (TMEM datapath needs a
+   warpgroup-aligned 128) and `bar.sync 1,128` needs all four; a 192-thread launch
+   leaves warps 6–7 nonexistent → that named barrier never completes → permanent
+   hang. Hard-required 256 threads.
+3. the "bounded" wait was 8000×1 ms = **2.2 h** (indistinguishable from a wedge);
+   now 400×1 ms = 0.4 s, so a logic bug fails out fast.
+
+**Conclusion: v20 (producer warp) is the deliverable** — 4096³ ~76 %, 8192³ 80 %,
+true mainloop ceiling 88 %. Epilogue overlap would need the epilogue to *not* cost
+an SM's issue bandwidth (e.g. fewer epilogue warps, or draining through the MMA
+warp's idle slots), which is a larger redesign than this probe justifies.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
