@@ -824,21 +824,62 @@ traffic through DRAM. The decisive check: **cuBLAS does the same shape in 1.03 m
 
 cuBLAS's 133 therefore comes from all of: **256×256 2-CTA cluster** (intensity
 64→128 FLOP/byte), **TMA** (frees registers / issue slots), and **L2-aware CTA
-rasterization** (adjacent CTAs share the same B tile in L2). Reaching it needs
-all three plus a geometry that fits 14 SMs — a single-tile or single-pipeline
-change alone has now been measured to stay at 12–14 TF/s.
+rasterization** (adjacent CTAs share the same B tile in L2).
 
-**Three bugs, two board reboots, all worth recording.** (1) `cute::gemm`'s SM100
+#### Step 2: the 256×256 tile, and what the cluster probe found (2026-12-14)
+
+The direct consequence of "intensity is the lever": raise the tile to 256×256.
+That doubles FLOP/byte to 128, which does **not** need a 2-CTA cluster to get —
+one CTA can run an M=128,N=256 `cta_group::1` atom tiled twice in M over 512
+TMEM columns. `kernels/gemm_tcgen05_256.cu`:
+
+| shape | 128 tile, 2-stage | **256 tile, 2-stage** | cuBLAS | gain |
+|---|---|---|---|---|
+| 1024³ | 7.5 TF/s | 6.5 | 59.2 | (small-N overhead) |
+| 2048³ | 11.6 | **14.4** | 126.9 | +24% |
+| 4096³ | 14.5 | **21.6** | 133.9 | **+49%** |
+
+Correct (bad=0) at 512³, 1024³. So **raising arithmetic intensity alone bought
+1.49× at 4096³** — the first real step toward cuBLAS, and it needed no cluster.
+
+Two further measurements, both clean negatives/positives:
+- **L2 rasterization: zero effect, both tile sizes.** Swept 4×4 / 8×8 / 4×8 /
+  8×4 / 16×16 group orders at 4096³; every one landed within 1% of the default
+  (128-tile: 14.4; 256-tile: 21.0). Reason: at 132 KiB smem each SM holds only
+  **one** CTA, so 14 CTAs run ~14 tiles with no co-resident reuse to reorder;
+  L2 reuse is already saturated by the default order.
+- After the 256-tile, the kernel is **no longer DRAM-bound**: 4096³ at 21.6 TF/s
+  moves ~1.07 GB in 6.4 ms = 168 GB/s (67% of the 250 ceiling) and 1.5 TF/s per
+  CTA (12% of the 12.4 instruction ceiling). It is now **latency/stall-bound**,
+  which is precisely where a deeper prefetch ring should help.
+
+**What the cluster path needs, probed before committing to it** (`cluster_probe.cu`,
+`dsmem_probe.cu`): Thor *does* launch `cta_group::2` clusters — `cuLaunchKernelEx`
+with `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` works, `%cluster_ctarank` pairs
+correctly, and CTA0 can signal an mbarrier in CTA1's shared memory through
+`mapa.shared::cluster` (the exact mechanism 2-SM UMMA relies on, verified with a
+deterministic low-bit readback). So the 2-CTA cluster + TMA route is *open*, but
+the 256×256 single-CTA tile already captures the intensity half of its benefit
+without the risk.
+
+**A 3-stage ring prefetch (`gemm_tcgen05_256_s3.cu`) is written but BROKEN — it
+deadlocks and wedges the board; do not run it.** Fixing the ring's slot-reuse
+barrier + `wait_group` accounting is the next step to attack the now latency-bound
+kernel.
+
+**Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
-and arrives a barrier init'd for 1 four times — parity never flips and
-`mbarrier.try_wait` spins forever. Issue + `tcgen05.commit` in **one warp**, and
-**bound the try_wait**. (2) The epilogue wrote C at the *tile* width row stride
-instead of the matrix width `N`: right only at N=128, corrupts N>128. (3) **A
-runtime `Tensor t = cond ? tA1 : tA0` that selects a CUTE smem tensor drops the
-swizzle pointer flag → a bad UMMA descriptor → engine fault → channel wedge**;
-rebuild the tensor from the raw stage pointer each iteration instead
-(`mkA(stage)`). A bounded mbarrier wait cannot save you from faults or
-`__syncthreads` deadlocks — a bad descriptor still wedges the whole board.
+and arrives a barrier init'd for 1 four times — parity never flips;
+one warp + bounded `try_wait`. (2) The epilogue wrote C at the *tile* width row
+stride instead of `N`: right only at N=128, corrupts N>128. In the 256-tile
+epilogue the M-tile mode must be walked with a hand-built `(128,256)` tmem tensor
+at column offset +256 per tile (`tC(_,mi,0)` collapses to rank-1 and
+`partition_S` rejects it; `tensor<0>` covers only mi=0). (3) A runtime
+`Tensor t = cond ? tA1 : tA0` selecting a CUTE smem tensor **drops the swizzle
+pointer flag → bad UMMA descriptor → engine fault → channel wedge**; rebuild from
+the raw stage pointer each iteration (`mkA(stage)`). A bounded mbarrier wait
+cannot save you from faults or `__syncthreads` deadlocks — a bad descriptor or a
+ring-sync mistake still wedges the whole board.
 Full notes: `tcgen05-kernel-protocol-gotchas` / `tcgen05-1sm-floor-measured-thor`
 memory files.
 

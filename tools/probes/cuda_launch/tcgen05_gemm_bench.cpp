@@ -54,11 +54,23 @@ int main(int argc, char **argv) {
 
     CUmodule mod; DRV(cuModuleLoad(&mod, cub));
     CUfunction fn; DRV(cuModuleGetFunction(&fn, mod, entry));
-    // 32 KiB dynamic smem (A 128*64 + B 128*64 halves = 32 KiB)
-    DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 98304));
+    // opt into exactly the dynamic smem this launch needs (setting it to the
+    // device max 232448 fails on Thor with INVALID_VALUE; the launch requests a
+    // specific size anyway).
+    DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
     int aM = M, aN2 = N, aK = K;
-    void *params[] = {&dA, &dB, &dC, &aM, &aN2, &aK};
-    dim3 grid(N / 128, M / 128, 1);
+    // optional L2-raster group sizes (argv[8], argv[9]); 0 = plain row-major.
+    int aGM = argc > 8 ? atoi(argv[8]) : 0;
+    int aGN = argc > 9 ? atoi(argv[9]) : 0;
+    // output-tile edge (argv[10]): 128 (default) or 256.
+    int tile = argc > 10 ? atoi(argv[10]) : 128;
+    if (aGM && aGN && ((M / tile) % aGM || (N / tile) % aGN)) {
+        printf("grid %dx%d not divisible by group %dx%d\n",
+               M / tile, N / tile, aGM, aGN);
+        return 1;
+    }
+    void *params[] = {&dA, &dB, &dC, &aM, &aN2, &aK, &aGM, &aGN};
+    dim3 grid(N / tile, M / tile, 1);
 
     // one launch (warmup), sync
     CUresult lr = cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, smem, 0, params, 0);
