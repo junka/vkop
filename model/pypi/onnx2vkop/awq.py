@@ -15,7 +15,7 @@ from activation and weight magnitudes:
 
 This module only computes s and rewrites the graph's weights / norm scales
 around it. The int4 or nf4 encode itself is the ordinary symmetric per-group
-grid (`Quantizer._quantize_w3`), so everything the runtime does afterward — the
+grid (`quant_format.quantize_w3`), so everything the runtime does afterward — the
 [K/group, N] scale table, the packed nibbles, the W4A16 kernel — is unchanged.
 
 Two sources of s:
@@ -46,6 +46,13 @@ from collections import defaultdict
 
 import numpy as np
 from onnx import TensorProto, numpy_helper
+
+try:
+    from . import quant_format
+    from .bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
+except ImportError:  # flat-module layout
+    import quant_format
+    from bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
 
 # Views that do not move data, only reshape it (or re-tag its dtype). Walking
 # through one means the tensor the fold lands on carries the same channel
@@ -130,8 +137,6 @@ def solve_scales(w, act_amax=None, alpha: float = 0.5,
     if float(np.ptp(a)) <= _EPS * float(np.max(a)):
         return _normalize(np.power(w_a, -float(alpha)))
 
-    from .optimizer import Quantizer  # local: optimizer must not import awq
-
     def score(alpha_value):
         s = _normalize(a ** alpha_value * w_a ** (-(1.0 - alpha_value)))
         # s is per input channel, i.e. per ROW of the [K, N] weight.
@@ -158,13 +163,11 @@ def solve_scales(w, act_amax=None, alpha: float = 0.5,
 def _group_error(scaled, s, group_size, fmt):
     """Output-side reconstruction error of quantize(scaled) dequantized back
     through diag(1/s): the function the alpha search minimizes."""
-    from .optimizer import Quantizer
-
     k, n = scaled.shape
     g = group_size if k % group_size == 0 else k
-    codes, scale = Quantizer._quantize_w3(
+    codes, scale = quant_format.quantize_w3(
         scaled.reshape(k // g, g, n), fmt)
-    deq = Quantizer._dequantize_w3(codes, scale, fmt).reshape(k, n)
+    deq = quant_format.dequantize_w3(codes, scale, fmt).reshape(k, n)
     err = (deq - scaled) / s[:, None]
     return float(np.mean(err * err))
 
@@ -329,7 +332,6 @@ def _bf16_init_to_f32(init) -> np.ndarray:
     """A BFLOAT16 initializer's values as float32 -- exact (bf16 is fp32's
     high half), from raw_data or int32_data, whatever numpy_helper's bf16
     support on the installed onnx."""
-    from .bf16_weights import bf16_bits_to_fp32
     if init.raw_data:
         bits = np.frombuffer(init.raw_data, dtype="<u2")
     else:
@@ -339,7 +341,6 @@ def _bf16_init_to_f32(init) -> np.ndarray:
 
 def _f32_to_bf16_init(values, name):
     from onnx import helper
-    from .bf16_weights import fp32_to_bf16_bits
     bits = fp32_to_bf16_bits(np.asarray(values, dtype=np.float32))
     return helper.make_tensor(name, TensorProto.BFLOAT16, list(bits.shape),
                               np.ascontiguousarray(bits).astype("<u2")
@@ -480,7 +481,7 @@ def _eligible(dag_model, name, consumers, fmt, group_size):
     """
     from .optimizer import Quantizer
 
-    gate_fmt = "int4" if fmt in ("int4", "nf4", "nvfp4") else fmt
+    gate_fmt = "int4" if fmt in quant_format.FOUR_BIT else fmt
     gate_group = group_size if gate_fmt == "int4" else 0
     return Quantizer._match_weight_only(
         name, dag_model.initializers[name], consumers, gate_fmt, gate_group)

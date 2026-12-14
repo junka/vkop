@@ -23,6 +23,7 @@ try:
     )
     from . import shader_map
     from . import weight_stream
+    from . import quant_format
 except ImportError:
     from converter import (
         ModelConverter, resolve_precision, parse_quant_scheme,
@@ -30,6 +31,7 @@ except ImportError:
     )
     import shader_map
     import weight_stream
+    import quant_format
 
 # filter_shaders may or may not be on sys.path yet (the block above appends
 # tools/ when it exists); import lazily so a conversion still works, with a
@@ -715,8 +717,10 @@ def _apply_quant_scheme(args):
         conflicts.append(f"--awq-format {args.awq_format} vs scheme grid "
                          f"{scheme.awq_format}")
     if (scheme.weight == "nvfp4" and args.group_size != 64
-            and args.group_size != 16):
-        conflicts.append(f"--group-size {args.group_size} vs nvfp4's fixed 16")
+            and args.group_size != quant_format.NVFP4_BLOCK):
+        conflicts.append(
+            f"--group-size {args.group_size} vs nvfp4's fixed "
+            f"{quant_format.NVFP4_BLOCK}")
     if conflicts:
         raise ValueError(
             f"--quant-scheme {scheme.name} contradicts " + "; ".join(conflicts)
@@ -729,7 +733,7 @@ def _apply_quant_scheme(args):
         args.act = scheme.act
     args.w8a8 = scheme.act_bits is not None
     if scheme.weight == "nvfp4":
-        args.group_size = 16
+        args.group_size = quant_format.NVFP4_BLOCK
     elif scheme.weight_granularity == "group":
         # A group size is a real tuning knob; the scheme's 64 is its default,
         # so an explicit flag wins, and an untouched 64 takes the scheme's.

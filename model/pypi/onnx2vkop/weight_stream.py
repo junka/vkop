@@ -50,8 +50,12 @@ from onnx.external_data_helper import uses_external_data
 
 try:
     from .gptq_source import is_virtual as _is_virtual, open_source as _open_source
+    from . import quant_format
+    from .bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
 except ImportError:  # flat-module layout
     from gptq_source import is_virtual as _is_virtual, open_source as _open_source
+    import quant_format
+    from bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
 
 # Chunk size for the file-to-file copy.
 _CHUNK_BYTES = 1 << 23
@@ -90,7 +94,7 @@ _PASS_THROUGH_ITEMSIZE = {TensorProto.FLOAT16: 2, TensorProto.BFLOAT16: 2,
 # mid-group is handled by slicing on `offset % group_size` rather than assuming
 # the two line up. nf4 is here for the same reason: its scale is the same
 # grouped absmax (without the /7) and its code is a per-element nearest-codebook
-# lookup, the shared `Quantizer._nf4_encode`, so a band encodes exactly as the
+# lookup, the shared `quant_format.nf4_encode`, so a band encodes exactly as the
 # in-memory pass would (pinned byte-for-byte by test_streamed_4bit). nvfp4 is
 # here too, although its per-TENSOR factor (every block scale is divided by it)
 # reads like a whole-matrix reduction: that factor is amax_tensor / (448 * 6),
@@ -112,15 +116,17 @@ _TRANSPOSED_BAND_ROWS = 2048
 # The grouped 4-bit members of that set: packed two codes per byte, a
 # [K/group, N] scale table, and the [K, N]-only layout gate (_int4_layout_ok).
 # nvfp4's group is fixed at 16 by the format, whatever --group-size says.
-_FOUR_BIT_FORMATS = ("int4", "nf4", "nvfp4")
-_NVFP4_BLOCK = 16
+# The sets themselves live in quant_format (dag's extent rule and the scheme
+# table read the same ones).
+_FOUR_BIT_FORMATS = quant_format.FOUR_BIT
+_NVFP4_BLOCK = quant_format.NVFP4_BLOCK
 
-# K-major affine low-bit (quant_payload.KQ_FORMATS). Their payload has no ONNX
-# element type at all, so the deferred row names it by a vkop-private code that
-# only dag.py's dtype table (-> "kq2"/"kq3"/"kq4") and byte-length rule read;
-# the tensor itself keeps its float type, like every quantizing row.
-_KQ_FORMATS = ("kq2", "kq3", "kq4")
-KQ_DATA_TYPES = {"kq2": 1002, "kq3": 1003, "kq4": 1004}
+# K-major affine low-bit. Their payload has no ONNX element type at all, so
+# the deferred row names it by a vkop-private code that only dag.py's dtype
+# table (-> "kq2"/"kq3"/"kq4") and byte-length rule read; the tensor itself
+# keeps its float type, like every quantizing row.
+_KQ_FORMATS = quant_format.KQ
+KQ_DATA_TYPES = quant_format.KQ_DATA_TYPES
 
 # The payload element type each of those produces. The deferred row
 # records it, which is what lets the extent checks and the writer treat
@@ -540,10 +546,6 @@ def mark_bf16_payload(deferred: Dict[str, dict], name: str, init,
 
 def _fp16_block_to_bf16(block: bytes) -> bytes:
     """fp16 bytes -> bf16 bytes: widened exactly, rounded once (RNE)."""
-    try:
-        from .bf16_weights import fp32_to_bf16_bits
-    except ImportError:  # flat-module layout
-        from bf16_weights import fp32_to_bf16_bits
     f32 = np.frombuffer(block, dtype="<f2").astype(np.float32)
     return np.ascontiguousarray(fp32_to_bf16_bits(f32)).astype("<u2").tobytes()
 
@@ -554,8 +556,7 @@ def add_fp16_to_bf16_roundtrip(stats, block: bytes) -> bytes:
     bytes write_payload will write for it."""
     out = _fp16_block_to_bf16(block)
     src = np.frombuffer(block, dtype="<f2").astype(np.float32)
-    got = (np.frombuffer(out, dtype="<u2").astype(np.uint32)
-           << 16).view(np.float32)
+    got = bf16_bits_to_fp32(np.frombuffer(out, dtype="<u2"))
     stats.add(src, got)
     return out
 
@@ -696,7 +697,8 @@ def _kq_layout_ok(init, uses: Dict[str, list], group_size: int) -> bool:
     if not is_transposed_weight(uses, init.name):
         return False
     n, k = dims
-    return (n % 8 == 0 and group_size > 0 and group_size % 32 == 0
+    return (n % 8 == 0 and group_size > 0
+            and group_size % quant_format.KQ_GROUP_ALIGN == 0
             and k % group_size == 0)
 
 
@@ -1315,7 +1317,7 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
                     f"runs out {remaining} byte(s) early")
             if to_fp16:
                 u16 = np.frombuffer(block, dtype=np.uint16)
-                f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+                f32 = bf16_bits_to_fp32(u16)
                 with np.errstate(over="ignore"):
                     # Past-fp16-range magnitudes saturate to inf; that is the
                     # defined outcome, matching the converter's own upfront
@@ -1365,7 +1367,7 @@ def _read_rows(src_entry: dict, base_dir: str, row0: int, rows: int,
         if not src_bf16:
             u16 = np.frombuffer(_fp16_block_to_bf16(block), dtype=np.uint16)
     elif src_bf16:
-        f32 = (u16.astype(np.uint32) << 16).view(np.float32)
+        f32 = bf16_bits_to_fp32(u16)
         with np.errstate(over="ignore"):
             u16 = f32.astype(np.float16).view(np.uint16)
     return u16.reshape(rows, n_dim)
@@ -1518,16 +1520,14 @@ def _nvfp4_scale_values(entry: dict, dag_model):
 
     finalize stored the two levels the kernel reads (e4m3 bytes and the fp32
     global); the encoder wants their product, which is rebuilt here with the
-    in-memory pass's own arithmetic (Quantizer._nvfp4_dequant_table). The e4m3
-    table is read from raw_data rather than through numpy_helper, which needs
-    ml_dtypes for fp8 and the converter does not depend on it.
+    in-memory pass's own arithmetic (quant_format.nvfp4_dequant_table). The
+    e4m3 table is read from raw_data rather than through numpy_helper, which
+    needs ml_dtypes for fp8 and the converter does not depend on it.
     """
-    from .optimizer import Quantizer
-
     block = _scale_init(entry, dag_model, "scale")
     codes = np.frombuffer(block.raw_data, dtype=np.uint8).reshape(
         [int(d) for d in block.dims])
-    return Quantizer._nvfp4_dequant_table(
+    return quant_format.nvfp4_dequant_table(
         codes, nvfp4_global_for(entry, dag_model))
 
 
@@ -1629,21 +1629,20 @@ def _write_kq(entry: dict, out_f, dag_model=None, base_dir: str = "") -> int:
 def _pack_nibbles(codes) -> np.ndarray:
     """Two int4 codes per byte along the LAST axis, the even one low.
 
-    That is ONNX's INT4 packing and the kernel's: `unpack_w4(word, base)` reads
-    element `e` from nibble `e` of the word, so a byte holds elements 2c and
-    2c+1 of the row. A signed code's nibble is its two's complement, which
-    `& 0xF` produces; the shader sign-extends it back with bitfieldExtract.
+    `quant_format.pack_nibbles` is the implementation -- the in-memory 4-bit
+    pass calls the same function, so the two payloads cannot disagree. This
+    wrapper only restates the failure as the deferred writer's own error type
+    (the layout gate has already made the last axis even, so it is a
+    belt-and-braces check).
 
     The last axis is the output-column axis of a payload row (`uPC.N` columns
-    per K), and the gate has already made it a multiple of 8, so a row always
-    ends on a byte boundary and never shares one with the next row.
+    per K), so a row always ends on a byte boundary and never shares one with
+    the next row.
     """
-    if codes.shape[-1] % 2:
-        raise DeferredWeightError(
-            f"cannot pack {codes.shape[-1]} codes per row into nibbles; a "
-            f"payload row must be an even number of columns")
-    nib = codes.astype(np.uint8) & 0xF
-    return np.ascontiguousarray(nib[..., 0::2] | (nib[..., 1::2] << 4))
+    try:
+        return quant_format.pack_nibbles(codes)
+    except ValueError as e:
+        raise DeferredWeightError(str(e)) from None
 
 
 def _write_int4(entry: dict, out_f, dag_model=None,

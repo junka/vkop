@@ -26,6 +26,7 @@ try:
     from . import numeric_audit
     from . import exclusion
     from . import quant_payload
+    from . import quant_format
     from . import bf16_weights
     from . import moe_quant
     from .fp16_graph import GraphFp16
@@ -57,6 +58,7 @@ except ImportError:
     import numeric_audit
     import exclusion
     import quant_payload
+    import quant_format
     import bf16_weights
     import moe_quant
     from fp16_graph import GraphFp16
@@ -260,20 +262,12 @@ class QuantScheme:
                     f"activation dtype is {self.act}. Use --act fp16, or drop "
                     f"w8a8 and keep the weights-only format")
         if self.weight_bits in (2, 3, 4) and self.weight_granularity == "group":
-            if self.group_size <= 0:
-                raise ValueError(
-                    f"a {self.weight_bits}-bit group-quantized weight needs a "
-                    f"positive group_size, got {self.group_size}")
-            if (self.weight in ("nvfp4",)
-                    or self.awq_format == "nvfp4") and self.group_size != 16:
-                raise ValueError(
-                    f"nvfp4 has a fixed 16-value block scale, got "
-                    f"group_size={self.group_size}")
-            if self.weight.startswith("kq") and self.group_size % 32:
-                raise ValueError(
-                    f"{self.weight} writes a (scale, zero) pair per group, and "
-                    f"the codec packs it in 32-value units; group_size="
-                    f"{self.group_size} is not a multiple of 32")
+            # The format's own rule lives in quant_format, so the streamed
+            # writer's gate and this one cannot disagree about what group a
+            # payload can have. AWQ quantizes to the grid it names.
+            fmt = (self.awq_format if self.weight == "awq"
+                   and self.awq_format else self.weight)
+            quant_format.check_group(fmt, self.group_size)
         return self
 
 
@@ -379,25 +373,13 @@ def scheme_from_flags(quant, act, w8a8: bool, group_size: int,
 
     Every -q value has a scheme in `_QUANT_SCHEMES`, so `scheme_name_for_flags`
     can point a deprecated -q at the exact name that replaces it."""
-    bits = {"int8": 8, "fp8e4m3": 8, "fp8e5m2": 8,
-            "int4": 4, "nf4": 4, "nvfp4": 4, "kq2": 2, "kq3": 3, "kq4": 4
-            }.get(quant or "")
-    if quant == "awq":
-        # AWQ's grid is a second flag; the scheme holds both, so read the grid's
-        # own width and granularity rather than guessing from the "awq" name.
-        bits = {"int8": 8, "fp8e4m3": 8, "fp8e5m2": 8,
-                "int4": 4, "nf4": 4, "nvfp4": 4}.get(awq_format, 4)
-        gran = "channel" if bits == 8 else "group"
-    elif bits == 8:
-        gran = "channel"
-    elif bits in (2, 3, 4):
-        gran = "group"
-    else:
-        gran = "tensor"
-    if quant == "nvfp4" or (quant == "awq" and awq_format == "nvfp4"):
-        group = 16
-    else:
-        group = group_size if gran == "group" else 0
+    # The width and the granularity are the payload's facts, not the flag's, so
+    # they come from quant_format -- the table the writer, the extent rule and
+    # the scheme list all read. AWQ is a rescale whose GRID names the format.
+    fmt = awq_format if quant == "awq" else (quant or "")
+    bits = quant_format.BITS.get(fmt, 0) or None
+    gran = quant_format.granularity(fmt) if bits else "tensor"
+    group = quant_format.effective_group(fmt, group_size) if bits else 0
     act_bits = 8 if w8a8 else None
     return QuantScheme(
         weight=quant or "", act=act or "",
@@ -1015,7 +997,7 @@ class ModelConverter:
             model, base_dir, quant=quant, unify=unify, rgba=rgba,
             group_size=group_size, hold=held)
         if kq_float_weights not in (None, "keep"):
-            if quant not in ("kq2", "kq3", "kq4"):
+            if quant not in quant_format.KQ:
                 raise ValueError("--kq-float-weights needs -q kq2/kq3/kq4")
             weight_stream.promote_float_to_kq(
                 model, deferred_weights, kq_float_weights, group_size)
@@ -1878,7 +1860,7 @@ class ModelConverter:
                 dag_model, getattr(args, "group_size", 64), args.quant,
                 exclude=excluded_weights,
             )
-        elif args.quant in ("kq2", "kq3", "kq4"):
+        elif args.quant in quant_format.KQ:
             # K-major affine low-bit: streamed only (weight_stream._write_kq
             # encodes the [N, K] source rows on the way into the trailer). A
             # weight that did not stream -- below the stream cap, held by an

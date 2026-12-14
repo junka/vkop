@@ -37,17 +37,20 @@ from onnx import TensorProto, numpy_helper
 try:
     from .gptq_source import (PREFIX as _GPTQ_PREFIX, gptq_scale_zero,
                               is_virtual, open_source)
+    from . import quant_format
 except ImportError:  # flat-module layout
     from gptq_source import (PREFIX as _GPTQ_PREFIX, gptq_scale_zero,
                              is_virtual, open_source)
+    import quant_format
 
 #: deferred-entry `quant` tag for a per-row int8 pool. Distinct from the
 #: 2-D MatMul formats so no per-column code path ever takes it for one.
 MOE_INT8 = "moe_int8"
 #: deferred-entry `quant` tag for a K-major kq pool (entry["kq_bits"]).
 MOE_KQ = "moe_kq"
-#: --expert-quant spelling -> code width
-KQ_BITS = {"kq2": 2, "kq3": 3, "kq4": 4}
+#: --expert-quant spelling -> code width (quant_format's table: a pool's code
+#: bytes land in the same deferred payload as a MatMul weight's).
+KQ_BITS = quant_format.KQ_BITS_BY_NAME
 
 #: op type -> index of its expert pool input
 POOL_INPUT = {"MoeGateUp": 2, "MoeDown": 3}
@@ -162,9 +165,11 @@ def quantize_pools(model, deferred: Dict[str, dict], base_dir: str,
     if fmt != "int8" and fmt not in KQ_BITS:
         raise ValueError(f"--expert-quant {fmt!r}: want int8 or kq2/kq3/kq4")
     bits = KQ_BITS.get(fmt, 0)
-    if bits and (group_size <= 0 or group_size % 32):
+    if bits and (group_size <= 0
+                 or group_size % quant_format.KQ_GROUP_ALIGN):
         raise ValueError(f"--expert-quant {fmt}: --group-size {group_size} "
-                         f"must be a positive multiple of 32")
+                         f"must be a positive multiple of "
+                         f"{quant_format.KQ_GROUP_ALIGN}")
     from_ckpt = 0
     total_groups = 0
     on_grid = 0
@@ -209,7 +214,7 @@ def quantize_pools(model, deferred: Dict[str, dict], base_dir: str,
                 entry["quant"] = MOE_KQ
                 entry["kq_bits"] = bits
                 entry["group"] = int(group_size)
-                entry["data_type"] = 1000 + bits   # weight_stream.KQ_DATA_TYPES
+                entry["data_type"] = quant_format.KQ_DATA_TYPES[fmt]
                 entry["scale"] = name
                 done[pool] = name
                 n_bytes += dims[0] * dims[1] * dims[2] * bits // 8

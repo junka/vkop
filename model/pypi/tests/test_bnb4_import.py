@@ -157,18 +157,25 @@ def test_codebook_is_bitsandbytes_nf4_bit_for_bit():
 
 
 def test_shader_codebooks_match_converter():
-    """matmul.comp and quantize_linear.comp restate the table; a drift there is
-    a model that decodes every nf4 weight with a different grid."""
+    """The shaders' NF4 codebook must be the converter's, bit for bit: a drift
+    there is a model that decodes every nf4 weight with a different grid.
+
+    The table exists twice by necessity (numpy here, GLSL there), but only
+    once per side: `shaders/common/lowbit_decode.comp` holds the shader copy
+    and both buffer kernels include it. This test reads that header, so moving
+    the table back into a per-kernel copy fails here rather than silently
+    reintroducing a second spelling.
+    """
     import re
-    for rel in ("shaders/buffer/matmul.comp",
-                "shaders/buffer/quantize_linear.comp"):
-        src = (REPO_ROOT / rel).read_text()
-        body = re.search(r"float nf4_code\(int q\)\s*\{.*?float\[16\]\((.*?)\);",
-                         src, re.S).group(1)
-        vals = numpy.array([float(v) for v in body.replace("\n", " ").split(",")],
-                           dtype=numpy.float32)
-        assert numpy.array_equal(vals.view(numpy.uint32),
-                                 BNB_NF4.view(numpy.uint32)), rel
+    src = (REPO_ROOT / "shaders/common/lowbit_decode.comp").read_text()
+    body = re.search(r"float nf4_code\(int q\)\s*\{.*?"
+                     r"(?:const )?float cb\[16\] = float\[16\]\((.*?)\);",
+                     src, re.S).group(1)
+    vals = numpy.array([float(v) for v in body.replace("\n", " ").split(",")
+                        if v.strip()], dtype=numpy.float32)
+    assert vals.size == 16, f"parsed {vals.size} codebook entries"
+    assert numpy.array_equal(vals.view(numpy.uint32),
+                             BNB_NF4.view(numpy.uint32))
 
 
 def test_ort_decodes_with_the_same_codebook_and_high_nibble_first():

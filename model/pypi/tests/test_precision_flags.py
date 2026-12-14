@@ -13,6 +13,7 @@ import pytest
 from test_default_backend_domain import PYPI, dtypes_of, tiny_fp32_model
 
 sys.path.insert(0, PYPI)
+from onnx2vkop import quant_format  # noqa: E402
 from onnx2vkop.converter import (  # noqa: E402
     QuantScheme,
     activation_dtype,
@@ -123,6 +124,30 @@ def test_every_scheme_weight_is_a_known_q_choice():
         w = parse_quant_scheme(name).weight
         assert w in recorded["quant"], (
             f"--quant-scheme {name} names weight {w!r}, which -q does not take")
+
+
+def test_scheme_table_agrees_with_the_format_facts():
+    """A scheme may not restate a payload fact differently from quant_format.
+
+    The scheme table spells out `weight_bits` / `weight_granularity` /
+    `group_size` for every name, and the writer, dag's extent rule and
+    quant_format's own gate derive the same three from the format. Two
+    spellings of "how wide is an nf4 value" is exactly the drift this layer
+    exists to stop, so the table is checked against the single source rather
+    than trusted.
+    """
+    for name in quant_scheme_names():
+        s = parse_quant_scheme(name)
+        fmt = (s.awq_format if s.weight == "awq" else s.weight)
+        if s.weight_bits is None:      # fp32/fp16/bf16: a width, not a payload
+            assert fmt not in quant_format.BITS, name
+            continue
+        assert s.weight_bits == quant_format.BITS[fmt], name
+        assert s.weight_granularity == quant_format.granularity(fmt), name
+        if s.weight_granularity == "group":
+            assert s.group_size == quant_format.effective_group(
+                fmt, s.group_size), name
+            quant_format.check_group(fmt, s.group_size)
 
 
 @pytest.mark.parametrize("name,want", [

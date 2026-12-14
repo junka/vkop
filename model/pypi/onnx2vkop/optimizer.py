@@ -16,9 +16,16 @@ try:
 except ImportError:  # onnxsim 可选；缺失则退回 ConstantFolder
     _onnxsim_simplify = None
 
-from .dag import Node, _init_byte_len
-from . import numeric_audit
-from .bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
+try:
+    from .dag import Node, _init_byte_len
+    from . import numeric_audit
+    from . import quant_format
+    from .bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
+except ImportError:  # flat-module layout
+    from dag import Node, _init_byte_len
+    import numeric_audit
+    import quant_format
+    from bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
 
 
 def _env_int(name: str, default: int) -> int:
@@ -10687,193 +10694,82 @@ class Quantizer:
         survived = [d for i, d in enumerate(dims) if i not in np.atleast_1d(axis)]
         return int(np.prod(survived)) if survived else 1
 
-    # The 16 NF4 quantiles of a unit-normal distribution, normalized so the
-    # extreme codes are exactly -1 and +1. matmul.comp holds the same table:
-    # a weight is codebook[q] * group_absmax, so the fp32 scale the shader binds
-    # is the group absmax itself rather than absmax/7.
-    #
-    # These are bitsandbytes' NF4 values (functional.create_normal_map with
-    # offset 0.9677083, the table QLoRA publishes), bit-for-bit as float32 --
-    # the same 16 floats onnxruntime's MatMulBnb4 decodes with, which is what
-    # lets a bnb checkpoint import without touching a code
-    # (PreQuantizedWeights._fold_bnb4). An earlier copy of this table had six
-    # entries off (codes 3, 5, 6, 9, 10, 11; worst |diff| 1.7e-3 at code 11),
-    # so vkop's "nf4" was a private 16-level grid that only agreed with itself.
-    _NF4_CODEBOOK = np.array(
-        [
-            -1.0, -0.6961928009986877, -0.5250730514526367,
-            -0.39491748809814453, -0.28444138169288635, -0.18477343022823334,
-            -0.09105003625154495, 0.0, 0.07958029955625534,
-            0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
-            0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0,
-        ],
-        dtype=np.float32,
-    )
+    # The pure encoders and the format facts now live in `quant_format`, so the
+    # streamed writer, dag's extent rule and the CLI's scheme table read the
+    # SAME table as this pass. These names stay as aliases: callers (AWQ,
+    # quant_payload, tests) reach them as `Quantizer._x`, and a rename would
+    # move a byte contract for no reason.
+    _NF4_CODEBOOK = quant_format.NF4_CODEBOOK
+    _NF4_THRESHOLDS = None          # mirrors quant_format's cache, see below
+    _FP8_FORMATS = quant_format.FP8_FORMATS
+    _E2M1_MAX = quant_format.E2M1_MAX
+    _E2M1_GRID = quant_format.E2M1_GRID
+    _NVFP4_BLOCK = quant_format.NVFP4_BLOCK
 
-    def _quantize_w3(w3, fmt: str):
-        """Symmetric per-(group, column) 4-bit grid: the grouped weight
-        [n_groups, group_size, N] -> (codes, scale_keepdims [n_groups, 1, N]).
+    _quantize_w3 = staticmethod(quant_format.quantize_w3)
+    _dequantize_w3 = staticmethod(quant_format.dequantize_w3)
+    _fp8_lut = staticmethod(quant_format.fp8_lut)
+    _fp8_encode = staticmethod(quant_format.fp8_encode)
+    _e2m1_encode = staticmethod(quant_format.e2m1_encode)
+    _e2m1_decode = staticmethod(quant_format.e2m1_decode)
+    _nvfp4_scales = staticmethod(quant_format.nvfp4_scales)
+    _nvfp4_dequant_table = staticmethod(quant_format.nvfp4_dequant_table)
+    _nvfp4_encode = staticmethod(quant_format.nvfp4_encode)
 
-        int4 is a signed nibble scaled by the group absmax / 7; nf4 is an index
-        into _NF4_CODEBOOK scaled by the group absmax itself. Everything after
-        this (the half-step error check, the packing) is format-independent, so
-        the -q int4/nf4 path, the AWQ path and the streamed-payload path share
-        it and write identical bytes for identical input. `float16` is the one
-        dtype difference: a half weight's scale table is half precision, which
-        is what the blocked kernels validate against and what `_pack_4bit_weight`
-        writes into the graph."""
-        signed = fmt == "int4"
-        half = getattr(w3, "dtype", None) == np.float16
-        out_dtype = np.float16 if half else np.float32
-        # One fp32 view of the weight, shared by the absmax and the divide: a
-        # float32 input is used as is (no copy), a half one is widened once
-        # instead of once per use.
-        w3f = np.asarray(w3).astype(np.float32, copy=False)
-        amax = np.max(np.abs(w3f), axis=1, keepdims=True)
-        if signed:
-            scale_keepdims = np.where(amax == 0, 1.0, amax / 7.0)
-            q = w3f / scale_keepdims
-            del w3f
-            # round and clip in place: same values, no two extra weight-sized
-            # temporaries.
-            np.round(q, out=q)
-            np.clip(q, -8, 7, out=q)
-            codes = q.astype(np.int8)
-            del q
-            return codes, scale_keepdims.astype(out_dtype)
-
-        scale_keepdims = np.where(amax == 0, 1.0, amax)
-        normalized = w3f / scale_keepdims
-        del w3f
-        codes = Quantizer._nf4_encode(normalized)
-        return codes, scale_keepdims.astype(out_dtype)
-
-    # The 15 float32 decision points between neighbouring NF4 codes, built once
-    # by _nf4_thresholds.
-    _NF4_THRESHOLDS = None
+    # `_nf4_encode` reads the threshold table through this class's attribute
+    # (`Quantizer._NF4_THRESHOLDS` is what tests reset and what the cache
+    # consults), so it stays a thin wrapper rather than a bare alias.
+    @staticmethod
+    def _nf4_encode(normalized, chunk: int = 1 << 18):
+        return quant_format.nf4_encode(normalized, chunk)
 
     @staticmethod
     def _nf4_thresholds():
-        """The exact fp32 boundaries of the nearest-NF4-code rule.
-
-        The rule the payload is defined by is "nearest codebook entry, the
-        lower index on a tie", evaluated in float32:
-
-            d_lo = |x - c[j]|,  d_hi = |x - c[j+1]|,  pick j iff d_lo <= d_hi
-
-        for x in (c[j], c[j+1]]. Both distances are monotone in x (fp32
-        subtraction rounds monotonically), so on each interval the rule flips
-        exactly once. T[j] is the LARGEST float32 for which it still picks j,
-        found by bisection over the ordered fp32 bit patterns -- so it is the
-        rule itself, rounding included, not the real midpoint (c[j]+c[j+1])/2,
-        which can sit one ulp off it and move a code.
-
-        With T in hand the code of x is just "how many T[j] are below x", which
-        needs no gather and no int64 index array (see _nf4_encode).
-        """
-        if Quantizer._NF4_THRESHOLDS is not None:
-            return Quantizer._NF4_THRESHOLDS
-        cb = Quantizer._NF4_CODEBOOK
-
-        def key(v):      # fp32 -> integer, order-preserving (-0.0 == +0.0)
-            b = int(np.float32(v).view(np.int32))
-            return b if b >= 0 else -(b & 0x7FFFFFFF)
-
-        def value(k):    # inverse of key
-            if k >= 0:
-                return np.uint32(k).view(np.float32)
-            return np.uint32((-k) | 0x80000000).view(np.float32)
-
-        def picks_lo(x, lo, hi):
-            return np.abs(x - lo) <= np.abs(x - hi)
-
-        out = []
-        for j in range(len(cb) - 1):
-            lo, hi = cb[j], cb[j + 1]
-            a, b = key(lo), key(hi)   # picks_lo(a) holds, picks_lo(b) does not
-            while b - a > 1:
-                m = (a + b) // 2
-                if picks_lo(value(m), lo, hi):
-                    a = m
-                else:
-                    b = m
-            out.append(value(a))
-        Quantizer._NF4_THRESHOLDS = np.array(out, dtype=np.float32)
-        return Quantizer._NF4_THRESHOLDS
-
-    @staticmethod
-    def _nf4_encode(normalized, chunk: int = 1 << 18):
-        """Nearest-NF4-code index (int8, 0..15) of every value, same shape.
-
-        Bit-identical to the reference rule -- clip to [-1, 1], NaN -> code 0,
-        nearest codebook entry with ties to the lower index -- but computed as
-        the count of exact fp32 decision points below each value
-        (_nf4_thresholds): 15 compare-and-add passes into a uint8, over a
-        chunk at a time. That is ~4x faster than the searchsorted +
-        two gathers + where it replaces, allocates no int64 index array (8
-        bytes per weight), and needs no special cases: NaN compares false
-        against every threshold (code 0), +inf true against all (15), -inf
-        false against all (0), and anything past +-1 lands on the end codes
-        exactly as the clip did.
-
-        The shared encoder for every NF4 producer -- the -q nf4 pass, AWQ and
-        the streamed payload writer (quant_payload.code_nibble) -- so the
-        three cannot drift apart.
-        """
-        x = np.ascontiguousarray(normalized, dtype=np.float32)
-        flat = x.reshape(-1)
-        out = np.zeros(flat.shape, dtype=np.uint8)
-        thresholds = Quantizer._nf4_thresholds()
-
-        def encode(s, e):
-            xs = flat[s:e]
-            o = out[s:e]
-            t = np.empty(xs.size, dtype=bool)
-            for th in thresholds:
-                np.greater(xs, th, out=t)
-                o += t
-
-        spans = [(s, min(s + chunk, flat.size))
-                 for s in range(0, flat.size, chunk)]
-        pool = Quantizer._nf4_pool() if len(spans) > 2 else None
-        if pool is None:
-            for s, e in spans:
-                encode(s, e)
-        else:
-            # Every chunk writes its own slice of `out`, and numpy releases
-            # the GIL inside each ufunc, so the chunks run in parallel with a
-            # result that cannot depend on the scheduling: ~5x on 8 threads
-            # (measured 6.8 -> 1.3 ns per value on an M5 Max).
-            list(pool.map(lambda span: encode(*span), spans))
-        return out.reshape(x.shape).view(np.int8)
-
-    _NF4_POOL = None
+        return quant_format.nf4_thresholds()
 
     @staticmethod
     def _nf4_pool():
-        """The worker pool _nf4_encode fans its chunks out to (None: serial).
-
-        At most 8 threads -- past that the chunk passes are memory-bound and
-        measured no faster. VKOP_CONVERT_THREADS overrides; 1 keeps it
-        serial."""
-        if Quantizer._NF4_POOL is None:
-            raw = os.environ.get("VKOP_CONVERT_THREADS", "").strip()
-            n = int(raw) if raw.isdigit() else min(8, os.cpu_count() or 1)
-            if n <= 1:
-                Quantizer._NF4_POOL = False
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                Quantizer._NF4_POOL = ThreadPoolExecutor(
-                    n, thread_name_prefix="nf4")
-        return Quantizer._NF4_POOL or None
+        return quant_format.nf4_pool()
 
     @staticmethod
-    def _dequantize_w3(codes, scale_keepdims, fmt: str):
-        """The float each code stands for, shaped like the w3 it quantized."""
-        scale = scale_keepdims.astype(np.float32)
-        if fmt == "int4":
-            return codes.astype(np.float32) * scale
-        return Quantizer._NF4_CODEBOOK[codes.astype(np.int64)] * scale
+    def _pack_4bit_weight(dag_model, name, consumers, dims, codes, scale, fmt):
+        """Write a 4-bit payload + its [K/group, N] scale table into the graph.
+
+        Replaces the float initializer `name` with the packed nibbles, adds
+        `{name}_scale`, and appends the scale as the consumer's third input —
+        the [A, W, scale] list the buffer MatMul decodes. Both -q int4/nf4 and
+        AWQ land here, so their bytes are the same contract. Returns the scale
+        initializer's name.
+
+        The nibble packing is `quant_format.pack_nibbles` — the same call the
+        streamed writer makes, so the two paths' bytes cannot drift.
+        """
+        signed = fmt == "int4"
+        packed = quant_format.pack_nibbles(codes.reshape(-1))
+        packed_init = helper.make_tensor(
+            name,
+            TensorProto.INT4 if signed else TensorProto.UINT4,
+            dims,
+            packed.tobytes(),
+            raw=True,
+        )
+        if not signed:
+            # UINT4 is the nibble's *storage*; NF4 is what it means. ONNX
+            # has no NF4 element type, so the name rides in the tensor's
+            # metadata and the writer emits it as the initializer dtype.
+            packed_init.metadata_props.add(key="vkop_dtype", value="nf4")
+
+        scale_name = f"{name}_scale"
+        scale_init = numpy_helper.from_array(
+            np.ascontiguousarray(scale, dtype=np.float32), scale_name)
+        scale_init.data_type = onnx.TensorProto.FLOAT
+
+        dag_model.initializers[name] = packed_init
+        dag_model.initializers[scale_name] = scale_init
+
+        for node in consumers:
+            node.inputs.append({"name": scale_name, "shape": list(scale.shape)})
+        return scale_name
 
     @staticmethod
     def _report_qerror(name, w3, codes, scale_keepdims, fmt, k, n, n_groups,
@@ -11024,46 +10920,6 @@ class Quantizer:
               f"encoded on the way into the trailer)")
 
 
-    @staticmethod
-    def _pack_4bit_weight(dag_model, name, consumers, dims, codes, scale, fmt):
-        """Write a 4-bit payload + its [K/group, N] scale table into the graph.
-
-        Replaces the float initializer `name` with the packed nibbles, adds
-        `{name}_scale`, and appends the scale as the consumer's third input —
-        the [A, W, scale] list the buffer MatMul decodes. Both -q int4/nf4 and
-        AWQ land here, so their bytes are the same contract. Returns the scale
-        initializer's name.
-        """
-        signed = fmt == "int4"
-        # Pack row-major: element i in byte i/2, low nibble for even i. An
-        # int4 -8 is the nibble 0x8, so masking the byte keeps two's
-        # complement; nf4's index is already 0..15.
-        nib = codes.reshape(-1).astype(np.uint8) & 0xF
-        packed = (nib[0::2] | (nib[1::2] << 4)).astype(np.uint8)
-        packed_init = helper.make_tensor(
-            name,
-            TensorProto.INT4 if signed else TensorProto.UINT4,
-            dims,
-            packed.tobytes(),
-            raw=True,
-        )
-        if not signed:
-            # UINT4 is the nibble's *storage*; NF4 is what it means. ONNX
-            # has no NF4 element type, so the name rides in the tensor's
-            # metadata and the writer emits it as the initializer dtype.
-            packed_init.metadata_props.add(key="vkop_dtype", value="nf4")
-
-        scale_name = f"{name}_scale"
-        scale_init = numpy_helper.from_array(
-            np.ascontiguousarray(scale, dtype=np.float32), scale_name)
-        scale_init.data_type = onnx.TensorProto.FLOAT
-
-        dag_model.initializers[name] = packed_init
-        dag_model.initializers[scale_name] = scale_init
-
-        for node in consumers:
-            node.inputs.append({"name": scale_name, "shape": list(scale.shape)})
-        return scale_name
 
     @staticmethod
     def _flip_transposed_4bit_weights(dag_model, group_size: int,
@@ -11362,93 +11218,6 @@ class Quantizer:
     # byte, so this table and that bit arithmetic are one contract: the largest
     # finite value is what a column's scale divides by, and it is also the clip
     # that keeps an encoded weight out of the layout's Inf/NaN encodings.
-    _FP8_FORMATS = {
-        "fp8e4m3": (448.0, 4, 3),
-        "fp8e5m2": (57344.0, 5, 2),
-    }
-
-    @staticmethod
-    def _fp8_lut(exp_bits: int, mant_bits: int, max_finite: float):
-        """Every magnitude byte (0x00..0x7f) as the float it stands for, plus the
-        first magnitude byte that is not a value.
-
-        The same field arithmetic the shader does, from the other direction: the
-        two have to agree or the converter ships weights the runtime misreads, so
-        a test compares them. numpy has no fp8 dtype and this must not become a
-        dependency for one. Past `max_finite` the only encodings left are
-        Inf/NaN (E4M3's 0x7f, E5M2's 0x7c..0x7f); the grid formula keeps counting
-        them as the next step, so the first bad byte is simply the first one whose
-        decoded value exceeds max_finite."""
-        bias = 2 ** (exp_bits - 1) - 1
-        step = 2.0 ** (1 - bias - mant_bits)
-        vals = np.empty(1 << (exp_bits + mant_bits), dtype=np.float32)
-        for m in range(vals.size):
-            e = m >> mant_bits
-            frac = m & ((1 << mant_bits) - 1)
-            vals[m] = (
-                frac * step
-                if e == 0
-                else (1.0 + frac / (1 << mant_bits)) * (2.0 ** (e - bias))
-            )
-        return vals, int(np.searchsorted(vals, max_finite, side="right"))
-
-    @staticmethod
-    def _fp8_encode(values, exp_bits: int, mant_bits: int) -> np.ndarray:
-        """Round-to-nearest-even float32 -> fp8 bytes, fields as the shader
-        reads them (sign, then exp_bits exponent, then mant_bits mantissa).
-
-        Handwritten because numpy has no fp8 dtype and the converter must not
-        gain a dependency for one. Two regimes, exactly the shader's two:
-        - normal: exponent straight from the float32 bits, mantissa rounded with
-          np.rint (IEEE round-half-even). A mantissa that rounds up to 2^mant_bits
-          carries into the exponent rather than overflowing its field;
-        - a value below the smallest normal instead rounds to a multiple of the
-          subnormal step, and a carry there lands on the smallest normal's own
-          code (8 * 2^-9 IS 2^-6), so no special case beyond the division.
-
-        `values` must already be clipped to the layout's largest finite number:
-        above it the only encodings left are Inf/NaN. quantize_to_fp8_weight_only
-        clips and then re-checks, so a caller that forgot gets an error, not a
-        weight that silently decodes as NaN.
-        """
-        v = np.asarray(values, dtype=np.float32)
-        sign = (v.view(np.uint32) >> 31) & np.uint32(1)
-        a = np.abs(v)
-        bias = 2 ** (exp_bits - 1) - 1
-        min_normal = np.float32(2.0 ** (1 - bias))
-        sub_step = np.float32(2.0 ** (1 - bias - mant_bits))
-
-        normal = a >= min_normal
-        # Keep the normal-path arithmetic defined for every lane, including the
-        # subnormals it will discard.
-        a_n = np.where(normal, a, min_normal)
-        e = ((a_n.view(np.uint32) >> 23) & 0xFF).astype(np.int32) - 127
-        frac = a_n / np.ldexp(np.ones_like(a_n), e) - 1.0
-        code_m = np.rint(frac * (1 << mant_bits))
-        carry = code_m == (1 << mant_bits)
-        e = e + carry.astype(np.int32)
-        code_m = np.where(carry, 0, code_m)
-        code_n = ((e + bias) << mant_bits) | code_m.astype(np.int32)
-        # Only the subnormal lanes' quotient matters, and a normal value divided
-        # by the subnormal step overflows int32 (57344 / 2^-16 is 3.8e9), so the
-        # rest are zeroed before the divide rather than discarded after it.
-        code_s = np.rint(np.where(normal, 0.0, a) / sub_step).astype(np.int32)
-        code = np.where(normal, code_n, code_s)
-        # The magnitude field is exp_bits + mant_bits wide, so a value past the
-        # layout's largest finite one either lands on an Inf/NaN byte (caught by
-        # the caller's re-check below) or runs off the end of the field and, once
-        # the sign is ORed in and the value truncated to a byte, comes back as a
-        # legal-looking small one. Check while it is still wide.
-        over = code >= (1 << (exp_bits + mant_bits))
-        if np.any(over):
-            raise ValueError(
-                f"fp8e{exp_bits}m{mant_bits}: {int(over.sum())} value(s), up to "
-                f"{float(a[over].max()):g}, overflow the magnitude field and so "
-                f"are past the layout's largest finite number"
-            )
-        return (code.astype(np.uint16) | (sign.astype(np.uint16) << 7)).astype(
-            np.uint8
-        )
 
     @staticmethod
     def quantize_to_fp8_weight_only(dag_model, fmt: str = "fp8e4m3", only=None,
@@ -11586,66 +11355,6 @@ class Quantizer:
     # eight magnitudes are 0, .5, 1, 1.5, 2, 3, 4, 6. There is no Inf or NaN
     # encoding, so every nibble is a value and the largest finite one, 6, is what
     # a block's absmax is divided by to get its scale.
-    _E2M1_MAX = 6.0
-    _E2M1_GRID = np.array(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32
-    )
-    # A block is 16 contiguous values of K, and its scale is one fp8 E4M3 byte.
-    # Both are part of what the format *is*: e2m1.on (a.k.a. NVFP4) defines the
-    # block length, and the e4m3 byte is what makes a group that fine affordable
-    # -- an fp32 table would cost four bytes where this costs one.
-    _NVFP4_BLOCK = 16
-
-    @staticmethod
-    def _e2m1_encode(values):
-        """Round-to-nearest-even float32 -> e2m1 nibbles (sign|exp(2)|mant(1)).
-
-        Handwritten for the same reason as _fp8_encode: numpy has no fp4 dtype and
-        the converter must not gain a dependency for one. Two regimes again:
-        - normal (|v| >= 1.0): the exponent comes straight from the float32 bits
-          and the single mantissa bit is that quotient rounded with np.rint
-          (IEEE round-half-even), so 0.75 -> 1.0, 2.5 -> 2.0 and 5.0 -> 4.0, which
-          is what ml_dtypes' float4_e2m1fn does (a test says so);
-        - below the smallest normal: the value is a multiple of the subnormal step
-          2^-1, and a carry there lands on the smallest normal's own code
-          (1.5 * 0.5 IS 1.0), so no special case beyond the divide.
-
-        `values` must already be clipped to +-6. Unlike fp8, saturating is the
-        *only* thing that can go wrong above the grid -- there is no Inf code to
-        land on -- so a value past it would carry out of the 3-bit magnitude
-        field, and the check below catches that rather than truncating it into a
-        legal-looking small code.
-        """
-        v = np.asarray(values, dtype=np.float32)
-        sign = (v.view(np.uint32) >> 31) & np.uint32(1)
-        a = np.abs(v)
-        normal = a >= 1.0
-        a_n = np.where(normal, a, 1.0)
-        e = ((a_n.view(np.uint32) >> 23) & 0xFF).astype(np.int32) - 127
-        frac = a_n / np.ldexp(np.ones_like(a_n), e) - 1.0
-        code_m = np.rint(frac * 2.0)
-        carry = code_m == 2.0
-        e = e + carry.astype(np.int32)
-        code_m = np.where(carry, 0.0, code_m)
-        code_n = ((e + 1) << 1) | code_m.astype(np.int32)
-        code_s = np.rint(np.where(normal, 0.0, a) / 0.5).astype(np.int32)
-        code = np.where(normal, code_n, code_s)
-        over = code > 7
-        if np.any(over):
-            raise ValueError(
-                f"e2m1: {int(over.sum())} value(s), up to "
-                f"{float(a[over].max()):g}, are past the grid's largest finite "
-                f"number 6 and so overflow the magnitude field"
-            )
-        return (code | (sign << 3)).astype(np.uint8)
-
-    @staticmethod
-    def _e2m1_decode(nibbles):
-        """What the kernel reads back: the nibble's grid value, signed. The
-        shader assembles the same number out of fp32 bit fields."""
-        m = (np.asarray(nibbles, dtype=np.uint8) & 0x07).astype(np.int64)
-        mag = Quantizer._E2M1_GRID[m]
-        return np.where(np.asarray(nibbles, dtype=np.uint8) & 0x08, -mag, mag)
 
     # NVFP4's arithmetic, split into the pieces a streamed weight needs one at a
     # time. The in-memory pass (quantize_to_nvfp4_weight_only) and the streamed
@@ -11659,63 +11368,6 @@ class Quantizer:
     # accumulates one band at a time. So one sweep gives both scale levels; no
     # second whole-matrix pass is needed.
 
-    @staticmethod
-    def _nvfp4_scales(amax_b, name="<weight>"):
-        """The two scale levels from a [n_blocks, N] block-absmax table.
-
-        Returns (scale_codes uint8 [n_blocks, N], global_scale np.float32,
-        dequant_scale float32 [n_blocks, N], dead) where `dequant_scale` is what
-        the kernel multiplies a code by (e4m3 block scale * global) and `dead`
-        counts blocks whose scale rounded to zero while holding nonzero values.
-        """
-        max_f4 = Quantizer._E2M1_MAX
-        values_lut, first_bad = Quantizer._fp8_lut(4, 3, 448.0)
-        amax_b = np.asarray(amax_b, dtype=np.float32)
-        amax_t = float(np.max(amax_b)) if amax_b.size else 0.0
-        global_scale = np.float32(
-            amax_t / (448.0 * max_f4) if amax_t > 0 else 1.0
-        )
-        # <= 448 by construction: amax_b <= amax_t, and global divides
-        # amax_t by 448 * 6. Clip anyway, so a bug shows up as an error
-        # rather than as an Inf/NaN scale byte.
-        s_real = amax_b / (max_f4 * float(global_scale))
-        scale_codes = Quantizer._fp8_encode(
-            np.clip(s_real, -448.0, 448.0), 4, 3
-        )
-        bad_scale = int(np.count_nonzero((scale_codes & 0x7F) >= first_bad))
-        if bad_scale:
-            raise ValueError(
-                f"nvfp4: block scale of '{name}' encoded {bad_scale} byte(s) "
-                f"at or past 0x{first_bad:x}, which is fp8 Inf or NaN"
-            )
-        # A block whose scale rounds to zero decodes to 0 for every value in
-        # it -- the format's own behavior, counted out loud because it is the
-        # one thing that can silently flatten a span of weights.
-        s = values_lut[scale_codes & 0x7F]
-        dead = int(np.count_nonzero((s == 0) & (amax_b > 0)))
-        dequant_scale = Quantizer._nvfp4_dequant_table(scale_codes,
-                                                       global_scale)
-        return scale_codes, global_scale, dequant_scale, dead
-
-    @staticmethod
-    def _nvfp4_dequant_table(scale_codes, global_scale):
-        """e4m3 block-scale bytes x the fp32 global -> the fp32 factor per block
-        the kernel applies (`scale4`: e4m3_val(byte) * uGlobal)."""
-        values_lut, _ = Quantizer._fp8_lut(4, 3, 448.0)
-        s = values_lut[np.asarray(scale_codes, dtype=np.uint8) & 0x7F]
-        return (s * float(global_scale)).astype(np.float32)
-
-    @staticmethod
-    def _nvfp4_encode(values, dequant_scale):
-        """Values -> E2M1 codes against a broadcastable per-value dequant scale.
-
-        A zero scale is divided as 1 only to keep the division finite; the
-        kernel multiplies such a block by 0 and flattens it regardless."""
-        max_f4 = Quantizer._E2M1_MAX
-        divide_by = np.where(dequant_scale == 0, np.float32(1.0),
-                             dequant_scale)
-        return Quantizer._e2m1_encode(
-            np.clip(values / divide_by, -max_f4, max_f4))
 
     @staticmethod
     def _print_nvfp4_qerror(name, stats, k, n, global_scale, dead, via=""):

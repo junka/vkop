@@ -10,7 +10,12 @@ import flatbuffers
 from onnx import helper as onnx_helper, numpy_helper
 from onnx.external_data_helper import uses_external_data
 
-from . import weight_stream
+try:
+    from . import weight_stream
+    from . import quant_format
+except ImportError:  # flat-module layout
+    import weight_stream
+    import quant_format
 
 # FlatBuffers 的 Builder 最大 2GB（内部用 32-bit offset 寻址）。LLM 权重达
 # 数 GB 时无法把 initializer_blob 塞进 FlatBuffer 向量，改为把 blob 以「外部
@@ -75,15 +80,15 @@ _DATA_TYPE_MAP = {
     22: "int4",
     23: "float4e2m1fn",
     # vkop-private codes, never an ONNX tensor's type: a streamed K-major
-    # affine low-bit payload (weight_stream.KQ_DATA_TYPES), named only on its
+    # affine low-bit payload (quant_format.KQ_DATA_TYPES), named only on its
     # deferred row.
-    1002: "kq2",
-    1003: "kq3",
-    1004: "kq4",
+    **quant_format.KQ_DTYPE_NAMES,
 }
 
-# Bits per element of those private codes (see _init_byte_len).
-_KQ_BITS = {1002: 2, 1003: 3, 1004: 4}
+# Bits per element of those private codes (see _init_byte_len). quant_format
+# owns the width table -- this is only the code-keyed view of it, so the two
+# cannot disagree about how long a kq payload is.
+_KQ_BITS = quant_format.KQ_BITS
 
 # Sub-byte element types: two values per byte, the even element in the low
 # nibble, in the array's row-major order. ONNX's raw_data for these is already

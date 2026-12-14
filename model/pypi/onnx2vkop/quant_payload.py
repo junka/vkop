@@ -38,6 +38,11 @@ import json
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
+try:
+    from . import quant_format
+except ImportError:  # flat-module layout
+    import quant_format
+
 # Rows per read pass. Bounded so a 151936-row weight never materializes more
 # than a few hundred MiB at a time.
 ROW_BLOCK = 2048
@@ -211,13 +216,11 @@ def scale_for(fmt, reader, transposed: bool = False, group: int = 0):
                       `[n_groups, N]`, row-major, the layout the nibble
                       kernels read with `scale4(g * uPC.N + ja)`.
 
-    The 4-bit branch is `Quantizer._quantize_w3`'s arithmetic on a table this
+    The 4-bit branch is `quant_format.quantize_w3`'s arithmetic on a table this
     module accumulated band by band, not on a materialized weight: same absmax
     per group, same `/7`, same fp32 rounding, so the payload and the table are
     bit-identical to the in-memory quantizer's.
     """
-    from .optimizer import Quantizer
-
     if fmt == "int4":
         amax = grouped_amax(reader, group, transposed)
         return np.where(amax == 0, 1.0, amax / 7.0).astype(np.float32)
@@ -236,7 +239,7 @@ def scale_for(fmt, reader, transposed: bool = False, group: int = 0):
     amax = _amax(reader, transposed)
     if fmt == "int8":
         return np.where(amax == 0, 1.0, amax / 127.0).astype(np.float32)
-    max_finite = Quantizer._FP8_FORMATS[fmt][0]
+    max_finite = quant_format.fp8_max(fmt)
     return np.where(amax == 0, 1.0, amax / max_finite).astype(np.float32)
 
 
@@ -318,32 +321,29 @@ def nvfp4_tables(reader, transposed: bool = False, name="<weight>"):
     `grouped_amax` with a 16-value group: each block's absmax is over its own 16
     values of K. So the same single sweep int4 does yields both levels, and the
     table is reduced to them by the in-memory pass's own arithmetic
-    (`Quantizer._nvfp4_scales`), which is what keeps the bytes identical.
+    (`quant_format.nvfp4_scales`), which is what keeps the bytes identical.
 
     Returns (scale_codes uint8 [K/16, N], global_scale np.float32,
     dequant_scale float32 [K/16, N], dead).
     """
-    from .optimizer import Quantizer
-
-    amax = grouped_amax(reader, Quantizer._NVFP4_BLOCK, transposed)
-    return Quantizer._nvfp4_scales(amax, name)
+    amax = grouped_amax(reader, quant_format.NVFP4_BLOCK, transposed)
+    return quant_format.nvfp4_scales(amax, name)
 
 
 # The grouped 4-bit formats: one scale per (group of K, output column), two
 # codes per byte. int4 is a signed nibble (scale = absmax / 7), nf4 an index
-# into Quantizer._NF4_CODEBOOK (scale = absmax), nvfp4 an E2M1 code against a
+# into quant_format.NF4_CODEBOOK (scale = absmax), nvfp4 an E2M1 code against a
 # 16-value block's e4m3 scale times one fp32 factor per tensor (the writer and
 # the encoder see the product, an fp32 [K/16, N] table like the other two).
 # All three stream the same way; only the per-element encode differs.
-FOUR_BIT_FORMATS = ("int4", "nf4", "nvfp4")
+FOUR_BIT_FORMATS = quant_format.FOUR_BIT
 
 
 def _encode_4bit(fmt):
     """(normalized fp32 values) -> int8 codes, the in-memory quantizer's rule."""
     if fmt == "int4":
         return lambda x: np.clip(np.round(x), -8, 7).astype(np.int8)
-    from .optimizer import Quantizer
-    return Quantizer._nf4_encode
+    return quant_format.nf4_encode
 
 
 def code_nibble(fmt, reader, scale, group: int, transposed: bool = False):
@@ -358,10 +358,10 @@ def code_nibble(fmt, reader, scale, group: int, transposed: bool = False):
     belongs to.
 
     The division is the in-memory quantizer's, element for element:
-    `Quantizer._quantize_w3` divides the [n_groups, group, N] operand by a
+    `quant_format.quantize_w3` divides the [n_groups, group, N] operand by a
     [n_groups, 1, N] table, which for a row inside group g is exactly
     `band[row] / scale[g]`. Same operands, same fp32 rounding, and the same
-    encoder after it (nf4 calls `Quantizer._nf4_encode` itself), so the codes
+    encoder after it (nf4 calls `quant_format.nf4_encode` itself), so the codes
     are bit-identical -- the packed bytes only ever differ in how they are laid
     down, never in what they say.
     """
@@ -369,22 +369,20 @@ def code_nibble(fmt, reader, scale, group: int, transposed: bool = False):
         raise ValueError(f"code_nibble is the 4-bit encoder; got {fmt!r}")
     scale = np.asarray(scale, dtype=np.float32)
     if fmt == "nvfp4":
-        # The in-memory pass's encode (Quantizer._nvfp4_encode): divide by the
-        # block's dequant factor (a zero factor divides as 1), clip to +-6,
-        # round to E2M1. Same elementwise fp32 division, same bytes.
-        from .optimizer import Quantizer
-
+        # The in-memory pass's encode (quant_format.nvfp4_encode): divide by
+        # the block's dequant factor (a zero factor divides as 1), clip to
+        # +-6, round to E2M1. Same elementwise fp32 division, same bytes.
         if transposed:
             def codes(offset, band):
                 rows = band.shape[0]
                 s = np.repeat(scale[:, offset:offset + rows].T, group, axis=1)
-                return Quantizer._nvfp4_encode(band, s)
+                return quant_format.nvfp4_encode(band, s)
             return codes
 
         def codes(offset, band):
             rows = band.shape[0]
             idx = np.arange(offset, offset + rows) // group
-            return Quantizer._nvfp4_encode(band, scale[idx])
+            return quant_format.nvfp4_encode(band, scale[idx])
         return codes
     encode = _encode_4bit(fmt)
 
@@ -406,13 +404,12 @@ def code_nibble(fmt, reader, scale, group: int, transposed: bool = False):
 def dequantize_4bit(fmt, codes, scale):
     """What the kernel reads back for `codes` under a broadcastable `scale`.
 
-    `Quantizer._dequantize_w3`'s arithmetic (int4: code * scale; nf4:
+    `quant_format.dequantize_w3`'s arithmetic (int4: code * scale; nf4:
     codebook[code] * scale), on whatever layout the caller holds.
     """
-    from .optimizer import Quantizer
     if fmt == "nvfp4":
-        return Quantizer._e2m1_decode(codes) * np.asarray(scale, np.float32)
-    return Quantizer._dequantize_w3(codes, scale, fmt)
+        return quant_format.e2m1_decode(codes) * np.asarray(scale, np.float32)
+    return quant_format.dequantize_w3(codes, scale, fmt)
 
 
 def audit_4bit(fmt, reader, scale, group: int, transposed: bool = False):
@@ -542,7 +539,7 @@ def code_byte(fmt, reader, scale, transposed: bool = False):
 
     int8's code is a signed value; the payload stores it as two's complement,
     so `& 0xFF` is spelled out rather than left to numpy's int8 storage. fp8's
-    `_fp8_encode` already returns the finished byte (sign in bit 7).
+    `quant_format.fp8_encode` already returns the finished byte (sign in bit 7).
 
     `row_offset` is the band's first stored row, and the transposed case needs
     it: there the rows ARE the output columns, so the scale for a band is the
@@ -550,8 +547,6 @@ def code_byte(fmt, reader, scale, transposed: bool = False):
     broadcast against the wrong rows and decode every band but the first with
     the wrong scales.
     """
-    from .optimizer import Quantizer
-
     scale = np.asarray(scale, dtype=np.float32)
 
     def slice_for(row_offset, band):
@@ -569,12 +564,12 @@ def code_byte(fmt, reader, scale, transposed: bool = False):
 
         return codes
 
-    max_finite, exp_bits, mant_bits = Quantizer._FP8_FORMATS[fmt]
+    max_finite, exp_bits, mant_bits = quant_format.FP8_FORMATS[fmt]
 
     def codes(row_offset, band):
         clipped = np.clip(band / slice_for(row_offset, band),
                           -max_finite, max_finite)
-        return Quantizer._fp8_encode(clipped, exp_bits, mant_bits)
+        return quant_format.fp8_encode(clipped, exp_bits, mant_bits)
 
     return codes
 
@@ -808,8 +803,8 @@ def finalize(model, deferred, verbose=True) -> int:
 # C++ twin of kq_pack_rows). Streamed only, from an [N, K] source (a checkpoint
 # Linear): its rows ARE the output columns, so a band of rows is a run of whole
 # payload columns and no transpose is ever materialized.
-KQ_FORMATS = ("kq2", "kq3", "kq4")
-KQ_BITS = {"kq2": 2, "kq3": 3, "kq4": 4}
+KQ_FORMATS = quant_format.KQ
+KQ_BITS = quant_format.KQ_BITS_BY_NAME
 # Codes vs. a value grid: a group whose values sit (to fp16 rounding) on an
 # affine grid of <= 2^bits levels -- a GPTQ/AutoRound weight read through
 # gptq_source -- keeps exactly that grid; others get min/max RTN with a small
@@ -929,8 +924,9 @@ def kq_table(reader, group: int, bits: int, name="<weight>", stats=None):
     values the grid snap re-derives from the fp16 dequant, so the table is
     the checkpoint's, bit for bit (`stats["checkpoint"]` counts them)."""
     n_rows, k = reader.k, reader.n          # stored [N, K]: rows are columns
-    if k % group or group % 32:
-        raise ValueError(f"'{name}': kq needs group % 32 == 0 and K % group "
+    if k % group or group % quant_format.KQ_GROUP_ALIGN:
+        raise ValueError(f"'{name}': kq needs group % "
+                         f"{quant_format.KQ_GROUP_ALIGN} == 0 and K % group "
                          f"== 0, got K={k} group={group}")
     ng = k // group
     table = np.empty((n_rows, ng, 2), dtype=np.float16)
