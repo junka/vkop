@@ -1702,6 +1702,55 @@ no wedges. The last big lever left is a *true* persistent tile scheduler with
 per-tile epilogue overlap (accumulator pipeline); the epilogue-spill fix and the
 swizzle re-discovery above are the two that moved the needle most.
 
+#### Step 13: Finishing the epilogue — coalesced store + wide TMEM load (50 % → 65 % @4096³)
+
+With the swizzle in place, the epilogue was still the top cost (no-epi 77.5 vs
+epi 62.7 TF/s at G=2). Decomposed with staged builds:
+
+| 4096³ G=2 | TF/s | added cost |
+|---|---|---|
+| no-epi (v11) | 77.5 | — |
+| + TMEM read + smem fill (v15) | 72.5 | 0.12 ms |
+| + gmem store (v14) | 62.7 | **0.30 ms** |
+
+Two fixes, both purely about memory-instruction shape:
+- **Warp-coalesced store (v16).** v14 gave each *thread* a whole row, so a warp's
+  32 lanes wrote 32 rows `N·2`=8 KiB apart → 32 scattered sectors at 112 GB/s.
+  v16 has each *warp* cover one row (lane `l` writes vector `l, l+32, …`), so a
+  warp touches 512 B of one contiguous row. Store cost collapses; epilogue
+  0.42 → 0.21 ms. (v14 itself — fewer `__syncthreads` — was a **no-op**: the
+  serialization, not the sync count, was the cost.)
+- **Wide TMEM load (v17).** `SM100_TMEM_LOAD_32dp32b1x` is 1 float per
+  instruction (256/thread/tile). `32dp32b16x` does 16 → ~16× fewer TMEM
+  instructions, 76 regs, no spill.
+
+| size (best G, S=4) | v12 | **v17** | % cuBLAS |
+|---|---|---|---|
+| 2048³ | 45.4 | **69.2** | 55 % |
+| **4096³** | 63.0 | **81.8** | **65 %** |
+| **8192³** | 60.5 | **73.4** | **78 %** |
+
+v17 at 4096³ now runs right up against where v11's (still-spilled) dummy epilogue
+sat. But v11's "no-epi" still did the old spilled `32dp32b32x` TMEM read — it was
+never a clean mainloop number. `gemm_tcgen05_2sm_v18_mainlooponly.cu` (`-DNOEPI`
+skips the *entire* epilogue) gives the true ceiling:
+
+| 4096³ G=2 S=4 | TF/s | ms |
+|---|---|---|
+| **mainloop only (v18)** | **91.5** | 1.502 |
+| with epilogue (v17) | 81.3–81.8 | 1.690 |
+
+So the epilogue still costs ~11 % (0.19 ms) of wall time even with the wide load
+and coalesced store — it is *not* fully hidden, because it runs after the
+mainloop with nothing to overlap against in a non-persistent kernel. The mainloop
+ceiling itself is 91.5 TF/s = **73 % of cuBLAS**, limited by ~2.5× L2 reuse at G=2
+(vs cuBLAS's ~4×) and per-SM MMA occupancy. (No-epi at 2048³/without swizzle sits
+lower still — wave quantization.) Next levers, largest first: (a) epilogue overlap
+needs a persistent kernel with double-buffered TMEM accumulators (accumulator
+pipeline) — but the naive persistent variant regressed because round-robin tile
+assignment destroyed swizzle locality, so it must use contiguous-chunk assignment;
+(b) 2×2 cluster for more reuse. Everything bit-exact `bad=0`, no wedges.
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
