@@ -90,6 +90,31 @@ _FLOAT8E4M3FN = onnx.TensorProto.FLOAT8E4M3FN
 # Bf16ActivationTest.MatMulInt8WeightMatchesFp32 / MatMulInt4WeightMatchesFp32.
 _BF16_QUANT_FORMATS = {"int8": _INT8, "int4": _INT4}
 
+# Element-type SPELLINGS a tensor entry may carry where the parser recorded a
+# string instead of an ONNX elem_type integer: a graph I/O dtype is always a
+# name, and a node value_info with `vkop_dtype` metadata (nf4, above all) now
+# records one too. `_decls` reads node entries and must resolve these without
+# `int()` raising on the name. Only the float family is mapped -- the pass
+# only rewrites floats and treats every other kind as opaque.
+_ELEM_BY_NAME = {
+    "float32": _FLOAT, "float16": _FLOAT16, "bfloat16": _BFLOAT16,
+    "float64": _DOUBLE,
+}
+
+
+def _elem_of(dtype):
+    """An entry's dtype as an ONNX elem_type int, or None if unrecognised.
+
+    Accepts what the writer accepts: an int, a float-family name, or a
+    low-bit spelling (nf4/uint4/int4/float4e2m1fn/fp8) that _decls has no use
+    for. None means "not a float this pass can retype", which is exactly how
+    _decls already treats an unknown element type."""
+    if isinstance(dtype, (int, np.integer)):
+        return int(dtype)
+    if isinstance(dtype, str):
+        return _ELEM_BY_NAME.get(dtype)
+    return None
+
 # MatMul attributes whose epilogue has not been verified with an int8 weight
 # beside a bf16 activation (Bf16ActivationTest covers the plain product only).
 _BF16_INT8_UNVERIFIED_ATTRS = ("swiglu", "epi_bias", "attn_softmax",
@@ -318,7 +343,9 @@ class GraphFp16:
                 name = entry.get("name")
                 if name is None or "dtype" not in entry:
                     continue
-                elem = int(entry["dtype"])
+                elem = _elem_of(entry["dtype"])
+                if elem is None:
+                    continue
                 note(name, elem,
                      (entry, "dtype") if elem in _FLOAT_FAMILY else None)
 

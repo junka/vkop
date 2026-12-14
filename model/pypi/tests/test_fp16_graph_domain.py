@@ -363,6 +363,10 @@ def test_the_parser_records_what_the_pass_reads():
     elem_type INT and graph I/O carrying a dtype NAME. If the parser ever
     changes one of those, the domain pass would silently read a graph that is
     not there -- so read the real parser once, end to end.
+
+    An entry whose value_info carries `vkop_dtype` is the one exception: it
+    carries the NAME (an nf4 payload spelled UINT4), and the domain pass
+    resolves it through _elem_of rather than int() (see the nf4 test below).
     """
     import tempfile
 
@@ -394,6 +398,56 @@ def test_the_parser_records_what_the_pass_reads():
         assert m.initializers["W"].data_type == F16
         assert m.initializers["b"].data_type == F16
         assert m.inputs[0]["dtype"] == "float16"
+
+
+# ------------------------------- an intermediate keeps its low-bit meaning --
+def test_an_intermediates_vkop_dtype_survives_the_parser():
+    """A UINT4 payload that MEANS nf4 must reach the DAG as "nf4".
+
+    ONNX has no NF4 element type, so a graph spells the nibbles UINT4 and names
+    the meaning in a `vkop_dtype` metadata prop on the value_info. That prop is
+    dropped when optimize_model's onnxoptimizer round rebuilds the graph, so the
+    converter hoists it to model metadata before optimizing (or the DAG writes
+    "uint4" and the consuming DequantizeLinear decodes every nibble through the
+    wrong grid -- both are 4-bit, both load, and the answer is just wrong). This
+    pins the end-to-end result: the QuantizeLinear's output entry carries the
+    string, and the domain pass reads it without choking on the non-int dtype.
+    """
+    import tempfile
+
+    K, N = 64, 8
+    with tempfile.TemporaryDirectory() as d:
+        path = f"{d}/nf4act.onnx"
+        q = helper.make_node(
+            "QuantizeLinear", ["x", "s", "zp"], ["xq"], name="q")
+        dq = helper.make_node(
+            "DequantizeLinear", ["xq", "s", "zp"], ["xdq"], name="dq")
+        mm = helper.make_node("MatMul", ["xdq", "W"], ["y"], name="mm")
+        xq = vi("xq", TensorProto.UINT4, [1, K])
+        xq.metadata_props.add(key="vkop_dtype", value="nf4")
+        graph = helper.make_graph(
+            [q, dq, mm], "g",
+            inputs=[vi("x", F16, [1, K])],
+            outputs=[vi("y", F16, [1, N])],
+            initializer=[
+                numpy_helper.from_array(numpy.float32(0.02), "s"),
+                numpy_helper.from_array(numpy.uint8(0), "zp"),
+                numpy_helper.from_array(
+                    numpy.ones((K, N), dtype=numpy.float32), "W"),
+            ],
+            value_info=[xq],
+        )
+        onnx.save(helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21)]), path)
+
+        m = ModelConverter().parse_onnx_model(path, 1)
+        qn = next(n for n in m.nodes.values() if n.op_type == "QuantizeLinear")
+        assert qn.outputs[0]["dtype"] == "nf4", (
+            "the intermediate's vkop_dtype must survive optimize_model; a "
+            "UINT4 storage type written as-is decodes through the uint4 grid")
+        # The domain pass must read the string without int() raising on it.
+        summary = GraphFp16.apply(m, "buffer", verbose=False)
+        assert not summary["refused"]
 
 
 # ------------------------------------- the RMSNorm variance chain runs FP32 --

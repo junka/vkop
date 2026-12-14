@@ -296,6 +296,63 @@ def _io_dtype_override(model, vi):
     return None
 
 
+def _node_dtype_override(model, vi):
+    """The `vkop_dtype` an INTERMEDIATE tensor carries, or None.
+
+    Same channel as _io_dtype_override, for a tensor that is neither a graph
+    input nor a graph output -- typically the packed quantized tensor a
+    QuantizeLinear writes between two nodes (an nf4 KV slice, a low-bit
+    activation slot). Without it the intermediate resolves to its ONNX storage
+    type alone, so a UINT4 payload meaning NF4 is written to the model as
+    "uint4" and the consuming DequantizeLinear decodes every nibble through the
+    uint4 grid instead of the NF4 codebook -- a silent wrong answer, since both
+    are 4-bit and both load.
+
+    Model-level FIRST, for the same reason _io_dtype_override reads it first:
+    onnxoptimizer.optimize() (inside optimize_model) rebuilds the graph and
+    drops every ValueInfoProto metadata_props. An intermediate's prop therefore
+    does NOT survive to the DAG-building loop; `_hoist_intermediate_dtypes`
+    copies it into a model-level entry before optimization, and this function
+    finds it there. The ValueInfoProto prop is still accepted so a hand-built
+    model or an un-optimized path works too."""
+    for entry in getattr(model, "metadata_props", []):
+        if entry.key == f"vkop_io_dtype:{vi.name}":
+            return entry.value
+    for entry in getattr(vi, "metadata_props", []):
+        if entry.key == "vkop_dtype":
+            return entry.value
+    return None
+
+
+def _hoist_intermediate_dtypes(model):
+    """Copy every ValueInfoProto `vkop_dtype` into a model-level entry.
+
+    Called immediately BEFORE optimize_model, whose onnxoptimizer round
+    rebuilds value_info and drops its metadata_props. Without this an
+    intermediate's low-bit meaning (nf4 over a UINT4 payload) is lost between
+    the ONNX file and the DAG, and the tensor is written as uint4. Graph I/O
+    already survive for the same reason under the `vkop_io_dtype:` prefix; this
+    uses the identical key so one lookup covers every tensor, I/O or not.
+    Idempotent, and does nothing on a graph whose intermediates carry no such
+    prop."""
+    have = {e.key for e in getattr(model, "metadata_props", [])}
+    added = 0
+    for vi in model.graph.value_info:
+        for entry in getattr(vi, "metadata_props", []):
+            if entry.key != "vkop_dtype":
+                continue
+            key = f"vkop_io_dtype:{vi.name}"
+            if key in have:
+                continue
+            model.metadata_props.add(key=key, value=entry.value)
+            have.add(key)
+            added += 1
+    if added:
+        print(f"[dtype] hoisted {added} intermediate vkop_dtype prop(s) to "
+              "model metadata (survives optimize_model)")
+    return added
+
+
 # ONNX BFLOAT16 is not a format the runtime can compute on: every buffer (SSBO)
 # shader unpacks fp16 with unpackHalf2x16, so a bf16 tensor has no storage type
 # it could ride and no kernel that could read it. Rather than grow a second
@@ -666,6 +723,11 @@ class ModelConverter:
         # value, and equal ones across weights are common.
         quant_scales = {n for e in (deferred_weights or {}).values()
                         for n in (e.get("scale"), e.get("scale_global")) if n}
+        # An intermediate's `vkop_dtype` (nf4 over a UINT4 payload) lives on its
+        # value_info, which the optimizer round rebuilds and drops. Copy it to
+        # model metadata first so the DAG-building loop still resolves the
+        # meaning; see _hoist_intermediate_dtypes.
+        _hoist_intermediate_dtypes(model)
         model = self.optimizer.optimize_model(model, batch_size,
                                               pinned=quant_scales)
 
@@ -1050,7 +1112,16 @@ class ModelConverter:
                 # 记录输出 dtype（ONNX TensorProto elem_type int）。Cast 折叠 pass
                 # 需要它判断 Cast 输入/输出类型是否相同（避免靠 out.get("dtype") 拿到 None
                 # 误判，原 FIXME 的根源）。1=float32, 10=float16, 6=int32, 7=int64 等。
+                #
+                # A `vkop_dtype` on the value_info wins: NF4 has no ONNX element
+                # type, so its payload is spelled UINT4 and the meaning rides the
+                # metadata. The dtype field is a plain string from here on (the
+                # writer's _dtype_to_str accepts both), so an override lands
+                # as-is and an ordinary tensor keeps its integer elem_type.
                 out_dtype = tensor_type.elem_type
+                owned = _node_dtype_override(model, output_tensor)
+                if owned:
+                    out_dtype = owned
                 outputs_with_shape.append(
                     {"name": output_name, "shape": shape_dims, "dtype": out_dtype,
                      "value_dynamic": tensor_value_dynamic(output_name)})
@@ -1110,7 +1181,8 @@ class ModelConverter:
                     print(f"Modified shape of input {input_name} to {shape_dims}")
                 inputs_with_shape.append(
                     {"name": input_name, "shape": shape_dims,
-                     "dtype": tensor_type.elem_type,
+                     "dtype": (_node_dtype_override(model, input_tensor)
+                               or tensor_type.elem_type),
                      "value_dynamic": tensor_value_dynamic(input_name)})
 
             # if node.op_type in ELEMWISE_OPS and len(node.input) == 2:
