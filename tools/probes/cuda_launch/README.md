@@ -930,30 +930,46 @@ The shipped `gemm_f16_swz.cu` (mma.sync m16n8k16, 128×128 CTA tile, 4 warps,
 
 Two independent, borrowable reasons:
 
-1. **Occupancy: 3 CTAs/SM vs our 1.** Thor has 233 KB smem/SM and 65536 regs/SM;
-   the shipped kernel (64 KiB, 4 warps) fits **3 co-resident CTAs**, so 42 CTAs
-   run across 14 SMs and hide each other's load latency. The tcgen05 kernel's
-   256×256 tile uses all 512 TMEM columns + 128 KiB smem → exactly **1 CTA/SM**,
-   14 CTAs, nothing to overlap. Effective bandwidth: shipped 494 GB/s at 4096³ =
-   **2.0× the 245 GB/s HBM ceiling** (L2 reuse across co-resident CTAs); ours
-   228 GB/s = 0.9×. The 2× is not a scheduling trick, it is co-resident reuse.
+1. **Occupancy: the shipped kernel runs 2 CTAs/SM; a tcgen05 CTA is 1 CTA/SM.**
+   The shipped kernel uses 254 regs × 128 thr = 32512 regs/CTA → 2 CTAs fit
+   (65536/32512), and 64 KiB smem also allows 3; MINBLK=1 vs 3 measured
+   identically (so it is 2, set by registers — the `__launch_bounds__` hint does
+   not change ptxas's allocation). Its 494 GB/s effective at 4096³ =
+   **2.0× the 245 GB/s HBM ceiling** comes from L2 reuse across those 2
+   co-resident CTAs; ours, at 1 CTA/SM, gets 228 GB/s = 0.9×.
 
 2. **l2swiz (L2-aware CTA rasterization): +14% on the shipped kernel** (31.5→36.0
    at 4096³; bands 2..16 all ~36). Ported verbatim to the tcgen05 kernel
-   (`gemm_tcgen05_256_coal.cu` now uses the same `swizzleWorkgroup` band
-   mapping, band passed as argv[9]) it gives only **~3%** (29.0→29.9) — because
-   with 1 CTA/SM there are no co-resident CTAs to share a band. l2swiz is the
-   *symptom-reducer* of low occupancy, not a cure. (Our earlier raster attempt
-   used a different group-tile mapping that did nothing; this verbatim port is
-   the one that works, and it still can't substitute for occupancy.)
+   (`gemm_tcgen05_256_coal.cu` uses the same `swizzleWorkgroup` band mapping,
+   band = argv[9]) it gives only **~3%** (29.0→29.9) with 1 CTA/SM. (Our earlier
+   raster attempt used a different group-tile mapping that did nothing.)
 
-**So the tcgen05 path is latency/occupancy bound, not at a bandwidth wall.** The
-lever is to give each SM multiple resident MMAs — either a smaller TMEM per CTA
-so 2+ fit, or a 2-CTA cluster (which combines co-resident overlap with 256
-FLOP/B). The clean target for "≥ the shipped 36 TF/s" is 2 CTAs/SM at a 128×256
-tile (256 TMEM cols each, 2×32 KiB×stages of smem).
+#### Step 5: tcgen05 is HARD-CAPPED at 1 CTA/SM — occupancy via co-residency is impossible (2026-12-14)
 
-**Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
+Acting on step 4, `gemm_tcgen05_128x256.cu` halves the tile to 128×256 (256 TMEM
+columns, 96 KiB smem) specifically to fit two CTAs. It is **correct (bad=0)** but
+the occupancy never materializes:
+
+- `cuOccupancyMaxActiveBlocksPerMultiprocessor` returns **1** at every smem size
+  (114000, 120000) — and still 1 with `kTmemCols` cut to 128. Registers are
+  trivial (54/thread).
+- Measured 1 CTA/SM (smem 120000) vs 2 CTA/SM (114000) is **identical**
+  (4096³ 25.6 vs 25.6; 1024³ 8.9 vs 8.9).
+
+So **a tcgen05 TMEM allocation reserves the whole SM**; the driver will not
+co-schedule a second TMEM-using CTA. This is precisely why the shipped kernel can
+run 2 CTAs/SM — mma.sync uses no TMEM. Consequences:
+
+- The 128×256 tile is a net loss (25.6 vs the 256×256's 29.6 at 4096³): its
+  intensity is M·N/(M+N) = 85 FLOP/B vs 128, i.e. more DRAM traffic, and it did
+  **not** gain occupancy. Do not shrink the tile to "fit two CTAs" — it cannot.
+- **Occupancy for tcgen05 can only come from inside one CTA** (multiple in-flight
+  MMAs via per-slot barriers — the CUTLASS sm100 pipeline scheme) or from a
+  **2-CTA cluster** (`cta_group::2`: 256 FLOP/B + DSMEM, the CUTLASS
+  `s256x256x64` design; full protocol in the `tcgen05-2sm-cluster-protocol`
+  memory note). The cluster is the higher-value target.
+
+**Bugs that wedged the board (now 6 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
 and arrives a barrier init'd for 1 four times — parity never flips;
 one warp + bounded `try_wait`. (2) The epilogue wrote C at the *tile* width row
