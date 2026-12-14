@@ -202,26 +202,34 @@ int main(int argc, char **argv) {
 
     CUevent e0, e1; cuEventCreate(&e0, 0); cuEventCreate(&e1, 0);
     float bestTc = 1e9f, bestCb = 1e9f;
+    bool cublasOk = true;
     for (int r = 0; r < reps; ++r) {
         // tcgen05  (record time around a single launch)
         cuEventRecord(e0, 0);
         cuLaunchKernel(fn, grid.x, grid.y, 1, 128, 1, 1, smem, 0, params, 0);
         cuEventRecord(e1, 0); cuEventSynchronize(e1);
         float ms; cuEventElapsedTime(&ms, e0, e1); if (ms < bestTc) bestTc = ms;
-        // cuBLAS
-        cuEventRecord(e0, 0);
-        CUBLAS(cublasLtMatmul(lt, op, &alpha, (const void *)dB, Bd, (const void *)dA, Ad,
-                              &beta, (void *)dC, Cd, (void *)dC, Cd, nullptr, nullptr, 0, 0));
-        cuEventRecord(e1, 0); cuEventSynchronize(e1);
-        cuEventElapsedTime(&ms, e0, e1); if (ms < bestCb) bestCb = ms;
+        // cuBLAS (tolerate unsupported shapes: still report the tcgen05 time)
+        if (cublasOk) {
+            cuEventRecord(e0, 0);
+            cublasStatus_t cs = cublasLtMatmul(lt, op, &alpha, (const void *)dB, Bd, (const void *)dA, Ad,
+                                  &beta, (void *)dC, Cd, (void *)dC, Cd, nullptr, nullptr, 0, 0);
+            cuEventRecord(e1, 0); cuEventSynchronize(e1);
+            if (cs != CUBLAS_STATUS_SUCCESS) { printf("  (cuBLAS unsupported here: status %d)\n", (int)cs); cublasOk = false; }
+            else { cuEventElapsedTime(&ms, e0, e1); if (ms < bestCb) bestCb = ms; }
+        }
     }
     double flops = 2.0 * M * N * K;
     double tcTf = flops / bestTc / 1e9, cbTf = flops / bestCb / 1e9;
     printf("interleaved, same clock window (min of %d):\n", reps);
     printf("  tcgen05 f16 %dx%dx%d : %8.3f ms  %6.1f TF/s\n", M, N, K, bestTc, tcTf);
-    printf("  cuBLAS  f16 %dx%dx%d : %8.3f ms  %6.1f TF/s\n", M, N, K, bestCb, cbTf);
-    printf("  tcgen05 / cuBLAS = %.2fx   (%.0f%% of cuBLAS)\n", tcTf / cbTf,
-           100.0 * tcTf / cbTf);
+    if (cublasOk) {
+        printf("  cuBLAS  f16 %dx%dx%d : %8.3f ms  %6.1f TF/s\n", M, N, K, bestCb, cbTf);
+        printf("  tcgen05 / cuBLAS = %.2fx   (%.0f%% of cuBLAS)\n", tcTf / cbTf,
+               100.0 * tcTf / cbTf);
+    } else {
+        printf("  (cuBLAS timing unavailable for this shape)\n");
+    }
     (void)aN2;
     return 0;
 }

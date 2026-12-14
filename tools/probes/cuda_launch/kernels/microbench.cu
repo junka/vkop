@@ -19,6 +19,23 @@ extern "C" __global__ void vkop_bw_copy(const float4 *__restrict__ src,
     for (; i < n4; i += stride) dst[i] = src[i];
 }
 
+// Read-only streaming sum. The GEMM staging is read-dominated (A/B in, C out is
+// tiny), so the read-only ceiling -- not the copy r+w number -- is the wall a
+// well-fed GEMM actually hits. Each thread reads float4s and folds them into a
+// register; a single store at the end keeps it from being optimised away.
+extern "C" __global__ void vkop_bw_read(const float4 *__restrict__ src,
+                                        size_t n4, float *__restrict__ out) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (; i < n4; i += stride) {
+        float4 v = src[i];
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    float s = acc.x + acc.y + acc.z + acc.w;
+    if (s == 1.2345e30f) out[0] = s; // never true; defeats DCE
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #include <cute/tensor.hpp>
 #include <cute/atom/mma_atom.hpp>

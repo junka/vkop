@@ -890,6 +890,42 @@ above; cuBLAS stays at 132 TF/s.) Note the bench `tile` arg: run the 256-tile
 kernels with a trailing `0 0 256`, or the grid is 4×4 instead of 2×2 and every
 result is garbage — that alone produced a false "bad=123 regression" once.
 
+#### Step 3: coalesced staging — +41%, and the single-CTA roofline reached (2026-12-14)
+
+**The staging loads were scattered and wasting ~2× DRAM traffic.**
+`gemm_tcgen05_256.cu` (and every earlier kernel) assigned each thread a fixed
+stride of the global tile (`idx = threadIdx.x * per`), so at any instant a
+warp's 32 cp.async requests were 2·K·2 bytes apart for A and 512 bytes apart
+for B — 32 distinct 32 B sectors, 16 of 32 B used per sector. `gemm_tcgen05_256_coal.cu`
+assigns the flat global chunk index round-robin (`g = it*kThreads + lane`), so
+consecutive lanes fetch consecutive 16 B chunks of the same row: two full 128 B
+lines per warp step. The swizzled smem target is applied per element exactly as
+before, so the descriptor is unchanged (bad=0). Measured:
+
+| shape | 256-tile (scattered) | **coalesced** | gain |
+|---|---|---|---|
+| 1024³ | 6.4 TF/s | 7.5 | +17% |
+| 2048³ | 14.3 | 18.0 | +26% |
+| 4096³ | 21.0 | **29.6** | **+41%** |
+
+**Read-only HBM is 245 GB/s** (new `bwread` microbench mode), the same as the
+copy r+w number, so there is no hidden read headroom. A 256×256 tile has a fixed
+**128 FLOP/B** intensity (only M×N sets it; K cancels; 256×256 is the fp32-TMEM
+accumulator cap), so the single-CTA DRAM roofline is 245 GB/s × 128 ≈ **31.4
+TF/s**. At 4096³ the coalesced kernel is **29.6 = 94% of that roofline** and has
+**zero L2 reuse** (a fixed-K=4096 sweep saturates at ~29 TF/s and never exceeds
+it; every raster group order — including `16×1` where all 16 M-tiles share one
+2 MB B panel — is flat within 1%). So the single-CTA path is now at its wall.
+
+**The only way past it is 2-CTA clusters.** A `cta_group::2` 256×256 atom spans
+two SMs' TMEM, giving 256×256 (or 128×512) outputs with half the A/B re-reads →
+256 FLOP/B → a 250 GB/s HBM**pair** × 256 ≈ 60+ TF/s roofline. That is what
+cuBLAS's `s256x256x64` cluster does (132 TF/s at 4096³, which needs ~4× L2 reuse
+on top of the cluster). The cluster + DSMEM barrier mechanism was already
+verified on Thor (`cluster_probe.cu`, `dsmem_probe.cu`); the next step is the
+2-CTA UMMA GEMM itself. Small output shapes (1024²×K → 18.7) additionally lose
+to occupancy/tail effects, separate from the bandwidth wall.
+
 **Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
 and arrives a barrier init'd for 1 four times — parity never flips;

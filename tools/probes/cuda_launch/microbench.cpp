@@ -53,6 +53,30 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (!strcmp(mode, "bwread")) {
+        long MB = argc > 3 ? atol(argv[3]) : 512;
+        int reps = argc > 4 ? atoi(argv[4]) : 30;
+        size_t bytes = (size_t)MB << 20, n4 = bytes / 16;
+        void *a, *o; DRV(cuMemAlloc((CUdeviceptr *)&a, bytes));
+        DRV(cuMemAlloc((CUdeviceptr *)&o, 16));
+        DRV(cuMemsetD8((CUdeviceptr)a, 2, bytes));
+        CUfunction f = getfn(mod, "vkop_bw_read");
+        int blocks = 14 * 8, threads = 256;
+        void *p[] = {&a, &n4, &o};
+        cuLaunchKernel(f, blocks, 1, 1, threads, 1, 1, 0, 0, p, 0);
+        DRV(cuCtxSynchronize());
+        float best = 1e9f;
+        for (int r = 0; r < reps; ++r) {
+            cuEventRecord(e0, 0);
+            cuLaunchKernel(f, blocks, 1, 1, threads, 1, 1, 0, 0, p, 0);
+            cuEventRecord(e1, 0); cuEventSynchronize(e1);
+            float ms; cuEventElapsedTime(&ms, e0, e1); if (ms < best) best = ms;
+        }
+        double gbps = bytes / (best * 1e-3) / 1e9; // read only
+        printf("BW read %ld MB: %.3f ms  %.1f GB/s (read-only)\n", MB, best, gbps);
+        return 0;
+    }
+
     // mma mode
     int ctas = argc > 3 ? atoi(argv[3]) : 14;
     int iters = argc > 4 ? atoi(argv[4]) : 2000;
