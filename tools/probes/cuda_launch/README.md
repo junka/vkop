@@ -862,10 +862,21 @@ deterministic low-bit readback). So the 2-CTA cluster + TMA route is *open*, but
 the 256×256 single-CTA tile already captures the intensity half of its benefit
 without the risk.
 
-**A 3-stage ring prefetch (`gemm_tcgen05_256_s3.cu`) is written but BROKEN — it
-deadlocks and wedges the board; do not run it.** Fixing the ring's slot-reuse
-barrier + `wait_group` accounting is the next step to attack the now latency-bound
-kernel.
+**A 3-stage ring prefetch (`gemm_tcgen05_256_s3.cu`) is BROKEN — it deadlocks and
+wedges the board; do not run it.** It used per-slot barriers with *conditional*
+waits and a drain loop; that divergence from the proven protocol is the fault.
+
+**`gemm_tcgen05_256_s3b.cu` is the low-risk rewrite, compiled and schedule-checked
+but not yet run on hardware (board wedged by the s3 test above).** It keeps the
+*exact* single-mbarrier discipline proven in `gemm_tcgen05_256.cu` — one
+`tcgen05.commit` per iteration and one `wait_bar` of MMA(c-1) at the top of the
+next, so the barrier has ≤1 outstanding arrival and flips once per chunk — and
+only adds a third buffer + prefetch distance 2 (stage chunk c+2 into the slot
+MMA(c-1) just freed, three cp.async groups in flight, `wait_group 2` retires
+chunk c). `pipeline_sim.cpp` validates the data-ready (D) and slot-free (S)
+invariants for nchunks ∈ {1,2,3,4,5,8,64}; SASS has 72 `LDGSTS.E.128`, 3
+`LDGDEPBAR`, `DEPBAR.LE` 2/1/0, 15 `UTCHMMA`. Whether distance-2 prefetch lifts
+the now latency-bound 21.6 TF/s is the open measurement.
 
 **Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×

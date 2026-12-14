@@ -110,13 +110,23 @@ vkop_tcgen05_gemm_f16_256s3(const __half *__restrict__ A,
     }
     const int a_row0 = tile_m * kM, b_col0 = tile_n * kN;
 
-    __shared__ __align__(8) uint64_t mma_bar;
+    // One mbarrier PER STAGE, not one shared. The UMMA is async: with a single
+    // barrier, commits for two different chunks can both land before either is
+    // waited, advancing the phase by 2 (same parity) so a later try_wait.parity
+    // can never match -> the drain spins and wedges the board. With a barrier
+    // per slot, each slot's commit and wait strictly alternate (a slot is only
+    // refilled after its own previous MMA is confirmed done), so no barrier ever
+    // has more than one outstanding arrival and parity stays exact.
+    __shared__ __align__(8) uint64_t mma_bar[kStages];
     __shared__ int fail_flag;
     if (threadIdx.x == 0) {
         fail_flag = 0;
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(sm_u(&mma_bar)));
+        for (int s = 0; s < kStages; ++s)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(sm_u(&mma_bar[s])));
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
+    uint32_t mma_phase[kStages] = {0, 0, 0};
+    bool slot_commit[kStages] = {false, false, false};
     __shared__ __align__(8) uint32_t tmem_sh[1];
     if (warp == 0)
         asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 "
@@ -150,32 +160,30 @@ vkop_tcgen05_gemm_f16_256s3(const __half *__restrict__ A,
     };
 
     const int nchunks = (K + kBK - 1) / kBK;
-    // Prologue: pre-load chunks 0 .. kStages-2 (slots 0..kStages-2).
+    // Prologue: pre-load chunks 0 .. kStages-2 into slots 0..kStages-2, one
+    // cp.async group each.
     int pro = nchunks < kStages - 1 ? nchunks : kStages - 1;
     for (int c = 0; c < pro; ++c) {
         stage(c * kBK, mkA(c % kStages), mkB(c % kStages));
         asm volatile("cp.async.commit_group;\n");
     }
-    int inflight = pro; // committed cp.async groups not yet consumed
+    int inflight = pro; // cp.async groups committed but not yet waited on
 
-    uint32_t phase = 0; // mma_bar phase: one flip per completed chunk-MMA
-    int mma_committed = 0, mma_waited = 0;
     bool first = true;
     bool ok = true;
     for (int c = 0; c < nchunks && ok; ++c) {
-        // Wait until chunk c's group has landed; keep younger groups flying.
-        // cp.async.wait_group needs an immediate, so switch on the (<=kStages-1)
-        // pending count.
+        const int cur = c % kStages;
+        // Wait until chunk c's group has landed (cp.async.wait_group needs an
+        // immediate, and inflight <= kStages-1 = 2 here).
         switch (inflight > 0 ? inflight - 1 : 0) {
         case 0: asm volatile("cp.async.wait_group 0;\n"); break;
         case 1: asm volatile("cp.async.wait_group 1;\n"); break;
         default: asm volatile("cp.async.wait_group 2;\n"); break;
         }
         if (inflight > 0) inflight--;
-        __syncthreads(); // stage c fully visible
+        __syncthreads(); // slot cur fully visible to all threads
 
-        // ---- UMMA over chunk c (one warp) ----
-        const int cur = c % kStages;
+        // ---- UMMA over chunk c, committed to THIS slot's barrier (one warp) ----
         if (warp == 0) {
             Tensor ca = mkA(cur);
             Tensor cb = mkB(cur);
@@ -192,29 +200,32 @@ vkop_tcgen05_gemm_f16_256s3(const __half *__restrict__ A,
             asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
             if (threadIdx.x == 0)
                 asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one."
-                             "shared::cluster.b64 [%0];\n" ::"r"(sm_u(&mma_bar)));
+                             "shared::cluster.b64 [%0];\n" ::"r"(sm_u(&mma_bar[cur])));
         }
-        mma_committed++;
-        // Fill the slot chunk c-1 used with chunk c+kStages-1, once that MMA
-        // (which reads the slot) is complete. This overlaps the next MMAs.
+        slot_commit[cur] = true;
+
+        // Refill the slot of chunk c-1 (slot (c-1)%S) with chunk c+kStages-1,
+        // but only after chunk c-1's MMA (which read that slot) is done. Its
+        // barrier is mma_bar[(c-1)%S]; wait then reuse. This is the only place a
+        // slot is overwritten, and it always follows a confirmed MMA on the same
+        // barrier -> commit/wait strictly alternate per barrier.
         if (c + kStages - 1 < nchunks) {
-            if (c >= 1) {
-                if (!wait_bar(sm_u(&mma_bar), phase)) { ok = false; break; }
-                phase ^= 1;
-                mma_waited++;
+            int prev = (c - 1 + kStages) % kStages; // slot of chunk c-1 (only if c>=1)
+            if (c >= 1 && slot_commit[prev]) {
+                if (!wait_bar(sm_u(&mma_bar[prev]), mma_phase[prev])) { ok = false; break; }
+                mma_phase[prev] ^= 1;
+                slot_commit[prev] = false;
             }
-            const int fill = (c + kStages - 1) % kStages;
+            int fill = (c + kStages - 1) % kStages;
             stage((c + kStages - 1) * kBK, mkA(fill), mkB(fill));
             asm volatile("cp.async.commit_group;\n");
             inflight++;
         }
     }
-    // Drain: complete every MMA commit that has not been waited on yet, so the
-    // epilogue sees the full accumulation. mbarrier phases advance one per MMA.
-    while (ok && mma_waited < mma_committed) {
-        if (!wait_bar(sm_u(&mma_bar), phase)) { ok = false; break; }
-        phase ^= 1;
-        mma_waited++;
+    // Drain: wait every slot's final MMA so the epilogue sees the full
+    // accumulation. Per-barrier, so exact.
+    for (int s = 0; s < kStages && ok; ++s) {
+        if (slot_commit[s] && !wait_bar(sm_u(&mma_bar[s]), mma_phase[s])) ok = false;
     }
     if (!ok) fail_flag = 1;
     __syncthreads();
