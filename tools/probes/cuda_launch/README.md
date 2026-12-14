@@ -1623,6 +1623,55 @@ engine (TMA) are necessary but not sufficient; the scheduler is the rest.
 no wedge. The path to 90 %+ is now purely the **persistent L2-tiled scheduler**,
 not the pipeline — a clean, separate next stage (stage C-2).
 
+#### Step 12: The real limiter was the *epilogue* (local-memory spill), not L2 — 26 % → 40 % (2026-12-14)
+
+Chasing "L2 reuse" first (a persistent kernel, `gemm_tcgen05_2sm_v10_persist.cu`)
+**regressed** (29 vs 34 TF/s) — round-robin tile assignment plus a per-tile
+`epi_bar`+`cluster_sync` that bought no reuse. That sent me back to *measure*
+instead of assume. Two probes reframed everything:
+
+**(a) Read-only HBM bandwidth** (`bw_read_probe.cu`, pure streaming reads):
+243 GB/s at 1 GiB and 128 MiB (the real HBM *read* peak), but **803 GB/s at 16
+MiB** (fits the 24 MB L2). So L2 gives ~3.3× — and the 4096³ working set (128 MB)
+does *not* fit, but 2048³'s (16 MB) does.
+
+**(b) Epilogue isolation** (`gemm_tcgen05_2sm_v11_noepi.cu`, `-DNOEPI` skips the
+global store):
+
+| 4096² | epi | **no-epi** | epi share |
+|---|---|---|---|
+| K=64 | 2.50 ms | 0.37 ms | **85 %** |
+| K=4096 | 4.04 ms | 2.33 ms | **43 %** |
+
+Even at K=4096 the epilogue was **43 % of wall time**, and with it removed the
+mainloop already runs 2.33 ms = **59 TF/s**. So v8's 34 TF/s was *not* a DRAM
+wall — the epilogue was.
+
+**Root cause:** v8's epilogue loaded the whole 128×256 accumulator slab into
+`rAcc` = 256 floats/thread (1 KiB). `ptxas -v` shows it **spilled as a 1040-byte
+stack frame** (local memory) → a fully serial TMEM→local→gmem path at ~6.7 µs/tile,
+and the register→gmem map is uncoalesced (lanes own different rows).
+
+**Fix** (`gemm_tcgen05_2sm_v12_epi.cu`): chunk the epilogue along N (64-col steps),
+TMEM→regs in small pieces, convert to fp16 and **stage through the now-free smem
+ring**, then a coalesced 16-byte-vector global store. `ptxas`: 1040 → **16-byte
+stack, 0 spills**, 88 regs. Cost: epilogue 2.13 ms → 0.36 ms (K=64), i.e. **~6×**;
+stack/coalescing, not the tensor-core path, was the whole story.
+
+| size | v8 (spilled epi) | **v12 (fixed epi)** | % cuBLAS |
+|---|---|---|---|
+| 1024³ | 10.4 (17 %) | **24.0** | 41 % |
+| 2048³ | 21.2 (17 %) | **45.5** | 36 % |
+| 4096³ | 34.1 (26 %) | **49.5–50.4** | **40 %** |
+
+Bit-exact (`bad=0`) everywhere, no wedge. **One epilogue fix: 26 % → 40 % of
+cuBLAS** (2.5× over the original cp.async v3). The remaining walls are now
+distinct and small: the mainloop is ~1.8× L2 reuse already (no-epi runs 1 GB /
+2.33 ms = 439 GB/s > 243 HBM peak, from the 7 co-resident clusters sharing A
+rows), and 50→59 TF/s is the last 19 % of epilogue-overlap. Pushing past 59 needs
+the true persistent L2-tiled scheduler; the epilogue fix was the prerequisite
+that makes its payoff real.
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the

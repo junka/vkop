@@ -86,15 +86,25 @@ int main(int argc, char **argv) {
     attr[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
     attr[0].value.clusterDim.x = 2; attr[0].value.clusterDim.y = 1; attr[0].value.clusterDim.z = 1;
     CUlaunchConfig cfg;
-    cfg.gridDimX = 2; cfg.gridDimY = N / kN; cfg.gridDimZ = M / kM;
+    // Persistent kernels (v10) read gridDim.x/2 as the cluster count and stride
+    // over tiles in x only -> launch gridDim.x = 2*nclusters, y=z=1. The
+    // non-persistent kernels (v5/v8) index tiles by blockIdx.y/z -> grid over
+    // (2, N/kN, M/kM). Argv 9 selects nclusters (0 => non-persistent layout).
+    int nclusters = argc > 9 ? atoi(argv[9]) : 0;
+    const bool persistent = nclusters > 0;
+    if (persistent) {
+        cfg.gridDimX = 2 * nclusters; cfg.gridDimY = 1; cfg.gridDimZ = 1;
+    } else {
+        cfg.gridDimX = 2; cfg.gridDimY = N / kN; cfg.gridDimZ = M / kM;
+    }
     cfg.blockDimX = 128; cfg.blockDimY = 1; cfg.blockDimZ = 1;
     cfg.sharedMemBytes = smem; cfg.hStream = 0;
     cfg.attrs = attr; cfg.numAttrs = 1;
 
     auto launch = [&]() { return cuLaunchKernelEx(&cfg, fn, params, nullptr); };
     CUresult lr = launch();
-    printf("launch=%d grid=(%d,%d,%d) cluster=(2,1,1) smem=%d swz=%d\n",
-           (int)lr, cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ, smem, l2swiz);
+    printf("launch=%d grid=(%d,%d,%d) cluster=(2,1,1) smem=%d swz=%d ncl=%d\n",
+           (int)lr, cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ, smem, l2swiz, nclusters);
     if (lr) return 2;
     DRV(cuCtxSynchronize());
 
