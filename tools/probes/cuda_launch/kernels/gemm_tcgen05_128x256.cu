@@ -65,13 +65,19 @@ vkop_tcgen05_gemm_f16_128x256(const __half *__restrict__ A,
     extern __shared__ char smem_raw[];
     // The SW128 swizzle atom repeats every 1024 B, so align the pool to 1024 B.
     // A stage is kM*kBK halfs (16 KiB); B stage is kBK*kN halfs (32 KiB) -- they
-    // DIFFER for a rectangular 128x256 tile, so space them by their own sizes,
-    // not a shared kTileHalfs (that overlapped sB[1] inside sB[0] -> garbage).
+    // DIFFER for a rectangular 128x256 tile, so space them by their own sizes.
+    //
+    // CB POOL SIZE: the pool is exactly 2*kAStage + 2*kBStage = 98304 B, but the
+    // forward alignment shift below can move it up by up to 1008 B if smem_raw
+    // is not already 1024-aligned. So the LAUNCH MUST REQUEST AT LEAST 99328 B
+    // (pool + 1024). Launching with exactly 98304 overruns the allocation and
+    // wedges the board. Use 114000 for 2 CTAs/SM (2*114000<233472) or 120000 to
+    // force 1 CTA/SM.
     uint32_t sbase = (uint32_t)__cvta_generic_to_shared(smem_raw);
     uint32_t aligned = (sbase + 1023u) & ~1023u;
     Elm *pool = (Elm *)(smem_raw + (aligned - sbase));
-    constexpr int kAStage = kM * kBK;   // 8192 halfs
-    constexpr int kBStage = kBK * kN;   // 16384 halfs
+    constexpr int kAStage = kM * kBK;   // 8192 halfs (16 KiB)
+    constexpr int kBStage = kBK * kN;   // 16384 halfs (32 KiB)
     Elm *sA[2] = {pool + 0 * kAStage, pool + 1 * kAStage};
     Elm *sB[2] = {pool + 2 * kAStage + 0 * kBStage, pool + 2 * kAStage + 1 * kBStage};
 
