@@ -17,11 +17,12 @@ static float wpat(int j){ return (float)((j % 7) - 3); }
 int main(int argc,char**argv){
   const char* cub = argc>1?argv[1]:"gemm_swz_s3.cubin";
   int M=argc>2?atoi(argv[2]):512, N=argc>3?atoi(argv[3]):512, K=argc>4?atoi(argv[4]):512;
-  int KS=1; int l2=0;
+  int KS=1; int l2=argc>5?atoi(argv[5]):0;
   DRV(cuInit(0));
   CUdevice dev; DRV(cuDeviceGet(&dev,0));
   CUcontext ctx;
   DRV(cuDevicePrimaryCtxRetain(&ctx, dev));   // CUDA 13: cuCtxCreate is v4
+  DRV(cuCtxSetCurrent(ctx));                   // make it current or cuModuleLoad = INVALID_CONTEXT
   CUmodule mod; DRV(cuModuleLoad(&mod,cub));
   CUfunction fn; DRV(cuModuleGetFunction(&fn,mod,"vkop_gemm_f16_swz"));
   // opt in to the full 228 KiB dynamic smem (the point of this path)

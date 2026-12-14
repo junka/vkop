@@ -94,13 +94,30 @@ vkop_tcgen05_gemm_f16_256c(const __half *__restrict__ A,
     // so a group shares its A rows / B cols in L2 and cuts DRAM traffic ~4x.
     // (Useless at 128x128 where the group working set blew past L2.) Exact
     // bijection; the host guarantees gridM%GM==0 == gridN%GN==0.
+    // L2-aware CTA rasterization, ported verbatim from the shipped cp.async
+    // kernel gemm_f16_swz.cu's swizzleWorkgroup. The default x-fastest launch
+    // (grid.x = N tiles, grid.y = M tiles) puts one wavefront of CTAs on a
+    // single M row, so B's column block is read by every M row but evicted
+    // before the next arrives. Remap so a concurrent band covers a compact
+    // gridM x l2swiz rectangle: B blocks stay resident across M rows. `GN` is
+    // reused as the band width l2swiz (N tiles per band); 0 = plain row-major.
+    // Measured +14% on the shipped kernel at 4096^3 (l2swiz 2..16 all ~36 TF/s);
+    // our prior raster experiments used a different (group-tile) mapping that
+    // did nothing -- this is the version that measurably works.
     int tile_m = tile_m0, tile_n = tile_n0;
-    if (GM > 0 && GN > 0) {
-        const int gridM = gridDim.y, gridN = gridDim.x;
-        int lin = blockIdx.y * gridN + blockIdx.x;
-        int per = GM * GN, gid = lin / per, rem = lin % per, ng = gridN / GN;
-        tile_m = (gid / ng) * GM + rem / GN;
-        tile_n = (gid % ng) * GN + rem % GN;
+    if (GN > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y, sw_ = (uint)GN;
+        if (gN_ > sw_) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = sw_ * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * sw_;
+            const uint bandW_ = min(sw_, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            tile_m = (int)tm_;
+            tile_n = (int)(bandN0_ + idx_ - tm_ * bandW_);
+        }
     }
     const int a_row0 = tile_m * kM, b_col0 = tile_n * kN;
 

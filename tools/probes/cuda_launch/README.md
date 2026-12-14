@@ -909,22 +909,49 @@ before, so the descriptor is unchanged (bad=0). Measured:
 | 4096³ | 21.0 | **29.6** | **+41%** |
 
 **Read-only HBM is 245 GB/s** (new `bwread` microbench mode), the same as the
-copy r+w number, so there is no hidden read headroom. A 256×256 tile has a fixed
-**128 FLOP/B** intensity (only M×N sets it; K cancels; 256×256 is the fp32-TMEM
-accumulator cap), so the single-CTA DRAM roofline is 245 GB/s × 128 ≈ **31.4
-TF/s**. At 4096³ the coalesced kernel is **29.6 = 94% of that roofline** and has
-**zero L2 reuse** (a fixed-K=4096 sweep saturates at ~29 TF/s and never exceeds
-it; every raster group order — including `16×1` where all 16 M-tiles share one
-2 MB B panel — is flat within 1%). So the single-CTA path is now at its wall.
+copy r+w number, so there is no hidden read headroom. At 4096³ the coalesced
+kernel is 29.6 TF/s and moves 228 GB/s of raw traffic — which *looked* like 93%
+of the 245 ceiling with zero L2 reuse, suggesting a single-CTA roofline of
+245·128 ≈ 31.4 TF/s. **That conclusion is wrong — see Step 4: the shipped
+cp.async kernel reaches 36 TF/s = 2.0× the "ceiling" effective bandwidth on the
+same board, by running 3 CTAs/SM.** A single CTA that owns all of TMEM and
+128 KiB of smem cannot hide load latency and cannot share L2 across co-resident
+tiles, so it is latency/occupancy bound, not at a bandwidth wall.
 
-**The only way past it is 2-CTA clusters.** A `cta_group::2` 256×256 atom spans
-two SMs' TMEM, giving 256×256 (or 128×512) outputs with half the A/B re-reads →
-256 FLOP/B → a 250 GB/s HBM**pair** × 256 ≈ 60+ TF/s roofline. That is what
-cuBLAS's `s256x256x64` cluster does (132 TF/s at 4096³, which needs ~4× L2 reuse
-on top of the cluster). The cluster + DSMEM barrier mechanism was already
-verified on Thor (`cluster_probe.cu`, `dsmem_probe.cu`); the next step is the
-2-CTA UMMA GEMM itself. Small output shapes (1024²×K → 18.7) additionally lose
-to occupancy/tail effects, separate from the bandwidth wall.
+#### Step 4: the shipped cp.async (mma.sync) kernel is FASTER — occupancy is the lever (2026-12-14)
+
+The shipped `gemm_f16_swz.cu` (mma.sync m16n8k16, 128×128 CTA tile, 4 warps,
+64 KiB smem at STAGES=4) beats the tcgen05 kernel on this board, at every size:
+
+| shape | shipped cp.async s4 | shipped + l2swiz | coalesced tcgen05 |
+|---|---|---|---|
+| 2048³ | 28.7 TF/s | — | 18.0 |
+| 4096³ | 31.5 | **36.0** | 29.0 |
+
+Two independent, borrowable reasons:
+
+1. **Occupancy: 3 CTAs/SM vs our 1.** Thor has 233 KB smem/SM and 65536 regs/SM;
+   the shipped kernel (64 KiB, 4 warps) fits **3 co-resident CTAs**, so 42 CTAs
+   run across 14 SMs and hide each other's load latency. The tcgen05 kernel's
+   256×256 tile uses all 512 TMEM columns + 128 KiB smem → exactly **1 CTA/SM**,
+   14 CTAs, nothing to overlap. Effective bandwidth: shipped 494 GB/s at 4096³ =
+   **2.0× the 245 GB/s HBM ceiling** (L2 reuse across co-resident CTAs); ours
+   228 GB/s = 0.9×. The 2× is not a scheduling trick, it is co-resident reuse.
+
+2. **l2swiz (L2-aware CTA rasterization): +14% on the shipped kernel** (31.5→36.0
+   at 4096³; bands 2..16 all ~36). Ported verbatim to the tcgen05 kernel
+   (`gemm_tcgen05_256_coal.cu` now uses the same `swizzleWorkgroup` band
+   mapping, band passed as argv[9]) it gives only **~3%** (29.0→29.9) — because
+   with 1 CTA/SM there are no co-resident CTAs to share a band. l2swiz is the
+   *symptom-reducer* of low occupancy, not a cure. (Our earlier raster attempt
+   used a different group-tile mapping that did nothing; this verbatim port is
+   the one that works, and it still can't substitute for occupancy.)
+
+**So the tcgen05 path is latency/occupancy bound, not at a bandwidth wall.** The
+lever is to give each SM multiple resident MMAs — either a smaller TMEM per CTA
+so 2+ fit, or a 2-CTA cluster (which combines co-resident overlap with 256
+FLOP/B). The clean target for "≥ the shipped 36 TF/s" is 2 CTAs/SM at a 128×256
+tile (256 TMEM cols each, 2×32 KiB×stages of smem).
 
 **Bugs that wedged the board (3 reboots), all recorded:** (1) `cute::gemm`'s SM100
 atom self-elects **one lane per warp**, so a 4-warp issue loop fires the MMA 4×
