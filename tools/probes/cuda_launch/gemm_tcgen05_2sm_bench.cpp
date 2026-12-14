@@ -129,5 +129,17 @@ int main(int argc, char **argv) {
         printf("  cuBLAS      f16 %dx%dx%d : %8.3f ms  %6.1f TF/s\n", M, N, K, bestCb, cbTf);
         printf("  2SM / cuBLAS = %.2fx  (%.0f%%)\n", tcTf / cbTf, 100.0 * tcTf / cbTf);
     }
+    // If this is an instrumented kernel, read back its phase timers.
+    CUdeviceptr dg; size_t gsz;
+    if (cuModuleGetGlobal(&dg, &gsz, mod, "vkop_v4_timing") == CUDA_SUCCESS && gsz >= 4 * 8) {
+        unsigned long long tt[4] = {0, 0, 0, 0};
+        cuMemcpyDtoH(tt, dg, 4 * 8);
+        double smhz = 1.5e9;  // Thor SM ~1.5 GHz (clock64 ticks); ratio-only is fine
+        unsigned long long nc = tt[3] ? tt[3] : 1;
+        printf("  [v4 timing, 1 cluster] chunks=%llu  per-chunk: "
+               "arrival+sync=%.3f us  mma=%.3f us  refill=%.3f us\n",
+               tt[3], tt[0] / (double)nc / smhz * 1e6,
+               tt[1] / (double)nc / smhz * 1e6, tt[2] / (double)nc / smhz * 1e6);
+    }
     return 0;
 }

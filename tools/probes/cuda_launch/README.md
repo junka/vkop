@@ -677,6 +677,44 @@ PTX still loads (the `[K][N]` entries stay required). `try_cuda` admits
 bodies have no `[N][K]` staging, and the TMA / libcuda-fallback arms decline a
 transposed B explicitly (their descriptors and imports assume `[K, N]`).
 
+### M remainder: a tail tile smaller than 128 rows, 2026-12-14
+
+Every arm used to require `M % 128 == 0`, so a model whose row count is not a
+multiple of the tile reached **no** bridge arm at all. H3's DiT runs 2050 rows
+(2050 % 128 == 2) and its reduced shape 672 (672 % 128 == 32); both fell back
+to the Vulkan coopmat path, which is ~4x slower than the bridge on Ada.
+
+The kernel now pads M up to whole 128-row tiles in the *launch* (`gy =
+ceil(M/128)`) and handles the overhang in the last tile:
+
+  * **A staging** compares each chunk's source row against the tile's valid
+    count and stages zeros for rows past M instead of a cp.async. It is a
+    predicate, not a branch around cp.async, because an unbalanced async group
+    would corrupt the `wait_group` count; zeros are also what keep the K sum
+    honest (the mma still consumes those rows, and a zero keeps its
+    contribution at 0).
+  * **Epilogues** write only the valid rows: `store_epi` bounds its stream-out
+    loop by `rows_left` instead of `BM`, and the s8x8 / split-K direct stores
+    test the fragment's row halves.
+  * B needs no mask — `N % 128 == 0` is still required, a partial *column*
+    block would need B and every epilogue masked, and no measured shape needed
+    it.
+
+The whole tail path is behind `const bool tail = bm + BM > M`, which is
+false for every CTA of an aligned launch, so the aligned code compiles to the
+same instructions it did before (the hoisted A walk that was worth 66 -> 74
+TF/s is untouched on that path). Split-K is **refused** when `M % 128 != 0`
+(`gemm_f16_eligible`): the partials table is `[ks, M, N]` and masking it per
+split is a cost no measured shape needed, so a tail runs `ks=1`. The TMA arm
+also declines a tail (it is the identity single-stage kernel with no mask).
+
+Correctness, `m_tail_probe.cu`, 7 M values (2050, 672, 129, 128, 256, 257,
+1151) x 6 arms (fp16 `[K][N]`, fp16 `[N][K]`, bf16, int8 weight, int4, int8 x
+int8), CPU reference: **0 bad on all 42 cases** (fp16/bf16/s8x8 worst rel
+1e-03, int8 weight 3e-03; int4's absolute error is 3e-03 on a ~8 refmax -- its
+report's relative column is against a near-zero denominator). The M=128 rows
+confirm the aligned path is unchanged.
+
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
 Thor (GB10B, `cc 10.1`, 14 SM, driver 581.4.0, standard Vulkan 1.4.311) does
@@ -1368,6 +1406,72 @@ of cuBLAS (step 8). Closing the gap *by hand* means re-implementing the TMA
 producer + warp-specialized pipeline (the `PipelineTmaUmmaAsync` scheme) — i.e.
 arriving back at CUTLASS. The shipped route therefore is: use the CUTLASS SM100
 kernel (already at/above cuBLAS) rather than a hand-rolled `cp.async` cluster.
+
+#### Step 10: TMA lifts the hand-written kernel — but the limiter is `cluster_sync`, not staging (2026-12-14)
+
+Step 9 measured the *cp.async* ceiling; TMA is a different staging engine and a
+different ceiling, so it deserves its own measurement. `kernels/
+gemm_tcgen05_2sm_v5_tma.cu` is v3 with **only** the staging swapped: each CTA's
+thread 0 issues two `cp.async.bulk.tensor` (A-half + B-half) with hardware
+mbarrier tx-byte completion, instead of 2048 `cp.async` LDGSTS issued by all 128
+threads. Same 256×256 tile, same 2×1 cluster, same tcgen05 MMA, same epilogue.
+**Bit-exact (`bad=0`).**
+
+| hand-written | 4096³ | % cuBLAS | single-tile feed |
+|---|---|---|---|
+| cp.async + tcgen05 (v3) | 25.0 TF/s | 19% | 21% |
+| **TMA + tcgen05 (v5)** | **30.2 TF/s** | **23%** | **26.5%** |
+
+So TMA does move the ceiling (+21%, per-chunk stall 1.27→0.94 µs). Two TMA
+details that are required and cost a bug each:
+- **TN layout**: make A *and* B K-major (A `[M][K]`, store B `[N][K]`), both with
+  `Layout_K_SW128_Atom`, so each is one contiguous TMA box. B as MN-major
+  interleaves its two 64-wide atoms every 1024 B → a single box writes garbage
+  (`bad=196`).
+- **SW128 box ≤ 64-half.** `cuTensorMapEncodeTiled` with `SWIZZLE_128B` rejects a
+  128-element inner box (256 B); the inner box must be ≤ 128 B (64 half). Verified
+  by encoding descriptors on-device (an encode touches no engine, so it's
+  wedge-safe).
+
+**Where the remaining stall goes (`kernels/gemm_tcgen05_2sm_v6_time.cu`,
+`clock64` per phase, one cluster, deep K).** Per chunk ≈ 1.15 µs:
+
+| phase | µs | removable by |
+|---|---|---|
+| TMA tx-arrival wait | 0.10 | already tiny (TMA is async) |
+| **`__syncthreads` + `cluster_sync`** | **0.55** | **48 % — CUTLASS's doubled-tx full barrier** |
+| MMA issue | 0.20 | — |
+| mma-wait + refill TMA | 0.30 | deeper pipeline |
+
+So a **dedicated TMA producer warp would not be the main win** — the tx-wait it
+would hide is already 0.10 µs. The dominant cost is the **bare `barrier.cluster`
+per chunk**. CUTLASS removes it by arming the leader's per-stage full barrier
+with `size(AtomThrShapeMNK)=2`× the tx bytes, so both CTAs' TMAs report to the
+*leader's* full barrier and one `consumer_wait` implies both halves landed — no
+standalone cluster barrier.
+
+**The clincher — same cluster shape, CUTLASS gets 92 %.** Running CUTLASS's own
+sweep at 2×1 (its config 0, the identical cluster/tile to v5) gives **122.7 TF/s**
+vs v5's 30.2. So the 4× gap is **not** tile, cluster shape, or TMA — it is the
+pipeline *structure*: producer/consumer warp specialization, a deep multi-stage
+async pipeline, and L2-aware scheduling, together. Isolating just the barrier
+(v7 `gemm_tcgen05_2sm_v7_noclustersync.cu`, leader mapa-waits the peer's tx_bar)
+**wedged the board** — the phase/arming order across the two CTAs is subtle, and
+the only safe way to get it right is to reuse CUTLASS's `PipelineTmaUmmaAsync`
+rather than hand-roll the full/empty dance.
+
+**Bandwidth fact at 4096³:** v5 runs at 230–236 GB/s ≈ 96 % of HBM with **zero L2
+reuse** (raw 1.07 GB / 4.55 ms). cuBLAS at 125 TF/s needs ~988 GB/s = 4× HBM, only
+possible with ~4× L2 reuse. A 2-D super-group rasterization on v5 did **nothing**
+(G 2/4/8 all ≈ 30 TF/s) because with a 2×1 cluster only **7 clusters** are
+co-resident — too few to form a reuse group. L2 is 24 MB (queried). That reuse is
+the *other* half of the gap, and it too comes from CUTLASS's scheduler.
+
+**Verdict:** a hand-written TMA + tcgen05 kernel reaches **23 %** of cuBLAS (vs
+19 % for cp.async) — better, but still ~4× short. Closing the rest means
+re-implementing CUTLASS's warp-specialized `PipelineTmaUmmaAsync` + scheduler
+(the barrier dance alone wedged a board when hand-rolled). Use the CUTLASS SM100
+kernel as the shipped route; the hand-written TMA probe is the evidence for *why*.
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
