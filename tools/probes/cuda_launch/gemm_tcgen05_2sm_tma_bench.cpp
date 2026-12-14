@@ -153,15 +153,20 @@ int main(int argc, char **argv) {
     }
     // Instrumented variant: read back the per-chunk phase timers.
     CUdeviceptr dg; size_t gsz;
-    if (cuModuleGetGlobal(&dg, &gsz, mod, "vkop_v6t_timing") == CUDA_SUCCESS && gsz >= 5 * 8) {
+    const char *tname = "vkop_v6t_timing";
+    if (cuModuleGetGlobal(&dg, &gsz, mod, tname) != CUDA_SUCCESS) {
+        tname = "vkop_v9t_timing";
+        if (cuModuleGetGlobal(&dg, &gsz, mod, tname) != CUDA_SUCCESS) { dg = 0; gsz = 0; }
+    }
+    if (dg && gsz >= 5 * 8) {
         unsigned long long tt[5] = {0};
         cuMemcpyDtoH(tt, dg, 5 * 8);
         double smhz = 1.5e9;
         unsigned long long nc = tt[4] ? tt[4] : 1;
-        printf("  [v6t timing, 1 cluster] chunks=%llu per-chunk: "
-               "txwait=%.3f sync=%.3f mma=%.3f refill=%.3f us\n",
-               tt[4], tt[0]/(double)nc/smhz*1e6, tt[1]/(double)nc/smhz*1e6,
-               tt[2]/(double)nc/smhz*1e6, tt[3]/(double)nc/smhz*1e6);
+        printf("  [%s timing, 1 cluster] chunks=%llu per-chunk: "
+               "fullwait=%.3f mma=%.3f emptywait=%.3f us\n",
+               tname, tt[4], tt[0]/(double)nc/smhz*1e6, tt[2]/(double)nc/smhz*1e6,
+               tt[3]/(double)nc/smhz*1e6);
     }
     return 0;
 }

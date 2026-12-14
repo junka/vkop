@@ -551,7 +551,73 @@ the scalar `tiled` kernel, the same one NVFP4 replaced:
 | nf4 | 32 | 384,256,256 | 4 | 6.6e-04 |
 | nvfp4 | 16 | 256,256,128 | 1 | 6.9e-04 |
 
+### bf16 activation on the quantized arms (int4 / byte / nvfp4 / nf4), 2026-12-14
+
+Every quantized arm above is `[A, B_code, scale]` with an **fp16** A and an
+fp16 output; the weight is a code, so its own "type" is whatever the dequant
+produces. The `--act bf16` form of a node makes A and the output **bf16**
+instead, and until now no quantized arm could read it -- the byte/nibble bodies
+were typed `__half` throughout (`sA`, `sB`, the dequant pack, the mma, the
+epilogue). The bridge therefore declined every bf16-activation int4 node, which
+is the MiniMax-H3 DiT's whole population.
+
+The bodies are now templated on the activation/output element type `E`, exactly
+as `gemm16_body<E,OUT>` already was for dense fp16/bf16:
+
+- `sA`, `sB`, the dequant destination and `store_epi<E>` become `E`;
+- the dequant pack (`deq8<E>` / `deq_nib8<FMT,E>`) uses `f2e16<E>` (fp16's
+  `__float2half_rn` or bf16's `__float2bfloat16`);
+- the mma picks `mma_bf16` vs `mma_f16` (`mma_e<E>`).
+
+The fp16 instantiation is the shipped one and compiles to the same instructions
+(it is `gemm_byte_body<FMT, __half>` / `gemm_nib_body<FMT, __half>`, the old
+default-argument form). Seven new entries carry the bf16 form:
+`vkop_gemm_{s8,e4m3,e5m2,nvfp4,int4,uint4,nf4}_bf16_swz`. The host routes them
+via `GemmF16::act_bf16` -> `Module::qbf_idx`; **split-K selects the bf16 reduce**
+(`vkop_gemm_bf16_red`) too, because an fp16 reduce would store fp16 bytes into
+a bf16 buffer -- a silent wrong answer, not a crash.
+
+**Why H3 reaches it now.** An earlier analysis claimed H3's int4 weights are
+`[N][K]` and the nibble arms (which stage `[K][N]` by compile-time walk) could
+not read them. That is wrong: the int4 converter's
+`_flip_transposed_4bit_weights` (optimizer.py) re-lays every `Transpose`-fed
+`[N][K]` weight as `[K][N]` and clears `transB`, so by the time a node reaches
+`MatMul` its B is `[K][N]` with `transB=0` -- the layout the nibble body already
+stages. `try_bf16_w4_coop` requires `!transB_`, and the measured H3 run is
+`bf16_w4_coop`, which is proof the nodes are `[K][N]`. So the bf16 A was the
+only missing piece.
+
+**Correctness (`bf16_act_probe.cu`).** Six arms (int8/e4m3/e5m2/int4/uint4/nf4)
+x {M=128, M=130 tail}, each run as the bf16 build **and** the fp16 build on the
+same operands: **0/12 bad** against an fp64 reference (tolerance
+`rtol*|ref| + max(atol, slack*Σ|a·b|)`, the Bf16ActivationTest bar), and the
+bf16 output is within tolerance of the fp16 one on every case (worst 0.79 tol).
+The E-pack is exact where the code's value is a 16-bit float: over every int8
+and every finite e4m3 code the bf16 pack is bit-identical to the fp16 pack, so
+the arm adds no numeric change beyond the activation/output type itself.
+
+**In-engine (b3, `bench_matmul` `BENCH_M=128 BENCH_ACT_BF16=1`, H3 DiT shapes).**
+The bridge (`cuda_int4_sk`) takes over from the shipped `bf16_w4_coop`, with the
+whole-row probe exact (`O[1]=K`, `O[N-1]=-K`):
+
+| K | N | `bf16_w4_coop` | `cuda_int4` (bf16 A) | GB/s |
+|---|---|---|---|---|
+| 5376 | 7168 | 1.257 ms | **0.446 ms** | 15.3 -> 43.2 (**2.8x**) |
+| 5376 | 5376 | 0.955 ms | **0.315 ms** | 15.1 -> 45.9 (**3.0x**) |
+| 5376 | 28672 | 4.884 ms | **1.283 ms** | 15.8 -> 60.1 (**3.8x**) |
+
+The bf16 path runs at fp16 speed (0.446 vs 0.441 ms on the same shape), as it
+should -- the mma throughput and bytes are identical. The int8-weight byte arm
+under a bf16 activation likewise moves from `tiled` to `cuda_s8_sk` (95 GB/s),
+and the dense bf16 pair is unchanged (`cuda_bf16_sk`).
+
+Note this is a **prefill** win gated by `min_rows` (128 rows, `rows = batch*m`);
+a decode step (m=1) still declines the bridge and keeps `bf16_w4_coop`, as
+before. The H3 DiT's 2050-row and 672-row rounds reach it now that the M
+remainder is handled (see the M-remainder section above).
+
 ### int8 x int8 (W8A8) GEMM, 2026-12-14
+
 
 The byte arm's mma is fp16: it dequantizes a quantized WEIGHT and keeps an fp16
 activation. This is the other contract -- the graph's own int8 activation times
@@ -714,6 +780,29 @@ int8), CPU reference: **0 bad on all 42 cases** (fp16/bf16/s8x8 worst rel
 1e-03, int8 weight 3e-03; int4's absolute error is 3e-03 on a ~8 refmax -- its
 report's relative column is against a near-zero denominator). The M=128 rows
 confirm the aligned path is unchanged.
+
+In-engine on b3 (`bench_route`, fp16/int8/int4 weights, selector auto), the
+tail arms engage and the gains are large because the shape previously ran the
+Vulkan coopmat path:
+
+| shape (N=2048) | weight | selector | vs no-bridge |
+|---|---|---|---|
+| m 2050 (H3) | fp16 | `cuda_f16` | **+54%** |
+| m 2050 (H3) | int4 | `cuda_int4` | **+75%** |
+| m 2050 | int8 (fp16 A) | `cuda_s8` | **+83%** |
+| m 672 (H3) | fp16 | `cuda_f16` | **+51%** |
+| m 672 | int4 | `cuda_int4` | **+62%** |
+| m 129..1151 | int8 x int8 | `cuda_s8x8` | **+74..89%** |
+
+`err` is unchanged from the aligned shapes at every dtype (fp16 2.7e-04,
+int4 2.9e-04, int8 weight ~4e-04, s8x8 2.4e-03/2.9e-03), and the reference
+covers all M rows, so the tail rows themselves are checked. The mask is
+essentially free: m=2050 (17 tiles, last 2 rows) 606 us vs m=2176 (17 full
+tiles) 619 us at fp16/2048x4096. `VKOP_CUDA_TMA=1` still answers correctly at
+m=2050 because the TMA gate drops a tail and the cp.async path takes it. The
+int8 x int8 arm keeps its `VKOP_CUDA_W8A8` opt-in and its `< 96` block gate, so
+a wide tail (e.g. N=2048, m=2050 = 272 blocks) declines it by design and the
+fp16-A byte arm runs instead.
 
 ### Thor / Tegra (nv118): the NVX sibling, 2026-12-10
 
@@ -1467,11 +1556,72 @@ possible with ~4× L2 reuse. A 2-D super-group rasterization on v5 did **nothing
 co-resident — too few to form a reuse group. L2 is 24 MB (queried). That reuse is
 the *other* half of the gap, and it too comes from CUTLASS's scheduler.
 
-**Verdict:** a hand-written TMA + tcgen05 kernel reaches **23 %** of cuBLAS (vs
-19 % for cp.async) — better, but still ~4× short. Closing the rest means
-re-implementing CUTLASS's warp-specialized `PipelineTmaUmmaAsync` + scheduler
-(the barrier dance alone wedged a board when hand-rolled). Use the CUTLASS SM100
-kernel as the shipped route; the hand-written TMA probe is the evidence for *why*.
+#### Step 11: Reproducing `PipelineTmaUmmaAsync` — `cluster_sync` gone, and the wall is now purely HBM/L2 (2026-12-14)
+
+Step 10 left the barrier as the top per-chunk cost and warned that hand-rolling
+the full/empty dance wedged a board (v7). The right move is to reproduce the
+**actual CUTLASS mechanism** first, then build on it. `kernels/
+gemm_tcgen05_2sm_v8_2smtma.cu` does exactly that, as a minimal transform of v5:
+
+- **The key that v7 missed:** CUTLASS's 2-SM TMA is not `SM90_TMA_LOAD`. It is
+  `cp.async.bulk.tensor.2d.**cta_group::2**` (`SM100_TMA_2SM_LOAD[_2D]`), and it
+  **masks the mbarrier pointer with `Sm100MmaPeerBitMask = 0xFEFFFFFF`** — that
+  clears the peer bit, so *both* CTAs' transaction bytes update **CTA0's** own
+  barrier. The leader then `mbarrier.try_wait`s *its own* `full_bar[p]`, and that
+  single wait already implies the peer's half landed. That hardware aggregation
+  is precisely what `cluster_sync` emulated in software.
+- v7 wedged because it made the leader `mapa` to the peer's barrier and
+  `mbarrier.try_wait` it *remotely* — but `try_wait.parity` is `.shared::cta`; it
+  can only observe the executing CTA's own smem window, so a remote wait never
+  flips. CUTLASS never waits a remote barrier; it redirects the *writes* instead.
+- Leader-only `arrive_and_expect_tx` with the **doubled** count (`2·(A+B)=64 KiB`
+  = `size(AtomThrShapeMNK)·(A+B)`), the faithful `TmaTransactionBytes`.
+- Empty barrier unchanged: leader's `tcgen05.commit.cta_group::2…
+  multicast::cluster` to mask `0x3` releases both CTAs.
+- Both waits stay **bounded** (8000 `try_wait` retries), so a barrier bug fails
+  out instead of wedging — the property that makes v5/v8 safe.
+
+SASS confirms the recipe landed: `UTMALDG.2D.2CTA`, `UTCHMMA.2CTA`,
+`UTCBAR.2CTA.MULTICAST`, and `ULOP3.LUT …, 0xfefffff8` (the peer-bit mask).
+
+| hand-written | 4096³ | % cuBLAS | bad |
+|---|---|---|---|
+| v5 TMA + `cluster_sync` | 30.2 TF/s | 23% | 0 |
+| **v8 TMA + 2SM-TMA aggregation** | **34.1–36.2 TF/s** | **26–27%** | 0 |
+
+So `cluster_sync` was real (≈ +12 %) but **not** the big gap. **v9**
+(`gemm_tcgen05_2sm_v9_time.cu`, `clock64` on v8) decomposes the leader's per
+chunk: at 4096³ `full_bar` wait 0.41 µs / MMA issue 0.20 / empty wait 0.14; at
+2048³ all three shrink to 0.14 / 0.20 / 0.14. The tracked stalls are now small
+and balanced — nothing like the old 0.55 µs `cluster_sync`.
+
+**Why it's still 26 %, and why it isn't the pipeline any more.** Bandwidth, not
+structure:
+
+| size | bytes if zero-reuse | measured | working set | regime |
+|---|---|---|---|---|
+| 1024³ | 16.8 MB | 81 GB/s | 4 MB | wave/occupancy (16 tiles ÷ 7 clusters) |
+| 2048³ | 134 MB | 166 GB/s | 16 MB (fits 24 MB L2) | latency |
+| 4096³ | 1074 MB | **265 GB/s ≈ 100 % HBM** | 128 MB | **DRAM-bound, zero L2 reuse** |
+
+At 4096³ v8 reads the raw 1.07 GB at HBM peak with **zero reuse** (4.05 ms ≈
+1.07 GB / 265 GB/s). cuBLAS does it in 1.04 ms, which needs reading only ~256 MB
+→ **~4× L2 reuse**. Deeper stages (S=4 vs 6) change nothing; a 2-D super-group
+rasterization changes nothing (G 2/4/8/16 all ≈ 34–36 TF/s) because a 2×1 cluster
+puts only **7 clusters** co-resident — too few to form a reuse group.
+
+**The clincher, now re-confirmed on the same boot:** CUTLASS's own 2×1 reference
+(identical cluster, tile, 2SM MMA, TMA) runs **122.6 TF/s = 93 %** of cuBLAS at
+4096³ (`cutlass_sm100_bench 4096 4096 4096 10 4`), `bad=0`. Same primitives as
+v8, 3.6× the throughput. The entire remaining gap is CUTLASS's **persistent,
+L2-aware tile scheduler** — the rasterization that keeps A/B panels resident
+across the tile grid. The barrier topology (reproduced here) and the staging
+engine (TMA) are necessary but not sufficient; the scheduler is the rest.
+
+**Verdict (updated):** a hand-written TMA + tcgen05 kernel with the faithful
+`PipelineTmaUmmaAsync` 2-SM-TMA barrier reaches **26–27 %** of cuBLAS, bit-exact,
+no wedge. The path to 90 %+ is now purely the **persistent L2-tiled scheduler**,
+not the pipeline — a clean, separate next stage (stage C-2).
 
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
