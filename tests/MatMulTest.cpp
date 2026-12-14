@@ -2599,8 +2599,20 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_FALSE(gemm_f16_eligible(256, 256, 256, 9));
     // (K/32) % ks != 0 is refused (a K slice would not end on a stage).
     EXPECT_FALSE(gemm_f16_eligible(128, 128, 64, 4));  // 2 % 4
-    // Non-multiples of the tile are refused, not rounded.
-    EXPECT_FALSE(gemm_f16_eligible(100, 128, 32, 1));
+    // M may leave a remainder: the kernel pads it to whole 128-row tiles, zeros
+    // the invalid rows' staging, and writes only the valid ones back, so the
+    // launch is ceil(M/128) rows. H3's DiT runs 2050 and 672 rows, which is why
+    // this path exists.
+    EXPECT_TRUE(gemm_f16_eligible(2050, 128, 32, 1));
+    EXPECT_TRUE(gemm_f16_eligible(672, 128, 32, 1));
+    EXPECT_TRUE(gemm_f16_eligible(129, 256, 64, 1));
+    // A tail forces ks == 1: the split's fp32 partials are [ks, M, N] and the
+    // row mask would have to apply per split, a cost no measured shape needed.
+    EXPECT_FALSE(gemm_f16_eligible(2050, 256, 256, 2));
+    EXPECT_FALSE(gemm_f16_eligible(672, 256, 256, 4));
+    // N still has no remainder path -- a partial column block would need B and
+    // every epilogue masked -- and K is a stage count.
+    EXPECT_FALSE(gemm_f16_eligible(100, 100, 32, 1));
     EXPECT_FALSE(gemm_f16_eligible(128, 100, 32, 1));
     EXPECT_FALSE(gemm_f16_eligible(128, 128, 16, 1));
     EXPECT_FALSE(gemm_f16_eligible(0, 128, 32, 1));

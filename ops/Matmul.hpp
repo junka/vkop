@@ -5660,11 +5660,17 @@ class MatMulBuffer : public BufferFactory {
             // a_scale and the per-column weight scale both ride the epilogue.
             dt = cuda::GemmDType::kS8xS8;
             s8x8 = true;
-        } else if (ak == core::ElemKind::kFloat16 &&
-                   ck == core::ElemKind::kFloat16) {
-            // Quantized weight only: fp16 A, fp16 out. A byte weight carries a
-            // per-column scale; a 4-bit weight carries either the NVFP4
-            // two-level table or one fp32 scale per (K group, column).
+        } else if ((ak == core::ElemKind::kFloat16 ||
+                    ak == core::ElemKind::kBFloat16) &&
+                   (ck == core::ElemKind::kFloat16 ||
+                    ck == core::ElemKind::kBFloat16) &&
+                   ak == ck) {
+            // Quantized weight only: an A and output of the SAME 16-bit type
+            // (fp16 or bf16), the weight a code to dequantize. A byte weight
+            // carries a per-column scale; a 4-bit weight carries either the
+            // NVFP4 two-level table or one fp32 scale per (K group, column).
+            // The bf16 build of every arm exists (the kernel templates the
+            // activation/output element type); `act_bf16` selects it below.
             switch (bk) {
             case core::ElemKind::kInt8: dt = cuda::GemmDType::kS8; byte = true; break;
             case core::ElemKind::kFloat8E4M3FN: dt = cuda::GemmDType::kE4M3; byte = true; break;
@@ -5732,7 +5738,7 @@ class MatMulBuffer : public BufferFactory {
         // measured winner -- the shipped tile or coopvec_w8a8. Enabling this by
         // default would move them unmeasured, so the flag gates it until each
         // configuration is compared on-device.
-        const long s8x8_blocks = (long)(n / 128) * (long)(rows / 128);
+        const long s8x8_blocks = (long)(n / 128) * (long)((rows + 127) / 128);
         const bool s8x8_ok =
             s8x8 && transB_ && !col_bias_ && s8x8_arity_ok && has_a_scale_ &&
             s8x8_blocks < 96 && w8a8_enabled &&
@@ -5768,20 +5774,25 @@ class MatMulBuffer : public BufferFactory {
             const char *e = std::getenv("VKOP_CUDA_FULL_GRID");
             return e ? std::atoi(e) : 96;
         }();
-        const long blocks1 = (long)(n / 128) * (long)(rows / 128);
+        const long blocks1 = (long)(n / 128) *
+                             (long)((rows + 127) / 128);
         int ks = 1;
         // int8 x int8 almost never splits K: measured on b3, ks=2/4/8 lose to
         // ks=1 at every shape but 128x2048 (0.030 vs 0.034), and its whole win
         // is the small-grid band -- adding a reduce pass there is what the byte
         // arm already does and is why it needs split-K. Keep the one shape that
         // gained, and only when the K-depth leaves >= 2 K-tiles per split.
-        if (s8x8_ok && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
-        else if (!s8x8_ok && blocks1 < blocks_floor) {
+        // An M tail runs ks=1: the eligibility gate refuses a split there (its
+        // partials table would need per-split row masking).
+        const bool m_tail = (rows % 128) != 0;
+        if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
+        else if (!s8x8_ok && !m_tail && blocks1 < blocks_floor) {
             // Fill the grid without cutting a split below one K tile stage
             // (K/32 % ks == 0) or past the kernel's 8-split ceiling.
             for (int cand = 8; cand >= 2; cand--) {
                 if (cuda::gemm_f16_eligible(rows, n, k, cand) &&
-                    (long)(n / 128) * (long)(rows / 128) * cand >= blocks_floor) {
+                    (long)(n / 128) * (long)((rows + 127) / 128) * cand >=
+                        blocks_floor) {
                     ks = cand;
                     break;
                 }
@@ -5795,6 +5806,11 @@ class MatMulBuffer : public BufferFactory {
         g.K = k;
         g.ks = ks;
         g.dtype = dt;
+        // A bf16 activation on a QUANTIZED-WEIGHT arm picks that arm's bf16
+        // build (its A and output are bf16, the weight a code). The dense
+        // 16-bit pair already carries the type in `dtype` (kBF16), so the flag
+        // is meaningless there and stays false.
+        g.act_bf16 = act_bf16 && !dense16 && !s8x8;
         // B is the checkpoint's [N, K]. The dense 16-bit pair reads it through
         // the kernel's [N][K] staging walk (trans_b); int8 x int8 needs the
         // same layout and always takes it, so its handle is picked by the dtype

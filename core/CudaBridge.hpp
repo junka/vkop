@@ -106,6 +106,15 @@ struct GemmF16 {
     // pick because it also behaves at small gridN.
     int l2swiz = 0;
     GemmDType dtype = GemmDType::kF16;
+    // The activation and output element type of a QUANTIZED-WEIGHT arm
+    // (kS8/kE4M3/kE5M2/kNvfp4/kInt4/kUint4/kNf4) is bf16 instead of fp16.
+    // The dense 16-bit dtypes carry the choice in `dtype` itself (kF16 vs
+    // kBF16) and must leave this false. The weight is unaffected -- a quantized
+    // weight has no element type; this only picks the mma mnemonic and the
+    // rounding used when the dequantized weight is packed into the shared tile
+    // (see the kernel's mma_e<E> / f2e16<E>). Meaningless for kS8xS8, whose
+    // operands are both int8 and which writes fp16.
+    bool act_bf16 = false;
     // B is [N][K] (a MatMul with transB=1, which is how a checkpoint stores a
     // Linear weight). Only the dense 16-bit dtypes have this sibling: the
     // shared tile becomes [BN][BK] -- already column-major for mma.m16n8k16 --

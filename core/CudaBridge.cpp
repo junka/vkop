@@ -226,12 +226,18 @@ struct Module {
     // null -- the caller then declines a transB node.
     // s8x8_nv/s8x8_nvx are the int8 x int8 entry, also optional for the same
     // reason (a build from before that kernel leaves them null).
-    enum { kNFn = 9 };
+    enum { kNFn = 9, kNQ = 7 };
     VkCudaFunctionNV gemm_nv[kNFn] = {};
+    // The same seven quantized entries built for a bf16 activation (kS8,
+    // kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kNf4 -> bf16_arm_idx). Optional:
+    // a blob from before the bf16 quantized arms leaves them null, and the
+    // caller then keeps the route it has.
+    VkCudaFunctionNV qbf_nv[kNQ] = {};
     VkCudaFunctionNV tb_nv[2] = {};
     VkCudaFunctionNV s8x8_nv = VK_NULL_HANDLE;
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
+    VkCuFunctionNVX qbf_nvx[kNQ] = {};
     VkCuFunctionNVX tb_nvx[2] = {};
     VkCuFunctionNVX s8x8_nvx = VK_NULL_HANDLE;
     VkCuFunctionNVX red_nvx[2] = {};
@@ -246,8 +252,20 @@ struct Module {
     bool tma_ok = false;
 
     static int dtype_idx(GemmDType dt) { return static_cast<int>(dt); }
-    static int red_idx(GemmDType dt) {
-        return dt == GemmDType::kBF16 ? 1 : 0; // byte/nvfp4 sum via f16
+    // bf16 quantized-arm slot for a quantized dtype, or -1 if this dtype has no
+    // bf16 entry. The seven quantized dtypes pack into 0..6; the dense 16-bit
+    // pair (whose bf16 form is the dtype itself) and kS8xS8 have none.
+    static int qbf_idx(GemmDType dt) {
+        switch (dt) {
+        case GemmDType::kS8: return 0;
+        case GemmDType::kE4M3: return 1;
+        case GemmDType::kE5M2: return 2;
+        case GemmDType::kNvfp4: return 3;
+        case GemmDType::kInt4: return 4;
+        case GemmDType::kUint4: return 5;
+        case GemmDType::kNf4: return 6;
+        default: return -1;
+        }
     }
 
     // One entry for both paths: the function handle is that API's own opaque
@@ -287,11 +305,19 @@ struct Module {
     }
     // The gemm entry for this dtype and B layout. Only the dense 16-bit dtypes
     // have a trans_b sibling; the caller's gate is what keeps the byte / nibble
-    // families on trans_b == false.
-    const void *gemm_handle(GemmDType dt, bool trans_b) const {
+    // families on trans_b == false. `act_bf16` selects the quantized arms'
+    // bf16 build (null if this blob has none -- the caller then declines).
+    const void *gemm_handle(GemmDType dt, bool trans_b,
+                            bool act_bf16 = false) const {
         if (dt == GemmDType::kS8xS8)
             return nvx ? reinterpret_cast<const void *>(s8x8_nvx)
                        : reinterpret_cast<const void *>(s8x8_nv);
+        if (act_bf16) {
+            const int q = qbf_idx(dt);
+            if (q < 0) return nullptr;
+            return nvx ? reinterpret_cast<const void *>(qbf_nvx[q])
+                       : reinterpret_cast<const void *>(qbf_nv[q]);
+        }
         if (trans_b) {
             const int i = dt == GemmDType::kBF16 ? 1 : 0;
             return nvx ? reinterpret_cast<const void *>(tb_nvx[i])
@@ -300,9 +326,15 @@ struct Module {
         return nvx ? reinterpret_cast<const void *>(gemm_nvx[dtype_idx(dt)])
                    : reinterpret_cast<const void *>(gemm_nv[dtype_idx(dt)]);
     }
-    const void *red_handle(GemmDType dt) const {
-        return nvx ? reinterpret_cast<const void *>(red_nvx[red_idx(dt)])
-                   : reinterpret_cast<const void *>(red_nv[red_idx(dt)]);
+    // The reduce writes the output in the same element type as the main
+    // kernel: bf16 for the dense bf16 dtype and for the quantized arms' bf16
+    // build, fp16 otherwise. Picking f16 for a bf16 output would store the
+    // wrong bit pattern into an identically-sized buffer -- a silent wrong
+    // answer, not a crash -- so this must follow act_bf16.
+    const void *red_handle(GemmDType dt, bool act_bf16 = false) const {
+        const int i = (dt == GemmDType::kBF16 || act_bf16) ? 1 : 0;
+        return nvx ? reinterpret_cast<const void *>(red_nvx[i])
+                   : reinterpret_cast<const void *>(red_nv[i]);
     }
     // TMA: fp16 at 0, bf16 at 1 (no byte/nvfp4 arms -- the TMA kernel stages
     // only dense 16-bit tiles). NVX-only by construction.
@@ -408,6 +440,18 @@ Module *module_for(VulkanDevice *dev) {
             m.tb_nvx[1] = VK_NULL_HANDLE;
         if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nvx, true))
             m.s8x8_nvx = VK_NULL_HANDLE;
+        // bf16 quantized arms -- optional, like the transB siblings: a blob
+        // from before them leaves the slot null and such a node declines.
+        {
+            static const char *kQbf[] = {
+                "vkop_gemm_s8_bf16_swz",   "vkop_gemm_e4m3_bf16_swz",
+                "vkop_gemm_e5m2_bf16_swz", "vkop_gemm_nvfp4_bf16_swz",
+                "vkop_gemm_int4_bf16_swz", "vkop_gemm_uint4_bf16_swz",
+                "vkop_gemm_nf4_bf16_swz"};
+            for (int q = 0; q < 7; ++q)
+                if (!make_fn(kQbf[q], &m.qbf_nvx[q], true))
+                    m.qbf_nvx[q] = VK_NULL_HANDLE;
+        }
         m.ok = true;
         // Second module: the TMA kernel. Only on an explicit request, only
         // when this build's TMA PTX carries entries (sm_90+ target), and only
@@ -500,6 +544,16 @@ Module *module_for(VulkanDevice *dev) {
         m.tb_nv[1] = VK_NULL_HANDLE;
     if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nv, true))
         m.s8x8_nv = VK_NULL_HANDLE;
+    {
+        static const char *kQbf[] = {
+            "vkop_gemm_s8_bf16_swz",   "vkop_gemm_e4m3_bf16_swz",
+            "vkop_gemm_e5m2_bf16_swz", "vkop_gemm_nvfp4_bf16_swz",
+            "vkop_gemm_int4_bf16_swz", "vkop_gemm_uint4_bf16_swz",
+            "vkop_gemm_nf4_bf16_swz"};
+        for (int q = 0; q < 7; ++q)
+            if (!make_fn(kQbf[q], &m.qbf_nv[q], true))
+                m.qbf_nv[q] = VK_NULL_HANDLE;
+    }
     m.ok = true;
     // No TMA module on the NV (x86 discrete) path. A TMA descriptor is built
     // from a *CUDA* virtual address; on the UMA Tegra/NVX side a Vulkan BDA is
@@ -693,9 +747,20 @@ bool supported(VulkanDevice *dev) {
 bool gemm_f16_eligible(int M, int N, int K, int ks) {
     if (M <= 0 || N <= 0 || K <= 0)
         return false;
-    if (M % kTileM || N % kTileN || K % kTileK)
+    // M may leave a remainder: the kernel pads it to whole 128-row tiles, zeros
+    // the staging of the invalid rows and writes only the valid ones back, so
+    // grid.y is ceil(M/128) and each arm's epilogue masks its tail. N and K
+    // still have to tile exactly -- N has no remainder path (a partial column
+    // block would need B and every epilogue masked), and K is a stage count.
+    //
+    // The tail path carries a per-issue branch and predicate, so split-K is
+    // refused with it: the partials table is [ks, M, N] and masking it per
+    // split is a cost no measured shape needed. A tail therefore runs ks=1.
+    if (N % kTileN || K % kTileK)
         return false;
     if (ks < 1 || ks > 8)
+        return false;
+    if ((M % kTileM) && ks != 1)
         return false;
     if ((K / kTileK) % ks)
         return false;
@@ -710,12 +775,13 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // the entry first and decline rather than launch a null handle. Only the
     // dense 16-bit dtypes have that arm; a request on any other dtype is a
     // caller bug and the gate in Matmul is what prevents it.
-    const void *fn = m->gemm_handle(g.dtype, g.trans_b);
+    const void *fn = m->gemm_handle(g.dtype, g.trans_b, g.act_bf16);
     if (!fn) {
         static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
         if (diag)
-            fprintf(stderr, "[cuda] no %s entry for dtype %d\n",
-                    g.trans_b ? "[N][K]" : "[K][N]", (int)g.dtype);
+            fprintf(stderr, "[cuda] no %s%s entry for dtype %d\n",
+                    g.act_bf16 ? "bf16 " : "", g.trans_b ? "[N][K]" : "[K][N]",
+                    (int)g.dtype);
         return;
     }
     const int ktp = (g.K / kTileK) / g.ks; // K tiles per split
@@ -725,8 +791,10 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // an encode failure (no libcuda, or a BDA that is not a CUDA pointer) drops
     // straight through to the cp.async path below with no state changed.
     // trans_b declines here: tma_encode declares B as [K][N], and a [N][K]
-    // descriptor would be silently the wrong map.
-    if (m->tma_ok && g.ks == 1 && !g.trans_b &&
+    // descriptor would be silently the wrong map. An M remainder also declines:
+    // this kernel is the identity single-stage TMA one and has no tail mask, so
+    // it keeps the aligned shapes and the cp.async path takes the rest.
+    if (m->tma_ok && g.ks == 1 && !g.trans_b && (g.M % kTileM) == 0 &&
         (g.dtype == GemmDType::kF16 || g.dtype == GemmDType::kBF16)) {
         CuTensorMap ta, tb;
         if (tma_encode(&ta, &tb, g.a, g.b, g.M, g.N, g.K, g.dtype)) {
@@ -735,7 +803,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
             const void *tparams[] = {&ta, &tb, &pc, &pM, &pN, &pK, &pKTP};
             Launch tl;
             tl.gx = (uint32_t)(g.N / kTileN);
-            tl.gy = (uint32_t)(g.M / kTileM);
+            tl.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
             tl.bx = kThreads;
             // sA[128][32] + sB[32][128] halves, then the 8-byte mbarrier.
             tl.smem = (kTileM * kTileK + kTileK * kTileN) * 2 + 16;
@@ -788,7 +856,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // Main kernel: grid (N/128, M/128, ks).
     Launch li;
     li.gx = (uint32_t)(g.N / kTileN);
-    li.gy = (uint32_t)(g.M / kTileM);
+    li.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
     li.gz = (uint32_t)g.ks;
     li.bx = kThreads;
     li.smem = s8x8   ? kSmemBytesS8x8
@@ -830,7 +898,7 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         ri.smem = 0;
         ri.param_count = sizeof(rparams) / sizeof(rparams[0]);
         ri.params = rparams;
-        m->launch(cmd, m->red_handle(g.dtype), ri);
+        m->launch(cmd, m->red_handle(g.dtype, g.act_bf16), ri);
     }
 }
 
@@ -984,7 +1052,7 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
                           (void *)&K,           (void *)&ktp,
                           (void *)&KS,          (void *)&L2};
         const unsigned gx = (unsigned)(g.N / kTileN);
-        const unsigned gy = (unsigned)(g.M / kTileM);
+        const unsigned gy = (unsigned)((g.M + kTileM - 1) / kTileM);
         auto tl0 = std::chrono::steady_clock::now();
         int lr = s.launch(fn, gx, gy, 1, kThreads, 1, 1, smem, 0, params, 0);
         if (lr != 0) {

@@ -79,6 +79,24 @@ __device__ __forceinline__ void cpa16(void *s, const void *g) {
     unsigned sa = (unsigned)__cvta_generic_to_shared(s);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
 }
+// Tail-block staging for the M-remainder path: rows at or past `rows_left`
+// (this tile's valid row count) get zeros into the shared tile instead of a
+// cp.async, so the K walk never reads past A's [M][K] end. Used only by the
+// LAST M tile, and only when the host padded M up to the 128-row tile; an
+// aligned tile keeps the plain cpa16 walk byte-for-byte. A predicate on
+// shared memory rather than a branch is required here: cp.async cannot be
+// conditional without leaving the async group's chunk count unbalanced for
+// the wait, and the mma would otherwise consume garbage rows (harmless if the
+// epilogue masked them, but the K sum would still multiply them into the
+// accumulator -- zeros keep the arithmetic honest).
+__device__ __forceinline__ void cpa16_or_zero(void *s, const void *g,
+                                              bool pred) {
+    if (pred) {
+        cpa16(s, g);
+    } else {
+        *reinterpret_cast<uint4 *>(s) = make_uint4(0, 0, 0, 0);
+    }
+}
 __device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n"); }
 template <int N> __device__ __forceinline__ void cpa_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
@@ -120,6 +138,29 @@ __device__ __forceinline__ int swz_chunk(int chunk, int row) {
     return (chunk & ~3) | ((chunk ^ row) & 3);
 }
 
+// The two 16-bit element types share every address and every fragment, so the
+// quantized bodies below are templated on E (activation / dequant destination)
+// exactly as gemm16_body is; this is the only place the choice reaches the
+// hardware -- the mma mnemonic -- and the pack helper below is the other (the
+// dequantized weight is packed as E).
+template <typename E>
+__device__ __forceinline__ void mma_e(float (&d)[4], const unsigned (&a)[4],
+                                      const unsigned (&b)[2]) {
+    if constexpr (std::is_same<E, __half>::value)
+        mma_f16(d, a, b);
+    else
+        mma_bf16(d, a, b);
+}
+// One fp32 value as the 16 bits of E (round-to-nearest, matching the epilogue's
+// __float2half / __float2bfloat16).
+template <typename E>
+__device__ __forceinline__ unsigned short f2e16(float v) {
+    if constexpr (std::is_same<E, __half>::value)
+        return __half_as_ushort(__float2half_rn(v));
+    else
+        return __bfloat16_as_ushort(__float2bfloat16(v));
+}
+
 // Land the CTA's C tile through the (now idle) pipeline smem so the global write
 // is coalesced. The mma fragment layout hands each lane 2 halfs at column stride
 // 8 (4 B every 16 B), so a direct store leaves each warp's 8 rows in 8 separate
@@ -134,7 +175,7 @@ template <typename OUT>
 __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
                                           int bn, int wm, int wn, __half *smem,
                                           const float (&acc)[MT][NT][4],
-                                          const float *Sc) {
+                                          const float *Sc, int rows_valid) {
     constexpr int ST = BN + 8;
     OUT *sc = reinterpret_cast<OUT *>(smem);   // reuse the pipeline smem
     const int lane = threadIdx.x & 31;
@@ -168,8 +209,12 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
         }
     __syncthreads();
     // Stream out: BN/8 16-byte chunks per row, epilogue threads cover the tile.
+    // A tail CTA (the M-remainder) writes only its valid rows; leaving the
+    // padded rows unread is what keeps the store inside C's [M][N] extent.
+    // `rows_valid == BM` on every other tile, so the test folds to the old
+    // loop.
     const int chunks = BN / 8;
-    const int total = BM * chunks;
+    const int total = rows_valid * chunks;
     for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
         const int r = ci / chunks;
         const int c8 = (ci % chunks) * 8;
@@ -237,6 +282,11 @@ __device__ __forceinline__ void gemm16_body(
         }
     }
     const int kt0 = blockIdx.z * KTP;   // this block's first K tile
+    // M-remainder: grid.y is ceil(M/BM), so the LAST M tile may start fewer
+    // than BM valid rows. The aligned case (M % BM == 0) leaves `tail` false
+    // and every walk below compiles to exactly the pre-tail code.
+    const bool tail = bm + BM > M;
+    const int rows_left = tail ? (M - bm) : BM;
 
     float acc[MT][NT][4];
 #pragma unroll
@@ -294,9 +344,20 @@ __device__ __forceinline__ void gemm16_body(
                 // k-tile walks inside that row.
                 ? B + (size_t)(bn + b_row0) * K + (size_t)kt * BK + b_c8
                 : B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
+        // A's rows past the tile's valid count are the M-remainder. Only the
+        // last M tile can have any, so the whole aligned path skips the test
+        // (it is uniform: a_row0 + i*stride is the same for every thread's
+        // i-th chunk, and the branch is taken once per issue call).
+        if (tail) {
 #pragma unroll
-        for (int i = 0; i < A_ITERS; i++)
-            cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16_or_zero(dA + a_sbase + i * a_sstride, gA + i * a_gstride,
+                              a_row0 + i * ((WARPS * 32) / (BK / 8)) < rows_left);
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+        }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++)
             cpa16(dB + b_sbase + i * b_sstride, gB + i * b_gstride);
@@ -407,9 +468,12 @@ __device__ __forceinline__ void gemm16_body(
     // KS==1: land C through smem (coalesced; see store_epi). KS>1: fp32 partial
     // for this split index, summed by the reduce pass.
     if (KS == 1) {
-        store_epi<OUT>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr);
+        store_epi<OUT>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
+                       rows_left);
         return;
     }
+    // Split-K is host-gated to aligned M (ks is forced to 1 when a tail
+    // exists), so this path never sees a partial tile: rows_left == BM here.
     float *W = Ws + (size_t)blockIdx.z * M * N;
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
@@ -501,24 +565,25 @@ extern "C" __global__ void vkop_gemm_bf16_red(const float *__restrict__ Ws,
 // (fits b3's 99 KiB opt-in; for a 48 KiB-class device use STAGES=2 = 40 KiB).
 enum { kFmtS8 = 0, kFmtE4M3 = 1, kFmtE5M2 = 2 };
 
-__device__ __forceinline__ __half deq_byte(int fmt, unsigned char b) {
-    if (fmt == kFmtS8) return __int2half_rn((int)(signed char)b);
+__device__ __forceinline__ float deq_byte(int fmt, unsigned char b) {
+    if (fmt == kFmtS8) return (float)(int)(signed char)b;
     if (fmt == kFmtE4M3) {
         __nv_fp8_e4m3 e;
         e.__x = b;
-        return __half((float)e);
+        return (float)e;
     }
     __nv_fp8_e5m2 e;
     e.__x = b;
-    return __half((float)e);
+    return (float)e;
 }
 
-// 8 consecutive weight bytes -> 16 bytes (8 halves), packed into a uint4.
+// 8 consecutive weight bytes -> 16 bytes (8 E values), packed into a uint4.
+template <typename E>
 __device__ __forceinline__ uint4 deq8(int fmt, const unsigned char *p) {
     unsigned w[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        const unsigned short h = __half_as_ushort(deq_byte(fmt, p[i]));
+        const unsigned short h = f2e16<E>(deq_byte(fmt, p[i]));
         w[i >> 1] |= (unsigned)h << (16 * (i & 1));
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
@@ -526,18 +591,17 @@ __device__ __forceinline__ uint4 deq8(int fmt, const unsigned char *p) {
 
 // Same 128x128 CTA tile / 64x64 warp tile as gemm16_body, but B is a byte
 // weight [K][N] with a per-column scale.
-template <int FMT>
+template <int FMT, typename E = __half>
 __device__ __forceinline__ void gemm_byte_body(
-    const __half *__restrict__ A, const unsigned char *__restrict__ Bb,
-    float *__restrict__ Ws, __half *__restrict__ C,
-    const float *__restrict__ Sc, int M, int N, int K, int KTP, int KS,
-    int l2swiz) {
+    const E *__restrict__ A, const unsigned char *__restrict__ Bb,
+    float *__restrict__ Ws, E *__restrict__ C, const float *__restrict__ Sc,
+    int M, int N, int K, int KTP, int KS, int l2swiz) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
-    __half *sA = reinterpret_cast<__half *>(base);
+    E *sA = reinterpret_cast<E *>(base);
     unsigned char *sBraw = reinterpret_cast<unsigned char *>(
         base + (size_t)BSTAGES * SA_STAGE * 2);
-    __half *sB = reinterpret_cast<__half *>(
+    E *sB = reinterpret_cast<E *>(
         base + (size_t)BSTAGES * (SA_STAGE * 2 + SB_STAGE));
 
     const int tid = threadIdx.x;
@@ -578,6 +642,10 @@ __device__ __forceinline__ void gemm_byte_body(
         }
     }
     const int kt0 = blockIdx.z * KTP;
+    // M-remainder (see gemm16_body): only the last M tile can have fewer than
+    // BM valid rows; `tail` folds away on an aligned launch.
+    const bool tail = bm + BM > M;
+    const int rows_left = tail ? (M - bm) : BM;
 
     float acc[MT][NT][4];
 #pragma unroll
@@ -610,15 +678,22 @@ __device__ __forceinline__ void gemm_byte_body(
 
     auto issue = [&](int n, int buf) {
         const int kt = kt0 + n;
-        __half *dA = sA + buf * SA_STAGE;
+        E *dA = sA + buf * SA_STAGE;
         unsigned char *dB = sBraw + (size_t)buf * SB_STAGE;
-        const __half *gA =
+        const E *gA =
             A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
         const unsigned char *gB =
             Bb + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_col16 * 16;
+        if (tail) {
 #pragma unroll
-        for (int i = 0; i < A_ITERS; i++)
-            cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16_or_zero(dA + a_sbase + i * a_sstride, gA + i * a_gstride,
+                              a_row0 + i * ((WARPS * 32) / (BK / 8)) < rows_left);
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+        }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++)
             cpa16(dB + b_row0 * BN + b_col16 * 16 + i * b_sstride,
@@ -632,7 +707,7 @@ __device__ __forceinline__ void gemm_byte_body(
     const int D_ITERS = (BK * (BN / 8)) / (WARPS * 32);
     auto dequant = [&](int buf) {
         const unsigned char *raw = sBraw + (size_t)buf * SB_STAGE;
-        __half *dst = sB + buf * SB_STAGE;
+        E *dst = sB + buf * SB_STAGE;
 #pragma unroll
         for (int i = 0; i < D_ITERS; i++) {
             const int ci = tid + i * (WARPS * 32);
@@ -640,7 +715,7 @@ __device__ __forceinline__ void gemm_byte_body(
             const int c = ci % (BN / 8);
             const unsigned char *src = raw + r * BN + c * 8;
             const int c2 = swz_chunk(c, r);
-            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) = deq8(FMT, src);
+            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) = deq8<E>(FMT, src);
         }
     };
 
@@ -696,7 +771,7 @@ __device__ __forceinline__ void gemm_byte_body(
 #pragma unroll
             for (int mt = 0; mt < MT; mt++)
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) mma_f16(acc[mt][nt], a[cur][mt], b[cur][nt]);
+                for (int nt = 0; nt < NT; nt++) mma_e<E>(acc[mt][nt], a[cur][mt], b[cur][nt]);
         }
     };
 
@@ -714,7 +789,7 @@ __device__ __forceinline__ void gemm_byte_body(
     }
 
     if (KS == 1) {
-        store_epi<__half>(C, N, bm, bn, wm, wn, smem_raw, acc, Sc);
+        store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, Sc, rows_left);
         return;
     }
     float *W = Ws + (size_t)blockIdx.z * M * N;
@@ -744,6 +819,16 @@ vkop_gemm_s8_swz(const __half *__restrict__ A,
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_s8_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                      const unsigned char *__restrict__ Bb,
+                      float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                      const float *__restrict__ Sc, int M, int N, int K,
+                      int KTP, int KS, int l2swiz) {
+    gemm_byte_body<kFmtS8, __nv_bfloat16>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS,
+                                          l2swiz);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_e4m3_swz(const __half *__restrict__ A,
                    const unsigned char *__restrict__ Bb,
                    float *__restrict__ Ws, __half *__restrict__ C,
@@ -753,12 +838,32 @@ vkop_gemm_e4m3_swz(const __half *__restrict__ A,
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_e4m3_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                        const unsigned char *__restrict__ Bb,
+                        float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                        const float *__restrict__ Sc, int M, int N, int K,
+                        int KTP, int KS, int l2swiz) {
+    gemm_byte_body<kFmtE4M3, __nv_bfloat16>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS,
+                                            l2swiz);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_e5m2_swz(const __half *__restrict__ A,
                    const unsigned char *__restrict__ Bb,
                    float *__restrict__ Ws, __half *__restrict__ C,
                    const float *__restrict__ Sc, int M, int N, int K, int KTP,
                    int KS, int l2swiz) {
     gemm_byte_body<kFmtE5M2>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS, l2swiz);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_e5m2_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                        const unsigned char *__restrict__ Bb,
+                        float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                        const float *__restrict__ Sc, int M, int N, int K,
+                        int KTP, int KS, int l2swiz) {
+    gemm_byte_body<kFmtE5M2, __nv_bfloat16>(A, Bb, Ws, C, Sc, M, N, K, KTP, KS,
+                                            l2swiz);
 }
 
 // ===========================================================================
@@ -883,16 +988,16 @@ struct FmtNf4 {
 // Four nibble-packed bytes (an 8-column chunk of one K row) -> 8 halves in a
 // uint4, each code decoded by FMT and scaled by its column factor s[j]. Byte i
 // holds column 2i in its low nibble and column 2i+1 in its high.
-template <class FMT>
+template <class FMT, typename E = __half>
 __device__ __forceinline__ uint4 deq_nib8(const unsigned char *p,
                                           const float (&s)[8]) {
     unsigned w[4];
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        const __half v0 = __float2half_rn(FMT::dec(p[i] & 15u) * s[2 * i]);
-        const __half v1 =
-            __float2half_rn(FMT::dec((p[i] >> 4) & 15u) * s[2 * i + 1]);
-        w[i] = (unsigned)__half_as_ushort(v0) | ((unsigned)__half_as_ushort(v1) << 16);
+        const unsigned short v0 = f2e16<E>(FMT::dec(p[i] & 15u) * s[2 * i]);
+        const unsigned short v1 =
+            f2e16<E>(FMT::dec((p[i] >> 4) & 15u) * s[2 * i + 1]);
+        w[i] = (unsigned)v0 | ((unsigned)v1 << 16);
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
@@ -900,18 +1005,18 @@ __device__ __forceinline__ uint4 deq_nib8(const unsigned char *p,
 // Same 128x128 CTA / 64x64 warp tile as gemm16_body, but B is a packed-nibble
 // weight [K][N/2]. FMT picks the decode and the scale layout; Gs is the
 // per-tensor factor (NVFP4 only; ignored by the group-scale formats).
-template <class FMT>
+template <class FMT, typename E = __half>
 __device__ __forceinline__ void gemm_nib_body(
-    const __half *__restrict__ A, const unsigned char *__restrict__ Bn,
-    float *__restrict__ Ws, __half *__restrict__ C,
+    const E *__restrict__ A, const unsigned char *__restrict__ Bn,
+    float *__restrict__ Ws, E *__restrict__ C,
     const unsigned char *__restrict__ Sc, const float *__restrict__ Gs, int M,
     int N, int K, int KTP, int KS, int l2swiz, int group) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
-    __half *sA = reinterpret_cast<__half *>(base);
+    E *sA = reinterpret_cast<E *>(base);
     unsigned char *sBraw = reinterpret_cast<unsigned char *>(
         base + (size_t)NVSTAGES * SA_STAGE * 2);
-    __half *sB = reinterpret_cast<__half *>(
+    E *sB = reinterpret_cast<E *>(
         base + (size_t)NVSTAGES * (SA_STAGE * 2 + SNB_STAGE));
 
     const int tid = threadIdx.x;
@@ -955,6 +1060,9 @@ __device__ __forceinline__ void gemm_nib_body(
     // NVFP4's per-tensor factor; the group-scale formats pass Gs == nullptr, so
     // never dereference it for them (FmtNvfp4 is the only policy that reads g).
     const float gscale = Gs ? Gs[0] : 1.0f;
+    // M-remainder (see gemm16_body).
+    const bool tail = bm + BM > M;
+    const int rows_left = tail ? (M - bm) : BM;
 
     float acc[MT][NT][4];
 #pragma unroll
@@ -987,18 +1095,25 @@ __device__ __forceinline__ void gemm_nib_body(
 
     auto issue = [&](int n, int buf) {
         const int kt = kt0 + n;
-        __half *dA = sA + buf * SA_STAGE;
+        E *dA = sA + buf * SA_STAGE;
         unsigned char *dB = sBraw + (size_t)buf * SNB_STAGE;
-        const __half *gA =
+        const E *gA =
             A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
         // The weight's row stride is N/2 BYTES (N nibble columns), so a
         // 16-byte chunk at column 32*c advances N/2 bytes per row.
         const unsigned char *gB =
             Bn + (size_t)(kt * BK) * (N / 2) + (bn / 2) + (size_t)b_row0 * (N / 2) +
             b_col32 * 16;
+        if (tail) {
 #pragma unroll
-        for (int i = 0; i < A_ITERS; i++)
-            cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16_or_zero(dA + a_sbase + i * a_sstride, gA + i * a_gstride,
+                              a_row0 + i * ((WARPS * 32) / (BK / 8)) < rows_left);
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+        }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++)
             cpa16(dB + b_row0 * (BN / 2) + b_col32 * 16 + i * b_sstride,
@@ -1014,7 +1129,7 @@ __device__ __forceinline__ void gemm_nib_body(
     const int D_ITERS = (BK * (BN / 8)) / (WARPS * 32);
     auto dequant = [&](int n, int buf) {
         const unsigned char *raw = sBraw + (size_t)buf * SNB_STAGE;
-        __half *dst = sB + buf * SB_STAGE;
+        E *dst = sB + buf * SB_STAGE;
         const int kblock0 = (kt0 + n) * BK;          // this stage's first K
         const unsigned char *scb = reinterpret_cast<const unsigned char *>(Sc);
 #pragma unroll
@@ -1030,7 +1145,8 @@ __device__ __forceinline__ void gemm_nib_body(
             float s[8];
             FMT::scale8(scb + sc_off, gscale, s);
             const int c2 = swz_chunk(c, r);
-            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) = deq_nib8<FMT>(src, s);
+            *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) =
+                deq_nib8<FMT, E>(src, s);
         }
     };
 
@@ -1086,7 +1202,7 @@ __device__ __forceinline__ void gemm_nib_body(
 #pragma unroll
             for (int mt = 0; mt < MT; mt++)
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) mma_f16(acc[mt][nt], a[cur][mt], b[cur][nt]);
+                for (int nt = 0; nt < NT; nt++) mma_e<E>(acc[mt][nt], a[cur][mt], b[cur][nt]);
         }
     };
 
@@ -1106,7 +1222,7 @@ __device__ __forceinline__ void gemm_nib_body(
     // No scale in the epilogue: the block scale already multiplied the weight
     // in the dequant, and the per-tensor factor rode along with it.
     if (KS == 1) {
-        store_epi<__half>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr);
+        store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr, rows_left);
         return;
     }
     float *W = Ws + (size_t)blockIdx.z * M * N;
@@ -1138,6 +1254,16 @@ vkop_gemm_nvfp4_swz(const __half *__restrict__ A,
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_nvfp4_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                    const unsigned char *__restrict__ Bn,
+                    float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                    const unsigned char *__restrict__ Sc,
+                    const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                    int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtNvfp4, __nv_bfloat16>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_int4_swz(const __half *__restrict__ A,
                    const unsigned char *__restrict__ Bn,
                    float *__restrict__ Ws, __half *__restrict__ C,
@@ -1145,6 +1271,16 @@ vkop_gemm_int4_swz(const __half *__restrict__ A,
                    const float *__restrict__ Gs, int M, int N, int K, int KTP,
                    int KS, int l2swiz, int group) {
     gemm_nib_body<FmtInt4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_int4_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                   const unsigned char *__restrict__ Bn,
+                   float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                   const unsigned char *__restrict__ Sc,
+                   const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                   int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtInt4, __nv_bfloat16>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
@@ -1158,6 +1294,16 @@ vkop_gemm_uint4_swz(const __half *__restrict__ A,
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_uint4_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                    const unsigned char *__restrict__ Bn,
+                    float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                    const unsigned char *__restrict__ Sc,
+                    const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                    int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtUint4, __nv_bfloat16>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
 vkop_gemm_nf4_swz(const __half *__restrict__ A,
                   const unsigned char *__restrict__ Bn,
                   float *__restrict__ Ws, __half *__restrict__ C,
@@ -1165,6 +1311,16 @@ vkop_gemm_nf4_swz(const __half *__restrict__ A,
                   const float *__restrict__ Gs, int M, int N, int K, int KTP,
                   int KS, int l2swiz, int group) {
     gemm_nib_body<FmtNf4>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_nf4_bf16_swz(const __nv_bfloat16 *__restrict__ A,
+                  const unsigned char *__restrict__ Bn,
+                  float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                  const unsigned char *__restrict__ Sc,
+                  const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                  int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtNf4, __nv_bfloat16>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
 }
 
 // ===========================================================================
@@ -1243,6 +1399,10 @@ __device__ __forceinline__ void gemm_s8x8_body(
         }
     }
     const int kt0 = blockIdx.z * KTP;
+    // M-remainder (see gemm16_body). A's 16-byte chunk IS one row here, so the
+    // predicate is just `m < rows_left`.
+    const bool s8_tail = bm + kS8BM > M;
+    const int s8_rows_left = s8_tail ? (M - bm) : kS8BM;
 
     int acc[S8_MT][S8_NT][4];
 #pragma unroll
@@ -1276,7 +1436,10 @@ __device__ __forceinline__ void gemm_s8x8_body(
             const signed char *g = A + (size_t)(bm + m) * K +
                                    (size_t)kt * kS8BK + a_kh * 16;
             signed char *s = dA + (size_t)a_kh * (kS8BM * 16) + (size_t)m * 16;
-            cpa16(s, g);
+            if (s8_tail)
+                cpa16_or_zero(s, g, m < s8_rows_left);
+            else
+                cpa16(s, g);
         }
 #pragma unroll
         for (int i = 0; i < R_ITERS; i++) {
@@ -1351,14 +1514,23 @@ __device__ __forceinline__ void gemm_s8x8_body(
             const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
             const float s0 = Sc[col0] * ascale, s1 = Sc[col0 + 1] * ascale;
             if (KS == 1) {
-                C[(size_t)row0 * N + col0] =
-                    __float2half((float)acc[mt][nt][0] * s0);
-                C[(size_t)row0 * N + col0 + 1] =
-                    __float2half((float)acc[mt][nt][1] * s1);
-                C[(size_t)(row0 + 8) * N + col0] =
-                    __float2half((float)acc[mt][nt][2] * s0);
-                C[(size_t)(row0 + 8) * N + col0 + 1] =
-                    __float2half((float)acc[mt][nt][3] * s1);
+                // M-remainder: only the valid rows exist in C (split-K is
+                // host-gated to aligned M, so the else branch never has one).
+                const bool r0_ok = !s8_tail || (wm * WTM + mt * 16 + gid) < s8_rows_left;
+                const bool r1_ok =
+                    !s8_tail || (wm * WTM + mt * 16 + gid + 8) < s8_rows_left;
+                if (r0_ok) {
+                    C[(size_t)row0 * N + col0] =
+                        __float2half((float)acc[mt][nt][0] * s0);
+                    C[(size_t)row0 * N + col0 + 1] =
+                        __float2half((float)acc[mt][nt][1] * s1);
+                }
+                if (r1_ok) {
+                    C[(size_t)(row0 + 8) * N + col0] =
+                        __float2half((float)acc[mt][nt][2] * s0);
+                    C[(size_t)(row0 + 8) * N + col0 + 1] =
+                        __float2half((float)acc[mt][nt][3] * s1);
+                }
             } else {
                 W[(size_t)row0 * N + col0] = (float)acc[mt][nt][0] * s0;
                 W[(size_t)row0 * N + col0 + 1] = (float)acc[mt][nt][1] * s1;
