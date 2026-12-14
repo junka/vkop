@@ -17,11 +17,17 @@ if _osp.isdir(_TOOLS) and _TOOLS not in sys.path:
     sys.path.append(_TOOLS)
 
 try:
-    from .converter import ModelConverter, resolve_precision
+    from .converter import (
+        ModelConverter, resolve_precision, parse_quant_scheme,
+        quant_scheme_names,
+    )
     from . import shader_map
     from . import weight_stream
 except ImportError:
-    from converter import ModelConverter, resolve_precision
+    from converter import (
+        ModelConverter, resolve_precision, parse_quant_scheme,
+        quant_scheme_names,
+    )
     import shader_map
     import weight_stream
 
@@ -259,19 +265,31 @@ Examples:
   # Basic conversion
   onnx2vkop -i model.onnx
 
-  # Two independent precision knobs:
+  # One name for the whole quantization intent (preferred over combining flags)
+  onnx2vkop -i model.onnx --quant-scheme w8a8      # int8 weight + int8 activation
+  onnx2vkop -i model.onnx --quant-scheme w4a16     # int4 weight, fp16 activation
+  onnx2vkop -i model.onnx --quant-scheme nvfp4a16  # nvfp4 weight (g16), fp16 act
+  onnx2vkop -i model.onnx --quant-scheme w4a16 --act bf16   # scheme + width
+  onnx2vkop -i model.onnx --quant-scheme help      # list the names
+
+  # Two independent precision knobs (the older spelling; still supported)
   #   -q    weight format       --act  activation dtype (default fp16)
   onnx2vkop -i model.onnx -q fp16
   onnx2vkop -i model.onnx -q int4 --act bf16     # int4 weights, bf16 activations
   onnx2vkop -i model.onnx -q int8 --act fp32     # weight-only, export's fp32 activations
   onnx2vkop -i model.onnx --act fp32             # keep the export's widths (= -q fp32)
   onnx2vkop -i model.onnx -q int8
+  onnx2vkop -i model.onnx -q int8 --w8a8         # int8 weights AND int8 activations
   onnx2vkop -i model.onnx -q fp8e4m3
   onnx2vkop -i model.onnx -q int4 --group-size 64
   onnx2vkop -i model.onnx -q nf4
   onnx2vkop -i model.onnx -q nvfp4
   onnx2vkop -i model.onnx -q awq --awq-format int4 --group-size 64
   onnx2vkop -i model.onnx -q awq --awq-format nf4 --awq-stats stats.npz
+
+  # An ONNX file that already carries quantized weights (QDQ): the import keeps
+  # the file's bytes; `--quant-scheme fp32` / -q fp32 says so explicitly, and an
+  # explicit -q naming a different format warns (it cannot re-encode them).
 
   # With all optimizations
   onnx2vkop -i model.onnx -u -r -b 4
@@ -356,6 +374,22 @@ Examples:
              "--exclude-node / "
              "--exclude-scope / --exclude-downstream-of; fp16 does not, see "
              "onnx2vkop/exclusion.py.",
+    )
+    parser.add_argument(
+        "--quant-scheme", metavar="SCHEME",
+        help="The whole quantization intent in one name, instead of combining "
+             "-q / --act / --w8a8 / --group-size. Accepted schemes: "
+             + ", ".join(quant_scheme_names()) + ". Each name is "
+             "W<bits>A<bits>[-<granularity>][-sym] resolved against what a "
+             "kernel can actually run: w8a16/w4a16/nf4a16/nvfp4a16/fp8a16 are "
+             "weight-only (float activations), w8a8 is int8 weight AND int8 "
+             "activation for the DP4A route, fp32/fp16/bf16 are float "
+             "artifacts. This is checked against the other flags: passing "
+             "--quant-scheme alongside an explicit -q, --act, --w8a8 or "
+             "--group-size that disagrees is an error rather than one silently "
+             "winning. A file that already ships quantized weights (a QDQ "
+             "graph) keeps them regardless; `--quant-scheme fp32` is the "
+             "spelling that says so explicitly.",
     )
     parser.add_argument(
         "--expert-quant", choices=("none", "int8", "kq2", "kq3", "kq4"),
@@ -647,6 +681,54 @@ Examples:
     return parser.parse_args()
 
 
+def _apply_quant_scheme(args):
+    """Map a `--quant-scheme` onto -q/--act/--w8a8/--group-size.
+
+    The scheme states the WEIGHT format and whether the activation is
+    quantized; those two it owns, and an explicit `-q`/`--w8a8` that disagrees
+    is an error rather than a silent winner. The float activation WIDTH (fp16
+    vs bf16 vs fp32) is orthogonal to the quantized format, so an explicit
+    `--act` refines the scheme instead of conflicting with it. `--group-size`
+    is likewise a tunable for int4/nf4 (its default 64 counts as "not given"),
+    while nvfp4's fixed 16 is the scheme's to state.
+
+    Returns the resolved QuantScheme, or None when no scheme was asked for.
+    """
+    if not getattr(args, "quant_scheme", None):
+        return None
+    scheme = parse_quant_scheme(args.quant_scheme)
+    conflicts = []
+    if args.quant is not None and args.quant != scheme.weight:
+        conflicts.append(f"-q {args.quant} vs scheme weight "
+                         f"{scheme.weight or 'unquantized'}")
+    if args.w8a8 and scheme.act_bits is None:
+        conflicts.append("--w8a8 vs a scheme whose activation is a float")
+    if (scheme.weight == "nvfp4" and args.group_size != 64
+            and args.group_size != 16):
+        conflicts.append(f"--group-size {args.group_size} vs nvfp4's fixed 16")
+    if conflicts:
+        raise ValueError(
+            f"--quant-scheme {scheme.name} contradicts " + "; ".join(conflicts)
+            + " -- state the quantization one way only")
+    scheme.validate()
+    args.quant = scheme.weight or args.quant
+    if args.act is None:
+        args.act = scheme.act
+    args.w8a8 = scheme.act_bits is not None
+    if scheme.weight_granularity == "group" and scheme.weight != "nvfp4":
+        # A 4-bit group is a real tuning knob; the scheme's 64 is its default.
+        if args.group_size == 64:
+            args.group_size = scheme.group_size
+    elif scheme.weight == "nvfp4":
+        args.group_size = 16
+    if args.act is not None and args.act != scheme.act:
+        # The banner should describe what will actually be built, so fold the
+        # explicit activation width back into the returned scheme.
+        from dataclasses import replace
+        scheme = replace(scheme, act=args.act)
+    return scheme
+
+
 def _apply_build_knobs(args) -> None:
     """Push the CLI's build-time knobs into the env the pipeline reads.
 
@@ -713,10 +795,17 @@ def main():
               f"{args.half_precision} (the activation dtype, independent of "
               "-q)", file=sys.stderr)
     try:
-        args.quant, args.act = resolve_precision(
-            args.quant, args.act, args.half_precision)
+        scheme = _apply_quant_scheme(args)
     except ValueError as e:
         sys.exit(f"Error: {e}")
+    try:
+        args.quant, args.act = resolve_precision(
+            args.quant, args.act, args.half_precision,
+            w8a8=args.w8a8, group_size=args.group_size)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
+    if scheme is not None:
+        print(f"[precision] scheme {scheme.name}: {scheme.describe()}")
     print(f"[precision] weights: {args.quant or 'follow --act'}, "
           f"activations: {args.act}")
     if (args.keep_bf16 or args.quant == "bf16") and (args.unify or args.rgba):

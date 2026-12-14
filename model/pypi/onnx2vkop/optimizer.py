@@ -12654,9 +12654,25 @@ class PreQuantizedWeights:
 
         onnxruntime's com.microsoft::MatMulBnb4 (the bitsandbytes 4-bit export)
         is imported here too, first: it is the one way an ONNX file can carry
-        NF4 codes, since ONNX has no NF4 element type. See _fold_bnb4."""
+        NF4 codes, since ONNX has no NF4 element type. See _fold_bnb4.
+
+        Every imported payload's FORMAT is recorded on
+        `dag_model.prequantized_formats` (a Counter of "int8"/"float8e4m3fn"/
+        "int4"/"nf4"/"nvfp4"), so apply_optimizations can tell the user when an
+        explicit -q disagrees with what the graph already carries: the fold keeps
+        the source bytes, so `-q int4` on an int8-pre-quantized file does not
+        re-encode them and used to say nothing."""
         imported = PreQuantizedWeights._fold_bnb4(dag_model)
         return imported + PreQuantizedWeights._fold_dq(dag_model)
+
+    @staticmethod
+    def _note_format(dag_model, fmt):
+        """Record one imported payload's on-disk format (see fold)."""
+        counts = getattr(dag_model, "prequantized_formats", None)
+        if counts is None:
+            counts = Counter()
+            dag_model.prequantized_formats = counts
+        counts[fmt] += 1
 
     @staticmethod
     def _fold_dq(dag_model) -> int:
@@ -12798,6 +12814,8 @@ class PreQuantizedWeights:
         dag_model.build_dependencies()
         print(f"Imported {len(nodes)} MatMulBnb4 NF4 weight(s) as nf4 "
               f"weight-only MatMul inputs (codes copied, not re-quantized)")
+        for _ in nodes:
+            PreQuantizedWeights._note_format(dag_model, "nf4")
         return len(nodes)
 
     @staticmethod
@@ -13059,6 +13077,7 @@ class PreQuantizedWeights:
         if payload.data_type == TensorProto.FLOAT4E2M1:
             PreQuantizedWeights._fold_nvfp4(
                 dag_model, node, consumers, producers or {})
+            PreQuantizedWeights._note_format(dag_model, "nvfp4")
             return
         scale_init = dag_model.initializers.get(s_name)
         if scale_init is None:
@@ -13146,6 +13165,7 @@ class PreQuantizedWeights:
                 PreQuantizedWeights._fold_per_axis(
                     dag_model, node, cs, payload, scale_init, dims, tb, label
                 )
+            PreQuantizedWeights._note_format(dag_model, label)
         elif payload.data_type in PreQuantizedWeights._4BIT_WEIGHTS:
             label = PreQuantizedWeights._nibble_name(payload, node)
             if ops != {"MatMul"}:
@@ -13156,6 +13176,7 @@ class PreQuantizedWeights:
             PreQuantizedWeights._fold_blocked_4bit(
                 dag_model, node, cs, payload, scale_init, dims, tb, label
             )
+            PreQuantizedWeights._note_format(dag_model, label)
         else:
             raise ValueError(
                 f"'{x_name}': payload type "

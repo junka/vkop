@@ -13,7 +13,15 @@ import pytest
 from test_default_backend_domain import PYPI, dtypes_of, tiny_fp32_model
 
 sys.path.insert(0, PYPI)
-from onnx2vkop.converter import activation_dtype, resolve_precision  # noqa: E402
+from onnx2vkop.converter import (  # noqa: E402
+    QuantScheme,
+    activation_dtype,
+    check_prequantized_agreement,
+    parse_quant_scheme,
+    quant_scheme_names,
+    resolve_precision,
+    scheme_from_flags,
+)
 
 
 @pytest.mark.parametrize("quant,act,legacy,want", [
@@ -39,6 +47,199 @@ def test_resolve(quant, act, legacy, want):
 def test_resolve_rejects(quant, act, legacy):
     with pytest.raises(ValueError):
         resolve_precision(quant, act, legacy)
+
+
+# --------------------------------------------------------------------------
+# --quant-scheme: one name for the whole intent, one table behind the CLI
+# --------------------------------------------------------------------------
+
+def test_every_scheme_name_parses_and_validates():
+    """The names argparse lists must all resolve, and every resolved scheme
+    must pass the same validation a flag spelling goes through."""
+    names = quant_scheme_names()
+    assert names == sorted(names) and len(names) >= 8
+    for name in names:
+        scheme = parse_quant_scheme(name)
+        scheme.validate()
+        assert isinstance(scheme, QuantScheme)
+        assert scheme.name == name
+        assert scheme.describe()
+
+
+def test_every_scheme_weight_is_a_known_q_choice():
+    """A scheme's weight is fed straight into `-q`, so it has to be a value the
+    -q argument takes -- a name in one table and not the other is exactly the
+    drift this option exists to stop. Reads the choices off the real parser."""
+    import argparse as _ap
+    import sys as _sys
+    from onnx2vkop import cli
+    recorded = {}
+    original = _ap.ArgumentParser.parse_args
+
+    def capture(self, *a, **k):
+        for action in self._actions:
+            if action.dest == "quant":
+                recorded["quant"] = set(action.choices)
+        return original(self, *a, **k)
+
+    saved = _sys.argv
+    try:
+        _sys.argv = ["cli", "-i", "x.onnx"]
+        _ap.ArgumentParser.parse_args = capture
+        cli.parse_args()
+    finally:
+        _ap.ArgumentParser.parse_args = original
+        _sys.argv = saved
+    assert "quant" in recorded
+    for name in quant_scheme_names():
+        w = parse_quant_scheme(name).weight
+        assert w in recorded["quant"], (
+            f"--quant-scheme {name} names weight {w!r}, which -q does not take")
+
+
+@pytest.mark.parametrize("name,want", [
+    ("w8a8", ("int8", "fp16", True)),
+    ("w4a16", ("int4", "fp16", False)),
+    ("nf4a16", ("nf4", "fp16", False)),
+    ("nvfp4a16", ("nvfp4", "fp16", False)),
+    ("fp8a16", ("fp8e4m3", "fp16", False)),
+    ("w8a16", ("int8", "fp16", False)),
+])
+def test_scheme_maps_to_the_flags(name, want):
+    scheme = parse_quant_scheme(name)
+    assert (scheme.weight, scheme.act, scheme.act_bits is not None) == want
+
+
+def test_nvfp4_scheme_pins_the_fixed_block():
+    assert parse_quant_scheme("nvfp4a16").group_size == 16
+
+
+def test_scheme_from_flags_reproduces_the_named_scheme():
+    """`-q int8 --w8a8` and `--quant-scheme w8a8` must land on the SAME resolved
+    intent; that equality is what makes the flag path safe to keep."""
+    from_flags = scheme_from_flags("int8", "fp16", True, 64)
+    named = parse_quant_scheme("w8a8")
+    assert (from_flags.weight, from_flags.act, from_flags.weight_bits,
+            from_flags.act_bits, from_flags.weight_granularity) == (
+        named.weight, named.act, named.weight_bits, named.act_bits,
+        named.weight_granularity)
+
+
+@pytest.mark.parametrize("quant,w8a8,group", [
+    ("int4", True, 64),    # an int8 activation over a non-int8 weight
+    ("fp16", True, 64),
+    ("fp32", True, 64),
+    ("int4", False, 0),    # a 4-bit group with no positive group size
+])
+def test_resolve_rejects_contradictory_quant_flags(quant, w8a8, group):
+    """The silent-no-op class: these used to convert a graph and only print
+    "no MatMul satisfied the DP4A gates" (or ship a 4-bit weight with a group
+    of 0) after the work was done."""
+    with pytest.raises(ValueError):
+        resolve_precision(quant, None, None, w8a8=w8a8, group_size=group)
+
+
+def test_resolve_allows_bare_w8a8_for_a_prequantized_file():
+    """`--w8a8` with no -q is legitimate: the file may already carry int8
+    weights, and the fold reports at graph time if none is found."""
+    assert resolve_precision(None, None, None, w8a8=True) == (None, "fp16")
+
+
+@pytest.mark.parametrize("act", ["bf16", "fp32"])
+def test_resolve_rejects_w8a8_off_the_fp16_activation_domain(act):
+    """The DP4A fold requires a float16 MatMul output, so w8a8 under another
+    activation width would match nothing and print a no-op after the graph was
+    prepared. It has to fail at resolution."""
+    with pytest.raises(ValueError):
+        resolve_precision("int8", act, None, w8a8=True)
+
+
+def test_scheme_contradicting_an_explicit_flag_is_an_error():
+    from onnx2vkop import cli
+    import sys as _sys
+
+    def parse(argv):
+        saved = _sys.argv
+        try:
+            _sys.argv = ["cli", "-i", "x.onnx"] + argv
+            args = cli.parse_args()
+        finally:
+            _sys.argv = saved
+        return cli._apply_quant_scheme(args)
+
+    with pytest.raises(ValueError):
+        parse(["--quant-scheme", "w8a8", "-q", "int4"])
+    with pytest.raises(ValueError):
+        parse(["--quant-scheme", "w4a16", "--w8a8"])
+    with pytest.raises(ValueError):
+        parse(["--quant-scheme", "nvfp4a16", "--group-size", "32"])
+
+
+def test_scheme_accepts_an_explicit_device_act_and_group():
+    """The float activation width and the 4-bit group are orthogonal tunables:
+    `--quant-scheme fp8a16 --act bf16` and `--quant-scheme w4a16
+    --group-size 32` refine the scheme rather than contradicting it."""
+    from onnx2vkop import cli
+    import sys as _sys
+
+    def parse(argv):
+        saved = _sys.argv
+        try:
+            _sys.argv = ["cli", "-i", "x.onnx"] + argv
+            args = cli.parse_args()
+        finally:
+            _sys.argv = saved
+        cli._apply_quant_scheme(args)
+        return args
+
+    a = parse(["--quant-scheme", "fp8a16", "--act", "bf16"])
+    assert (a.quant, a.act) == ("fp8e4m3", "bf16")
+    a = parse(["--quant-scheme", "w4a16", "--group-size", "32"])
+    assert (a.quant, a.group_size) == ("int4", 32)
+    a = parse(["--quant-scheme", "w8a8"])
+    assert (a.quant, a.w8a8) == ("int8", True)
+
+
+# --------------------------------------------------------------------------
+# a pre-quantized file vs. an explicit -q: report, do not silently disagree
+# --------------------------------------------------------------------------
+
+class _FakeDag:
+    def __init__(self, counts):
+        self.prequantized_formats = counts
+
+
+def test_prequantized_report_is_silent_when_the_flag_matches():
+    dag = _FakeDag({"int8": 3})
+    assert check_prequantized_agreement(dag, "int8") == []
+
+
+def test_prequantized_report_names_the_mismatch():
+    """`-q int4` on an int8 file keeps the int8 bytes (the import never
+    re-encodes), so the artifact disagrees with the command line -- say so."""
+    lines = check_prequantized_agreement(_FakeDag({"int8": 3}), "int4")
+    assert len(lines) == 1
+    assert "WARNING" in lines[0] and "3 int8" in lines[0]
+    assert "-q int4" in lines[0] and "stay int8" in lines[0]
+
+
+def test_prequantized_report_treats_fp32_as_keep_the_bytes():
+    lines = check_prequantized_agreement(_FakeDag({"int4": 2}), "fp32")
+    assert len(lines) == 1
+    assert "keeping the file's own quantized weights" in lines[0]
+
+
+def test_prequantized_report_maps_fp8_spellings():
+    """The ONNX element type name and the -q value differ for fp8; a matching
+    -q must not be reported as a mismatch."""
+    assert check_prequantized_agreement(_FakeDag({"float8e4m3fn": 4}),
+                                        "fp8e4m3") == []
+    assert check_prequantized_agreement(_FakeDag({"float8e5m2": 4}),
+                                        "fp8e5m2") == []
+
+
+def test_prequantized_report_is_empty_on_a_float_graph():
+    assert check_prequantized_agreement(_FakeDag({}), "int4") == []
 
 
 def test_activation_dtype_reads_legacy_args():

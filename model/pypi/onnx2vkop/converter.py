@@ -1,9 +1,11 @@
 """Main model converter implementation."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import onnx
@@ -150,14 +152,283 @@ _FP32_ACT_WEIGHT_FORMATS = ("fp32", "int8", "fp8e4m3", "fp8e5m2", "int4",
                             "nf4", "nvfp4", "awq", "kq2", "kq3", "kq4")
 
 
-def resolve_precision(quant, act=None, legacy_half=None):
-    """Settle (-q, --act) into one consistent pair, or raise ValueError.
+@dataclass(frozen=True)
+class QuantScheme:
+    """One quantization INTENT, spelled once, instead of a beard of flags.
+
+    A quantization decision has four independent axes, and today each lives in
+    a different place with no cross-check between them:
+
+      * WEIGHT format and granularity   -- -q, --group-size, --awq-format
+      * ACTIVATION format               -- implied by --w8a8, or "whatever the
+                                           weight kernel's input is"
+      * ACTIVATION granularity          -- hard-coded per tensor in the DP4A op
+      * SYMMETRY (zero_point == 0)      -- a kernel property no flag states
+
+    That split is where the silent failures come from: `-q int4 --w8a8` folds
+    nothing (the DP4A gate wants an int8 weight) and only prints a no-op line,
+    so the user believes w8a8 is on. `--quant-scheme` names the whole intent in
+    one string, and `resolve_precision` translates the old flags into this same
+    struct so both spellings pass through one consistency check.
+
+    The fields are the RESOLVED facts the converter acts on, not the user's
+    words: `weight`/`act` are the -q/--act values, and the extra fields record
+    what the scheme PROMISES about the quantized tensors. A scheme the kernels
+    cannot honour -- a weight format with an int8 activation but no A8 route, a
+    granularity no shader walks -- is rejected at resolution, not at run time.
+    """
+
+    weight: str                    # -q value the weight pass consumes
+    act: str                       # --act value the domain pass consumes
+    weight_bits: Optional[int] = None      # None for a float weight format
+    weight_granularity: str = "tensor"     # tensor | channel | group
+    group_size: int = 0                    # K values per group (4-bit only)
+    act_bits: Optional[int] = None         # None = activation is a float
+    act_granularity: str = "tensor"        # tensor | channel (per-axis)
+    symmetric: bool = True                 # zero_point == 0 on the quantized side
+    name: str = ""                         # the spelling this came from
+
+    def describe(self) -> str:
+        """One line for the precision banner: the whole intent at a glance."""
+        if self.weight_bits is None:
+            w = f"W={self.weight}(float)"
+        else:
+            gran = {"tensor": "", "channel": "/ch",
+                    "group": f"/g{self.group_size}"}[self.weight_granularity]
+            w = f"W={self.weight}{gran}"
+        if self.act_bits is None:
+            a = f"A={self.act}(float)"
+        else:
+            sym = "" if self.symmetric else "-asym"
+            gran = {"tensor": "", "channel": "/ch"}[self.act_granularity]
+            a = f"A=int{self.act_bits}{gran}{sym}"
+        return f"{w} {a}"
+
+    def validate(self) -> "QuantScheme":
+        """Raise ValueError if this scheme asks for something no kernel runs.
+
+        Called from every entry point (a `--quant-scheme` name and the legacy
+        flag spelling alike) so both routes reject the same contradictions,
+        instead of one route raising and the other silently converting a graph
+        that then does nothing. Returns self so it chains.
+        """
+        if self.act_bits is not None:
+            # The DP4A route folds an int8 activation into a MatMul *weight*;
+            # the instruction's operand is int8, so an int8 activation over a
+            # non-int8 weight cannot fold. This used to be a silent no-op that
+            # only reported "no MatMul satisfied the DP4A gates" after the
+            # whole graph had been prepared.
+            #
+            # weight_bits None means the weight axis was not given a low-bit
+            # format. `--w8a8` alone (weight == "") is legitimate: the weights
+            # may arrive pre-quantized int8 from the ONNX file (see
+            # PreQuantizedWeights), which is the case this option is for. An
+            # explicit FLOAT format (fp16/bf16/fp32) is a real contradiction --
+            # it promises no int8 weight will exist.
+            if not self.weight:
+                pass  # pre-quantized weights: the fold reports at graph time
+            elif self.weight != "int8":
+                raise ValueError(
+                    f"an int8 activation (w8a8) needs an int8 weight, but the "
+                    f"weight format is {self.weight!r}; pass "
+                    f"-q int8 or use --quant-scheme w8a8")
+            elif self.weight_granularity != "channel":
+                raise ValueError(
+                    f"an int8 activation (w8a8) pairs with a per-channel int8 "
+                    f"weight, got weight_granularity={self.weight_granularity}")
+            if self.act_granularity != "tensor":
+                raise ValueError(
+                    f"an int8 activation (w8a8) is per-tensor only; the DP4A "
+                    f"kernel applies one a_scale, got "
+                    f"act_granularity={self.act_granularity}")
+            if not self.symmetric:
+                raise ValueError(
+                    f"an int8 activation (w8a8) must be symmetric (zero_point "
+                    f"== 0); the DP4A kernel has no zero-point correction")
+            # The fold's gates read the MatMul's declared output type and only
+            # accept FLOAT16, so under --act bf16/fp32 it would match nothing
+            # and report a no-op after the whole graph was prepared. Say so
+            # here instead.
+            if self.act not in ("", "fp16"):
+                raise ValueError(
+                    f"an int8 activation (w8a8) is an fp16-activation route: "
+                    f"the DP4A fold requires a float16 MatMul output, but the "
+                    f"activation dtype is {self.act}. Use --act fp16, or drop "
+                    f"w8a8 and keep the weights-only format")
+        if self.weight_bits == 4 and self.weight_granularity == "group":
+            if self.group_size <= 0:
+                raise ValueError(
+                    f"a 4-bit group-quantized weight needs a positive "
+                    f"group_size, got {self.group_size}")
+            if self.weight in ("nvfp4",) and self.group_size != 16:
+                raise ValueError(
+                    f"nvfp4 has a fixed 16-value block scale, got "
+                    f"group_size={self.group_size}")
+        return self
+
+
+# The quantization schemes `--quant-scheme` accepts, as (weight, act, bits...)
+# fields of a QuantScheme. Kept as a dict so the CLI's choices list and the
+# resolver read the SAME table -- a name in one and not the other is exactly
+# the drift this option exists to stop.
+#
+# A scheme name is lower-case and reads W<bits>A<bits>-<granularity>-<symmetry>
+# where the trailing parts default to per-tensor symmetric. Only schemes a
+# kernel can actually run are listed; `--quant-scheme help` prints this table.
+_QUANT_SCHEMES = {
+    # Float artifacts: no quantized tensors, both axes are a width.
+    "fp32": dict(weight="fp32", act="fp32"),
+    "fp16": dict(weight="fp16", act="fp16"),
+    "bf16": dict(weight="bf16", act="bf16"),
+    # Weight-only low-bit, float activations (A16). Granularity follows the
+    # format's kernel: int8/fp8 are per-channel, 4-bit is per-K-group.
+    "w8a16": dict(weight="int8", act="fp16", weight_bits=8,
+                  weight_granularity="channel"),
+    "w4a16": dict(weight="int4", act="fp16", weight_bits=4,
+                  weight_granularity="group", group_size=64),
+    "nf4a16": dict(weight="nf4", act="fp16", weight_bits=4,
+                   weight_granularity="group", group_size=64),
+    "nvfp4a16": dict(weight="nvfp4", act="fp16", weight_bits=4,
+                     weight_granularity="group", group_size=16),
+    "fp8a16": dict(weight="fp8e4m3", act="fp16", weight_bits=8,
+                   weight_granularity="channel"),
+    # W8A8: int8 weight AND int8 activation, the DP4A contract. Symmetric and
+    # per-tensor on the activation side because that is what the instruction
+    # computes (acc * a_scale * w_scale); there is no per-block A8 kernel.
+    "w8a8": dict(weight="int8", act="fp16", weight_bits=8,
+                 weight_granularity="channel", act_bits=8,
+                 act_granularity="tensor", symmetric=True),
+}
+
+
+def parse_quant_scheme(name: str) -> QuantScheme:
+    """Turn a `--quant-scheme` name into the resolved QuantScheme.
+
+    Raises ValueError with the accepted names on an unknown spelling, so a
+    typo is caught at parse time rather than silently falling back to no
+    quantization."""
+    key = (name or "").strip().lower()
+    if key == "help":
+        raise ValueError("`--quant-scheme` accepts: "
+                         + ", ".join(sorted(_QUANT_SCHEMES)))
+    spec = _QUANT_SCHEMES.get(key)
+    if spec is None:
+        raise ValueError(
+            f"--quant-scheme {name!r} is not a known scheme; expected one of "
+            + ", ".join(sorted(_QUANT_SCHEMES)))
+    return QuantScheme(name=key, **spec)
+
+
+def quant_scheme_names():
+    """The scheme names, so argparse's `choices` reads this same table."""
+    return sorted(_QUANT_SCHEMES)
+
+
+def scheme_from_flags(quant, act, w8a8: bool, group_size: int) -> QuantScheme:
+    """Resolve the OLD flag spelling (-q, --act, --w8a8, --group-size) into a
+    QuantScheme, raising when the flags contradict each other.
+
+    This is the placement that kills the silent-no-op class of bug: the flags
+    are translated into the same struct a `--quant-scheme` produces, and then
+    checked by `QuantScheme.validate`. A conflict that used to print "no
+    MatMul satisfied the DP4A gates" after doing nothing now fails loudly
+    before any work starts."""
+    bits = {"int8": 8, "fp8e4m3": 8, "fp8e5m2": 8,
+            "int4": 4, "nf4": 4, "nvfp4": 4, "awq": 4}.get(quant or "")
+    if quant in ("awq",):
+        gran = "group"
+    elif bits == 8:
+        gran = "channel"
+    elif bits == 4:
+        gran = "group"
+    else:
+        gran = "tensor"
+    group = 16 if quant == "nvfp4" else (group_size if bits == 4 else 0)
+    act_bits = 8 if w8a8 else None
+    return QuantScheme(
+        weight=quant or "", act=act or "",
+        weight_bits=bits, weight_granularity=gran,
+        group_size=group,
+        act_bits=act_bits,
+        act_granularity="tensor",
+        symmetric=True,
+        name=f"flags(-q={quant},act={act},w8a8={w8a8})",
+    )
+
+
+# A pre-quantized payload's on-disk format (as PreQuantizedWeights records it
+# on dag_model.prequantized_formats) -> the -q value that would produce the
+# same artifact from float weights. The two spellings differ for fp8 (the ONNX
+# element type name vs. the flag value), which is exactly why this table is
+# needed rather than a string compare.
+_PREQUANTIZED_TO_QUANT = {
+    "int8": "int8",
+    "float8e4m3fn": "fp8e4m3",
+    "float8e5m2": "fp8e5m2",
+    "int4": "int4",
+    "nf4": "nf4",
+    "nvfp4": "nvfp4",
+}
+
+
+def check_prequantized_agreement(dag_model, quant, awq_format="int4"):
+    """Warn when an explicit -q names a format the file's own weights are not.
+
+    PreQuantizedWeights.fold imports a QDQ weight by keeping its source bytes
+    (that is the whole point: no second quantization error). So `-q int4` on a
+    file whose weights are int8 does NOT re-encode them -- the imported ones
+    stay int8 and only weights still stored as float get the int4 treatment.
+    Until now that produced an artifact that disagrees with the command line
+    and says nothing about it. This is the report; it is a warning rather than
+    an error because the result is still a valid, correct artifact, and a
+    mixed graph (some weights float, some pre-quantized) legitimately needs a
+    -q for the float half.
+
+    -q fp32 / no -q mean "keep the file's bytes" and are never a mismatch.
+    Returns the lines to print (empty when the flags agree)."""
+    counts = getattr(dag_model, "prequantized_formats", None)
+    if not counts:
+        return []
+    names = ", ".join(f"{n} {fmt}" for fmt, n in sorted(counts.items()))
+    want = awq_format if quant == "awq" else quant
+    if want in (None, "", "fp32"):
+        # The compatibility path: the graph declares its own quantization and
+        # no flag contradicts it, so the file's bytes ARE the scheme. Say which
+        # one, because "no -q" on a quantized file is not "float weights".
+        return [f"[prequantized] keeping the file's own quantized weights "
+                f"({names}); the weight format comes from the graph, not from "
+                f"-q."]
+    imported = {_PREQUANTIZED_TO_QUANT.get(fmt, fmt) for fmt in counts}
+    if imported == {want}:
+        return []
+    have = "/".join(sorted(imported))
+    return [
+        f"[prequantized] WARNING: this file already ships quantized weights "
+        f"({names}). An imported payload keeps the bytes the file stores, so "
+        f"-q {want} does not re-encode it: those weights stay {have}. Pass "
+        f"-q {sorted(imported)[0]} to name what the file already carries, or "
+        f"-q fp32 to keep the file's bytes explicitly; only a float export "
+        f"can actually become -q {want}."
+    ]
+
+
+def resolve_precision(quant, act=None, legacy_half=None, w8a8=False,
+                      group_size=64):
+    """Settle (-q, --act, --w8a8) into one consistent pair, or raise ValueError.
 
     `legacy_half` is the deprecated --half-precision spelling of --act.
     Defaults keep every existing command line meaning what it meant:
     no --act gives fp16, except -q fp32, which has always also meant "keep
     the export's activation widths". --act fp32 without -q keeps the weights
     too, i.e. it is -q fp32.
+
+    `w8a8` and `group_size` are checked here rather than only downstream so a
+    contradictory combination (an int8 activation over a weight that is not
+    int8) fails at argument resolution instead of converting a graph that then
+    silently skips the fold. Returns just (quant, act); callers that want the
+    full intent build a QuantScheme (see scheme_from_flags) -- this keeps the
+    long-standing two-tuple contract intact for the programmatic callers and
+    tests that unpack it.
     """
     if legacy_half is not None:
         if act is not None and act != legacy_half:
@@ -182,6 +453,10 @@ def resolve_precision(quant, act=None, legacy_half=None):
             f"-q fp32 --act {act}: -q fp32 keeps the export's bytes, and a "
             f"half activation domain rewrites the weights it covers. Drop -q "
             f"(weights follow the activation width) or pick a weight format")
+    # Contradictions between the weight format and an int8 activation (or a
+    # 4-bit group size) fail here, before any graph work, rather than leaving
+    # the DP4A fold to skip silently later.
+    scheme_from_flags(quant, act, w8a8, group_size).validate()
     return quant, act
 
 
@@ -1380,6 +1655,14 @@ class ModelConverter:
         # dequantized float (a second round of error) and a plain conversion
         # fails on an operator the runtime does not have.
         PreQuantizedWeights.fold(dag_model)
+        # An imported payload keeps the file's bytes, so an explicit -q that
+        # names a different format does not apply to those weights. Say so
+        # rather than shipping an artifact that quietly disagrees with its
+        # command line (the float weights in the same graph still take -q).
+        for line in check_prequantized_agreement(
+                dag_model, getattr(args, "quant", None),
+                getattr(args, "awq_format", "int4")):
+            print(line, file=sys.stderr)
 
         # What each -q format costs the weights it is applied to, gathered while
         # the quantizers hold both sides of the round trip and printed once when
