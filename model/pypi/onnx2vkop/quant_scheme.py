@@ -77,6 +77,11 @@ class QuantScheme:
     group_size: int = 0                    # K values per group (4-bit only)
     act_bits: Optional[int] = None         # None = activation is a float
     act_granularity: str = "tensor"        # tensor | channel (per-axis)
+    # The 8-bit activation FORMAT when act_bits is set: "int8" (DP4A / cm2) or
+    # "fp8e4m3"/"fp8e5m2" (the fp8 cooperative matrix). act_bits alone is
+    # ambiguous -- both are 8 bits -- and the fold pass, the scheme validation
+    # and the runtime kernel all need to know which grid the A tensor uses.
+    act_format: str = "int8"
     symmetric: bool = True                 # zero_point == 0 on the quantized side
     awq_format: str = ""                   # -q awq's target grid (int4/nf4/...)
     name: str = ""                         # the spelling this came from
@@ -95,9 +100,12 @@ class QuantScheme:
         if self.act_bits is None:
             a = f"A={self.act}(float)"
         else:
-            sym = "" if self.symmetric else "-asym"
+            sym = "-asym" if not self.symmetric else ""
             gran = {"tensor": "", "channel": "/ch"}[self.act_granularity]
-            a = f"A=int{self.act_bits}{gran}{sym}"
+            if self.act_format in ("fp8e4m3", "fp8e5m2"):
+                a = f"A={self.act_format}{gran}{sym}"
+            else:
+                a = f"A=int{self.act_bits}{gran}{sym}"
         return f"{w} {a}"
 
     def validate(self) -> "QuantScheme":
@@ -109,11 +117,49 @@ class QuantScheme:
         that then does nothing. Returns self so it chains.
         """
         if self.act_bits is not None:
-            # The DP4A route folds an int8 activation into a MatMul *weight*;
-            # the instruction's operand is int8, so an int8 activation over a
-            # non-int8 weight cannot fold. This used to be a silent no-op that
-            # only reported "no MatMul satisfied the DP4A gates" after the
-            # whole graph had been prepared.
+            # Two activation-quantization CONTRACTS share act_bits=8, and which
+            # weight formats they pair with is what tells them apart:
+            #   * int8 activation  -> an int8 weight, the DP4A / cm2 contract;
+            #   * fp8  activation  -> an fp8 weight, the cooperative-matrix fp8
+            #                         contract (route kCoopmatFp8).
+            # The weight format is the discriminator because act_bits alone
+            # cannot say which 8-bit grid the A tensor uses. `act_format`
+            # carries it explicitly (set by the scheme table).
+            fp8_act = self.act_format in ("fp8e4m3", "fp8e5m2")
+            if fp8_act:
+                if not self.weight:
+                    pass  # fp8 weights may arrive pre-quantized
+                elif self.weight not in ("fp8e4m3", "fp8e5m2"):
+                    raise ValueError(
+                        f"an fp8 activation (fp8a8) needs an fp8 weight, but "
+                        f"the weight format is {self.weight!r}; pass "
+                        f"-q fp8e4m3 (or fp8e5m2) or use --quant-scheme fp8a8")
+                elif self.weight != self.act_format:
+                    raise ValueError(
+                        f"an fp8 activation must use the same fp8 format as the "
+                        f"weight (the kernel stages one FP8_T); weight is "
+                        f"{self.weight!r}, activation is {self.act_format!r}")
+                elif self.weight_granularity != "channel":
+                    raise ValueError(
+                        f"an fp8 activation (fp8a8) pairs with a per-channel "
+                        f"fp8 weight, got weight_granularity="
+                        f"{self.weight_granularity}")
+                if self.act_granularity != "tensor":
+                    raise ValueError(
+                        f"an fp8 activation (fp8a8) is per-tensor only; the "
+                        f"kernel applies one a_scale, got act_granularity="
+                        f"{self.act_granularity}")
+                if not self.symmetric:
+                    raise ValueError(
+                        f"an fp8 activation (fp8a8) must be symmetric "
+                        f"(zero_point == 0); the kernel has no zero-point "
+                        f"correction")
+                if self.act not in ("", "fp16"):
+                    raise ValueError(
+                        f"an fp8 activation (fp8a8) is an fp16-activation "
+                        f"route: the fold requires a float16 MatMul output, but "
+                        f"the activation dtype is {self.act}. Use --act fp16")
+                return self            # The DP4A route folds an int8 activation into a MatMul *weight*;
             #
             # weight_bits None means the weight axis was not given a low-bit
             # format. `--w8a8` alone (weight == "") is legitimate: the weights
@@ -224,6 +270,18 @@ _QUANT_SCHEMES = {
     "w8a8": dict(weight="int8", act="fp16", weight_bits=8,
                  weight_granularity="channel", act_bits=8,
                  act_granularity="tensor", symmetric=True),
+    # fp8a8: fp8 weight AND fp8 activation, the cooperative-matrix fp8
+    # contract (route kCoopmatFp8). Same shape of intent as w8a8 -- symmetric,
+    # per-tensor activation -- but over the fp8 grid, so the weight format and
+    # act_format must agree (the kernel is compiled with one FP8_T).
+    "fp8a8": dict(weight="fp8e4m3", act="fp16", weight_bits=8,
+                  weight_granularity="channel", act_bits=8,
+                  act_granularity="tensor", symmetric=True,
+                  act_format="fp8e4m3"),
+    "fp8a8e5m2": dict(weight="fp8e5m2", act="fp16", weight_bits=8,
+                      weight_granularity="channel", act_bits=8,
+                      act_granularity="tensor", symmetric=True,
+                      act_format="fp8e5m2"),
 }
 
 
@@ -271,12 +329,23 @@ def scheme_from_flags(quant, act, w8a8: bool, group_size: int,
     gran = quant_format.granularity(fmt) if bits else "tensor"
     group = quant_format.effective_group(fmt, group_size) if bits else 0
     act_bits = 8 if w8a8 else None
+    # The 8-bit activation grid follows the WEIGHT format, not a separate flag:
+    # `-q fp8e4m3 --w8a8` means an fp8 activation over fp8 weights (the
+    # cooperative-matrix fp8 route), and `-q int8 --w8a8` the int8 one. Making
+    # this derivation explicit is what lets validate() reject `-q fp16 --w8a8`
+    # (a float weight format with an 8-bit activation) instead of silently
+    # resolving it to an int8 activation that folds nothing.
+    if act_bits is not None and quant in ("fp8e4m3", "fp8e5m2"):
+        act_format = quant
+    else:
+        act_format = "int8"
     return QuantScheme(
         weight=quant or "", act=act or "",
         weight_bits=bits, weight_granularity=gran,
         group_size=group,
         act_bits=act_bits,
         act_granularity="tensor",
+        act_format=act_format,
         symmetric=True,
         awq_format=(awq_format if quant == "awq" else ""),
         name=f"flags(-q={quant},act={act},w8a8={w8a8})",
@@ -292,7 +361,13 @@ def scheme_name_for_flags(quant, w8a8=False, awq_format="int4"):
     if quant in (None, "", "fp32", "fp16", "bf16"):
         return quant or None
     if w8a8:
-        return "w8a8" if quant == "int8" else None
+        if quant == "int8":
+            return "w8a8"
+        if quant == "fp8e4m3":
+            return "fp8a8"
+        if quant == "fp8e5m2":
+            return "fp8a8e5m2"
+        return None
     if quant == "awq":
         return f"awq-{awq_format}" if f"awq-{awq_format}" in _QUANT_SCHEMES \
             else None

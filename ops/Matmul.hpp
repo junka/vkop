@@ -589,7 +589,7 @@ class MatMulBuffer : public BufferFactory {
             std::vector<ProbedModule> extra;
             coop_fp16_alts_.clear();
             coop_fp16_alts_owner_.clear();
-            if (auto pipe = build_coop_pipeline(kFp16Modules, false, cache, bm,
+            if (auto pipe = build_coop_pipeline(kFp16Modules, 0, cache, bm,
                                                 bn, tile16, writes_scratch,
                                                 &extra, primary_coop_key_)) {
                 coop_pipeline_ = std::move(pipe);
@@ -647,7 +647,7 @@ class MatMulBuffer : public BufferFactory {
             bool tile16 = false;
             bool writes_scratch = true;
             const char *i8_key = nullptr;
-            if (auto pipe = build_coop_pipeline(kI8Modules, true, cache, bm, bn,
+            if (auto pipe = build_coop_pipeline(kI8Modules, 1, cache, bm, bn,
                                                 tile16, writes_scratch, nullptr,
                                                 i8_key)) {
                 coop_i8_pipeline_ = std::move(pipe);
@@ -665,6 +665,99 @@ class MatMulBuffer : public BufferFactory {
                     coop_i8_bda_pipeline_ = make_coop_bda_pipe(
                         std::string(i8_key) + "_bda", coop_i8_bda_ds_,
                         spec_ok ? &i8_spec_vals : nullptr);
+                }
+            }
+        }
+        if (fp16_ != 0 && !coop_fp8_pipeline_ &&
+            dev->is_support_cooperate_matrix() &&
+            m_dev_->device_traits().shader_float8_coopmat) {
+            // fp8a8 cooperative-matrix kernel: E4M3/E5M2 weight x E4M3/E5M2
+            // activation, fp32 accumulator. One tile on every device measured
+            // (16x16x32), so unlike the int8 probe there is no ladder -- but
+            // the entry list still carries both formats and the probe resolves
+            // which the device lists.
+            //
+            // The traits gate is the fp8 MMA half specifically: a device with
+            // Float8EXT but no fp8 cooperative matrix would reject the module
+            // at pipeline creation (OpCapability Float8CooperativeMatrixEXT is
+            // module-wide), so building it there would be wasted work and a
+            // confusing rejection log.
+            int bm = 0;
+            int bn = 0;
+            bool tile16 = false;
+            bool writes_scratch = true;
+            const char *fp8_key = nullptr;
+            // Both fp8 formats are separate MODULES (the kernel's FP8_T is
+            // fixed at build time), and which one a node needs is a property of
+            // its TENSORS, not of the device -- so both have to survive the
+            // probe. `build_coop_pipeline` keeps only the first accepted entry
+            // as `first` and pushes the rest into `extra`, and kFp8Modules
+            // lists E4M3 first, so without collecting `extra` an E5M2 model
+            // would find no pipeline and the dispatch would throw. Keep the
+            // two side by side and pick per node.
+            std::vector<ProbedModule> fp8_extra;
+            auto fp8_pipe = build_coop_pipeline(kFp8Modules, 2, cache, bm, bn,
+                                                tile16, writes_scratch,
+                                                &fp8_extra, fp8_key);
+            if (fp8_pipe) {
+                // The primary module decides the geometry (both entries are
+                // 16x16x32 today, so this is the same tile either way).
+                coop_fp8_bm_ = bm;
+                coop_fp8_bn_ = bn;
+                const bool primary_e5m2 =
+                    fp8_key != nullptr && std::strstr(fp8_key, "e5m2") != nullptr;
+                // Take whichever format the primary module is; if it is E4M3,
+                // look for a probed E5M2 sibling to serve those models.
+                std::unique_ptr<VulkanPipeline> e5m2_pipe;
+                std::unique_ptr<VulkanPipeline> e5m2_bda;
+                VkDescriptorSet e5m2_bda_ds = VK_NULL_HANDLE;
+                for (auto &e : fp8_extra) {
+                    if (e.key && std::strstr(e.key, "e5m2")) {
+                        e5m2_pipe = std::move(e.pipe);
+                        e5m2_bda = std::move(e.bda_pipe);
+                        e5m2_bda_ds = e.bda_ds;
+                    }
+                }
+                if (primary_e5m2) {
+                    coop_fp8_pipeline_ = std::move(fp8_pipe);
+                    coop_fp8_e5m2_ = true;
+                    coop_fp8_bda_pipeline_ = std::move(e5m2_bda);
+                    coop_fp8_bda_ds_ = e5m2_bda_ds;
+                    // An E4M3 sibling, if any, is unusable by the same logic;
+                    // drop it (its destructor runs with `fp8_extra`).
+                } else {
+                    coop_fp8_pipeline_ = std::move(fp8_pipe);
+                    coop_fp8_e5m2_ = false;
+                    if (bda_ready() && fp8_key) {
+                        std::vector<int32_t> fp8_spec_vals;
+                        const bool spec_ok = matmul::i8_stride_spec(
+                            m_dev_->device_traits(), coop_fp8_bn_,
+                            &fp8_spec_vals);
+                        coop_fp8_bda_pipeline_ = make_coop_bda_pipe(
+                            std::string(fp8_key) + "_bda", coop_fp8_bda_ds_,
+                            spec_ok ? &fp8_spec_vals : nullptr);
+                    }
+                    // The E5M2 sibling, kept for nodes whose tensors are E5M2.
+                    if (e5m2_pipe) {
+                        coop_fp8_e5m2_pipeline_ = std::move(e5m2_pipe);
+                        coop_fp8_e5m2_bda_pipeline_owner_ = std::move(e5m2_bda);
+                        coop_fp8_e5m2_bda_ds_ = e5m2_bda_ds;
+                    }
+                }
+                for (auto &ds : coop_fp8_ds_) {
+                    ds = coop_fp8_pipeline_->allocDescriptorSets();
+                }
+                if (coop_fp8_e5m2_pipeline_) {
+                    for (auto &ds : coop_fp8_e5m2_ds_) {
+                        ds = coop_fp8_e5m2_pipeline_->allocDescriptorSets();
+                    }
+                }
+                if (const char *log = std::getenv("VKOP_COOP_DEBUG")) {
+                    std::fprintf(stderr,
+                                 "[coop_fp8] primary=%s e5m2_sibling=%s\n",
+                                 fp8_key ? fp8_key : "(none)",
+                                 coop_fp8_e5m2_pipeline_ ? "yes" : "no");
+                    (void)log;
                 }
             }
         }
@@ -983,6 +1076,18 @@ class MatMulBuffer : public BufferFactory {
         // kernel.
         const bool a_int8_raw =
             inputs[0]->elem_kind() == core::ElemKind::kInt8;
+        // An fp8 ACTIVATION, the fp8a8 counterpart of a_int8_raw: the converter
+        // folded a QuantizeLinear whose output is FLOAT8E4M3FN/E5M2 into this
+        // node, so A is a byte tensor only the fp8 cooperative-matrix kernel can
+        // read. There is NO float fallback for it -- unlike the int8 fold, the
+        // converter does not keep the pre-quantization tensor as a trailing
+        // input, because fp8's dynamic range makes the fp8 A the intended
+        // operand on every round (decode and prefill alike), not a decode-only
+        // special case. So a node with an fp8 A must reach kCoopmatFp8 or throw.
+        const bool a_fp8_raw = inputs[0]->elem_kind() ==
+                                   core::ElemKind::kFloat8E4M3FN ||
+                               inputs[0]->elem_kind() ==
+                                   core::ElemKind::kFloat8E5M2;
         // A --w8a8 node carries the fp16 tensor its QuantizeLinear consumed as
         // a TRAILING input, so a shape the DP4A gate cannot serve still has a
         // float A to run the ordinary kernels with. That gate (batch*m <= 8)
@@ -1021,6 +1126,12 @@ class MatMulBuffer : public BufferFactory {
         // node one of them was about to take: with VKOP_CM2 on and VKOP_DP4A
         // off this was false and the op threw before selection ever ran.
         const bool a_int8_candidate = a_int8 && weight_int8 && any_int8_route;
+        // The fp8 counterpart of the guard above. An fp8 A is legal on exactly
+        // one route, and only when it is paired with an fp8 weight -- so the
+        // pair is what the guard asks, not the A alone (an fp8 A with an fp16
+        // weight has no kernel at all and must fail here rather than reach a
+        // loader that would read its bytes as halves).
+        const bool a_fp8_candidate = a_fp8_raw && weight_fp8;
         // A bf16 ACTIVATION (--act bf16). Operator::onExecute has
         // already held every float operand of this node to bf16 (so B is a
         // bf16 weight or activation, the output is bf16, and nothing is
@@ -1029,7 +1140,7 @@ class MatMulBuffer : public BufferFactory {
         // core::MatmulFeatures::act_bf16.
         const bool act_bf16 =
             inputs[a_index]->elem_kind() == core::ElemKind::kBFloat16;
-        if (!a_int8_candidate && !act_bf16) {
+        if (!a_int8_candidate && !a_fp8_candidate && !act_bf16) {
             core::require_float_elem(inputs[a_index]->elem_kind(), "MatMul",
                                      "input 0");
         }
@@ -1617,6 +1728,12 @@ class MatMulBuffer : public BufferFactory {
         // decides, and the throw below makes the pair (int8 A, non-DP4A
         // route) fail loudly instead of running a float kernel over bytes.
         sel_feat.a_int8 = a_int8;
+        // The fp8 sibling of the DP4A contract: A is a byte tensor the graph
+        // quantized (converter-folded Q/DQ), consumed only by kCoopmatFp8.
+        // Set from the tensor, not from an attribute, so a node whose fold ran
+        // but whose device cannot run the MMA falls to the throw below instead
+        // of a float kernel reading fp8 bytes as halves.
+        sel_feat.a_fp8 = a_fp8_raw;
         // The fold's structural half (the 4-input rewrite and the da_ok
         // geometry) is not expressible as a shape, so fold it into the flag.
         // No N cap: the fold used to cover N with one 512-lane block (4 columns
@@ -1636,6 +1753,11 @@ class MatMulBuffer : public BufferFactory {
         sel_feat.swiglu = swiglu_;
         sel_feat.bf16_wide = weight_bf16 && bf16_wide_;
         sel_feat.act_bf16 = act_bf16;
+        // A byte A that only the fp8 cooperative-matrix row consumes. Set from
+        // the tensor rather than the `a_scale` attribute so a node whose fold
+        // ran on a device that cannot serve it fails at the throw below instead
+        // of sliding onto a float kernel.
+        sel_feat.a_fp8 = a_fp8_raw && weight_fp8;
 
         // Modules set_runtime_device() already built are facts. The ones built
         // on first use (WIDE GEMV, 512-lane split-K, tile-split-K, the down
@@ -1653,6 +1775,10 @@ class MatMulBuffer : public BufferFactory {
         // selection and dispatch.
         sel_av.coop_self_pack = coop_no_pack_pass_;
         sel_av.coopmat_i8 = coop_i8_pipeline_ != nullptr;
+        // The fp8 MMA is a fact from set_runtime_device (it built only when the
+        // device listed the tile and accepted the module), so publish what was
+        // probed.
+        sel_av.coopmat_fp8 = coop_fp8_pipeline_ != nullptr;
         sel_av.ksplit512 = true;
         sel_av.w8_wide = true;
         sel_av.w4_wide = true;
@@ -1933,6 +2059,18 @@ class MatMulBuffer : public BufferFactory {
                     retry = true;
                 }
                 break;
+            case core::MatmulRoute::kCoopmatFp8:
+                // The module is probed in set_runtime_device (it can only be
+                // there if the device listed the tile and the driver accepted
+                // it), so a null here means this model's archive carried no fp8
+                // key. Withdraw and re-run the table; an fp8 A then hits the
+                // "no fp8 kernel can take it" throw after the loop, which is
+                // the right failure.
+                if (coop_fp8_pipeline_ == nullptr) {
+                    sel_av.coopmat_fp8 = false;
+                    retry = true;
+                }
+                break;
             case core::MatmulRoute::kCoopmatInwg:
                 // INWG not yet dispatched on the host; treat like unavailable.
                 sel_av.coopmat = false;
@@ -1973,6 +2111,25 @@ class MatMulBuffer : public BufferFactory {
             plan = core::select_matmul(m_dev_->device_traits(), sel_shape,
                                        sel_feat, sel_av, sel_knobs);
         }
+        // An fp8 A has exactly one route (kCoopmatFp8). If selection did not
+        // pick it -- the device lacks the fp8 MMA, N is not a multiple of 8, the
+        // module was refused -- there is no fallback: the graph's activation is
+        // a byte tensor, and every other kernel would read it as packed halves.
+        // Fail loudly with the reason rather than compute a plausible wrong
+        // answer. (Unlike the int8 fold, the converter does not keep a float A
+        // beside it; see a_fp8_raw.)
+        if (a_fp8_raw && weight_fp8 &&
+            plan.route != core::MatmulRoute::kCoopmatFp8) {
+            throw std::runtime_error(
+                "vkop: MatMul '" + get_name() +
+                "' has an fp8 activation but no fp8 cooperative-matrix kernel "
+                "can take it (route '" + plan.tag + "', m=" + std::to_string(m) +
+                " n=" + std::to_string(n) + " k=" + std::to_string(k) +
+                "). Needs VK_EXT_shader_float8's cooperative-matrix half, a "
+                "listed E4M3/E5M2 16x16x32 fp32-accumulator tile, and n % 8 "
+                "== 0; reconvert without the fp8a8 fold on this device.");
+        }
+
         // A folded SwiGLU node carries [x, Wd, Wg, Wu]; only the fold kernel
         // knows what inputs 2/3 mean. Any other route runs a plain down GEMM
         // over x and silently drops gate, up and SiLU, so refuse it.
@@ -2047,6 +2204,7 @@ class MatMulBuffer : public BufferFactory {
         }
         const bool coopmat = plan.route == core::MatmulRoute::kCoopmat;
         const bool coopmat_i8 = plan.route == core::MatmulRoute::kCoopmatI8;
+        const bool coopmat_fp8 = plan.route == core::MatmulRoute::kCoopmatFp8;
         const bool coopmat_sklast =
             plan.route == core::MatmulRoute::kCoopmatSkLast;
         const bool w8_quad =
@@ -2104,7 +2262,8 @@ class MatMulBuffer : public BufferFactory {
         // VK_ERROR_INITIALIZATION_FAILED on Intel, so clamp to a minimal
         // 16-byte dummy — the dispatch is 0 threads anyway.
         if (fp16_ != 0 &&
-            (!fused_fp16 || coopmat || coopmat_i8 || coopmat_sklast) &&
+            (!fused_fp16 || coopmat || coopmat_i8 || coopmat_fp8 ||
+             coopmat_sklast) &&
             ks_n <= 1) {
             // A SwiGLU-folded node's GEMM still computes and deposits the plain
             // [rows, n] product (n = 2*n_up); only the packed OUTPUT is
@@ -2420,8 +2579,11 @@ class MatMulBuffer : public BufferFactory {
         // dp4a_tiled32 is the SAME module source (matmul16_dp4a_tiled) built
         // with -DDP4A_K32, so its epilogue reads uPC.epi_scale the same way and
         // must be listed too.
+        // coopmat_fp8 is the fp8 sibling of that same contract -- an fp8 A the
+        // graph quantized, dequantized by acc * a_scale * weight_scale -- so it
+        // reads the same slot for the same reason.
         para_.epi_scale = (dp4a || dp4a_tiled || dp4a_tiled2 || dp4a_tiled32 ||
-                           cm2_i8)
+                           cm2_i8 || coopmat_fp8)
                               ? a_scale_
                               : epi_scale_;
         para_.epi_bias = epi_bias_ ? 1 : 0;
@@ -2631,6 +2793,86 @@ class MatMulBuffer : public BufferFactory {
             return;
         }
 
+        if (coopmat_fp8) {
+            // fp8 weight x GRAPH-PROVIDED fp8 activation (E4M3/E5M2 MMA).
+            // Structurally the int8 arm above: stage bytes, accumulate, write
+            // flat fp32 into the scratch, then the same pack pass narrows it.
+            // What differs is the kernel's contract -- A is NOT quantized here,
+            // it arrives as the converter's QuantizeLinear output -- so the only
+            // host-side duties are the descriptor bind and the epilogue scale.
+            //
+            // The kernel's FP8_T is fixed at build time (E4M3 unless the key
+            // says e5m2), so the module and the tensors' encoding must agree or
+            // one format's bytes get read as the other. That is now a SELECTION
+            // between the two probed modules rather than a hard error: a device
+            // that listed both tiles has both pipelines, so an E5M2 model runs
+            // on the E5M2 module. The throw is left for the case the archive
+            // really does lack the format (a build without -DFP8_E5M2, or a
+            // device that lists only the E4M3 tile).
+            const bool want_e5m2 =
+                inputs[0]->elem_kind() == core::ElemKind::kFloat8E5M2;
+            VulkanPipeline *fp8_pipe = coop_fp8_pipeline_.get();
+            VkDescriptorSet *fp8_ds = &coop_fp8_ds_[m_id_];
+            if (want_e5m2 != coop_fp8_e5m2_) {
+                if (!coop_fp8_e5m2_pipeline_) {
+                    throw std::runtime_error(
+                        "vkop: MatMul '" + get_name() +
+                        "' selected the fp8 cooperative matrix but the "
+                        "module's format (" +
+                        (coop_fp8_e5m2_ ? "E5M2" : "E4M3") +
+                        ") does not match the activation's (" +
+                        (want_e5m2 ? "E5M2" : "E4M3") +
+                        "), and no module of the needed format was accepted by "
+                        "this device (archive built without it?)");
+                }
+                fp8_pipe = coop_fp8_e5m2_pipeline_.get();
+                fp8_ds = &coop_fp8_e5m2_ds_[m_id_];
+            }
+            set_route(plan.tag, batch, m, n, k, rep);
+            bool fp8_bda_used = false;
+            VkDescriptorSet *fp8_bda_ds = nullptr;
+            VulkanPipeline *fp8_bda_pipe = coop_bda_for(fp8_pipe, &fp8_bda_ds);
+            if (fp8_bda_pipe && fp8_bda_ds && fill_coop_table()) {
+                m_cmd_->bind(*fp8_bda_pipe, *fp8_bda_ds);
+                m_cmd_->push_constants(*fp8_bda_pipe,
+                                       sizeof(matmul::GpuMatMulParam), &para_);
+                dispatch_and_record(UP_DIV(n, coop_fp8_bn_),
+                                    UP_DIV(m, coop_fp8_bm_), batch, &para_,
+                                    sizeof(para_));
+                bda_dispatched_ = true;
+                fp8_bda_used = true;
+            }
+            if (!fp8_bda_used) {
+                fillDescriptorWrites(*fp8_ds);
+                fp8_pipe->updateDescriptorSets(ds_writes_);
+                m_cmd_->bind(*fp8_pipe, *fp8_ds);
+                m_cmd_->push_constants(*fp8_pipe,
+                                       sizeof(matmul::GpuMatMulParam), &para_);
+                dispatch_and_record(UP_DIV(n, coop_fp8_bn_),
+                                    UP_DIV(m, coop_fp8_bm_), batch, &para_);
+            }
+
+            scratch_->shaderWriteBarrier(m_cmd_->get());
+            // Same folded-output accounting as the int8 arm: the kernel writes
+            // the full [rows, n] product, while `total` counts the folded
+            // elements. (The fp8 predicate rejects down_act, so swiglu_ is the
+            // only way n could be doubled; kept identical to the int8 tail.)
+            const int pack_total = swiglu_ ? total * 2 : total;
+            if (submit_pack_bda(pack_total)) {
+                return;
+            }
+
+            int nwords = (pack_total + 1) / 2;
+            MatMulPackPC pack_pc{};
+            pack_pc.total = pack_total;
+            fillDescriptorWrites(pack_ds_[m_id_]);
+            pack_pipeline_->updateDescriptorSets(ds_writes_);
+            m_cmd_->bind(*pack_pipeline_, pack_ds_[m_id_]);
+            m_cmd_->push_constants(*pack_pipeline_, sizeof(MatMulPackPC),
+                                   &pack_pc);
+            dispatch_and_record(UP_DIV(nwords, 256), 1, 1, &pack_pc);
+            return;
+        }
         if (coopmat) {
             // The tile this shape measures best on, or one of the larger builds
             // of the same 16x16x16 module when the shape calls for it. A bigger
@@ -3831,6 +4073,25 @@ class MatMulBuffer : public BufferFactory {
         {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false,
          32, false},
     };
+    // fp8 x fp8 builds of shaders/buffer/matmul_coop_fp8.comp. Both fp8
+    // formats share one MMA shape (16x16x32 on every device measured), so each
+    // is a single entry -- there is no tile ladder like the int8 table's.
+    //
+    // uint8 is false and writes_scratch is true: the fp8 path writes flat fp32
+    // to scratch and the pack pass narrows it, exactly like the int8 kernels.
+    // stride_runtime is true for the -DCOOP_STRIDE_RUNTIME builds; the shared
+    // row rule is a BYTE count, so it does not depend on the element width and
+    // the same i8_stride_spec() call specializes these. shared_stride_bytes is
+    // the pad-4 value (44 / 84 -> rounded to the 16-byte multiple the shader
+    // defaults to), used only by the compile-time control builds.
+    static constexpr CoopModule kFp8Modules[] = {
+        // E4M3: the default. `key` selects the 16x16x32 tile.
+        {16, 16, 32, "buffer_matmul_coop_fp8", 32, 64, true, false, 48, true},
+        // E5M2: the same kernel built with -DFP8_E5M2. Chosen by the weight
+        // tensor's elem_kind (E5M2) so a model that imported E5M2 weights does
+        // not silently get E4M3 staging.
+        {16, 16, 32, "buffer_matmul_coop_fp8_e5m2", 32, 64, true, false, 48, true},
+    };
     // SINT8 -> SINT32 builds of shaders/buffer/matmul_coop_i8.comp. ARL
     // lists 8x8x32, Ada 16x16x32, and each device rejects the other's tile at
     // the hardware level (validates, computes zeros), so both are needed.
@@ -3892,11 +4153,19 @@ class MatMulBuffer : public BufferFactory {
     };
     template <size_t N>
     std::unique_ptr<VulkanPipeline>
-    build_coop_pipeline(const CoopModule (&mods)[N], bool sint8,
+    build_coop_pipeline(const CoopModule (&mods)[N], int kind,
                         VkPipelineCache cache, int &bm, int &bn, bool &tile16,
                         bool &writes_scratch_out,
                         std::vector<ProbedModule> *extra = nullptr,
                         const char *&first_key_out = g_dummy_first_key) {
+        // `kind`: 0 = fp16 tile, 1 = SINT8/UINT8 tile (the `uint8` flag picks
+        // which), 2 = fp8 tile (E4M3 or E5M2, picked by the entry's key). It
+        // used to be a bool `sint8`; the fp8 sibling made that a lie -- an fp8
+        // module is neither the int8 nor the fp16 operand contract, and reading
+        // it as either probes the wrong tile list and dispatches a kernel whose
+        // A/B element width the device never listed.
+        const bool sint8 = kind == 1;
+        const bool fp8 = kind == 2;
         first_key_out = nullptr;
         std::unique_ptr<VulkanPipeline> first;
         const core::DeviceProfile &prof =
@@ -3924,6 +4193,15 @@ class MatMulBuffer : public BufferFactory {
                 listed = m.uint8
                     ? m_dev_->supports_coopmat_uint8_tile(m.cm, m.cn, m.ck)
                     : m_dev_->supports_coopmat_sint8_tile(m.cm, m.cn, m.ck);
+            } else if (fp8) {
+                // The entry's key names the format (-DFP8_E5M2 build vs the
+                // default E4M3 one), so the probe asks about the matching
+                // component types. Both report the same 16x16x32 tile on b3,
+                // but they are independent property rows and a device may list
+                // one and not the other.
+                listed = (std::strstr(m.key, "e5m2") != nullptr)
+                    ? m_dev_->supports_coopmat_fp8_e5m2_tile(m.cm, m.cn, m.ck)
+                    : m_dev_->supports_coopmat_fp8_e4m3_tile(m.cm, m.cn, m.ck);
             } else {
                 listed = m_dev_->supports_coopmat_fp16_tile(m.cm, m.cn, m.ck);
             }
@@ -3973,16 +4251,21 @@ class MatMulBuffer : public BufferFactory {
             // and in this table behind VKOP_COOP_FORCE_P16, so the runtime
             // form can be measured against the exact two-variant scheme on one
             // binary. Without the env, only the runtime builds are reachable.
-            if (listed) {
+            // Only the SINT8/UINT8 family has `_p16` controls to switch between.
+            // Scoping here matters: stride_runtime is false for every fp16 and
+            // p16 entry alike, and for the fp8 entries it is always true with no
+            // control build at all, so an unscoped keep-if-equal test would drop
+            // whole families rather than pick between two forms of one module.
+            if (listed && sint8) {
                 const bool want_p16 = std::getenv("VKOP_COOP_FORCE_P16") != nullptr;
-                // `stride_runtime` is true for the live runtime-stride entry and
-                // false for the retired `_p16` control, so the control is what
-                // want_p16 has to KEEP. (This test used to be `want_p16 ==
-                // m.stride_runtime`, which selected the runtime build under the
-                // very flag named after the other one -- the A/B still measured
-                // two different builds, but the wrong pair from the one the env
-                // var's name promises.)
-                if (want_p16 != m.stride_runtime) {
+                // Keep the entry whose stride family matches the request:
+                // want_p16 keeps `_p16` (stride_runtime false), and the default
+                // keeps the runtime-stride build (true). This was inverted --
+                // `want_p16 != m.stride_runtime` left `_p16` reachable by default
+                // and made the env var of that name select the runtime build --
+                // which is why every live int8 module resolved to its retired
+                // control here.
+                if (want_p16 == m.stride_runtime) {
                     listed = false;
                 }
             }
@@ -7049,6 +7332,26 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet coop_i8_ds_[vkop::kInflight] = {nullptr};
     int coop_i8_bm_ = 16;
     int coop_i8_bn_ = 32;
+    // coop_fp8_pipeline_ runs the fp8a8 cooperative-matrix kernel (fp8 weight x
+    // GRAPH-PROVIDED fp8 activation -> flat fp32 scratch). Same descriptor
+    // layout and pack tail as the int8 sibling; what differs is the operand
+    // element type and the fp32 accumulator. coop_fp8_e5m2_ records which
+    // format the probed key stages so the dispatch can refuse a mismatched
+    // node instead of re-encoding bytes.
+    std::unique_ptr<VulkanPipeline> coop_fp8_pipeline_;
+    VkDescriptorSet coop_fp8_ds_[vkop::kInflight] = {nullptr};
+    int coop_fp8_bm_ = 32;
+    int coop_fp8_bn_ = 64;
+    bool coop_fp8_e5m2_ = false;
+    // The OTHER format's module, when the device listed both tiles. The kernel
+    // fixes its operand type at build time, so E4M3 and E5M2 are separate
+    // modules and a node's format comes from its tensors. Keeping the sibling
+    // (with its own descriptor sets and BDA twin) is what lets one archive
+    // serve a model whose weights imported as E5M2 -- without it the dispatch
+    // can only throw. coop_fp8_pipeline_ is the PRIMARY (E4M3 unless the device
+    // listed E4M3 nowhere); on_dispatch picks between the two by the node.
+    std::unique_ptr<VulkanPipeline> coop_fp8_e5m2_pipeline_;
+    VkDescriptorSet coop_fp8_e5m2_ds_[vkop::kInflight] = {nullptr};
     // coopvec_vmm_pipeline_* runs the fp16 shared-matrix vector-MMA kernel
     // (VK_NV_cooperative_vector; its own module because OpCapability
     // CooperativeVectorNV is module-wide). Three rungs of the same source
@@ -7239,6 +7542,11 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet coop_bda_ds_ = VK_NULL_HANDLE;
     std::unique_ptr<VulkanPipeline> coop_i8_bda_pipeline_;
     VkDescriptorSet coop_i8_bda_ds_ = VK_NULL_HANDLE;
+    std::unique_ptr<VulkanPipeline> coop_fp8_bda_pipeline_;
+    VkDescriptorSet coop_fp8_bda_ds_ = VK_NULL_HANDLE;
+    // BDA twin of the sibling-format module (see the E5M2 members above).
+    std::unique_ptr<VulkanPipeline> coop_fp8_e5m2_bda_pipeline_owner_;
+    VkDescriptorSet coop_fp8_e5m2_bda_ds_ = VK_NULL_HANDLE;
     // Down-act fold: 3-pass module, 7 addresses + 6 typed aliases.
     std::shared_ptr<VulkanBuffer> down_act_bda_table_buf_;
     std::unique_ptr<VulkanPipeline> down_act_bda_pipeline_;
@@ -7534,6 +7842,22 @@ class MatMulBuffer : public BufferFactory {
             if (coop_i8_bda_pipeline_ && coop_i8_bda_ds_ != VK_NULL_HANDLE) {
                 *ds = &coop_i8_bda_ds_;
                 return coop_i8_bda_pipeline_.get();
+            }
+            return nullptr;
+        }
+        if (pipe == coop_fp8_pipeline_.get()) {
+            if (coop_fp8_bda_pipeline_ &&
+                coop_fp8_bda_ds_ != VK_NULL_HANDLE) {
+                *ds = &coop_fp8_bda_ds_;
+                return coop_fp8_bda_pipeline_.get();
+            }
+            return nullptr;
+        }
+        if (coop_fp8_e5m2_pipeline_ && pipe == coop_fp8_e5m2_pipeline_.get()) {
+            if (coop_fp8_e5m2_bda_pipeline_owner_ &&
+                coop_fp8_e5m2_bda_ds_ != VK_NULL_HANDLE) {
+                *ds = &coop_fp8_e5m2_bda_ds_;
+                return coop_fp8_e5m2_bda_pipeline_owner_.get();
             }
             return nullptr;
         }

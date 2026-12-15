@@ -248,6 +248,38 @@ E5M2 稳定快 6–12%。两者的解码指令数相同（每权重 1 字节、�
 只有 WIDE 系列真正被 host 用到。留着它是因为 tiled kernel 的 `unpack_w8` 在
 `-DFP8_HW` 下同样会走硬件解码，将来若 tiled 变成解码受限可以直接接上。
 
+## bench_matmul_fp8a8 — fp8 x fp8（图里给 fp8 激活）的引擎级校验
+
+`bench_matmul_fp8` 的姊妹：那条是 fp16 激活 x fp8 权重（weight-only 解码），
+这条是**两个操作数都是 fp8**——转换器 `Fp8A8ActivationFold` 把 Q/DQ 折进节点后
+的形态，路由 `kCoopmatFp8`（`shaders/buffer/matmul_coop_fp8.comp`）。
+
+它走的是完整的引擎路径（`ops::create_from_type` + `onExecute` + replay），所以
+除 kernel 算术外，还校验路由选择、descriptor 绑定、`a_scale` 是否进了 epilogue、
+以及 pack 尾。kernel 级（直接驱动 SPIR-V）的探针是
+`tools/float8_probe/f8_a8_matmul.cpp`。
+
+```bash
+export VKOP_ADA_ARCHIVE=/tmp/f8bench/vkop_shaders.bin
+bench_matmul_fp8a8                                  # 默认 Qwen2.5-0.5B 形状, M=1
+bench_matmul_fp8a8 256 1024 2048 20                 # M K N reps
+VKOP_FP8_E5M2=1 bench_matmul_fp8a8 1 2048 512       # E5M2 臂
+VKOP_BDA=1      bench_matmul_fp8a8 1 2048 512       # BDA 臂
+F8_BIGINT=1     bench_matmul_fp8a8 1 4864 512       # 整数操作数: 累加上限探针
+```
+
+**没有 force 开关**：一旦设备列出 fp8 MMA，路由就无条件选中（fp8 激活没有别的
+消费方），所以不存在 `VKOP_COOP_FP8`。
+
+**精度口径（重要）**：b3 / RTX 4000 Ada 的 fp8 cooperative matrix 声明 FLOAT32
+累加器，但多次 MMA 之间的累加链是窄的——**累加和越大越丢精度**（和 >2^13 开始，
+交替符号让和恒为 0 时 K=65536 仍精确）。kernel 用 `ACC_SEG=16` 分段累加修掉：
+每 16 个 K-tile flush 到 shared、用普通 fp32 寄存器累加、清零重来。修前 K=4864
+相对误差 2.44%，修后 0.014%，且**性能零代价**（staging-bound，flush 被下一段掩盖）。
+
+bench 的容差据此分两档：默认 `1%`（真实量化量级的实测是 0–0.05%），
+`F8_BIGINT` 放宽到 `5%` 作为上限探针。→ `docs/vulkan-1.4-side-by-side.md`
+
 ### ksplit 512-lane 变体（已证伪，勿重试）
 
 问的是：ksplit 的 shared-memory fold（`ks_flat` + barrier）若真有可榨的尾巴，

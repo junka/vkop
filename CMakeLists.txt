@@ -319,6 +319,13 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop16_inwg\\.comp$")
 # scatter_tile helpers, and a three-way main() split. Generic loop exclusion
 # lets sklast variants compile with -DSK_LASTBLOCK (and optionally -DENABLE_HALF2_EPI).
 list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop16_sklast\\.comp$")
+# matmul_coop_fp8.comp (the fp8 x fp8 cooperative-matrix GEMM) needs
+# GL_EXT_float_e4m3 AND GL_KHR_cooperative_matrix, and the generic loop's
+# --target-spv=spv1.3 rejects the former outright, so leaving it to the GLOB
+# would break every build. Built by its own capability-probed rule below, which
+# compiles the real kernel (glslc exits 0 on a compile error, so the .spv's
+# existence is the only reliable signal).
+list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_coop_fp8\\.comp$")
 # argmax.comp is a kept reference kernel backing no engine op (GPU argmax
 # rides TopK k=1, see the llm_chat target below), so the generic loop must
 # not claim it into vkop_shaders.bin and nothing compiles it today. The FP16
@@ -582,6 +589,41 @@ if(VKOP_ENABLE_FLOAT8)
         message(STATUS "glslc rejects GL_EXT_float_e4m3 (shaderc too old): "
                        "the fp8 hardware-decode module is NOT built; fp8 weights "
                        "keep the software decode. Use a Vulkan SDK >= 1.4.321.")
+    endif()
+
+    # The fp8 COOPERATIVE-MATRIX module needs more than GL_EXT_float_e4m3: it
+    # also needs GL_KHR_cooperative_matrix to accept an fp8 element type, and
+    # the two together are what shaderc only learned in 2026.x. Probing the
+    # real kernel is the only honest test -- a stub can satisfy the storage
+    # extension and still fail on the coopmat operand types, and glslc exits 0
+    # either way.
+    if(VKOP_GLSLC_HAS_FLOAT8)
+        # The output name carries a run-unique suffix and is removed first.
+        # Both matter: glslc EXITS 0 AFTER PRINTING A COMPILE ERROR and leaves
+        # whatever file was already at -o in place (measured: a stale
+        # /tmp/probe.spv dated weeks earlier made this probe report "accepts
+        # fp8 cooperative matrices" while the real compile printed "extension
+        # not supported"). The existence test is only sound if the file cannot
+        # have survived from an earlier run.
+        string(RANDOM LENGTH 8 _f8_cm_rand)
+        set(_f8_cm_probe_out
+            ${CMAKE_CURRENT_BINARY_DIR}/glslc_float8_coopmat_probe_${_f8_cm_rand}.spv)
+        file(REMOVE ${_f8_cm_probe_out})
+        execute_process(
+            COMMAND ${GLSLC_EXECUTABLE} -c
+                    ${SHADER_DIR}/buffer/matmul_coop_fp8.comp
+                    -fshader-stage=compute --target-env=vulkan1.3
+                    -o ${_f8_cm_probe_out}
+            OUTPUT_QUIET ERROR_QUIET)
+        if(EXISTS ${_f8_cm_probe_out})
+            set(VKOP_GLSLC_HAS_FLOAT8_COOPMAT TRUE)
+            message(STATUS "glslc accepts fp8 cooperative matrices: building "
+                           "the fp8x fp8 MatMul module")
+        else()
+            message(STATUS "glslc accepts fp8 storage but NOT fp8 cooperative "
+                           "matrices: the fp8a8 MatMul is NOT built")
+        endif()
+        file(REMOVE ${_f8_cm_probe_out})
     endif()
 endif()
 
@@ -1498,6 +1540,56 @@ if(VKOP_GLSLC_HAS_FLOAT8)
                         buffer/matmul
                         -DFP16 -DW8_WIDE -DKSPLIT512 -DBDA -DFP8_HW)
 endif()
+
+# The fp8 x fp8 cooperative-matrix GEMM (shaders/buffer/matmul_coop_fp8.comp):
+# the fp8a8 route. Written out rather than through vkop_shader_variant because
+# that macro pins --target-spv=spv1.3, which glslc honours over --target-env
+# and which rejects GL_EXT_float_e4m3 -- the same reason the decode-vector and
+# cm2 modules have their own rules. Four keys: descriptor / BDA addressing
+# crossed with E4M3 / E5M2, because the grid follows the weight tensor's
+# elem_kind and the addressing is chosen at runtime.
+#
+# Each module carries OpCapability Float8EXT, which is MODULE-wide: a device
+# without VK_EXT_shader_float8's cooperative-matrix half rejects the whole
+# module at pipeline creation. So these keys exist only when the glslc probe
+# above proved it can emit them, and the host additionally requires the device
+# bit (DeviceTraits::shader_float8_coopmat) before resolving one.
+if(VKOP_GLSLC_HAS_FLOAT8_COOPMAT)
+    set(SPIRV_FILE_COOP_FP8 ${SPIRV_DIR}/buffer_matmul_coop_fp8.spv)
+    set(SPIRV_FILE_COOP_FP8_BDA ${SPIRV_DIR}/buffer_matmul_coop_fp8_bda.spv)
+    set(SPIRV_FILE_COOP_FP8_E5M2 ${SPIRV_DIR}/buffer_matmul_coop_fp8_e5m2.spv)
+    set(SPIRV_FILE_COOP_FP8_E5M2_BDA
+        ${SPIRV_DIR}/buffer_matmul_coop_fp8_e5m2_bda.spv)
+    set(COOP_FP8_KEYS
+        "buffer_matmul_coop_fp8|${SPIRV_FILE_COOP_FP8}|"
+        "buffer_matmul_coop_fp8_bda|${SPIRV_FILE_COOP_FP8_BDA}|-DBDA"
+        "buffer_matmul_coop_fp8_e5m2|${SPIRV_FILE_COOP_FP8_E5M2}|-DFP8_E5M2"
+        "buffer_matmul_coop_fp8_e5m2_bda|${SPIRV_FILE_COOP_FP8_E5M2_BDA}|-DBDA -DFP8_E5M2")
+    foreach(_v IN LISTS COOP_FP8_KEYS)
+        string(REPLACE "|" ";" _parts "${_v}")
+        list(GET _parts 0 _key)
+        list(GET _parts 1 _out)
+        list(GET _parts 2 _defs)
+        separate_arguments(_def_args UNIX_COMMAND "${_defs}")
+        add_custom_command(
+            OUTPUT ${_out}
+            COMMAND ${GLSLC_EXECUTABLE} -c
+                    ${SHADER_DIR}/buffer/matmul_coop_fp8.comp
+                    -fshader-stage=compute --target-env=vulkan1.3 -g
+                    -o ${_out} ${_def_args}
+            DEPENDS ${SHADER_DIR}/buffer/matmul_coop_fp8.comp
+                    ${SHADER_INCLUDES}
+            COMMENT "Compiling buffer/matmul_coop_fp8 (${_key}) to SPIR-V")
+        list(APPEND SPIRV_OUTPUTS ${_out})
+        # NOT appended to ARCHIVE_ARGS here: that variable is RESET at the
+        # archive section below (set(ARCHIVE_ARGS "")), so an append at this
+        # point would be discarded -- the .spv built fine while the archive
+        # quietly went without it. The keys are collected and appended after
+        # the reset, next to the other explicit-key blocks.
+        list(APPEND COOP_FP8_ARCHIVE_KEYS ${_key})
+        list(APPEND COOP_FP8_ARCHIVE_FILES ${_out})
+    endforeach()
+endif()
 # Pack pass: two direct addresses fit in the PC, so no table is needed.
 vkop_shader_variant(buffer_matmul_pack_bda buffer/matmul_pack -DBDA)
 # Primary coop pipelines: one table descriptor, same 128 B PC.
@@ -2022,6 +2114,20 @@ if(VKOP_GLSLC_HAS_COOPVEC)
              ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}.spv
              ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m64.spv
              ${SPIRV_DIR}/coopvec_matmul_coopvec_vmm_w8a8${_kn_suf}_m128.spv)
+    endforeach()
+endif()
+# And the fp8 x fp8 cooperative-matrix MatMul (fp8a8): four explicit keys, so
+# the SHADER_FILES loop cannot name them. Appended HERE, after the
+# set(ARCHIVE_ARGS "") above, because an append at the compile-rule site earlier
+# in this file would be discarded by that reset.
+if(COOP_FP8_ARCHIVE_KEYS)
+    list(LENGTH COOP_FP8_ARCHIVE_KEYS _f8_count)
+    math(EXPR _f8_last "${_f8_count} - 1")
+    foreach(_i RANGE ${_f8_last})
+        list(GET COOP_FP8_ARCHIVE_KEYS ${_i} _k)
+        list(GET COOP_FP8_ARCHIVE_FILES ${_i} _kfile)
+        list(APPEND ARCHIVE_ARGS --spv ${_k}:${_kfile})
+        list(APPEND ARCHIVE_DEPS ${_kfile})
     endforeach()
 endif()
 # And the two tile-split-K modules above: same .comp, two defines, so the

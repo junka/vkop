@@ -649,6 +649,24 @@ enum class MatmulRoute {
     // K/SK >= 2*K_BLOCK (= 32), N even, ACC_M=ACC_N=1 only.
     kCoopmatSkLast,
     kCoopmatI8,
+    // fp8 x fp8 cooperative-matrix GEMM (shaders/buffer/matmul_coop_fp8.comp),
+    // the fp8 sibling of kCoopmatI8. Same operand contract shape -- a byte
+    // weight with a per-output-column scale and the activation scale in
+    // uPC.epi_scale -- but BOTH operands are fp8, and the accumulator is fp32
+    // rather than int32, so the scale leaves the K loop exactly as it does for
+    // the int8 route.
+    //
+    // It is the DP4A-form contract, not the int8 coop contract: A arrives
+    // ALREADY quantized (the converter folds a QuantizeLinear into this node and
+    // sets `a_scale`), so the kernel stages bytes and never quantizes. The int8
+    // route is the opposite (fp16 A, per-row amax inside the kernel) -- reading
+    // one as the other is a silent wrong answer, which is why this is a route
+    // of its own and not a flag on the int8 one.
+    //
+    // Needs VK_EXT_shader_float8's MMA half (DeviceTraits::shader_float8_coopmat)
+    // plus a listed E4M3/E5M2 tile; the accumulator width the shader declares is
+    // fp32. See coopmat_fp8_applies for the gates.
+    kCoopmatFp8,
     kDownActFold,
     kAttnSoftmax,
     // fp16 shared-matrix vector MMA (VK_NV_cooperative_vector). One weight band
@@ -842,6 +860,14 @@ struct MatmulFeatures {
     // every other route requires a float A, and core::require_float_elem
     // still enforces that for them (see ops/Matmul.hpp).
     bool a_int8 = false;
+    // True when A is an fp8 tensor: the graph folded a QuantizeLinear/Dequantize
+    // pair whose output is FLOAT8E4M3FN/E5M2 into this node, exactly as the
+    // int8 `a_int8` case folds an int8 one. Only kCoopmatFp8 consumes it. It is
+    // a separate flag rather than `!a_int8` because the two contracts differ in
+    // what the kernel does with A: the int8 coop kernel takes an fp16 A and
+    // quantizes it itself, while this one stages bytes the graph already
+    // produced. A route that reads one as the other is a silent wrong answer.
+    bool a_fp8 = false;
     int group_size = 0;
     // Attention QK^T epilogue: the converter folded scale/bias into this MatMul.
     bool epi_bias = false;
@@ -902,6 +928,12 @@ struct MatmulAvailability {
     // element stream). Set by the op from what it actually probed.
     bool coop_self_pack = false;
     bool coopmat_i8 = false;
+    // The fp8 cooperative-matrix module built and the driver accepted it, AND
+    // the device lists the fp8 MMA tile. Unlike coopmat_i8 this is not a "some
+    // tile" flag: the fp8 kernel has one shape on every device measured, so the
+    // op probes it directly. Prefill hardware without VK_EXT_shader_float8's
+    // cooperative-matrix half leaves this false and the table falls through.
+    bool coopmat_fp8 = false;
     bool ksplit512 = false;
     bool w8_wide = false;
     bool w8_wide512 = false;
@@ -995,6 +1027,10 @@ struct MatmulKnobs {
     bool tile_disabled = false;
     bool coop_disabled = false;
     bool coop_i8_enabled = false;
+    // (No VKOP_COOP_FP8 knob: the fp8a8 route has no competing arm to A/B
+    // against -- an fp8 A is only readable by this kernel, so the route is
+    // unconditional once the device lists the MMA. See
+    // coopmat_fp8_applies.)
     // VKOP_FORCE_COOP: opt-in bypass of the coopmat_gate M threshold. Forces
     // coopmat even for M=1 shapes where it would otherwise be excluded as a
     // "waste of MMA lanes." Intended for PoC — DO NOT set in production.

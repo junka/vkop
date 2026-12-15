@@ -195,6 +195,18 @@ def test_secondary_keys_exist_in_master_archive():
         "hand-edited archive — rebuild it."
     )
     bf16_coop_absent_ok = not bf16_coop_present
+    # The fp8 cooperative-matrix group (route kCoopmatFp8) is conditional on the
+    # narrower VKOP_GLSLC_HAS_FLOAT8_COOPMAT gate (glslc accepting
+    # GL_EXT_float_e4m3 at --target-env=vulkan1.3), so it can be absent even on
+    # a master that carries the FP8_HW_KEYS group. Group check, same shape.
+    f8_coop_present = [k for k in shader_map.FP8_COOP_KEYS if k in master]
+    assert len(f8_coop_present) in (0, len(shader_map.FP8_COOP_KEYS)), (
+        "the fp8 cooperative-matrix group is partly present in "
+        f"{master_path}: found {f8_coop_present}. CMake emits those keys under "
+        "one VKOP_GLSLC_HAS_FLOAT8_COOPMAT gate, so a partial group means a "
+        "stale or hand-edited archive — rebuild it."
+    )
+    f8_coop_absent_ok = not f8_coop_present
     for (op, backend), keys in shader_map._SECONDARY.items():
         for k in keys:
             if f8_absent_ok and k in shader_map.FP8_HW_KEYS:
@@ -202,6 +214,8 @@ def test_secondary_keys_exist_in_master_archive():
             if dp4a_absent_ok and k in shader_map.DP4A_KEYS:
                 continue
             if bf16_coop_absent_ok and k in shader_map.BF16_COOP_KEYS:
+                continue
+            if f8_coop_absent_ok and k in shader_map.FP8_COOP_KEYS:
                 continue
             assert k in master, (
                 f"secondary key {k!r} declared for ({op}, {backend}) is not "

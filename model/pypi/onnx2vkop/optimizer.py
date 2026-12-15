@@ -14087,6 +14087,214 @@ class W8A8ActivationFold:
         return len(folded)
 
 
+class Fp8A8ActivationFold:
+    """Fold an fp8 activation Q/DQ pair into a MatMul's A operand (fp8a8).
+
+    The fp8 sibling of :class:`W8A8ActivationFold`. The kernel
+    (shaders/buffer/matmul_coop_fp8.comp, route kCoopmatFp8) reads BOTH A and B
+    as one fp8 byte per element and computes ``acc * a_scale * weight_scale`` in
+    an fp32 accumulator -- the same epilogue contract as DP4A, on the fp8
+    cooperative matrix instead of the packed int8 dot product.
+
+    What differs from the int8 fold, and why this is a separate pass rather
+    than a parameter on that one:
+
+    * The weight is fp8 (E4M3/E5M2), not int8. The int8 fold's weight gate and
+      its ``-q int8`` provenance do not apply.
+    * There is NO fp16 fallback. The int8 fold keeps the pre-quantization
+      tensor as a trailing input because its DP4A gate is a per-round shape
+      (decode only) and prefill must run a float kernel. fp8's dynamic range
+      makes the fp8 A the intended operand on EVERY round, and the fp8 MMA is a
+      prefill primitive, so folding is unconditional on shape: a node that
+      cannot reach the kernel should NOT be folded, which is why the gates below
+      are checked at conversion time.
+    * Symmetric, per-tensor, zero_point == 0 -- identical to the int8 fold, for
+      the identical reason (the kernel has no zero-point term).
+
+    Gates (mirrored from core/KernelSelect.cpp's ``coopmat_fp8_applies``, so a
+    graph folded here is one the runtime can actually run): transB either way
+    (the kernel stages both layouts), N % 8 == 0, K % 4 == 0 (word staging),
+    an fp8 weight, an fp16 output, and no down_act / epi_bias fold (the kernel
+    has neither epilogue). Weight granularity is per-column, matching the fp8
+    weight-only import that already exists (WeightKind::kFp8).
+
+    The A operand is re-pointed at the QuantizeLinear output; the activation
+    scale travels as ``a_scale`` and the runtime multiplies it in the epilogue,
+    exactly as for DP4A.
+    """
+
+    SHAPE_VIEWS = frozenset(("Reshape", "Squeeze", "Unsqueeze"))
+    # fp8 element types whose bytes the kernel can stage. The weight's format
+    # and the activation's must be the same family for a given build (the module
+    # is compiled with one FP8_T); the runtime refuses a mismatch, so the fold
+    # only proceeds when both halves agree.
+    _FP8_TYPES = (TensorProto.FLOAT8E4M3FN, TensorProto.FLOAT8E5M2)
+
+    @staticmethod
+    def fold(dag_model) -> int:
+        producer = {}
+        for n in dag_model.nodes.values():
+            for o in n.outputs:
+                producer[o["name"]] = n
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+
+        folded = []
+        dead_dq = []
+        for node in list(dag_model.nodes.values()):
+            # A plain quantized MatMul is [A, W, weight_scale]; anything else was
+            # claimed by an earlier fusion, and the down/attn folds have no fp8
+            # epilogue (the kernel would drop them).
+            if node.op_type != "MatMul" or len(node.inputs) != 3:
+                continue
+            if (node.attributes.get("down_act")
+                    or node.attributes.get("attn_softmax")
+                    or node.attributes.get("epi_bias")):
+                continue
+            if "a_scale" in node.attributes:
+                continue
+            weight = dag_model.initializers.get(node.inputs[1].get("name"))
+            if weight is None or weight.data_type not in Fp8A8ActivationFold._FP8_TYPES:
+                continue
+            weight_elem = weight.data_type
+
+            a = node.inputs[0]
+            # Absorb the Cast (the DQ's output crosses to the model's float
+            # dtype) and pure shape views, exactly as the int8 fold does: both
+            # are byte-preserving aliases once the pair moves in front of them.
+            absorbed = []
+            upstream = producer.get(a.get("name"))
+            while upstream is not None and len(upstream.dependents) == 1:
+                if len(upstream.outputs) != 1 or not upstream.inputs:
+                    break
+                if upstream.outputs[0].get("name") in graph_outputs:
+                    break
+                if upstream.op_type in Fp8A8ActivationFold.SHAPE_VIEWS:
+                    absorbed.append(upstream)
+                elif upstream.op_type == "Cast":
+                    if int(upstream.attributes.get("to", -1)) != TensorProto.FLOAT16:
+                        break
+                    absorbed.append(upstream)
+                else:
+                    break
+                upstream = producer.get(upstream.inputs[0].get("name"))
+            dq = upstream
+            if dq is None or dq.op_type != "DequantizeLinear" or len(dq.inputs) < 2:
+                continue
+            q = producer.get(dq.inputs[0].get("name"))
+            if q is None or q.op_type != "QuantizeLinear" or len(q.inputs) < 2:
+                continue
+            if not q.outputs:
+                continue
+            q_elem = int(q.outputs[0].get("dtype", -1))
+            if q_elem not in (-1,) + Fp8A8ActivationFold._FP8_TYPES:
+                continue
+            if q_elem != -1 and q_elem != weight_elem:
+                # A and B must be the same fp8 format for one module build.
+                continue
+            if q_elem == -1:
+                # The zero point's element type is the only remaining proof of
+                # the Q output's dtype.
+                zp = (dag_model.initializers.get(q.inputs[2].get("name"))
+                      if len(q.inputs) > 2 else None)
+                if zp is None or zp.data_type != weight_elem:
+                    continue
+
+            # Symmetric grid on both halves (no zero-point term in the kernel).
+            if len(q.inputs) > 2:
+                q_zp = dag_model.initializers.get(q.inputs[2].get("name"))
+                if q_zp is None or not PreQuantizedWeights._is_all_zero(q_zp):
+                    continue
+            if len(dq.inputs) > 2:
+                dq_zp = dag_model.initializers.get(dq.inputs[2].get("name"))
+                if dq_zp is None or not PreQuantizedWeights._is_all_zero(dq_zp):
+                    continue
+
+            # Per-tensor activation scale (one value), and the pair must agree.
+            scale_init = dag_model.initializers.get(q.inputs[1].get("name"))
+            if scale_init is None or scale_init.data_type != TensorProto.FLOAT:
+                continue
+            scale_arr = numpy_helper.to_array(scale_init).astype(np.float64).reshape(-1)
+            if scale_arr.size != 1 or not np.all(np.isfinite(scale_arr)):
+                continue
+            a_scale = float(scale_arr[0])
+            if a_scale <= 0.0:
+                continue
+            dq_scale = dag_model.initializers.get(dq.inputs[1].get("name"))
+            if dq_scale is None or dq_scale.data_type != TensorProto.FLOAT:
+                continue
+            dq_scale_arr = numpy_helper.to_array(dq_scale).astype(np.float64).reshape(-1)
+            if dq_scale_arr.size != 1 or dq_scale_arr[0] != a_scale:
+                continue
+
+            a_shape = [int(d) for d in (a.get("shape") or [])]
+            out_shape = [int(d) for d in (node.outputs[0].get("shape") or [])]
+            if len(a_shape) < 2 or len(out_shape) < 2:
+                continue
+            k = a_shape[-1]
+            n = out_shape[-1]
+            if k <= 0 or n <= 0:
+                continue
+            # Gates mirrored from coopmat_fp8_applies: byte-word staging needs
+            # K % 4 == 0 and n % 8 == 0; the kernel has no bias/act epilogue.
+            if k % 4 or n % 8:
+                continue
+            if int(node.outputs[0].get("dtype", -1)) != TensorProto.FLOAT16:
+                continue
+
+            # Re-chain the shape views straight onto the Q output (the Casts
+            # were the fp16 crossing and go away with the DQ).
+            views = [n for n in absorbed
+                     if n.op_type in Fp8A8ActivationFold.SHAPE_VIEWS]
+            casts = [n for n in absorbed if n.op_type == "Cast"]
+            q_out = q.outputs[0]
+            feed = {
+                "name": q_out["name"],
+                "shape": list(q_out.get("shape") or a_shape),
+                "dtype": weight_elem,
+                "value_dynamic": a.get("value_dynamic", False),
+            }
+            for i, view in enumerate(views):
+                src = views[i + 1].outputs[0] if i + 1 < len(views) else feed
+                view.inputs[0] = dict(src)
+                view.inputs[0]["dtype"] = weight_elem
+                view.outputs[0]["dtype"] = weight_elem
+            node.inputs[0] = {
+                "name": (views[0].outputs[0]["name"] if views else q_out["name"]),
+                "shape": list(a_shape),
+                "dtype": weight_elem,
+                "value_dynamic": a.get("value_dynamic", False),
+            }
+            node.attributes["a_scale"] = format(a_scale, ".9g")
+            folded.append((node.name, k, n, a_scale))
+            dead_dq.append((dq, graph_outputs))
+            dead_dq.extend((cast, graph_outputs) for cast in casts)
+
+        if not folded:
+            print("[fp8a8] no MatMul satisfied the fp8 cooperative-matrix gates "
+                  "(fp8 weight, fp8 symmetric per-tensor A Q/DQ pair, K%4==0, "
+                  "N%8==0, fp16 output, no down_act/epi_bias); the graph is "
+                  "unchanged")
+            return 0
+
+        dag_model.build_dependencies()
+        for _ in range(4):
+            dag_model.build_dependencies()
+            removed = False
+            for dead, outputs in dead_dq:
+                if (dead.name in dag_model.nodes and not dead.dependents
+                        and dead.outputs[0].get("name") not in outputs):
+                    dag_model.nodes.pop(dead.name, None)
+                    removed = True
+            if not removed:
+                break
+
+        print(f"[fp8a8] folded {len(folded)} MatMul fp8 activation Q/DQ "
+              f"pair(s) to an fp8 A:")
+        for name, k, n, s in folded:
+            print(f"[fp8a8]   {name}: A[?,{k}] x W[{k},{n}]  a_scale={s:.9g}")
+        return len(folded)
+
+
 class Unifier:
     """Collapse eligible initializers into a single 64-byte-aligned sub-region
     of the model's initializer blob, described by a UnifiedMeta side table.

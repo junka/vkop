@@ -47,6 +47,15 @@ target_link_libraries(bench_matmul_fp8 PRIVATE vkop vload)
 target_compile_definitions(bench_matmul_fp8 PRIVATE
     VKOP_DEV_SHADER_ARCHIVE="${CMAKE_BINARY_DIR}/vkop_shaders.bin")
 
+# fp8 x fp8 (both operands fp8): the kCoopmatFp8 route the converter's
+# Fp8A8ActivationFold produces. Goes through ops::MatMul, so it checks route
+# selection and the epilogue scale, not just the kernel the sibling bench above
+# exercises one operand of.
+add_executable(bench_matmul_fp8a8 bench_matmul_fp8a8.cpp)
+target_link_libraries(bench_matmul_fp8a8 PRIVATE vkop vload)
+target_compile_definitions(bench_matmul_fp8a8 PRIVATE
+    VKOP_DEV_SHADER_ARCHIVE="${CMAKE_BINARY_DIR}/vkop_shaders.bin")
+
 # int8 3x3 stride-1 Conv2d: element path vs the register-blocked path, with a
 # CPU-reference correctness check per shape. VKOP_CONV_ELEM_ONLY=1 pins the
 # element path so both arms run on the same data.

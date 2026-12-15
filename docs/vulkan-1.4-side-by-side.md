@@ -149,6 +149,70 @@ a real miscompute, not rounding). Expected output on Ada:
 On the Intel ARL dev box it prints `SKIP: VK_EXT_shader_float8 not advertised`
 and exits 0 — the extension is NVIDIA-only there.
 
+## fp8 vs fp16 cooperative-matrix GEMM rate (measured 2026-12-15)
+
+`f8_probe` above only proves one MMA is *correct*. It says nothing about rate,
+and a driver is free to accept `coopMatMulAdd` and lower it to an emulation. The
+question the routing decision turns on is whether an fp8 GEMM goes faster than
+the fp16 one vkop already ships, so `f8_gemm_bench` measures exactly that:
+
+```bash
+# on b3 (RTX 4000 Ada, driver 620.73.04, glslc 2026.4)
+GLSLC=/data2/wjjdata/vkop_probe/glslc
+for f in 1 0; do
+  $GLSLC --target-env=vulkan1.3 -fshader-stage=compute f8_gemm.comp \
+      -o out/stage_$f.spv -DFMT_FP8=$f
+  $GLSLC --target-env=vulkan1.3 -fshader-stage=compute f8_gemm.comp \
+      -o out/mma_$f.spv   -DFMT_FP8=$f -DMMA_ONLY=1
+done
+./out/f8_gemm_bench out/stage_1.spv out/stage_0.spv      # full GEMM
+./out/f8_gemm_bench out/mma_1.spv   out/mma_0.spv        # MMA issue rate
+```
+
+Two builds of `f8_gemm.comp` (`-DFMT_FP8=1` → E4M3 16x16x32, `-DFMT_FP8=0` →
+fp16 16x16x16) run the *same* 2(M) x 4(N) subgroup staged GEMM, so the only
+variable is the datatype. Every run checks five elements of the product against
+an exact integer reference and reports `bad=N`; a route whose MMA is both
+emulated and wrong is not a candidate.
+
+| | 1024³ | 2048³ | 4096³ |
+|---|---|---|---|
+| **MMA issue rate** (staging free) | 39 / 39 TF/s | 79 / 71 | **141 / 73** |
+| **fp8 / fp16 ratio** | 1.00x | 1.12x | **1.94x** |
+| **full staged GEMM** | 16.8 / 14.5 TF/s | 18.8 / 16.1 | 20.1 / 16.6 |
+| **fp8 / fp16 ratio** | 1.16x | 1.17x | 1.21x |
+
+**The hardware advantage is real and large**: at 4096³ the fp8 MMA issues at
+141 TF/s against fp16's 73, i.e. **1.94x**, stable from 5 to 40 dispatches and
+across 2048³/4096³. At 1024³ both formats sit at ~39 TF/s because that grid is
+too small to saturate the units — the ratio is not a property of the format
+there.
+
+**The full GEMM keeps only ~1.16-1.21x** (the 4096³ figure moves by a few
+percent between runs), because these kernels are staging-bound, not MMA-bound:
+at 4096³ staging leaves the MMA ~14% utilized. Three things moved that number
+and all three matter for a production kernel:
+
+- **Bank conflicts.** An fp8 B row of exactly 64 bytes is 16 words, and 16
+  shares a factor with the 32-bank cycle → 16-way conflict, the same trap the
+  shipped `matmul_coop_i8.comp` documents. Widening the fp8 B stride to 80 B
+  (4-way) took the ratio from 0.84x to 0.94x on its own.
+- **Word staging.** A per-element staging loop spends ~3 integer ops on index
+  math per element and *was* the measured rate: both formats sat at 11 TF/s
+  regardless of their 1.9x MMA gap until staging copied 32-bit words instead of
+  elements (11 → 16-17 TF/s). This is why a per-element staging path is not a
+  neutral implementation detail when the point is to compare MMAs.
+- **Double buffering** (stage tile t+1 while tile t's MMA runs) helps modestly
+  here; the bigger lever was the two above.
+
+Two correctness traps this probe hit, both worth knowing before writing an fp8
+kernel: `floate4m3_t(x)` is a **numeric conversion**, not a bit-cast, so reading
+a byte stream needs `uintBitsToFloate4m3EXT(int8_t(byte))` on both the load and
+the shared-store side (otherwise the MMA silently reads garbage and every output
+is off by a factor). And `-DFMT_FP8=0` still *defines* the macro, so the format
+switch must be `#if FMT_FP8`, never `#ifdef` — an `#ifdef` compiles both arms as
+fp8, which the identical SPIR-V sizes betray.
+
 ## Shader syntax notes (glslang 11.1.0 / shaderc 2026.4)
 
 The extension names and type names differ from the Vulkan-side naming, and
@@ -247,15 +311,73 @@ answer.
    A model converted earlier just lacks it; the host latches that per op and
    does not warn (it is the expected state on an old build).
 
-### The fp8 cooperative matrix is NOT wired up
+### The fp8 cooperative matrix: fp8a8 route (implemented 2026-12-15)
 
 `shader_float8_coopmat` is probed and enabled when the device reports it, and
-the 16x16x32 E4M3 config is listed on Ada (see `tools/float8_probe`), but no
-kernel uses it. The weight-only route accumulates through a per-column fp32
-scale that folds out of the K loop, so the MMA would need the scale applied in
-the epilogue and a W8A8 activation quantisation on top — the same shape as the
-existing `matmul_coop_i8.comp`, not a drop-in. The decode win above is
-independent of it and already landed.
+the 16x16x32 E4M3 config is listed on Ada. It now has a consumer: the **fp8a8**
+route (`MatmulRoute::kCoopmatFp8`, `shaders/buffer/matmul_coop_fp8.comp`), an
+fp8 weight times a GRAPH-PROVIDED fp8 activation.
+
+The contract is the DP4A one, not the int8-coop one: the converter's
+`Fp8A8ActivationFold` folds a `QuantizeLinear`/`DequantizeLinear` pair into the
+node, so **A arrives already quantized** and its scale rides in
+`uPC.epi_scale`, exactly where the DP4A and cm2_i8 epilogues read theirs. The
+kernel stages both byte operands through shared, accumulates, and applies
+`acc * a_scale * weight_scale[col]` once per output element. There is no A-side
+amax pass.
+
+Four archive keys, one per (format x descriptor/BDA):
+
+| key | route |
+|---|---|
+| `buffer_matmul_coop_fp8` | E4M3, descriptor |
+| `buffer_matmul_coop_fp8_bda` | E4M3, buffer device address |
+| `buffer_matmul_coop_fp8_e5m2` | E5M2, descriptor |
+| `buffer_matmul_coop_fp8_e5m2_bda` | E5M2, BDA |
+
+The two formats are separate **modules** (`FP8_T` is fixed at build time) and a
+node's format comes from its tensors, so the host keeps BOTH pipelines when the
+device lists both tiles and picks per node. Keeping only the first probed module
+would make every E5M2 model throw.
+
+The route is **unconditional** once the device can run it — there is no
+`VKOP_COOP_FP8` knob and no `coop_i8_min_m`-style crossover. The int8 row defers
+to a GEMV below its crossover because both arms can read an fp16 A; an fp8 A has
+no consumer on any other route (`ops/Matmul.hpp` throws rather than reinterpret
+the bytes), so "below the crossover" would not pick a slower kernel, it would
+fail the node.
+
+**The accumulate is narrower than it says.** On b3 / RTX 4000 Ada (driver
+620.73.04) the module declares a `FLOAT32` accumulator, the SPIR-V agrees
+(`OpTypeCooperativeMatrixKHR` with component type id 13 = fp32), and the driver
+lists `A=E4M3 B=E4M3 C=FLOAT32` — but the running K sum loses precision as it
+grows. Measured through `tools/float8_probe/f8_a8_matmul.cpp`:
+
+| probe | result |
+|---|---|
+| K=32 (one MMA) | exact for every operand |
+| K up to 16384, operands all 1.0 | exact |
+| K up to 65536, A alternates sign (sum ~0) | exact |
+| constant product c, large K | stops growing at `c * 2^14` (c=1 → 16384, c=4 → 65536) |
+
+So the loss tracks the accumulator MAGNITUDE, not the term count, and it is the
+device's accumulate chain, not the declared type. Real per-tensor-quantized
+operands (a few units at most) reach ~1-2.4% relative error at K=4864 without a
+workaround.
+
+**The fix is in the kernel: segmented accumulate (`ACC_SEG`, default 16).**
+Every 16 K-tiles the MMA accumulator is flushed to shared, added into a plain
+fp32 register sum (ordinary ALU, no MMA in the path), and restarted from zero.
+That caps the MMA-held partial at 16×32 = 512 products, far under the 2^13 where
+the device starts shedding bits, while the outer sum stays IEEE fp32. Measured:
+worst relative error at K=4864 goes from **2.44% to 0.014%**, and the cost is
+**zero** — seg16 and seg0 time identically (512×2048×2048: 1.644 vs 1.644 ms),
+because the kernel is staging-bound and the flush hides under the next stage.
+
+The rate measurement above (see "fp8 vs fp16 cooperative-matrix GEMM rate")
+still bounds the payoff: the MMA is 1.94x fp16 at 4096³ but a staging-bound GEMM
+only realizes ~1.2x, and this kernel's staging path is not yet tuned past that
+wall — the route measures 2.6-2.8 TF/s at 2048²×2048, in the same band as fp16.
 
 ### What a converter must emit
 

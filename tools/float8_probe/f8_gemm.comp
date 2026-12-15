@@ -1,0 +1,349 @@
+// Throughput probe: the cooperative-matrix GEMM the routing decision needs.
+//
+// tools/float8_probe/f8_probe.cpp answers "does this device run an fp8 MMA at
+// all" with one 16x16x32 tile read straight from an SSBO. That says nothing
+// about rate: a driver is free to accept the instruction and lower it to an
+// emulation, and on consumer Ada that is exactly the open question -- whether
+// VK_EXT_shader_float8's cooperative matrix buys anything over the fp16 one
+// the tree already ships.
+//
+// So this shader is the shipped shape rather than a single MMA: 256 threads,
+// 8 subgroups on a 2(M) x 4(N) grid, K-tiles staged through shared memory and
+// reused by all 8 MMAs. That makes the TF/s it reports comparable to the
+// numbers the real MatMul kernels are measured at, instead of an SM-local
+// ideal nobody can reach.
+//
+// One source, two builds:
+//   -DFMT_FP8=1   AB_T = floate4m3_t, 16x16x32 -> fp32
+//   -DFMT_FP8=0   AB_T = float16_t,   16x16x16 -> fp32
+// The K per MMA differs (32 against 16) because that is what the device lists
+// for each format; the workgroup footprint (BM/BN) is the same either way, so
+// the two runs differ only in the datatype.
+//
+// Layout: A is [M, K] and B is [K, N], row-major, one element per AB_T (the
+// fp8 build therefore reads one byte per element, the fp16 build two).
+//
+// -DNOEPI skips the store, isolating the K loop (MMA + staging) from the
+// epilogue -- the same isolation the int8 coopmat kernel was profiled with.
+
+#version 460
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// `#if`, not `#ifdef`, everywhere below: the host passes -DFMT_FP8=0 for the
+// fp16 build, and glslc defines the macro either way. An #ifdef test would
+// therefore compile BOTH builds as fp8 (identically sized SPIR-V was the tell).
+#ifndef FMT_FP8
+#define FMT_FP8 1
+#endif
+#if FMT_FP8
+#extension GL_EXT_float_e4m3 : require
+#endif
+
+// -DMMA_ONLY=1 stages one K-tile and issues the whole K walk's MMAs against it.
+// With MMA_ONLY the reported TF/s is the cooperative matrix's issue rate, not a
+// GEMM: it exists to tell a staging-bound measurement from an MMA-bound one.
+#ifndef MMA_ONLY
+#define MMA_ONLY 0
+#endif
+
+// -DDOUBLE_BUFFER=1 software-pipelines the K walk (stage t+1, MMA t). Without
+// it every tile is stage -> barrier -> MMA -> barrier, so the measured rate is
+// the staging loop's rather than the MMA's.
+#ifndef DOUBLE_BUFFER
+#define DOUBLE_BUFFER 1
+#endif
+
+// The geometry is macro-only on purpose: the #error checks below need it at
+// preprocessor time, where a `const int` evaluates as 0.
+#if FMT_FP8
+#define AB_T floate4m3_t
+#ifndef CK
+#define CK 32
+#endif
+#else
+#define AB_T float16_t
+#ifndef CK
+#define CK 16
+#endif
+#endif
+
+#ifndef CM
+#define CM 16
+#endif
+#ifndef CN
+#define CN 16
+#endif
+#ifndef SG_M
+#define SG_M 2
+#endif
+#ifndef SG_N
+#define SG_N 4
+#endif
+
+#define M_BLOCK CM
+#define N_BLOCK CN
+#define K_BLOCK CK
+#define BM (SG_M * M_BLOCK)
+#define BN (SG_N * N_BLOCK)
+#define NTHREADS (SG_M * SG_N * 32)
+
+// Workgroup shape. Defaults to 256 threads (8 subgroups), but a bigger
+// footprint is the standard lever for MMA utilization: staging traffic grows
+// as BM*CK + CK*BN while the MMA work grows as BM*BN*CK, so doubling both BM
+// and BN quadruples the work per staged byte. That is the difference between a
+// kernel that measures the MMA and one that measures its own staging loop, and
+// it is why -DSG_M=4 -DSG_N=4 -DLX=32 -DLY=16 is worth a run.
+#ifndef LX
+#define LX 16
+#endif
+#ifndef LY
+#define LY 16
+#endif
+#if ((LX * LY) != NTHREADS)
+#error "LX * LY must equal SG_M * SG_N * 32"
+#endif
+
+// coopMatLoad's row stride is a runtime operand, but Ada's lowering silently
+// computes a wrong matrix unless it is a multiple of 16 BYTES. Both strides
+// below are chosen in the build's own element width to land on that boundary
+// (fp8: 48 and 80 bytes; fp16: 24 halves = 48 B and 72 halves = 144 B) -- the
+// same trap the shipped coopmat kernels carry a DeviceProfile entry for.
+//
+// The B stride matters beyond alignment: a row of exactly 64 bytes is 16 words,
+// and 16 shares a factor with the 32-bank cycle, so coopMatLoad's column walk
+// hits one bank 16 ways. That is the exact regression the shipped int8 kernel
+// documents ("shB's 64-byte rows are worse: 2 banks, 16-way conflict"), so the
+// fp8 B row takes the next 16-byte multiple instead: 80 B = 20 words, a 4-way
+// conflict, which is the best a 16-byte-aligned stride can do.
+#if FMT_FP8
+#define A_STRIDE 48
+#define B_STRIDE 80
+#else
+#define A_STRIDE 24
+#define B_STRIDE 72
+#endif
+
+#if ((SG_M * SG_N) != 8) && ((SG_M * SG_N) != 16)
+#error "SG_M * SG_N must be 8 (256 threads) or 16 (512 threads)"
+#endif
+#if ((BM * K_BLOCK) % NTHREADS) != 0 || ((K_BLOCK * BN) % NTHREADS) != 0
+#error "staging does not divide evenly over 256 threads"
+#endif
+#if ((CM * CN) % 32) != 0
+#error "accumulator tile does not divide over a subgroup"
+#endif
+
+const int C_ELEMS = (M_BLOCK * N_BLOCK) / 32;
+
+layout(local_size_x = LX, local_size_y = LY, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InA {
+    uint data[];
+} uInputA;
+layout(set = 0, binding = 1) readonly buffer InB {
+    uint data[];
+} uInputB;
+layout(set = 0, binding = 2) writeonly buffer OutC {
+    float data[];
+} uOutputC;
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+} uPC;
+
+shared AB_T shA[2 * BM * A_STRIDE];
+shared AB_T shB[2 * CK * B_STRIDE];
+shared float shC[SG_M * SG_N][M_BLOCK * N_BLOCK];
+
+// Stage K-tile `t` into buffer `buf` (0 or 1). A macro rather than a function
+// because the staging loop's bounds must stay compile-time expressions for the
+// driver to fold the addresses -- the same reason the shipped kernels keep
+// their staging inline. The buffer index is added to the slot offset rather
+// than to a pointer: GLSL has no pointer-to-shared type, so `AB_T *p = shA +`
+// is a syntax error.
+//
+// Staging is by 32-BIT WORD, not by element. A per-element loop spends three
+// integer ops on index math per element, and at one element a thread that is
+// more arithmetic than the MMA it feeds: measured at 4096^3 the element form
+// left BOTH formats at ~11 TF/s while their MMAs differ by 1.9x, i.e. the
+// probe was timing its own index math rather than the matrix unit.
+//
+// A word holds 4 elements in fp8 and 2 in fp16, and the split differs too
+// (four bytes vs one unpackFloat2x16), so the two arms are separate rather
+// than sharing one macro with an element-count parameter. The global row start
+// must be word-aligned, which holds for every shape this probe runs (K and N
+// are multiples of 4 and the tile origins are multiples of CK/BN).
+#if FMT_FP8
+#define EW 4  // elements per 32-bit word
+#else
+#define EW 2
+#endif
+#define A_WORDS (BM * CK / EW)
+#define B_WORDS (CK * BN / EW)
+
+#if FMT_FP8
+// The bit-cast is mandatory on BOTH sides: `floate4m3_t(x)` is a numeric
+// conversion, so constructing from the byte's value would re-encode it (0xF8
+// -> -248.0 stored as a different byte) and the MMA would read garbage. Shared
+// storage is a byte array either way; uintBitsToFloate4m3EXT is what makes the
+// byte round-trip unchanged, exactly as shaders/common/fp8_decode.comp does.
+#define FP8_OF(b) uintBitsToFloate4m3EXT(int8_t(b))
+#define STORE_WORD(arr, off, w)                                            \
+    arr[(off) + 0] = FP8_OF(uint((w) & 0xFFu));                            \
+    arr[(off) + 1] = FP8_OF(uint(((w) >> 8) & 0xFFu));                     \
+    arr[(off) + 2] = FP8_OF(uint(((w) >> 16) & 0xFFu));                    \
+    arr[(off) + 3] = FP8_OF(uint((w) >> 24));
+#else
+#define STORE_WORD(arr, off, w)                                            \
+    arr[(off) + 0] = AB_T(unpackFloat2x16(w)[0]);                          \
+    arr[(off) + 1] = AB_T(unpackFloat2x16(w)[1]);
+#endif
+
+#define STAGE_TILE(buf, t)                                                 \
+    {                                                                      \
+        int k_base_ = (t) * K_BLOCK;                                       \
+        int abase_ = (buf) * BM * A_STRIDE;                                \
+        int bbase_ = (buf) * CK * B_STRIDE;                                \
+        for (int e = int(tid); e < A_WORDS; e += NTHREADS) {               \
+            int row = e / (CK / EW);                                       \
+            int kw = (e % (CK / EW)) * EW;                                 \
+            int kk = k_base_ + kw;                                         \
+            uint w = 0u;                                                   \
+            if (m0 + row < M && kk < K) {                                  \
+                w = uInputA.data[((m0 + row) * K + kk) / EW];              \
+            }                                                              \
+            STORE_WORD(shA, abase_ + row * A_STRIDE + kw, w)               \
+        }                                                                  \
+        for (int e = int(tid); e < B_WORDS; e += NTHREADS) {               \
+            int krow = e / (BN / EW);                                      \
+            int colw = (e % (BN / EW)) * EW;                               \
+            int kk = k_base_ + krow;                                       \
+            int gn = n0 + colw;                                            \
+            uint w = 0u;                                                   \
+            if (kk < K && gn < N) {                                        \
+                w = uInputB.data[(kk * N + gn) / EW];                      \
+            }                                                              \
+            STORE_WORD(shB, bbase_ + krow * B_STRIDE + colw, w)            \
+        }                                                                  \
+    }
+// coopMatLoad's third argument is an ELEMENT offset into the shared array, so
+// the second buffer is selected by adding BM*A_STRIDE / CK*B_STRIDE to it --
+// no pointer arithmetic (see STAGE_TILE).
+#define MMA_TILE(buf)                                                      \
+    {                                                                      \
+        coopmat<AB_T, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA> matA;       \
+        coopmat<AB_T, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB> matB;       \
+        coopMatLoad(matA, shA,                                             \
+                    (buf) * BM * A_STRIDE + sgy * M_BLOCK * A_STRIDE,      \
+                    A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);         \
+        coopMatLoad(matB, shB, (buf) * CK * B_STRIDE + sgx * N_BLOCK,      \
+                    B_STRIDE, gl_CooperativeMatrixLayoutRowMajor);         \
+        matC = coopMatMulAdd(matA, matB, matC);                            \
+    }
+
+// One element out of the packed word stream. The fp8 arm MUST bit-cast, not
+// construct: `floate4m3_t(uint)` is a numeric conversion, so it would re-encode
+// the byte's value as an fp8 number (0x10 -> 16.0, not the bit pattern) and
+// silently read garbage. Same spelling as shaders/common/fp8_decode.comp.
+// (Only the MMA_ONLY/OFF paths use this; the timed path stages whole words, so
+// the datatype conversion happens once per word there instead of per element.)
+AB_T loadA(int elem) {
+#if FMT_FP8
+    return uintBitsToFloate4m3EXT(
+        int8_t((uInputA.data[elem >> 2] >> uint((elem & 3) * 8)) & 0xFFu));
+#else
+    return unpackFloat2x16(uInputA.data[elem >> 1])[elem & 1];
+#endif
+}
+
+AB_T loadB(int elem) {
+#if FMT_FP8
+    return uintBitsToFloate4m3EXT(
+        int8_t((uInputB.data[elem >> 2] >> uint((elem & 3) * 8)) & 0xFFu));
+#else
+    return unpackFloat2x16(uInputB.data[elem >> 1])[elem & 1];
+#endif
+}
+
+void main() {
+    int m0 = int(gl_WorkGroupID.y) * BM;
+    int n0 = int(gl_WorkGroupID.x) * BN;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tid = gl_LocalInvocationIndex;
+    int sgx = int(sg % SG_N);
+    int sgy = int(sg / SG_N);
+
+    int M = uPC.M;
+    int N = uPC.N;
+    int K = uPC.K;
+
+    coopmat<float, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> matC =
+        coopmat<float, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0.0);
+
+    int k_tiles = (K + K_BLOCK - 1) / K_BLOCK;
+
+#if MMA_ONLY
+    // Pure MMA issue rate: stage one K-tile and then issue the K walk's worth
+    // of MMAs against it. Reading a tile already in shared memory removes the
+    // staging pass and the global loads, so what is left is coopMatLoad from
+    // shared + coopMatMulAdd -- the ceiling a real kernel's inner loop could
+    // approach if staging were free. A big gap between this and the full form
+    // says the measured GEMM is staging-bound and says nothing about the MMA.
+    STAGE_TILE(0, 0)
+    barrier();
+    for (int t = 0; t < k_tiles; ++t) {
+        MMA_TILE(0)
+    }
+#elif DOUBLE_BUFFER
+    // Software pipelining: stage tile t+1 while tile t's MMA runs. Without
+    // this the loop is stage -> barrier -> MMA -> barrier, i.e. the MMA waits
+    // for every byte of staging and the measured rate is the staging loop's,
+    // not the cooperative matrix's. This is what the shipped coopmat kernels
+    // do, and reproducing it is a precondition for the comparison to mean
+    // anything.
+    STAGE_TILE(0, 0)
+    barrier();
+    for (int t = 0; t < k_tiles; ++t) {
+        int cur = t & 1;
+        int nxt = 1 - cur;
+        if (t + 1 < k_tiles) {
+            STAGE_TILE(nxt, t + 1)
+        }
+        MMA_TILE(cur)
+        barrier();
+    }
+#else
+    for (int t = 0; t < k_tiles; ++t) {
+        STAGE_TILE(0, t)
+        barrier();
+        MMA_TILE(0)
+        barrier();
+    }
+#endif
+
+#ifndef NOEPI
+    coopMatStore(matC, shC[sg], 0, N_BLOCK,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (int e = 0; e < C_ELEMS; ++e) {
+        int idx = int(lane) * C_ELEMS + e;
+        int row = idx / N_BLOCK;
+        int col = idx % N_BLOCK;
+        int gm = m0 + sgy * M_BLOCK + row;
+        int gn = n0 + sgx * N_BLOCK + col;
+        if (gm < M && gn < N) {
+            uOutputC.data[gm * N + gn] = shC[sg][idx];
+        }
+    }
+#endif
+}

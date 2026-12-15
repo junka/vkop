@@ -37,6 +37,7 @@ try:
         PreQuantizedWeights,
         Quantizer,
         RGBAConverter,
+        Fp8A8ActivationFold,
         Unifier,
         W8A8ActivationFold,
         _disabled_passes,
@@ -69,6 +70,7 @@ except ImportError:
         PreQuantizedWeights,
         Quantizer,
         RGBAConverter,
+        Fp8A8ActivationFold,
         Unifier,
         W8A8ActivationFold,
         _disabled_passes,
@@ -1646,6 +1648,17 @@ class ModelConverter:
         # gates; a graph that matches nothing is left exactly as it was.
         if getattr(args, "w8a8", False):
             W8A8ActivationFold.fold(dag_model)
+
+        # fp8a8: an fp8 activation Q/DQ pair folded into an fp8-weight MatMul,
+        # the fp8 sibling of the int8 fold above. It is gated on the SAME
+        # --w8a8 switch (both mean "quantize the activation too") but matches
+        # only when the weight is already fp8, so the two passes never touch the
+        # same node: W8A8ActivationFold requires an int8 weight, this one an fp8
+        # weight, and neither rewrites a node the other can see. Running it here,
+        # right after the int8 fold and before RGBA/Unifier, keeps the
+        # initializer-renumbering order the int8 fold's comment describes.
+        if getattr(args, "w8a8", False):
+            Fp8A8ActivationFold.fold(dag_model)
 
         if getattr(args, "rgba", False):
             RGBAConverter.convert(dag_model)

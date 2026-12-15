@@ -696,6 +696,59 @@ class VulkanDevice {
         }
         return false;
     }
+    // fp8 E4M3 -> fp16/fp32 subgroup-scope cooperative matrix. VK_EXT_shader_float8
+    // lists the fp8 MMA in the SAME KHR property table as the integer and fp16
+    // tiles; what separates it is the component type. A device may expose
+    // Float8EXT (the storage/convert half, DeviceTraits::shader_float8) and
+    // still reject the MMA (shader_float8_coopmat), so the two are queried
+    // independently.
+    //
+    // The accumulator is accepted at either width: b3 lists the 16x16x32 E4M3
+    // tile twice, C=fp16 and C=fp32, and the kernel declares fp32 (matching the
+    // shader's `coopmat<float, ...>` accumulator, which is what makes the scale
+    // leave the K loop). A C=fp16-only device is filtered out here rather than
+    // dispatched and believed -- the fault mode that costs a day is a listed
+    // tile that computes the wrong matrix, not an unlisted one.
+    bool supports_coopmat_fp8_e4m3_tile(uint32_t M, uint32_t N,
+                                        uint32_t K) const {
+#ifdef VK_EXT_shader_float8
+        for (const auto &p : coopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                p.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.scope == VK_SCOPE_SUBGROUP_KHR && p.MSize == M &&
+                p.NSize == N && p.KSize == K) {
+                return true;
+            }
+        }
+#else
+        (void)M;
+        (void)N;
+        (void)K;
+#endif
+        return false;
+    }
+    bool supports_coopmat_fp8_e5m2_tile(uint32_t M, uint32_t N,
+                                        uint32_t K) const {
+#ifdef VK_EXT_shader_float8
+        for (const auto &p : coopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT &&
+                p.BType == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT &&
+                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.scope == VK_SCOPE_SUBGROUP_KHR && p.MSize == M &&
+                p.NSize == N && p.KSize == K) {
+                return true;
+            }
+        }
+#else
+        (void)M;
+        (void)N;
+        (void)K;
+#endif
+        return false;
+    }
     bool supports_coopmat_bf16_tile(uint32_t M, uint32_t N, uint32_t K) const {
 #ifdef VK_KHR_shader_bfloat16
         for (const auto &p : coopmatProps_) {
@@ -724,6 +777,12 @@ class VulkanDevice {
         return false;
     }
     bool supports_coopmat_bf16_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+    bool supports_coopmat_fp8_e4m3_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+    bool supports_coopmat_fp8_e5m2_tile(uint32_t, uint32_t, uint32_t) const {
         return false;
     }
 #endif

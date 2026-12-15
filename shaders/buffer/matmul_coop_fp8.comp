@@ -1,0 +1,436 @@
+#version 450 core
+
+#ifdef BDA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#endif
+
+// SSBO cooperative-matrix MatMul for an fp8 (E4M3/E5M2) weight AND an fp8
+// activation (fp8a8). Sibling of matmul_coop_i8.comp; read that header first,
+// because the structure is deliberately identical and only the numeric parts
+// differ.
+//
+// Why this is a separate source rather than a -D of matmul_coop_i8.comp:
+// VK_EXT_shader_float8's `OpCapability Float8EXT` is MODULE-wide, so a device
+// without the extension rejects the whole module at pipeline creation. The int8
+// kernel has to keep running everywhere; this one must be a module the host
+// builds only when the device reports the fp8 MMA (the same argument that made
+// buffer/matmul.comp's hardware decode a separate -DFP8_HW key).
+//
+// What differs from the int8 kernel:
+//
+//   * Operands are floate4m3_t / floate5m2_t, and the accumulator is FLOAT.
+//     The int8 MMA accumulates in int32 and applies `a_scale * scale_b` as one
+//     exact multiply at the end; there is no exact integer sum here, so the
+//     scale still leaves the K loop but the accumulator is fp32 from the first
+//     MMA.
+//   * A arrives ALREADY QUANTIZED. The int8 kernel takes an fp16 A and does a
+//     per-row amax + quantize because the graph carries fp16 there and W8A8
+//     needed to be a pure runtime upgrade. fp8a8's contract is the DP4A one:
+//     the converter folds a QuantizeLinear/DequantizeLinear pair into this node,
+//     so A is an fp8 tensor on the device and its scale rides in
+//     uPC.epi_scale (exactly where the DP4A and cm2_i8 epilogues read theirs).
+//     That removes the amax pass and the per-tile quantize entirely -- this
+//     kernel only stages bytes.
+//   * K_BLOCK is 32 (the fp8 cooperative-matrix shape), and the shared rows are
+//     one BYTE per element, so the strides below are byte counts like the int8
+//     kernel's.
+//
+// Layout: A is [batch, M, K] fp8, one byte per element. B is one fp8 byte per
+// element, [batch, K, N] (transB == 0) or [batch, N, K] (transB == 1). Output
+// is [batch, M, N] fp16 via the same flat-fp32-scratch + pack pass the other
+// cooperative-matrix kernels use (odd-N safety, and so this kernel never has to
+// know about the pack).
+//
+// Epilogue: acc * uPC.epi_scale (the activation scale) * uScale[col] (the
+// weight's per-output-column scale). Both are per-tensor / per-column, the same
+// two factors the DP4A route multiplies, and setting either to 1.0 keeps the
+// kernel usable for a plain fp8 x fp8 product.
+//
+// NOTE on the fp8 type names: GLSL spells them `floate4m3_t` / `floate5m2_t`
+// (GL_EXT_float_e4m3 / GL_EXT_float_e5m2), NOT float8_*. A build without the
+// extensions fails loudly at compile time, which is the intent: the host only
+// ever asks glslc for this module when it found GL_EXT_float_e4m3.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// -DFP8_E5M2 switches the operand grid. Both are one byte and the MMA shape is
+// the same, so nothing else changes; the host builds both and picks by the
+// weight tensor's elem_kind, exactly as buffer/matmul.comp does for the
+// weight-only decode.
+// #ifdef, not `#if FP8_E5M2`: the host passes -DFP8_E5M2 with no value for the
+// E5M2 build, which makes the macro expand to NOTHING and `#if FP8_E5M2` a
+// "bad expression" at preprocessor time. Only its definedness matters here.
+#ifdef FP8_E5M2
+#extension GL_EXT_float_e5m2 : require
+#define FP8_T floate5m2_t
+#else
+#extension GL_EXT_float_e4m3 : require
+#define FP8_T floate4m3_t
+#endif
+
+// Cooperative-matrix tile. fp8 lists exactly one shape on every device measured
+// (16x16x32, subgroupScope), so unlike the int8 kernel there is no CM/CN/CK
+// macro zoo -- a device that lists something else is filtered out by the host's
+// tile probe and this module is simply never dispatched.
+#define CM 16
+#define CN 16
+#define CK 32
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#ifdef BDA
+#include "../common/matmul_coop_bda_table.comp"
+// This kernel's binding 4 is the per-column weight scale -- the table's 5th
+// entry (uScaleTab), same slot the int8 kernel uses.
+#undef uScaleTab
+#undef uGlobalFac
+#define uScale (uTable.uScaleTab)
+#else
+layout(set = 0, binding = 0) writeonly buffer Out {
+    uint data[];
+} uOutput;
+// A: fp8, one byte per element, [batch, M, K].
+layout(set = 0, binding = 1) readonly buffer InA {
+    uint data[];
+} uInputA;
+// B: fp8, one byte per element, [batch, K, N] or [batch, N, K].
+layout(set = 0, binding = 2) readonly buffer InB {
+    uint data[];
+} uInputB;
+// binding 3: flat fp32 accumulator output, read by the pack pass.
+layout(set = 0, binding = 3) buffer Scratch {
+    uint data[];
+} uScratch;
+// binding 4: the weight's per-output-column dequant scale, fp32[N].
+layout(set = 0, binding = 4) readonly buffer Scale {
+    uint data[];
+} uScale;
+#endif
+
+layout(push_constant) uniform PC {
+    int M;
+    int N;
+    int K;
+    int batch;
+    int fp32;   // unused here (this kernel is fp16-out); kept for PC compat
+    int transB; // 1 = B is [batch, N, K]; 0 = [batch, K, N]
+    // The rest mirrors GpuMatMulParam so the push block offsets match
+    // matmul.comp and ops/Matmul.hpp; only bmap's fields are read.
+    int tile;
+    int weight_int8;
+    int w8_quad;
+    int ksplit;
+    int ksplit_q;
+    int w4;
+    int nf4;
+    int group;
+    int fp8;
+    int fp8_e5m2;
+    int nvfp4;
+    int uint4;
+    int wide;
+    int rep;
+    int rep_stride;
+    int a_dim;
+    int b_dim;
+    float epi_scale; // the ACTIVATION scale (see the header): acc * this * uScale
+    int epi_bias;
+    int K_act;
+    int mind_k;
+    int epi_bias_batch;
+    int attn_softmax;
+    int b_shared;
+} uPC;
+
+// Shared row strides, delivered as SPECIALIZATION constants (constant_id 0 =
+// A_STRIDE, 1 = B_STRIDE) exactly as the int8 kernel takes them: a runtime
+// operand the compiler can still fold, because the driver specializes per
+// pipeline. A_PAD_MAX / B_PAD_MAX over-allocate to the widest padding any
+// DeviceProfile may ask for.
+#ifdef COOP_STRIDE_RUNTIME
+layout(constant_id = 0) const int SC_A_STRIDE = 48;
+layout(constant_id = 1) const int SC_B_STRIDE = 80;
+#define A_STRIDE SC_A_STRIDE
+#define B_STRIDE SC_B_STRIDE
+#else
+// 48 and 80 bytes: the tight row (32 / 64) padded up to the next MULTIPLE OF
+// 16. That is not a bank-conflict choice, it is correctness on Ada:
+// coopMatLoad silently computes a wrong matrix when the shared row stride is
+// not a 16-byte multiple, and 40/72 are not. Measured on b3: the 40/72 build
+// returned exactly HALF the expected product for every element (a clean
+// factor, which reads like a scale bug and is not one). The host never relies
+// on these literals -- it specializes the stride from
+// DeviceProfile::coop_shared_stride_align -- but a build that is compiled
+// without specialization info must still be correct, so the defaults are the
+// safe (16-byte) values rather than the tight ones.
+#define A_STRIDE 48
+#define B_STRIDE 80
+#endif
+#define A_PAD_MAX 16
+#define B_PAD_MAX 16
+#ifdef COOP_STRIDE_RUNTIME
+#define A_STRIDE_ALLOC (CK + A_PAD_MAX)
+#define B_STRIDE_ALLOC (CN * 4 + B_PAD_MAX)
+#else
+#define A_STRIDE_ALLOC A_STRIDE
+#define B_STRIDE_ALLOC B_STRIDE
+#endif
+
+#define M_BLOCK CM
+#define N_BLOCK CN
+#define K_BLOCK CK
+// One accumulator tile per subgroup, 2(M) x 4(N) subgroups = 8 x 32 threads.
+#define SG_M 2
+#define SG_N 4
+#define EW 4 // fp8 elements per 32-bit word
+#define BM (SG_M * M_BLOCK) // 32
+#define BN (SG_N * N_BLOCK) // 64
+#define NTHREADS (SG_M * SG_N * 32)
+#if ((SG_M * SG_N) != 8)
+#error "matmul_coop_fp8: SG_M * SG_N must be 8 subgroups (256 threads)"
+#endif
+// Word staging indexes at element granularity, so the element counts only have
+// to divide by EW. The thread count is a stride, not a divisor (the loop steps
+// by NTHREADS), so it does not enter here.
+#if (((BM * CK) % EW) != 0) || (((CK * BN) % EW) != 0)
+#error "matmul_coop_fp8: a staged row is not a whole number of words"
+#endif
+#if ((CM * CN) % 32) != 0
+#error "matmul_coop_fp8: accumulator tile does not divide over a subgroup"
+#endif
+const int C_ELEMS = (M_BLOCK * N_BLOCK) / 32;
+
+shared FP8_T shA[BM * A_STRIDE_ALLOC];
+shared FP8_T shB[K_BLOCK * B_STRIDE_ALLOC];
+// Each subgroup parks its fp32 accumulator tile here before scaling.
+shared float shC[SG_M * SG_N][M_BLOCK * N_BLOCK];
+
+// Staging is by 32-BIT WORD. Two reasons, both measured:
+//
+//  * Correctness was chasing a ghost in the element form: the version that
+//    staged one byte at a time returned a wrong product with a suspiciously
+//    clean structure (only certain columns, only under non-uniform data),
+//    while the identical epilogue and tile were exact in the standalone
+//    probe that staged whole words. Word staging is also what the standalone
+//    probe validated, so reusing it keeps one code path.
+//  * Speed: a per-element loop spends ~3 integer ops on index math per
+//    element and becomes the bottleneck before the MMA does (measured 11 TF/s
+//    for both fp8 and fp16 in tools/float8_probe/f8_gemm.comp until the
+//    staging copied words instead of elements).
+//
+// A word holds four fp8 elements, and every shape the host dispatches has K
+// and N as multiples of 4 with tile origins on CK/BN boundaries, so a row's
+// start is always word-aligned. The shared row strides are multiples of 16
+// bytes, hence also word-aligned, so a word never straddles a row.
+#define A_WORDS (BM * CK / EW)
+#define B_WORDS (CK * BN / EW)
+
+#if defined(FP8_E5M2)
+#define FP8_OF(b) uintBitsToFloate5m2EXT(int8_t(b))
+#else
+#define FP8_OF(b) uintBitsToFloate4m3EXT(int8_t(b))
+#endif
+// The bit-cast is mandatory in both directions: FP8_T(x) is a NUMERIC
+// conversion, so storing the byte's value would re-encode it and the MMA would
+// read garbage. This is the same spelling shaders/common/fp8_decode.comp uses.
+#define STORE_WORD(arr, off, w)                                            \
+    arr[(off) + 0] = FP8_OF(uint((w) & 0xFFu));                            \
+    arr[(off) + 1] = FP8_OF(uint(((w) >> 8) & 0xFFu));                     \
+    arr[(off) + 2] = FP8_OF(uint(((w) >> 16) & 0xFFu));                    \
+    arr[(off) + 3] = FP8_OF(uint((w) >> 24));
+
+// A flat leading index -> B's slice. Identical to bmap() in matmul.comp and the
+// int8 coop kernel; the grouped axis repeats each B slice `rep` times.
+int bmap(int n) {
+    if (uPC.b_shared != 0) {
+        return 0;
+    }
+    if (uPC.rep <= 1) {
+        return n;
+    }
+    int a_span = uPC.rep_stride * uPC.a_dim;
+    int rest = n % a_span;
+    int prefix = n / a_span;
+    int b_span = uPC.rep_stride * uPC.b_dim;
+    return prefix * b_span +
+           (rest / (uPC.rep * uPC.rep_stride)) * uPC.rep_stride +
+           (rest % uPC.rep_stride);
+}
+
+void main() {
+    int b = int(gl_WorkGroupID.z);
+    int m0 = int(gl_WorkGroupID.y) * BM;
+    int n0 = int(gl_WorkGroupID.x) * BN;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tid = gl_LocalInvocationIndex;
+    int sgx = int(sg % SG_N);
+    int sgy = int(sg / SG_N);
+
+    int M = uPC.M;
+    int N = uPC.N;
+    int K = uPC.K;
+
+    int a_base = b * M * K;
+    int b_base = bmap(b) * K * N;
+
+    // The fp8 MMA's accumulator TYPE is fp32 (E4M3 x E4M3 -> FP32 is the only
+    // fp8 accumulator the spec lists), but on b3 / RTX 4000 Ada the running
+    // sum loses precision as it GROWS: measured with a per-K-product constant
+    // c, the result stops growing at c*2^14 (c=1 stalls at 16384, c=4 at
+    // 65536) while the same kernel is exact at K=32 and exact at every K when
+    // A alternates sign so the sum stays near zero. So the device's accumulate
+    // chain is narrower than the declared fp32 -- the loss tracks MAGNITUDE,
+    // not term count.
+    //
+    // ACC_SEG tiles the K walk so the wide fp32 accumulator never has to hold
+    // a large partial sum: every ACC_SEG tiles the tile is flushed to shared
+    // memory, added into a plain fp32 register sum with the ordinary ALU (no
+    // MMA in the path), and the MMA accumulator restarts from zero. With
+    // ACC_SEG = 16 that caps the MMA-held partial at 16*32 = 512 products, well
+    // under the 2^13 where the device starts losing bits, while the outer sum
+    // stays in an IEEE fp32 register.
+    //
+    // 0 disables the tiling (one MMA accumulator for the whole K walk), which
+    // is the form that fails the ceiling probe -- kept selectable for A/B.
+#ifndef ACC_SEG
+#define ACC_SEG 16
+#endif
+    coopmat<float, gl_ScopeSubgroup, M_BLOCK, N_BLOCK, gl_MatrixUseAccumulator>
+        matC;
+    matC = coopmat<float, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,
+                   gl_MatrixUseAccumulator>(0.0);
+    // The per-subgroup fp32 sum of the flushed segments, in registers. C_ELEMS
+    // floats per lane (8 for the 16x16 tile over 32 lanes).
+    float segsum[C_ELEMS];
+    for (int e = 0; e < C_ELEMS; e++) segsum[e] = 0.0;
+
+    int k_tiles = (K + K_BLOCK - 1) / K_BLOCK;
+#if ACC_SEG > 0
+    int tiles_in_seg = 0;
+#endif
+
+    for (int t = 0; t < k_tiles; t++) {
+        int k_base = t * K_BLOCK;
+
+        // 256 threads stage A[BM x K_BLOCK] as words.
+        for (int e = int(tid); e < A_WORDS; e += NTHREADS) {
+            int row = e / (CK / EW);
+            int kw = (e % (CK / EW)) * EW;
+            int kk = k_base + kw;
+            int hg = m0 + row;
+            uint w = 0u;
+            if (hg < M && kk < K) {
+                w = uInputA.data[(a_base + hg * K + kk) >> 2];
+            }
+            STORE_WORD(shA, row * A_STRIDE + kw, w)
+        }
+        // 256 threads stage B[K_BLOCK x BN] into the shared [k][n] tile.
+        //
+        // The two layouts need DIFFERENT store shapes, not just different
+        // addresses:
+        //   transB == 0, B is [K, N]: four consecutive bytes are four
+        //     consecutive COLUMNS of one k row, which is exactly a word of the
+        //     shared tile -> STORE_WORD.
+        //   transB == 1, B is [N, K]: four consecutive bytes are four
+        //     consecutive K of ONE column, i.e. four different shared ROWS at
+        //     the same column. A word store would write them side by side and
+        //     scramble the tile (measured: 3/4 of the output wrong, with the
+        //     surviving quarter being the one subgroup whose offset happened to
+        //     align). So this arm scatters the four bytes down the column.
+        if (uPC.transB != 0) {
+            for (int e = int(tid); e < B_WORDS; e += NTHREADS) {
+                // One word per (column, 4-K group): B_WORDS covers
+                // BN columns x (CK/EW) K-words.
+                int col = e / (CK / EW);      // N dim (the [N, K] major axis)
+                int kw = (e % (CK / EW)) * EW; // K dim, element offset
+                int w0 = n0 + col;
+                int kk = k_base + kw;
+                uint w = 0u;
+                if (w0 < N && kk + EW <= K) {
+                    w = uInputB.data[(b_base + w0 * K + kk) >> 2];
+                }
+                // One element per shared row, same column.
+                int slot = kw * B_STRIDE + col;
+                shB[slot + 0 * B_STRIDE] = FP8_OF(uint((w) & 0xFFu));
+                shB[slot + 1 * B_STRIDE] = FP8_OF(uint(((w) >> 8) & 0xFFu));
+                shB[slot + 2 * B_STRIDE] = FP8_OF(uint(((w) >> 16) & 0xFFu));
+                shB[slot + 3 * B_STRIDE] = FP8_OF(uint((w) >> 24));
+            }
+        } else {
+            for (int e = int(tid); e < B_WORDS; e += NTHREADS) {
+                int row = e / (BN / EW);
+                int colw = (e % (BN / EW)) * EW;
+                int kk = k_base + row;
+                int w0 = n0 + colw;
+                uint w = 0u;
+                if (kk < K && w0 < N) {
+                    w = uInputB.data[(b_base + kk * N + w0) >> 2];
+                }
+                STORE_WORD(shB, row * B_STRIDE + colw, w)
+            }
+        }
+
+        barrier();
+
+        coopmat<FP8_T, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA> matA;
+        coopmat<FP8_T, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB> matB;
+        coopMatLoad(matA, shA, sgy * M_BLOCK * A_STRIDE, A_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, shB, sgx * N_BLOCK, B_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+
+        matC = coopMatMulAdd(matA, matB, matC);
+
+        // Flush this segment's MMA accumulator into the plain fp32 register
+        // sum. The condition is uniform across the workgroup (k_tiles and t
+        // are), which is what makes the barrier legal inside it.
+#if ACC_SEG > 0
+        if (++tiles_in_seg == ACC_SEG) {
+            coopMatStore(matC, shC[sg], 0, N_BLOCK,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            for (int e = 0; e < C_ELEMS; e++) {
+                segsum[e] += shC[sg][int(lane) * C_ELEMS + e];
+            }
+            barrier();
+            matC = coopmat<float, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,
+                           gl_MatrixUseAccumulator>(0.0);
+            tiles_in_seg = 0;
+        }
+#endif
+
+        barrier();
+    }
+
+    // Final flush: the tail of the last segment, and the ONLY flush when
+    // ACC_SEG == 0 (where it is exactly the epilogue store this kernel always
+    // did). The epilogue below reads segsum in both cases, so there is one
+    // accumulation path and no way for the two forms to disagree.
+    coopMatStore(matC, shC[sg], 0, N_BLOCK,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (int e = 0; e < C_ELEMS; e++) {
+        segsum[e] += shC[sg][int(lane) * C_ELEMS + e];
+    }
+
+    int c_base = b * M * N;
+    float amul = uPC.epi_scale;
+    for (int e = 0; e < C_ELEMS; e++) {
+        int idx = int(lane) * C_ELEMS + e; // 0..M_BLOCK*N_BLOCK-1
+        int row = idx / N_BLOCK;
+        int col = idx % N_BLOCK;
+        int hg = m0 + sgy * M_BLOCK + row;
+        int wg = n0 + sgx * N_BLOCK + col;
+        if (hg < M && wg < N) {
+            float sb = uintBitsToFloat(uScale.data[wg]);
+            float v = segsum[e] * amul * sb;
+            uScratch.data[c_base + hg * N + wg] = floatBitsToUint(v);
+        }
+    }
+}

@@ -338,6 +338,11 @@ struct Ctx {
 
     bool weight_byte = false;
     bool weight_4bit = false;
+    // True when this node is on the DP4A-form fp8a8 contract (fp8 A + fp8 B).
+    // Only coopmat_fp8_applies reads it; the other byte rows require a float A
+    // and so are false on this node by construction (see a_int8 for the
+    // sibling argument).
+    bool a_fp8 = false;
     bool fused = false;
     bool tiled = false;
     bool tile128 = false;
@@ -403,6 +408,10 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
     c.kn = &kn;
 
     c.weight_byte = f.weight == WeightKind::kInt8 || f.weight == WeightKind::kFp8;
+    // An fp8 activation is only meaningful with an fp8 weight, and only the fp8
+    // cooperative-matrix row consumes it. Kept as a Ctx fact so rule_dims and
+    // the predicate read one value.
+    c.a_fp8 = f.a_fp8 && f.weight == WeightKind::kFp8;
     c.weight_4bit = f.weight == WeightKind::kInt4 || f.weight == WeightKind::kNvfp4;
     c.fused = f.fp16 && ((s.n & 1) == 0);
 
@@ -893,6 +902,65 @@ bool coopmat_i8_applies(const Ctx &c) {
     // not merely `>= min_m`: at min_m 0 the latter would fire on every shape.
     if (c.kn->coop_disabled || c.prof->coop_i8_min_m <= 0) return false;
     return static_cast<long long>(c.s->batch) * c.s->m >= c.prof->coop_i8_min_m;
+}
+
+// fp8a8: an fp8 weight AND an fp8 activation (the graph folded the Q/DQ pair).
+// Returns true only when BOTH byte operands are fp8 and the device advertises
+// the fp8 cooperative-matrix MMA.
+//
+// The gate is deliberately narrow, because there is no float fallback for a
+// byte A at this node: ops/Matmul.hpp throws if an fp8 A reaches a route that
+// cannot read it (the same argument as the int8-A guard). So every condition
+// the kernel needs has to hold HERE -- the converter's fold is only a hint that
+// this node COULD be fp8a8, and selection is what decides.
+//
+// Why it is not folded into coopmat_i8_applies: the two consume different As.
+// The int8 route takes an fp16 A and quantizes it per row inside the kernel; an
+// fp8 A on that route would be read as packed halves. The converse is equally
+// wrong. They only share a weight KIND (byte + per-column scale).
+bool coopmat_fp8_applies(const Ctx &c) {
+    const MatmulFeatures &f = *c.f;
+    // fp8 weight (kFp8) with an fp8 A. `f.fp16` gates whether this op runs at
+    // all (an fp8 payload only exists on the fp16 path); it is not the A's
+    // element type here, which is what f.a_fp8 states.
+    if (!f.fp16 || !f.a_fp8 || f.weight != WeightKind::kFp8) {
+        return false;
+    }
+    // Odd N is unrepresentable: the scratch is flat fp32 and the pack pass
+    // halves it, but the kernel's epilogue writes a full [row, col] word per
+    // element, so any N works there -- what does NOT is N not a multiple of 4,
+    // which misaligns the word staging into shared (measured: N=70 fails
+    // wholesale, N=72 is exact). n % 8 == 0 is stricter than the kernel needs
+    // and matches the pack pass's own assumption.
+    if ((c.s->n % 8) != 0) {
+        return false;
+    }
+    // The kernel has no down-act / attention epilogue and stages both operands
+    // through its own shared tiles, so it cannot serve a SwiGLU fold or the
+    // QK^T epi_bias form.
+    if (f.down_act || f.epi_bias) {
+        return false;
+    }
+    if (c.kn->coop_disabled) {
+        return false;
+    }
+    // Device: the fp8 MMA half of VK_EXT_shader_float8 must be enabled AND the
+    // module must have been built and accepted by the driver. Availability is
+    // the op's answer to "did resolve_spv + vkCreateComputePipelines succeed";
+    // the traits bit is what lets the module exist at all.
+    if (!c.dev->shader_float8_coopmat || !c.av->coopmat_fp8) {
+        return false;
+    }
+    // No crossover, unlike int8: this route is ALWAYS taken when the device
+    // can run it. The int8 row defers to a GEMV below coop_i8_min_m because a
+    // decode row reads the weight once either way and the GEMV's launch is
+    // better. There is no such arm here -- an fp8 A has no consumer on any
+    // other route (ops/Matmul.hpp throws rather than reinterpret the bytes),
+    // so "below the crossover" would not pick a slower kernel, it would fail
+    // the node. A wrong-but-running kernel is a measurement question; a
+    // throw on every decode row is not, so the narrow tile runs everywhere
+    // until a faster fp8 GEMV exists to hand the small rows to.
+    return true;
 }
 
 bool coopmat_gate(const Ctx &c) {
@@ -1586,6 +1654,14 @@ const MatmulRule kMatmulRules[] = {
     //    and below which the WIDE byte GEMV wins by 2-6x. See
     //    coopmat_i8_applies for the measured table and the crossover.
     {MatmulRoute::kCoopmatI8, "coopmat_i8", {-1, -1, -1, -1, 1, -1, -1, 0, 0}, coopmat_i8_applies, nullptr},
+    // 2b. fp8a8 cooperative matrix: an fp8 weight AND an fp8 activation, both
+    //     produced/imported as bytes. Its predicate requires the fp8 A, so it
+    //     cannot shadow row 2 (which needs a float A) or any float route; the
+    //     two byte routes are disjoint by operand contract, not by priority.
+    //     Placed here so a node that satisfies both a byte weight and the fp8
+    //     A takes the fp8 MMA rather than falling through to a float tile that
+    //     would read the byte A as halves.
+    {MatmulRoute::kCoopmatFp8, "coopmat_fp8", {-1, -1, -1, -1, 1, -1, -1, 0, 0}, coopmat_fp8_applies, nullptr},
     // 3. SwiGLU down fold: a different module and a different shape mapping,
     //    so it must pre-empt coopmat. A folded node's MatMul carries Wg/Wu as
     //    bindings 7/8 and its result is silu(x.Wg)*(x.Wu) . Wd -- the coopmat
@@ -2238,6 +2314,8 @@ const char *matmul_route_tag(MatmulRoute route) {
         return "coopmat_sklast";
     case MatmulRoute::kCoopmatI8:
         return "coopmat_i8";
+    case MatmulRoute::kCoopmatFp8:
+        return "coopmat_fp8";
     case MatmulRoute::kDownActFold:
         return "down_act_gemv";
     case MatmulRoute::kAttnSoftmax:

@@ -265,6 +265,19 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # this survived; the cost was a failed lookup per op and losing the
         # tile the device does list.
         "buffer_matmul_coop_i8_16x8x32",
+        # The fp8 x fp8 cooperative-matrix kernel (shaders/buffer/
+        # matmul_coop_fp8.comp, route kCoopmatFp8). ops/Matmul.hpp's
+        # kFp8Modules probes these two, and CMake builds them only when the
+        # configure-time glslc accepts GL_EXT_float_e4m3 AT
+        # --target-env=vulkan1.3 (VKOP_GLSLC_HAS_FLOAT8_COOPMAT -- a narrower
+        # probe than VKOP_GLSLC_HAS_FLOAT8, which rejects GL_EXT_float_e4m3
+        # under the spv1.3 target the generic loop uses). So they are
+        # CONDITIONAL in the master as their own group -- see FP8_COOP_KEYS.
+        # Without the key the fp8a8 route logs a failed lookup and the node
+        # throws, which is the correct failure for an archive that never built
+        # the kernel, but the archive must carry it when it did.
+        "buffer_matmul_coop_fp8",
+        "buffer_matmul_coop_fp8_e5m2",
         "buffer_matmul_pack",
         # The int8/fp8 weight-only WIDE GEMV: a second fp16 build of
         # buffer/matmul.comp (-DW8_WIDE), not its own .comp, so nothing derives
@@ -384,6 +397,11 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_matmul_coop_i8_bda",
         "buffer_matmul_coop_i8_16x16x32_bda",
         "buffer_matmul_coop_i8_16x8x32_bda",
+        # The BDA twins of the fp8 cooperative-matrix kernel. As above, the
+        # descriptor spellings are what a non-BDA device probes; these are the
+        # additional device-address builds. Same conditional group.
+        "buffer_matmul_coop_fp8_bda",
+        "buffer_matmul_coop_fp8_e5m2_bda",
         "buffer_matmul_coop_u8_bda",
         "buffer_matmul_coop_u8_16x16x32_bda",
         "buffer_matmul_coop_u8_16x8x32_bda",
@@ -798,6 +816,25 @@ FP8_HW_KEYS: tuple = (
     "buffer_matmul_ksplit512_w8_wide_bda_fp8_hw_fp16",
     "buffer_conv2d_fp8_hw",
     "buffer_conv2d_fp8_hw_fp16",
+)
+
+# The fp8 COOPERATIVE-MATRIX kernel (route kCoopmatFp8, shaders/buffer/
+# matmul_coop_fp8.comp). A separate conditional group from FP8_HW_KEYS above,
+# because it is a narrower build gate: VKOP_GLSLC_HAS_FLOAT8_COOPMAT requires the
+# configure-time glslc to accept GL_EXT_float_e4m3 under --target-env=vulkan1.3
+# (the generic vkop_shader_variant loop pins --target-spv=spv1.3, which rejects
+# the extension), where FP8_HW_KEYS only needs the spv1.3 float8 storage decode.
+# All-or-nothing on that one gate, so a partial group is a stale archive.
+#
+# These DO ship in a converted model -- unlike FP8_HW_KEYS, which a non-fp8
+# device never resolves -- whenever the master carries them, because the fp8a8
+# fold only fires on a graph with an fp8 weight AND an fp8 activation, and the
+# node throws (no silent fallback) if the archive lacks the kernel.
+FP8_COOP_KEYS: tuple = (
+    "buffer_matmul_coop_fp8",
+    "buffer_matmul_coop_fp8_bda",
+    "buffer_matmul_coop_fp8_e5m2",
+    "buffer_matmul_coop_fp8_e5m2_bda",
 )
 
 # The DP4A int8 routes, conditional on a DIFFERENT build gate than the fp8 group
