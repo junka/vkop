@@ -1,84 +1,98 @@
-// v25 = DEDICATED WARP ROLES (CUTLASS SM100 architecture), the thing v24 got
-// wrong. Read this before touching the synchronization.
+// v25: persistent, warp-specialized, 2-SM (cta_group::2) tcgen05 fp16 GEMM.
 //
-// WHY v24 WEDGED (root cause, now understood): v24 kept the 128-thread v23 body
-// and merely wrapped it in a per-tile loop. But its epilogue passes
-// __syncthreads() ONCE PER N-CHUNK (4x/tile) while the producer and MMA warps
-// pass it ONCE PER TILE. Both are physical barrier 0 with an expected count of
-// 128, so the per-tile pass counts differ (4 epilogue passes vs 1 producer + 1
-// MMA pass) and the generations desynchronize after the first chunk: the
-// epilogue's chunk-1 bar.sync waits for warps that already left for the next
-// tile's mainloop, which waits on a full_bar nobody will fill. Permanent hang.
-// No amount of barrier re-init or phase bookkeeping fixes a mismatched-pass-count
-// block-wide barrier. The fix is architectural, not a patch.
+// Self-contained by design: the only includes are <cstdint>, <cuda.h> and
+// <cuda_fp16.h>, and every tensor-core operation is inline asm. In particular it
+// does NOT use CuTe/CUTLASS, so a clean checkout builds the tcgen05 production
+// route with no external include tree. (An earlier revision expressed the same
+// kernel through CuTe's TiledMMA / TMEM-copy atoms; that needed a CUTLASS 4.2
+// include/ and has been removed. The descriptor encodings below are the ones
+// that revision compiled to, verified against its SASS, so the semantics are
+// unchanged.)
 //
-// THE FIX: warp specialization, exactly as cutlass/gemm/kernel/
-// sm100_gemm_tma_warpspecialized.hpp does it. Roles (256 threads = 8 warps):
-//   warp 0  (LEADER CTA only)  MMA issuer. Runs tile-after-tile, ahead.
-//   warp 1  (both CTAs)        TMA A/B producer.
-//   warps 2-3                  idle (kept only so the epilogue warps land on
-//                              warps 4-7, i.e. threadIdx 128..255, which is the
-//                              128-thread TMEM subpartition mapping).
-//   warps 4-7 (both CTAs)      epilogue warpgroup: TMEM -> reg -> smem -> TMA store.
-// NO __syncthreads() and NO bar.sync in the steady state. Each group synchronizes
-// only through the barrier it owns, so a group can never be held hostage by
-// another group's pass count.
+// ============================ ROLES (256 threads) ============================
+//   warp 0   (LEADER CTA only)  MMA issuer. Walks tile-after-tile, ahead of the
+//                               epilogue.
+//   warp 1   (both CTAs)        TMA A/B producer: fills the mainloop ring.
+//   warps 2-3                   idle. They exist only so the epilogue lands on
+//                               warps 4-7 (threadIdx 128..255), the 128-thread
+//                               warpgroup the TMEM datapath requires.
+//   warps 4-7 (both CTAs)       epilogue warpgroup: TMEM -> reg -> smem -> TMA
+//                               store.
 //
-// THE ACCUMULATOR PIPELINE (cutlass PipelineUmmaAsync, sm100_pipeline.hpp:119):
-// a ring of kAccStages TMEM accumulator stages, full/empty barriers over them.
-//   * MMA warp: wait acc_empty[s] (that stage's TMEM is free) -> run the K-loop
-//     for the tile -> tcgen05.commit multicast 0x3 on acc_full[s].
-//   * epilogue warpgroup: wait acc_full[s] -> read the 4 TMEM chunks -> arrive
+// No __syncthreads() and no named bar.sync in the steady state: each group
+// synchronizes only through the mbarrier it owns. A block-wide barrier would be
+// fatal here -- the epilogue would cross it 4x per tile (one per N-chunk) while
+// the producer and MMA warps cross it once per tile, so the pass counts diverge
+// and the generations desynchronize. Keeping each group on its own barrier makes
+// that mismatch impossible.
+//
+// ======================== ACCUMULATOR PIPELINE (TMEM) ========================
+// A ring of kAccStages TMEM accumulator stages with full/empty barriers:
+//   * MMA warp: wait acc_empty[s] -> run the tile's K-loop into TMEM stage s ->
+//     commit acc_full[s] (multicast) to both CTAs' epilogues.
+//   * epilogue:  wait acc_full[s] -> read the 4 TMEM chunks -> arrive
 //     acc_empty[s] -> THEN fill smem and issue the TMA stores.
-// Stage count is 2 here, and that is not a guess: cutlass
-// sm100_umma_builder.inl:259 computes
-//   AccumulatorPipelineStageCount = TotalTmem / (CtaTileM * CtaTileN)
-// where CtaTileShape = TileShape / AtomThrShapeMNK = 256x256/2 = **128x256 per
-// CTA**, so (128*512)/(128*256) = 2 (capped at 4). Two stages x 256 cols = 512 =
-// all of TMEM. (An earlier note in this repo claimed 1 stage by plugging in the
-// 256x256 cluster tile; that was wrong -- CtaTileShape is per-CTA.)
+// kAccStages is 2 because TMEM is 512 columns and one CTA's accumulator tile is
+// 128x256 (= 256 columns): (128*512)/(128*256) = 2, and 2*256 = 512 = all of
+// TMEM. The tile is per-CTA, i.e. the 256x256 cluster tile split across the pair.
 //
-// RELEASE-BEFORE-STORE is the whole point (sm100_epilogue_tma_warpspecialized.hpp:
-// 883-890): the accumulator stage is released right after the LAST TMEM load,
-// before the R->S copy and before the TMA store. So MMA(tile t+1) -- a different
-// warp, into a different TMEM stage -- starts while the epilogue is still
-// converting, staging and DMA-storing tile t. That is what hides the ~9% HBM
-// write exposure that v23 (TMA store, no overlap) could not hide.
+// RELEASE-BEFORE-STORE is the point of the split: the stage is released right
+// after the LAST TMEM load, before the R->S copy and before the TMA store, so
+// MMA(tile t+1) -- a different warp, into the other TMEM stage -- runs while this
+// epilogue is still converting, staging and DMA-storing tile t.
 //
-// SAFETY: every wait is bounded (200 x 1 ms). No unbounded barrier exists in the
-// steady state, so a bookkeeping bug fails out in well under a second instead of
-// pinning the GPU in D-state. Mainloop barriers are byte-identical to v20/v23
-// (2SM TMA peer-bit-masked into the leader's full_bar; mma_bar released by
-// tcgen05.commit multicast 0x3).
-//
-// Phases are pure functions of the loop index (never incremental state, never a
-// "the ring returns to parity at tile boundaries" invariant -- that assumption
-// was one of v24's fragilities):
+// ============================== SAFETY ======================================
+// Every wait is bounded (200 x 1 ms), and the smem/thread contracts are checked
+// before any barrier is touched. A bookkeeping bug therefore fails out in well
+// under a second, converging on a shared fail_flag, instead of spinning and
+// pinning the GPU in D-state (which needs a machine restart). Phases are pure
+// functions of the loop index, never incremental state:
 //   full_bar/mma_bar at global chunk gg :  phase = (gg / kStages) & 1
-//   acc_full  at tile t                  :  phase = (t / kAccStages) & 1
-//   acc_empty at tile t                  :  phase = 1 ^ ((t / kAccStages) & 1)
-//   (acc_empty starts "empty", so the first kAccStages acquires pass immediately)
+//   acc_full  at tile t                 :  phase = (t / kAccStages) & 1
+//   acc_empty at tile t                 :  phase = 1 ^ ((t / kAccStages) & 1)
 //
-// Grid: gridDim.x = 2*nclusters; cluster cid walks the SWIZZLED tile order
-// round-robin ({cid, cid+ncl, ...}) so the live clusters stay spatially adjacent
-// and share A/B in L2.
+// ==================== TENSOR-CORE ENCODINGS (all inline asm) =================
+//  1. MMA is one instruction per K=16 block:
+//       tcgen05.mma.cta_group::2.kind::f16 [tmem_c], desc_a, desc_b, idesc,
+//                                            {mask x8}, p;
+//     p = (scale_c != 0) selects accumulate vs overwrite (the first k-block of a
+//     tile overwrites, the rest accumulate). One lane issues; the instruction is
+//     asynchronous and the commit/mbarrier below reports completion.
+//
+//  2. idesc is the constant 0x10400010:
+//       c_format(F32)=1<<4 | n_dim(256>>3)=32<<17 | m_dim(256>>4)=16<<24
+//     with a_major/b_major = 0 (K-major) and every other field zero.
+//
+//  3. desc_a / desc_b are K-major SWIZZLE_128B smem descriptors. For the 128x64
+//     fp16 tile used for both A and B, every field but the base address is fixed:
+//       hi = SBO(64) | version(1)<<14 | layout_type(SWIZZLE_128B=2)<<29
+//       lo = LBO(1)<<16 | (smem_addr >> 4)
+//     so desc = ((uint64)0x40004040 << 32) | 0x10000 | (addr >> 4)  (see
+//     smem_desc_k). Advancing to the next K=16 block is a plain add to the low
+//     word: 2 u128 units = 16 halfs, i.e. desc + 2*kb.
+//
+//  4. The TMEM read is one instruction per 16 columns:
+//       tcgen05.ld.sync.aligned.32x32b.x16.b32 {r0..r15}, [tmem_addr];
+//     It is a 32-datapath read: each lane of the warp receives its own datapath
+//     row, so the lane index is the row offset inside the warp and only the
+//     warp's row BASE goes in the address. TMEM addresses are (row << 16) | col,
+//     so epilogue warp w (rows 32w..32w+31) reads at
+//       tmem_acc + s*kTmemStageCols + c0 + cg*16 + ((32*w) << 16),  cg = 0..3
+//     covering the 64-column chunk; each lane then writes 16 contiguous halfs
+//     (32 B) per cg into its row of the chunk.
+//
+//  5. cluster_sync_raw() = barrier.cluster.arrive.aligned + .wait.aligned.
+//
+// Everything else -- mbarriers, 2SM TMA load and store, tcgen05 alloc / commit /
+// wait / fence -- was raw PTX to begin with.
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_fp16.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 
-#include <cute/tensor.hpp>
-#include <cute/atom/mma_atom.hpp>
-#include <cute/atom/mma_traits_sm100.hpp>
-#include <cute/atom/copy_traits_sm100.hpp>
-#include <cute/arch/tmem_allocator_sm100.hpp>
-#include <cute/arch/cluster_sm90.hpp>
-
-using namespace cute;
-
 namespace {
 constexpr int kM = 256, kN = 256, kBK = 64;
-constexpr int kThreads = 256;              // 8 warps: see role map in header
+constexpr int kThreads = 256;              // 8 warps: see role map
 constexpr int kEpiTid0 = 128;              // warp 4 lane 0 == epilogue thread 0
 constexpr int kEpiThreads = 128;
 constexpr int kMhalf = kM / 2, kNhalf = kN / 2;
@@ -92,7 +106,7 @@ constexpr int kBothBytes = kStBytes * 2;   // both CTAs            = 64 KiB (2SM
 #endif
 constexpr int kStages = NSTAGES;           // mainloop A/B ring depth
 // ---- accumulator pipeline (TMEM stages) ----
-constexpr int kAccStages = 2;              // (128*512)/(128*256); see header
+constexpr int kAccStages = 2;              // (128*512)/(128*256)
 constexpr int kTmemStageCols = kN;         // 256 accumulator columns per stage
 constexpr int kTmemCols = kAccStages * kTmemStageCols;   // 512 == all of TMEM
 // Epilogue staging: N-chunked, each chunk a contiguous 128x64 fp16 block = 16 KiB
@@ -103,9 +117,15 @@ constexpr int kEpiNChunk = kN / kEpiCols;              // 4
 constexpr int kEpiChunkEls = kEpiRows * kEpiCols;      // 8192 halfs
 constexpr int kEpiBytes = kEpiNChunk * kEpiChunkEls * 2;  // 64 KiB
 constexpr int kSmemFor = kStages * kStBytes + kEpiBytes + 2048;
-using Elm = half_t;
-using MmaAtom = SM100_MMA_F16BF16_2x1SM_SS<Elm, Elm, float, kM, kN,
-                                           UMMA::Major::K, UMMA::Major::K>;
+
+// The MMA's K extent is 256 bits = 16 halfs, so a kBK=64 chunk is 4 instructions.
+constexpr int kKBlocks = kBK / 16;
+
+// ---- descriptor constants (see the header derivation) ----
+constexpr uint64_t kDescHi = 64ull | (1ull << 14) | (2ull << 29);  // SBO|version|SW128
+constexpr uint32_t kInstrDesc = 0x10400010u;   // c=F32, n_dim=32->N 256, m_dim=16->M 256
+constexpr uint32_t kKBlockStride = 2u;         // u128 units per 16-half K block
+constexpr uint32_t kTmemRowShift = 16;         // TMEM address = (row << 16) | col
 
 __device__ __forceinline__ uint32_t sm_u(const void *p) {
     return (uint32_t)__cvta_generic_to_shared(p);
@@ -126,7 +146,7 @@ __device__ __forceinline__ bool wait_bar(uint32_t addr, uint32_t phase) {
 }
 // 2SM bulk tensor copy: cta_group::2. The mbarrier pointer is masked with
 // Sm100MmaPeerBitMask (0xFEFFFFFF) so BOTH CTAs' transaction bytes update
-// CTA0's (the pair's even CTA's) barrier -- CUTLASS SM100_TMA_2SM_LOAD_2D.
+// CTA0's (the pair's even CTA's) barrier.
 __device__ __forceinline__ void tma2d_2sm(void *dst, const void *tm, int x, int y,
                                           uint32_t bar) {
     uint32_t b = bar & 0xFEFFFFFFu;
@@ -159,24 +179,64 @@ __device__ __forceinline__ void tma_store_wait0() {
 __device__ __forceinline__ void mb_arrive(uint32_t bar) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar) : "memory");
 }
-// Arrive on the LEADER CTA's barrier (cutlass umma_arrive_2x1SM_sm0): the peer
-// bit is cleared so both CTAs' epilogue threads count into CTA0's barrier.
+// Arrive on the LEADER CTA's barrier: the peer bit is cleared so both CTAs'
+// epilogue threads count into CTA0's barrier.
 __device__ __forceinline__ void mb_arrive_sm0(uint32_t bar) {
     uint32_t b = bar & 0xFEFFFFFFu;
     asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n" ::"r"(b) : "memory");
+}
+// Cluster-wide barrier: arrive, then wait. Every CTA of the cluster must call
+// it, so it is only used during setup (after mbarrier init), never in the
+// steady state.
+__device__ __forceinline__ void cluster_sync_raw() {
+    asm volatile("barrier.cluster.arrive.aligned;\n" ::: "memory");
+    asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+}
+// K-major SWIZZLE_128B smem descriptor for a 128x64 fp16 tile. Only the base
+// address varies (in 16-byte units); every other field is the shape constant.
+__device__ __forceinline__ uint64_t smem_desc_k(const void *p) {
+    const uint32_t lo = (1u << 16) | (sm_u(p) >> 4);
+    return (kDescHi << 32) | (uint64_t)lo;
+}
+// One UMMA f16 2SM instruction. Issued by a single thread (the caller picks it).
+__device__ __forceinline__ void mma_f16_2sm(uint64_t desc_a, uint64_t desc_b,
+                                            uint32_t tmem_c, uint32_t scale_c) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::2.kind::f16 [%0], %1, %2, %3, "
+        "{%5, %6, %7, %8, %9, %10, %11, %12}, p;\n\t"
+        "}\n"
+        :
+        : "r"(tmem_c), "l"(desc_a), "l"(desc_b), "r"(kInstrDesc), "r"(scale_c),
+          "r"(0u), "r"(0u), "r"(0u), "r"(0u),
+          "r"(0u), "r"(0u), "r"(0u), "r"(0u));
+}
+// 32-datapath x 16-column TMEM read. Warp-wide: each lane gets its own datapath.
+__device__ __forceinline__ void tmem_ld_32dp32b16x(uint32_t addr, uint32_t *r) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, "
+        " %8, %9, %10, %11, %12, %13, %14, %15}, [%16];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]),
+          "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
+          "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]),
+          "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
+        : "r"(addr));
 }
 } // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
 vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
-                              const __grid_constant__ CUtensorMap tb,
-                              const __grid_constant__ CUtensorMap td,
-                              __half *__restrict__ C, int M, int N, int K,
-                              int l2swiz, int smem_size) {
+                                const __grid_constant__ CUtensorMap tb,
+                                const __grid_constant__ CUtensorMap td,
+                                __half *__restrict__ C, int M, int N, int K,
+                                int l2swiz, int smem_size) {
     // HARD CONTRACT: the epilogue group is warps 4-7 and the accumulator
-    // pipeline's empty barrier expects kAccStages*... arrivals from all 128 of
-    // them. Launching with fewer threads means those arrivals never come ->
-    // every bounded wait fails. Bail instead of misbehaving.
+    // pipeline's empty barrier expects arrivals from all 128 of them. Launching
+    // with fewer threads means those arrivals never come -> every bounded wait
+    // fails. Bail instead of misbehaving.
     if (blockDim.x < kThreads) {
         if ((threadIdx.x & 31) == 0 && blockIdx.x == 0)
             printf("v25 ERROR: needs %d threads, got %d\n", kThreads, (int)blockDim.x);
@@ -185,7 +245,6 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     // HARD CONTRACT: the dynamic smem must hold the ring PLUS the standalone
     // 64 KiB epilogue buffer. Short-changing it means the epilogue writes past
     // the end of dynamic smem, which wedges the board (not a recoverable fault).
-    // Check BEFORE any barrier: a clean early return, no GPU damage.
     if (kSmemFor > (int)smem_size) {
         if ((threadIdx.x & 31) == 0 && blockIdx.x == 0)
             printf("v25 ERROR: needs %d B dynamic smem, got %d\n", kSmemFor,
@@ -200,12 +259,12 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
 
     uint32_t sbase = (uint32_t)__cvta_generic_to_shared(smem_raw);
     uint32_t aligned = (sbase + 1023u) & ~1023u;
-    Elm *pool = (Elm *)(smem_raw + (aligned - sbase));
+    __half *pool = (__half *)(smem_raw + (aligned - sbase));
     auto sA = [&](int p) { return pool + p * kStHalfs; };
     auto sB = [&](int p) { return pool + p * kStHalfs + kAPer; };
     // Epilogue staging buffer AFTER the ring (must not alias it: the producer
     // keeps filling the ring while the epilogue stages/stores a previous tile).
-    Elm *epi_smem = pool + kStages * kStHalfs;
+    __half *epi_smem = pool + kStages * kStHalfs;
 
     // Persistent tile assignment, round-robin over the SWIZZLED linear order.
     const int gN = N / kN, gM = M / kM, ntiles = gN * gM;
@@ -230,20 +289,11 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     const bool is_prod = (warp == 1);             // both CTAs
     const bool is_epi  = (warp >= 4);             // both CTAs, 128 threads
     const int  etid    = threadIdx.x - kEpiTid0;  // 0..127 inside the warpgroup
-
-    auto mkA = [&](int p) {
-        return make_tensor(make_smem_ptr(sA(p)),
-                           tile_to_shape(UMMA::Layout_K_SW128_Atom<Elm>{},
-                                         Shape<Int<kMhalf>, Int<kBK>>{}));
-    };
-    auto mkB = [&](int p) {
-        return make_tensor(make_smem_ptr(sB(p)),
-                           tile_to_shape(UMMA::Layout_K_SW128_Atom<Elm>{},
-                                         Shape<Int<kNhalf>, Int<kBK>>{}));
-    };
+    // The epilogue warp's TMEM datapath base: lane l of warp w reads row 32w+l,
+    // so only 32w belongs in the address (see the header derivation).
+    const int  epi_row_base = (etid & ~31);
 
     // ------------------------------ barriers ------------------------------
-    // Mainloop (identical to v20/v23).
     __shared__ __align__(8) uint64_t full_bar[kStages];   // CTA0-only; both halves aggregate
     __shared__ __align__(8) uint64_t mma_bar[kStages];    // per CTA; MMA-done (multicast)
     // Accumulator pipeline (TMEM stage ring).
@@ -251,7 +301,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     __shared__ __align__(8) uint64_t acc_empty[kAccStages];  // leader CTA only; 256 arrivals
     // Epilogue-group-private barriers (never touched by the other warps).
     __shared__ __align__(8) uint64_t epi_fill;   // 128 arrivals (the warpgroup)
-    __shared__ __align__(8) uint64_t epi_drain;  // 1 arrival (epi thread 0, after wait_group)
+    __shared__ __align__(8) uint64_t epi_drain;  // 1 arrival (epi thread 0)
     __shared__ int fail_flag;
 
     if (threadIdx.x == 0) {
@@ -270,7 +320,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(sm_u(&epi_drain)));
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
-    cluster_sync();
+    cluster_sync_raw();
     __syncthreads();
 
     // TMEM: kAccStages accumulators, kTmemCols == 512 == the whole TMEM.
@@ -282,12 +332,6 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     }
     __syncthreads();
     const uint32_t tmem_acc = tmem_sh[0];
-
-    TiledMMA tiled_mma = make_tiled_mma(
-        MMA_Atom<MmaAtom>{}, Layout<Shape<_1, _1, _1>>{}, Tile<_256, _256, _64>{});
-    auto thr_mma = tiled_mma.get_slice(crank);
-    Tensor tC = partition_fragment_C(tiled_mma, Shape<Int<kM>, Int<kN>>{});
-    tC.data() = tmem_acc;
 
     // Stage one chunk into ring slot p. Each CTA writes its own smem half but the
     // 2SM TMA reports the bytes into CTA0's full_bar[p]; only the leader arms the
@@ -302,12 +346,8 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     };
 
     // =====================================================================
-    //                           producer warp (v)
+    //                           producer warp
     // =====================================================================
-    // Runs tile-after-tile over the whole persistent range, gated only on the
-    // slot's empty barrier. nchunks may be < kStages, so the first kStages
-    // fills of the whole launch skip the empty wait (phase function below makes
-    // that automatic: mma_bar starts un-flipped, so phase 1 passes at once).
     if (is_prod) {
         int gg = 0;
         bool ok = true;
@@ -336,27 +376,26 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
         int gg = 0;
         for (int tl = 0; tl < tiles_here && ok; ++tl) {
             const int s = tl % kAccStages;
-            // Wait the TMEM stage is free. First kAccStages tiles: phase 1 (pass).
             const uint32_t eph = 1u ^ (uint32_t)((tl / kAccStages) & 1);
             if (!wait_bar(sm_u(&acc_empty[s]), eph)) { ok = false; break; }
-            // This tile accumulates into TMEM stage s: columns
-            // [s*kTmemStageCols, +256). Offset the C fragment's base address so
-            // the UMMA writes there and the epilogue (which applies the same
-            // offset) reads it back.
-            tC.data() = tmem_acc + (uint32_t)(s * kTmemStageCols);
+            const uint32_t tmem_stage = tmem_acc + (uint32_t)(s * kTmemStageCols);
             bool first = true;
             for (int c = 0; c < nchunks; ++c, ++gg) {
                 const int p = gg % kStages;
                 const uint32_t fu = (uint32_t)((gg / kStages) & 1);
                 if (!wait_bar(sm_u(&full_bar[p]), fu)) { ok = false; break; }
-                Tensor ca = mkA(p);
-                Tensor cb = mkB(p);
-                Tensor fA = thr_mma.partition_fragment_A(ca);
-                Tensor fB = thr_mma.partition_fragment_B(cb);
-                tiled_mma.accumulate_ = first ? UMMA::ScaleOut::Zero : UMMA::ScaleOut::One;
-                for (int kb = 0; kb < size<2>(fA); ++kb) {
-                    cute::gemm(tiled_mma, fA(_, _, kb), fB(_, _, kb), tC);
-                    tiled_mma.accumulate_ = UMMA::ScaleOut::One;
+                // Base descriptors of this ring slot's A and B smem tiles. The
+                // k-block advance is a plain add to desc.lo (u128 units).
+                const uint64_t da = smem_desc_k(sA(p));
+                const uint64_t db = smem_desc_k(sB(p));
+                // The UMMA is a single-thread async instruction; one lane issues
+                // all 4 k-blocks back to back with no intervening sync.
+                if (threadIdx.x == 0) {
+                    for (int kb = 0; kb < kKBlocks; ++kb) {
+                        const uint32_t sc = (first && kb == 0) ? 0u : 1u;
+                        mma_f16_2sm(da + kb * kKBlockStride, db + kb * kKBlockStride,
+                                    tmem_stage, sc);
+                    }
                 }
                 asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
                 if (threadIdx.x == 0)
@@ -368,7 +407,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
             }
             if (!ok) break;
             // Publish the completed accumulator stage to BOTH CTAs' epilogues
-            // (cutlass PipelineUmmaAsync::producer_commit -> umma_arrive_multicast).
+            // (the accumulator pipeline's producer_commit).
             asm volatile("tcgen05.fence::before_thread_sync;\n" ::: "memory");
             if (threadIdx.x == 0)
                 asm volatile(
@@ -392,21 +431,14 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
             const int gcol0 = tn * kN;
             const uint32_t fph = (uint32_t)((tl / kAccStages) & 1);
 
-            // (1) Wait this stage's accumulator. This is the consumer_wait of the
-            //     accumulator pipeline: it blocks until the MMA warp has finished
-            //     tile tl into TMEM stage s.
+            // (1) Wait this stage's accumulator (the accumulator pipeline's
+            //     consumer_wait): blocks until the MMA warp finished tile tl.
             if (!wait_bar(sm_u(&acc_full[s]), fph)) { ok = false; break; }
 
 #ifdef NOEPI
-            // CEILING BUILD (-DNOEPI): the epilogue waits its accumulator and
-            // releases it immediately, then does no TMEM read, no convert, no
-            // store. This measures the pure mainloop + accumulator-pipeline
-            // ceiling -- the throughput the rest of the kernel could reach if
-            // the epilogue were free. Compare against the full build to split
-            // "epilogue still exposed" from "mainloop limit".
             mb_arrive_sm0(sm_u(&acc_empty[s]));
             continue;   // NOEPI: nothing else to do for this tile
-#endif // NOEPI
+#endif
             // (2) The previous tile's TMA stores must be done before we overwrite
             //     epi_smem. They have been draining under the mainloop of THIS
             //     tile, so in steady state this costs ~nothing.
@@ -420,34 +452,32 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
                 drain_ph ^= 1;
             }
 
-            // (3) TMEM -> regs -> smem, chunk by chunk. Register footprint stays at
-            //     64 floats/thread (v12's fix for v8's 1 KiB spill). The
+            // (3) TMEM -> regs -> smem, chunk by chunk. The register footprint is
+            //     held at 64 floats/thread (16 columns x 4 reads) because reading
+            //     a whole 128x256 slab into registers at once spills to local
+            //     memory and costs far more than the reads themselves. The
             //     accumulator stage is RELEASED right after the last TMEM load and
-            //     BEFORE the stores are issued, exactly as cutlass does
-            //     (sm100_epilogue_tma_warpspecialized.hpp:886) so MMA(tl+1) can
-            //     start while our stores are still in flight.
+            //     BEFORE the stores are issued, so MMA(tl+1) can start while our
+            //     stores are still in flight.
             //
-            //     The proxy fence is PER CHUNK, before that chunk's store. It is
-            //     NOT cumulative over future writes: it orders only smem writes
-            //     that have already executed. Hoisting it above the loop was tried
-            //     and is WRONG (bad=15/256 at 4096^3) -- chunks 1..3 had not been
-            //     written yet, so their stores could read stale smem. CUTLASS
-            //     fences per subtile for the same reason.
+            //     The proxy fence is PER CHUNK, before that chunk's store: it
+            //     orders only smem writes that have already executed. Hoisting it
+            //     above the loop was tried and is WRONG (bad=15/256 at 4096^3).
             for (int ci = 0; ci < kEpiNChunk; ++ci) {
                 const int c0 = ci * kEpiCols;
-                Elm *chunk = epi_smem + ci * kEpiChunkEls;
-                auto sEpi = make_tensor(make_smem_ptr(chunk),
-                                        make_layout(Shape<Int<kEpiRows>, Int<kEpiCols>>{},
-                                                    make_stride(Int<kEpiCols>{}, _1{})));
-                Tensor tCslab = make_tensor(tC.data() + s * kTmemStageCols + c0,
-                                            make_layout(Shape<Int<kEpiRows>, Int<kEpiCols>>{},
-                                                        Stride<_65536, _1>{}));
-                auto tiled_t2r = make_tmem_copy(SM100_TMEM_LOAD_32dp32b16x{}, tCslab);
-                auto thr_t2r = tiled_t2r.get_slice(etid);
-                Tensor tTR_tAcc = thr_t2r.partition_S(tCslab);
-                Tensor tTR_sEpi = thr_t2r.partition_D(sEpi);
-                Tensor rAcc = make_tensor<float>(shape(tTR_sEpi));
-                copy(tiled_t2r, tTR_tAcc, rAcc);
+                __half *chunk = epi_smem + ci * kEpiChunkEls;
+                // This lane's destination row inside the 128x64 chunk, and the
+                // TMEM datapath base of this warp.
+                __half *dst_row = chunk + (size_t)etid * kEpiCols;
+                const uint32_t taddr = tmem_acc + (uint32_t)(s * kTmemStageCols) + (uint32_t)c0
+                                     + ((uint32_t)epi_row_base << kTmemRowShift);
+                // 4 x 16 columns = the 64-column chunk. Each x16 yields 16 floats
+                // for this lane (its datapath), written as one 32-byte run.
+                uint32_t r[4][16];
+                tmem_ld_32dp32b16x(taddr + 0 * 16, r[0]);
+                tmem_ld_32dp32b16x(taddr + 1 * 16, r[1]);
+                tmem_ld_32dp32b16x(taddr + 2 * 16, r[2]);
+                tmem_ld_32dp32b16x(taddr + 3 * 16, r[3]);
                 asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
                 if (ci == kEpiNChunk - 1) {
                     // Last TMEM read of this stage -> release it to the MMA warp.
@@ -455,10 +485,24 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
                     // (256 arrivals), matching acc_empty's init count.
                     mb_arrive_sm0(sm_u(&acc_empty[s]));
                 }
-                for (int i = 0; i < size(rAcc); ++i) tTR_sEpi(i) = (Elm)rAcc(i);
+                // float -> half, 16 contiguous halfs per x16 (one row segment).
+                uint32_t h[4][8];
+                for (int g = 0; g < 4; ++g) {
+                    for (int j = 0; j < 8; ++j) {
+                        const float lo = __uint_as_float(r[g][2 * j]);
+                        const float hi = __uint_as_float(r[g][2 * j + 1]);
+                        const __half2 p = __floats2half2_rn(lo, hi);
+                        h[g][j] = *reinterpret_cast<const uint32_t *>(&p);
+                    }
+                }
+                for (int g = 0; g < 4; ++g) {
+                    uint4 *out = reinterpret_cast<uint4 *>(dst_row + g * 16);
+                    out[0] = make_uint4(h[g][0], h[g][1], h[g][2], h[g][3]);
+                    out[1] = make_uint4(h[g][4], h[g][5], h[g][6], h[g][7]);
+                }
                 // (4) Publish the chunk for the DMA. epi_fill is this group's own
                 //     barrier: the other warps never touch it, so no cross-group
-                //     pass-count can ever desynchronize it (v24's failure mode).
+                //     pass-count can ever desynchronize it.
                 mb_arrive(sm_u(&epi_fill));
                 //     epi_fill flips once per chunk fill across the whole launch;
                 //     this is its global fill index, so the parity is stateless.
@@ -467,8 +511,15 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
                 if (etid == 0) {
                     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
 #ifndef SKIPSTORE
-                    tma_store_2d(chunk, &td, gcol0 + c0, crow0);
-                    tma_store_commit();
+#ifdef EPI_STORE_EVERY
+                    // DIAGNOSTIC BUILD: keep one store per tile, ship 1/4 of the
+                    // bytes (results WRONG). Isolates the store's marginal cost.
+                    if (ci == 0)
+#endif
+                    {
+                        tma_store_2d(chunk, &td, gcol0 + c0, crow0);
+                        tma_store_commit();
+                    }
 #endif
                 }
             }
@@ -490,11 +541,12 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
                          "r"(tmem_acc), "r"(kTmemCols) : "memory");
     }
     if (fail_flag) return;
+    (void)C;
 }
 #else
 extern "C" __global__ void vkop_tcgen05_gemm_f16_2sm_v25(const CUtensorMap,
-                                                        const CUtensorMap,
-                                                        const CUtensorMap,
-                                                        __half *, int, int, int, int,
-                                                        int) {}
+                                                           const CUtensorMap,
+                                                           const CUtensorMap,
+                                                           __half *, int, int, int, int,
+                                                           int) {}
 #endif

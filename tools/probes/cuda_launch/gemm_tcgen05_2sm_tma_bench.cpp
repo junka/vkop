@@ -103,9 +103,15 @@ int main(int argc, char **argv) {
         cuuint64_t sd[1] = {(cuuint64_t)N * 2};
         cuuint32_t bd[2] = {(cuuint32_t)64, (cuuint32_t)kMhalf};  // per-chunk box {N:64, M:128}
         cuuint32_t st[2] = {1, 1};
+        // VKOP_TD_L2 selects the store map's L2 promotion. The output is never
+        // re-read, so promoting it (the default, 2 == 128B) can only evict the
+        // A/B tiles the mainloop depends on. 0 disables it.
+        const char *tdl2 = getenv("VKOP_TD_L2");
+        const int l2d = tdl2 ? atoi(tdl2) : 2;
         CUresult r = cuTensorMapEncodeTiled(&td, (CUtensorMapDataType)6, 2, (void *)dC, gd, sd, bd, st,
-                                            (CUtensorMapInterleave)0, (CUtensorMapSwizzle)0, (CUtensorMapL2promotion)2, (CUtensorMapFloatOOBfill)0);
+                                            (CUtensorMapInterleave)0, (CUtensorMapSwizzle)0, (CUtensorMapL2promotion)l2d, (CUtensorMapFloatOOBfill)0);
         if (r) { printf("encode D failed %d\n", (int)r); return 3; }
+        printf("D tensor map L2promotion=%d\n", l2d);
     }
 
     int aM = M, aN2 = N, aK = K;

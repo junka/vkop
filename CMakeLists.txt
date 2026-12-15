@@ -2234,26 +2234,19 @@ if(VKOP_CUDA_BRIDGE)
     # offered. That is the compile-time half of the device gate; the runtime
     # half is a compute-capability query (CudaBridge::tcgen05_available).
     if(VKOP_CUDA_ARCH_TCGEN05)
-        # The kernel is written against CUTLASS's CuTe headers (layouts, TiledMMA,
-        # TMEM copy atoms), which are NOT vendored in this repo -- the tcgen05
-        # probe pulled them from a CUTLASS 4.2 wheel. Point this at that tree's
-        # include/ (the unpacked wheel's cutlass_library/source/include).
-        if(NOT VKOP_CUDA_CUTLASS_INCLUDE)
-            set(VKOP_CUDA_CUTLASS_INCLUDE
-                /tmp/cutlass_pkg/unpack/cutlass_library/source/include)
-        endif()
-        if(NOT IS_DIRECTORY "${VKOP_CUDA_CUTLASS_INCLUDE}")
-            message(FATAL_ERROR
-                "VKOP_CUDA_ARCH_TCGEN05 is set but VKOP_CUDA_CUTLASS_INCLUDE "
-                "('${VKOP_CUDA_CUTLASS_INCLUDE}') is not a directory. Point it "
-                "at CUTLASS 4.2's include/ (the CuTe headers the kernel uses).")
-        endif()
+        # The kernel is SELF-CONTAINED: it needs only <cuda_fp16.h> and inline
+        # asm. An earlier revision was written against CUTLASS's CuTe headers,
+        # which are NOT vendored here, so the build had to be pointed at an
+        # external CUTLASS 4.2 include/ tree; that revision has been removed.
+        # The UMMA instruction, both descriptors and the TMEM read are now
+        # spelled out directly (the kernel's header documents the derivation and
+        # the SASS-verified constants), so no CUTLASS is required.
         set(VKOP_CUDA_TCGEN05_CUBIN
             ${CMAKE_CURRENT_BINARY_DIR}/gemm_tcgen05.cubin)
         set(VKOP_CUDA_TCGEN05_CUBIN_H
             ${CMAKE_CURRENT_BINARY_DIR}/gemm_tcgen05_cubin.h)
         set(VKOP_CUDA_TCGEN05_SRC
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tcgen05_2sm_v25_warpspec.cu)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tcgen05_2sm_v25_nocute.cu)
         # -cubin (SASS), not -ptx. NSTAGES=5 is the depth the 227 KiB smem
         # opt-in allows (5*32 KiB ring + 64 KiB epilogue + slack = 231424 B)
         # and is what the measured numbers in the cuda_launch README use.
@@ -2262,9 +2255,7 @@ if(VKOP_CUDA_BRIDGE)
             COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17
                     -arch=${VKOP_CUDA_ARCH_TCGEN05}
                     -DNSTAGES=5
-                    --expt-relaxed-constexpr --expt-extended-lambda
                     ${VKOP_CUDA_INCLUDE_FLAGS}
-                    -I${VKOP_CUDA_CUTLASS_INCLUDE}
                     -o ${VKOP_CUDA_TCGEN05_CUBIN} ${VKOP_CUDA_TCGEN05_SRC}
             DEPENDS ${VKOP_CUDA_TCGEN05_SRC}
             COMMENT "Compiling the tcgen05 GEMM to SASS (${VKOP_CUDA_ARCH_TCGEN05})"

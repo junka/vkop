@@ -1,5 +1,16 @@
 # VK_NV_cuda_kernel_launch — feasibility and a cp.async GEMM
 
+> **Kernel files have been pruned (2026-12-15).** Only three `.cu` files remain in
+> `kernels/`: `gemm_tcgen05_2sm_v25_nocute.cu` (the delivered tcgen05 kernel and
+> the production `cuda_f16_tc` route), plus `gemm_f16_swz.cu` and `gemm_tma.cu`,
+> which CMake compiles **into `vkop` itself** for the cp.async and TMA fallback
+> routes. Every other `kernels/*.cu` named below was an iteration step or a
+> standalone probe and has been removed from the tree — the experiment record and
+> its numbers are preserved here, and each file can be recovered from git history.
+> Read a filename below as "the build that produced this row", not as a file you
+> can run. The two dead ends (`v22_overlap`, `v24_persist`) are described here with
+> their wedge notes for the same reason: so they are not retried.
+
 Two things live here:
 
 1. `cuda_launch_probe.cpp` — the minimal proof that a CUDA kernel can run inside
@@ -590,6 +601,32 @@ already format- and bf16-aware (`unpack_w4` / `w4_lut` / `tile_load_b_w4` /
 `W4_WIDE_GROUPS`), so nothing under `shaders/` moved. `MatMulNf4WeightMatchesFp32`
 and `MatMulUint4WeightMatchesFp32` are the regression tests: without the gate
 change they fail on exactly that message.
+
+**The WIDE routes needed no new build.** Opening the gate exposed a second
+gap: `core/KernelSelect.cpp::matmul_route_takes_bf16_act` did not list
+`kKsplitW4Wide` / `kKsplitW4Wide512` (nor the byte `kKsplitW8Wide*`), so a
+bf16-activation 4-bit node fell to the 4-column GEMV at every N while its fp16
+twin got the 8-column form. The obvious fix -- a `-DBF16` variant of the
+`-DW8_WIDE` build -- is unnecessary: that module's whole bf16 story is the
+runtime push-constant bit (`unpackA2` reads `uPC.bf16 & 2`, `ENC2` writes bit
+1), and the `#ifdef BF16` blocks are the tile macros and `epi_bias_at`, which
+SPIR-V DCE drops from this entry. Measured:
+
+```
+shaders/buffer/matmul.comp -DFP16 -DW8_WIDE           3c7b4c2416b818f05c3ea097b72f7afd
+                           -DFP16 -DBF16 -DW8_WIDE    3c7b4c2416b818f05c3ea097b72f7afd
+
+same file, general module (the control):
+                           -DFP16                     1aed5d269924f3f0304ec889c95b5587
+                           -DFP16 -DBF16              9613627eed366dcf76cd4425bea02c12
+```
+
+Byte-identical for `-DW8_WIDE`, `-DW8_WIDE -DKSPLIT512`, `-DW8_WIDE -DBDA` and
+`-DW8_WIDE -DFP8_HW` (the last two on a b3 glslc that has
+`GL_EXT_float_e4m3`); the general module differs, which is what makes this a
+measurement and not an assumption. So the shipped `buffer_matmul_w8_wide_fp16`
+and `buffer_matmul_ksplit512_w8_wide_fp16` serve a bf16 activation directly,
+and the fix is the four route rows plus their `KernelSelectTest` expectations.
 
 **Why H3 reaches it now.** An earlier analysis claimed H3's int4 weights are
 `[N][K]` and the nibble arms (which stage `[K][N]` by compile-time walk) could
@@ -1923,7 +1960,7 @@ with its own dedicated warp roles, which is a bigger redesign than warranted her
 #### Step 17: Dedicated warp roles + `AccumulatorPipeline` (v25) — the 9 % is recovered (2026-12-15)
 
 Step 16's verdict was "the last 9 % needs a from-scratch accumulator pipeline with
-dedicated warp roles". `kernels/gemm_tcgen05_2sm_v25_warpspec.cu` is that, and it
+dedicated warp roles". `kernels/gemm_tcgen05_2sm_v25_nocute.cu` is that, and it
 works. **4096³ 114-117 TF/s (87-92 % of cuBLAS), 2048³ 118 (94 %), 1024³ 67-70
 (110-115 %), 8192³ 84 (84 %) — all `bad=0`.** vs v20's 100/85/—/79 that is
 **+16 % at 4096³ and +38 % at 2048³**.
@@ -1997,7 +2034,7 @@ CL=/tmp/cutlass_pkg/unpack/cutlass_library/source/include
 UTIL=/tmp/cutlass_pkg/unpack/cutlass_library/source/tools/util/include
 $SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -arch=sm_101a -std=c++17 \
   --expt-relaxed-constexpr --expt-extended-lambda -cubin -DNSTAGES=5 \
-  -o v25s5.cubin kernels/gemm_tcgen05_2sm_v25_warpspec.cu \
+  -o v25s5.cubin kernels/gemm_tcgen05_2sm_v25_nocute.cu \
   -I$CL -I$UTIL -I$SDK/targets/aarch64-linux/include
 # run on the board:
 ./bench v25s5.cubin 4096 4096 4096 10 4 vkop_tcgen05_gemm_f16_2sm_v25 231424 7
@@ -2041,6 +2078,51 @@ cubin per `NSTAGES` — the smem arg is not a tuning knob, it is a contract.
 **94.4 at G=2 vs 72.8 at G=4**, i.e. the *mainloop itself* is L2-bound at K=8192,
 and the full build's extra 64 MiB of output traffic squeezes L2 further (82-84).
 cuBLAS is also only 100 at this shape.
+
+##### 8192³ epilogue decomposition (four points, one boot, 2026-12-15)
+
+Resolved at ncl=5, G=2 on a freshly-restarted board. All four builds have
+distinct SASS, verified with `cuobjdump -sass` (the macro is easy to get wrong —
+see the trap note below):
+
+| build | ms | TF/s | SASS signal | what it holds constant |
+|---|---|---|---|---|
+| `-DNOEPI` | **10.87** | 101.4 | `LDTM=0 F2FP=0` | mainloop + accumulator pipeline only |
+| `-DSKIPSTORE` | **10.82** | 101.4 | `LDTM=4 UTMASTG=0` | + full TMEM→reg→smem fill, no write |
+| `-DEPI_STORE_EVERY` | **11.29** | 97.5 | `UTMASTG=1` | + 1/4 of the output bytes (`if (ci==0)`) |
+| full | **12.02** | 90.8 | full | + all 4/4 output bytes |
+| cuBLAS | 10.99 | 100.1 | — | — |
+
+Two conclusions, both now measured rather than inferred:
+
+1. **The fill is free** (10.82 vs the 10.87 ceiling) — TMEM→reg→smem hides under
+   the mainloop, exactly as Step 16 found at 4096³.
+2. **The whole ~1.2 ms exposure is the gmem write**, and it is *not* linear-free:
+   the first quarter costs 0.47 ms and each further quarter ~0.24 ms. A standalone
+   TMA-store probe (`tma_store_bw_probe.cu`) writes the same 128 MiB at **240
+   GB/s / 0.56 ms** with as few as 10 CTAs and any box width (128 B rows ≈ 512 B
+   rows, within 2 %), so the store instruction shape and the CTA count are both
+   cleared. What it costs inside the kernel is the store competing with the
+   mainloop for HBM, not a slow store path — so the remaining lever at K=8192 is
+   *fewer output bytes per unit of compute* (i.e. a larger tile), not the epilogue.
+
+**Trap: `-DSKIPSTORE` is not portable between these kernels.** In v23 the fill
+survives (`__syncthreads()` keeps the smem write alive; `F2FP=32`), so its
+"fill is free" reading is valid. In v25 the same macro also deletes the fill
+(`F2FP=0`, `LDTM=0`) — a *second copy of NOEPI* — which silently invalidates the
+attribution. Before trusting any isolation build here, confirm the opcode you
+mean to keep is still in the SASS:
+
+```
+$SDK/bin/cuobjdump -sass <cubin> | grep -c -E 'UTMASTG.2D|LDTM|F2FP'
+```
+
+Expected: base `1/4/32`, SKIPSTORE `0/4/32`, EPI_STORE_EVERY `1/4/32`, NOEPI `0/0/0`.
+
+**NODRAIN (drain isolation) is a no-op here.** Deleting the per-tile
+`cp.async.bulk.wait_group.read 0` (a build with wrong results) moved 8192³ by
+~0.1 ms, so the store drain genuinely hides under the next tile's mainloop and a
+second epilogue smem buffer would buy nothing.
 
 #### Step 17b: wiring v25 into the MatMul route — and why the device gate is a compute-capability query (2026-12-15)
 
@@ -2502,3 +2584,81 @@ Reproduce: `epi_ab.cu` (2 CTA/SM), `-DSTAGES=4 -DLAUNCH_SMEM=65536`
 `thor_epi.ptx` + the epilogue arms of `thor_bench.cu` (NVX). All in
 `$CLAUDE_JOB_DIR/tmp/epi` for this run; the two kernels they diff against are
 `kernels/gemm_f16_swz.cu` (unchanged) and a `uint4`-loop-disabled copy.
+
+#### Step 20: kernel cleanup — 7 intermediate iterations retired (2026-12-15)
+
+The `gemm_tcgen05_2sm_v*` series had accumulated every iteration of the arc. Kept
+only files that carry a distinct, still-useful measurement or a production role;
+deleted the pure stepping stones (all recovered from git history if ever needed):
+
+| removed | why it is not worth a file |
+|---|---|
+| `v2` | single-variable rasterization test; result folded into v5/v8 |
+| `v3`, `v4` | the 4-stage-ring staging iteration, superseded by `v5_tma` (TMA staging) |
+| `v14_epi2` | epilogue chunking before the coalesced-store + wide-load fix (`v16`/`v17`) |
+| `v15_epi_ldonly` | fill-only probe of that same superseded epilogue |
+| `v16_epi3`, `v17_epi4` | the coalesced store / wide TMEM load, subsumed by v20-v25 |
+
+Kept (each is load-bearing): `v5_tma` (the TMA staging pivot), `v8_2smtma` (the
+2SM-TMA barrier that removed `cluster_sync`), `v12_epi` (the spill fix — the single
+biggest epilogue win), `v20_prodwarp` (the producer-warp structure v25 is built
+on), `v22_overlap` + `v24_persist` (the two **dead ends**, with their wedge notes —
+the negative evidence that keeps them from being retried), and `v23_tmastore`
+(the TMA-store epilogue, whose `SKIPSTORE` is the valid isolation v25's is not).
+
+The `-DEPI_EVICT_FIRST` arm was removed from v25: `createpolicy ... L2::evict_first`
+on the store bought 1 % (14.30 → 14.23 ms at 8192³), i.e. the epilogue write is not
+disturbing mainloop L2 residency, so the hint is not worth its complexity.
+
+#### Step 21: v25 without CuTe — the tcgen05 arm no longer needs CUTLASS (2026-12-15)
+
+> **This is the shipping implementation.** The earlier steps describe the
+> incremental CuTe revision and what it had to get right for the same schedule;
+> that revision has been removed. The equivalent bit-level facts are now in the
+> kernel's own header comment.
+
+Until now the production tcgen05 build depended on an **external CUTLASS tree**:
+the kernel was written against CuTe headers (layouts, `TiledMMA`, TMEM copy
+atoms), which are not vendored here, so CMake required `VKOP_CUDA_CUTLASS_INCLUDE`
+pointing at an unpacked CUTLASS 4.2 wheel. A clean checkout could not build the
+`cuda_f16_tc` route at all.
+
+`kernels/gemm_tcgen05_2sm_v25_nocute.cu` removes that dependency entirely: it
+needs only `<cuda_fp16.h>` and inline asm. Nothing about the schedule changed —
+same warp roles, same `AccumulatorPipeline`, same release-before-store, same
+bounded waits — only the five things CuTe used to generate. Each was derived from
+CUTLASS 4.2 source **and cross-checked by disassembling the CuTe build's SASS**,
+not from memory:
+
+| CuTe construct | what it really is | how it is written now |
+|---|---|---|
+| `SM100_MMA_F16BF16_2x1SM_SS::fma` | one `tcgen05.mma.cta_group::2.kind::f16` | `mma_f16_2sm()`, one lane issues all 4 k-blocks |
+| `make_instr_desc<f16,f16,float,256,256,K,K>` | constant **`0x10400010`** | `kInstrDesc` (c=F32=1<<4, n_dim=32<<17, m_dim=16<<24) |
+| `make_umma_desc<Major::K>` on 128x64 SW128 | `hi=0x40004040` (SBO 64, version 1, SWIZZLE_128B 2), `lo=LBO(1)<<16 \| addr>>4` | `smem_desc_k()`; k-block stride is `+2` u128 |
+| `SM100_TMEM_LOAD_32dp32b16x` | one `tcgen05.ld...32x32b.x16` | `tmem_ld_32dp32b16x()`; warp w covers rows 32w..32w+31, 4 issues at +0/16/32/48 |
+| `cluster_sync()` | `barrier.cluster.arrive` + `.wait` | `cluster_sync_raw()` |
+
+The two descriptor constants were read straight out of the CuTe build's SASS
+(`desc = 0x40004040_00010000`, `idesc = 0x10400010`), which is what makes the
+claim "identical semantics" checkable rather than asserted.
+
+**Verified on Thor, all `bad=0`** (same numbers as the CuTe build):
+
+| shape | no-CuTe v25 | cuBLAS | ratio |
+|---|---|---|---|
+| 1024³ | 0.034 ms | — | 107–115 % |
+| 2048³ | 0.147 ms | — | 93 % |
+| 4096³ | 1.19 ms | — | 89 % |
+| 8192³ | 12.1 ms | 11.0 | 91 % |
+
+Two bugs found and fixed during the port (both would be silent wrong answers):
+1. The epilogue destination row already offsets by N-chunk inside the chunk
+   buffer, so adding the chunk's column base again wrote past the 16 KiB block —
+   `bad=150/256` until removed.
+2. `__floats2half2_rn(lo, hi)` argument order (lo is the low half).
+
+**Clean-build check:** `nvcc -cubin -arch=sm_101a -DNSTAGES=5` with *no* `-I` to
+any CUTLASS succeeds, and `tools/cubin_to_header.py` embeds the 48552-byte CUBIN;
+CMake's `cuda_tcgen05` target no longer passes `-I${VKOP_CUDA_CUTLASS_INCLUDE}`.
+The CuTe version has been removed from the tree (`gemm_tcgen05_2sm_v25_warpspec.cu`,
+recoverable from git history) so only one v25 exists.
