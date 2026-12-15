@@ -2385,6 +2385,19 @@ bool matmul_route_takes_bf16_act(MatmulRoute route) {
     switch (route) {
     case MatmulRoute::kKsplit:
     case MatmulRoute::kKsplitWide:
+    // The 4-bit and byte WIDE GEMVs are the SAME -DW8_WIDE module (main()
+    // branches on uPC.w4), and its bf16 handling is entirely runtime: the A
+    // decode is unpackA2 (uPC.bf16 bit 1) and the store is ENC2 (bit 1), so
+    // -DFP16 and -DFP16 -DBF16 compile to byte-identical SPIR-V for that entry
+    // (the #ifdef BF16 blocks are the tile macros and epi_bias_at, which SPIR-V
+    // DCE drops from this module). There is therefore no _bf16 key to resolve:
+    // the shipped buffer_matmul_w8_wide_fp16 serves a bf16 activation as is.
+    // Without these two rows a bf16-activation nf4/uint4/int8 node fell to the
+    // 4-column GEMV (kKsplit) while its fp16 twin got the 8-/16-column form.
+    case MatmulRoute::kKsplitW4Wide:
+    case MatmulRoute::kKsplitW4Wide512:
+    case MatmulRoute::kKsplitW8Wide:
+    case MatmulRoute::kKsplitW8Wide512:
     case MatmulRoute::kFusedFp16:
     // The tile route covers the Apple coop8 GEMM (scaled bf16 staging), the
     // 128x128 tile and the 64x64 tile; all three decode bf16 in the _bf16

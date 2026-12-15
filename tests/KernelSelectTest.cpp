@@ -1381,18 +1381,27 @@ void test_bf16_act_routes() {
                                      f, fp16_only());
         CHECK(p.tiled);
     }
+    // The WIDE GEMV family is format-agnostic at COMPILE time: its A decode is
+    // unpackA2 and its store is ENC2, both driven by uPC.bf16 bits, and the
+    // -DW8_WIDE entry reaches none of the #ifdef BF16 blocks (those are the
+    // tile macros and epi_bias_at, which DCE drops from this module). So
+    // -DFP16 and -DFP16 -DBF16 produce byte-identical SPIR-V for it and the
+    // shipped _fp16 key serves a bf16 activation directly -- which is why these
+    // routes are admitted here while the tile family needs its own _bf16 keys.
     for (MatmulRoute r :
          {MatmulRoute::kKsplit, MatmulRoute::kKsplitWide, MatmulRoute::kFusedFp16,
           MatmulRoute::kTiled, MatmulRoute::kTiledKs, MatmulRoute::kKsplit512,
-          MatmulRoute::kKsplitWide512, MatmulRoute::kReducePack,
+          MatmulRoute::kKsplitWide512, MatmulRoute::kKsplitW4Wide,
+          MatmulRoute::kKsplitW4Wide512, MatmulRoute::kKsplitW8Wide,
+          MatmulRoute::kKsplitW8Wide512, MatmulRoute::kReducePack,
           MatmulRoute::kAttnSoftmax}) {
         CHECK(matmul_route_takes_bf16_act(r));
     }
     for (MatmulRoute r : {MatmulRoute::kCoopmat, MatmulRoute::kCoopmatSplitK,
                           MatmulRoute::kCoopmatInwg, MatmulRoute::kCoopmatSkLast,
                           MatmulRoute::kCoopmatI8, MatmulRoute::kDownActFold,
-                          MatmulRoute::kKsplitW8Wide, MatmulRoute::kKsplitW4Wide,
-                          MatmulRoute::kQuad4}) {
+                          MatmulRoute::kQuad4, MatmulRoute::kKsplitW8A8Dp4a,
+                          MatmulRoute::kTiledW8A8Dp4a}) {
         CHECK(!matmul_route_takes_bf16_act(r));
     }
     std::printf("bf16 activation routes: %d same as fp16, %d diverted from "
