@@ -4,6 +4,7 @@
 // This is the concrete case the NVX path cannot do: a deeper pipeline.
 #include <cuda.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

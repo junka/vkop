@@ -1028,7 +1028,8 @@ aarch64-linux-gnu-g++ -O2 -std=c++17 -I$SDK/targets/x86_64-linux/include \
   -L$SDK/thor/targets/aarch64-linux/lib/stubs -lcublas -lcublasLt \
   -L$SDK/targets/aarch64-linux/lib -lcudart -L$SDK/targets/aarch64-linux/lib/stubs -lcuda
 # tcgen05 path probe (NVX): needs libvulkan for aarch64, from the PDK
-aarch64-linux-gnu-g++ -O2 -std=c++17 -o tc_nvx_probe tc_nvx_probe.cpp \
+$THOR_SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 -arch=sm_101a \
+  -o tc_nvx_probe tc_nvx_probe.cu \
   -L/opt/gwm/nv_sdk/thoru/thoru-aarch64/drive-linux/lib-target -lvulkan
 ```
 
@@ -1092,9 +1093,11 @@ the gap to cuBLAS's 130 TF/s.**)
 
 Path 1 of the "can tcgen05 reach cuBLAS" question: correct tcgen05 fp16 GEMMs,
 compiled to a cubin offline and loaded through libcuda (bypassing the JIT wall
-above), timed interleaved with cuBLAS in one process. `kernels/gemm_tcgen05.cu`
-(single-stage) and `kernels/gemm_tcgen05_pipe.cu` (two-stage double buffer), plus
-`kernels/microbench.cu` (the attributing probes). 128×128 CTA tile, BK=64.
+above), timed interleaved with cuBLAS in one process. The two kernels this step
+used (`kernels/gemm_tcgen05.cu` single-stage, `kernels/gemm_tcgen05_pipe.cu`
+two-stage double buffer) were removed in the 2026-12-15 cleanup along with the
+rest of the v1-v24 iterations; the surviving attributing probe is `microbench.cu`
+(host and device in one TU). 128×128 CTA tile, BK=64.
 
 **First, the two ceilings, measured in isolation (microbench.cu):**
 
@@ -1160,7 +1163,7 @@ Two further measurements, both clean negatives/positives:
   which is precisely where a deeper prefetch ring should help.
 
 **What the cluster path needs, probed before committing to it** (`cluster_probe.cu`,
-`dsmem_probe.cu`): Thor *does* launch `cta_group::2` clusters — `cuLaunchKernelEx`
+`dsmem_probe.cu` — the first of which is now a self-contained binary): Thor *does* launch `cta_group::2` clusters — `cuLaunchKernelEx`
 with `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` works, `%cluster_ctarank` pairs
 correctly, and CTA0 can signal an mbarrier in CTA1's shared memory through
 `mapa.shared::cluster` (the exact mechanism 2-SM UMMA relies on, verified with a
@@ -1299,7 +1302,7 @@ GPU).
 #### Step 6: the 2-CTA cluster protocol is PROVEN on Thor — bit-exact (2026-12-14)
 
 The higher-value target from step 5 is now validated end to end.
-`kernels/umma2sm_probe.cu` + `umma2sm_probe.cpp` launch **one** 2-CTA cluster
+`umma2sm_probe.cu` (host and device in one TU) launches **one** 2-CTA cluster
 (`grid=(2,1,1)`, `cluster=(2,1,1)`) computing a single 256×256×64 fp16 GEMM with
 `SM100_MMA_F16BF16_2x1SM_SS` (`cta_group::2`), and check it against a CPU
 reference. Result on a fresh boot (`nv118`):
@@ -2315,7 +2318,26 @@ matter the pipeline depth. Closing it needs fewer live operands (a smaller
 accumulator tile or a register-budgeted epilogue), i.e. the cuBLAS structure,
 not more stages.
 
-## Build & run (b3)
+## Build & run
+
+Everything in this directory is now reachable from one script:
+
+```bash
+./build.sh                     # native: the host-only + cp.async set (11 targets)
+./build.sh --thor              # cross-compile the aarch64 set for the board
+./build.sh --thor --with-cutlass <unpack>/cutlass_library/source
+                               # + umma2sm_probe, microbench, cutlass_sm100_*
+```
+
+`--out <dir>` changes the output directory (default `./build`), and each
+target's compile log lands in that directory if it fails. The two CuTe-based
+probes are opt-in because they need CUTLASS headers; the tcgen05 probes are
+skipped automatically when the local nvcc has no `sm_101a`.
+
+The historical recipes below still work and are kept because they name the exact
+toolchains the recorded numbers came from.
+
+### On b3 (RTX 4000 Ada)
 
 ```bash
 INC=""; for d in /data2/wjjdata/cuda132/*/targets/x86_64-linux/include; do INC="$INC -I$d"; done
@@ -2371,7 +2393,7 @@ cannot travel there (the JIT returns `INVALID_PTX` and NVX dies with
 `DEVICE_LOST` on a tcgen05 cubin — Steps "cuBLAS level"), so this is the only
 part of the arc that can.
 
-`kernels/gemm_f16_ws.cu` is that port: the shipped geometry (128x128x32,
+That port was `kernels/gemm_f16_ws.cu` — the shipped geometry (128x128x32,
 per-warp 64x64, XOR swizzle, the same `store_epi`) with the roles split. Warp
 `NWC` waits `empty[s]`, issues the stage's `cp.async` burst with 32 lanes and
 arms `full[s]` via `cp.async.mbarrier.arrive`; warps `0..NWC-1` wait `full[s]`
@@ -2381,8 +2403,13 @@ Nothing in it needs sm_90+ except `mbarrier.try_wait`, which is spelled
 `test_wait` on sm_89 (both are plain PTX; that is the whole point).
 
 All numbers below are one binary, one clock window, interleaved, `bad=0` on the
-whole-row ramp probe, on b3 (RTX 4000 Ada, 48 SM, 40 MiB L2). `ws_bench` /
-`ws_s1_bench` / the combined `ab2` harness drive them.
+whole-row ramp probe, on b3 (RTX 4000 Ada, 48 SM, 40 MiB L2).
+
+**The source is gone; the numbers are kept because they are the reason not to
+retry this.** `kernels/gemm_f16_ws.cu`, `ws_bench.cu` and `ws_s1_bench.cu` were
+removed in the 2026-12-15 probe cleanup: the conclusion is a negative one and the
+table below is all a reader needs. Recover the code from git history
+(`496f066^`…`b5ee617`) if it ever has to be re-run.
 
 **Two occupancy regimes, and the answer flips between them.**
 

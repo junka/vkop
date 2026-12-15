@@ -1,6 +1,45 @@
 // Does tcgen05 work through the Vulkan NVX path vkop launches kernels with?
-// Minimal: load a cubin/PTX, launch vkop_tc_alloc(int*) on one grid, read marks.
+// Minimal: load a PTX/cubin, launch vkop_tc_alloc(int*) on one grid, read marks.
 // The marks tell us the exact stage: 10 reached, 20 alloc survived, 30 dealloc.
+//
+// HOST AND DEVICE IN ONE TRANSLATION UNIT. The carrier used to be
+// kernels/tc_alloc_probe.cu compiled separately; folding it in means the PTX this
+// driver loads is built from the file it lives in:
+//   nvcc -ptx -arch=sm_101a -o tc_alloc_probe.ptx tc_nvx_probe.cu
+// (PTX, not a cubin: vkCreateCuModuleNVX on b3 takes PTX. The tcgen05 ops then
+// fail the driver's PTX JIT, which is the point of the probe.)
+#include <cstdint>
+#include <cstdio>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ unsigned sm_u(const void*p){return(unsigned)__cvta_generic_to_shared(p);}
+// tcgen05.alloc is warp-wide (.sync.aligned): exactly one full warp must run it.
+extern "C" __global__ void __launch_bounds__(128)
+vkop_tc_alloc(int* out) {
+    __shared__ __align__(8) unsigned tmem[1];
+    int tid=threadIdx.x;
+    if(tid==0) out[0]=10;
+    __syncthreads();
+    if(tid<32){ // warp 0, all lanes
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;\n"::"r"(sm_u(tmem)),"r"(32));
+    }
+    __syncthreads();
+    if(tid==0) out[1]=20;
+    unsigned taddr=tmem[0];
+    if(tid==0) out[2]=(int)taddr;
+    __syncthreads();
+    if(tid<32){
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n"::"r"(taddr),"r"(32));
+    }
+    if(tid==0) out[3]=30;
+}
+#else
+extern "C" __global__ void vkop_tc_alloc(int* out){ out[0]=-1; }
+#endif
+
+// ======================= host driver =======================
+// The kernel above is compiled to the .ptx this driver loads with
+// `nvcc -ptx tc_nvx_probe.cpp`; building through the NVX path needs PTX, not a
+// cubin, because that is what vkCreateCuModuleNVX accepts on b3.
 #include <vulkan/vulkan.h>
 #include <cstdio>
 #include <cstring>

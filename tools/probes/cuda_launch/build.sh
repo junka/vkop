@@ -1,0 +1,238 @@
+#!/bin/bash
+# Build every probe in tools/probes/cuda_launch.
+#
+# This directory had no build system at all until now: each probe carried its
+# build line in its header comment, and the kernel-side probes were "compile the
+# .cu to a .cubin, then run the .cpp driver by hand". That is how five targets
+# ended up broken -- a kernel source was deleted while its driver still pointed at
+# the cubin. Everything here is reachable from this one script.
+#
+# USAGE
+#   ./build.sh                 # native (x86 host): everything that builds locally
+#   ./build.sh --thor          # cross-compile the aarch64 set for the Thor board
+#   ./build.sh --b3            # native, the subset that runs on the b3 Ada box
+#   ./build.sh --with-cutlass <dir>   # opt in to the two CuTe probes
+#   ./build.sh --out <dir>     # output directory (default: ./build)
+#
+# WHAT NEEDS WHAT
+#   host-only (g++ + libvulkan)   byte/dtype/nib/nvfp4/gemm_bridge/cuda_launch
+#                                 probes, cm2/cm2-family probes
+#   nvcc, any sm_80+              the cp.async/mma.sync kernels (JIT-able PTX)
+#   nvcc, sm_101a                 tcgen05 kernels: SASS only, the PTX JIT refuses
+#                                 tcgen05 -- these must ship as cubins
+#   nvcc + CUTLASS headers        umma2sm_probe, microbench (their CuTe A/B tiles)
+#
+# The TCGEN05_PROBES default to sm_101a and are skipped without --thor when the
+# local nvcc has no sm_101a (system CUDA 12.0 does not; the Thor SDK 12.8 does).
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+MODE=native
+OUT=$HERE/build
+CUTLASS=
+THOR_SDK=${THOR_SDK:-/opt/gwm/nv_sdk/thoru/thoru-x86_64/cuda/usr/local/cuda-12.8}
+A64_VULKAN=${A64_VULKAN:-/opt/gwm/nv_sdk/thoru/thoru-aarch64/drive-linux/lib-target}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --thor) MODE=thor ;;
+        --b3) MODE=b3 ;;
+        --with-cutlass) CUTLASS=$2; shift ;;
+        --out) OUT=$2; shift ;;
+        -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+mkdir -p "$OUT"
+
+FAILED=
+n_ok=0
+run() {   # run <what> <command...>
+    local what=$1; shift
+    if "$@" >"$OUT/$what.log" 2>&1; then
+        printf '  ok    %s\n' "$what"
+        n_ok=$((n_ok + 1))
+    else
+        printf '  FAIL  %s   (see %s/%s.log)\n' "$what" "$OUT" "$what"
+        FAILED="$FAILED $what"
+    fi
+}
+skip() { printf '  skip  %s   (%s)\n' "$1" "$2"; }
+
+# ---------------------------------------------------------------- host-only --
+# These link libvulkan only and never contain device code, so any g++ builds
+# them. They run anywhere the Vulkan loader does.
+echo "host-only probes (g++ + libvulkan):"
+CXX_EXTRA=
+VK_LIBS="-lvulkan"
+if [ "$MODE" = thor ]; then
+    CXX_EXTRA="-march=armv8.2-a+fp16"
+    # The board has no Vulkan loader library on the host, only the PDK's.
+    VK_LIBS="-L$A64_VULKAN -lvulkan -Xlinker -rpath-link=$A64_VULKAN"
+fi
+CC_BIN=g++
+if [ "$MODE" = thor ]; then CC_BIN=aarch64-linux-gnu-g++; fi
+for p in byte_probe dtype_probe nib_probe nvfp4_probe gemm_bridge_probe cuda_launch_probe; do
+    run "$p" $CC_BIN -O1 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS $CXX_EXTRA \
+        -I"$HERE" "$HERE/$p.cpp" $VK_LIBS -o "$OUT/$p"
+done
+
+# cm2 and decode_vec own their VkDevice (different feature chains) and live in
+# tools/probes, not here.
+PROBES_DIR=$(cd "$HERE/.." && pwd)
+for p in cm2_probe decode_vec_probe; do
+    run "$p" $CC_BIN -O1 -std=c++17 $CXX_EXTRA "$PROBES_DIR/$p.cpp" \
+        $VK_LIBS -o "$OUT/$p"
+done
+
+# ------------------------------------------------- cp.async / mma.sync PTX --
+# JIT-able: the driver compiles these for whatever card it is on, so one PTX
+# serves Ada and Thor. sm_89 is what the probes were validated on.
+echo "cp.async / mma.sync PTX kernels (nvcc, sm_89):"
+NVCC=nvcc
+if [ "$MODE" = thor ]; then NVCC="$THOR_SDK/bin/nvcc"; fi
+for p in gemm_cpasync_kernel gemm_f16_swz; do
+    src=$HERE/kernels/$p.cu
+    [ -f "$src" ] || src=$HERE/$p.cu
+    run "$p.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 -I"$HERE" \
+        -o "$OUT/$p.ptx" "$src"
+done
+
+# ------------------------------------------------ self-contained binaries --
+# The loaders that used to need a prebuilt cubin/PTX now compile their device
+# half from the same source file: no second build step, no way to desync.
+echo "self-contained probes (device code in the same TU):"
+if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
+    # sm_90, not sm_89: cluster identity + barrier.cluster need sm_90, and a
+    # sm_90 cubin still runs on Ada (it is forward-compatible within a major).
+    run "cluster_probe" nvcc -O2 -std=c++17 -arch=sm_90 "$HERE/cluster_probe.cu" \
+        -o "$OUT/cluster_probe"
+    # The pre-tcgen05 GEMM/probe kernels: plain CUDA C, nvcc + cudart, runnable
+    # on any sm_80+ card. gemm_f16_swz.cu is the SHIPPED kernel, so these are the
+    # arms that test the thing that actually ships.
+    echo "  (native kernel probes)"
+    for p in gemm_cp_native gemm_cpasync_tuned gemm_decomp gemm_swz_probe \
+             gemm_swz_splitk gemm_rbstream mma_peak bw_probe bw_read_probe \
+             s8x8_probe s8x8_bench m_tail_probe bf16_act_probe combined_bench; do
+        [ -f "$HERE/$p.cu" ] || continue
+        run "$p" nvcc -O2 -std=c++17 -arch=sm_89 -I"$HERE" "$HERE/$p.cu" \
+            -o "$OUT/$p"
+    done
+    # Host-only libcuda loaders that take a .cubin/.ptx and a device call.
+    for p in launch_cubin libcuda_gemm_runner pipeline_sim; do
+        [ -f "$HERE/$p.cpp" ] || continue
+        run "$p" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/$p.cpp" \
+            -lcuda -lcudart -o "$OUT/$p"
+    done
+    # cublas_baseline is cuBLAS's own ceiling on the same shape.
+    run "cublas_baseline" nvcc -O2 -std=c++17 -arch=sm_89 \
+        "$HERE/cublas_baseline.cu" -lcublas -lcudart -o "$OUT/cublas_baseline"
+    # Vulkan<->CUDA interop: needs both loaders.
+    for p in cuda_export_vk_import dmabuf_interop vk_export_cuda_vmm_import; do
+        [ -f "$HERE/$p.cpp" ] || continue
+        run "$p" g++ -O2 -std=c++17 "$HERE/$p.cpp" -lvulkan -lcuda -ldl \
+            -o "$OUT/$p"
+    done
+    # fallback_e2e uses cudaEvent_* alongside the driver API, so it needs nvcc.
+    run "fallback_e2e" nvcc -O2 -std=c++17 -arch=sm_89 \
+        "$HERE/fallback_e2e.cpp" -lcuda -lcudart -lvulkan -o "$OUT/fallback_e2e"
+else
+    run "cluster_probe" $NVCC -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 \
+        -arch=sm_101a -o "$OUT/cluster_probe" "$HERE/cluster_probe.cu" \
+        -L/tmp/a64libs -Xlinker --allow-shlib-undefined -Xlinker -l:libcuda.so.1
+fi
+# tc_nvx_probe: PTX for the NVX loader (vkCreateCuModuleNVX takes PTX on b3).
+# Needs sm_101a; the local toolchain may not have one, so it is part of the
+# tcgen05 group below rather than the self-contained group.
+
+# ------------------------------------------- tcgen05: SASS only (sm_101a) --
+# These emit tcgen05, which the driver's PTX JIT rejects (INVALID_PTX), so each
+# must be compiled to a cubin. That needs an nvcc that knows sm_101a.
+#
+# The bench drivers include <cublasLt.h> for their interleaved cuBLAS A/B. The
+# Thor SDK ships no cuBLAS HEADERS (only the stubs), so the x86 system's 12.0
+# headers get picked up -- and cublas_api.h then pulls /usr/include's 12.0
+# driver_types.h, which collides with the SDK's 12.8 cuda_runtime_api.h
+# (cudaAsyncCallback not declared, cudaGraphEdgeData undeclared). Copy the three
+# cublas headers into the build dir with the quoted include made angle-bracketed,
+# so driver_types.h resolves to the SDK's own copy.
+CUBLAS_INC=
+if [ ! -f "$THOR_SDK/targets/aarch64-linux/include/cublasLt.h" ] && \
+   [ -f /usr/include/cublasLt.h ]; then
+    CUBLAS_INC=$OUT/cublas_headers
+    mkdir -p "$CUBLAS_INC"
+    for h in cublasLt.h cublas_api.h cublas_v2.h cublasLt.h; do
+        [ -f "/usr/include/$h" ] && cp "/usr/include/$h" "$CUBLAS_INC/$h"
+    done
+    sed -i 's|#include "driver_types.h"|#include <driver_types.h>|' "$CUBLAS_INC/cublas_api.h"
+fi
+NEED_THOR_ARGS="-ccbin aarch64-linux-gnu-g++ -arch=sm_101a -L/tmp/a64libs -Xlinker --allow-shlib-undefined -Xlinker -l:libcuda.so.1"
+CUBLAS_ARGS="-L$THOR_SDK/thor/targets/aarch64-linux/lib/stubs -lcublas -lcublasLt"
+if [ -n "$CUBLAS_INC" ]; then
+    NEED_THOR_ARGS="$NEED_THOR_ARGS -I$CUBLAS_INC"
+fi
+if $NVCC -arch=sm_101a -cubin -x cu /dev/null -o /dev/null >/dev/null 2>&1; then
+    echo "tcgen05 probes (nvcc, sm_101a):"
+    # tma_store_bw_probe uses the runtime API and is fully self-contained.
+    run "tma_store_bw_probe" $NVCC $NEED_THOR_ARGS -std=c++17 \
+        "$HERE/tma_store_bw_probe.cu" -o "$OUT/tma_store_bw_probe"
+    # tc_nvx_probe emits the tcgen05.alloc probe kernel; NVX loads it as PTX.
+    run "tc_alloc_probe.ptx" $NVCC -ptx -std=c++17 -arch=sm_101a -I"$HERE" \
+        -o "$OUT/tc_alloc_probe.ptx" "$HERE/tc_nvx_probe.cu"
+    run "tc_nvx_probe" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" \
+        "$HERE/tc_nvx_probe.cu" -o "$OUT/tc_nvx_probe" \
+        -L$A64_VULKAN -lvulkan -Xlinker -rpath-link=$A64_VULKAN
+    for p in gemm_tcgen05_2sm_tma_bench gemm_tcgen05_2sm_bench tcgen05_gemm_bench; do
+        [ -f "$HERE/$p.cpp" ] || continue
+        run "$p" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" "$HERE/$p.cpp" \
+            $CUBLAS_ARGS -o "$OUT/$p"
+    done
+    # tcgen05_route_probe drives the PRODUCTION route through libvkop, so it needs
+    # an aarch64 build of the library and the engine's headers. Point
+    # VKOP_A64_LIB at that `libvkop.a` (see the README's cross-build recipe).
+    if [ -n "${VKOP_A64_LIB:-}" ] && [ -f "$VKOP_A64_LIB" ]; then
+        ROOT=$(cd "$HERE/../../.." && pwd)
+        run "tcgen05_route_probe" $NVCC $NEED_THOR_ARGS -std=c++17 \
+            -I"$ROOT" -I"$HERE" "$HERE/tcgen05_route_probe.cpp" \
+            "$VKOP_A64_LIB" -L$A64_VULKAN -lvulkan \
+            -Xlinker -rpath-link=$A64_VULKAN -o "$OUT/tcgen05_route_probe"
+    else
+        skip "tcgen05_route_probe" \
+             "needs an aarch64 libvkop.a: set VKOP_A64_LIB=/path/to/libvkop.a"
+    fi
+else
+    skip "tcgen05 probes" "this nvcc has no sm_101a; use --thor with the Thor SDK"
+fi
+
+# ------------------------------------------------------- CuTe-dependent ----
+if [ -n "$CUTLASS" ]; then
+    echo "CuTe probes (nvcc + CUTLASS at $CUTLASS):"
+    CL=$CUTLASS/include
+    UTIL=$CUTLASS/tools/util/include
+    CUTE_ARGS="-I$CL -I$UTIL -I$THOR_SDK/targets/aarch64-linux/include --expt-relaxed-constexpr"
+    # umma2sm_probe needs both a cubin (libcuda loads SASS) and the driver; both
+    # come from the one source file.
+    run "umma2sm_probe.cubin" $NVCC -ccbin aarch64-linux-gnu-g++ -arch=sm_101a \
+        -std=c++17 $CUTE_ARGS -cubin -o "$OUT/umma2sm_probe.cubin" \
+        "$HERE/umma2sm_probe.cu"
+    run "umma2sm_probe" $NVCC $NEED_THOR_ARGS -std=c++17 $CUTE_ARGS \
+        "$HERE/umma2sm_probe.cu" -o "$OUT/umma2sm_probe"
+    run "microbench" $NVCC $NEED_THOR_ARGS -std=c++17 $CUTE_ARGS \
+        "$HERE/microbench.cu" -o "$OUT/microbench"
+    # CUTLASS's own reference GEMM, against the SM100 kernel builder.
+    if [ -f "$HERE/build_cutlass_sm100.sh" ]; then
+        run "cutlass_sm100_bench" "$HERE/build_cutlass_sm100.sh" "$CUTLASS" \
+            "$OUT/cutlass_sm100_bench"
+    fi
+else
+    skip "umma2sm_probe, microbench, cutlass_sm100_*" \
+         "needs CUTLASS: --with-cutlass <unpack>/cutlass_library/source"
+fi
+
+echo
+echo "$n_ok built into $OUT"
+if [ -n "$FAILED" ]; then
+    echo "FAILED:$FAILED"
+    exit 1
+fi
