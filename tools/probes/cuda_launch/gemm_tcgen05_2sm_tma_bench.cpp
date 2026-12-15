@@ -27,7 +27,20 @@ int main(int argc, char **argv) {
     int l2swiz = argc > 6 ? atoi(argv[6]) : 0;
     const char *entry = argc > 7 ? argv[7] : "vkop_tcgen05_gemm_f16_2sm_v5";
     const int kM = 256, kN = 256, kBK = 64, kMhalf = 128, kNhalf = 128;
-    const int smem = argc > 8 ? atoi(argv[8]) : (3 * 32768 + 1024);
+    const bool isV25 = strstr(entry, "v25") != nullptr;
+    // Default dynamic smem: old kernels (v5..) want a 3-stage ring + slack; v25
+    // needs ring + a 64 KiB epilogue buffer. The v25 cubin is built with
+    // NSTAGES=4 by default, i.e. 4*32768 + 65536 + 2048 = 198656 B. Under-sizing
+    // this is an OUT-OF-BOUNDS smem write inside the epilogue (a wedged board),
+    // so the default must match the cubin's kStages exactly -- pass S=5's
+    // 231424 explicitly when running the 5-stage build.
+    const int smem = argc > 8 ? atoi(argv[8]) : (isV25 ? (4 * 32768 + 65536 + 2048)
+                                                       : (3 * 32768 + 1024));
+    // The persistent kernels (v10/v24/v25) require gridDim.x = 2*nclusters; the
+    // non-persistent grid layout gives them nclusters=0 -> not just wrong, it
+    // hangs. Default nclusters to "one cluster per SM pair" (14 SMs -> 7) for
+    // them. Must be resolved before smem/grid below.
+    int nclusters = argc > 9 ? atoi(argv[9]) : (isV25 ? 7 : 0);
     if (M % kM || N % kN) { printf("M%%%d and N%%%d required\n", kM, kN); return 1; }
 
     DRV(cuInit(0));
@@ -80,10 +93,10 @@ int main(int argc, char **argv) {
     DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
 
     // v23+ kernels take an extra `td` C tensor map (TMA epilogue store): a box
-    // {fast=N:256, slow=M:128}, SWIZZLE_NONE linear map -- the kernel's smem tile
-    // is row-major stride kN, so elt offset == box offset and one TMA store moves
-    // each CTA's 128-row half. Non-v23 entries keep the 7-param signature.
-    const bool useTd = strstr(entry, "v23") != nullptr;
+    // {fast=N:64, slow=M:128}, SWIZZLE_NONE linear map -- the kernel's epilogue
+    // chunk is a contiguous row-major 128x64 block, so elt offset == box offset.
+    // Non-v23 entries keep the 7-param signature.
+    const bool useTd = strstr(entry, "v23") != nullptr || strstr(entry, "v25") != nullptr;
     CUtensorMap td;
     if (useTd) {
         cuuint64_t gd[2] = {(cuuint64_t)N, (cuuint64_t)M};
@@ -96,20 +109,27 @@ int main(int argc, char **argv) {
     }
 
     int aM = M, aN2 = N, aK = K;
+    // v25 additionally self-checks its dynamic smem (kSmemFor) and exits cleanly
+    // instead of overflowing the epilogue buffer -- pass the size in.
+    int aSmem = smem;
     void *params7[] = {&ta, &tb, &dC, &aM, &aN2, &aK, &l2swiz};
     void *params8[] = {&ta, &tb, &td, &dC, &aM, &aN2, &aK, &l2swiz};
-    void **params = useTd ? params8 : params7;
+    void *params9[] = {&ta, &tb, &td, &dC, &aM, &aN2, &aK, &l2swiz, &aSmem};
+    void **params = isV25 ? params9 : (useTd ? params8 : params7);
 
     CUlaunchAttribute attr[1];
     attr[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
     attr[0].value.clusterDim.x = 2; attr[0].value.clusterDim.y = 1; attr[0].value.clusterDim.z = 1;
     CUlaunchConfig cfg;
-    // Persistent kernels (v10) read gridDim.x/2 as the cluster count and stride
-    // over tiles in x only -> launch gridDim.x = 2*nclusters, y=z=1. The
+    // Persistent kernels (v10/v24/v25) read gridDim.x/2 as the cluster count and
+    // stride over tiles in x only -> launch gridDim.x = 2*nclusters, y=z=1. The
     // non-persistent kernels (v5/v8) index tiles by blockIdx.y/z -> grid over
-    // (2, N/kN, M/kM). Argv 9 selects nclusters (0 => non-persistent layout).
-    int nclusters = argc > 9 ? atoi(argv[9]) : 0;
-    int nthreads = argc > 10 ? atoi(argv[10]) : 128;
+    // (2, N/kN, M/kM). Argv 9 selects nclusters (0 => non-persistent layout);
+    // v25's default is set up top (7) since it must be persistent.
+    // v25 is the warp-specialized kernel: it REQUIRES 8 warps (producer=1,
+    // MMA=0, epilogue warps 4-7 -> 128-thread TMEM warpgroup).
+    int nthreads = argc > 10 ? atoi(argv[10]) : (isV25 ? 256 : 128);
+    if (isV25) nthreads = 256;           // hard requirement, not a suggestion
     // Guards against a launch that would deadlock the board (a missing warp
     // fails a bounded wait that is 2.2 h long -> D-state -> machine restart):
     // the producer is warp 1 and the epilogue warp uses warp 0/page, so fewer

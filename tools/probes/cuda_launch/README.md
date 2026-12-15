@@ -1895,6 +1895,116 @@ pipeline) — which is precisely v22's *idea*; v22 failed on *structure* (4 idle
 epilogue warps polling), not concept. Recovering the last 9 % therefore requires a
 correct persistent overlap, not a better store instruction.
 
+**v24 (persistent overlap) — DEADLOCKED, do not run.** Built exactly that: v23
+made persistent (128 threads, same warp split, single accumulator, only the TMA
+store deferred across tiles) so tile t's write drains under tile t+1's mainloop.
+Single-tile behavior is byte-identical to v23, but the **second tile in a cluster
+deadlocks** and wedges the board (needs `smtool machinerestart`) — reproduced 4
+ways, all deadlocking:
+
+| v24 variant | outcome |
+|---|---|
+| continuous global chunk index (`gc`), phase toggles carried across tiles | deadlock |
+| per-tile barrier re-init + `cluster_sync` in the loop | deadlock |
+| divergence-free `fail_flag` (no mid-block break) | deadlock |
+| per-tile phase-array reset (valid since `nchunks % kStages == 0`) | deadlock |
+
+The failure is specifically in **re-running the 2SM warp-specialized mainloop for
+a second tile within one cluster launch** — not the store overlap, not phases per
+se (the single-tile path proves the per-tile code). Root cause not yet isolated.
+Note the bounded-wait safety net (`wait_bar` ~0.2 s) does **not** save it: the
+deadlock is in a hardware barrier / cluster handshake, not a `mbarrier.try_wait`,
+so the kernel spins in D-state regardless. That is why every attempt cost a
+machine restart. **Status: parked.** v20 (76 %) + v23 (TMA store) stand; the last
+9 % needs a from-scratch accumulator-pipeline like CUTLASS's `AccumulatorPipeline`
+with its own dedicated warp roles, which is a bigger redesign than warranted here
+— and not safely iteratable on the shared board at ~4 min/restart.
+
+#### Step 17: Dedicated warp roles + `AccumulatorPipeline` (v25) — the 9 % is recovered (2026-12-15)
+
+Step 16's verdict was "the last 9 % needs a from-scratch accumulator pipeline with
+dedicated warp roles". `kernels/gemm_tcgen05_2sm_v25_warpspec.cu` is that, and it
+works. **4096³ 114-117 TF/s (87-92 % of cuBLAS), 2048³ 118 (94 %), 1024³ 67-70
+(110-115 %), 8192³ 84 (84 %) — all `bad=0`.** vs v20's 100/85/—/79 that is
+**+16 % at 4096³ and +38 % at 2048³**.
+
+**Why v24 wedged (root cause, finally).** Not mysterious: v24 kept the 128-thread
+v23 body and wrapped it in a per-tile loop, but its epilogue passes
+`__syncthreads()` **once per N-chunk (4×/tile)** while the producer/MMA warps pass
+it **once per tile**. Same physical barrier 0, expected count 128, different
+per-tile pass counts → generations desynchronize after the first chunk and the
+block hangs. No phase bookkeeping or barrier re-init fixes a mismatched-pass-count
+barrier. v24 was architecturally unfixable, not subtly buggy.
+
+**The architecture (mirrors `sm100_gemm_tma_warpspecialized.hpp`).** 256 threads:
+warp 0 (leader CTA) = MMA issuer, warp 1 (both CTAs) = TMA producer, warps 2-3
+parked, warps 4-7 (both CTAs) = 128-thread epilogue warpgroup (the TMEM
+subpartition mapping). **No `__syncthreads` and no `bar.sync` in the steady state**
+— each group synchronizes only on barriers it owns, so no group can be held
+hostage by another's pass count.
+
+`AccumulatorPipeline` = a ring of **TMEM accumulator stages** with full/empty
+barriers (`PipelineUmmaAsync`). MMA warp: wait `acc_empty[s]` → K-loop → commit
+`acc_full[s]` (tcgen05.commit multicast 0x3). Epilogue warpgroup: wait
+`acc_full[s]` → read TMEM → arrive `acc_empty[s]` → *then* convert/stage/store.
+The MMA warp therefore runs **up to 2 tiles ahead** of the epilogue.
+
+**Correcting an earlier claim in this repo:** the stage count is **2**, not 1.
+`sm100_umma_builder.inl:259` is `TotalTmem / (CtaTileM * CtaTileN)` and
+`CtaTileShape = TileShape / AtomThrShapeMNK` = **128×256 per CTA** (not the
+256×256 cluster tile), so `(128·512)/(128·256) = 2`, capped at 4. Two stages ×
+256 columns = 512 = all of TMEM. So CUTLASS *does* double-buffer accumulators at
+our exact shape.
+
+**Release-before-store is the whole trick**
+(`sm100_epilogue_tma_warpspecialized.hpp:886`): the accumulator stage is released
+right after the **last TMEM load**, before the R→S copy and before the TMA store.
+MMA(t+1) starts while the epilogue is still converting and DMA-storing tile t.
+That is exactly the HBM-write exposure (`-DSKIPSTORE`: 109 vs 111 TF/s ceiling) that
+v23 could not hide because it had nothing to hide it under.
+
+**Phases are pure functions of the loop index** — never incremental, never relying
+on "the ring returns to parity at tile boundaries" (one of v24's fragilities):
+`full_bar/mma_bar` at global chunk `gg` → `(gg/kStages)&1`; `acc_full` at tile `t`
+→ `(t/kAccStages)&1`; `acc_empty` → `1 ^ ((t/kAccStages)&1)` (it starts empty, so
+the first two acquires pass).
+
+**Per-shape swizzle matters more than before** (persistent, so each cluster owns a
+whole strip): 8192³ is **84 % at G=2** but 67 % at G=4 — with K=8192 a row panel is
+4 MiB and 7 live clusters × 2 panels > the 16 MiB L2, so only an aggressive tight
+swizzle keeps the shared K-slice resident. 4096³ G=4 (87 %), 2048³/1024³ G=0.
+
+**Harness traps paid for in board restarts (three of them):**
+- The bench's legacy default smem (99 KiB) and default `nclusters=0` are wrong for
+  a persistent kernel needing `ring + 64 KiB epi`: the epilogue writes **past the
+  end of dynamic smem**, which is not a clean fault — it wedges the GPU in
+  D-state. `isV25` now defaults smem to the cubin's `4·32768+65536+2048 = 198656`
+  and nclusters to 7, and forces `nthreads=256`.
+- The kernel now **self-checks** `kSmemFor > smem_size` (new 9th arg) and returns
+  before touching any barrier; verified: prints `v25 ERROR: needs 198656 B` and
+  exits with no D-state process. Never rely on a host-side constant matching the
+  cubin — pass the real size in.
+- DAG stop (`sudo systemctl stop gwm-em-daemon`, password `nvidia`) is needed
+  before experiments, but the recovery tool `smtool` needs **that same daemon's
+  StateManager socket**: `smtool machinerestart` fails with
+  `Connect to StateManager failed` until you `systemctl start gwm-em-daemon`
+  again. Binary is `/gwm/adcos/tools/smtool`, not `/gwm/adcos/bin/`.
+
+Build (cubin must be aarch64 SASS; the driver PTX JIT rejects tcgen05):
+```
+SDK=/opt/gwm/nv_sdk/thoru/thoru-x86_64/cuda/usr/local/cuda-12.8
+CL=/tmp/cutlass_pkg/unpack/cutlass_library/source/include
+UTIL=/tmp/cutlass_pkg/unpack/cutlass_library/source/tools/util/include
+$SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -arch=sm_101a -std=c++17 \
+  --expt-relaxed-constexpr --expt-extended-lambda -cubin -DNSTAGES=5 \
+  -o v25s5.cubin kernels/gemm_tcgen05_2sm_v25_warpspec.cu \
+  -I$CL -I$UTIL -I$SDK/targets/aarch64-linux/include
+# run on the board:
+./bench v25s5.cubin 4096 4096 4096 10 4 vkop_tcgen05_gemm_f16_2sm_v25 231424 7
+```
+(`NSTAGES=4` → 198656 B is the default cubin; `NSTAGES=5` → 231424 B is the max
+the 227 KiB opt-in allows, and is what the numbers above use.)
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
