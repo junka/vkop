@@ -551,14 +551,30 @@ int main(int argc, char **argv) {
             for (int j = 0; j < s.N; ++j) {
                 uint16_t v = O->data()[static_cast<size_t>(i) * s.N + j];
                 float f = out_f(v);
-                float want =
-                    w4_mode
-                        ? core::ITensor::fp16_to_fp32(core::ITensor::fp32_to_fp16(
-                              static_cast<float>(s.K) *
-                              w4dec(w4_fmt, w4code(j))))
-                        : static_cast<float>(s.K) * static_cast<float>(wpat(j));
-                if (act_bf16) {
-                    want = core::bf16_to_float(core::float_to_bf16(want));
+                // The kernels accumulate in fp32 and narrow ONCE, to the
+                // output's own width -- fp16 by default, bf16 under
+                // BENCH_ACT_BF16. Rounding the 4-bit reference through fp16
+                // and then to bf16 double-rounds and lands on the wrong
+                // neighbour: K=5120 x nf4 code 5 is -946.04, whose fp16
+                // neighbour -946.0 rounds to bf16 -944 while the direct bf16
+                // round is -948 (measured as "MISMATCH at row 0 col 5: got
+                // -948, want -944"). It also kept a K*code past fp16's 65504
+                // saturating to inf in the reference, where inf-vs-inf made
+                // the tolerance check pass vacuously (uint4 K=5120 col 15 is
+                // 76800).
+                float want;
+                if (w4_mode) {
+                    const float prod =
+                        static_cast<float>(s.K) * w4dec(w4_fmt, w4code(j));
+                    want = act_bf16
+                               ? core::bf16_to_float(core::float_to_bf16(prod))
+                               : core::ITensor::fp16_to_fp32(
+                                     core::ITensor::fp32_to_fp16(prod));
+                } else {
+                    want = static_cast<float>(s.K) * static_cast<float>(wpat(j));
+                    if (act_bf16) {
+                        want = core::bf16_to_float(core::float_to_bf16(want));
+                    }
                 }
                 if (w4_mode
                         ? std::fabs(f - want) > 2e-3f * std::fabs(want) + 1e-2f
