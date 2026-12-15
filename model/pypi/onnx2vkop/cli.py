@@ -17,21 +17,23 @@ if _osp.isdir(_TOOLS) and _TOOLS not in sys.path:
     sys.path.append(_TOOLS)
 
 try:
-    from .converter import (
-        ModelConverter, resolve_precision, parse_quant_scheme,
-        quant_scheme_names, scheme_name_for_flags,
+    # The command-line resolution layer is its own module: importing it must
+    # not cost a full converter import (which pulls in the pass pipeline).
+    from .quant_scheme import (
+        parse_quant_scheme, quant_scheme_names, resolve_precision,
+        scheme_name_for_flags,
     )
+    from . import quant_format
     from . import shader_map
     from . import weight_stream
-    from . import quant_format
 except ImportError:
-    from converter import (
-        ModelConverter, resolve_precision, parse_quant_scheme,
-        quant_scheme_names, scheme_name_for_flags,
+    from quant_scheme import (
+        parse_quant_scheme, quant_scheme_names, resolve_precision,
+        scheme_name_for_flags,
     )
+    import quant_format
     import shader_map
     import weight_stream
-    import quant_format
 
 # filter_shaders may or may not be on sys.path yet (the block above appends
 # tools/ when it exists); import lazily so a conversion still works, with a
@@ -883,6 +885,14 @@ def main():
 
     print(f"Converting model: {input_path}")
     print(f"Output will be saved to: {output_path}")
+
+    # Imported here rather than at module scope: everything above this point
+    # (argument parsing, the precision resolution, `--quant-scheme help`) works
+    # without the pass pipeline, and only an actual conversion needs it.
+    try:
+        from .converter import ModelConverter
+    except ImportError:  # flat-module layout
+        from converter import ModelConverter
 
     try:
         # Create converter and run conversion

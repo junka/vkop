@@ -2,8 +2,8 @@
 
 --half-precision used to pick the activation width while -q fp32 also meant
 "keep the export's activations", so one axis lived in two flags. --act is now
-the single activation knob (converter.resolve_precision); --half-precision is
-a deprecated alias, and -q fp32 still implies --act fp32.
+the single activation knob (quant_scheme.resolve_precision); --half-precision
+is a deprecated alias, and -q fp32 still implies --act fp32.
 """
 import subprocess
 import sys
@@ -14,7 +14,10 @@ from test_default_backend_domain import PYPI, dtypes_of, tiny_fp32_model
 
 sys.path.insert(0, PYPI)
 from onnx2vkop import quant_format  # noqa: E402
-from onnx2vkop.converter import (  # noqa: E402
+# The resolution layer, imported from its own module: this file exercises the
+# command-line meaning, not the pass pipeline. `converter` re-exports the same
+# objects (pinned by test_converter_reexports_the_scheme_layer).
+from onnx2vkop.quant_scheme import (  # noqa: E402
     QuantScheme,
     activation_dtype,
     check_prequantized_agreement,
@@ -71,7 +74,7 @@ def test_every_q_value_has_a_replacement_scheme():
     """`--quant-scheme` is meant to REPLACE -q, so the table has to be a strict
     superset of what -q accepts: every -q value (and every --awq-format) must
     map to a scheme name, or a caller could not migrate."""
-    from onnx2vkop.converter import scheme_name_for_flags
+    from onnx2vkop.quant_scheme import scheme_name_for_flags
     covered = {parse_quant_scheme(n).weight for n in quant_scheme_names()}
     assert {"fp32", "fp16", "bf16", "int8", "fp8e4m3", "fp8e5m2", "int4",
             "nf4", "nvfp4", "kq2", "kq3", "kq4", "awq"} <= covered
@@ -84,7 +87,7 @@ def test_every_q_value_has_a_replacement_scheme():
 
 
 def test_scheme_replacement_names_resolve_back_to_the_same_weight():
-    from onnx2vkop.converter import scheme_name_for_flags
+    from onnx2vkop.quant_scheme import scheme_name_for_flags
     for quant in ("int8", "fp8e4m3", "fp8e5m2", "int4", "nf4", "nvfp4",
                   "kq2", "kq3", "kq4"):
         name = scheme_name_for_flags(quant)
@@ -124,6 +127,19 @@ def test_every_scheme_weight_is_a_known_q_choice():
         w = parse_quant_scheme(name).weight
         assert w in recorded["quant"], (
             f"--quant-scheme {name} names weight {w!r}, which -q does not take")
+
+
+def test_converter_reexports_the_scheme_layer():
+    """`quant_scheme` is where the resolution lives; `converter` re-exports it
+    so the long-standing import spelling keeps working. Pin that: a shim that
+    silently stopped tracking the module would make two paths disagree."""
+    from onnx2vkop import converter, quant_scheme
+
+    for name in ("QuantScheme", "parse_quant_scheme", "quant_scheme_names",
+                 "scheme_from_flags", "scheme_name_for_flags",
+                 "resolve_precision", "activation_dtype",
+                 "check_prequantized_agreement", "ACTIVATION_DTYPES"):
+        assert getattr(converter, name) is getattr(quant_scheme, name), name
 
 
 def test_scheme_table_agrees_with_the_format_facts():
