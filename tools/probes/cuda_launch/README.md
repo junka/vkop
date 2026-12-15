@@ -2005,7 +2005,42 @@ $SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -arch=sm_101a -std=c++17 \
 (`NSTAGES=4` → 198656 B is the default cubin; `NSTAGES=5` → 231424 B is the max
 the 227 KiB opt-in allows, and is what the numbers above use.)
 
-**Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
+**Where the remaining 11 % actually is** (isolation builds, same boot, 4096³ G=4):
+
+| build | TF/s | what it means |
+|---|---|---|
+| `-DNOEPI` (wait acc, release, no TMEM read / convert / store) | **124.3** | mainloop + accumulator-pipeline ceiling = 95.6 % of cuBLAS |
+| `-DSKIPSTORE` (full epilogue, no gmem write) | **123.9** | the fill (TMEM→reg→smem) is essentially free |
+| full | 115.8–116.9 | 89 % of cuBLAS |
+
+So **the mainloop has no gap left** — its 124.3 matches CUTLASS's own 125.7 at this
+shape. The whole residual is the output write: `SKIPSTORE` at 123.9 vs full at
+116 means ~94 % of the 6.2 % exposure is the TMA store draining. Note the average
+write rate over the run is only 28 GB/s (32 MiB / 1.18 ms), so this is **not**
+bandwidth-bound — the stores are simply **bunched at the tile boundary**. If the
+0.080 ms exposed window had to absorb them it would need 419 GB/s.
+
+Two things tried and **rejected, with measurements**:
+- **Hoisting the `fence.proxy.async` out of the chunk loop** (one per tile instead
+  of four): **WRONG** — `bad=15/256`. The fence only orders smem writes that have
+  already executed, so chunks 1..3 were still unwritten when their stores were
+  issued. CUTLASS fences per subtile for exactly this reason. Throughput was
+  unchanged anyway (116.9 vs 116.2, noise), so the fence is not the bottleneck.
+  The per-chunk fence is restored and commented in the kernel.
+- **Trading ring depth for a double-buffered epilogue buffer** (`S=3` + 2×64 KiB
+  = the same 231424 B): `S=3` mainloop ceiling is only **119.2** vs `S=4`'s
+  **124.0** and `S=5`'s **124.3**, so the lost stage costs more than a second
+  epi buffer can win. Ring depth dominates: S=3 106.2, S=4 113.0, S=5 115.8 full.
+
+**Ring depth must match the cubin.** Launching the S=5 cubin with a smaller smem
+makes the kernel's `kSmemFor` self-check return immediately (by design), and the
+bench then reports a nonsense 2421 TF/s because nothing ran. Build a matching
+cubin per `NSTAGES` — the smem arg is not a tuning knob, it is a contract.
+
+**8192³ is a different story** and not an epilogue problem: `-DNOEPI` there is
+**94.4 at G=2 vs 72.8 at G=4**, i.e. the *mainloop itself* is L2-bound at K=8192,
+and the full build's extra 64 MiB of output traffic squeezes L2 further (82-84).
+cuBLAS is also only 100 at this shape.**Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
 returned value — exactly the semaphore handoff a libcuda stream needs. The

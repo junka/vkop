@@ -397,6 +397,16 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
             //     tile tl into TMEM stage s.
             if (!wait_bar(sm_u(&acc_full[s]), fph)) { ok = false; break; }
 
+#ifdef NOEPI
+            // CEILING BUILD (-DNOEPI): the epilogue waits its accumulator and
+            // releases it immediately, then does no TMEM read, no convert, no
+            // store. This measures the pure mainloop + accumulator-pipeline
+            // ceiling -- the throughput the rest of the kernel could reach if
+            // the epilogue were free. Compare against the full build to split
+            // "epilogue still exposed" from "mainloop limit".
+            mb_arrive_sm0(sm_u(&acc_empty[s]));
+            continue;   // NOEPI: nothing else to do for this tile
+#endif // NOEPI
             // (2) The previous tile's TMA stores must be done before we overwrite
             //     epi_smem. They have been draining under the mainloop of THIS
             //     tile, so in steady state this costs ~nothing.
@@ -416,6 +426,13 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
             //     BEFORE the stores are issued, exactly as cutlass does
             //     (sm100_epilogue_tma_warpspecialized.hpp:886) so MMA(tl+1) can
             //     start while our stores are still in flight.
+            //
+            //     The proxy fence is PER CHUNK, before that chunk's store. It is
+            //     NOT cumulative over future writes: it orders only smem writes
+            //     that have already executed. Hoisting it above the loop was tried
+            //     and is WRONG (bad=15/256 at 4096^3) -- chunks 1..3 had not been
+            //     written yet, so their stores could read stale smem. CUTLASS
+            //     fences per subtile for the same reason.
             for (int ci = 0; ci < kEpiNChunk; ++ci) {
                 const int c0 = ci * kEpiCols;
                 Elm *chunk = epi_smem + ci * kEpiChunkEls;
