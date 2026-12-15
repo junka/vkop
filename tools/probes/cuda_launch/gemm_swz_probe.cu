@@ -1,6 +1,6 @@
 // Probe 2: cp.async GEMM with an XOR 128-byte shared-memory swizzle and a
 // small warp-tile (the cuBLAS recipe), contrasting with the big-tile +
-// padded-stride approach of gemm_decomp.cu / gemm_cpasync_tuned.cu.
+// padded-stride approach of gemm_cpasync_probe.cu at its default config.
 //
 // Why: on Ada the tuned big-tile kernel (128x256x32 wt64x64) needs 211
 // registers -> exactly 1 CTA/SM (16.7% occupancy) and its mma-only ceiling is

@@ -203,17 +203,20 @@ if $NVCC -arch=sm_101a -cubin -x cu /dev/null -o /dev/null >/dev/null 2>&1; then
     run "tc_nvx_probe" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" \
         "$HERE/tc_nvx_probe.cu" -o "$OUT/tc_nvx_probe" \
         -L$A64_VULKAN -lvulkan -Xlinker -rpath-link=$A64_VULKAN
-    for p in gemm_tcgen05_2sm_tma_bench gemm_tcgen05_2sm_bench tcgen05_gemm_bench; do
-        [ -f "$HERE/$p.cpp" ] || continue
-        run "$p" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" "$HERE/$p.cpp" \
-            $CUBLAS_ARGS -o "$OUT/$p"
-    done
-    # The v25 kernel the drivers above load. CUBIN, not PTX: the driver's PTX
+    # gemm_tcgen05_2sm_tma_bench is the one tcgen05 driver that survived the
+    # kernel prune: it dispatches on the entry name and defaults to v25. The
+    # older single-shape drivers targeted kernels that are no longer in the tree
+    # (their code is in git history; the README keeps their numbers).
+    run "gemm_tcgen05_2sm_tma_bench" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" \
+        "$HERE/gemm_tcgen05_2sm_tma_bench.cpp" $CUBLAS_ARGS \
+        -o "$OUT/gemm_tcgen05_2sm_tma_bench"
+    # The v25 kernel the driver above loads. CUBIN, not PTX: the driver's PTX
     # JIT rejects tcgen05. NSTAGES=5 is the depth the 227 KiB smem opt-in allows
-    # (the shipped shape). The drivers default to the OLD entry names (_2sm,
-    # _2sm_v5) whose sources are gone, so pass the argv that names this one:
+    # (the shipped shape). The driver's entry default is v25, but its SMEM
+    # default is the NSTAGES=4 size (198656 B) -- run the S=5 cubin with the
+    # matching smem, or the epilogue writes past the buffer and wedges the board:
     #   ./gemm_tcgen05_2sm_tma_bench v25s5.cubin 4096 4096 4096 10 4 \
-    #       vkop_tcgen05_gemm_f16_2sm_v25 231424 7
+    #       vkop_tcgen05_gemm_f16_2sm_v25 231424
     run "v25s5.cubin" $NVCC -ccbin aarch64-linux-gnu-g++ -arch=sm_101a \
         -std=c++17 -cubin -DNSTAGES=5 -I"$HERE" \
         -o "$OUT/v25s5.cubin" "$HERE/kernels/gemm_tcgen05_2sm_v25_nocute.cu"

@@ -1373,8 +1373,9 @@ Use `smtool machinerestart`, launched detached —
 
 Building on the probe, `kernels/gemm_tcgen05_2sm.cu` (256×256 cluster tile) and
 `kernels/gemm_tcgen05_2sm_512.cu` (256×512, each CTA's full 512-col TMEM, two
-256-N atoms at accumulator offset `+ni*256`), driven by
-`gemm_tcgen05_2sm_bench.cpp` (grid `(2, N/tile, M/256)`, cluster `(2,1,1)`).
+256-N atoms at accumulator offset `+ni*256`), driven by a per-shape bench
+(grid `(2, N/tile, M/256)`, cluster `(2,1,1)`) that was retired with those
+kernels — `gemm_tcgen05_2sm_tma_bench` is the one that survived, and it runs v25.
 Both are **bit-exact** (bad=0, maxerr=0) at 1024³ and 4096³. Speed at 4096³:
 
 | kernel | cluster tile | intensity FLOP/B | TF/s | % HBM |

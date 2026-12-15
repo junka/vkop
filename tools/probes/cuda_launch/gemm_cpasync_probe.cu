@@ -254,7 +254,8 @@ gemm_cp(const __half *__restrict__ A, const __half *__restrict__ B,
         // top barrier to guarantee every warp has finished reading the buffer
         // this overwrites: issue(kt) targets (kt+STAGES-1)%STAGES == (kt-1)%S,
         // which compute(kt-1) read, and that completed before barrier(kt).
-        // One barrier per K step instead of two (the gemm_pipe.cu recipe).
+        // One barrier per K step instead of two (the recipe gemm_rbstream.cu
+        // also uses).
         int nxt = kt + STAGES - 1;
         if (nxt < KT) issue(nxt, nxt % STAGES);
         // Commit unconditionally: wait_group counts committed groups, so

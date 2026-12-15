@@ -1,8 +1,12 @@
-// Host driver for the TMA + tcgen05 2SM cluster kernel (kernels/
-// gemm_tcgen05_2sm_v5_tma.cu). Builds the two SWIZZLE_NONE tensor maps
-// (matching the kernel's INTER smem atoms), launches through libcuda with the
-// CUtensorMaps as __grid_constant__ params, checks against a CPU fp32
-// reference, then times interleaved with cuBLAS.
+// Host driver for a TMA + tcgen05 2SM cluster kernel. Builds the tensor maps
+// (A, B, and for the newer kernels a TMA-store descriptor td), launches through
+// libcuda with the CUtensorMaps as __grid_constant__ params, checks against a
+// CPU fp32 reference, then times interleaved with cuBLAS.
+//
+// It dispatches on the ENTRY NAME (argv[7]): v25 (the shipped kernel,
+// kernels/gemm_tcgen05_2sm_v25_nocute.cu) gets 256 threads, the persistent grid
+// and a 9-parameter list; the older v5/v8 shapes get 7 or 8 params. The defaults
+// point at v25, the only kernel still in the tree.
 //
 //   gemm_tcgen05_2sm_tma_bench <cubin> <M> <N> <K> [reps] [l2swiz] [entry] [smem]
 #include <cuda.h>
@@ -19,13 +23,13 @@
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const char *cub = argc > 1 ? argv[1] : "gemm_tcgen05_2sm_v5.cubin";
+    const char *cub = argc > 1 ? argv[1] : "v25s5.cubin";
     int M = argc > 2 ? atoi(argv[2]) : 4096;
     int N = argc > 3 ? atoi(argv[3]) : 4096;
     int K = argc > 4 ? atoi(argv[4]) : 4096;
     int reps = argc > 5 ? atoi(argv[5]) : 20;
     int l2swiz = argc > 6 ? atoi(argv[6]) : 0;
-    const char *entry = argc > 7 ? argv[7] : "vkop_tcgen05_gemm_f16_2sm_v5";
+    const char *entry = argc > 7 ? argv[7] : "vkop_tcgen05_gemm_f16_2sm_v25";
     const int kM = 256, kN = 256, kBK = 64, kMhalf = 128, kNhalf = 128;
     const bool isV25 = strstr(entry, "v25") != nullptr;
     // Default dynamic smem: old kernels (v5..) want a 3-stage ring + slack; v25
@@ -63,7 +67,7 @@ int main(int argc, char **argv) {
     DRV(cuMemcpyHtoD(dB, hBNK.data(), bN * 2));
     DRV(cuMemsetD8(dC, 0, cN * 2));
 
-    // ---- tensor maps (must match kernels/gemm_tcgen05_2sm_v5_tma.cu SW128 atoms) ----
+    // ---- tensor maps (must match the kernel's SW128 smem atoms) ----
     // A [M][K] K-fast, SWIZZLE_128B, box {fast=K:64, slow=M:128}.
     // B [K][N] N-fast viewed as (N,K) stride (1,N), SWIZZLE_128B, box {fast=N:128, slow=K:64}.
     // SWIZZLE_128B == CU_TENSOR_MAP_SWIZZLE_128B (3). L2 promote 128B (2). OOB 0.

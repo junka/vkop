@@ -1,5 +1,5 @@
 // Host driver for the CUTLASS SM100 (TMA + tcgen05, 2-SM) fp16 GEMM reference.
-// Instantiates the SAME kernel type as cutlass_sm100_gemm.cu, then drives the
+// Instantiates a CUTLASS device-API kernel type, then drives the
 // standard device adapter: build Arguments, can_implement, initialize (host-side
 // TMA descriptor creation), run (cluster launch), and time it interleaved with
 // cuBLAS. The adapter owns the TMA descriptors and the cluster launch, so no
