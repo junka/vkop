@@ -215,6 +215,37 @@ TEST(Bf16ActivationTest, AllowListIsTheVerifiedKernels) {
     EXPECT_FALSE(vkop::core::is_float_elem(ElemKind::kBFloat16));
 }
 
+// Every 4-bit weight format shares one operand contract with int8 -- [A, W,
+// scale fp32] -- so the gate's quantized-weight slot admits all of them beside
+// a bf16 activation. The payload kind only picks the decode, and both the
+// native module (w4_at / w4_lut) and the CUDA arms (GemmDType::kUint4/kNf4)
+// already carry it. The value of this check is the seam: without it the op
+// throws "mixes bfloat16 activations with a nf4 input 1" before any dispatch,
+// which is exactly how uint4/nf4 used to be unreachable.
+TEST(Bf16ActivationTest, QuantizedWeightSlotsAcceptedBesideBf16) {
+    auto a = std::make_shared<Tensor<uint16_t>>(std::vector<int>{4, 64});
+    a->set_elem_kind(ElemKind::kBFloat16);
+    auto y = std::make_shared<Tensor<uint16_t>>(std::vector<int>{4, 8});
+    y->set_elem_kind(ElemKind::kBFloat16);
+    for (ElemKind k : {ElemKind::kInt8, ElemKind::kInt4, ElemKind::kUint4,
+                       ElemKind::kNF4}) {
+        auto w = std::make_shared<Tensor<int8_t>>(std::vector<int>{64, 8});
+        w->set_elem_kind(k);
+        auto s = std::make_shared<Tensor<float>>(std::vector<int>{8});
+        EXPECT_TRUE(vkop::core::check_bf16_activation(
+            OpType::MATMUL, "MatMul", "mm", {a, w, s}, {y}, true))
+            << vkop::core::elem_name(k);
+        // ...but a 16-bit scale beside it is still a mix (the _bf16 module
+        // would read the fp16 scale as bf16).
+        auto hs = std::make_shared<Tensor<uint16_t>>(std::vector<int>{8});
+        hs->set_elem_kind(ElemKind::kFloat16);
+        EXPECT_THROW(vkop::core::check_bf16_activation(
+                         OpType::MATMUL, "MatMul", "mm", {a, w, hs}, {y}, true),
+                     std::runtime_error)
+            << vkop::core::elem_name(k);
+    }
+}
+
 // ------------------------------------------------------ single-op refusals
 
 TEST(Bf16ActivationTest, GatedOpRefusesBf16) {
@@ -836,10 +867,116 @@ TEST(Bf16ActivationTest, MatMulInt4WeightMatchesFp32) {
     }
 }
 
-// The SwiGLU fold on an int4 [K, 2*N_up] weight (group scale) beside a bf16
+// uint4 and nf4 weight-only MatMul under a bf16 activation, same contract as
+// the int4 test above: [A bf16, W [K, N] (two nibbles per byte, low first),
+// s fp32 [K/group, N]]. Only the decode differs -- uint4 reads the nibble as
+// an unsigned [0, 15] value, nf4 as an index into the 16-value codebook -- and
+// matmul.comp tags the format itself (w4_at / w4_lut / W4_WIDE_GROUPS) while
+// the CUDA arms pick GemmDType::kUint4 / kNf4, so the gate's allow-list is the
+// only thing that decides whether they run at all.
+static const float kNf4Codebook[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+    0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f,
+    0.33791524171829224f, 0.44070982933044434f, 0.5626170039176941f,
+    0.7229568362236023f, 1.0f};
+
+void run_bf16_w4_nibble(ElemKind kind, const char *name) {
+    Env e;
+    const bool ctl = std::getenv("VKOP_TEST_INT8_FP16") != nullptr;
+    struct Case {
+        int m, k, n, group;
+        bool outliers;
+        const char *why;
+    };
+    const std::vector<Case> cases = {
+        {1, 512, 256, 128, false, "decode GEMV"},
+        {1, 1024, 4096, 128, true, "decode WIDE GEMV"},
+        {3, 256, 64, 64, false, "few rows"},
+        {9, 64, 40, 64, true, "ragged row and column"},
+        {33, 192, 72, 64, true, "multiple groups and tiles"},
+        {32, 512, 256, 128, true, "text rows"},
+        {130, 256, 192, 128, true, "M > 128"},
+        {512, 512, 1024, 128, true, "GEMM, outliers"},
+        {256, 1024, 512, 64, true, "GEMM, group 64"},
+    };
+    for (const Case &c : cases) {
+        auto av = bf16_values(static_cast<size_t>(c.m) * c.k, 91 + c.m);
+        if (c.outliers && !ctl) {
+            for (int r : {0, 3, 70, 129, 300, 511}) {
+                if (r >= c.m) continue;
+                av[static_cast<size_t>(r) * c.k + (r * 37 + 5) % c.k] =
+                    bf16_to_float(float_to_bf16((r & 1 ? -1.0F : 1.0F) * 9.0e4F));
+            }
+        }
+        const int ng = c.k / c.group;
+        // Codes in code space; both formats use all 16 levels (uint4 as a
+        // value in [0, 15], nf4 as a codebook index).
+        std::vector<int> code(static_cast<size_t>(c.k) * c.n);
+        uint32_t st = 1234u + static_cast<uint32_t>(c.n);
+        for (auto &v : code) {
+            st = st * 1664525u + 1013904223u;
+            v = static_cast<int>(st >> 24) % 16;
+        }
+        std::vector<float> sc(static_cast<size_t>(ng) * c.n);
+        for (size_t i = 0; i < sc.size(); ++i)
+            sc[i] = 1e-3F * std::pow(10.0F, float(i % 13) / 12.0F);
+        auto dequant = [&](int q) {
+            return kind == ElemKind::kNF4 ? kNf4Codebook[q] : float(q);
+        };
+        std::vector<float> bv(code.size());
+        for (int kk = 0; kk < c.k; ++kk)
+            for (int j = 0; j < c.n; ++j) {
+                const size_t i = static_cast<size_t>(kk) * c.n + j;
+                bv[i] = dequant(code[i]) * sc[static_cast<size_t>(kk / c.group) * c.n + j];
+            }
+        std::vector<int8_t> bytes(code.size() / 2);
+        for (size_t i = 0; i < code.size(); i += 2)
+            bytes[i / 2] = static_cast<int8_t>((code[i] & 0xF) | ((code[i + 1] & 0xF) << 4));
+
+        auto a = half_in(e, !ctl, {c.m, c.k}, av);
+        auto w = std::make_shared<Tensor<int8_t>>(std::vector<int>{c.k, c.n});
+        w->set_elem_kind(kind);
+        w->set_payload_bytes(static_cast<int>(bytes.size()));
+        w->fillToCPU(bytes);
+        w->as_storage_buffer(e.dev);
+        w->copyToGPU(e.cmdpool);
+        auto s = std::make_shared<Tensor<float>>(std::vector<int>{ng * c.n});
+        s->fillToCPU(sc);
+        s->as_storage_buffer(e.dev);
+        s->copyToGPU(e.cmdpool);
+        auto y = out<uint16_t>(e, {c.m, c.n},
+                               ctl ? ElemKind::kFloat16 : ElemKind::kBFloat16);
+        auto op = make_op(e, OpType::MATMUL, ctl ? 1 : 2, {{"transB", "0"}});
+        op->onExecute({a, w, s}, {y}, 0);
+        submit(e, op.get());
+        const auto got = read_half(e, !ctl, y);
+        std::vector<double> ref, mag;
+        mm_ref(1, 1, c.m, c.k, c.n, false, av, bv, &ref, &mag);
+        double worst = 0;
+        const int bad = count_bad_mm(got, ref, mag, 8e-3, 0.03, 2e-3, &worst);
+        EXPECT_EQ(bad, 0) << c.why << " (route " << op->route_tag() << ") m="
+                          << c.m << " k=" << c.k << " n=" << c.n
+                          << " worst/tol " << worst;
+        LOG_INFO("bf16 x %s MatMul %s: route %s, worst err/tol %g", name, c.why,
+                 op->route_tag().c_str(), worst);
+    }
+}
+
+TEST(Bf16ActivationTest, MatMulNf4WeightMatchesFp32) {
+    run_bf16_w4_nibble(ElemKind::kNF4, "nf4");
+}
+
+TEST(Bf16ActivationTest, MatMulUint4WeightMatchesFp32) {
+    run_bf16_w4_nibble(ElemKind::kUint4, "uint4");
+}
+
+// The SwiGLU fold on a 4-bit [K, 2*N_up] weight (group scale) beside a bf16
 // activation: the MiniMax-H3 fc1 form (its weight rows pre-interleaved by the
-// exporter). coop8's int4 B stage feeds the same epilogue as a float B.
-TEST(Bf16ActivationTest, MatMulInt4SwigluMatchesFp32) {
+// exporter). The B stage is the same format-aware decode as the plain product,
+// so all three nibble formats ride it; only int4 has a coop8 arm (coop8_eligible
+// excludes nf4/uint4), the others take the SIMT tile.
+void run_bf16_w4_swiglu(ElemKind kind, const char *name) {
     Env e;
     struct Case {
         int m, k, nup;
@@ -855,23 +992,30 @@ TEST(Bf16ActivationTest, MatMulInt4SwigluMatchesFp32) {
         uint32_t st = 4321u + static_cast<uint32_t>(n);
         for (auto &v : code) {
             st = st * 1664525u + 1013904223u;
-            v = static_cast<int>(st >> 24) % 15 - 7;
+            v = static_cast<int>(st >> 24) % 16;
         }
         std::vector<float> sc(static_cast<size_t>(ng) * n);
         for (size_t i = 0; i < sc.size(); ++i)
             sc[i] = 2e-3F * std::pow(10.0F, float(i % 11) / 10.0F);
+        auto dequant = [&](int q) {
+            // int4's nibble is a two's-complement value; uint4 reads it as an
+            // unsigned [0, 15] level; nf4 as a codebook index.
+            if (kind == ElemKind::kNF4) return kNf4Codebook[q];
+            if (kind == ElemKind::kInt4) return float(q >= 8 ? q - 16 : q);
+            return float(q);
+        };
         std::vector<float> bv(code.size());
         for (int kk = 0; kk < c.k; ++kk)
-            for (int j = 0; j < n; ++j)
-                bv[static_cast<size_t>(kk) * n + j] =
-                    float(code[static_cast<size_t>(kk) * n + j]) *
-                    sc[static_cast<size_t>(kk / group) * n + j];
+            for (int j = 0; j < n; ++j) {
+                const size_t i = static_cast<size_t>(kk) * n + j;
+                bv[i] = dequant(code[i]) * sc[static_cast<size_t>(kk / group) * n + j];
+            }
         std::vector<int8_t> bytes(code.size() / 2);
         for (size_t i = 0; i < code.size(); i += 2)
             bytes[i / 2] = static_cast<int8_t>((code[i] & 0xF) | ((code[i + 1] & 0xF) << 4));
         auto a = half_in(e, true, {c.m, c.k}, av);
         auto w = std::make_shared<Tensor<int8_t>>(std::vector<int>{c.k, n});
-        w->set_elem_kind(ElemKind::kInt4);
+        w->set_elem_kind(kind);
         w->set_payload_bytes(static_cast<int>(bytes.size()));
         w->fillToCPU(bytes);
         w->as_storage_buffer(e.dev);
@@ -898,9 +1042,21 @@ TEST(Bf16ActivationTest, MatMulInt4SwigluMatchesFp32) {
         double worst = 0;
         EXPECT_EQ(count_bad(got, h, 2.5e-2, 0.05, &worst), 0)
             << c.why << " (route " << op->route_tag() << ") worst " << worst;
-        LOG_INFO("bf16 x int4 SwiGLU %s: route %s, worst %g", c.why,
+        LOG_INFO("bf16 x %s SwiGLU %s: route %s, worst %g", name, c.why,
                  op->route_tag().c_str(), worst);
     }
+}
+
+TEST(Bf16ActivationTest, MatMulInt4SwigluMatchesFp32) {
+    run_bf16_w4_swiglu(ElemKind::kInt4, "int4");
+}
+
+TEST(Bf16ActivationTest, MatMulNf4SwigluMatchesFp32) {
+    run_bf16_w4_swiglu(ElemKind::kNF4, "nf4");
+}
+
+TEST(Bf16ActivationTest, MatMulUint4SwigluMatchesFp32) {
+    run_bf16_w4_swiglu(ElemKind::kUint4, "uint4");
 }
 
 // MatMul(x [rows, 256], H) with hadamard=256 (the converter's tag for a B

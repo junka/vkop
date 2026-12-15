@@ -145,7 +145,7 @@ bool bf16_neighbour_ok(ElemKind kind) {
            kind == ElemKind::kInt64;
 }
 
-// An int8 or int4 weight-only MatMul, [A, W, scale_fp32]. matmul.comp's _bf16
+// A quantized weight-only MatMul, [A, W, scale_fp32]. matmul.comp's _bf16
 // module decodes the byte B to fp32 itself (byte stage / GEMV decode, never
 // through the bf16 unpack), applies the fp32 per-column scale in fp32, and
 // writes the output at A's width; matmul_coop8.comp's _bf16 module stages the
@@ -154,8 +154,12 @@ bool bf16_neighbour_ok(ElemKind kind) {
 bool bf16_int8_weight_slot(ops::OpType type,
                            const std::vector<std::shared_ptr<ITensor>> &inputs,
                            size_t index) {
-    // int4 (signed nibbles, fp32 [K/group, N] scale table) decodes through
-    // the same _bf16 module paths: Bf16ActivationTest.MatMulInt4WeightMatchesFp32.
+    // The 4-bit payloads (int4 signed nibbles, uint4 unsigned [0,15], nf4
+    // codebook indices -- all one fp32 [K/group, N] scale table) decode
+    // format- and bf16-aware in the same module paths (unpack_w4 / w4_lut /
+    // tile_load_b_w4 / W4_WIDE_GROUPS, and the CUDA arms' f2e16<E>):
+    // Bf16ActivationTest.MatMulInt4WeightMatchesFp32,
+    // MatMulNf4WeightMatchesFp32, MatMulUint4WeightMatchesFp32.
     if (type != ops::OpType::MATMUL || inputs.size() < 3 || !inputs[1]) {
         return false;
     }
@@ -183,7 +187,8 @@ bool bf16_int8_weight_slot(ops::OpType type,
         return inputs.size() == 4 && index == 2 && inputs[2] &&
                inputs[2]->elem_kind() == ElemKind::kFloat32;
     }
-    if (w != ElemKind::kInt8 && w != ElemKind::kInt4) {
+    if (w != ElemKind::kInt8 && w != ElemKind::kInt4 &&
+        w != ElemKind::kUint4 && w != ElemKind::kNF4) {
         return false;
     }
     // [A, W, bias fp32, scale fp32]: MatMul col_bias=1 (ops/Matmul.hpp), the
