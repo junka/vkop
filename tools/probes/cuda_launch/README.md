@@ -982,8 +982,8 @@ in one process/clock window: **cuBLAS 134–137 vs mma.sync 43.6 = ~3.1×**.
 > one window. Measured properly (interleaved, same process) the ratio is **3.1×**,
 > and it is stable across runs (43.6 TF/s every time on this boot). The old
 > `peak_cuda.cubin` source was never committed, which is how the number drifted
-> away from anything reproducible; `combined_bench.cu` now carries the kernel in
-> its own TU. The HMMA absolute peak still swings (22–44) with the SM clock — that
+> away from anything reproducible; `mma_peak.cu`'s `cublas` mode now carries the
+> kernel in its own TU. The HMMA absolute peak still swings (22–44) with the SM clock — that
 > part of the note stands — but only the *ratio* was ever meant to be quoted, and
 > the ratio is 3.1×.
 
@@ -1034,7 +1034,7 @@ the CUDA-12.8 SDK's aarch64 stubs, then scp. `SDK=/opt/gwm/nv_sdk/thoru/thoru-x8
 # cuBLAS + interleaved mma.sync peak (numbers are only comparable in one run).
 # One self-contained .cu: the mma.sync kernel is in the same TU, no cubin.
 $THOR_SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 -arch=sm_101a \
-  -o combined_bench combined_bench.cu \
+  -o mma_peak mma_peak.cu \
   -L$SDK/thor/targets/aarch64-linux/lib/stubs -lcublas -lcublasLt \
   -L$SDK/targets/aarch64-linux/lib -lcudart
 # tcgen05 path probe (NVX): needs libvulkan for aarch64, from the PDK
@@ -1043,9 +1043,10 @@ $THOR_SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 -arch=sm_101a \
   -L/opt/gwm/nv_sdk/thoru/thoru-aarch64/drive-linux/lib-target -lvulkan
 ```
 
-`combined_bench` runs cuBLAS and a plain mma.sync kernel round-robin in one
+`./mma_peak cublas` runs cuBLAS and a plain mma.sync kernel round-robin in one
 process so both see the same SM clock — this part throttles, so absolute TF/s
-swings 22–44 run to run and only the ratio is trustworthy. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
+swings 22–44 run to run and only the ratio is trustworthy. `./mma_peak` alone
+(the default, no argv) reports the absolute HMMA peak. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
 function/submit results above; run it with
 `VK_ICD_FILENAMES=$HOME/vkstdlib14/nvidia.json LD_PRELOAD=$HOME/vkstdlib/libvulkan.so.1`.
 

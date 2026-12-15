@@ -117,18 +117,18 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
     # arms that test the thing that actually ships.
     echo "  (native kernel probes)"
     for p in gemm_cpasync_probe gemm_swz_probe gemm_swz_splitk gemm_rbstream \
-             mma_peak bw_probe s8x8_probe s8x8_bench m_tail_probe \
-             bf16_act_probe; do
+             bw_probe s8x8_probe s8x8_bench m_tail_probe bf16_act_probe; do
         [ -f "$HERE/$p.cu" ] || continue
         run "$p" nvcc -O2 -std=c++17 -arch=sm_89 -I"$HERE" "$HERE/$p.cu" \
             -o "$OUT/$p"
     done
-    # Interleaved cuBLAS vs mma.sync (the ~3.1x ratio in the README). Its kernel
-    # lives in the same TU, so no external cubin; it just needs cuBLAS itself.
-    run "combined_bench" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/combined_bench.cu" \
-        -lcublas -lcudart -o "$OUT/combined_bench"
-    # mma_peak's cubin, so launch_cubin's default entry (_Z10peak_indepPfi) has
-    # something to load. sm_89 SASS runs on Ada and is JIT-forward-compatible.
+    # mma_peak: standalone HMMA ceiling AND `cublas` mode, the interleaved
+    # cuBLAS-vs-mma.sync ratio (~3.1x on Thor) -- one source, one kernel.
+    run "mma_peak" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/mma_peak.cu" \
+        -lcublas -lcudart -o "$OUT/mma_peak"
+    # The cubin of the same kernel, so launch_cubin's default entry
+    # (_Z10peak_indepPfi) has something to load. -cubin emits device code only,
+    # so it does not need cuBLAS headers at all.
     run "mma_peak.cubin" nvcc -cubin -std=c++17 -arch=sm_89 \
         "$HERE/mma_peak.cu" -o "$OUT/mma_peak.cubin"
     # Host-only libcuda loaders that take a .cubin/.ptx and a device call.
