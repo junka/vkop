@@ -79,8 +79,26 @@ int main(int argc, char **argv) {
     CUfunction fn; DRV(cuModuleGetFunction(&fn, mod, entry));
     DRV(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
 
+    // v23+ kernels take an extra `td` C tensor map (TMA epilogue store): a box
+    // {fast=N:256, slow=M:128}, SWIZZLE_NONE linear map -- the kernel's smem tile
+    // is row-major stride kN, so elt offset == box offset and one TMA store moves
+    // each CTA's 128-row half. Non-v23 entries keep the 7-param signature.
+    const bool useTd = strstr(entry, "v23") != nullptr;
+    CUtensorMap td;
+    if (useTd) {
+        cuuint64_t gd[2] = {(cuuint64_t)N, (cuuint64_t)M};
+        cuuint64_t sd[1] = {(cuuint64_t)N * 2};
+        cuuint32_t bd[2] = {(cuuint32_t)64, (cuuint32_t)kMhalf};  // per-chunk box {N:64, M:128}
+        cuuint32_t st[2] = {1, 1};
+        CUresult r = cuTensorMapEncodeTiled(&td, (CUtensorMapDataType)6, 2, (void *)dC, gd, sd, bd, st,
+                                            (CUtensorMapInterleave)0, (CUtensorMapSwizzle)0, (CUtensorMapL2promotion)2, (CUtensorMapFloatOOBfill)0);
+        if (r) { printf("encode D failed %d\n", (int)r); return 3; }
+    }
+
     int aM = M, aN2 = N, aK = K;
-    void *params[] = {&ta, &tb, &dC, &aM, &aN2, &aK, &l2swiz};
+    void *params7[] = {&ta, &tb, &dC, &aM, &aN2, &aK, &l2swiz};
+    void *params8[] = {&ta, &tb, &td, &dC, &aM, &aN2, &aK, &l2swiz};
+    void **params = useTd ? params8 : params7;
 
     CUlaunchAttribute attr[1];
     attr[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
@@ -92,6 +110,14 @@ int main(int argc, char **argv) {
     // (2, N/kN, M/kM). Argv 9 selects nclusters (0 => non-persistent layout).
     int nclusters = argc > 9 ? atoi(argv[9]) : 0;
     int nthreads = argc > 10 ? atoi(argv[10]) : 128;
+    // Guards against a launch that would deadlock the board (a missing warp
+    // fails a bounded wait that is 2.2 h long -> D-state -> machine restart):
+    // the producer is warp 1 and the epilogue warp uses warp 0/page, so fewer
+    // than 2 full warps cannot run the kernel.
+    if (nthreads < 64 || nthreads % 32 != 0) {
+        printf("ERROR: nthreads=%d must be a multiple of 32 and >= 64\n", nthreads);
+        return 1;
+    }
     const bool persistent = nclusters > 0;
     if (persistent) {
         cfg.gridDimX = 2 * nclusters; cfg.gridDimY = 1; cfg.gridDimZ = 1;

@@ -1864,6 +1864,37 @@ true mainloop ceiling 88 %. Epilogue overlap would need the epilogue to *not* co
 an SM's issue bandwidth (e.g. fewer epilogue warps, or draining through the MMA
 warp's idle slots), which is a larger redesign than this probe justifies.
 
+#### Step 16: TMA store for the epilogue (v23) — correct, but the 9 % is HBM-write-bound, not instructions (2026-12-15)
+
+CUTLASS's SM100 epilogue does SMEM→GMEM with `SM90_TMA_STORE` (one thread issues a
+`cp.async.bulk.tensor.2d.global.shared::cta.bulk_group` the DMA engine drains),
+not 128 per-lane vector stores. `v23_tmastore.cu` is v20 with exactly that swap:
+the epilogue's existing smem tile (`epi_smem`, row-major fp16) is published with
+`fence.proxy.async.shared::cta` then moved by one bulk-tensor copy per chunk; the
+host builds a `td` tensor map {N:64, M:128, SWIZZLE_NONE} per N-chunk. Correct,
+`bad=0`, no wedge (74 regs, 0 spill). **But throughput is unchanged from v20:**
+
+| 4096³ G=2 S=6 | TF/s | vs cuBLAS |
+|---|---|---|
+| v20 (SIMT coalesced store) | 100.8 | 76 % |
+| v23 (TMA store, serial: fill-all→1 store) | 101.0 | 76 % |
+| v23b (TMA store, overlapped per-chunk) | 100.4 | 76 % |
+| **v23 `-DSKIPSTORE` (fill only, no gmem write)** | **109.1** | **84 %** |
+| mainloop ceiling (v21 no-epi) | 111.3 | 88 % |
+
+The `-DSKIPSTORE` row is the attribution: the **TMEM→reg→smem fill is nearly free**
+(109 vs the 111 ceiling), and the gmem store costs **109 → 100 = ~9 %**. The
+arithmetic says why: the output is 4096²×2 B = 32 MiB written once; the added
+0.110 ms is 32 MiB / 0.110 ms = **305 GB/s ≈ HBM write bandwidth**. So the epilogue's
+residual cost is the *unavoidable HBM write of the output*, not store instruction
+overhead — TMA store does it with ~4 instructions instead of thousands, but the
+bytes still cross the same bus. In a **non-persistent** kernel that write happens
+*after* the MMA with nothing to hide it under, so it is fully exposed. cuBLAS pays
+the same bytes but hides them under the next tile's MMA (persistent + accumulator
+pipeline) — which is precisely v22's *idea*; v22 failed on *structure* (4 idle
+epilogue warps polling), not concept. Recovering the last 9 % therefore requires a
+correct persistent overlap, not a better store instruction.
+
 **Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
