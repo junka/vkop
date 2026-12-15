@@ -98,6 +98,10 @@ for p in gemm_cpasync_kernel gemm_f16_swz; do
     run "$p.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 -I"$HERE" \
         -o "$OUT/$p.ptx" "$src"
 done
+# scale2 is cuda_launch_probe's DEFAULT kernel (g_kernel="scale2"), so it needs a
+# PTX for the probe's no-argv invocation to work rather than fail to load.
+run "scale2.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 \
+    -o "$OUT/scale2.ptx" "$HERE/scale2.cu"
 
 # ------------------------------------------------ self-contained binaries --
 # The loaders that used to need a prebuilt cubin/PTX now compile their device
@@ -112,13 +116,21 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
     # on any sm_80+ card. gemm_f16_swz.cu is the SHIPPED kernel, so these are the
     # arms that test the thing that actually ships.
     echo "  (native kernel probes)"
-    for p in gemm_cp_native gemm_cpasync_tuned gemm_decomp gemm_swz_probe \
-             gemm_swz_splitk gemm_rbstream mma_peak bw_probe bw_read_probe \
-             s8x8_probe s8x8_bench m_tail_probe bf16_act_probe combined_bench; do
+    for p in gemm_cpasync_probe gemm_swz_probe gemm_swz_splitk gemm_rbstream \
+             mma_peak bw_probe s8x8_probe s8x8_bench m_tail_probe \
+             bf16_act_probe; do
         [ -f "$HERE/$p.cu" ] || continue
         run "$p" nvcc -O2 -std=c++17 -arch=sm_89 -I"$HERE" "$HERE/$p.cu" \
             -o "$OUT/$p"
     done
+    # Interleaved cuBLAS vs mma.sync (the ~3.1x ratio in the README). Its kernel
+    # lives in the same TU, so no external cubin; it just needs cuBLAS itself.
+    run "combined_bench" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/combined_bench.cu" \
+        -lcublas -lcudart -o "$OUT/combined_bench"
+    # mma_peak's cubin, so launch_cubin's default entry (_Z10peak_indepPfi) has
+    # something to load. sm_89 SASS runs on Ada and is JIT-forward-compatible.
+    run "mma_peak.cubin" nvcc -cubin -std=c++17 -arch=sm_89 \
+        "$HERE/mma_peak.cu" -o "$OUT/mma_peak.cubin"
     # Host-only libcuda loaders that take a .cubin/.ptx and a device call.
     for p in launch_cubin libcuda_gemm_runner pipeline_sim; do
         [ -f "$HERE/$p.cpp" ] || continue
@@ -188,6 +200,17 @@ if $NVCC -arch=sm_101a -cubin -x cu /dev/null -o /dev/null >/dev/null 2>&1; then
         run "$p" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" "$HERE/$p.cpp" \
             $CUBLAS_ARGS -o "$OUT/$p"
     done
+    # The v25 kernel the drivers above load. CUBIN, not PTX: the driver's PTX
+    # JIT rejects tcgen05. NSTAGES=5 is the depth the 227 KiB smem opt-in allows
+    # (the shipped shape). The drivers default to the OLD entry names (_2sm,
+    # _2sm_v5) whose sources are gone, so pass the argv that names this one:
+    #   ./gemm_tcgen05_2sm_tma_bench v25s5.cubin 4096 4096 4096 10 4 \
+    #       vkop_tcgen05_gemm_f16_2sm_v25 231424 7
+    run "v25s5.cubin" $NVCC -ccbin aarch64-linux-gnu-g++ -arch=sm_101a \
+        -std=c++17 -cubin -DNSTAGES=5 -I"$HERE" \
+        -o "$OUT/v25s5.cubin" "$HERE/kernels/gemm_tcgen05_2sm_v25_nocute.cu"
+    run "gemm_tma.ptx" $NVCC -ptx -std=c++17 -arch=sm_90 -I"$HERE" \
+        -o "$OUT/gemm_tma.ptx" "$HERE/kernels/gemm_tma.cu"
     # tcgen05_route_probe drives the PRODUCTION route through libvkop, so it needs
     # an aarch64 build of the library and the engine's headers. Point
     # VKOP_A64_LIB at that `libvkop.a` (see the README's cross-build recipe).

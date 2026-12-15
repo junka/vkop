@@ -8,12 +8,28 @@
 //
 // C[M,N] = A[M,K] * B[K,N], all __half in, fp32 accumulate, __half out.
 //
-//   tile 128x128x32, 256 threads (8 warps as 2x4), warp tile 64x32
-//   mma.sync.m16n8k16 + ldmatrix, 3-stage cp.async.cg double(=triple) buffer
+// ONE SOURCE, ALL THE CONFIGS. This file used to be three near-identical copies
+// (`gemm_cp_native.cu`, `gemm_cpasync_tuned.cu`, `gemm_decomp.cu`) whose entire
+// difference was two #defines. Everything worth varying is a compile-time knob
+// here instead:
+//
+//   -DBN=128|-DWTN=32        the 128-wide / 32-wide warp tile (the old
+//                            gemm_cp_native; 45.9 TF/s at 2048^3 on b3 vs 52.2
+//                            for the 256/64 default)
+//   -DSA_PAD/-DSB_PAD=n      shared-tile bank padding (8 = the shipped value)
+//   -DMINBLK=n               __launch_bounds__ min blocks/SM (occupancy probe)
+//   -DNOLOAD                 emit the kernel with the cp.async staging removed
+//   -DNOLDSM                 replace the ldmatrix result with constants
+//   -DSKIPC                 run but do not fail on a wrong answer (timing-only
+//                            arms, where the point is the schedule not the sum)
+//
+// Defaults: tile 128x256x32, 256 threads (8 warps as 2x4), warp tile 64x64,
+// mma.sync.m16n8k16 + ldmatrix, 3-stage cp.async.cg ring.
 //
 // Build (b3):
-//   nvcc -O3 -arch=sm_89 -std=c++17 -o gemm_cp gemm_cp.cu
-// Run: ./gemm_cp [M] [N] [K] [iters]
+//   nvcc -O3 -arch=sm_89 -std=c++17 -o gemm_cpasync_probe gemm_cpasync_probe.cu
+//   nvcc -O3 -arch=sm_89 -DBN=128 -DWTN=32 -o gemm_cp128 gemm_cpasync_probe.cu
+// Run: ./gemm_cpasync_probe [M] [N] [K] [iters]
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -57,8 +73,14 @@
 #define CHUNK_ITERS ((CHUNKS_TOTAL + WARPS * 32 - 1) / (WARPS * 32))
 
 // Row stride (in halves) of each shared tile, padded against bank conflicts.
-#define SA_STRIDE (BK + 8)   // 40
-#define SB_STRIDE (BN + 8)   // 136
+#ifndef SA_PAD
+#define SA_PAD 8
+#endif
+#define SA_STRIDE (BK + SA_PAD)   // 40
+#ifndef SB_PAD
+#define SB_PAD 8
+#endif
+#define SB_STRIDE (BN + SB_PAD)   // 136
 #define SA_STAGE (BM * SA_STRIDE)
 #define SB_STAGE (BK * SB_STRIDE)
 #define SMEM_BYTES ((SA_STAGE + SB_STAGE) * STAGES * 2)
@@ -102,7 +124,10 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const unsigned (&a)[4],
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-__global__ void __launch_bounds__(WARPS * 32, 1)
+#ifndef MINBLK
+#define MINBLK 1
+#endif
+__global__ void __launch_bounds__(WARPS * 32, MINBLK)
 gemm_cp(const __half *__restrict__ A, const __half *__restrict__ B,
         __half *__restrict__ C, int M, int N, int K) {
     extern __shared__ __half smem[];
@@ -135,6 +160,9 @@ gemm_cp(const __half *__restrict__ A, const __half *__restrict__ B,
     constexpr int NA_CH = BM * BK / 8;
     constexpr int NB_CH = BK * BN / 8;
     auto issue = [&](int kt, int buf) {
+#ifdef NOLOAD
+        (void)kt; (void)buf; return;
+#endif
         __half *dA = sA + buf * SA_STAGE;
         __half *dB = sB + buf * SB_STAGE;
         const __half *gA = A + (size_t)(bm)*K + kt * BK;
@@ -182,13 +210,22 @@ gemm_cp(const __half *__restrict__ A, const __half *__restrict__ B,
         // measured wall: 58 TF/s vs cuBLAS 96, unchanged by tile/stage/warp
         // tuning).
         unsigned a[2][MT][4], b[2][NT][2];
+#ifdef NOLDSM
+        (void)oA; (void)oB;
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++){a[0][mt][0]=1;a[0][mt][1]=2;a[0][mt][2]=3;a[0][mt][3]=4;a[1][mt][0]=1;a[1][mt][1]=2;a[1][mt][2]=3;a[1][mt][3]=4;}
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++){b[0][nt][0]=5;b[0][nt][1]=6;b[1][nt][0]=5;b[1][nt][1]=6;}
+#else
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) ldsm_x4(a[0][mt], baseA[mt] + oA);
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) ldsm_x2_trans(b[0][nt], baseB[nt] + oB);
+#endif
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; k16++) {
             const int cur = k16 & 1, nxt = cur ^ 1;
+#ifndef NOLDSM
             if (k16 + 1 < BK / 16) {
                 const unsigned kA = (k16 + 1) * 16 * 2;
                 const unsigned kB = (k16 + 1) * 16 * SB_STRIDE * 2;
@@ -199,6 +236,7 @@ gemm_cp(const __half *__restrict__ A, const __half *__restrict__ B,
                 for (int nt = 0; nt < NT; nt++)
                     ldsm_x2_trans(b[nxt][nt], baseB[nt] + oB + kB);
             }
+#endif
 #pragma unroll
             for (int mt = 0; mt < MT; mt++)
 #pragma unroll
@@ -304,7 +342,7 @@ int main(int argc, char **argv) {
     }
     printf("correctness: %s (%d/%d bad, worst rel err %.2e)\n",
            bad ? "FAIL" : "ok", bad, checked, worst);
-    if (bad) return 2;
+    if (bad && !getenv("SKIPC")) return 2;
 
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0);

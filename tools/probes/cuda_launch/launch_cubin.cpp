@@ -1,5 +1,12 @@
-// Host launcher: load a cubin via the CUDA driver API and time the peak kernel.
-// Aarch64, so it can run on the Thor board. Takes cubin, entry, blocks, thr, iters.
+// Host launcher: load a cubin via the CUDA driver API and time a kernel whose
+// body is mma_peak's 8 independent accumulator chains (NW=8 below). Aarch64, so
+// it can run on the Thor board. Takes cubin, entry, blocks, thr, iters.
+//
+// To make the default work, emit the cubin from mma_peak.cu:
+//   nvcc -cubin -arch=sm_101a mma_peak.cu -o mma_peak.cubin
+//   ./launch_cubin mma_peak.cubin _Z10peak_indepPfi
+// (The old default, peak_cuda.cubin with _Z4peakPfi, has no source left in the
+// tree -- combined_bench absorbed that kernel into its own TU.)
 #include <cuda.h>
 #include <cstdio>
 #include <cstdlib>
@@ -7,8 +14,8 @@
 #define DRV(x) do{CUresult r_=(x);if(r_){printf("CU %s=%d\n",#x,(int)r_);return 1;}}while(0)
 
 int main(int argc,char**argv){
-    const char* cub=argc>1?argv[1]:"peak_cuda.cubin";
-    const char* ent=argc>2?argv[2]:"_Z4peakPfi";
+    const char* cub=argc>1?argv[1]:"mma_peak.cubin";
+    const char* ent=argc>2?argv[2]:"_Z10peak_indepPfi";
     int blocks=argc>3?atoi(argv[3]):28;
     int thr=argc>4?atoi(argv[4]):256;
     int iters=argc>5?atoi(argv[5]):100000;

@@ -30,7 +30,7 @@ Two things live here:
 |---|---|---|
 | cuBLAS (ceiling) | 96.4 TF/s | `cublas_baseline.cu` |
 | pure-MMA (no loads) | 105-107 TF/s | `mma_peak.cu`, 8 independent accumulators |
-| cp.async GEMM, native CUDA | 57.4 TF/s | `gemm_cp_native.cu` (tile 128x128x32) |
+| cp.async GEMM, native CUDA | 57.4 TF/s | `gemm_cpasync_probe.cu -DBN=128 -DWTN=32` |
 | **cp.async GEMM, tuned** | **61.0 TF/s** | tile 128x256x32 wt64x64 s3 |
 | **cp.async GEMM via Vulkan + PTX** | **54-58 TF/s** | `gemm_bridge_probe.cpp`, device-local |
 | vkop Vulkan coopmat (prior) | ~40 TF/s | for reference |
@@ -69,7 +69,7 @@ problem: the winner (swizzled 128x128x32, 2 CTA/SM) is at 213 registers with a
 smaller accumulator tile or a register-budgeted epilogue (the cuBLAS structure)
 — not more stages or more smem.
 
-### Decomposition of the full-kernel gap (gemm_decomp.cu)
+### Decomposition of the full-kernel gap (gemm_cpasync_probe.cu)
 
 Each mechanism elided in isolation (4096^3, tile 128x256x32 wt64x64 s3):
 
@@ -962,7 +962,7 @@ fp16 in / f16 out, 4096³):
 | path | toolchain | 4096³ fp16 | note |
 |---|---|---|---|
 | **cuBLAS** (cublasGemmEx → cublasLt) | libcuda stream | **~130 TF/s** | Blackwell tcgen05 |
-| mma.sync pure peak (8 indep. accum.) | libcuda | 22.8–43.6 TF/s | legacy HMMA |
+| mma.sync pure peak (8 indep. accum.) | libcuda | 43.6 TF/s | legacy HMMA (swings to 22 at low clock) |
 | this cp.async GEMM (shipped) | NVX | 19–21 TF/s | |
 | TMA swizzled 2-stage, BN=128 | NVX | 19.0 TF/s | bit-exact |
 | TMA swizzled 2-stage, BN=192 | NVX | 21.5 TF/s | N%192==0 |
@@ -974,9 +974,18 @@ sees the 16 MB `.nv_fatbin`, which is stub/legacy `cutlass_80_*` HMMA kernels �
 do not conclude from a `-sass` dump that cuBLAS uses HMMA; it does not for the
 dense fp16 path). `sm100_bstensorop` = Blackwell **tcgen05 / UMMA**, which issues
 ~1.5 `256x256x16` MMAs per cycle/SM against HMMA's 0.5 `m16n8k16`. Interleaved
-in one process/clock window: **cuBLAS 132.6 vs mma.sync 22.8 = 5.8×** (the
-absolute HMMA peak varies 22–44 TF/s run to run — this part's SM clock swings
-under load; only the interleaved ratio is stable).
+in one process/clock window: **cuBLAS 134–137 vs mma.sync 43.6 = ~3.1×**.
+
+> **Corrected 2026-12-15.** This line used to read "132.6 vs 22.8 = 5.8×". The
+> 22.8 was the *low-clock* end of the HMMA range, while the cuBLAS beside it was
+> measured at the high clock — so 5.8× compared two different clock states, not
+> one window. Measured properly (interleaved, same process) the ratio is **3.1×**,
+> and it is stable across runs (43.6 TF/s every time on this boot). The old
+> `peak_cuda.cubin` source was never committed, which is how the number drifted
+> away from anything reproducible; `combined_bench.cu` now carries the kernel in
+> its own TU. The HMMA absolute peak still swings (22–44) with the SM clock — that
+> part of the note stands — but only the *ratio* was ever meant to be quoted, and
+> the ratio is 3.1×.
 
 **tcgen05 works through libcuda, not through the NVX path.** Measured directly.
 The two layers of the stack reject it in *different* places, which is why the
@@ -1022,21 +1031,21 @@ has no nvcc; build the probes on the x86 host with `aarch64-linux-gnu-g++` and
 the CUDA-12.8 SDK's aarch64 stubs, then scp. `SDK=/opt/gwm/nv_sdk/thoru/thoru-x86_64/cuda/usr/local/cuda-12.8`:
 
 ```
-# cuBLAS + interleaved mma.sync peak (numbers are only comparable in one run)
-aarch64-linux-gnu-g++ -O2 -std=c++17 -I$SDK/targets/x86_64-linux/include \
-  -o combined_bench combined_bench.cpp -ldl \
+# cuBLAS + interleaved mma.sync peak (numbers are only comparable in one run).
+# One self-contained .cu: the mma.sync kernel is in the same TU, no cubin.
+$THOR_SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 -arch=sm_101a \
+  -o combined_bench combined_bench.cu \
   -L$SDK/thor/targets/aarch64-linux/lib/stubs -lcublas -lcublasLt \
-  -L$SDK/targets/aarch64-linux/lib -lcudart -L$SDK/targets/aarch64-linux/lib/stubs -lcuda
+  -L$SDK/targets/aarch64-linux/lib -lcudart
 # tcgen05 path probe (NVX): needs libvulkan for aarch64, from the PDK
 $THOR_SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -O2 -std=c++17 -arch=sm_101a \
   -o tc_nvx_probe tc_nvx_probe.cu \
   -L/opt/gwm/nv_sdk/thoru/thoru-aarch64/drive-linux/lib-target -lvulkan
 ```
 
-`combined_bench` loads `peak_cuda.cubin` (nvcc `-arch=sm_101a -cubin`) and runs
-cuBLAS and the peak kernel round-robin so both see the same SM clock — this part
-throttles, so absolute TF/s swings 22–44 run to run and only the ratio is
-trustworthy. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
+`combined_bench` runs cuBLAS and a plain mma.sync kernel round-robin in one
+process so both see the same SM clock — this part throttles, so absolute TF/s
+swings 22–44 run to run and only the ratio is trustworthy. `tc_nvx_probe` takes a `.ptx` or `.cubin` and prints the module/
 function/submit results above; run it with
 `VK_ICD_FILENAMES=$HOME/vkstdlib14/nvidia.json LD_PRELOAD=$HOME/vkstdlib/libvulkan.so.1`.
 
@@ -1684,7 +1693,7 @@ Chasing "L2 reuse" first (a persistent kernel, `gemm_tcgen05_2sm_v10_persist.cu`
 `epi_bar`+`cluster_sync` that bought no reuse. That sent me back to *measure*
 instead of assume. Two probes reframed everything:
 
-**(a) Read-only HBM bandwidth** (`bw_read_probe.cu`, pure streaming reads):
+**(a) Read-only HBM bandwidth** (`bw_probe.cu read`, pure streaming reads):
 243 GB/s at 1 GiB and 128 MiB (the real HBM *read* peak), but **803 GB/s at 16
 MiB** (fits the 24 MB L2). So L2 gives ~3.3× — and the 4096³ working set (128 MB)
 does *not* fit, but 2048³'s (16 MB) does.
@@ -2345,7 +2354,7 @@ NVCC=/data2/wjjdata/cuda132/cuda_nvcc/bin/nvcc
 CUDALIB=/data2/wjjdata/cuda132/cuda_cudart/targets/x86_64-linux/lib
 
 # natives
-$NVCC $INC -O3 -arch=sm_89 -std=c++17 -o gemm_cp    gemm_cp_native.cu  -L$CUDALIB -lcudart
+$NVCC $INC -O3 -arch=sm_89 -std=c++17 -o gemm_cp gemm_cpasync_probe.cu -DBN=128 -DWTN=32 -L$CUDALIB -lcudart
 $NVCC $INC -O3 -arch=sm_89 -std=c++17 -o cublas_base cublas_baseline.cu \
       -L$CUDALIB -L/data2/wjjdata/cuda132/libcublas/targets/x86_64-linux/lib -lcudart -lcublas
 
