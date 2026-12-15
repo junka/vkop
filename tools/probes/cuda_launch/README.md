@@ -2361,16 +2361,25 @@ $NVCC $INC -O3 -arch=sm_89 -std=c++17 -o cublas_base cublas_baseline.cu \
 
 # the bridge
 $NVCC $INC -ptx -arch=sm_89 -std=c++17 -o gemm_cpasync.ptx gemm_cpasync_kernel.cu
-g++ -O2 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS gemm_bridge_probe.cpp -lvulkan -o gemm_bridge_probe
+g++ -O2 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS nvx_probes_main.cpp \
+    byte_probe.cpp dtype_probe.cpp nib_probe.cpp nvfp4_probe.cpp \
+    gemm_bridge_probe.cpp -lvulkan -o nvx_probes
 
 export LD_LIBRARY_PATH=$CUDALIB:/data2/wjjdata/cuda132/libcublas/targets/x86_64-linux/lib
 ./gemm_cp 4096 4096 4096 50            # native reference
 ./cublas_base 4096 4096 4096 50        # ceiling
-./gemm_bridge_probe gemm_cpasync.ptx 4096 4096 4096   # the point
+./nvx_probes gemm-bridge gemm_cpasync.ptx 4096 4096 4096   # the point
 #   memory: device-local (staged)
 #   correctness: ok (0/800 bad, worst rel 1.60e-03)
 #   gemm_bridge ...: 2.380 ms/launch 57.8 TF/s
 ```
+
+The five NVX correctness probes are one binary (`nvx_probes`) with a name
+registry, as in `tools/probes`: `./nvx_probes` lists them, `./nvx_probes <name>
+args…` runs one, `./nvx_probes all <args…>` sweeps them. Each runs in a forked
+child, so a probe's setup `exit()` cannot abort the sweep. The old standalone
+names map by inserting the probe name: `./byte_probe gemm.ptx …` is now
+`./nvx_probes byte gemm.ptx …`.
 
 `VKOP_PROBE_HOSTVIS=1` forces host-visible buffers (the 11 TF/s contrast case).
 

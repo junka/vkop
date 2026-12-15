@@ -73,10 +73,18 @@ if [ "$MODE" = thor ]; then
 fi
 CC_BIN=g++
 if [ "$MODE" = thor ]; then CC_BIN=aarch64-linux-gnu-g++; fi
-for p in byte_probe dtype_probe nib_probe nvfp4_probe gemm_bridge_probe cuda_launch_probe; do
-    run "$p" $CC_BIN -O1 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS $CXX_EXTRA \
-        -I"$HERE" "$HERE/$p.cpp" $VK_LIBS -o "$OUT/$p"
-done
+# The five NVX correctness probes are one binary with a registry, the same shape
+# as tools/probes (REGISTER_NVX_PROBE, dispatch by name, one forked child per
+# run). Separate copy of that idea because these link only libvulkan.
+NVX_PROBES="byte_probe dtype_probe nib_probe nvfp4_probe gemm_bridge_probe"
+run "nvx_probes" $CC_BIN -O1 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS $CXX_EXTRA \
+    -I"$HERE" "$HERE/nvx_probes_main.cpp" \
+    $(for p in $NVX_PROBES; do printf '%s ' "$HERE/$p.cpp"; done) \
+    $VK_LIBS -o "$OUT/nvx_probes"
+# cuda_launch_probe stays its own target: it predates the shared harness, is a
+# one-off launch-ABI check rather than a correctness probe, and registers nothing.
+run "cuda_launch_probe" $CC_BIN -O1 -std=c++17 -DVK_ENABLE_BETA_EXTENSIONS $CXX_EXTRA \
+    -I"$HERE" "$HERE/cuda_launch_probe.cpp" $VK_LIBS -o "$OUT/cuda_launch_probe"
 
 # cm2 and decode_vec own their VkDevice (different feature chains) and live in
 # tools/probes, not here.

@@ -16,10 +16,11 @@
 // match vkop_gemm_s8_swz / e4m3 / e5m2 in the kernel file. Everything else
 // (instance, device, buffers, decoders) is nvx_probe_common.hpp.
 #include "nvx_probe_common.hpp"
+#include "nvx_probe_registry.hpp"
 
 using namespace nvx;
 
-int main(int argc, char **argv) {
+int run_byte(int argc, char **argv) {
     const char *ptx_path = argc > 1 ? argv[1] : "gemm.ptx";
     int M = argc > 2 ? atoi(argv[2]) : 256;
     int N = argc > 3 ? atoi(argv[3]) : 256;
@@ -150,3 +151,5 @@ int main(int argc, char **argv) {
            bad, checked, worst);
     return bad ? 2 : 0;
 }
+
+REGISTER_NVX_PROBE("byte", "int8 / fp8-e4m3 / fp8-e5m2 byte-weight GEMM", run_byte);

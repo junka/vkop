@@ -17,10 +17,11 @@
 // inside libcuda instead of reporting the mismatch. It now passes group = 16,
 // which is what NVFP4 always blocks.
 #include "nvx_probe_common.hpp"
+#include "nvx_probe_registry.hpp"
 
 using namespace nvx;
 
-int main(int argc, char **argv) {
+int run_nvfp4(int argc, char **argv) {
     const char *ptx_path = argc > 1 ? argv[1] : "gemm.ptx";
     int M = argc > 2 ? atoi(argv[2]) : 256;
     int N = argc > 3 ? atoi(argv[3]) : 256;
@@ -161,3 +162,5 @@ int main(int argc, char **argv) {
            bad, checked, worst);
     return bad ? 2 : 0;
 }
+
+REGISTER_NVX_PROBE("nvfp4", "nvfp4 block-scaled GEMM", run_nvfp4);

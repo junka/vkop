@@ -17,12 +17,13 @@
 // Host-only on purpose (g++ + libvulkan, no nvcc): that is the portability claim
 // of the bridge. The kernel is gemm_cpasync_kernel.cu, built to PTX separately.
 #include "nvx_probe_common.hpp"
+#include "nvx_probe_registry.hpp"
 
 #include <ctime>
 
 using namespace nvx;
 
-int main(int argc, char **argv) {
+int run_gemm_bridge(int argc, char **argv) {
     const char *ptx_path = argc > 1 ? argv[1] : "gemm_cpasync.ptx";
     int M = argc > 2 ? atoi(argv[2]) : 2048;
     int N = argc > 3 ? atoi(argv[3]) : 2048;
@@ -215,3 +216,5 @@ int main(int argc, char **argv) {
     printf("gemm_bridge %dx%dx%d: %.3f ms/launch  %.1f TF/s\n", M, N, K, best, tf);
     return 0;
 }
+
+REGISTER_NVX_PROBE("gemm-bridge", "cp.async GEMM via NVX, timed end to end", run_gemm_bridge);
