@@ -2163,3 +2163,228 @@ export LD_LIBRARY_PATH=$CUDALIB:/data2/wjjdata/cuda132/libcublas/targets/x86_64-
   pipeline or smem one: the winner is 213 regs with a 91 TF/s mma-only ceiling,
   so it needs a smaller accumulator tile / register-budgeted epilogue. See the
   corrected tuning notes above for what is ruled out.
+
+#### Step 18: does the producer-warp structure transfer to mma.sync (the JIT path)? Measured: only at 1 CTA/SM (2026-12-15)
+
+Step 17 finished the tcgen05 arc with dedicated warp roles. The obvious next
+question is whether that *structure* — one warp owning the copy, mbarrier
+hand-off, no `__syncthreads` in the K loop — is worth anything on the path vkop
+can actually launch through `VK_NV(X)_cuda_kernel_launch`, i.e. the shipped
+`mma.sync` + `cp.async` kernel that the driver JIT compiles. tcgen05 itself
+cannot travel there (the JIT returns `INVALID_PTX` and NVX dies with
+`DEVICE_LOST` on a tcgen05 cubin — Steps "cuBLAS level"), so this is the only
+part of the arc that can.
+
+`kernels/gemm_f16_ws.cu` is that port: the shipped geometry (128x128x32,
+per-warp 64x64, XOR swizzle, the same `store_epi`) with the roles split. Warp
+`NWC` waits `empty[s]`, issues the stage's `cp.async` burst with 32 lanes and
+arms `full[s]` via `cp.async.mbarrier.arrive`; warps `0..NWC-1` wait `full[s]`
+by parity, `ldmatrix`+`mma`, arrive `empty[s]`, and run the epilogue behind a
+named barrier (`bar.sync 1, CONS`) so the producer warp is not dragged in.
+Nothing in it needs sm_90+ except `mbarrier.try_wait`, which is spelled
+`test_wait` on sm_89 (both are plain PTX; that is the whole point).
+
+All numbers below are one binary, one clock window, interleaved, `bad=0` on the
+whole-row ramp probe, on b3 (RTX 4000 Ada, 48 SM, 40 MiB L2). `ws_bench` /
+`ws_s1_bench` / the combined `ab2` harness drive them.
+
+**Two occupancy regimes, and the answer flips between them.**
+
+| 4096³ | 2 CTA/SM | 1 CTA/SM |
+|---|---|---|
+| shipped (all warps stage+compute) | **88.3** | 69.1 (S=4) |
+| warp-specialized | 50.8 (ws4_s3) | 65.3 (ws4_s4) |
+
+The 2-CTA/SM column is the shipped configuration and warp specialization is a
+**41 % loss** there. The 1-CTA/SM column is the occupancy tcgen05 is hard-capped
+at (Step 5), and there it is within 5 % — but the shipped kernel at that same
+occupancy is no worse, so the roles buy nothing per se. The whole difference is
+that a second co-resident CTA already fills the staging bubbles, and splitting
+the copy off a 4-warp consumer group removes too much compute issue.
+
+**Where it does win: the 128x256 tile, which is 1 CTA/SM either way.** At that
+tile the producer warp is free (no occupancy to lose), and the staged copy is
+the thing that was on the critical path:
+
+| shape | ctl8: all 8 warps stage+compute, S=4 | ws8_s4: 1 producer + 8 consumers, S=4 | |
+|---|---|---|---|
+| 4096³ | 74.9 | **82.6** | +10 % |
+| 2048³ | 66.6 | **73.0** | +10 % |
+| 8192x4096x4096 | 75.2 | **83.2** | +11 % |
+| 2050 rows (tail) | 66.6 | **72.9** | +9 % |
+| 1024x4096x4096 | 68.0 | **74.6** | +10 % |
+| m=128, N=4096 | 25.7 | **28.3** | +10 % |
+
+Two mechanism controls, both clean:
+- **Producer width is irrelevant.** `-DWS_PWARPS=2` (two producer warps, half the
+  cp.async per lane) measures 83.0 vs 82.8 — identical. So the win is not issue
+  width; it is that the copy no longer sits between two `mma`s of the same warp.
+- **Spin backoff** (`-DWS_SPIN=32/256`, `__nanosleep` between polls) buys ~1.7 %
+  at 4096³ (84.3) and nothing elsewhere — the producer/consumer spin does not
+  contend enough to matter.
+- **Warp-elected `empty` arrive is SLOWER** than per-thread (65.3 vs 69.8 at
+  ws4_s4): the 128 per-thread atomics spread over the stage's four K-steps,
+  while a warp-elected arrive puts a `__syncwarp` right after the last `mma`.
+  `WS_ELECT` defaults to 0.
+- Stage depth is what S=3 → S=4 buys in the *control* (66 → 75 at ws8), i.e. the
+  staged copy needed the extra buffer; the producer warp recovers that same gap
+  without spending the smem.
+
+**Thor (NVX, 49152 B dynamic-smem cap).** Same blob, loaded with
+`vkCreateCuModuleNVX`: the shipped kernel runs 21.5-22.5 TF/s at 128/1024/2048
+rows; the warp-specialized S=2 build runs 16.4-17.8, and its S=3 build cannot
+launch at all (49152 dynamic + 96 B of static mbarriers is past the cap, which
+is a hard `DEVICE_LOST`). Since Thor's own shipped route is 1 CTA/SM (the cap
+forbids a second CTA) the expectation from the Ada table was "roughly a wash";
+it is a loss, and the S=2 ring is the likelier cause than the roles. The board
+is the wrong place to settle it — its ceiling is the `mma.sync` one either way,
+and on Thor the win that does exist (CUTLASS's SM100 kernel, 96-101 % of cuBLAS)
+is unreachable from a Vulkan command buffer.
+
+**Verdict, and how it maps onto the route.**
+1. *Do not* replace the shipped 128x128x32 arm with a warp-specialized one. The
+   shipped 2 CTA/SM is faster than the architecture the tcgen05 work converged
+   on, precisely because tcgen05 could not have a second CTA — the lesson from
+   Step 4 does not transfer, it inverts.
+2. The one shape where the structure pays on this path is the **128x256 / 1
+   CTA/SM** configuration, +10 % at every measured size. That is a real
+   candidate for a second shipped arm: it needs `N % 256 == 0`, one extra entry
+   and a 98304 B launch, and the router already knows when a grid is big enough
+   that 2 CTA/SM does not matter.
+3. The last ~6 TF/s of the shipped kernel's own ceiling is still the
+   register-budgeted epilogue (Probe 3's note), not the staging structure —
+   the producer warp does not touch it.
+
+Implementation traps worth keeping (all cost time):
+- **`cp.async.mbarrier.arrive.noinc` is PTX 8.0 / sm_90+ on paper.** ptxas for
+  sm_89 accepts it and the hardware then faults with "misaligned address" on the
+  first launch. `-DWS_CPA_JOIN=1` swaps in the sm_80-safe spelling
+  (`commit_group` + `wait_group 0` + a plain arrive); that one is bit-clean on
+  both boards. It also has to be used on Thor for a different reason: `noinc` is
+  what reads the barrier through the async proxy, and the NVX-launched kernel
+  got wrong answers with it (`bad=439`) that `JOIN` removes (`bad=0`).
+- **The producer's swizzle is a function of the shared TILE's row, not of the
+  lane.** Hoisting `swz_chunk(chunk, row0)` out of the staging walk (which the
+  shipped kernel can do only because all 32 of its iterations move the row by a
+  multiple of 4) silently permuted every tile; the row must be recomputed per
+  iteration when one warp covers 2 rows per step.
+- **Static `__shared__` counts against the NVX dynamic cap.** 49152 B of ring
+  plus 96 B of `uint64_t` mbarriers is rejected; that is why the Thor arm exists
+  only as S=2.
+- A launch whose dynamic smem exceeds the device opt-in fails with
+  `VK_ERROR_DEVICE_LOST` and **poisons every later submit in the process**, so
+  an arm list mis-attributes the failure to the arm that ran next. One arm per
+  process, or keep every arm inside the cap.
+
+#### Step 19: can the TMA-store epilogue (v23) be borrowed? Measured: the instruction is unreachable, and the thing it replaces costs 1-4 % (2026-12-15)
+
+Step 16's finding was that v23 (TMA store) is correct but not faster, because the
+residual is the HBM write itself, not the store instructions. The question here
+is narrower: **on the JIT route, is a TMA store even reachable, and how much is
+actually on the table?** Both answers came out negative.
+
+**1. `cp.async.bulk` cannot enter the JIT route at all.** ptxas rejects it under
+`-arch=sm_89` ("Feature 'cp.async.bulk' requires .target sm_90 or higher"), and a
+hand-written `.target sm_90` module handed to `cuModuleLoadDataEx` on the Ada
+device fails at load. The control arm in the same binary (`ret` only) loads fine,
+so this is the instruction, not the blob:
+
+| module | Ada cc 8.9 |
+|---|---|
+| `.target sm_89`, `ret` only | CUDA_SUCCESS |
+| `.target sm_89`, `cp.async.bulk` | INVALID_PTX (218) |
+| `.target sm_90`, `ret` only | INVALID_PTX (218) |
+| `.target sm_90`, `cp.async.bulk` | INVALID_PTX (218) |
+
+Tried `.version` 8.0/8.6/8.8 for each: same result. A `.target sm_90` blob is
+only accepted where the device is cc >= 9.0, i.e. **Thor, not b3** — and Thor is
+1 CTA/SM with a 49 KiB cap, where Step 18 already measured the structure as a
+loss. So TMA store is a tcgen05-arc-only tool on this bridge; the cp.async arm
+has no path to it.
+
+**2. What the shipped epilogue actually costs: 1-4 % at GEMM-sized K.** Same
+binary, interleaved, `epi_ab.cu`: the shipped entry beside a copy whose final
+`uint4` streaming loop is compiled out (the smem fill and both `__syncthreads`
+stay). b3, 2 CTA/SM, `bad=0` on the full arm and exactly zero written bytes on
+the fill-only arm:
+
+| shape | full | fill only | epilogue share |
+|---|---|---|---|
+| 4096³ | 88.3 | 89.4 | **1.3 %** |
+| 2048³ | 78.9 | 80.5 | 2.0 % |
+| 8192x4096x4096 | 89.0 | 92.1 | 3.5 % |
+| 4096x4096x1024 | 85.1 | 88.4 | 3.9 % |
+| 8192²x512 (C = 128 MiB) | 82.1 | 89.0 | 8.4 % |
+
+At the 1 CTA/SM control (`-DSTAGES=4`, 65536 B) the same delta is **2.1-4.1 %** —
+so unlike the producer warp, the epilogue does **not** flip with occupancy. The
+reason is the one thing this kernel has that the tcgen05 arc did not: **a
+co-resident CTA**. The second CTA's MMA fills the window in which the first is
+draining its store. Thor shows the same 0.9-1.9 % (NVX, `thor_epi.ptx`), which
+confirms it is not an L2 artifact of the big card.
+
+**3. The store costs a fixed ~3 us per tile, so it only matters at tiny K.**
+Pushing K down until the tile's MMA no longer covers the drain:
+
+| 8192² | full | fill only | share |
+|---|---|---|---|
+| K=512 | 82.1 TF/s | 89.0 | 8.4 % |
+| K=256 | 73.2 | 85.1 | 16.2 % |
+| **K=128** | **39.3** | **78.2** | **99 %** |
+
+`4096²x128` fails the same way (46.9 vs 72.8, +55 %). So for a thin-K GEMM the
+launch is store-latency-bound, and that — not the 4096³ shape — is where any
+epilogue work would pay.
+
+**4. `__stcs` is the one borrowable piece, and only for thin K.** A streaming
+(evict-first) store is the closest JIT-compilable relative of a TMA store: it
+tells the cache not to retain C, which is what "the DMA engine owns this" means
+in practice. Results, same harness:
+
+| shape | plain | `__stcs` | `__stwt` |
+|---|---|---|---|
+| 4096³ | 88.3 | 88.2 | 88.3 |
+| 8192x4096x4096 | 89.0 | **90.5 (+1.7 %)** | 90.1 |
+| 8192²x512 | 82.1 | **83.9 (+2.2 %)** | 81.9 |
+| 8192²x256 | 73.2 | **75.9 (+3.8 %)** | 73.2 |
+| 8192²x128 | 39.3 | **42.8 (+9.1 %)** | 39.3 |
+| 4096²x128 | 46.9 | 46.5 | 46.8 |
+
+`__stcs` is free-to-positive everywhere and buys ~9 % exactly where the store is
+exposed. `__stwt` (write-through, no L2 allocation at all) is neutral — it does
+not help, so the win is the eviction policy, not bypassing the cache.
+
+The obvious risk is the *next* op reading C: evict-first could make the consumer
+slower. Checked with a paired `gemm + full read of C` harness (`stcs_consumer.cu`):
+
+| shape | plain pair | `__stcs` pair |
+|---|---|---|
+| 4096³ (C = 32 MiB, fits L2) | 1.657 ms | 1.668 (**+0.7 %**) |
+| 8192²x512 (C = 128 MiB) | 1.295 | 1.288 (-0.5 %) |
+| 8192²x256 | 0.924 | 0.925 (0.0 %) |
+| 8192²x128 | 0.855 | 0.838 (**-2.1 %**) |
+
+So it is safe in a chain and still a win at thin K. That is the recommendation:
+**`__stcs` in `store_epi`, unconditionally** (bounded by +0.7 % in the worst
+measured case, and C is 128 MiB against a 40 MiB L2 in that case anyway).
+
+**Verdict.**
+1. TMA store: **not reachable** on the JIT route (symbol-level, proven above).
+   The tcgen05 arc keeps it; the cp.async arm cannot have it.
+2. The epilogue it would replace is **1-4 %** at usable K, and does not get
+   worse at 1 CTA/SM — the second CTA is already hiding it. There is no 9 % to
+   recover here, unlike v23's 4096³.
+3. The real exposure is **thin K**, where the tile's MMA is shorter than the
+   store's latency (~3 us/tile). `__stcs` recovers 9 % there and nothing else in
+   this document touches that regime.
+4. Instruction-level epilogue work (wide TMEM loads, per-warp store rotation,
+   accumulator pipelines) is all tcgen05/TMEM-shaped. On `mma.sync` the
+   epilogue is already smem-staged and coalesced; there is nothing left to
+   restructure, only a hint to add.
+
+Reproduce: `epi_ab.cu` (2 CTA/SM), `-DSTAGES=4 -DLAUNCH_SMEM=65536`
+(1 CTA/SM), `epi_ab4.cu` (4-arm store-policy sweep), `stcs_consumer.cu`
+(pair with a consumer), `jit_bulk.cpp` (JIT acceptance of `.target sm_90`),
+`thor_epi.ptx` + the epilogue arms of `thor_bench.cu` (NVX). All in
+`$CLAUDE_JOB_DIR/tmp/epi` for this run; the two kernels they diff against are
+`kernels/gemm_f16_swz.cu` (unchanged) and a `uint4`-loop-disabled copy.

@@ -218,8 +218,13 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
     for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
         const int r = ci / chunks;
         const int c8 = (ci % chunks) * 8;
-        *reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * N + (bn + c8)) =
-            *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8);
+        // Streaming store: C is written once and handed to whatever consumes
+        // it next, so retaining it in L2 only evicts the *next* tile's A/B.
+        // Measured free-to-positive at every shape on b3 (+1.7 % at
+        // 8192x4096x4096, +9.1 % at 8192^2x128 where the store is exposed) and
+        // bounded by +0.7 % on a gemm+read-C pair (README Step 19).
+        __stcs(reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * N + (bn + c8)),
+               *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
     }
 }
 
