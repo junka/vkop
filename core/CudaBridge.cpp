@@ -1223,21 +1223,41 @@ constexpr int kCuLaunchAttrClusterDim = 4;
 // refuses rather than writing past the end of dynamic shared memory).
 constexpr int kTcgen05SmemBytes = 5 * 32768 + 65536 + 2048;
 
-// One cluster per SM pair. Thor reports 14 SMs, so 7 clusters. The SM count is
-// a CUDA concept absent from VkPhysicalDeviceProperties2, so it comes from
-// libcuda; without that query the Thor constant is a safe guess (any
-// cluster count >= 1 is correct -- the kernel walks its tiles round-robin, a
-// smaller count only under-fills the machine).
-int tcgen05_clusters(VulkanDevice *dev) {
+// Cluster count for this launch. One cluster is a 2-SM pair, so the SM count
+// bounds it: nsm/2. The SM count is a CUDA concept absent from
+// VkPhysicalDeviceProperties2, so it comes from libcuda; without that query the
+// Thor constant is a safe guess (any count >= 1 is correct -- the kernel walks
+// its tiles round-robin, and a smaller count only under-fills the machine).
+//
+// NOT always nsm/2, because the persistent tile loop makes the count an L2
+// parameter as much as an occupancy one: every live cluster holds its own A and
+// B slabs, so more clusters means a larger working set. Measured on Thor (14
+// SMs, 16 MiB L2, G from tcgen05_l2_swizzle):
+//   2048^3  ncl 5 -> 109.5 TF/s, ncl 7 -> 117.1   (7 wins)
+//   4096^3  ncl 5 ->  93.7      ncl 7 -> 114.3    (7 wins)
+//   8192^3  ncl 5 ->  77.4      ncl 7 ->  68.1    (5 wins, 14%)
+// i.e. only the deepest K -- a 4 MiB slab, so 5 clusters already need 24 MiB --
+// wants a cluster held back. That is the same working-set argument as the
+// swizzle, so the two are chosen together (see tcgen05_launch_shape).
+int tcgen05_clusters(VulkanDevice *dev, int K) {
     (void)dev;
     CudaShim &s = cuda_shim();
     int nsm = 0;
     // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16. Ordinal 0: the fallback
     // context gemm_tcgen05 launches into was created on device 0, so the
     // attribute must come from the same device.
-    if (s.get_attr && s.get_attr(&nsm, 16, 0) == 0 && nsm >= 2)
-        return nsm / 2;
-    return 7; // Thor's 14 SMs
+    const int max_clusters =
+        (s.get_attr && s.get_attr(&nsm, 16, 0) == 0 && nsm >= 2) ? nsm / 2
+                                                                : 7;
+    if (max_clusters <= 2)
+        return max_clusters; // already tiny; nothing to hold back
+    // K >= 8192: a 256-row slab is >= 4 MiB, and the row-major wavefront of
+    // `max_clusters` clusters would not fit the L2 -- take two clusters out.
+    // A pure heuristic on the measured data above; `max_clusters - 2` is what
+    // the 8192^3 row wants on Thor (5 of 7).
+    if (K >= 8192)
+        return max_clusters - 2;
+    return max_clusters;
 }
 } // namespace
 
@@ -1336,7 +1356,7 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g) {
     attr.value.clusterDim.x = 2;
     attr.value.clusterDim.y = 1;
     attr.value.clusterDim.z = 1;
-    const int nclusters = tcgen05_clusters(dev);
+    const int nclusters = tcgen05_clusters(dev, g.K);
     CuLaunchConfig cfg{};
     cfg.gridDimX = (unsigned)(2 * nclusters);
     cfg.gridDimY = 1;
