@@ -5955,15 +5955,35 @@ class MatMulBuffer : public BufferFactory {
         // stream -- full smem and tcgen05 reachable -- but it host-completes
         // inside the round, so it is off unless VKOP_CUDA_FALLBACK is set. Only
         // the dense 16-bit, ks==1 shape it supports.
+        // tcgen05 (Blackwell SM100/101) first: same libcuda context as the
+        // fallback but a 4x tile and ~3.4x the throughput, and only for dense
+        // fp16 with a [N][K] B and exact 256/256/64 tiles. cuda::gemm_tcgen05
+        // does the hardware check itself (compute capability from libcuda, the
+        // SASS blob, the opt-in) and declines cleanly to the arms below. It
+        // host-completes like the fallback, so it also counts as host work in
+        // the round. Ordering matters: the two share a context and both would
+        // claim a dense16 transB=1 shape, so the faster one has to be asked
+        // first -- otherwise setting both opt-ins silently runs the cp.async
+        // kernel.
+        bool via_tcgen05 = false;
+        if (ks == 1 && dense16 && g.trans_b &&
+            cuda::gemm_tcgen05_eligible(rows, n, k)) {
+            g.a_buf = a.get();
+            g.b_buf = b.get();
+            g.c_buf = c.get();
+            via_tcgen05 = cuda::gemm_tcgen05(dev, g);
+            g.a_buf = g.b_buf = g.c_buf = nullptr;
+        }
         bool via_fallback = false;
-        if (ks == 1 && dense16 && cuda::fallback_available(dev)) {
+        if (!via_tcgen05 && ks == 1 && dense16 &&
+            cuda::fallback_available(dev)) {
             g.a_buf = a.get();
             g.b_buf = b.get();
             g.c_buf = c.get();
             via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/3);
             g.a_buf = g.b_buf = g.c_buf = nullptr;
         }
-        if (!via_fallback) {
+        if (!via_fallback && !via_tcgen05) {
             cuda::gemm_f16(dev, g, cmd);
             // The kernel reads A/B and writes C through raw BDA inside the op's
             // own recording, so the surrounding dispatches see it as one more
@@ -5989,7 +6009,9 @@ class MatMulBuffer : public BufferFactory {
         // the split-K suffix (`cuda_f16_tb_sk`), which it does take: the
         // [N][K] walk and the small-grid K split are independent knobs.
         char tag[32];
-        if (via_fallback)
+        if (via_tcgen05)
+            snprintf(tag, sizeof(tag), "%s_tc", base);
+        else if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
         else if (tb_ok)
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_tb_sk" : "%s_tb", base);

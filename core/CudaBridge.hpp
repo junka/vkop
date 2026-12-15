@@ -131,12 +131,100 @@ struct GemmF16 {
     VulkanBuffer *a_buf = nullptr, *b_buf = nullptr, *c_buf = nullptr;
 };
 
+// ---- tcgen05 pure-logic gates ---------------------------------------------
+// These two live OUTSIDE the VKOP_CUDA_BRIDGE switch below because they are
+// plain arithmetic: no device, no libcuda, no cubin. Keeping one definition
+// means the tests can pin them in either build, and the host gate can never
+// drift from a stub copy.
+
+// Shapes the tcgen05 kernel takes: a 256x256 output tile with a 64-deep K
+// stage, so M and N must be multiples of 256 and K of 64. ks is always 1 (the
+// kernel is a persistent 2-SM cluster and does not split K). There is no tail
+// path -- the epilogue writes whole tiles and the persistent cluster assignment
+// assumes an exact tile grid. Narrower than the cp.async arms by construction
+// (the tile is 4x the area), so a shape that misses these falls back to
+// gemm_f16 unchanged.
+inline bool gemm_tcgen05_eligible(int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0)
+        return false;
+    return M % 256 == 0 && N % 256 == 0 && K % 64 == 0;
+}
+
+// The kernel's `l2swiz` argument (a GxG grouping of the tile grid). It must
+// agree with the kernel's own `gN % G == 0 && gM % G == 0` guard: the kernel
+// silently falls back to row-major on a G it cannot divide by, which costs
+// throughput and never changes the answer. So G is tuning, not correctness --
+// but a mismatch here is a silent performance bug, which is why it is pinned by
+// a test.
+//
+// The model: in row-major tile order one wavefront of NCL clusters spans one M
+// tile row and NCL N tile columns, touching 1+NCL slabs of 256*K*2 bytes (NCL=7
+// on Thor). A GxG group touches about G + ceil(NCL/G). So G stays 0 while the
+// whole working set fits in L2 and tightens after that. Measured on Thor (16 MiB
+// L2): K<=2048 -> 0, K=4096 -> 4, K>=8192 -> 2.
+inline int tcgen05_l2_swizzle(int M, int N, int K) {
+    const long slab = 256L * (long)K * 2;
+    const long budget = 10L * 1024 * 1024; // conservative L2 working set
+    int target;
+    if (slab * 8L <= budget)
+        target = 0; // the row-major wavefront already fits
+    else if (slab <= 2L * 1024 * 1024)
+        target = 4;
+    else
+        target = 2;
+    const int gM = M / 256, gN = N / 256;
+    for (int g = target; g >= 2; --g)
+        if (gM % g == 0 && gN % g == 0)
+            return g;
+    return 0;
+}
+
 #if defined(VKOP_CUDA_BRIDGE)
 // The bridge is usable: this build embedded the PTX and this device exposes
 // one of the two extensions that load a CUDA module -- VK_NV_cuda_kernel_launch
 // (Ada-class x86) or VK_NVX_binary_import (Tegra/Thor, which has only the
 // older one). VKOP_CUDA=0 forces false.
 bool supported(VulkanDevice *dev);
+
+// Whether the tcgen05 (UMMA, Blackwell SM100/SM101) GEMM may run here.
+//
+// This is a HARDWARE question, not an extension one, and it is why this gate
+// exists at all: `tcgen05.mma` does not exist on Ampere (sm_80/86), Ada
+// (sm_89) or Hopper (sm_90) -- the assembler rejects the mnemonic, so there is
+// no cubin to load and no fallback inside the kernel. The answer comes from
+// libcuda's cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR/MINOR), because
+// Vulkan does not expose an SM version: VkPhysicalDeviceProperties2 carries
+// vendor/device IDs and a driver version, none of which is a compute
+// capability. The comparison is an EXACT major.minor match against the arch the
+// embedded cubin was built for (CMake turns VKOP_CUDA_ARCH_TCGEN05 into
+// VKOP_CUDA_TCGEN05_CC[_MINOR]). Not "major == 10": the `a` suffix marks the
+// SASS architecture-SPECIFIC, so sm_101a code does not run on an sm_100 part and
+// a family test would offer the route to a device that cannot load the blob.
+// Ampere (8.0/8.6), Ada (8.9) and Hopper (9.0) all fail this comparison.
+//
+// Two further conditions, both compile-time or opt-in:
+//   * the build must have embedded an sm_100a/sm_101a CUBIN. Unlike every
+//     other arm here this cannot be PTX: the driver's PTX JIT rejects tcgen05
+//     (CUDA_ERROR_INVALID_PTX), so the SASS is fixed at build time and a
+//     Blackwell cubin is required -- an Ampere cubin would not load at all.
+//   * VKOP_CUDA_TCGEN05 must be set. It is off by default because the kernel
+//     is new, the shape range is narrow (see gemm_tcgen05_eligible), and a
+//     wrong-but-loadable cubin would be a silent correctness risk rather than
+//     a clean failure.
+bool tcgen05_available(VulkanDevice *dev);
+
+// Runs the tcgen05 GEMM on the libcuda context and BLOCKS until it completes.
+// Not recordable into a Vulkan command buffer: the kernel needs 231424 B of
+// dynamic smem and a 2-SM cluster, neither of which the CUDA-launch extensions
+// can express. Callers must treat this like the fallback -- it serialises the
+// round (see the foreign-queue hook).
+//
+// `g` must be dense fp16 with B as [N][K] (trans_b set): the kernel's B tensor
+// map is [N][K] only, and a [K][N] operand would compute a different GEMM
+// without error. Returns false (leaving the caller's route untouched) when the
+// device is not Blackwell, the build has no sm_100a/101a cubin, the opt-in is
+// off, or the shape does not tile.
+bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
 
 // Shapes the fp16 swizzled GEMM takes. Both tiles are 128x128 and the K stage
 // is 32, so M % 128, N % 128, K % 32, and the split-K cut (K/32) % ks == 0.
@@ -191,6 +279,12 @@ inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }
+// The tcgen05 arm is absent without the bridge (no cubin, no libcuda path), so
+// its two non-pure entry points decline. gemm_tcgen05_eligible and
+// tcgen05_l2_swizzle are NOT stubbed here: they are pure arithmetic, defined
+// inline above for every build.
+inline bool tcgen05_available(VulkanDevice *) { return false; }
+inline bool gemm_tcgen05(VulkanDevice *, const GemmF16 &) { return false; }
 #endif
 
 } // namespace cuda

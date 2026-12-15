@@ -38,6 +38,14 @@
 // time. The bridge asks the *device* instead: does it load a module with these
 // entries.
 #include VKOP_CUDA_TMA_PTX_H
+// The tcgen05 (Blackwell UMMA) blob, when this build produced one. It is a
+// CUBIN, not PTX: the driver's PTX JIT rejects tcgen05 instructions, so the SASS
+// must be precompiled for the target arch. Absent on any build whose CMake arch
+// step did not target sm_100a/sm_101a, in which case the route is simply not
+// offered (tcgen05_blob_present() below is false).
+#ifdef VKOP_CUDA_TCGEN05_CUBIN_H
+#include VKOP_CUDA_TCGEN05_CUBIN_H
+#endif
 
 namespace vkop {
 namespace cuda {
@@ -76,6 +84,17 @@ bool tma_ptx_present() {
     return s && std::strstr(s, "vkop_gemm_tma_f16") != nullptr;
 }
 
+// The tcgen05 SASS blob accessor. The header (included at the top) defines
+// kTcgen05Cubin; without it the stub makes the check below false and the route
+// is never offered.
+#ifdef VKOP_CUDA_TCGEN05_CUBIN_H
+bool tcgen05_blob_present() { return kTcgen05CubinSize > 0; }
+const void *tcgen05_cubin_data() { return kTcgen05Cubin; }
+#else
+bool tcgen05_blob_present() { return false; }
+const void *tcgen05_cubin_data() { return nullptr; }
+#endif
+
 // Opt-in, and off by default: the identity-layout, single-stage TMA kernel is
 // bit-exact but *slower* than the shipped cp.async pipeline (9 vs 19 TF/s at
 // 4096^3 on Thor -- bank conflicts in the unswizzled shared tile and no
@@ -112,12 +131,25 @@ using PFN_cuTensorMapEncodeTiled = int (*)(CuTensorMap *, int, unsigned, void *,
                                            const unsigned long long *,
                                            const unsigned *, const unsigned *,
                                            int, int, int, int);
+// cuDeviceGetAttribute: the only way to read a real CUDA compute capability
+// through libcuda. Vulkan does not expose it (VkPhysicalDeviceProperties2 has
+// vendor/device IDs and a driver version, none of which is an SM version), so
+// any Blackwell-only instruction set has to be gated on this.
+using PFN_cuDeviceGetAttribute = int (*)(int *, int, int);
+// CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76 (cuda.h
+// values; cuda.h is deliberately not included -- the library must not depend
+// on the toolkit, same reasoning as the tensor-map enums above).
+constexpr int kCuDevAttrComputeCapMajor = 75;
+constexpr int kCuDevAttrComputeCapMinor = 76;
 
 struct TmaShim {
     bool ok = false;
     PFN_cuCtxSetCurrent set_ctx = nullptr;
     PFN_cuTensorMapEncodeTiled encode = nullptr;
+    PFN_cuDeviceGetAttribute get_attr = nullptr;
     void *ctx = nullptr;
+    int cu_device = 0;   // the libcuda device index backing this context
+    int cc_major = 0, cc_minor = 0;
 };
 
 TmaShim &tma_shim() {
@@ -139,6 +171,8 @@ TmaShim &tma_shim() {
             dlsym(lib, "cuCtxSetCurrent"));
         s->encode = reinterpret_cast<PFN_cuTensorMapEncodeTiled>(
             dlsym(lib, "cuTensorMapEncodeTiled"));
+        s->get_attr = reinterpret_cast<PFN_cuDeviceGetAttribute>(
+            dlsym(lib, "cuDeviceGetAttribute"));
         if (!init || !count || !get || !retain || !s->set_ctx || !s->encode)
             return s;
         if (init(0) != 0)
@@ -152,8 +186,20 @@ TmaShim &tma_shim() {
         int dev = 0;
         if (get(&dev, 0) != 0)
             return s;
+        // Compute capability is optional: without it tcgen05 is simply never
+        // offered (cc_major stays 0), while the TMA path -- which does not need
+        // it -- keeps working.
+        if (s->get_attr) {
+            int maj = 0, min = 0;
+            if (s->get_attr(&maj, kCuDevAttrComputeCapMajor, dev) == 0 &&
+                s->get_attr(&min, kCuDevAttrComputeCapMinor, dev) == 0) {
+                s->cc_major = maj;
+                s->cc_minor = min;
+            }
+        }
         if (retain(&s->ctx, dev) != 0 || !s->ctx)
             return s;
+        s->cu_device = dev;
         s->ok = true;
 #endif
         return s;
@@ -169,7 +215,7 @@ TmaShim &tma_shim() {
 bool tma_encode(CuTensorMap *ta, CuTensorMap *tb, VkDeviceAddress a,
                 VkDeviceAddress b, int M, int N, int K, GemmDType dt) {
     TmaShim &s = tma_shim();
-    if (!s.ok || s.set_ctx(s.ctx) != 0)
+    if (!s.ok || !s.encode || s.set_ctx(s.ctx) != 0)
         return false;
     // CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = 6, BFLOAT16 = 9. The tiles are the same
     // bytes either way; the type only matters for OOB fill, which is off.
@@ -482,6 +528,10 @@ Module *module_for(VulkanDevice *dev) {
             if (diag)
                 fprintf(stderr, "[cuda] tma_ok=%d\n", (int)m.tma_ok);
         }
+        // No tcgen05 module here: this path caps dynamic smem at 49152 B and its
+        // launch info has no cluster dimension, so the 231424 B / 2-SM-cluster
+        // kernel cannot run in a Vulkan command buffer. It lives in the libcuda
+        // fallback (gemm_tcgen05 below), which loads its own cubin.
         return &m;
     }
 
@@ -591,6 +641,22 @@ struct CudaShim {
     int (*func_set_attr)(void *, int, int) = nullptr;
     int (*launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned,
                   unsigned, unsigned, void *, void **, void **) = nullptr;
+    // cuLaunchKernelEx: the only launcher that can express a cluster
+    // dimension (CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION = 4), which the 2-SM
+    // tcgen05 kernel requires. Typed loosely -- (config, fn, params, extras) --
+    // because cuda.h is deliberately not included in this library; the struct
+    // layouts are mirrored above with the same field order.
+    int (*launch_ex)(const void *, void *, void **, void **) = nullptr;
+    // cuDeviceGetAttribute: compute capability (75/76) and SM count (16). Both
+    // are needed to decide whether tcgen05 may run and how many clusters to
+    // launch; Vulkan exposes neither.
+    int (*get_attr)(int *, int, int) = nullptr;
+    // Tensor-map encode: the tcgen05 kernel takes three CUtensorMaps, and they
+    // must be encoded against THIS context (the fallback creates its own; the
+    // TmaShim's belongs to the primary one).
+    int (*encode)(void *, int, unsigned, void *, const unsigned long long *,
+                  const unsigned long long *, const unsigned *, const unsigned *,
+                  int, int, int, int) = nullptr;
     int (*ctx_synchronize)(void) = nullptr;
     // VMM import of a dmabuf fd (the working direction on Thor).
     int (*import_shareable)(unsigned long long *, void *, int) = nullptr;
@@ -608,6 +674,12 @@ struct CudaShim {
     template <class T> void get(void *lib, T &fn, const char *name) {
         fn = reinterpret_cast<T>(dlsym(lib, name));
         if (!fn) ok = false;
+    }
+    // Same, but a miss does NOT invalidate the shim: for entry points only the
+    // tcgen05 arm needs, whose absence should disable that arm and nothing
+    // else. Each such function is null-checked at its call site.
+    template <class T> void get_opt(void *lib, T &fn, const char *name) {
+        fn = reinterpret_cast<T>(dlsym(lib, name));
     }
 };
 
@@ -633,6 +705,13 @@ CudaShim &cuda_shim() {
         s->get(lib, s->func_set_attr,
                "cuFuncSetAttribute");
         s->get(lib, s->launch, "cuLaunchKernel");
+        // Optional: only the tcgen05 arm needs these three, and a miss should
+        // disable that arm alone -- not the whole shim, which the cp.async
+        // fallback and the older NVX path also run on. Each is null-checked
+        // where used (tcgen05_available rejects a shim missing any of them).
+        s->get_opt(lib, s->launch_ex, "cuLaunchKernelEx");
+        s->get_opt(lib, s->get_attr, "cuDeviceGetAttribute");
+        s->get_opt(lib, s->encode, "cuTensorMapEncodeTiled");
         s->get(lib, s->ctx_synchronize, "cuCtxSynchronize");
         s->get(lib, s->import_shareable,
                "cuMemImportFromShareableHandle");
@@ -719,6 +798,13 @@ struct Fallback {
     void *module = nullptr;
     void *fn_f16 = nullptr;
     void *fn_bf16 = nullptr;
+    // tcgen05 (Blackwell UMMA) module, loaded from the embedded SASS cubin.
+    // Separate from `module` above because that one is PTX (the cp.async
+    // kernel); tcgen05 cannot be PTX at all. `tc_f16`/`tc_bf16` are its two
+    // dense 16-bit entries.
+    void *tc_module = nullptr;
+    void *tc_f16 = nullptr;
+    void *tc_bf16 = nullptr;
 };
 std::unordered_map<VkDevice, std::unique_ptr<Fallback>> &fallback_cache() {
     static auto *m = new std::unordered_map<VkDevice, std::unique_ptr<Fallback>>();
@@ -767,6 +853,92 @@ bool gemm_f16_eligible(int M, int N, int K, int ks) {
     return true;
 }
 
+bool tcgen05_available(VulkanDevice *dev) {
+    // Opt-in, and the reason is measured: the kernel is new, its shape range is
+    // narrow, and a cubin that LOADS but computes the wrong tile is a silent
+    // wrong answer -- the failure mode this project has paid for repeatedly.
+    static const bool want = [] {
+        const char *e = std::getenv("VKOP_CUDA_TCGEN05");
+        return e && e[0] != '0';
+    }();
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!want)
+        return false;
+    // VKOP_CUDA_TCGEN05_CUBIN_H is defined only when the CMake arch step
+    // produced an sm_100a/sm_101a SASS blob. PTX cannot carry tcgen05: the
+    // driver JIT rejects those instructions with CUDA_ERROR_INVALID_PTX, so
+    // this arm is SASS-only and a build without it has no route to offer.
+#ifdef VKOP_CUDA_TCGEN05_CUBIN_H
+    if (!dev || !dev->is_support_cuda_kernel_launch()) {
+        // The most common decline by far (any non-NVIDIA device, or a driver
+        // without VK_NV_cuda_kernel_launch / VK_NVX_binary_import), so it gets
+        // its own line: without it the diag shows the opt-in took effect and
+        // then silence, which reads like a bug rather than a gate.
+        if (diag)
+            fprintf(stderr,
+                    "[cuda] tcgen05 decline: dev=%d cuda_kernel_launch=%d\n",
+                    dev != nullptr,
+                    dev ? (int)dev->is_support_cuda_kernel_launch() : -1);
+        return false;
+    }
+    TmaShim &s = tma_shim();
+    // The embedded SASS was compiled for one exact arch (CMake encodes it as
+    // VKOP_CUDA_TCGEN05_CC[_MINOR] from VKOP_CUDA_ARCH_TCGEN05). The 'a'
+    // suffix means architecture-SPECIFIC: sm_101a code does not run on an
+    // sm_100 part, and vice versa. So this is an exact match, not a
+    // "cc 10.x" family test -- anything else would offer the route to a device
+    // that cannot load the blob and let a module-load error be the real gate.
+    // cc_major == 0 means libcuda did not report it; treat as unknown and
+    // decline rather than guess. Ampere/Ada/Hopper are 8/8/9 and fail here --
+    // tcgen05 does not exist on any of them.
+#ifndef VKOP_CUDA_TCGEN05_CC
+#error "VKOP_CUDA_TCGEN05_CUBIN_H is defined without VKOP_CUDA_TCGEN05_CC"
+#endif
+    if (!s.ok || s.cc_major != VKOP_CUDA_TCGEN05_CC ||
+        s.cc_minor != VKOP_CUDA_TCGEN05_CC_MINOR) {
+        if (diag)
+            fprintf(stderr,
+                    "[cuda] tcgen05 decline: shim=%d cc=%d.%d want=%d.%d\n",
+                    (int)s.ok, s.cc_major, s.cc_minor, VKOP_CUDA_TCGEN05_CC,
+                    VKOP_CUDA_TCGEN05_CC_MINOR);
+        return false;
+    }
+    // The route runs on a libcuda context (the Vulkan-command-buffer path caps
+    // dynamic smem at 48 KiB), so it needs that context plus dmabuf-exportable
+    // buffers for the zero-copy import. The three cuLaunchKernelEx-era entry
+    // points are dlsym'd as optional (they are not required by the cp.async
+    // fallback), so `ok` alone does not imply them -- check them here.
+    // NOTE: this deliberately does NOT go through fallback_available(), which
+    // gates on VKOP_CUDA_FALLBACK -- the tcgen05 route has its own opt-in
+    // (VKOP_CUDA_TCGEN05) and requiring both would make one flag silently dead.
+    CudaShim &cs = cuda_shim();
+    if (!dev->is_support_external_fd() || !dev->allocate_exportable() ||
+        !cs.ok || !cs.launch_ex || !cs.get_attr || !cs.encode) {
+        if (diag)
+            fprintf(stderr,
+                    "[cuda] tcgen05 decline: ext_fd=%d exportable=%d shim=%d "
+                    "launch_ex=%d get_attr=%d encode=%d\n",
+                    dev->is_support_external_fd(), dev->allocate_exportable(),
+                    (int)cs.ok, (int)(cs.launch_ex != nullptr),
+                    (int)(cs.get_attr != nullptr), (int)(cs.encode != nullptr));
+        return false;
+    }
+    return true;
+#else
+    // No arch-specific SASS in this build (VKOP_CUDA_ARCH_TCGEN05 unset), so
+    // the route cannot be offered on any device. `dev` is unused here on
+    // purpose -- keep the parameter list identical to the #ifdef arm.
+    (void)dev;
+    if (diag)
+        fprintf(stderr, "[cuda] tcgen05 decline: no cubin in this build\n");
+    return false;
+#endif
+}
+
+// gemm_tcgen05_eligible and tcgen05_l2_swizzle are inline in the header: they
+// are pure arithmetic, and keeping them there means one definition for every
+// build (see the comment at their definitions).
+
 void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     Module *m = module_for(dev);
     if (!m->ok)
@@ -813,6 +985,15 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
             return;
         }
     }
+
+    // tcgen05 does NOT go here. Two hard reasons, both structural:
+    //   * this path (NVX/NV in-command-buffer) is capped at 49152 B dynamic
+    //     smem, and the tcgen05 kernel needs 231424 B (5-stage ring + a 64 KiB
+    //     epilogue buffer) -- see the libcuda fallback section below;
+    //   * these launch infos have no cluster dimension, and the kernel is a
+    //     2-SM cta_group::2 cluster. Only cuLaunchKernelEx can express that.
+    // The route therefore lives entirely in the libcuda fallback
+    // (gemm_tcgen05), which owns its own module and launch.
 
     // The launch's pParams is read at *record* time by the driver (it copies
     // the argument block), so these locals only need to live across the launch
@@ -965,10 +1146,263 @@ Fallback *fallback_for(VulkanDevice *dev) {
     // bf16 sibling is optional (a build could omit it); leave null on failure.
     if (s.module_get_function(&f.fn_bf16, f.module, "vkop_gemm_bf16_swz") != 0)
         f.fn_bf16 = nullptr;
+    // tcgen05 module: OPTIONAL and independent of the cp.async one above. It is
+    // a CUBIN (the PTX JIT rejects tcgen05), so it only exists in a build whose
+    // CUDA arch step targeted sm_100a/sm_101a, and it only loads on hardware
+    // whose SASS this is. Any failure leaves the three pointers null and the
+    // tcgen05 route declines -- the cp.async fallback and every other arm are
+    // unaffected.
+    if (tcgen05_blob_present()) {
+        if (s.module_load_data(&f.tc_module, tcgen05_cubin_data()) == 0) {
+            if (s.module_get_function(&f.tc_f16, f.tc_module,
+                                      "vkop_tcgen05_gemm_f16_2sm_v25") != 0)
+                f.tc_f16 = nullptr;
+            // The v25 kernel is dtype-templated at the SASS level? No -- it is
+            // fp16-only (Elm = half_t). bf16 has no entry yet, so it stays
+            // null and tc_handle() declines it below.
+            f.tc_bf16 = nullptr;
+        }
+    }
     f.ready = true;
     return &f;
 }
 } // namespace
+
+// ---- tcgen05 (Blackwell UMMA) route --------------------------------------
+//
+// Runs on the libcuda fallback context, not in a Vulkan command buffer: the
+// kernel needs 231424 B of dynamic smem (5-stage mainloop ring + a 64 KiB
+// epilogue buffer) and a 2-SM cta_group::2 cluster, and neither is expressible
+// through vkCmdCudaLaunchKernelNV / vkCmdCuLaunchKernelNVX (48 KiB smem cap, no
+// cluster dimension). cuLaunchKernelEx has both.
+//
+// OPERAND CONTRACT -- this is the part that silently corrupts if it is wrong,
+// because the kernel indexes B as [N][K] while every other arm here takes
+// [K][N]:
+//   A: [M][K], K-fast  (row-major, ld = K)
+//   B: [N][K], K-fast  (transB == 1 / the checkpoint's own Linear layout)
+//   D: [M][N], N-fast  (row-major, ld = N)
+// The kernel's TMA boxes are fixed: A {fast=K:64, slow=M:128}, B {fast=K:64,
+// slow=N:128}, D {fast=N:64, slow=M:128}, all SWIZZLE_128B except D (NONE).
+// A [K][N] B would encode without error and compute a different GEMM, which is
+// why trans_b is required rather than optional on this route.
+namespace {
+
+// The two CUDA structures cuLaunchKernelEx needs, mirrored field-for-field.
+// cuda.h is deliberately not included in this library (the NVX path must build
+// without the toolkit), and these layouts are stable ABI.
+struct CuLaunchAttrValue {
+    // Only the clusterDim member (offset 0 of the union) is used, but the union
+    // must be the full size of CUlaunchAttributeValue (64 bytes) so the
+    // attribute array strides correctly.
+    struct {
+        unsigned x, y, z;
+    } clusterDim;
+    unsigned char rest[64 - 12];
+};
+struct CuLaunchAttr {
+    int id;      // CUlaunchAttributeID
+    char pad[4]; // id is 4 bytes, padded to 8
+    CuLaunchAttrValue value;
+};
+struct CuLaunchConfig {
+    unsigned gridDimX, gridDimY, gridDimZ;
+    unsigned blockDimX, blockDimY, blockDimZ;
+    unsigned sharedMemBytes;
+    void *hStream;
+    CuLaunchAttr *attrs;
+    unsigned numAttrs;
+};
+constexpr int kCuLaunchAttrClusterDim = 4;
+
+// Dynamic smem the tcgen05 kernel is built with (NSTAGES=5 in CMake):
+//   5 stages * 32 KiB (one CTA's A+B halves) + 64 KiB epilogue buffer + 2 KiB
+//   slack for the 1 KiB smem-base realignment = 231424 B.
+// Must match the -DNSTAGES in the CMake cubin rule AND the kernel's own
+// kSmemFor self-check: passing less makes the kernel return immediately (it
+// refuses rather than writing past the end of dynamic shared memory).
+constexpr int kTcgen05SmemBytes = 5 * 32768 + 65536 + 2048;
+
+// One cluster per SM pair. Thor reports 14 SMs, so 7 clusters. The SM count is
+// a CUDA concept absent from VkPhysicalDeviceProperties2, so it comes from
+// libcuda; without that query the Thor constant is a safe guess (any
+// cluster count >= 1 is correct -- the kernel walks its tiles round-robin, a
+// smaller count only under-fills the machine).
+int tcgen05_clusters(VulkanDevice *dev) {
+    (void)dev;
+    CudaShim &s = cuda_shim();
+    int nsm = 0;
+    // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16. Ordinal 0: the fallback
+    // context gemm_tcgen05 launches into was created on device 0, so the
+    // attribute must come from the same device.
+    if (s.get_attr && s.get_attr(&nsm, 16, 0) == 0 && nsm >= 2)
+        return nsm / 2;
+    return 7; // Thor's 14 SMs
+}
+} // namespace
+
+bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!tcgen05_available(dev))
+        return false;
+    // Dense 16-bit, [N][K] B, exact tiles. The kernel has no M/N tail and no
+    // split-K, and its B map is [N][K] only -- see the operand contract above.
+    if (g.ks != 1 || !g.trans_b || g.dtype != GemmDType::kF16)
+        return false;
+    if (!gemm_tcgen05_eligible(g.M, g.N, g.K))
+        return false;
+    if (!g.a_buf || !g.b_buf || !g.c_buf)
+        return false;
+    Fallback *f = fallback_for(dev);
+    if (!f || !f->tc_f16)
+        return false;
+    CudaShim &s = cuda_shim();
+    // Like the cp.async fallback, this runs on the host: it must not start until
+    // the segment recorded so far has actually executed (the operands are
+    // written by earlier dispatches), and the round must not continue until the
+    // kernel's output lands. In graph mode that ordering is the foreign-queue
+    // hook's job; without it the kernel would read unwritten A/B -- a silent
+    // wrong answer, not a crash.
+    auto run = [&]() -> bool {
+    if (s.ctx_set_current(f->ctx) != 0)
+        return false;
+
+    // Import the three operands zero-copy (same dmabuf path as the cp.async
+    // fallback). Sizes are the FULL logical extents: A is M*K halves with A
+    // [M][K] row-major, B is N*K halves with B [N][K] row-major, D is M*N.
+    Imported ia, ib, ic;
+    const int fda = g.a_buf->getMemoryFd();
+    const int fdb = g.b_buf->getMemoryFd();
+    const int fdc = g.c_buf->getMemoryFd();
+    bool ok = fda >= 0 && fdb >= 0 && fdc >= 0 &&
+              cuda_import_fd(fda, (unsigned long long)(size_t)g.M * g.K * 2, &ia, s) &&
+              cuda_import_fd(fdb, (unsigned long long)(size_t)g.N * g.K * 2, &ib, s) &&
+              cuda_import_fd(fdc, (unsigned long long)(size_t)g.M * g.N * 2, &ic, s);
+    if (fda >= 0) close(fda);
+    if (fdb >= 0) close(fdb);
+    if (fdc >= 0) close(fdc);
+    if (!ok) {
+        cuda_release(ia, s);
+        cuda_release(ib, s);
+        cuda_release(ic, s);
+        return false;
+    }
+
+    // Tensor maps. CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = 6,
+    // SWIZZLE_128B = 3, SWIZZLE_NONE = 0, L2 promotion 128B = 2.
+    // The DMA-box geometry mirrors the kernel's TMA calls exactly; a mismatch
+    // here is silent (the copy succeeds and lands in the wrong place).
+    CuTensorMap ta{}, tb{}, td{};
+    unsigned st[2] = {1, 1};
+    bool enc_ok = false;
+    if (s.encode) {
+        unsigned long long ga[2] = {(unsigned long long)g.K, (unsigned long long)g.M};
+        unsigned long long sa[1] = {(unsigned long long)g.K * 2};
+        unsigned ba[2] = {64u, 128u};   // {fast=K:64, slow=M:128}
+        unsigned long long gb[2] = {(unsigned long long)g.K, (unsigned long long)g.N};
+        unsigned long long sb[1] = {(unsigned long long)g.K * 2};
+        unsigned bb[2] = {64u, 128u};   // {fast=K:64, slow=N:128}
+        unsigned long long gd[2] = {(unsigned long long)g.N, (unsigned long long)g.M};
+        unsigned long long sd[1] = {(unsigned long long)g.N * 2};
+        unsigned bd[2] = {64u, 128u};   // {fast=N:64, slow=M:128}
+        enc_ok = s.encode(&ta, 6, 2, (void *)ia.devptr, ga, sa, ba, st, 0, 3, 2, 0) == 0 &&
+                 s.encode(&tb, 6, 2, (void *)ib.devptr, gb, sb, bb, st, 0, 3, 2, 0) == 0 &&
+                 s.encode(&td, 6, 2, (void *)ic.devptr, gd, sd, bd, st, 0, 0, 2, 0) == 0;
+    }
+    if (!enc_ok) {
+        cuda_release(ia, s);
+        cuda_release(ib, s);
+        cuda_release(ic, s);
+        if (diag)
+            fprintf(stderr, "[cuda] tcgen05 decline: tensor-map encode failed\n");
+        return false;
+    }
+
+    const int smem = kTcgen05SmemBytes;   // 5 stages + 64 KiB epi, 231424 B
+    s.func_set_attr(f->tc_f16, 8 /*MAX_DYNAMIC_SHARED_SIZE_BYTES*/, smem);
+    // The kernel's 9 parameters, in order:
+    //   ta, tb, td (by value, __grid_constant__), C ptr, M, N, K, l2swiz, smem.
+    // The tensor maps are passed by ADDRESS of the 128-byte blob, which is what
+    // a __grid_constant__ CUtensorMap parameter expects.
+    int M = g.M, N = g.N, K = g.K, swz = tcgen05_l2_swizzle(g.M, g.N, g.K),
+        sm = smem;
+    uint64_t cptr = ic.devptr;
+    void *params[] = {(void *)&ta, (void *)&tb, (void *)&td, (void *)&cptr,
+                      (void *)&M,    (void *)&N,    (void *)&K,    (void *)&swz,
+                      (void *)&sm};
+
+    CuLaunchAttr attr{};
+    attr.id = kCuLaunchAttrClusterDim;
+    attr.value.clusterDim.x = 2;
+    attr.value.clusterDim.y = 1;
+    attr.value.clusterDim.z = 1;
+    const int nclusters = tcgen05_clusters(dev);
+    CuLaunchConfig cfg{};
+    cfg.gridDimX = (unsigned)(2 * nclusters);
+    cfg.gridDimY = 1;
+    cfg.gridDimZ = 1;
+    cfg.blockDimX = 256;   // 8 warps: MMA + producer + 128-thread epilogue group
+    cfg.blockDimY = 1;
+    cfg.blockDimZ = 1;
+    cfg.sharedMemBytes = (unsigned)smem;
+    cfg.hStream = nullptr;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+
+    auto tl0 = std::chrono::steady_clock::now();
+    int lr = s.launch_ex(&cfg, f->tc_f16, params, nullptr);
+    if (lr != 0) {
+        cuda_release(ia, s);
+        cuda_release(ib, s);
+        cuda_release(ic, s);
+        if (diag)
+            fprintf(stderr, "[cuda] tcgen05 launch failed %d (smem=%d ncl=%d)\n",
+                    lr, smem, nclusters);
+        return false;
+    }
+    s.ctx_synchronize();
+    if (diag) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - tl0)
+                              .count();
+        fprintf(stderr,
+                "[cuda] tcgen05 M=%d N=%d K=%d clusters=%d l2swiz=%d: "
+                "%.3f ms %.1f TF/s\n",
+                g.M, g.N, g.K, nclusters, swz, ms,
+                2.0 * g.M * g.N * g.K / ms / 1e9);
+    }
+    cuda_release(ia, s);
+    cuda_release(ib, s);
+    cuda_release(ic, s);
+    return true;
+    };  // run
+
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        // Graph mode: the hook submits the open segment, hands us its signal,
+        // and resumes recording afterwards. Block until that segment's writes
+        // land, then run synchronously; the CUDA work completes on the host
+        // before we return, so the next segment needs no semaphore.
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                if (after != VK_NULL_HANDLE && after_val != 0) {
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+                }
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                done = run();
+            });
+    } else {
+        done = run();
+    }
+    return done;
+}
 
 bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
                        int stages) {

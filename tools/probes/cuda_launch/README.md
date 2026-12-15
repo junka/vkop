@@ -2040,7 +2040,121 @@ cubin per `NSTAGES` — the smem arg is not a tuning knob, it is a contract.
 **8192³ is a different story** and not an epilogue problem: `-DNOEPI` there is
 **94.4 at G=2 vs 72.8 at G=4**, i.e. the *mainloop itself* is L2-bound at K=8192,
 and the full build's extra 64 MiB of output traffic squeezes L2 further (82-84).
-cuBLAS is also only 100 at this shape.**Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
+cuBLAS is also only 100 at this shape.
+
+#### Step 17b: wiring v25 into the MatMul route — and why the device gate is a compute-capability query (2026-12-15)
+
+`cuda::gemm_tcgen05` (`core/CudaBridge.cpp`) is the production entry point;
+`ops/Matmul.hpp` calls it for a dense fp16, `transB=1`, 256/256/64-tiled shape
+and tags the route **`cuda_f16_tc`** so a diag run can tell it from `cuda_f16`.
+
+**It does NOT go through the CUDA-launch extensions, and that is structural, not
+a shortcut.** Two independent blockers, both confirmed:
+
+1. The in-command-buffer path caps dynamic smem at **49152 B**; v25 needs
+   **231424 B** (5-stage ring + 64 KiB epilogue).
+2. `VkCuLaunchInfoNVX` / `VkCudaLaunchInfoNV` have **no cluster dimension**, and
+   v25 is a 2-SM `cta_group::2` cluster. Only `cuLaunchKernelEx` +
+   `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` can express that.
+
+(Step 18 independently measured that NVX *dies with `DEVICE_LOST`* on a tcgen05
+cubin, which is the same wall from the other side.) So the route runs on the
+libcuda context the dmabuf fallback already owns, and it is host-completing —
+it uses `foreign_queue_hook` exactly like `gemm_f16_fallback`, because otherwise
+in graph mode it would read A/B before the producing dispatches ran.
+
+**The device gate (the Ampere question).** `tcgen05.mma` does not exist before
+Blackwell, so there is no cubin to load and no in-kernel fallback. Three
+conditions, each a different failure mode kept distinguishable:
+
+| gate | where | why |
+|---|---|---|
+| compute capability **exactly the arch the cubin was built for** | runtime, `cuDeviceGetAttribute(75/76)` | Vulkan exposes no SM version — `VkPhysicalDeviceProperties2` has vendor/device IDs and a driver version, none of which is a compute capability. CMake derives the expected `major.minor` from `VKOP_CUDA_ARCH_TCGEN05` and passes it as `VKOP_CUDA_TCGEN05_CC[_MINOR]`. **Exact, not "cc 10.x":** the `a` suffix is architecture-*specific* — `sm_101a` SASS does not run on an `sm_100` part (plain `sm_100` keeps cross-minor compatibility; `sm_100a` deliberately drops it). A family test would offer `sm_100` the route, the cubin load would fail, and a module-load error would be the real gate instead of the capability check. Ampere (8.0/8.6), Ada (8.9) and Hopper (9.0) all fail this comparison. |
+| an embedded **sm_100a/101a CUBIN** | compile time, `-DVKOP_CUDA_ARCH_TCGEN05=sm_101a` | this is the one arm that cannot be PTX: the driver JIT rejects tcgen05. Without the arch flag CMake builds nothing, `VKOP_CUDA_TCGEN05_CUBIN_H` stays undefined, and the stubs make the route absent. |
+| `VKOP_CUDA_TCGEN05=1` | runtime opt-in | new kernel, narrow shape range. |
+| dmabuf-exportable buffers + libcuda, including `cuLaunchKernelEx` / `cuDeviceGetAttribute` / `cuTensorMapEncodeTiled` | runtime | `is_support_external_fd()`; checked directly rather than via `fallback_available()`, which would have made `VKOP_CUDA_FALLBACK` a hidden second switch. Those three are dlsym'd **optionally** (`get_opt`: a miss does not clear the shim's `ok`) because the cp.async fallback and the NVX path do not need them — so they are null-checked here, and `ok` alone must not be read as "they exist". |
+
+Two ordering points that are easy to get wrong and were:
+- In `ops/Matmul.hpp` **tcgen05 must be tried before the cp.async fallback**. Both
+  claim the same dense16/`transB=1` shape and share one libcuda context, so with
+  the fallback first, setting both opt-ins silently ran the 3.4x-slower kernel.
+- The gate is a pure function of the shape; it does not consult any state built
+  by a previous call, so a declined shape costs one `%` per operand and nothing
+  else.
+
+**Operand contract that silently corrupts if wrong:** the kernel's B tensor map
+is **[N][K]** only (`transB=1`), while every other arm takes [K][N]. A [K][N] B
+encodes without error and computes a different GEMM, so the route *requires*
+`trans_b` rather than accepting both. A/M and N must be multiples of 256 and K of
+64; anything else declines to the cp.async arm unchanged.
+
+Build (the cubin is arch-locked; the system nvcc may be too old):
+```
+cmake -DVKOP_CUDA_BRIDGE=ON -DVKOP_CUDA_ARCH=sm_89 \
+      -DVKOP_CUDA_ARCH_TCGEN05=sm_101a \
+      -DVKOP_NVCC_EXECUTABLE=$THOR_SDK/bin/nvcc \
+      -DVKOP_CUDA_CUTLASS_INCLUDE=<cutlass-4.2>/include
+# CUDA 12.0's nvcc has no sm_101a; the Thor SDK's 12.8 does.
+```
+CMake derives the runtime gate's expected `major.minor` from that arch string
+(`VKOP_CUDA_TCGEN05_CC[_MINOR]`), so the flag and the gate cannot disagree.
+
+#### Step 17c: the route verified end-to-end on Blackwell (2026-12-15)
+
+`tools/probes/cuda_launch/tcgen05_route_probe.cpp` is the piece the local x86
+build could not supply. It links `libvkop` and calls `cuda::gemm_tcgen05` exactly
+as `ops/Matmul` does — real dmabuf-exported `VkBuffer`s, the bridge's OWN tensor
+maps, its OWN `cuLaunchKernelEx` config, its OWN `l2swiz` choice — then checks
+against a CPU reference. `gemm_tcgen05_2sm_tma_bench.cpp` cannot do this: it
+builds its own maps and launch config and so never touches the bridge. And unlike
+`bench_matmul` the probe needs no shader archive, because the route is libcuda
+only — which is what makes it runnable at all.
+
+Cross-compiled `aarch64-linux-gnu-g++ -O2 -march=armv8.2-a+fp16` against an
+aarch64 `libvkop.a`, run on Thor (nvgpu) with the PDK Vulkan stack:
+
+```
+export LD_LIBRARY_PATH=$HOME/vkstdlib:$LD_LIBRARY_PATH \
+       VK_ICD_FILENAMES=$HOME/vkstdlib/nvidia.json
+VKOP_CUDA_TCGEN05=1 VKOP_CUDA_DIAG=1 ./tcgen05_route_probe 4096 4096 4096 6
+```
+
+| shape | l2swiz picked | TF/s (min of 6) | correctness |
+|---|---|---|---|
+| 4096³ | 4 | **109.1** | bad=0, maxabs 0.031 (accum scale 16) |
+| 2048³ | 0 | **87.6** | bad=0, maxabs ≤0.02 |
+| 1024³ | 0 | 29.7 | bad=0 |
+| 8192³ | 2 | 68.6 | bad=0, maxabs 0.061 (accum scale 22.6) |
+| 512³ / 256×512×512 | 0 | 1.5–3.1 | bad=0 |
+
+Those track the bench's numbers (Step 17) to within the probe's cold-start, so
+the production wrapper costs nothing over the hand-driven bench. The `l2swiz`
+column is the shape-dependent choice working as designed; it is now printed in
+the diag line so a bad pick cannot hide.
+
+**All three decline paths verified on hardware, not just on paper:**
+- no `VKOP_CUDA_TCGEN05` → `tcgen05_available=0`, route not taken;
+- `VKOP_CUDA_TCGEN05=1` but M=300 → `eligible=0`, route not taken;
+- the local x86 host (Intel ARL, real `VkPhysicalDevice`, not a null pointer) →
+  `tcgen05_available=0` with the diag line `decline: dev=1
+  cuda_kernel_launch=0`.
+
+**Two bugs the board run found, both silent in a local build:**
+- `VulkanDevice` only turned on dmabuf-exportable allocation for
+  `VKOP_CUDA_FALLBACK` / `VKOP_CUDA_EXPORTABLE`, so `VKOP_CUDA_TCGEN05=1` alone
+  made the route decline on `allocate_exportable()==false` — the exact hidden
+  second switch the route's own gate comment warns about. `VKOP_CUDA_TCGEN05`
+  now turns it on too.
+- A `Tensor` that was never `fillToCPU`'d has an empty host vector, and
+  `copyToGPU(pool)` dereferences it for a buffer with a nonzero element count:
+  segfault. The output tensor must be zero-filled before upload (the kernel
+  overwrites it anyway) — a probe-only trap, but a sharp one.
+
+The mirror-of-`cuda.h` structs (`CUlaunchAttribute`, `CUlaunchConfig`, the enum
+values) are now pinned by `static_assert`s against the toolkit's real header, so
+a layout drift is a compile error rather than a bad launch.
+
+**Shape of the bridge, mirroring core/MetalBridge:** `VulkanCommandBuffer::
 foreign_queue_hook` already closes the open Vulkan segment, runs foreign work
 ordered after its timeline value, and makes the next segment wait on the
 returned value — exactly the semaphore handoff a libcuda stream needs. The

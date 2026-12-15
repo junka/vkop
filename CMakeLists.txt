@@ -2121,7 +2121,13 @@ endif()
 # custom-command input. gated on finding nvcc; -DVKOP_CUDA_BRIDGE=OFF (default)
 # or a host without nvcc leaves the header's stubs, exactly like MetalBridge.
 if(VKOP_CUDA_BRIDGE)
-    find_program(VKOP_NVCC_EXECUTABLE nvcc)
+    # VKOP_NVCC_EXECUTABLE may be given explicitly: the tcgen05 arm needs an
+    # nvcc that knows sm_101a, which the system CUDA (12.0 here) does not --
+    # only the Thor SDK's 12.8 does. The PTX arms do not care, so this stays an
+    # override rather than a new default.
+    if(NOT VKOP_NVCC_EXECUTABLE)
+        find_program(VKOP_NVCC_EXECUTABLE nvcc)
+    endif()
     if(NOT VKOP_NVCC_EXECUTABLE)
         message(FATAL_ERROR "VKOP_CUDA_BRIDGE=ON but nvcc was not found")
     endif()
@@ -2219,6 +2225,91 @@ if(VKOP_CUDA_BRIDGE)
     )
     add_custom_target(cuda_gemm_ptx DEPENDS ${VKOP_CUDA_GEMM_PTX_H}
                       ${VKOP_CUDA_TMA_PTX_H})
+    # tcgen05 (Blackwell SM100/SM101 UMMA): a CUBIN, not PTX. The driver's PTX
+    # JIT rejects tcgen05 instructions, so this arm can only ship precompiled
+    # SASS -- which makes it the one CUDA artifact here that is arch-locked.
+    # VKOP_CUDA_ARCH_TCGEN05 must name a Blackwell target (sm_100a/sm_101a);
+    # when it does not, nothing is built and VKOP_CUDA_TCGEN05_CUBIN_H is left
+    # undefined, so CudaBridge compiles its stubs and the route is never
+    # offered. That is the compile-time half of the device gate; the runtime
+    # half is a compute-capability query (CudaBridge::tcgen05_available).
+    if(VKOP_CUDA_ARCH_TCGEN05)
+        # The kernel is written against CUTLASS's CuTe headers (layouts, TiledMMA,
+        # TMEM copy atoms), which are NOT vendored in this repo -- the tcgen05
+        # probe pulled them from a CUTLASS 4.2 wheel. Point this at that tree's
+        # include/ (the unpacked wheel's cutlass_library/source/include).
+        if(NOT VKOP_CUDA_CUTLASS_INCLUDE)
+            set(VKOP_CUDA_CUTLASS_INCLUDE
+                /tmp/cutlass_pkg/unpack/cutlass_library/source/include)
+        endif()
+        if(NOT IS_DIRECTORY "${VKOP_CUDA_CUTLASS_INCLUDE}")
+            message(FATAL_ERROR
+                "VKOP_CUDA_ARCH_TCGEN05 is set but VKOP_CUDA_CUTLASS_INCLUDE "
+                "('${VKOP_CUDA_CUTLASS_INCLUDE}') is not a directory. Point it "
+                "at CUTLASS 4.2's include/ (the CuTe headers the kernel uses).")
+        endif()
+        set(VKOP_CUDA_TCGEN05_CUBIN
+            ${CMAKE_CURRENT_BINARY_DIR}/gemm_tcgen05.cubin)
+        set(VKOP_CUDA_TCGEN05_CUBIN_H
+            ${CMAKE_CURRENT_BINARY_DIR}/gemm_tcgen05_cubin.h)
+        set(VKOP_CUDA_TCGEN05_SRC
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tcgen05_2sm_v25_warpspec.cu)
+        # -cubin (SASS), not -ptx. NSTAGES=5 is the depth the 227 KiB smem
+        # opt-in allows (5*32 KiB ring + 64 KiB epilogue + slack = 231424 B)
+        # and is what the measured numbers in the cuda_launch README use.
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_TCGEN05_CUBIN}
+            COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17
+                    -arch=${VKOP_CUDA_ARCH_TCGEN05}
+                    -DNSTAGES=5
+                    --expt-relaxed-constexpr --expt-extended-lambda
+                    ${VKOP_CUDA_INCLUDE_FLAGS}
+                    -I${VKOP_CUDA_CUTLASS_INCLUDE}
+                    -o ${VKOP_CUDA_TCGEN05_CUBIN} ${VKOP_CUDA_TCGEN05_SRC}
+            DEPENDS ${VKOP_CUDA_TCGEN05_SRC}
+            COMMENT "Compiling the tcgen05 GEMM to SASS (${VKOP_CUDA_ARCH_TCGEN05})"
+        )
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_TCGEN05_CUBIN_H}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+                    --input ${VKOP_CUDA_TCGEN05_CUBIN}
+                    --output ${VKOP_CUDA_TCGEN05_CUBIN_H}
+                    --array kTcgen05Cubin
+                    --size kTcgen05CubinSize
+            DEPENDS ${VKOP_CUDA_TCGEN05_CUBIN}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+            COMMENT "Embedding the tcgen05 CUBIN as a C header"
+        )
+        list(APPEND VKOP_CUDA_TCGEN05_OUT ${VKOP_CUDA_TCGEN05_CUBIN_H})
+        add_custom_target(cuda_tcgen05 DEPENDS ${VKOP_CUDA_TCGEN05_CUBIN_H})
+        add_dependencies(vkop cuda_tcgen05)
+        # The SASS is ARCHITECTURE-SPECIFIC: sm_101a code does not run on an
+        # sm_100 part (the 'a' suffix explicitly drops the cross-minor
+        # compatibility plain sm_100 keeps). Encode the arch this blob was built
+        # for so the runtime gate can require an EXACT compute-capability match
+        # instead of merely "cc 10.x" -- otherwise a cc 10.0 device would be
+        # offered the route, the cubin load would fail, and the decline would
+        # come from a module-load error rather than the capability check.
+        string(REGEX MATCH "sm_([0-9]+)" _tcgen05_arch_m ${VKOP_CUDA_ARCH_TCGEN05})
+        if(NOT _tcgen05_arch_m)
+            message(FATAL_ERROR
+                "VKOP_CUDA_ARCH_TCGEN05 ('${VKOP_CUDA_ARCH_TCGEN05}') is not "
+                "an sm_<digits> target.")
+        endif()
+        math(EXPR VKOP_CUDA_TCGEN05_CC "${CMAKE_MATCH_1} / 10")
+        math(EXPR VKOP_CUDA_TCGEN05_CC_MINOR "${CMAKE_MATCH_1} % 10")
+        target_compile_definitions(vkop PRIVATE
+            "VKOP_CUDA_TCGEN05_CUBIN_H=\"${VKOP_CUDA_TCGEN05_CUBIN_H}\""
+            VKOP_CUDA_TCGEN05_CC=${VKOP_CUDA_TCGEN05_CC}
+            VKOP_CUDA_TCGEN05_CC_MINOR=${VKOP_CUDA_TCGEN05_CC_MINOR})
+        message(STATUS "tcgen05 GEMM: SASS for ${VKOP_CUDA_ARCH_TCGEN05}"
+                       " (gate: cc ${VKOP_CUDA_TCGEN05_CC}."
+                       "${VKOP_CUDA_TCGEN05_CC_MINOR} exactly)")
+    else()
+        message(STATUS "tcgen05 GEMM: not built (set "
+                       "VKOP_CUDA_ARCH_TCGEN05=sm_101a to enable)")
+    endif()
     target_include_directories(vkop PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     # PUBLIC, not PRIVATE: ops/Matmul.hpp switches on VKOP_CUDA_BRIDGE to pick
     # CudaBridge.hpp's real declarations over its inline stubs, and every

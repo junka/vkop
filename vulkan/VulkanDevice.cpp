@@ -2134,14 +2134,23 @@ bool VulkanDevice::createLogicalDevice(
     }
     LOG_INFO("external fd export %s available",
              m_support_external_fd_ ? "is" : "is not");
-    // Only the fallback asks every allocation to be dmabuf-exportable. That is
-    // a real (small) cost on every buffer, so it stays off unless requested.
+    // Only the arms that import a buffer's dmabuf into another API ask every
+    // allocation to be dmabuf-exportable. That is a real (small) cost on every
+    // buffer, so it stays off unless requested.
     // VKOP_CUDA_EXPORTABLE=1 forces it independently, to measure what the
     // exportable allocation itself costs a plain Vulkan route (the fallback
     // otherwise conflates that with the dmabuf-import read penalty).
+    //
+    // VKOP_CUDA_TCGEN05 belongs in this list for the same reason
+    // VKOP_CUDA_FALLBACK does: the tcgen05 route imports A/B/D by dmabuf and
+    // declines when allocate_exportable() is false. Leaving it out made
+    // VKOP_CUDA_TCGEN05 a switch that could not turn the route on by itself --
+    // it silently required a second env var, exactly the hidden-dependency trap
+    // the route's own gate comment warns about.
     m_allocate_exportable_ =
         m_support_external_fd_ &&
         (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
+         std::getenv("VKOP_CUDA_TCGEN05") != nullptr ||
          std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr);
     LOG_INFO("timeline semaphore %s supported",
              (m_support_timeline_semaphore_ ? "is" : "not"));

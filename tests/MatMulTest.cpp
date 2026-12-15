@@ -2654,3 +2654,57 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // B is [K, N] unless the caller asks for the [N, K] arm explicitly.
     EXPECT_FALSE(g.trans_b);
 }
+
+// The tcgen05 (Blackwell UMMA) route's two host-side gates. Both are pure
+// arithmetic -- no device, no libcuda -- so they run everywhere, and both are
+// things whose drift is invisible: the eligibility gate disagreeing with the
+// kernel would skip tiles (wrong answer, no error), and the swizzle disagreeing
+// with the kernel's own divisibility guard only costs throughput.
+TEST(MatMulTest, CudaBridgeTcgen05Gates) {
+    using vkop::cuda::gemm_tcgen05_eligible;
+    // 256x256 output tile, 64-deep K stage, no tail path, no split-K.
+    EXPECT_TRUE(gemm_tcgen05_eligible(256, 256, 64));
+    EXPECT_TRUE(gemm_tcgen05_eligible(4096, 4096, 4096));
+    EXPECT_TRUE(gemm_tcgen05_eligible(2048, 2048, 2048));
+    EXPECT_TRUE(gemm_tcgen05_eligible(512, 512, 512));
+    EXPECT_TRUE(gemm_tcgen05_eligible(256, 512, 512));
+    // No M tail (unlike the cp.async arm, whose kernel masks rows): the
+    // persistent cluster assignment assumes an exact tile grid.
+    EXPECT_FALSE(gemm_tcgen05_eligible(255, 256, 64));
+    EXPECT_FALSE(gemm_tcgen05_eligible(128, 128, 128));
+    // N and K have no remainder path either.
+    EXPECT_FALSE(gemm_tcgen05_eligible(256, 300, 64));
+    EXPECT_FALSE(gemm_tcgen05_eligible(256, 256, 32));
+    EXPECT_FALSE(gemm_tcgen05_eligible(0, 256, 64));
+    EXPECT_FALSE(gemm_tcgen05_eligible(256, 0, 64));
+    EXPECT_FALSE(gemm_tcgen05_eligible(256, 256, 0));
+
+    using vkop::cuda::tcgen05_l2_swizzle;
+    // Measured on Thor (16 MiB L2, 7 clusters): the row-major wavefront's
+    // working set already fits at K<=2048, exactly misses at K=4096, and is
+    // 3x over at K>=8192.
+    EXPECT_EQ(tcgen05_l2_swizzle(1024, 1024, 1024), 0);
+    EXPECT_EQ(tcgen05_l2_swizzle(2048, 2048, 2048), 0);
+    EXPECT_EQ(tcgen05_l2_swizzle(4096, 4096, 4096), 4);
+    EXPECT_EQ(tcgen05_l2_swizzle(8192, 8192, 8192), 2);
+    // A group that does not divide BOTH tile extents makes the KERNEL fall back
+    // to row-major, so the host must hand it the largest divisor that fits
+    // instead (that fallback is silent -- throughput only).
+    EXPECT_EQ(tcgen05_l2_swizzle(512, 512, 4096), 2);   // gM=gN=2, G=4 refused
+    EXPECT_EQ(tcgen05_l2_swizzle(256, 256, 4096), 0);   // one tile: no G>=2
+    EXPECT_EQ(tcgen05_l2_swizzle(1024, 1024, 4096), 4); // 4 divides both
+    // Whatever it returns must satisfy the kernel's own guard, which is the
+    // property that actually matters (every G returns either 0 or a divisor).
+    const int shapes[][3] = {{1024, 1024, 1024}, {2048, 2048, 2048},
+                             {4096, 4096, 4096}, {8192, 8192, 8192},
+                             {512, 512, 4096},   {256, 256, 4096},
+                             {768, 768, 4096},   {1280, 1280, 8192}};
+    for (const auto &s : shapes) {
+        const int G = tcgen05_l2_swizzle(s[0], s[1], s[2]);
+        if (G == 0)
+            continue; // row-major: the kernel's guard is not consulted
+        ASSERT_GE(G, 2) << "G must be 0 or >= 2";
+        EXPECT_EQ((s[0] / 256) % G, 0) << "G would be ignored: M tiles";
+        EXPECT_EQ((s[1] / 256) % G, 0) << "G would be ignored: N tiles";
+    }
+}
