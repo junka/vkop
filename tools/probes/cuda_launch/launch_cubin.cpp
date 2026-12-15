@@ -6,7 +6,7 @@
 //   nvcc -cubin -arch=sm_101a mma_peak.cu -o mma_peak.cubin
 //   ./launch_cubin mma_peak.cubin _Z10peak_indepPfi
 // (The old default, peak_cuda.cubin with _Z4peakPfi, has no source left in the
-// tree -- combined_bench absorbed that kernel into its own TU.)
+// tree -- that kernel is peak_indep in mma_peak.cu now, under the name above.)
 #include <cuda.h>
 #include <cstdio>
 #include <cstdlib>
