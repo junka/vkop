@@ -1082,7 +1082,16 @@ class AttentionBuffer : public BufferFactory {
             pc.scale = scale_ * q_scale_ * k_scale_;
             pc.cache_scale = v_scale_;
             if (use_flash) {
-                submit(&pc, grid, 1, 1);
+                // Dispatch on the BYTE module, never through submit(). submit()
+                // binds pipeline_, which the base class built from this op's
+                // DEFAULT key -- buffer_attention, a kernel that decodes
+                // halves. An int8 (or fp8) operand set handed to it reads the
+                // bytes at half density and writes NaN/zeros; measured on this
+                // very route: every output was NaN in row 0 and 0 elsewhere.
+                // flash_pipe_ is the module flash_pipeline() resolved for THIS
+                // operand set, and submit_flash is the only path that binds it
+                // (and the only one that chunks a long dispatch by wg_base).
+                submit_flash(&pc, dyn_this_round_, grid, flash_tile_rows);
             } else {
                 // flash_route() admitted the byte shape, so use_flash is true
                 // unless flash_pipeline() failed to resolve a module. There is
