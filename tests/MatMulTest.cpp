@@ -2586,7 +2586,17 @@ TEST(MatMulTest, MatMulBf16WideWeightAvoidsTileRoutes) {
 // This pins the pure-logic half -- the kernel's geometry contract -- which is
 // what a drift between the host gate and the shader's grid would silently
 // break (rows/tiles skipped, wrong answer, no error).
+//
+// The contract only exists when the bridge is compiled in. With
+// VKOP_CUDA_BRIDGE=OFF (the default, and the only option on a macOS host)
+// CudaBridge.hpp hands out `inline bool gemm_f16_eligible(...) { return false; }`
+// so the whole engine builds without nvcc -- there is no kernel and no geometry
+// to agree with, hence nothing this test can assert.
 TEST(MatMulTest, CudaBridgeGeometryGate) {
+#if !defined(VKOP_CUDA_BRIDGE)
+    GTEST_SKIP() << "VKOP_CUDA_BRIDGE is off: gemm_f16_eligible is a "
+                    "return-false stub, no kernel geometry to pin";
+#endif
     using vkop::cuda::gemm_f16_eligible;
     // The kernel is 128x128 tile, 32-K stage.
     EXPECT_TRUE(gemm_f16_eligible(128, 128, 32, 1));
