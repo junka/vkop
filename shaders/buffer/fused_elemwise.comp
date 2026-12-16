@@ -86,6 +86,17 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define OP_SILU    14  // unary, a * sigmoid(a) — silu/gelu-swish in ONE word
 #define OP_MIN     15  // binary min(a, b)
 #define OP_MAX     16  // binary max(a, b)
+// Unary ops added for the common export decompositions. Each one was a separate
+// dispatch before: Abs/Log/Round/Floor/Sign/LeakyRelu appear in normalisation
+// and clamping code, and Softplus is the primitive a GELU/ELU approximation is
+// written from. They are unary, so b is unused.
+#define OP_ABS      17  // unary, abs(a)
+#define OP_LOG      18  // unary, log(a)
+#define OP_FLOOR    19  // unary, floor(a)
+#define OP_ROUND    20  // unary, round-half-to-even (ONNX Round), not round()
+#define OP_LEAKY    21  // unary, leaky_relu(a, alpha) — alpha in b's slot
+#define OP_SOFTPLUS 22  // unary, log(1 + exp(a)) with the large-a shortcut
+#define OP_SIGN     23  // unary, sign(a)
 
 #ifdef BDA
 #extension GL_EXT_buffer_reference : require
@@ -208,6 +219,20 @@ float apply_op(int oc, float av, float bv) {
     if (oc == OP_WHERE)    return (bv != 0.0) ? av : 0.0;
     if (oc == OP_MIN)      return min(av, bv);
     if (oc == OP_MAX)      return max(av, bv);
+    if (oc == OP_ABS)      return abs(av);
+    if (oc == OP_LOG)      return log(av);
+    if (oc == OP_FLOOR)    return floor(av);
+    // ONNX Round is round-half-to-EVEN, which is GLSL's roundEven, not round()
+    // (round() is half-away-from-zero; they differ at every exact .5).
+    if (oc == OP_ROUND)    return roundEven(av);
+    // LeakyRelu's alpha rides in b's slot as a scalar operand (see the host's
+    // fold: it appends the attribute value to the scalars block).
+    if (oc == OP_LEAKY)    return av >= 0.0 ? av : av * bv;
+    // Softplus(a) = log(1 + exp(a)); for large a exp overflows, and the identity
+    // log(1+exp(a)) = a + log(1+exp(-a)) keeps it finite there.
+    if (oc == OP_SOFTPLUS) return av > 20.0 ? av + log(1.0 + exp(-av))
+                                            : log(1.0 + exp(av));
+    if (oc == OP_SIGN)     return av > 0.0 ? 1.0 : (av < 0.0 ? -1.0 : 0.0);
     return 0.0;
 }
 
@@ -412,6 +437,17 @@ vec2 apply_op2(int oc, vec2 av, vec2 bv) {
     if (oc == OP_WHERE)    return vec2(bv.x != 0.0 ? av.x : 0.0, bv.y != 0.0 ? av.y : 0.0);
     if (oc == OP_MIN)      return min(av, bv);
     if (oc == OP_MAX)      return max(av, bv);
+    if (oc == OP_ABS)      return abs(av);
+    if (oc == OP_LOG)      return log(av);
+    if (oc == OP_FLOOR)    return floor(av);
+    if (oc == OP_ROUND)    return roundEven(av);
+    if (oc == OP_LEAKY)    return vec2(av.x >= 0.0 ? av.x : av.x * bv.x,
+                                       av.y >= 0.0 ? av.y : av.y * bv.y);
+    if (oc == OP_SOFTPLUS) return vec2(
+        av.x > 20.0 ? av.x + log(1.0 + exp(-av.x)) : log(1.0 + exp(av.x)),
+        av.y > 20.0 ? av.y + log(1.0 + exp(-av.y)) : log(1.0 + exp(av.y)));
+    if (oc == OP_SIGN)     return vec2(av.x > 0.0 ? 1.0 : (av.x < 0.0 ? -1.0 : 0.0),
+                                       av.y > 0.0 ? 1.0 : (av.y < 0.0 ? -1.0 : 0.0));
     return vec2(0.0);
 }
 

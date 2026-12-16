@@ -103,8 +103,12 @@ _REDUCE_OPS = {
 _FE_BINARY = {1: "Add", 2: "Sub", 3: "Mul", 4: "Div", 5: "Pow", 15: "Min",
               16: "Max"}
 _FE_UNARY = {6: "Sqrt", 7: "Sigmoid", 8: "Neg", 9: "Exp", 10: "Tanh",
-             13: "Erf"}
+             13: "Erf", 17: "Abs", 18: "Log", 19: "Floor", 20: "Round",
+             22: "Softplus", 23: "Sign"}
 _FE_CAST, _FE_SILU = 11, 14
+# LeakyRelu's alpha is an ONNX attribute, but the register program carries it
+# as a scalar OPERAND in b's slot (optimizer._FUSED_SCALAR_ATTR).
+_FE_SCALAR_ATTR = {21: "LeakyRelu"}
 
 
 def _tname(td) -> str:
@@ -639,6 +643,13 @@ class _Lowerer:
                 r = self.silu(operand(a), out)
             elif oc == _FE_CAST:
                 r = self.emit("Identity", [operand(a)], out)
+            elif oc in _FE_SCALAR_ATTR:
+                if b < 100:
+                    raise LoweringError(
+                        f"FusedElemwise op code {oc} needs its scalar operand "
+                        f"(b={b}) to come from the scalars block")
+                r = self.emit(_FE_SCALAR_ATTR[oc], [operand(a)], out,
+                              alpha=float(scalars[b - 100]))
             else:
                 raise LoweringError(f"FusedElemwise op code {oc} not lowered")
             regs[dst] = r

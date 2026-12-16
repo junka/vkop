@@ -1139,6 +1139,18 @@ class UnknownFusedOpError(RuntimeError):
     """
 
 
+class GraphIntegrityError(RuntimeError):
+    """A pass left the graph unsound (stranded input/output/op type).
+
+    Raised by MultiRoundOptimizer._audit_graph straight after the pass that did
+    it, so the message can name the pass. Deliberately fatal: unlike an
+    exception thrown out of a folder (which is rolled back and the pass skipped,
+    because that pass declared itself unable to match), this is a pass that
+    REPORTED success while having broken the graph -- carrying on would hide
+    that.
+    """
+
+
 @dataclass
 class OptimizationStats:
     """Class for storing optimization statistics."""
@@ -1188,10 +1200,138 @@ def _check_no_unknown_op(pass_name, dag_model, nodes_before):
             )
 
 
+# Pass ordering, in two levels.
+#
+# The registry used to order passes purely by an integer `priority`, and the
+# integers collided: 55 registrations carried 33 distinct values, with 100
+# claimed by five passes and 75 by five more. On a collision the effective
+# order was whatever order register_pass happened to see, so the sequence a
+# conversion actually ran was not readable from the registration site -- the
+# only record of it was the prose above each pass ("must run before
+# fuse_elemwise_chain (60)").
+#
+# A `PassTier` names the intent (what a pass needs to be true about the graph
+# when it runs) and fixes the order BETWEEN intents; `priority` now only
+# breaks ties INSIDE one tier, which is the one place a fine-grained number
+# still makes sense and where it no longer silently reorders unrelated passes.
+#
+# Tiers run in the order they are listed below. `priority` orders passes
+# *inside* one tier and nothing else, so two passes whose priorities collide
+# can no longer swap each other's position across the whole pipeline.
+#
+# The names are plain strings rather than enum members so a mis-spelled tier is
+# a KeyError at registration (loud, immediate) instead of an accidental new
+# tier sorting somewhere arbitrary.
+class PassTier:
+    """Graph-shape contract a pass needs, and its place in the fixed order."""
+
+    # Drop no-op structure. Nothing has been rewritten yet, so every later
+    # tier may assume the graph has been through a pass that deletes Identity
+    # / redundant Cast / a nop Reshape.
+    CLEANUP = "cleanup"
+
+    # dtype-domain surgery: fp32 islands, cast-wrapped inner ops. Runs after
+    # CLEANUP so a Cast that only existed to undo a deleted nop is already
+    # gone, and before the fusions that would otherwise swallow the island's
+    # boundary Casts.
+    DTYPE_DOMAIN = "dtype-domain"
+
+    # Layout/alias folds -- Transpose into an attribute, Expand that only
+    # broadcasts, unit-axis Transpose -> Reshape, redundant Shape. These change
+    # what a tensor *is* (rank/stride) without changing what it computes, and
+    # the pattern fusions read ranks off the folded form.
+    LAYOUT = "layout"
+
+    # Conv-family folds. They consume the Conv/BN/Add/activation chain and must
+    # be complete (including the whole-input Conv -> MatMul lowering) before
+    # CONV_LAYOUT labels whatever Convs survive.
+    CONV = "conv"
+
+    # Conv weight-image layout: an annotation over the survivors, not a
+    # rewrite. Must see every Conv that will ship, and nothing after it may
+    # create one.
+    CONV_LAYOUT = "conv-layout"
+
+    # Norm / rope / reduce / Gemm lowerings: the "one math op per dispatch"
+    # folds that the attention and matmul-epilogue tiers then read.
+    NORM_ROPE = "norm-rope"
+
+    # Attention: the MatMul/Softmax/MatMul fold, the KV-cache rewire, the
+    # seq-major head fold, the QKV component split. Needs NORM_ROPE's RMSNorm
+    # and RotaryEmbedding nodes to exist, and the K Transpose already folded
+    # into transB.
+    ATTENTION = "attention"
+
+    # MatMul epilogue folds -- swiglu gate/up/down, column bias/scale.
+    # Attach to a MatMul already in its final shape (transB set, any QDQ
+    # payload folded in). Before ELEMWISE because the gate/up/down matchers
+    # need to see the Sigmoid/Mul chain as separate nodes; after it, those
+    # nodes are one FusedElemwise and the pattern is gone.
+    MATMUL_EPILOGUE = "matmul-epilogue"
+
+    # The generic elemwise chain fuser. Deliberately LAST among the rewrites
+    # that SWALLOW patterns: it will consume anything the more specific passes
+    # above failed to claim, so running it earlier would starve them.
+    ELEMWISE = "elemwise"
+
+    # Folds that read a FusedElemwise ELEMWISE produced (the scale+bias
+    # epilogue attaches to a MatMul once the Mul/Add chain around it has
+    # collapsed into one node). Must sort after ELEMWISE for that reason --
+    # merging it into MATMUL_EPILOGUE would run it before the chain exists.
+    POST_ELEMWISE = "post-elemwise"
+
+    # Delete-dead-node bookkeeping, after every rewrite, so it sees the
+    # orphans they created.
+    PRUNE = "prune"
+
+    # Declared-form insertions that happen once the graph is final (logits
+    # last-row). Before PRUNE: the three initializers the declared form
+    # inserts have to be in place for the same round's materialization, and
+    # the slice must be inserted while the LM head MatMul is still the last
+    # node that wants to fold into it.
+    DECLARED_FORM = "declared-form"
+
+    ORDER = (CLEANUP, DTYPE_DOMAIN, LAYOUT, CONV, CONV_LAYOUT, NORM_ROPE,
+             ATTENTION, MATMUL_EPILOGUE, ELEMWISE, POST_ELEMWISE, DECLARED_FORM,
+             PRUNE)
+    _RANK = {tier: rank for rank, tier in enumerate(ORDER)}
+
+    @classmethod
+    def rank(cls, tier: str) -> int:
+        """Position of a tier in the fixed order (lower runs first)."""
+        return cls._RANK[tier]
+
+
 class OptimizationPass:
-    def __init__(self, name: str, priority: int = 0):
+    def __init__(self, name: str, priority: int = 0, tier: str = "cleanup"):
         self.name = name
         self.priority = priority
+        # Which graph-shape contract this pass needs. Ordered by PassTier.rank,
+        # NOT by `priority` -- see the PassTier comment. The default is the
+        # tier that makes the fewest assumptions, so a pass registered without
+        # naming one can only remove no-op nodes, never reorder the fusions.
+        self.tier = tier
+        # Registry position, filled by register_pass. It is the FINAL sort key,
+        # so two passes with the same tier and priority keep the order the
+        # registry lists them in -- which is the order this pipeline had before
+        # tiers existed. That matters where the order is load-bearing but the
+        # priority never said so: fuse_swiglu_down_proj must run before
+        # fuse_col_scale (both were 62), because a column scale attached to the
+        # down-projection MatMul gives it a third input and the down fold then
+        # declines it (`len(inputs) != 2`), silently losing the fold.
+        self.seq = 0
+
+    @property
+    def order_key(self):
+        """(tier rank, -priority, registry position): the optimizer's sort key.
+
+        Tier decides the order BETWEEN passes with different graph-shape
+        requirements; priority and then registry position order passes that
+        share one. All three components are visible at the registration site,
+        which is the whole point -- the old key was a single colliding integer,
+        so the real order was an accident of append order.
+        """
+        return (PassTier.rank(self.tier), -self.priority, self.seq)
 
     def apply(self, dag_model) -> bool:
         raise NotImplementedError("Subclass must implement this method")
@@ -1201,8 +1341,9 @@ class OptimizationPass:
 
 
 class PatternBasedFusionPass(OptimizationPass):
-    def __init__(self, name: str, pattern_matcher: Callable, folder: Callable, priority: int = 0):
-        super().__init__(name, priority)
+    def __init__(self, name: str, pattern_matcher: Callable, folder: Callable,
+                 priority: int = 0, tier: str = "cleanup"):
+        super().__init__(name, priority, tier)
         self.pattern_matcher = pattern_matcher
         self.folder = folder
 
@@ -1244,7 +1385,8 @@ class ConvWeightLayoutPass(OptimizationPass):
     _OPS = ("Conv", "Conv2d")
 
     def __init__(self, priority: int = 71):
-        super().__init__("annotate_conv_weight_layout", priority)
+        super().__init__("annotate_conv_weight_layout", priority,
+                         tier=PassTier.CONV_LAYOUT)
 
     @staticmethod
     def _weight_rank(dag_model, producer, weight_name):
@@ -1332,8 +1474,15 @@ class MultiRoundOptimizer:
             else:
                 print(f"[ablate] fusion pass disabled by VKOP_NO_FUSIONS: {pass_instance.name}")
                 return
+        pass_instance.seq = len(self.passes)
         self.passes.append(pass_instance)
-        self.passes.sort(key=lambda p: p.priority, reverse=True)
+        # Tier first, then priority within it, then registry position. See
+        # PassTier: priority used to be the sole key and collided across
+        # unrelated passes, so the effective order was whatever order appends
+        # happened in. Now the tier states the cross-pass dependency and the
+        # registry order only settles ties, exactly as it effectively did
+        # before -- but now every component is visible at the call site.
+        self.passes.sort(key=lambda p: p.order_key)
 
     def warn_unknown_disabled(self, env_var="VKOP_NO_FUSIONS"):
         """Name the ablation entries that match no pass, and return them.
@@ -1346,6 +1495,96 @@ class MultiRoundOptimizer:
         if stray:
             print(f"[ablate] {env_var} names no registered pass: {stray}")
         return stray
+
+    def _audit_graph(self, dag_model, pass_name, before):
+        """Fail the conversion if `pass_name` left the graph unsound.
+
+        Three invariants, all of which the runtime would otherwise absorb
+        silently or the writer would only report at the very end:
+
+          * no input reads a tensor nothing produces. The runtime binds such an
+            input to an empty buffer and the kernel reads zeros -- the wrong
+            answer, with no failure anywhere.
+          * every graph output still has a producer. Otherwise the liveness
+            prune seeds from an empty set and drops the WHOLE graph.
+          * every node the pass ADDED has an op_type ops/Ops.hpp knows. An
+            unknown name resolves to OpType::UNKNOWN and the runtime skips the
+            node, which is how a delete-only fusion pass used to silently remove
+            real computation.
+
+        Both "stranded" checks report only strands this pass INTRODUCED, by
+        diffing the tensor NAMES against the same check taken before it ran. A
+        hand-built DAG can name a tensor nothing produces (a test fixture's `w`,
+        an input the caller simply did not register); that is the fixture's
+        shape, not the pass's doing, and the write-time integrity check still
+        reports it. Comparing names rather than (node, tensor) pairs matters for
+        a fold that re-parents a read: logits_last_row inserts a Slice that
+        consumes the LM head's input, so the same already-unproduced `act`
+        simply acquired a new reader -- not a new strand.
+
+        The op check is scoped to added nodes, matching `_check_no_unknown_op`:
+        an unknown op already present in the input graph is the runtime's
+        long-standing skip-and-continue behaviour and not this audit's business
+        (a traced HF graph legitimately carries Exp, which has no kernel).
+
+        All three are hard errors. An earlier version printed the first one and
+        carried on, on the theory that a bug in one fusion should not fail a
+        conversion that might otherwise be fine -- but a graph with a stranded
+        input or output is never fine, and the cost of finding out later (a
+        wrong-number artifact, or a failure at write time naming no pass) is far
+        higher than a conversion that stops and says which pass did it.
+        """
+        struct_before, out_before, nodes_before = before[:3]
+        views_before = before[3] if len(before) > 3 else frozenset()
+        stranded = [s for s in dag_model.dangling_inputs()
+                    if s[1] not in struct_before]
+        if stranded:
+            node_name, input_name = stranded[0]
+            raise GraphIntegrityError(
+                f"pass '{pass_name}' left {len(stranded)} input(s) reading a "
+                f"tensor nothing produces, e.g. {node_name} <- {input_name}. "
+                f"The runtime binds such an input to an empty buffer and the "
+                f"kernel reads zeros, so this is a silent wrong answer, not a "
+                f"crash. The pass must rebind every consumer of a tensor whose "
+                f"producer it deletes.")
+        stranded_out = [o for o in dag_model.dangling_outputs()
+                        if o not in out_before]
+        if stranded_out:
+            raise GraphIntegrityError(
+                f"pass '{pass_name}' deleted the producer of "
+                f"{len(stranded_out)} graph output(s): {stranded_out[:5]}. The "
+                f"liveness prune would then drop the whole graph and the "
+                f"conversion would ship an artifact with no nodes. A fold must "
+                f"either keep the node writing that name or hand the name to "
+                f"its replacement.")
+        unknown = sorted({dag_model.nodes[n].op_type
+                          for n in set(dag_model.nodes) - before[2]
+                          if dag_model.nodes[n].op_type not in RUNTIME_OPS})
+        if unknown:
+            raise GraphIntegrityError(
+                f"pass '{pass_name}' added node(s) of op type(s) the runtime "
+                f"cannot build: {unknown}. They would resolve to "
+                f"OpType::UNKNOWN and be skipped at load, leaving their outputs "
+                f"uninitialized.")
+        # A consumer's recorded input shape must describe the same number of
+        # elements the producer writes. Ranks may differ (an aliasing pass
+        # re-spells a view on purpose and reshape_view honours it), but a
+        # different element count means the kernel walks the buffer at the wrong
+        # stride and reads the wrong numbers -- silently. Only strands this pass
+        # INTRODUCED are reported, so a hand-built fixture's own inconsistency
+        # is not attributed to it.
+        bad_views = [v for v in FusionOptimizer.audit_view_contract(dag_model)
+                     if (v[0], v[2], tuple(v[3]), tuple(v[4]))
+                     not in views_before]
+        if bad_views:
+            node_name, idx, tensor, want, have = bad_views[0]
+            raise GraphIntegrityError(
+                f"pass '{pass_name}' left {len(bad_views)} input reference(s) "
+                f"whose element count disagrees with the producer, e.g. "
+                f"{node_name} input {idx} '{tensor}' declares {want} but its "
+                f"producer writes {have}. The runtime reshapes each input to "
+                f"the shape its consumer recorded, and a mismatched element "
+                f"count makes that a wrong-stride read (a silent wrong answer).")
 
     def optimize(self, dag_model, verbose: bool = True) -> OptimizationStats:
         self.stats = OptimizationStats()
@@ -1364,38 +1603,67 @@ class MultiRoundOptimizer:
                 print(f"\n=== {round_idx + 1} round Optimization ===")
 
             for opt_pass in self.passes:
+                before = (frozenset(n for _, n in dag_model.dangling_inputs()),
+                          frozenset(dag_model.dangling_outputs()),
+                          frozenset(dag_model.nodes),
+                          frozenset((v[0], v[2], tuple(v[3]), tuple(v[4]))
+                                    for v in
+                                    FusionOptimizer.audit_view_contract(
+                                        dag_model)))
+                snapshot = dag_model.snapshot_nodes()
                 try:
                     fused = opt_pass.apply(dag_model)
-                    if fused:
-                        round_changed = True
-                        self.stats.passes_applied.append(opt_pass.name)
-                        self.stats.patterns_fused[opt_pass.name] = (
-                            self.stats.patterns_fused.get(opt_pass.name, 0) + fused)
-
-                        if verbose:
-                            current_nodes = len(dag_model.nodes)
-                            print(
-                                f"  ✓ {opt_pass.name} match "
-                                f"({fused} fused, Current Nodes: {current_nodes})"
-                            )
-                            stranded = dag_model.dangling_inputs()
-                            if stranded:
-                                node_name, input_name = stranded[0]
-                                print(
-                                    f"    ! {len(stranded)} dangling input(s) after "
-                                    f"{opt_pass.name}, e.g. {node_name} <- {input_name}"
-                                )
-
+                except UnknownFusedOpError:
+                    # Not recoverable by skipping the pass: the message names an
+                    # op the runtime cannot build, and quietly continuing would
+                    # ship a graph missing whatever that op was meant to compute.
+                    # It is still raised (not swallowed) -- but from a graph
+                    # rolled back to the pass's entry state, so the error does
+                    # not also look like a corrupted graph when it is reported.
+                    dag_model.restore_nodes(snapshot)
+                    raise
                 except Exception as e:
-                    if isinstance(e, UnknownFusedOpError):
-                        # Not recoverable: the pass already rewrote the graph.
-                        raise
+                    # A folder that raises is a folder that may have got
+                    # half-way: 79 of the DELETEs in this file are unguarded, so
+                    # a node can already be gone when the exception escapes (the
+                    # old code swallowed the traceback and carried on with the
+                    # mutated graph, which is how a bug turns into a silently
+                    # wrong artifact instead of a failed conversion).
+                    #
+                    # The pass's contract is all-or-nothing, so undo whatever it
+                    # did: restore every node it removed from its own snapshot
+                    # and drop whatever it added. That is cheaper and far more
+                    # reliable than asking 55 folders to be transactional.
+                    dag_model.restore_nodes(snapshot)
                     if verbose:
-                        print(f"  ✗ {opt_pass.name} Fail: {str(e)}")
-                    import traceback
-
-                    traceback.print_exc()
+                        print(f"  ✗ {opt_pass.name} failed, graph rolled back: "
+                              f"{e}")
+                        import traceback
+                        traceback.print_exc()
                     continue
+
+                if fused:
+                    round_changed = True
+                    self.stats.passes_applied.append(opt_pass.name)
+                    self.stats.patterns_fused[opt_pass.name] = (
+                        self.stats.patterns_fused.get(opt_pass.name, 0) + fused)
+
+                    if verbose:
+                        current_nodes = len(dag_model.nodes)
+                        print(
+                            f"  ✓ {opt_pass.name} match "
+                            f"({fused} fused, Current Nodes: {current_nodes})"
+                        )
+                # Audit after every pass that changed the graph -- including one
+                # that reported 0 but touched something. A fold that deletes a
+                # producer without rebinding its consumers binds those inputs to
+                # an empty buffer at run time (the kernel reads zeros), and a
+                # fold that deletes the producer of a graph output makes the
+                # conversion fail much later, at write time, with nothing
+                # pointing at the pass that did it. Both are hard errors here so
+                # they name the pass.
+                if fused or set(dag_model.nodes) != before[2]:
+                    self._audit_graph(dag_model, opt_pass.name, before)
 
             if not round_changed:
                 if verbose:
@@ -1455,6 +1723,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_identity,
                 FusionOptimizer.fold_identity,
                 priority=100,
+                tier=PassTier.CLEANUP,
             )
         )
 
@@ -1464,6 +1733,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_redundant_cast,
                 FusionOptimizer.fold_redundant_cast,
                 priority=100,
+                tier=PassTier.CLEANUP,
             )
         )
         optimizer.register_pass(
@@ -1472,6 +1742,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_cast_cast_chain,
                 FusionOptimizer.fold_cast_cast_chain,
                 priority=99,
+                tier=PassTier.DTYPE_DOMAIN,
             )
         )
         optimizer.register_pass(
@@ -1480,6 +1751,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_cast_wrapped_softmax,
                 FusionOptimizer.fold_cast_wrapped_softmax,
                 priority=98,
+                tier=PassTier.DTYPE_DOMAIN,
             )
         )
         # The MoE router's island: Cast(f16->f32) -> Softmax -> TopK, values
@@ -1491,6 +1763,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_fp32_router_island,
                 FusionOptimizer.fold_fp32_router_island,
                 priority=97,
+                tier=PassTier.DTYPE_DOMAIN,
             )
         )
         optimizer.register_pass(
@@ -1499,6 +1772,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_softmax_topk,
                 FusionOptimizer.fold_softmax_topk,
                 priority=96,
+                tier=PassTier.NORM_ROPE,
             )
         )
         optimizer.register_pass(
@@ -1515,6 +1789,7 @@ class FusionOptimizer:
                 # 332 vs ~72 ms per step.) Also before fuse_elemwise_chain
                 # (60), which would otherwise swallow the up-cast.
                 priority=97,
+                tier=PassTier.DTYPE_DOMAIN,
             )
         )
         optimizer.register_pass(
@@ -1523,6 +1798,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_cast_wrapped_layernorm,
                 FusionOptimizer.fold_cast_wrapped_layernorm,
                 priority=98,
+                tier=PassTier.DTYPE_DOMAIN,
             )
         )
         optimizer.register_pass(
@@ -1531,6 +1807,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_redundant_shape,
                 FusionOptimizer.fold_redundant_shape,
                 priority=97,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1540,6 +1817,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_expand_negone_guard,
                 FusionOptimizer.fold_expand_negone_guard,
                 priority=96,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1554,6 +1832,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_repeat_kv_expand,
                 FusionOptimizer.fold_repeat_kv_expand,
                 priority=84,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1563,6 +1842,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_aliasable_squeeze_unsqueeze,
                 FusionOptimizer.fold_aliasable_squeeze_unsqueeze,
                 priority=95,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1572,6 +1852,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_unsqueeze,
                 FusionOptimizer.fold_unsqueeze,
                 priority=100,
+                tier=PassTier.CLEANUP,
             )
         )
 
@@ -1581,6 +1862,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_squeeze,
                 FusionOptimizer.fold_squeeze,
                 priority=100,
+                tier=PassTier.CLEANUP,
             )
         )
 
@@ -1590,6 +1872,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_redundant_reshape,
                 FusionOptimizer.fold_redundant_reshape,
                 priority=100,
+                tier=PassTier.CLEANUP,
             )
         )
 
@@ -1599,6 +1882,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_conv_bn,
                 FusionOptimizer.fold_conv_bn,
                 priority=90,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1608,6 +1892,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_add_bias,
                 FusionOptimizer.fold_add_bias,
                 priority=88,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1617,6 +1902,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_gated_conv,
                 FusionOptimizer.fold_gated_conv,
                 priority=90,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1626,6 +1912,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_conv_activation,
                 FusionOptimizer.fold_conv_activation,
                 priority=85,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1635,6 +1922,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_reducemean_reshape,
                 FusionOptimizer.fold_reducemean_reshape,
                 priority=75,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1644,6 +1932,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_reduce_ops,
                 FusionOptimizer.fold_reduce_ops,
                 priority=75,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1653,6 +1942,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_gap_conv,
                 FusionOptimizer.fold_gap_conv,
                 priority=75,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1667,6 +1957,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_gemm_to_matmul,
                 FusionOptimizer.fold_gemm_to_matmul,
                 priority=70,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1686,6 +1977,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_single_patch_conv,
                 FusionOptimizer.fold_single_patch_conv_to_matmul,
                 priority=73,
+                tier=PassTier.CONV,
             )
         )
 
@@ -1699,16 +1991,18 @@ class FusionOptimizer:
 
         # 常量索引 Gather：单位轴 + 标量索引 → Squeeze（下一轮被别名成 view，
         # 0 dispatch），索引恰是 [0..n-1] → Identity，常量表切片 → 转换期物化成
-        # initializer（表随之消失）。priority 72 排在 fuse_kv_cache_append(74)
-        # 之下：KV 轮的 Gather(cache, 0/1, axis=1) 也是常量索引，但必须先让那条
-        # 融合拿到手 —— 它把整轮 KV 拷贝折成 0 dispatch（长上下文下占一轮的
-        # 48-71%），早折就把它拆散了。
+        # initializer（表随之消失）。排在 fuse_kv_cache_append 之下：KV 轮的
+        # Gather(cache, 0/1, axis=1) 也是常量索引，但必须先让那条融合拿到手
+        # —— 它把整轮 KV 拷贝折成 0 dispatch（长上下文下占一轮的 48-71%），
+        # 早折就把它拆散了。这也是它属于 ATTENTION 层而不属于 NORM_ROPE 的
+        # 原因：优先级只能在同一层内排序，跨层的先后由 PassTier.ORDER 决定。
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "fold_const_index_gather",
                 FusionOptimizer.match_const_index_gather,
                 FusionOptimizer.fold_const_index_gather,
                 priority=72,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1718,6 +2012,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_isnan_where_softmax,
                 FusionOptimizer.fold_isnan_where_softmax,
                 priority=75,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1727,6 +2022,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_rotary_embedding,
                 FusionOptimizer.fold_rotary_embedding,
                 priority=80,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1740,6 +2036,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_split_rope,
                 FusionOptimizer.fold_split_rope,
                 priority=79,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1755,6 +2052,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_transpose_into_rotary,
                 FusionOptimizer.fold_transpose_into_rotary,
                 priority=79,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1769,6 +2067,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_unsqueeze_into_rotary,
                 FusionOptimizer.fold_unsqueeze_into_rotary,
                 priority=78,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1785,6 +2084,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_cast_into_rotary,
                 FusionOptimizer.fold_cast_into_rotary,
                 priority=77,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1800,6 +2100,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_unsqueeze_eliminate,
                 FusionOptimizer.fold_unsqueeze_eliminate,
                 priority=76,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1814,6 +2115,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_rms_norm,
                 FusionOptimizer.fold_rms_norm,
                 priority=82,
+                tier=PassTier.NORM_ROPE,
             )
         )
         # After fuse_rms_norm (needs its RMSNorm nodes), before
@@ -1825,6 +2127,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_residual_rmsnorm,
                 FusionOptimizer.fold_residual_rmsnorm,
                 priority=81,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -1838,6 +2141,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_transpose_into_matmul,
                 FusionOptimizer.fold_transpose_into_matmul,
                 priority=85,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1853,6 +2157,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_qdq_weight_into_matmul,
                 FusionOptimizer.fold_qdq_weight_into_matmul,
                 priority=86,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -1862,6 +2167,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_attention,
                 FusionOptimizer.fold_attention,
                 priority=75,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1878,6 +2184,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_kv_cache_append,
                 FusionOptimizer.fold_kv_cache_append,
                 priority=74,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1896,6 +2203,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_attention_seq_major,
                 FusionOptimizer.fold_attention_seq_major,
                 priority=73,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1914,6 +2222,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_qkv_components,
                 FusionOptimizer.fold_qkv_components,
                 priority=72,
+                tier=PassTier.ATTENTION,
             )
         )
 
@@ -1941,6 +2250,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_swiglu_down_proj,
                 FusionOptimizer.fold_swiglu_down_proj,
                 priority=62,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -1954,6 +2264,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_broadcast_expand,
                 FusionOptimizer.fold_broadcast_expand,
                 priority=89,
+                tier=PassTier.LAYOUT,
             )
         )
         # A Transpose that only moves size-1 axes does not move a byte: the
@@ -1965,6 +2276,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_unit_axis_transpose,
                 FusionOptimizer.fold_unit_axis_transpose,
                 priority=89,
+                tier=PassTier.LAYOUT,
             )
         )
 
@@ -1984,6 +2296,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_swiglu_gate_up,
                 FusionOptimizer.fold_swiglu_gate_up,
                 priority=63,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -1997,6 +2310,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_hadamard_matmul,
                 FusionOptimizer.fold_hadamard_matmul,
                 priority=64,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -2012,6 +2326,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_swiglu_interleaved,
                 FusionOptimizer.fold_swiglu_interleaved,
                 priority=64,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -2027,6 +2342,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_col_bias,
                 FusionOptimizer.fold_col_bias,
                 priority=63,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -2041,6 +2357,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_col_scale,
                 FusionOptimizer.fold_col_scale,
                 priority=62,
+                tier=PassTier.MATMUL_EPILOGUE,
             )
         )
 
@@ -2054,6 +2371,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_fuse_elemwise_chain,
                 FusionOptimizer.fold_fuse_elemwise_chain,
                 priority=60,
+                tier=PassTier.ELEMWISE,
             )
         )
 
@@ -2072,6 +2390,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_scale_bias_into_matmul,
                 FusionOptimizer.fold_scale_bias_into_matmul,
                 priority=59,
+                tier=PassTier.POST_ELEMWISE,
             )
         )
 
@@ -2083,6 +2402,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_skip_layernorm,
                 FusionOptimizer.fold_skip_layernorm,
                 priority=90,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -2095,6 +2415,26 @@ class FusionOptimizer:
                 FusionOptimizer.match_layernorm_scale,
                 FusionOptimizer.fold_layernorm_scale,
                 priority=61,
+                tier=PassTier.NORM_ROPE,
+            )
+        )
+
+        # Decomposed LayerNorm: the opset<17 / tf2onnx spelling
+        # ReduceMean -> Sub -> Mul/Pow -> ReduceMean -> [Add(eps)] -> Sqrt ->
+        # Div -> [Mul(w)] -> [Add(b)] collapses to one LayerNormalization.
+        # Runs high in NORM_ROPE so the affine Mul/Add are still separate nodes
+        # for the walk to see (fuse_elemwise_chain at 60 would otherwise have
+        # already fused the tail into a FusedElemwise). Below fuse_skip_layernorm
+        # / fuse_layernorm_scale: those match a real LayerNormalization, so this
+        # pass creating one lets them fold the residual or the adaLN scale in
+        # the same multi-round sweep.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_decomposed_layernorm",
+                FusionOptimizer.match_decomposed_layernorm,
+                FusionOptimizer.fold_decomposed_layernorm,
+                priority=88,
+                tier=PassTier.NORM_ROPE,
             )
         )
 
@@ -2125,6 +2465,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_prune_and_materialize,
                 FusionOptimizer.fold_prune_and_materialize,
                 priority=0,
+                tier=PassTier.PRUNE,
             )
         )
 
@@ -2139,6 +2480,7 @@ class FusionOptimizer:
                 FusionOptimizer.match_logits_last_row,
                 FusionOptimizer.fold_logits_last_row,
                 priority=1,
+                tier=PassTier.DECLARED_FORM,
             )
         )
 
@@ -2171,6 +2513,138 @@ class FusionOptimizer:
                 consumers[input_tensor["name"]].append((node, idx))
 
         return producer, consumers
+
+    @staticmethod
+    def single_consumer(dag_model, consumers, name):
+        """The one node that reads `name`, or None if zero or several do.
+
+        A graph OUTPUT counts as a reader. Every fold here deletes the node that
+        wrote some tensor, and a graph output's name is not something a deleted
+        producer can hand to a replacement: the artifact's I/O contract says
+        that name must still be produced. Counting only node inputs therefore
+        made "single consumer" mean "only one *node* reads it", which is not the
+        same thing once the tensor is also exported.
+
+        The failure that motivated this: an `Add(A,B) -> mid`, `Mul(mid,A) ->
+        out` chain with `mid` also declared a graph output. fuse_elemwise_chain
+        saw a single consumer, folded both ops into one FusedElemwise, and the
+        conversion then died in check_graph_not_hollow ("graph output 'mid' has
+        no producer"). That is a loud failure, but it is a fold that should
+        never have matched -- and it costs a whole conversion run to find out.
+
+        Callers that want the raw node-index-list shape keep using the
+        consumers table directly; this helper exists so the "a graph output is
+        also a reader" rule has ONE implementation instead of being re-derived
+        (or forgotten) inside every matcher.
+        """
+        cs = consumers.get(name, [])
+        if len(cs) != 1:
+            return None
+        if any(o.get("name") == name
+               for o in getattr(dag_model, "outputs", [])):
+            return None
+        return cs[0][0]
+
+    # ---- Shape reads: ask the producer, not the copy on the consumer ----
+    # Every node stores a COPY of its inputs' tensor dicts (`{"name", "shape",
+    # "dtype"}`). A fold that rewrites a producer's own `outputs[i]["shape"]`
+    # therefore leaves every consumer holding the old value, and each matcher
+    # that wants a shape has to remember to look through the producer itself --
+    # some do, most do not. The failure mode is the one behind
+    # `shape-fold-unknown-rank-zero-dim` and `visual-static-grid-tile-unlowered`:
+    # a matcher reads a stale rank, decides the pattern does not apply, and the
+    # fold is silently lost (or, worse, applies against the wrong rank).
+    #
+    # These two helpers are the single place that answers "what shape does this
+    # tensor have", and they pierce through to the producer.
+    #
+    # They do NOT force the consumer's copy to equal the producer's: aliasing
+    # passes (fold_aliasable_squeeze_unsqueeze) deliberately give a reader a
+    # different RANK for the same tensor, and the runtime's reshape_view then
+    # reads it at that rank. Measured on the three DiT/text-encoder exports,
+    # every consumer/producer shape disagreement after fusion had the same
+    # element count and a different rank -- exactly that aliasing, and all of it
+    # from the aliasing pass. Element count is what a view must preserve, and
+    # that is what `audit_view_contract` checks.
+    @staticmethod
+    def producer_of(dag_model):
+        """{tensor name: (node, output index)} for every node output."""
+        out = {}
+        for node in dag_model.nodes.values():
+            for i, t in enumerate(node.outputs):
+                out[t["name"]] = (node, i)
+        return out
+
+    @staticmethod
+    def output_td(dag_model, producers, tensor_name):
+        """The tensor dict the PRODUCER declares for `tensor_name`.
+
+        Falls back to None when nothing produces it (a graph input, an
+        initializer, or a genuinely unproduced tensor). Callers that also want
+        graph inputs should use `tensor_shape`.
+        """
+        entry = producers.get(tensor_name)
+        return entry[0].outputs[entry[1]] if entry else None
+
+    @staticmethod
+    def tensor_shape(dag_model, producers, td):
+        """The shape of tensor dict `td`, read from its producer when there is
+        one, else from `td` itself (a graph input or an initializer reference).
+
+        Never returns the consumer's stale copy when a producer exists.
+        """
+        name = td["name"] if isinstance(td, dict) else str(td)
+        src = FusionOptimizer.output_td(dag_model, producers, name) or td
+        s = src.get("shape") if isinstance(src, dict) else None
+        return list(s) if isinstance(s, (list, tuple)) and s else None
+
+    @staticmethod
+    def _numel(shape):
+        """Element count of a static shape, or None if any dim is unknown."""
+        if not shape:
+            return None
+        n = 1
+        for d in shape:
+            if not isinstance(d, int) or d <= 0:
+                return None
+            n *= d
+        return n
+
+    @staticmethod
+    def audit_view_contract(dag_model):
+        """Input references that disagree with their producer's element count.
+
+        A consumer holds a copy of its input's shape, and a fold that re-spells
+        a tensor (a Reshape, a Squeeze alias) rewrites that copy. The runtime
+        binds each input by `reshape_view` to the shape its consumer recorded,
+        so the ONE thing that must hold is that both describe the same number of
+        elements -- a rank or dim split may legitimately differ. A disagreement
+        is a silent wrong answer (the kernel walks the buffer at the wrong
+        stride), so it is worth failing on rather than discovering later.
+
+        Returns [(consumer, input index, tensor, consumer shape, producer
+        shape)], empty when every reference is consistent. Shapes with an
+        unknown dim are skipped: nothing can be said about them here, and the
+        live tensor decides at run time.
+        """
+        producers = FusionOptimizer.producer_of(dag_model)
+        bad = []
+        for node in dag_model.nodes.values():
+            for i, td in enumerate(node.inputs):
+                entry = producers.get(td["name"])
+                if entry is None:
+                    continue
+                produced = entry[0].outputs[entry[1]]
+                want = FusionOptimizer._numel(
+                    td.get("shape") if isinstance(td, dict) else None)
+                have = FusionOptimizer._numel(
+                    produced.get("shape") if isinstance(produced, dict) else None)
+                if want is None or have is None or want == have:
+                    continue
+                bad.append((node.name, i, td["name"],
+                            list(td.get("shape") or []),
+                            list(produced.get("shape") or [])))
+        return bad
 
     @staticmethod
     def _bypass_value(dag_model, old: str, new: str) -> bool:
@@ -6165,6 +6639,347 @@ class FusionOptimizer:
         dag_model.nodes[fused.name] = fused
         return True
 
+    # ---- Decomposed LayerNorm ----
+    # opset<17 / tf2onnx / onnxsim-rerun exports write LayerNorm out as
+    # primitives instead of the fused op:
+    #
+    #   mean = ReduceMean(x, [-1], keepdims=1)
+    #   sub  = Sub(x, mean)
+    #   var  = ReduceMean(Mul(sub, sub), [-1], keepdims=1)
+    #   std  = Sqrt(Add(var, eps))
+    #   y    = Add(Mul(Div(sub, std), w), b)
+    #
+    # BERT / T5 / Whisper exports are all this shape, and skip_layernorm and
+    # layernorm_scale only fire on a real LayerNormalization node — so none of
+    # it used to fuse. Measured on a synthetic tf2onnx-style block, the other
+    # 55 passes left `Sub / Mul / Reduce / Reduce / FusedElemwise`: two full
+    # reductions plus three dispatches where one LayerNorm kernel does the job
+    # (ops/LayerNorm.hpp computes mean and var in one reduction pass).
+    #
+    # The spelling varies and every variant below is accepted:
+    #   * Sub(x, mean) and Sub(mean, x) (the latter negates the weight);
+    #   * Pow(sub, 2) and Mul(sub, sub) for the square;
+    #   * Div(sub, std) and Mul(sub, Reciprocal(std));
+    #   * optional fp32-promotion Cast at the head and narrowing Cast(s) at the
+    #     tail (promotion is exact, and the kernel accumulates in fp32 anyway);
+    #   * optional Mul(weight) / Add(bias) — a missing one becomes ones/zeros;
+    #   * ReduceMean, or the "Reduce" spelling unify_reduce_operators emits.
+    @staticmethod
+    def _const_float(dag_model, producer, tname):
+        """The value of a single-element float constant, or None.
+
+        Reads both an initializer (a TensorProto) and a `Constant` node, whose
+        `value` attribute the loader stores as an ndarray.
+        """
+        init = dag_model.initializers.get(tname)
+        if init is not None:
+            try:
+                arr = numpy_helper.to_array(init)
+                if arr.size == 1:
+                    return float(arr.reshape(-1)[0])
+            except Exception:
+                pass
+        cn = producer.get(tname)
+        if cn is not None and cn.op_type == "Constant":
+            v = cn.attributes.get("value")
+            if v is not None:
+                try:
+                    arr = np.asarray(v)
+                    if arr.size == 1:
+                        return float(arr.reshape(-1)[0])
+                except Exception:
+                    pass
+            if "value_float" in cn.attributes:
+                return float(cn.attributes["value_float"])
+        return None
+
+    @staticmethod
+    def _reduce_mean_axis(dag_model, node):
+        """(axis, ok) for a mean-reduction node, or (None, False).
+
+        Accepts both ReduceMean and the unified `Reduce` spelling, and both the
+        attribute and the initializer-input forms of `axes`.
+        """
+        if node.op_type == "Reduce":
+            if node.attributes.get("reduce_op") != "mean":
+                return None, False
+        elif node.op_type != "ReduceMean":
+            return None, False
+        if int(node.attributes.get("keepdims", 1)) != 1:
+            return None, False
+        axes = node.attributes.get("axes")
+        if axes is None and len(node.inputs) > 1:
+            arr = dag_model.initializers.get(node.inputs[1]["name"])
+            if arr is not None:
+                try:
+                    axes = numpy_helper.to_array(arr).tolist()
+                except Exception:
+                    axes = None
+        if axes is None:
+            axes = [-1]
+        if not isinstance(axes, (list, tuple)) or len(axes) != 1:
+            return None, False
+        return int(axes[0]), True
+
+    @staticmethod
+    def match_decomposed_layernorm(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+
+        def only(name):
+            return FusionOptimizer.single_consumer(dag_model, consumers, name)
+
+        def shape_of(td):
+            s = td.get("shape") if isinstance(td, dict) else None
+            return list(s) if isinstance(s, (list, tuple)) and s else None
+
+        matches = []
+        for rm in list(dag_model.nodes.values()):
+            axis, ok = FusionOptimizer._reduce_mean_axis(dag_model, rm)
+            if not ok or len(rm.outputs) != 1:
+                continue
+            # A mean over the trailing dims of a rank>=1 tensor whose width the
+            # export recorded concretely; without that the fold cannot build the
+            # ones/zeros weight (or check the affine's shape).
+            rm_in_shape = shape_of(rm.inputs[0])
+            if not rm_in_shape or not isinstance(rm_in_shape[-1], int) or \
+                    rm_in_shape[-1] <= 0:
+                continue
+            if axis not in (-1, len(rm_in_shape) - 1):
+                continue
+
+            # sub = Sub(x, mean) — or Sub(mean, x), which is the same thing
+            # negated. Anything else is not a centred activation.
+            sub = only(rm.outputs[0]["name"])
+            if sub is None or sub.op_type != "Sub" or len(sub.inputs) != 2:
+                continue
+            mean_name = rm.outputs[0]["name"]
+            others = [t for t in sub.inputs if t["name"] != mean_name]
+            if len(others) != 1:
+                continue
+            x_td = others[0]
+            reversed_sub = sub.inputs[0]["name"] != x_td["name"]
+            # The reduction must centre that same tensor.
+            if rm.inputs[0]["name"] != x_td["name"]:
+                continue
+
+            # The centred tensor `sub_out` feeds BOTH the square (for the
+            # variance) and the normalise step — two readers, so it is not a
+            # single-consumer tensor. What the fold needs is instead that every
+            # reader of it is part of the match, which the explicit walk below
+            # establishes: `sq` must be one of its readers, and `norm` must
+            # consume nothing but it and the std.
+            sub_out = sub.outputs[0]["name"]
+            # Dedup: Mul(sub, sub) reads it twice, and that is one reader.
+            sub_cons = list({id(c): c for c, _ in consumers.get(sub_out, [])}
+                            .values())
+            if not sub_cons:
+                continue
+
+            # var = ReduceMean(Mul(sub, sub)) or ReduceMean(Pow(sub, 2)).
+            sq = next((c for c in sub_cons if c.op_type in ("Mul", "Pow")), None)
+            if sq is None:
+                continue
+            if sq.op_type == "Mul":
+                if len(sq.inputs) != 2 or not all(
+                        t["name"] == sub_out for t in sq.inputs):
+                    continue
+            elif sq.op_type == "Pow":
+                if len(sq.inputs) != 2 or sq.inputs[0]["name"] != sub_out:
+                    continue
+                if FusionOptimizer._const_float(
+                        dag_model, producer, sq.inputs[1]["name"]) != 2.0:
+                    continue
+            else:
+                continue
+
+            var = only(sq.outputs[0]["name"])
+            if var is None:
+                continue
+            v_axis, ok = FusionOptimizer._reduce_mean_axis(dag_model, var)
+            if not ok or v_axis != axis:
+                continue
+
+            # eps: Add(var, c) then Sqrt, or Sqrt(var) directly (eps == 0).
+            eps = 0.0
+            cur = var.outputs[0]["name"]
+            add_eps = only(cur)
+            tail = [rm, sub, sq, var]
+            if add_eps is not None and add_eps.op_type == "Add" and \
+                    len(add_eps.inputs) == 2:
+                eps_val = None
+                for t in add_eps.inputs:
+                    if t["name"] == cur:
+                        continue
+                    eps_val = FusionOptimizer._const_float(
+                        dag_model, producer, t["name"])
+                    if eps_val is not None:
+                        break
+                if eps_val is not None:
+                    eps = eps_val
+                    cur = add_eps.outputs[0]["name"]
+                    tail.append(add_eps)
+
+            sqrt = only(cur)
+            if sqrt is None or sqrt.op_type != "Sqrt":
+                continue
+            tail.append(sqrt)
+
+            # normalise: Div(sub, std), or Mul(sub, Reciprocal(std)). The
+            # reciprocal spelling puts one more node between Sqrt and the Mul,
+            # so look at what READS std, not at what produces it.
+            std_name = sqrt.outputs[0]["name"]
+            nxt = only(std_name)
+            if nxt is not None and nxt.op_type == "Reciprocal" and \
+                    len(nxt.inputs) == 1:
+                # Reciprocal is not a runtime op, and 1/sqrt is what the Div
+                # expresses anyway — fold it into the same LayerNormalization.
+                tail.append(nxt)
+                std_name = nxt.outputs[0]["name"]
+            norm = only(std_name)
+            if norm is None:
+                continue
+            if norm.op_type == "Div":
+                # Order matters: Div(std, sub) is not (x - mean)/std.
+                if norm.inputs[0]["name"] != sub_out or \
+                        norm.inputs[1]["name"] != std_name:
+                    continue
+            elif norm.op_type == "Mul":
+                if {t["name"] for t in norm.inputs} != {sub_out, std_name}:
+                    continue
+            else:
+                continue
+            # Every reader of the centred tensor must be part of this match;
+            # a third one would be left reading a tensor the fold deletes.
+            if any(c is not sq and c is not norm for c in sub_cons):
+                continue
+            tail.append(norm)
+
+            # Optional narrowing Cast, then the affine, in either order.
+            cur = norm.outputs[0]["name"]
+            weight = bias = None
+            seen_mul = seen_add = False
+            while True:
+                nxt = only(cur)
+                if nxt is None:
+                    break
+                if nxt.op_type == "Cast" and len(nxt.inputs) == 1:
+                    tail.append(nxt)
+                    cur = nxt.outputs[0]["name"]
+                    continue
+                if nxt.op_type == "Mul" and not seen_mul and len(nxt.inputs) == 2:
+                    other = [t for t in nxt.inputs if t["name"] != cur]
+                    if len(other) != 1:
+                        break
+                    weight, seen_mul = other[0], True
+                elif nxt.op_type == "Add" and not seen_add and len(nxt.inputs) == 2:
+                    other = [t for t in nxt.inputs if t["name"] != cur]
+                    if len(other) != 1:
+                        break
+                    bias, seen_add = other[0], True
+                else:
+                    break
+                tail.append(nxt)
+                cur = nxt.outputs[0]["name"]
+            # A trailing Cast after the affine (the down-cast).
+            nxt = only(cur)
+            if nxt is not None and nxt.op_type == "Cast" and len(nxt.inputs) == 1:
+                tail.append(nxt)
+                cur = nxt.outputs[0]["name"]
+            # No affine at all is LayerNorm(x, 1, 0) -- the fold synthesizes
+            # both, so this is still one kernel instead of two reductions.
+
+            chans = rm_in_shape[-1]
+            # A runtime affine tensor cannot be negated, and the affine, when it
+            # is an initializer, must be one value per normalized channel.
+            if reversed_sub and weight is not None and \
+                    weight["name"] not in dag_model.initializers:
+                continue
+            bad = False
+            x_dtype = x_td.get("dtype")
+            for w in (weight, bias):
+                if w is None:
+                    continue
+                ws = shape_of(w)
+                if ws is not None and (len(ws) != 1 or ws[0] != chans):
+                    bad = True
+                    break
+                # ops/LayerNorm.hpp requires weight/bias at x's own width --
+                # it binds all three through the same dtype switch and throws
+                # otherwise. The affine rides through unmodified, so a width
+                # difference here would reach execute() as a hard error.
+                wd = w.get("dtype")
+                if x_dtype is not None and wd is not None and wd != x_dtype:
+                    bad = True
+                    break
+            if bad:
+                continue
+
+            matches.append({
+                "x_input": x_td,
+                "weight": weight,
+                "bias": bias,
+                "negate_weight": reversed_sub,
+                "chans": chans,
+                "eps": eps,
+                "axis": axis,
+                # The last node of the tail writes the result: a trailing Cast
+                # when there is one, otherwise the affine Add/Mul.
+                "nodes_to_delete": tail,
+                "output": tail[-1].outputs[:],
+            })
+        print(f"Found {len(matches)} decomposed LayerNorm patterns "
+              f"for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_decomposed_layernorm(dag_model, match) -> bool:
+        """Emit LayerNormalization(x, w, b); delete every matched node."""
+        chans = match["chans"]
+        x_dtype = match["x_input"].get("dtype", TensorProto.FLOAT)
+        # ops/LayerNorm.hpp binds x, weight and bias through one dtype switch
+        # and throws if they disagree, so a synthesized affine is at x's own
+        # width, not fp32.
+        np_dtype = _NP_DTYPE.get(x_dtype, np.float32)
+
+        def synth_affine(prefix, fill):
+            name = f"{prefix}_{chans}_{x_dtype}"
+            if name not in dag_model.initializers:
+                dag_model.initializers[name] = numpy_helper.from_array(
+                    np.full(chans, fill, dtype=np_dtype), name)
+            return {"name": name, "shape": [chans], "dtype": x_dtype}
+
+        weight = match["weight"]
+        if weight is None:
+            weight = synth_affine("layernorm_ones", 1.0)
+        elif match["negate_weight"]:
+            src = dag_model.initializers[weight["name"]]
+            arr = numpy_helper.to_array(src)
+            wname = f"{weight['name']}_neg"
+            if wname not in dag_model.initializers:
+                dag_model.initializers[wname] = numpy_helper.from_array(
+                    -arr, wname)
+            weight = dict(weight, name=wname)
+        bias = match["bias"]
+        if bias is None:
+            bias = synth_affine("layernorm_zeros", 0.0)
+
+        out_td = match["output"]
+        fused = Node(
+            op_type="LayerNormalization",
+            name=f"LayerNorm_fused_{match['nodes_to_delete'][-1].name}",
+            attributes={"epsilon": match["eps"], "axis": match["axis"]},
+            inputs=[match["x_input"], weight, bias],
+            outputs=out_td,
+        )
+        for n in match["nodes_to_delete"]:
+            if n is not None and n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        dag_model.nodes[fused.name] = fused
+        # A Constant node backing eps/2 is now unused; leave it to the DCE
+        # round (match_prune_and_materialize) so this fold stays purely local.
+        return True
+
     # ---- Router Softmax into TopK ----
     # An MoE router's `p = Softmax(logits); v, i = TopK(p, k)`: Softmax is
     # monotonic, so TopK over the logits picks the same experts, and the
@@ -8156,7 +8971,26 @@ class FusionOptimizer:
         # Max(-65500) per block). Without them the clamp ran as two separate
         # dispatches behind every residual chain.
         "Min": 15, "Max": 16,
+        # The unary ops an ordinary export decomposes almost everything into.
+        # Each was a separate dispatch before, and unlike the arithmetic ops they
+        # appear in normalisation / clamping code that is otherwise already one
+        # fused chain, so the chain used to break right at them.
+        # tests/test_fused_op_codes.py holds this table to the shader's defines.
+        "Abs": 17, "Log": 18, "Floor": 19, "Round": 20, "Sign": 23,
+        "Softplus": 22,
+        # LeakyRelu reads its alpha from b's slot; the folder appends the
+        # attribute value to the scalars block, so it is NOT a plain unary here
+        # (see _FUSED_SCALAR_ATTR and fold_fuse_elemwise_chain).
+        "LeakyRelu": 21,
     }
+    # Codes the chain fuser emits that map to NO ONNX op_type (they are
+    # rewrites of a sub-pattern, not a rename). Kept out of _FUSED_OP_CODES so
+    # a matcher can never mistake one for an input op.
+    _FUSED_OP_CODES_SILU = 14      # x*sigmoid(x), from Sigmoid + Mul(x, sigmoid)
+    _FUSED_OP_CODES_WHERE = 12     # select, handled specially below (ternary)
+    # Codes that read a scalar operand from the scalars block even when the
+    # ONNX node had no constant input (LeakyRelu's alpha is an attribute).
+    _FUSED_SCALAR_ATTR = {"LeakyRelu": "alpha"}
     # A Cast folded into a chain is a no-op at the register level (the dtype
     # conversion is realized by the per-input load stride + the output store
     # stride). The shader defines OP_CAST=11 as `r = av`.
@@ -8164,10 +8998,6 @@ class FusionOptimizer:
     _FUSED_MAX_REGS = 16
     _FUSED_MAX_OPS = 32
     _FUSED_MIN_CHAIN = 2  # don't fuse trivial 1-op chains (no dispatch saving)
-    # OP_SILU: x*sigmoid(x), emitted only by the Sigmoid+MUL(x, sigmoid)
-    # collapse inside fold_fuse_elemwise_chain below -- it is never a mapping
-    # of an ONNX op_type, so it lives outside _FUSED_OP_CODES.
-    _FUSED_OP_CODES_SILU = 14
 
     @staticmethod
     def match_fuse_elemwise_chain(dag_model):
@@ -8237,15 +9067,31 @@ class FusionOptimizer:
             if node is not None and node.op_type in ("Min", "Max") and \
                     len(node.inputs) != 2:
                 return False
+            # LeakyRelu carries alpha as an ATTRIBUTE, so the program word gets
+            # its scalar from the attribute rather than from an input (see
+            # _FUSED_SCALAR_ATTR). Any other arity is not the shape we encode.
+            if node is not None and node.op_type in FusionOptimizer._FUSED_SCALAR_ATTR:
+                if len(node.inputs) != 1:
+                    return False
             return node is not None and node.op_type in chainable and \
                 len(node.inputs) >= 1 and len(node.outputs) == 1 and \
                 float_typed(node.outputs[0]) and \
                 all(float_typed(td) for td in node.inputs)
 
         def single_consumer(tensor_name, exclude_node):
-            """True if tensor_name has exactly one consumer and it is exclude_node."""
+            """True if tensor_name's ONLY reader is exclude_node.
+
+            A graph output is a reader (see FusionOptimizer.single_consumer):
+            folding a chain across a tensor the artifact exports deletes the
+            node that writes it, and check_graph_not_hollow then refuses the
+            conversion. The chain must stop at such a tensor and treat it as a
+            leaf input instead.
+            """
             cons = consumers.get(tensor_name, [])
-            return len(cons) == 1 and cons[0][0].name == exclude_node.name
+            return (len(cons) == 1 and cons[0][0].name == exclude_node.name
+                    and not any(
+                        o.get("name") == tensor_name
+                        for o in getattr(dag_model, "outputs", [])))
 
         # Grow the chain backward from `terminal`. Returns the ordered list of
         # chain ops [first, ..., terminal] or None if a cycle/inconsistency.
@@ -8543,6 +9389,16 @@ class FusionOptimizer:
                 b_val = operand_code(op, op.inputs[1])
                 if b_val is None:
                     return False
+            # An op whose scalar rides in an ATTRIBUTE rather than an input
+            # (LeakyRelu's alpha) gets that value appended to the scalars block
+            # and referenced by the same 100+ index a constant input would use.
+            # ONNX defaults apply when the attribute is absent (alpha=0.01).
+            attr_name = FusionOptimizer._FUSED_SCALAR_ATTR.get(op.op_type)
+            if attr_name is not None:
+                default = 0.01 if op.op_type == "LeakyRelu" else 0.0
+                alpha = float((op.attributes or {}).get(attr_name, default))
+                b_val = 100 + len(scalars)
+                scalars.append(alpha)
             program.extend([oc, dst, a_val, b_val])
             # Free predecessor registers whose uses are exhausted.
             for inp in op.inputs:

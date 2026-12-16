@@ -296,6 +296,46 @@ class DAGBasedModel:
         """Add a node to the model."""
         self.nodes[node.name] = node
 
+    def snapshot_nodes(self) -> Dict[str, Node]:
+        """A rollback point for one optimizer pass.
+
+        Returns {node name: Node} including the Node OBJECTS, not copies. A
+        folder typically deletes from `self.nodes` and rebuilds the replacement,
+        which leaves the deleted objects untouched, so holding the references is
+        enough and costs nothing on a graph of a few thousand nodes. It does not
+        capture in-place edits to a Node's own lists (a folder that mutates
+        `node.inputs` rather than replacing the node); the audit that follows a
+        successful pass is what catches those.
+        """
+        return dict(self.nodes)
+
+    def restore_nodes(self, snapshot: Dict[str, Node]) -> int:
+        """Roll the node table back to `snapshot`, returning how many nodes
+        changed.
+
+        Both halves are needed: put back every node the pass deleted, and drop
+        every node it added. Keeping an added node is not harmless -- a fold
+        that raised after inserting its replacement can leave the replacement
+        producing a GRAPH OUTPUT name, which then keeps it alive through the
+        liveness prune and ships a node built from an incomplete match. Rolling
+        the node table back to exactly the snapshot makes the pass a no-op.
+
+        Only the NODE TABLE is restored. A folder may also have written an
+        initializer before failing; a half-written initializer that nothing
+        reads is pruned at write time, whereas a partially rewritten node table
+        is a broken graph.
+        """
+        changed = 0
+        for name in list(self.nodes):
+            if name not in snapshot:
+                del self.nodes[name]
+                changed += 1
+        for name, node in snapshot.items():
+            if name not in self.nodes:
+                self.nodes[name] = node
+                changed += 1
+        return changed
+
     def build_dependencies(self):
         """Build dependency relationships between nodes."""
         for node in self.nodes.values():

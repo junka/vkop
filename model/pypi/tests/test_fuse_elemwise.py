@@ -551,3 +551,108 @@ def test_fp32_softmax_island_kept_when_fp32_result_is_read():
     """Another reader of the fp32 probabilities keeps the island."""
     m = _make_softmax_island(extra_reader=True)
     assert FusionOptimizer.match_fp32_softmax_island(m) == []
+
+
+# ---------------------------------------------------------------------------
+# Codes 17-23: the unary decompositions an ordinary export writes out
+# ---------------------------------------------------------------------------
+
+def _chain(*nodes, inputs, out):
+    """Small helper: DAG with the given nodes, one graph input list, one out."""
+    m = DAGBasedModel()
+    for n in nodes:
+        m.nodes[n.name] = n
+    m.inputs = inputs
+    m.outputs = [out]
+    m.build_dependencies()
+    return m
+
+
+def _only_fused(m):
+    fused = [n for n in m.nodes.values() if n.op_type == "FusedElemwise"]
+    assert len(fused) == 1, [n.op_type for n in m.nodes.values()]
+    return fused[0]
+
+
+def test_activation_decomposition_fuses():
+    """Abs -> Log -> Floor -> Round -> Sign, each a separate dispatch before,
+    becomes one FusedElemwise with five unary words."""
+    m = DAGBasedModel()
+    A = tdict("A", [8])
+    names = ["Abs", "Log", "Floor", "Round", "Sign"]
+    tds = [tdict(f"t{i}", [8]) for i in range(len(names))]
+    prev = A
+    for i, op in enumerate(names):
+        n = Node(op, f"{op}_0", {}, [prev], [tds[i]])
+        m.nodes[n.name] = n
+        prev = tds[i]
+    m.inputs, m.outputs = [A], [tds[-1]]
+    m.build_dependencies()
+    m = run_fusion(m)
+    f = _only_fused(m)
+    ops = f.attributes["ops"]
+    codes = [ops[i] for i in range(0, len(ops), 4)]
+    assert codes == [17, 18, 19, 20, 23], codes
+    # Unary: b is unused for every word.
+    assert all(ops[i] == 0 for i in range(3, len(ops), 4)), ops
+
+
+def test_softplus_fuses():
+    m = DAGBasedModel()
+    A, t, out = tdict("A", [8]), tdict("t", [8]), tdict("out", [8])
+    m.nodes["Softplus_0"] = Node("Softplus", "Softplus_0", {}, [t], [out])
+    m.nodes["Neg_0"] = Node("Neg", "Neg_0", {}, [A], [t])
+    m.inputs, m.outputs = [A], [out]
+    m.build_dependencies()
+    m = run_fusion(m)
+    ops = _only_fused(m).attributes["ops"]
+    assert [ops[i] for i in range(0, len(ops), 4)] == [8, 22], ops
+
+
+def test_leaky_relu_carries_its_attribute_alpha_as_a_scalar_operand():
+    """ONNX LeakyRelu takes alpha as an ATTRIBUTE; the program word has only
+    a register-or-scalar operand slot, so the fold appends alpha to the
+    scalars block and encodes it as 100+idx in b."""
+    m = DAGBasedModel()
+    A, t, out = tdict("A", [8]), tdict("t", [8]), tdict("out", [8])
+    m.nodes["Neg_0"] = Node("Neg", "Neg_0", {}, [A], [t])
+    m.nodes["LeakyRelu_0"] = Node(
+        "LeakyRelu", "LeakyRelu_0", {"alpha": 0.2}, [t], [out])
+    m.inputs, m.outputs = [A], [out]
+    m.build_dependencies()
+    m = run_fusion(m)
+    f = _only_fused(m)
+    ops = f.attributes["ops"]
+    assert [ops[i] for i in range(0, len(ops), 4)] == [8, 21], ops
+    assert f.attributes["scalars"] == [0.2], f.attributes["scalars"]
+    assert ops[7] == 100, ops  # LeakyRelu's b -> scalars[0]
+
+
+def test_leaky_relu_defaults_to_the_onnx_alpha():
+    """No alpha attribute means ONNX's default 0.01, not 0 (a 0 would make the
+    negative half identically zero and change the model)."""
+    m = DAGBasedModel()
+    A, t, out = tdict("A", [8]), tdict("t", [8]), tdict("out", [8])
+    m.nodes["Neg_0"] = Node("Neg", "Neg_0", {}, [A], [t])
+    m.nodes["LeakyRelu_0"] = Node("LeakyRelu", "LeakyRelu_0", {}, [t], [out])
+    m.inputs, m.outputs = [A], [out]
+    m.build_dependencies()
+    f = _only_fused(run_fusion(m))
+    assert f.attributes["scalars"] == [0.01], f.attributes["scalars"]
+
+
+def test_leaky_relu_with_a_second_input_is_not_chainable():
+    """The word has one operand slot; a second input cannot be encoded, so the
+    chain must break rather than read a wrong register."""
+    m = DAGBasedModel()
+    A, B, t, out = (tdict("A", [8]), tdict("B", [8]), tdict("t", [8]),
+                    tdict("out", [8]))
+    m.nodes["Neg_0"] = Node("Neg", "Neg_0", {}, [A], [t])
+    m.nodes["LeakyRelu_0"] = Node("LeakyRelu", "LeakyRelu_0",
+                                 {"alpha": 0.2}, [t, B], [out])
+    m.inputs, m.outputs = [A, B], [out]
+    m.build_dependencies()
+    m = run_fusion(m)
+    assert not any(n.op_type == "FusedElemwise" for n in m.nodes.values()), \
+        [n.op_type for n in m.nodes.values()]
+    assert "LeakyRelu_0" in m.nodes

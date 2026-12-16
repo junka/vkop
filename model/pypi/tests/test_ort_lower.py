@@ -692,3 +692,50 @@ def test_e2e_local_models(rel):
         feeds[i.name] = np.zeros(shp, np.int64) if et == TensorProto.INT64 \
             else (rng.standard_normal(shp) * 0.5).astype(np.float32)
     assert_fusion_preserved(path, feeds)
+
+
+@pytest.mark.parametrize("code,ref,positive", [
+    (17, np.abs, False), (18, np.log, True), (19, np.floor, False),
+    (20, np.round, False), (23, np.sign, False),
+    (22, lambda x: np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0), False),
+])
+def test_fused_elemwise_unary_codes(code, ref, positive):
+    """Codes 17-23 must lower to the operator the shader computes. Abs/Log/
+    Floor/Round/Sign are exact; Softplus is checked through its stable identity
+    log1p(exp(-|x|)) + max(x, 0), which is what the shader's large-a shortcut
+    is approximating. Log is fed positive values only (log of a negative is
+    NaN on both sides, which would make the comparison vacuous)."""
+    x = rnd(2, 8) * 0.5 + (2.0 if positive else 0.0)
+    ops = [code, 0, 0, 0]
+    dag = make_dag([Node("FusedElemwise", "fe",
+                         {"ops": ops, "scalars": [], "input_shapes": [],
+                          "out_shape": [2, 8], "rank": 2},
+                         [td("x", x.shape)], [td("y", x.shape)])],
+                   [td("x", x.shape)], [td("y", x.shape)])
+    close(run_lowered(dag, {"x": x})["y"], ref(x))
+
+
+def test_fused_elemwise_round_is_half_to_even():
+    """ONNX Round is round-half-to-EVEN; numpy's round() on .5 values picks
+    even too, but np.round is a documented trap. Pin the exact tie cases."""
+    x = np.array([0.5, 1.5, 2.5, -0.5, -1.5, 3.5], dtype=np.float32)
+    dag = make_dag([Node("FusedElemwise", "fe",
+                         {"ops": [20, 0, 0, 0], "scalars": [], "input_shapes": [],
+                          "out_shape": [6], "rank": 1},
+                         [td("x", x.shape)], [td("y", x.shape)])],
+                   [td("x", x.shape)], [td("y", x.shape)])
+    got = run_lowered(dag, {"x": x})["y"]
+    close(got, np.array([0, 2, 2, 0, -2, 4], dtype=np.float32))
+
+
+def test_fused_elemwise_leaky_reads_alpha_from_the_scalars_block():
+    """The program word carries alpha as operand b = 100+idx; the ORT lowering
+    must recover the attribute from the scalars block, not from a register."""
+    x = np.array([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=np.float32)
+    dag = make_dag([Node("FusedElemwise", "fe",
+                         {"ops": [21, 0, 0, 100], "scalars": [0.2],
+                          "input_shapes": [], "out_shape": [5], "rank": 1},
+                         [td("x", x.shape)], [td("y", x.shape)])],
+                   [td("x", x.shape)], [td("y", x.shape)])
+    close(run_lowered(dag, {"x": x})["y"],
+          np.where(x >= 0, x, x * 0.2).astype(np.float32))

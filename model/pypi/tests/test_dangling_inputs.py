@@ -2,12 +2,16 @@
 be visible, not silent: the runtime binds an unresolvable input name to an empty
 buffer and the kernel reads zeros.
 
-dangling_inputs() is the audit; the writer calls it at the one point where every
-pass has already run, and MultiRoundOptimizer calls it after each pass so the
-damage is attributed to the pass that did it.
+dangling_inputs() is the audit; the writer calls it at the point where every pass
+has already run, and MultiRoundOptimizer calls it after each pass and raises
+GraphIntegrityError naming that pass -- so the damage is attributed at the moment
+it happens instead of surviving to the write.
 """
+import pytest
+
 from onnx2vkop.dag import DAGBasedModel, Node
-from onnx2vkop.optimizer import MultiRoundOptimizer, OptimizationPass
+from onnx2vkop.optimizer import (GraphIntegrityError, MultiRoundOptimizer,
+                                 OptimizationPass)
 
 
 def td(name):
@@ -86,7 +90,115 @@ def test_the_pass_that_strands_it_is_named(capsys):
     opt = MultiRoundOptimizer(max_rounds=3)
     opt.register_pass(_StrandPass())
     capsys.readouterr()
-    opt.optimize(m, verbose=True)
-    out = capsys.readouterr().out
-    assert "dangling input(s) after strand_producer" in out
-    assert "add <- p" in out
+    # A pass that REPORTS success while stranding an input is a hard error, not
+    # a printed warning: a graph with an input nothing produces is never what a
+    # conversion meant to ship, and the old warning let the conversion continue
+    # and produce an artifact whose kernel reads zeros. The error still names
+    # the pass and the stranded tensor -- that is what makes it attributable.
+    with pytest.raises(GraphIntegrityError) as excinfo:
+        opt.optimize(m, verbose=True)
+    assert "strand_producer" in str(excinfo.value)
+    assert "add <- p" in str(excinfo.value)
+
+
+def _rollback_model():
+    m = DAGBasedModel()
+    m.inputs = [td("x")]
+    m.outputs = [td("out")]
+    m.nodes["a"] = Node("Relu", "a", {}, [td("x")], [td("t")])
+    m.nodes["b"] = Node("Relu", "b", {}, [td("t")], [td("out")])
+    m.build_dependencies()
+    return m
+
+
+def test_a_folder_that_raises_is_rolled_back():
+    """The all-or-nothing contract.
+
+    79 of the `del dag_model.nodes[...]` sites in optimizer.py are unguarded, so
+    a folder that raises can already have deleted part of the graph. The old
+    loop swallowed the traceback and carried on with the mutated graph, which
+    turns a pass bug into a silently wrong artifact. A raise now restores the
+    node table to what the pass was handed.
+    """
+    class _HalfWay(OptimizationPass):
+        def __init__(self):
+            super().__init__("half_way", priority=10)
+
+        def apply(self, dag_model):
+            del dag_model.nodes["a"]          # mutate ...
+            dag_model.nodes["new"] = Node(    # ... and add
+                "Relu", "new", {}, [td("x")], [td("ghost")])
+            raise RuntimeError("boom")
+
+    m = _rollback_model()
+    opt = MultiRoundOptimizer(max_rounds=2)
+    opt.register_pass(_HalfWay())
+    opt.optimize(m, verbose=False)
+    # Both halves of the rollback: "a" is back, "new" is gone.
+    assert sorted(m.nodes) == ["a", "b"]
+
+
+def test_a_rolled_back_pass_cannot_hide_behind_another_pass():
+    """A pass that raised must not leave its replacement node alive to be
+    picked up by the next pass as if it were valid."""
+    class _HalfWay(OptimizationPass):
+        def __init__(self):
+            super().__init__("half_way", priority=10)
+
+        def apply(self, dag_model):
+            dag_model.nodes["new"] = Node(
+                "Relu", "new", {}, [td("x")], [td("out")])
+            raise RuntimeError("boom")
+
+    seen = []
+
+    class _Observer(OptimizationPass):
+        def __init__(self):
+            super().__init__("observer", priority=9)
+
+        def apply(self, dag_model):
+            seen.append(sorted(dag_model.nodes))
+            return 0
+
+    m = _rollback_model()
+    opt = MultiRoundOptimizer(max_rounds=2)
+    opt.register_pass(_HalfWay())
+    opt.register_pass(_Observer())
+    opt.optimize(m, verbose=False)
+    assert all("new" not in s for s in seen), seen
+
+
+def test_a_graph_output_counts_as_a_reader():
+    """single_consumer() must not call a tensor its own graph output
+    single-consumer: deleting its producer strands the output, which the
+    liveness prune turns into a 0-node artifact."""
+    from onnx2vkop.optimizer import FusionOptimizer
+
+    m = DAGBasedModel()
+    m.inputs, m.outputs = [td("x")], [td("mid"), td("out")]
+    m.nodes["a"] = Node("Relu", "a", {}, [td("x")], [td("mid")])
+    m.nodes["b"] = Node("Relu", "b", {}, [td("mid")], [td("out")])
+    producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(m)
+    assert FusionOptimizer.single_consumer(m, consumers, "mid") is None
+    assert FusionOptimizer.single_consumer(m, consumers, "out") is None
+    # A tensor that is neither shared nor exported is still single-consumer.
+    m.outputs = [td("out")]
+    assert FusionOptimizer.single_consumer(m, consumers, "mid") is m.nodes["b"]
+
+
+def test_elemwise_chain_stops_at_a_graph_output(tmp_path):
+    """The concrete fold that motivated the rule: a 2-op chain whose middle
+    tensor is also exported must not collapse (it used to, and the conversion
+    died at write time in check_graph_not_hollow)."""
+    from onnx2vkop.optimizer import FusionOptimizer
+
+    def t(name):
+        return {"name": name, "shape": [8], "dtype": 10}
+
+    m = DAGBasedModel()
+    m.inputs = [t("A"), t("B")]
+    m.outputs = [t("mid"), t("out")]
+    m.nodes["add"] = Node("Add", "add", {}, [t("A"), t("B")], [t("mid")])
+    m.nodes["mul"] = Node("Mul", "mul", {}, [t("mid"), t("A")], [t("out")])
+    m.build_dependencies()
+    assert FusionOptimizer.match_fuse_elemwise_chain(m) == []
