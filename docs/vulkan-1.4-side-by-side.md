@@ -412,9 +412,27 @@ allocation. End-to-end through `bench_matmul_fp8a8`:
 | 256×2048×2048 | — | 10.97 TF/s |
 | E5M2 2048³ | — | 14.99 TF/s |
 
-The same allocation is used by every other scratch+pack route (fp16 coopmat,
-int8 coopmat, the odd-N reduce/pack fallback), so they all had the same
-placement; only the fp8 route has been measured end to end since the change.
+Device-local is the right default regardless of what any one route measures:
+a GPU-only scratch has no reason to live in host memory, and a device that
+happens to be insensitive to it today (see below) is not a reason to ship the
+placement that is 16x worse on the route that is sensitive. Every scratch+pack
+route shared this allocation; only the fp8 route has been measured end to end
+since the change. Two siblings were spot-checked and show no difference:
+
+- fp16 `coopmat` prefers the SELF_PACK build of its geometry when the device
+  ships one (`ops/Matmul.hpp`, the `coop_selfpack_ok` branch), which writes the
+  packed output itself and skips the scratch + pack dispatch entirely. The
+  fix does not reach it because it never deposits to scratch.
+- int8 `coopmat_i8` does write the full `M*N` fp32 product to scratch
+  (`shaders/buffer/matmul_coop_i8.comp`), but at 15-28 ms per dispatch on b3 it
+  is nowhere near a bandwidth ceiling, so moving the deposit between VRAM and
+  host memory measured inside the run-to-run noise (M=2048 K=2048 N=4096:
+  15.4 vs 15.0 ms; M=8192 K=1024 N=2048: 28.7 vs 26.5 ms).
+
+So the fp8 number above is the one case where the placement was the binding
+constraint. The change is still made globally because it is the correct
+placement for a GPU-written buffer, not because every route gains.
+
 What remains above this is the staging wall the fp16 sibling also has: the fp8
 MMA is 1.94x fp16 at 4096³ but a staging-bound GEMM realizes ~1.2x of it.
 

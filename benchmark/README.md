@@ -287,8 +287,19 @@ kernel**——同一份 SPIR-V、同一套 grid，kernel 单独跑 16.2 TF/s。`
 scratch+pack 路径租的是 `HOST_VISIBLE|HOST_COHERENT`（无 `DEVICE_LOCAL`）的
 buffer，在独显上落到系统内存，而 cooperative GEMM 每轮把整个 `M*N*4` 的 fp32
 乘积写进去，于是每次都按 PCIe 传输付账。改成 device-local 后 2048³ 从
-2.77 → 14.90 TF/s。**fp16/int8 coopmat 和 odd-N 的 reduce/pack 回退用的是同一块
-分配**，同样受影响；目前只有 fp8 这条做了端到端复测。→ `docs/vulkan-1.4-side-by-side.md`
+2.77 → 14.90 TF/s。
+
+device-local 是 GPU 写的 buffer 唯一合理的落点，所以这个改动是全局做的；但**不是
+每条路由都能拿到这个增益**。抽检的两条：
+
+- fp16 `coopmat` 在设备有 SELF_PACK 构建时会选它（`coop_selfpack_ok`），kernel
+  自己打包写输出、根本不做 scratch+pack，所以修复碰不到它（实测 M=2048
+  K=2048 N=4096 前后完全一致）。
+- int8 `coopmat_i8` 确实把整个 `M*N` fp32 写进 scratch，但它在 b3 上每次
+  dispatch 要 15–28 ms，远未到带宽天花板，VRAM 与 host 的差别落在噪声里
+  （15.4 vs 15.0 ms；28.7 vs 26.5 ms）。
+
+→ `docs/vulkan-1.4-side-by-side.md`
 
 ### ksplit 512-lane 变体（已证伪，勿重试）
 
