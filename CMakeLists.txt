@@ -334,6 +334,11 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/matmul_bf16_w4_coop\\.comp$")
 # explicit key (the file has one entry point), and it needs the same newer
 # compiler as matmul_bf16_w4_coop, so it is built by its own probed rule below.
 list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_bf16_coop\\.comp$")
+# The fp8 (E4M3) cooperative-matrix flash Attention: both of its builds are
+# explicit keys, and the generic loop's --target-spv=spv1.3 rejects
+# GL_EXT_float_e4m3 outright (the same reason matmul_coop_fp8.comp is excluded
+# below).
+list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_fp8_coop\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -1620,6 +1625,46 @@ if(VKOP_GLSLC_HAS_FLOAT8_COOPMAT)
         list(APPEND COOP_FP8_ARCHIVE_KEYS ${_key})
         list(APPEND COOP_FP8_ARCHIVE_FILES ${_out})
     endforeach()
+
+    # The fp8 cooperative-matrix flash Attention (attention_flash_fp8_coop.comp):
+    # the attention half of the same fp8a8 route. Same reason for an explicit
+    # rule as the MatMul above -- vkop_shader_variant pins --target-env=vulkan1.1,
+    # which rejects GL_EXT_float_e4m3 -- and the same module-wide Float8EXT
+    # capability, so it is built only when the probe a few hundred lines up
+    # proved glslc can emit an fp8 cooperative matrix at all.
+    #
+    # TWO keys, MASK_BF16 crossed in: Q/K/V are E4M3, but the additive bias keeps
+    # the activation dtype (fp16, or bf16 for the H3 domain), because a mask
+    # spans 0 .. -65504 and cannot be stored in E4M3. The op picks the key from
+    # its own build (fp16_ == 2 -> bf16), exactly as the SIMT flash kernel picks
+    # its _bf16 variant.
+    set(SPIRV_FILE_ATTN_FP8 ${SPIRV_DIR}/buffer_attention_flash_fp8_coop.spv)
+    set(SPIRV_FILE_ATTN_FP8_BF16
+        ${SPIRV_DIR}/buffer_attention_flash_fp8_coop_bf16.spv)
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_ATTN_FP8}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/attention_flash_fp8_coop.comp
+                -fshader-stage=compute --target-env=vulkan1.3 -O
+                -o ${SPIRV_FILE_ATTN_FP8}
+        DEPENDS ${SHADER_DIR}/buffer/attention_flash_fp8_coop.comp
+                ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/attention_flash_fp8_coop to SPIR-V")
+    add_custom_command(
+        OUTPUT ${SPIRV_FILE_ATTN_FP8_BF16}
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/attention_flash_fp8_coop.comp
+                -fshader-stage=compute --target-env=vulkan1.3 -O
+                -DMASK_BF16 -o ${SPIRV_FILE_ATTN_FP8_BF16}
+        DEPENDS ${SHADER_DIR}/buffer/attention_flash_fp8_coop.comp
+                ${SHADER_INCLUDES}
+        COMMENT "Compiling buffer/attention_flash_fp8_coop (bf16 mask) to SPIR-V")
+    list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_ATTN_FP8}
+         ${SPIRV_FILE_ATTN_FP8_BF16})
+    list(APPEND COOP_FP8_ARCHIVE_KEYS buffer_attention_flash_fp8_coop)
+    list(APPEND COOP_FP8_ARCHIVE_KEYS buffer_attention_flash_fp8_coop_bf16)
+    list(APPEND COOP_FP8_ARCHIVE_FILES ${SPIRV_FILE_ATTN_FP8})
+    list(APPEND COOP_FP8_ARCHIVE_FILES ${SPIRV_FILE_ATTN_FP8_BF16})
 endif()
 # Pack pass: two direct addresses fit in the PC, so no table is needed.
 vkop_shader_variant(buffer_matmul_pack_bda buffer/matmul_pack -DBDA)

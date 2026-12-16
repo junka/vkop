@@ -66,6 +66,29 @@ int main() {
     check(op_shader_fp16(OpType::FUSED_ELEMWISE, f32.get(), nullptr, 1) == 0,
           "FusedElemwise with no output -> fp32 build");
 
+    // ATTENTION follows Q -- except for the fp8a8 operand set, where Q is one
+    // E4M3 byte per element and the 16-bit half of the node (the additive
+    // mask, and Y's packing) is what the build has to match. Both follow the
+    // OUTPUT, so a byte Q takes the MatMul DP4A arm's rule. Measured failure
+    // without it: --act bf16 + fp8 attention picked the fp16 build, which
+    // decodes every bf16 mask word as an fp16 one.
+    {
+        auto q8 = std::make_shared<Tensor<int8_t>>(shape);
+        q8->set_elem_kind(vkop::core::ElemKind::kFloat8E4M3FN);
+        auto bf16_out = std::make_shared<Tensor<uint16_t>>(shape);
+        bf16_out->set_elem_kind(vkop::core::ElemKind::kBFloat16);
+        check(op_shader_fp16(OpType::ATTENTION, q8.get(), bf16_out.get(), 0) ==
+                  2,
+              "Attention fp8 Q + bf16 Y -> bf16 build");
+        check(op_shader_fp16(OpType::ATTENTION, q8.get(), f16.get(), 0) == 1,
+              "Attention fp8 Q + fp16 Y -> fp16 build");
+        // A half or float Q keeps the original rule.
+        check(op_shader_fp16(OpType::ATTENTION, f16.get(), f16.get(), 0) == 1,
+              "Attention fp16 Q -> fp16 build (unchanged)");
+        check(op_shader_fp16(OpType::ATTENTION, q8.get(), nullptr, 0) == 0,
+              "Attention fp8 Q with no output -> no half build");
+    }
+
     // No data input: nothing to infer from, so precision is the answer.
     check(op_shader_fp16(OpType::GLOBALAVERAGEPOOL, nullptr, nullptr, 1) == 1,
           "no data input -> precision passthrough (1)");

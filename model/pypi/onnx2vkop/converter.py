@@ -42,6 +42,7 @@ try:
         W8A8ActivationFold,
         _disabled_passes,
     )
+    from .fp8_attention import Fp8A8AttentionFold
 except ImportError:
     from dag import (
         DAGBasedModel,
@@ -75,7 +76,7 @@ except ImportError:
         W8A8ActivationFold,
         _disabled_passes,
     )
-
+    from fp8_attention import Fp8A8AttentionFold
 
 
 # The graph output the LM head writes in every exporter in this tree.
@@ -1659,6 +1660,17 @@ class ModelConverter:
         # initializer-renumbering order the int8 fold's comment describes.
         if getattr(args, "w8a8", False):
             Fp8A8ActivationFold.fold(dag_model)
+
+        # fp8a8 on the attention itself: the same pass's job for Q/K/V, so an
+        # fp8 projection's output reaches the attention as bytes instead of
+        # being widened back to fp16 there. It runs AFTER the MatMul fold and
+        # after fuse_attention (it edits the fused node's attributes), and
+        # before RGBA/Unifier for the same initializer-order reason. Gated on
+        # --w8a8 too, and on nothing else: the pass declines any Q/K/V that is
+        # not already on an fp8 grid, so a graph with an fp16 attention is
+        # untouched by it.
+        if getattr(args, "w8a8", False):
+            Fp8A8AttentionFold.fold(dag_model)
 
         if getattr(args, "rgba", False):
             RGBAConverter.convert(dag_model)

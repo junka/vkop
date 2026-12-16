@@ -155,6 +155,20 @@ class AttentionBuffer : public BufferFactory {
         if (attributes.find("scale") != attributes.end()) {
             scale_ = std::stof(attributes.at("scale"));
         }
+        // fp8a8 attention: the per-tensor dequant scales of the E4M3 Q/K/V
+        // tensors the converter rewrote this node's inputs to.
+        if (attributes.find("q_scale") != attributes.end()) {
+            q_scale_ = std::stof(attributes.at("q_scale"));
+        }
+        if (attributes.find("k_scale") != attributes.end()) {
+            k_scale_ = std::stof(attributes.at("k_scale"));
+        }
+        if (attributes.find("v_scale") != attributes.end()) {
+            v_scale_ = std::stof(attributes.at("v_scale"));
+        }
+        if (const char *e = std::getenv("VKOP_ATTN_FP8_COOP")) {
+            flash_fp8_coop_ = e[0] != '0';
+        }
         if (attributes.find("num_heads") != attributes.end()) {
             num_heads_ =
                 static_cast<int>(std::stol(attributes.at("num_heads")));
@@ -504,6 +518,12 @@ class AttentionBuffer : public BufferFactory {
                                  : (seq_major_ ? dim(k_shape, 1)
                                                : dim(k_shape, 2));
         if (heads <= 0 || seq <= 0 || batch <= 0 || kv_len <= 0) return false;
+        // Same reason as execute(): the route planner branches on whether this
+        // round is an fp8 operand set, and it must branch on THIS round's
+        // answer. The replay-hit path reaches this function without an
+        // execute(), so reading the flag execute() left behind would plan one
+        // round's grid from another's operands. Inputs are right here.
+        flash_this_round_fp8_ = fp8_operands(inputs);
         // Mirrors execute()'s cache-less grid exactly: one workgroup per query
         // row and nothing else (the copy half only exists with a cache) -- or,
         // on the tiled route, one per 64-row block of a head.
@@ -765,7 +785,14 @@ class AttentionBuffer : public BufferFactory {
                     core::elem_name(inputs[i]->elem_kind()) + ")");
             }
         }
-        if (has_mask && inputs[mask_idx]->dtype() != inputs[0]->dtype()) {
+        // An fp8 operand set (Q/K/V all E4M3, the fp8a8 route) is exempt from
+        // the mask-must-match-Q rule below: the bias cannot be E4M3 (it spans
+        // 0 .. -65504), so the fp8 kernel takes an fp16 or bf16 mask beside its
+        // byte operands. This is the ONE place a mask of a different width is
+        // the intended form; every other dtype pairing still throws.
+        const bool fp8_ops = fp8_operands(inputs);
+        if (has_mask && !fp8_ops &&
+            inputs[mask_idx]->dtype() != inputs[0]->dtype()) {
             throw std::runtime_error(
                 std::string("Attention: the attention bias must have Q's "
                             "element type (Q is ") +
@@ -896,6 +923,10 @@ class AttentionBuffer : public BufferFactory {
         // The tiled many-row kernel: one workgroup per 64-row block of a head
         // instead of one per query row (see flash_route for what it serves).
         const int rows = batch * heads * seq;
+        // Which module the tiled route must resolve, decided BEFORE the route
+        // is planned: flash_route and flash_pipeline both branch on it, and
+        // they have to agree or the grid and the kernel disagree.
+        flash_this_round_fp8_ = fp8_ops;
         const int flash_tile_rows = flash_rows(seq, head_dim);
         const int flash_base_wgs =
             batch * heads * flash_row_tiles(seq, head_dim);
@@ -924,9 +955,10 @@ class AttentionBuffer : public BufferFactory {
             !use_flash && split_route(rows, head_dim, has_cache,
                                       half_q(inputs[0]));
         split_last_ = use_split;
-        route_tag_ = use_flash ? (flash_is_bf16_coop_ ? (flash_bf16_is_frag_
-                                                            ? "flash_bf16_frag"
-                                                            : "flash_bf16_coop")
+        route_tag_ = use_flash ? (flash_is_fp8_coop_  ? "flash_fp8_coop"
+                                  : flash_is_bf16_coop_
+                                      ? (flash_bf16_is_frag_ ? "flash_bf16_frag"
+                                                             : "flash_bf16_coop")
                                   : flash_is_coop8_  ? "flash_coop8"
                                                      : "flash")
                      : use_split ? "split_kv"
@@ -964,6 +996,64 @@ class AttentionBuffer : public BufferFactory {
         std::vector<int> y_shape = q_shape;
         if (seq_major) {
             y_shape = {batch, seq, heads, head_dim};
+        }
+        // ---- fp8 (E4M3) operand set: the fp8a8 attention route ----
+        // Every operand has its OWN container type here, so this cannot ride the
+        // single-T dispatch below: Q/K/V are E4M3 bytes (int8_t storage), the
+        // additive mask keeps the activation dtype (fp16, or bf16), and Y is
+        // fp16. Binding Q through as_tensor<uint16_t> would return null and
+        // segfault, and binding the mask through as_tensor<int8_t> would read
+        // the wrong element -- both silent until they are not.
+        if (fp8_ops) {
+            auto output = core::as_tensor<uint16_t>(outputs[0]);
+            if (output->num_elements() != total_elems(y_shape) ||
+                (seq_major && output->getShape() != y_shape)) {
+                output->resize(y_shape);
+            }
+            bind_ssbo<uint16_t>(outputs[0], /*is_output=*/true); // 0
+            bind_ssbo<int8_t>(inputs[0], /*is_output=*/false);   // 1 (Q)
+            bind_ssbo<int8_t>(inputs[1], /*is_output=*/false);   // 2 (K)
+            bind_ssbo<int8_t>(inputs[2], /*is_output=*/false);   // 3 (V)
+            if (has_mask) {
+                // The mask's own width decides the binding: fp16 rides
+                // uint16_t, bf16 the same container with the _bf16 module.
+                bind_ssbo<uint16_t>(inputs[mask_idx], /*is_output=*/false);
+            } else {
+                objs_.emplace_back(dummy_buffer_); // 4
+            }
+            objs_.emplace_back(dummy_buffer_); // 5 cache_in
+            objs_.emplace_back(dummy_buffer_); // 6 cache_out
+            dyn_this_round_ = publish_dyn(kv_len, kv_past, ring_head, grid);
+            if (dyn_this_round_) {
+                dyn_buf_->readBarrier(m_cmd_->get(), kDynBytes);
+                objs_.emplace_back(
+                    std::static_pointer_cast<VulkanResource>(dyn_buf_));
+                pc.dyn_ssbo = 1;
+            } else {
+                objs_.emplace_back(dummy_buffer_);
+            }
+            objs_.emplace_back(dummy_buffer_); // 8 split partials (unused here)
+            // The three dequant factors. The kernel reads the score factor from
+            // `scale` and V's from `cache_scale` (a cache-less fp8 dispatch
+            // never reads that field for anything else), so no PC growth.
+            pc.scale = scale_ * q_scale_ * k_scale_;
+            pc.cache_scale = v_scale_;
+            if (use_flash) {
+                submit(&pc, grid, 1, 1);
+            } else {
+                // flash_route() admitted the fp8 shape, so use_flash is true
+                // unless flash_pipeline() failed to resolve a module. There is
+                // no non-fp8 kernel that can read E4M3 operands, so say what is
+                // missing rather than dispatching the row kernel onto bytes.
+                throw std::runtime_error(
+                    "Attention: an fp8 (E4M3) Q/K/V needs the fp8 "
+                    "cooperative-matrix flash module, which this archive or "
+                    "device does not provide (key "
+                    "buffer_attention_flash_fp8_coop). Reconvert with the fp8 "
+                    "attention build, or --disable-... to keep fp16 "
+                    "activations.");
+            }
+            return;
         }
         dispatch_by_dtype(inputs[0]->dtype(), [&](auto type_tag) {
             using T = decltype(type_tag);
@@ -1206,6 +1296,15 @@ class AttentionBuffer : public BufferFactory {
     // a short query chunk: a 32-row block would compute 16 dead rows, while a
     // long chunk loses more to the doubled grid and the re-read KV.
     int flash_rows(int seq, int head_dim) const {
+        // The fp8 kernel hardcodes BR = 64 (four subgroups x 16 rows) and has
+        // no 16/32-row variant, so the ATTN_BR32 tilings below -- chosen for
+        // the fp16 SIMT module -- would plan twice (or four times) the
+        // workgroups that kernel reads. The surplus blocks would walk row
+        // ranges past the end of Q and store nothing (the kernel's own
+        // `srow < S` guard), so this wastes dispatch rather than corrupting --
+        // but on a small decode grid that is most of the dispatch. The flag is
+        // set by execute() before every call site.
+        if (flash_this_round_fp8_) return kFlashRows;
         if (fp16_ != 1 || head_dim > 128) return kFlashRows;
         const int mode = attn_simt_mode();
         if (mode == 4) return 16;
@@ -1243,17 +1342,37 @@ class AttentionBuffer : public BufferFactory {
     bool flash_route(int batch, int heads, int seq, int head_dim, bool fp16,
                      bool cache_quant, int base_wgs = 0, bool split_ok = false,
                      int kv_len = 0) {
-        if (!flash_enabled_ || !fp16 || seq < flash_min_rows() ||
-            head_dim <= 0 || head_dim > 256 || (head_dim % 16) != 0) {
+        // `fp16` is "Q is a 16-bit storage type, or the fp8 operand set this
+        // route now also serves". The fp8 case is decided here rather than by a
+        // second parameter because every caller already has Q's elem_kind; see
+        // flash_this_round_fp8_, which execute() sets before calling.
+        const bool fp8 = flash_this_round_fp8_;
+        if (!flash_enabled_ || !(fp16 || fp8) || head_dim <= 0 ||
+            head_dim > 256 || (head_dim % 16) != 0) {
             return false;
         }
+        // The two thresholds below (a minimum row count, a minimum grid) are
+        // PERFORMANCE judgements: below them the row kernel wins. An fp8
+        // operand set has no row kernel to win with -- ops/Attention.hpp's
+        // execute() throws rather than reinterpret E4M3 bytes on any other
+        // route -- so for fp8 the tiled kernel is the only answer that runs,
+        // and refusing a decode round on a throughput heuristic turns a slow
+        // token into a crash. core/KernelSelect.cpp makes the identical call
+        // for the fp8 MatMul (coopmat_fp8_applies: "this route is ALWAYS taken
+        // when the device can run it ... a throw on every decode row is not
+        // [acceptable]"). So an fp8 set skips both thresholds and is gated
+        // only on what the kernel cannot compute.
+        if (!fp8 && seq < flash_min_rows()) return false;
+        // The fp8 kernel's own shape contract: its Q.K^T walks D in 32-element
+        // blocks and its P.V consumes the whole BC = 32 tile as one A fragment.
+        if (fp8 && ((head_dim % 32) != 0 || head_dim > 128)) return false;
         if (base_wgs <= 0)
             base_wgs = batch * heads * flash_row_tiles(seq, head_dim);
         // Stash it for the fragment build's shape gate (frag_shape_ok), which
         // is decided inside flash_pipeline -- the same lazy-build path a
         // missing key or a driver refusal lives on, so the two must agree.
         flash_base_wgs_ = base_wgs;
-        if (base_wgs < flash_min_wgs_) {
+        if (!fp8 && base_wgs < flash_min_wgs_) {
             // One workgroup per row block walks the whole KV axis, so a handful
             // of blocks leaves the device idle. A KV split multiplies that grid
             // by ks, and the partial/combine traffic is cheap at these sizes, so
@@ -1311,6 +1430,40 @@ class AttentionBuffer : public BufferFactory {
                         m_dev_->device_traits().coopmat1_fragments;
         bf16_frag_caps_ = ok ? 1 : -1;
         return ok;
+    }
+
+    // Whether this device can run the fp8 E4M3 16x16x32 cooperative-matrix
+    // flash build. Same shape of gate as bf16_coop_device_ok, against the fp8
+    // features instead: VK_EXT_shader_float8's cooperative-matrix half (the
+    // module carries OpCapability Float8CooperativeMatrixEXT, which a device
+    // without the extension rejects at pipeline creation), the fp8 tile the
+    // kernel is written for, vulkanMemoryModel, and a 32-wide subgroup (the
+    // kernel's 4 x 32-lane geometry). Read once, like its sibling.
+    bool flash_fp8_device_ok() {
+        if (fp8_coop_caps_ != 0) return fp8_coop_caps_ > 0;
+        bool ok = false;
+        if (m_dev_ != nullptr && m_dev_->is_support_cooperate_matrix()) {
+            const auto &caps = m_dev_->shader_caps();
+            ok = caps.shader_float8_coopmat.enabled &&
+                 m_dev_->device_traits().shader_float8_coopmat &&
+                 caps.vulkan_memory_model.enabled &&
+                 m_dev_->device_traits().subgroup_size == 32 &&
+                 m_dev_->supports_coopmat_fp8_e4m3_tile(16, 16, 32);
+        }
+        fp8_coop_caps_ = ok ? 1 : -1;
+        return ok;
+    }
+
+    // Whether Q/K/V are all E4M3 bytes -- the operand set the fp8 cooperative
+    // matrix reads. The mask is deliberately NOT part of this test: it keeps the
+    // activation dtype (fp16, or bf16 under a bf16 build), because an additive
+    // bias spans 0 .. -65504 and cannot be stored in E4M3. A mismatch between
+    // Q/K/V and the mask is the normal form here, not an error.
+    static bool fp8_operands(const std::vector<std::shared_ptr<core::ITensor>> &in) {
+        if (in.size() < 3 || !in[0] || !in[1] || !in[2]) return false;
+        const auto k = in[0]->elem_kind();
+        if (k != core::ElemKind::kFloat8E4M3FN) return false;
+        return in[1]->elem_kind() == k && in[2]->elem_kind() == k;
     }
 
     // Whether THIS shape is one the fragment build measured ahead on.
@@ -1406,17 +1559,69 @@ class AttentionBuffer : public BufferFactory {
     VulkanPipeline *flash_pipeline(int head_dim, int rows) {
         const bool wide = head_dim > 128;
         if (flash_pipe_) {
-            if (flash_pipe_wide_ == wide && flash_pipe_rows_ == rows)
+            if (flash_pipe_wide_ == wide && flash_pipe_rows_ == rows &&
+                flash_pipe_fp8_ == flash_this_round_fp8_)
                 return flash_pipe_.get();
-            // A chunk-size change switches the tile build; the descriptor
-            // layout is identical, so the existing sets stay valid.
+            // A chunk-size change (or an fp8/fp16 operand switch) swaps the
+            // tile build; the descriptor layout is identical, so the existing
+            // sets stay valid.
             flash_pipe_.reset();
         }
         if (flash_unavailable_ || m_dev_ == nullptr) return nullptr;
-        // A wide head_dim cannot use the coop8 / bf16-coop builds (they assume
-        // the <=128 envelope), so it goes directly to the SIMT pair below.
+        const bool fp8 = flash_this_round_fp8_;
+        // A wide head_dim cannot use the coop8 / bf16-coop / fp8-coop builds
+        // (they all assume the <=128 envelope), so it goes directly to the
+        // SIMT pair below.
         const bool use_uab = update_after_bind_ &&
                              m_dev_->is_support_descriptor_update_after_bind();
+        // The fp8 (E4M3) cooperative-matrix flash attention -- the attention
+        // half of the fp8a8 route. Its operands ARE the bytes, so unlike every
+        // other build here it is selected by the Q/K/V element kind rather than
+        // by an op attribute: fp8_operands() already proved all three are
+        // E4M3. `flash_this_round_fp8_` is set by execute() before the route is
+        // planned, so this test and flash_route()'s agree.
+        //
+        // The kernel assumes head_dim % 32 == 0 (its Q.K^T walks D in 32-element
+        // blocks and its P.V uses the whole BC = 32 tile as one A fragment);
+        // the gate below is stricter than flash_route's 16 for that reason.
+        if (!wide && fp8 && !has_cache_ && flash_fp8_coop_ &&
+            (head_dim % 32) == 0 && flash_fp8_device_ok()) {
+            // Two keys for the mask dtype: Q/K/V are E4M3 but the additive bias
+            // keeps the activation dtype (fp16 by default, bf16 for the H3
+            // domain), and the two decode differently in hardware.
+            const char *key = fp16_ == 2 ? "buffer_attention_flash_fp8_coop_bf16"
+                                         : "buffer_attention_flash_fp8_coop";
+            std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
+            try {
+                bc = resolve_spv(key);
+            } catch (const std::exception &) {
+                // An archive built without the fp8 attention key: fall through
+                // to the SIMT kernel, which cannot run an fp8 Q at all -- so
+                // flash_route() will refuse the shape and the row kernel (which
+                // also cannot) leaves the op to throw. Say so once.
+            }
+            if (bc.first != nullptr) try {
+                flash_wg_base_ = spv_names(bc, "wg_base");
+                flash_pipe_ = std::make_unique<VulkanPipeline>(
+                    m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
+                    bc.first, static_cast<int>(bc.second), use_uab, 0,
+                    pipeline_cache_);
+                flash_is_fp8_coop_ = true;
+                flash_pipe_wide_ = wide;
+                flash_pipe_rows_ = rows;
+                flash_pipe_fp8_ = true;
+                return flash_pipe_.get();
+            } catch (const std::exception &e) {
+                flash_pipe_.reset();
+                std::fprintf(stderr,
+                             "[vkop] fp8 coopmat tiled Attention (%s) rejected "
+                             "(%s)\n",
+                             key, e.what());
+                flash_is_fp8_coop_ = false;
+            }
+        }
+        flash_is_fp8_coop_ = false;
+        flash_pipe_fp8_ = false;
         // NVIDIA's native BF16 cooperative-matrix flash attention. Gated on the
         // same capability set matmul_bf16_w4_coop uses (VK_KHR_cooperative_
         // matrix, VK_KHR_shader_bfloat16 + its coopmat feature, the 16x16x16
@@ -2194,6 +2399,14 @@ class AttentionBuffer : public BufferFactory {
     }
 
     float scale_ = 1.0F;
+    // fp8a8 only: the three per-tensor dequant scales the converter folded into
+    // this node (see Fp8A8Attention in onnx2vkop). Q/K/V arrive as E4M3 CODES,
+    // so the values are code * scale and the kernel multiplies them back in:
+    // q_scale * k_scale rides the score scale, v_scale the output. 1.0 when the
+    // op has no fp8 attributes, which is every non-fp8 graph.
+    float q_scale_ = 1.0F;
+    float k_scale_ = 1.0F;
+    float v_scale_ = 1.0F;
     int num_heads_ = 0;    // cross-check only; shapes are authoritative
     int num_kv_heads_ = 0; // ditto
     int causal_ = 0;
@@ -2263,6 +2476,19 @@ class AttentionBuffer : public BufferFactory {
     // Which tile build flash_pipe_ is: 16, 32 or 64 query rows. A chunk-size
     // change (S=16 verify vs S=64 prefill) swaps the module (see flash_rows).
     int flash_pipe_rows_ = 64;
+    // Whether flash_pipe_ is the fp8-coop build, and whether THIS round's
+    // operands ask for it. The pair is what lets flash_pipeline() notice an
+    // fp8/fp16 switch on a reused op instance (a graph whose precision changes
+    // between rounds) and rebuild rather than dispatch the wrong module.
+    bool flash_pipe_fp8_ = false;
+    bool flash_this_round_fp8_ = false;
+    // The route's module is the fp8 (E4M3) cooperative-matrix build
+    // (attention_flash_fp8_coop.comp). See flash_fp8_device_ok.
+    bool flash_is_fp8_coop_ = false;
+    // VKOP_ATTN_FP8_COOP=0 pins fp8 Q/K/V back off this route.
+    bool flash_fp8_coop_ = true;
+    // Per-instance memo of flash_fp8_device_ok(): 0 unknown, 1 yes, -1 no.
+    int fp8_coop_caps_ = 0;
     // Whether a SPIR-V module carries `name` (an OpName / OpMemberName
     // string). The archive's modules keep their debug names.
     static bool spv_names(std::pair<const uint32_t *, uint32_t> spv,

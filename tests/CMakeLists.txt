@@ -98,6 +98,12 @@ set(TEST_SOURCES
     Bf16DataMoveTest.cpp
     WeightPagerBf16Test.cpp
     MoeFfnTest.cpp
+    # APPENDED, not inserted: the buckets below are formed by round-robin over
+    # this list, so a file added in the middle shifts every later file by one
+    # and can drop two suites that each open the whole namespace (Bf16Activation
+    # and Bf16DataMove both `using namespace`) into the same TU -- which they
+    # cannot share. A new file goes at the end.
+    Fp8AttentionTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

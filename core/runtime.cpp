@@ -152,7 +152,18 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
         return half_width_kind(data_input);
     case ops::OpType::ATTENTION:
         // Q/K/V share one dtype (fp16 on the LLM path, fp32 in tests); the
-        // build follows input[0] (Q) like RMSNorm.
+        // build follows input[0] (Q) like RMSNorm -- EXCEPT for the fp8a8
+        // operand set, where Q is one E4M3 byte per element. There
+        // half_width_kind(Q) is 0 by construction, and what the build actually
+        // has to match is the 16-bit half of the node: the ADDITIVE MASK's
+        // element type and the Y packing (the fp8 kernel's -DMASK_BF16 build
+        // decodes bf16 masks and packs bf16 Y). Both follow the output, so a
+        // byte Q takes the MATMUL DP4A arm's rule and reads the output instead
+        // -- without this an fp8 Attention under --act bf16 selected the fp16
+        // build and reinterpreted every bf16 mask word as an fp16 one.
+        if (data_input->dtype() == typeid(int8_t) && output != nullptr) {
+            return half_width_kind(output);
+        }
         return half_width_kind(data_input);
     case ops::OpType::FUSED_ELEMWISE:
         // Fusion across Cast: the chain's leaf inputs may be mixed fp16/fp32
