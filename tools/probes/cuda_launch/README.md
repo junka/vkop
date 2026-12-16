@@ -101,6 +101,24 @@ Measured what the remaining ~35 TF/s is, and what it is not:
   `DEPBAR` + `__syncthreads` it replaces. The shipped 128x128x32 / 4-uniform-warp
   shape is already getting what WS would buy. Details and the full table:
   `docs/spirv-opt-and-ada-gemm-ceiling.md` section 2.
+- **Vulkan has no equivalent, twice over (`split_barrier_probe.cpp`).** The
+  obvious shader-side hope is `VK_EXT_shader_split_barrier`: the extension and
+  its feature bit are both present on b3 (`splitBarrierReservedSharedMemory=0`),
+  and a hand-built module using `OpControlBarrierArriveEXT`(6142) /
+  `OpControlBarrierWaitEXT`(6143) runs. But it fails on both counts:
+  1. *It cannot partition.* Both ops take a **scope**, never a thread count, so
+     every invocation in scope must execute them; a shader cannot put the arrive
+     in a branch only producer warps take. CUDA's `bar.arrive id, count` takes a
+     count, and that explicit count is exactly what lets its producer and
+     consumer be different instruction streams. The asymmetry does not exist here.
+  2. *It is slower than `barrier()`* — 10.6x at 64 sync points, 14.4x at 256
+     (~1.8 us per arrive+wait pair vs ~0.11 us per `OpControlBarrier`; 256x512
+     invocations, two runs each, stable to 1%). So even if a partition were
+     expressible, it would not pay.
+
+  `OpNamedBarrierInitialize`/`OpMemoryNamedBarrier` (the OpenCL-shaped answer)
+  need capability `NamedBarrier`, which requires `Kernel` → unavailable in
+  Vulkan. What shaders/ actually uses, `barrier()`, is the whole menu.
 - **It is copy/mma latency hiding.** Compute-only (loads elided) = 79.5 TF/s vs
   full = 61.0 for the same tile: the global->smem pipeline costs 23% even with
   the best tile. Deeper stages do not recover it — not because they do not fit

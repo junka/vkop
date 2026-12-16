@@ -164,6 +164,15 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
         "$HERE/mbar_sem.cu" -o "$OUT/mbar_sem.cubin"
     run "mbar_sem" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/mbar_sem.cu" \
         -lcuda -o "$OUT/mbar_sem"
+    # split_barrier_probe: does Vulkan have anything to say about the CUDA
+    # hybrid? Hand-assembled SPIR-V (no glslc/spirv-as here emits opcodes
+    # 6142/6143), three timed arms. Result: VK_EXT_shader_split_barrier exists
+    # and runs, but arrive takes a SCOPE not a thread count, and it is 10-14x
+    # slower than barrier(). Both halves of the answer, no bridge to build.
+    [ -f "$HERE/split_barrier_probe.cpp" ] && \
+        run "split_barrier_probe" g++ -O2 -std=c++17 \
+            -I"$HERE/../../../include" "$HERE/split_barrier_probe.cpp" \
+            -lvulkan -o "$OUT/split_barrier_probe"
     # cublas_baseline is cuBLAS's own ceiling on the same shape.
     run "cublas_baseline" nvcc -O2 -std=c++17 -arch=sm_89 \
         "$HERE/cublas_baseline.cu" -lcublas -lcudart -o "$OUT/cublas_baseline"

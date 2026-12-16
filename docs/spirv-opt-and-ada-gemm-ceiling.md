@@ -384,6 +384,66 @@ What the exercise did establish, and what stays useful:
   (32 threads) gives B a stride of 2 rows and yields rel 0.95 -- a wrong answer,
   not a slow one. `-DWS_PRODUCERS=1` is now a compile error.
 
+### The Vulkan side: what a shader can and cannot express
+
+The CUDA hybrid above only works because `bar.arrive id, count` takes an explicit
+**thread count**, so the producer and consumer can be different instruction
+streams. The obvious question is whether a Vulkan shader can do the same thing.
+It cannot, and the answer is measured rather than argued
+(`tools/probes/cuda_launch/split_barrier_probe.cpp`):
+
+**1. The only split-barrier instruction takes a scope, not a count.**
+`VK_EXT_shader_split_barrier` is present on b3 (extension yes, feature bit TRUE,
+`splitBarrierReservedSharedMemory=0`), and a hand-built module using
+`OpControlBarrierArriveEXT`(6142) + `OpControlBarrierWaitEXT`(6143) runs. But
+both ops take a **scope** (`Workgroup` etc.), never a thread count, and they are
+scoped *execution* barriers: every invocation in scope must execute them. A
+shader cannot put the arrive in a branch that only producer warps take, so there
+is no way to give the producer its own instruction stream. The asymmetry that
+makes the CUDA hybrid work has no Vulkan spelling.
+
+The alternatives are also closed: `OpNamedBarrierInitialize` /
+`OpMemoryNamedBarrier` need capability `NamedBarrier`, which requires `Kernel`,
+which Vulkan does not provide. `barrier()` (`OpControlBarrier`) is a full
+rendezvous -- the whole menu.
+
+**2. Even if it could partition, a split barrier is slower than `barrier()`.**
+Three arms, register-only body (an earlier global-memory version measured
+contention, not barriers), 256x512 invocations, two runs each:
+
+| sync points | no barrier | `OpControlBarrier` | arrive+wait | split / barrier |
+|---|---|---|---|---|
+| 64 | 0.0034 ms | 0.0096 | 0.1034 | 10.6x |
+| 256 | 0.0035 ms | 0.0317 | 0.4575 | 14.4x |
+
+Per pair that is ~1.8 us for arrive+wait against ~0.11 us for `barrier()`. The
+split barrier is not a cheaper handoff waiting for a partitioning scheme; it is
+the expensive one.
+
+So the Vulkan path has nothing to gain here on either axis. Whatever closes the
+Ada GEMM gap has to do it inside the uniform kernel (fewer live operands, a
+register-budgeted epilogue), not by handing the staging to other warps.
+
+#### Two traps in hand-assembling that probe
+
+Both produce a **segfault in the driver**, never an error message, so `spirv-val`
+is the only usable feedback loop -- and since neither glslc (shaderc 2023.8) nor
+`spirv-as` on this box emits opcodes 6142/6143, the module has to be emitted
+word by word. Set `SPLIT_DUMP=1` to write `module_<kind>.spv` and validate it.
+
+* **The header's ID bound must exceed every id used.** It said 100 while the
+  unrolled body allocated ids from 200 up -- so every module with more than zero
+  sync points was invalid, and "the control arm ran" was not evidence of
+  anything. `spirv-val`: `Result <id> '200' must be less than the ID bound '100'`.
+* **SSA: each `OpAccessChain`/`OpLoad` needs its own id**, including for the same
+  address in the epilogue. `spirv-val`: `Id 17 is defined more than once`.
+
+(Also: b3's `spirv-val` is old enough to name capability 6141 `SplitBarrierINTEL`
+and reject the `SPV_EXT_split_barrier` extension string. That is a validator
+version artifact -- the same number is `SplitBarrierEXT` in the current grammar,
+and the module runs on the driver either way. Validate the *structure*, ignore
+that one line.)
+
 ### The earlier probe-vs-production number
 
 Kept for the record because it is the measurement the section above supersedes:
