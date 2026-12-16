@@ -523,13 +523,51 @@ algorithm, where this sweeps the heuristic's set and keeps the best.
 
 For reference, from the same directory: the cp.async bridge kernel runs
 54-58 TF/s end-to-end on device-local buffers, and the tuned native build of
-the same kernel 61.0 TF/s, i.e. **~60% of cuBLAS**. That gap is the
-copy/mma-latency-hiding structure at one CTA/SM, not bandwidth (a device copy
-runs 303 GB/s and 96 TF/s needs ~150 GB/s).
+the same kernel 61.0 TF/s.
 
-The remaining Vulkan gap is the kernel's own structure -- 2 CTA/SM with no
-warp-specialized producer -- not instruction count, which is why `-O` does not
-close it.
+### Where the 4096^3 gap actually sits, re-measured in one window
+
+The numbers above are from separate sessions. Re-measured on the shipped
+128x128x32 / 3-stage / 2-CTA kernel and on cuBLAS in one clock window
+(`jit_pair` interleaves arms per round; cuBLAS bracketed before and after, and
+it read 96.0-96.2 in every bracket):
+
+| arm | best ms | TF/s | vs cuBLAS |
+|---|---|---|---|
+| cuBLAS fp16 -> f16 | 1.429 | **96.2** | — |
+| shipped kernel, as built | 1.693 | 81.2 | 84% |
+| `-DNOLOAD` (staging emits nothing) | 1.506 | 91.3 | 95% |
+| `-DNOLDSM` (ldmatrix results are constants) | 1.468 | 93.6 | 97% |
+| no staging AND no ldmatrix (mma only) | 1.337 | 102.8 | **107%** |
+| pure-MMA ceiling (`mma_peak`, 192+ blocks) | — | 106.7 | 111% |
+
+Read it as: **the memory-free kernel is not merely competitive, it beats
+cuBLAS.** So the entire gap is memory/MMA overlap, and it splits almost evenly
+between the two halves -- staging alone is worth 10 points, the smem->fragment
+read alone 12, and they overlap so poorly that removing both (22 points'
+worth) yields 21.6. cuBLAS sits at 96.2; this kernel's memory-free ceiling is
+106.7; the pipeline is delivering 81.2 of the 106.7 the mma issue allows.
+
+That is the same conclusion the section above reached by a different route (a
+128x256 probe: 59.8 full, 89.4 mma-only), and it now holds at the shipped tile.
+
+Two budgets explain why the obvious knobs are already spent:
+
+* **smem.** A stage is A(8 KiB) + B(8 KiB) = 16 KiB. Three stages is 48 KiB per
+  CTA, and two CTAs is 96 KiB against Ada's ~99 KiB useable. Five stages is
+  80 KiB per CTA, 160 KiB for two -> 1 CTA/SM. There is no room for a fourth
+  stage at 2 CTA/SM: 4 x 16 = 64 KiB, 128 KiB for two, over the cap. Confirmed
+  by the earlier sweep (3 stages best; `s4` at 65536 B drops to 1 CTA -> 55.4).
+* **registers.** 201 live, so 65536/201 = 326 threads/SM worth of budget: two
+  128-thread CTAs fit (50 KiB of the 64 KiB register file) with 100+ spare
+  registers' worth of headroom -- and `__launch_bounds__(, 2)` still got 2
+  CTA/SM, so registers are *not* what limits this tile. Occupancy is 8 of 64
+  warps (12.5%), and it is smem and the 128x128 tile's reuse, not registers.
+
+The remaining Vulkan gap is the kernel's own structure -- how the staging and
+the smem reads interleave with mma -- not instruction count, which is why `-O`
+does not close it, and not stage depth or CTA/SM, which are already at the
+vertex of the trade (`docs/spirv-opt-and-ada-gemm-ceiling.md` section 2).
 
 ## Reproducing the cuBLAS table
 

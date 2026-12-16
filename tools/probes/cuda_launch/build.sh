@@ -50,6 +50,7 @@ FAILED=
 n_ok=0
 run() {   # run <what> <command...>
     local what=$1; shift
+    mkdir -p "$(dirname "$OUT/$what")"   # names may be subdirs (ablate/x.ptx)
     if "$@" >"$OUT/$what.log" 2>&1; then
         printf '  ok    %s\n' "$what"
         n_ok=$((n_ok + 1))
@@ -110,6 +111,26 @@ done
 # PTX for the probe's no-argv invocation to work rather than fail to load.
 run "scale2.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 \
     -o "$OUT/scale2.ptx" "$HERE/scale2.cu"
+
+# The memory ablation of the SHIPPED kernel (ablate_shipped.py documents it).
+# Three copies that differ from production in one instruction each, so the
+# staging-vs-ldmatrix split is measured at the tile that ships rather than the
+# 128x256 probe tile. Run them by PTX JIT against base.ptx in one process:
+#   JIT_PAIR_ALLOW_BAD=1 jit_pair base.ptx vkop_gemm_f16_swz 4 \
+#       both.ptx vkop_gemm_f16_swz 4 4096 4096 4096 25 7
+if command -v python3 >/dev/null 2>&1 && [ -f "$HERE/ablate_shipped.py" ]; then
+    ABL=$OUT/ablate
+    if python3 "$HERE/ablate_shipped.py" "$ABL" >/dev/null; then
+        for v in base noload noldsm both; do
+            run "ablate/$v.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 \
+                -DWS_PRODUCERS=0 -I"$HERE" -o "$ABL/$v.ptx" "$ABL/$v.cu"
+        done
+    else
+        skip "ablate/*" "ablate_shipped.py failed to find the asm it patches"
+    fi
+else
+    skip "ablate/*" "needs python3 and ablate_shipped.py"
+fi
 
 # ------------------------------------------------ self-contained binaries --
 # The loaders that used to need a prebuilt cubin/PTX now compile their device

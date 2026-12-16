@@ -151,6 +151,29 @@ problem: the winner (swizzled 128x128x32, 2 CTA/SM) is at 213 registers with a
 smaller accumulator tile or a register-budgeted epilogue (the cuBLAS structure)
 — not more stages or more smem.
 
+**The same ablation at the SHIPPED tile, re-measured in one clock window**
+(`ablate_shipped.py`; cuBLAS bracketed the run and read 96.0-96.2 throughout):
+
+| arm | TF/s | vs cuBLAS 96.2 |
+|---|---|---|
+| cuBLAS fp16 → f16 | **96.2** | — |
+| shipped `vkop_gemm_f16_swz` | 81.2 | 84% |
+| staging elided (`noload`) | 91.3 | 95% |
+| ldmatrix elided (`noldsm`) | 93.6 | 97% |
+| both elided (mma only) | **102.8** | **107%** |
+| `mma_peak` issue floor | 106.7 | 111% |
+
+**The memory-free version of this kernel beats cuBLAS.** So the gap is entirely
+memory/MMA overlap, split about evenly between the staging and the smem→fragment
+read (10 and 12 points), and the two overlap so poorly that removing both
+gives 21.6 points rather than their sum. The knobs you would reach for are spent:
+a stage is 16 KiB, so 3 stages × 2 CTAs = 96 KiB of Ada's ~99 useable — a
+fourth stage breaks the second CTA; and registers are not the limit at all
+(201 live, two 128-thread CTAs fit with headroom, `__launch_bounds__(, 2)` still
+achieved 2 CTA/SM). What is left is the schedule *inside* the stage: how the
+cp.async issue, the wait and the ldmatrix interleave with the mma — the same
+conclusion the 128×256 probe reached by another route.
+
 ### Decomposition of the full-kernel gap (gemm_cpasync_probe.cu)
 
 Each mechanism elided in isolation (4096^3, tile 128x256x32 wt64x64 s3):
