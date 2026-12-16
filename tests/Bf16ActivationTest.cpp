@@ -1701,6 +1701,435 @@ TEST(Bf16ActivationTest, H3AttentionMatchesUnfusedBf16) {
     }
 }
 
+// Multi-batch attention: nothing else in this file uses batch > 1, and the
+// shader indexes every operand through `b = bh / H` while the host plans the
+// grid as batches * heads * row-tiles. A wrong split reads one batch's K with
+// another's Q -- silent, and in the same error band as a bad softmax, so it
+// needs its own case rather than being folded into a single-batch shape.
+//
+// bf16 and D = 128 so this exercises the shipped H3 kernel, not the VAE one.
+TEST(Bf16ActivationTest, AttentionWithMultipleBatches) {
+    Env e;
+    const int B = 3, H = 4, S = 96, D = 128;
+    const std::vector<int> shape{B, H, S, D};
+    const size_t n = static_cast<size_t>(B) * H * S * D;
+    auto qv = bf16_values(n, 701);
+    auto kvv = bf16_values(n, 702);
+    auto vv = bf16_values(n, 703);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+
+    auto q = bf16_in(e, shape, qv);
+    auto k = bf16_in(e, shape, kvv);
+    auto v = bf16_in(e, shape, vv);
+    auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+    Attrs a{{"scale", scale_s},
+            {"num_heads", std::to_string(H)},
+            {"num_kv_heads", std::to_string(H)},
+            {"causal", "0"}};
+    auto op = make_op(e, OpType::ATTENTION, 2, a);
+    op->onExecute({q, k, v}, {y}, 0);
+    submit(e, op.get());
+    const auto got = read_bf16(e, y);
+
+    double worst = 0.0, peak = 0.0;
+    size_t nonfinite = 0;
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            for (int s = 0; s < S; ++s) {
+                std::vector<double> sc(S, 0.0);
+                double mx = -std::numeric_limits<double>::infinity();
+                for (int j = 0; j < S; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        const size_t qi =
+                            ((static_cast<size_t>(b) * H + h) * S + s) * D + d;
+                        const size_t ki =
+                            ((static_cast<size_t>(b) * H + h) * S + j) * D + d;
+                        dot += static_cast<double>(qv[qi]) * kvv[ki];
+                    }
+                    sc[j] = dot * static_cast<double>(scale);
+                    mx = std::max(mx, sc[j]);
+                }
+                double l = 0.0;
+                for (int j = 0; j < S; ++j) l += std::exp(sc[j] - mx);
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int j = 0; j < S; ++j) {
+                        const size_t vi =
+                            ((static_cast<size_t>(b) * H + h) * S + j) * D + d;
+                        acc += std::exp(sc[j] - mx) * static_cast<double>(vv[vi]);
+                    }
+                    const double r = acc / l;
+                    const size_t idx =
+                        ((static_cast<size_t>(b) * H + h) * S + s) * D + d;
+                    peak = std::max(peak, std::fabs(r));
+                    if (!std::isfinite(got[idx])) { ++nonfinite; continue; }
+                    worst = std::max(worst, std::fabs(double(got[idx]) - r));
+                }
+            }
+        }
+    }
+    EXPECT_EQ(nonfinite, 0u);
+    EXPECT_LT(worst, 0.02 * std::max(1e-3, peak)) << "worst=" << worst;
+    std::fprintf(stderr, "multi-batch B=%d H=%d S=%d route=%s worst=%g peak=%g\n",
+                 B, H, S, op->route_tag().c_str(), worst, peak);
+}
+
+// KV lengths that are not a multiple of the kernel's 32-column tile.
+//
+// The kernel stages BC = 32 KV rows per iteration and zero-fills `j >= kv`
+// while the score loop masks those columns with -inf. Two independent things
+// can go wrong at a ragged tail: the zero fill can leak a real score into a
+// padding column (scores are computed for all 32 lanes of the tile), and the
+// causal bound `j > lim` must still exclude the padding even when lim lands
+// inside it. Both show up only when kv % 32 != 0, which no other case here
+// covers -- every shape so far uses 64, 96, 128, 256 or 512.
+TEST(Bf16ActivationTest, AttentionRaggedKvTail) {
+    Env e;
+    // S >= flash_min_rows (48) so the FLASH kernel takes these, not the row
+    // kernel: the two stage KV differently and it is the tiled one whose
+    // zero-fill is under test. Row-kernel ragged tails are already covered
+    // elsewhere.
+    // H*row_tiles must clear flash_min_wgs (16) as well as S clearing
+    // flash_min_rows (48), or the planner sends these to the row kernel and the
+    // tiled zero-fill never runs.
+    const int H = 16, S = 48, D = 128;
+    const int kvs[] = {33, 47, 65, 100};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+
+    for (int kv : kvs) {
+        for (int causal = 0; causal < 2; ++causal) {
+            const size_t qn = static_cast<size_t>(H) * S * D;
+            const size_t kn = static_cast<size_t>(H) * kv * D;
+            const auto qv = bf16_values(qn, 811);
+            const auto kvv = bf16_values(kn, 812);
+            const auto vv = bf16_values(kn, 813);
+            auto q = bf16_in(e, {1, H, S, D}, qv);
+            auto k = bf16_in(e, {1, H, kv, D}, kvv);
+            auto v = bf16_in(e, {1, H, kv, D}, vv);
+            auto y = out<uint16_t>(e, {1, H, S, D}, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"num_heads", std::to_string(H)},
+                    {"num_kv_heads", std::to_string(H)},
+                    {"causal", causal ? "1" : "0"}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute({q, k, v}, {y}, 0);
+            submit(e, op.get());
+            const auto got = read_bf16(e, y);
+
+            const int past = kv - S;
+            double worst = 0.0, peak = 0.0;
+            size_t nonfinite = 0;
+            for (int h = 0; h < H; ++h) {
+                for (int s = 0; s < S; ++s) {
+                    const int lim = causal ? (past + s) : 0x7fffffff;
+                    std::vector<double> sc(kv, 0.0);
+                    double mx = -std::numeric_limits<double>::infinity();
+                    for (int j = 0; j < kv; ++j) {
+                        if (j > lim) continue;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) {
+                            dot += static_cast<double>(
+                                       qv[(static_cast<size_t>(h) * S + s) * D + d]) *
+                                   kvv[(static_cast<size_t>(h) * kv + j) * D + d];
+                        }
+                        sc[j] = dot * static_cast<double>(scale);
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double l = 0.0;
+                    for (int j = 0; j < kv; ++j) {
+                        sc[j] = (j > lim) ? 0.0 : std::exp(sc[j] - mx);
+                        l += sc[j];
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j < kv; ++j) {
+                            if (sc[j] == 0.0) continue;
+                            acc += sc[j] * static_cast<double>(
+                                              vv[(static_cast<size_t>(h) * kv + j) *
+                                                     D +
+                                                 d]);
+                        }
+                        const double r = acc / l;
+                        const size_t idx =
+                            ((static_cast<size_t>(h) * S + s) * D + d);
+                        peak = std::max(peak, std::fabs(r));
+                        if (!std::isfinite(got[idx])) { ++nonfinite; continue; }
+                        worst = std::max(worst, std::fabs(double(got[idx]) - r));
+                    }
+                }
+            }
+            EXPECT_EQ(nonfinite, 0u) << "kv=" << kv << " causal=" << causal;
+            EXPECT_LT(worst, 0.02 * std::max(1e-3, peak))
+                << "kv=" << kv << " causal=" << causal << " worst=" << worst;
+            std::fprintf(stderr,
+                         "ragged kv=%d causal=%d route=%s worst=%g peak=%g\n", kv,
+                         causal, op->route_tag().c_str(), worst, peak);
+        }
+    }
+}
+
+// bf16 V read as one component of the vision tower's rank-4 qkv tensor.
+//
+// `v_component` moves V's row base by c*Hkv*D and its step by (C-1)*Hkv*D, and
+// the shader adds both PC fields; K is NOT a component (it arrives rank-3 from
+// its RotaryEmbedding), so a wrong component leaves the scores untouched and
+// only the P.V operand wrong -- a silent "V happened to be another slice".
+// BufferRankTest covers the fp32/fp16 modules; the bf16 build decodes with
+// different intrinsics (unpackBF16x2), so it needs its own arm.
+TEST(Bf16ActivationTest, AttentionVComponentBf16) {
+    Env e;
+    const int S = 196, H = 16, D = 64, C = 3;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+    const size_t qn = static_cast<size_t>(S) * H * D;
+    const size_t vn = static_cast<size_t>(S) * C * H * D;
+    const auto qv = bf16_values(qn, 801);
+    const auto kvv = bf16_values(qn, 802);
+    const auto vv = bf16_values(vn, 803); // [S, C, Hkv, D]
+
+    for (int comp = 0; comp < C; ++comp) {
+        // Q and K are the rank-3 [S,H,D] seq_major form; V keeps its C axis.
+        auto q = bf16_in(e, {S, H, D}, qv);
+        auto k = bf16_in(e, {S, H, D}, kvv);
+        auto v = bf16_in(e, {S, C, H, D}, vv);
+        auto y = out<uint16_t>(e, {1, S, H, D}, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"causal", "0"},
+                {"seq_major", "1"},
+                {"v_component", std::to_string(comp)}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        op->onExecute({q, k, v}, {y}, 0);
+        submit(e, op.get());
+        const auto got = read_bf16(e, y);
+
+        double worst = 0.0, peak = 0.0;
+        size_t nonfinite = 0;
+        for (int h = 0; h < H; ++h) {
+            for (int s = 0; s < S; ++s) {
+                std::vector<double> sc(S, 0.0);
+                double mx = -std::numeric_limits<double>::infinity();
+                for (int j = 0; j < S; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(
+                                   qv[(static_cast<size_t>(s) * H + h) * D + d]) *
+                               kvv[(static_cast<size_t>(j) * H + h) * D + d];
+                    }
+                    sc[j] = dot * static_cast<double>(scale);
+                    mx = std::max(mx, sc[j]);
+                }
+                double l = 0.0;
+                for (int j = 0; j < S; ++j) l += std::exp(sc[j] - mx);
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int j = 0; j < S; ++j) {
+                        // V[s][comp][h][d], the slice the Split used to hand over.
+                        const size_t vi =
+                            ((static_cast<size_t>(j) * C + comp) * H + h) * D + d;
+                        acc += std::exp(sc[j] - mx) * static_cast<double>(vv[vi]);
+                    }
+                    const double r = acc / l;
+                    const size_t idx =
+                        (static_cast<size_t>(s) * H + h) * D + d;
+                    peak = std::max(peak, std::fabs(r));
+                    if (!std::isfinite(got[idx])) { ++nonfinite; continue; }
+                    worst = std::max(worst, std::fabs(double(got[idx]) - r));
+                }
+            }
+        }
+        EXPECT_EQ(nonfinite, 0u) << "comp " << comp;
+        EXPECT_LT(worst, 0.02 * std::max(1e-3, peak))
+            << "comp " << comp << " worst=" << worst;
+        std::fprintf(stderr, "v_component bf16 comp=%d S=%d H=%d route=%s worst=%g\n",
+                     comp, S, H, op->route_tag().c_str(), worst);
+    }
+}
+
+// seq_major with a long enough sequence to take the FLASH route.
+//
+// Every existing seq_major case lives in BufferRankTest at S = 4..9, which the
+// route planner sends to the row kernel (flash_min_rows). The tiled kernel
+// computes its row base and KV step from `seq_major` with a different
+// arithmetic path -- q_rstep becomes H*D instead of D, and kv_step becomes
+// kv_heads*D -- so the two never overlap in coverage. Handing the same numbers
+// twice, once [B,H,S,D] and once [B,S,H,D], is what makes a wrong stride show
+// up: the flash kernel must produce the same result for both.
+TEST(Bf16ActivationTest, AttentionSeqMajorMatchesHeadsMajor) {
+    Env e;
+    const int B = 2, H = 4, S = 96, D = 128;
+    const size_t n = static_cast<size_t>(B) * H * S * D;
+    const auto qv = bf16_values(n, 711);
+    const auto kvv = bf16_values(n, 712);
+    const auto vv = bf16_values(n, 713);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+
+    // Reorder [B,H,S,D] -> [B,S,H,D] for the seq-major arm. Same bytes, moved.
+    auto to_seq = [&](const std::vector<float> &src) {
+        std::vector<float> dst(n);
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < H; ++h)
+                for (int s = 0; s < S; ++s)
+                    for (int d = 0; d < D; ++d)
+                        dst[((static_cast<size_t>(b) * S + s) * H + h) * D + d] =
+                            src[((static_cast<size_t>(b) * H + h) * S + s) * D + d];
+        return dst;
+    };
+    auto run = [&](bool seq_major) {
+        const std::vector<int> shape = seq_major
+                                           ? std::vector<int>{B, S, H, D}
+                                           : std::vector<int>{B, H, S, D};
+        auto q = bf16_in(e, shape, seq_major ? to_seq(qv) : qv);
+        auto k = bf16_in(e, shape, seq_major ? to_seq(kvv) : kvv);
+        auto v = bf16_in(e, shape, seq_major ? to_seq(vv) : vv);
+        // Y follows the operand layout, as the op documents.
+        auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"causal", "0"},
+                {"seq_major", seq_major ? "1" : "0"}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        op->onExecute({q, k, v}, {y}, 0);
+        submit(e, op.get());
+        return std::make_pair(read_bf16(e, y), op->route_tag());
+    };
+    const auto hm = run(false);
+    const auto sm = run(true);
+    const std::string tag = sm.second;
+
+    double worst = 0.0, peak = 0.0;
+    size_t nonfinite = 0;
+    for (int b = 0; b < B; ++b)
+        for (int h = 0; h < H; ++h)
+            for (int s = 0; s < S; ++s)
+                for (int d = 0; d < D; ++d) {
+                    // seq-major Y is [B,S,H,D]: read each at its own index.
+                    const size_t hi =
+                        ((static_cast<size_t>(b) * H + h) * S + s) * D + d;
+                    const size_t si =
+                        ((static_cast<size_t>(b) * S + s) * H + h) * D + d;
+                    const double a = hm.first[hi], c = sm.first[si];
+                    peak = std::max(peak, std::fabs(a));
+                    if (!std::isfinite(a) || !std::isfinite(c)) {
+                        ++nonfinite;
+                        continue;
+                    }
+                    worst = std::max(worst, std::fabs(a - c));
+                }
+    EXPECT_EQ(nonfinite, 0u);
+    EXPECT_LT(worst, 0.01 * std::max(1e-3, peak))
+        << "seq_major vs heads_major worst=" << worst;
+    std::fprintf(stderr,
+                 "seq_major B=%d H=%d S=%d routes %s/%s worst=%g peak=%g\n", B, H,
+                 S, hm.second.c_str(), tag.c_str(), worst, peak);
+}
+
+// The H3 VAE's attention shape: head_dim 16, 2 heads, bf16. This is the
+// smallest head_dim the SIMT flash kernel serves (flash_route asks for
+// head_dim % 16 == 0) and it is the ONLY shape a measured cos-vs-reference of
+// ~0.005 came from, so it needs its own case: every other attention test here
+// uses D = 128, where two 64-wide vector groups per row are exercised and
+// NC2 = 2. At D = 16 there is a single 16-way group (HW = 8 words, NC2 = 0
+// via ATTN_HD_MAX), so the output-store loop `for c < 2*NC2` and the
+// `w < HW` guard take completely different paths.
+//
+// The assertion is against an fp32 CPU reference rather than against another
+// kernel, because on this Intel part there is only one bf16 module (no
+// bf16 coopmat tile), so an A/B would compare the kernel with itself.
+TEST(Bf16ActivationTest, VaeAttentionShapeMatchesReference) {
+    Env e;
+    // num_attention_heads / attention_head_dim from the H3 VAE decoder config.
+    const int H = 2, D = 16;
+    struct Case {
+        int S, kv;
+        const char *why;
+    } cases[] = {
+        {64, 64, "as in the VAE latent grid"},
+        {1, 1, "single query, single key"},
+        {7, 7, "odd length (S not a multiple of the tile)"},
+        {33, 65, "crosses a 32-row block, kv != S"},
+    };
+    for (const Case &c : cases) {
+        const int S = c.S, kv = c.kv;
+        const std::vector<int> qshape{1, H, S, D};
+        const std::vector<int> kvshape{1, H, kv, D};
+        const size_t qn = static_cast<size_t>(H) * S * D;
+        const size_t kn = static_cast<size_t>(H) * kv * D;
+        const auto qv = bf16_values(qn, 901);
+        const auto kvv = bf16_values(kn, 902);
+        const auto vv = bf16_values(kn, 903);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        char scale_s[32];
+        std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+
+        auto q = bf16_in(e, qshape, qv);
+        auto k = bf16_in(e, kvshape, kvv);
+        auto v = bf16_in(e, kvshape, vv);
+        auto y = out<uint16_t>(e, qshape, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"causal", "0"},
+                {"flash", "1"}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        op->onExecute({q, k, v}, {y}, 0);
+        submit(e, op.get());
+        const auto got = read_bf16(e, y);
+
+        // fp32 reference over the same bf16-rounded inputs.
+        double worst = 0.0, peak = 0.0;
+        size_t nonfinite = 0;
+        for (int h = 0; h < H; ++h) {
+            for (int s = 0; s < S; ++s) {
+                std::vector<double> sc(kv, 0.0);
+                double mx = -std::numeric_limits<double>::infinity();
+                for (int j = 0; j < kv; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        dot += static_cast<double>(
+                                   qv[(static_cast<size_t>(h) * S + s) * D + d]) *
+                               kvv[(static_cast<size_t>(h) * kv + j) * D + d];
+                    sc[j] = dot * static_cast<double>(scale);
+                    mx = std::max(mx, sc[j]);
+                }
+                double l = 0.0;
+                for (int j = 0; j < kv; ++j) l += std::exp(sc[j] - mx);
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int j = 0; j < kv; ++j)
+                        acc += std::exp(sc[j] - mx) *
+                               static_cast<double>(
+                                   vv[(static_cast<size_t>(h) * kv + j) * D + d]);
+                    const double r = acc / l;
+                    const size_t idx =
+                        (static_cast<size_t>(h) * S + s) * D + d;
+                    peak = std::max(peak, std::fabs(r));
+                    if (!std::isfinite(got[idx])) { ++nonfinite; continue; }
+                    worst = std::max(worst, std::fabs(double(got[idx]) - r));
+                }
+            }
+        }
+        EXPECT_EQ(nonfinite, 0u) << c.why;
+        // bf16 output rounding alone is 2^-8 relative, and the P stage is bf16
+        // too, so allow a few percent of the peak. A layout error at this D is
+        // not subtle: a permuted row measures >100% of the peak.
+        EXPECT_LT(worst, 0.02 * std::max(1e-3, peak))
+            << c.why << " worst=" << worst << " peak=" << peak;
+        std::fprintf(stderr, "vae attn D=%d H=%d S=%d kv=%d route=%s worst=%g peak=%g\n",
+                     D, H, S, kv, op->route_tag().c_str(), worst, peak);
+    }
+}
+
 // Native BF16 cooperative-matrix flash attention (attention_flash_bf16_coop.
 // comp, NVIDIA). Where the device passes the same gate matmul_bf16_w4_coop
 // uses, the tiled route resolves the new module (route tag "flash_bf16_coop");

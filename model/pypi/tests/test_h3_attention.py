@@ -41,6 +41,84 @@ def build():
     return dag
 
 
+def test_fused_output_keeps_the_bhsd_layout():
+    """The fused node emits [B,H,S,D], NOT the [B,S,H*D] diffusers later makes.
+
+    The fold replaces MatMul(P, V) in place, so its output shape is pv's. V is
+    [B,H,S,D] (the case asserts vs[3] == 128), so the result is [B,H,S,D] and
+    the reference implementation's to_out[0] pre-hook, which sits AFTER
+    diffusers' own batch_to_head_dim, sees the same values laid out as
+    [B,S,H,D]. Flatten-and-dot the two and they look orthogonal (~4e-3) even
+    though neither side is wrong -- that is a comparing artifact, not a kernel
+    bug, and it is easy to misread as "attention is broken" in a per-node dump.
+
+    This test pins the layout so the two shapes can never silently agree.
+    """
+    dag = build()
+    assert apply(dag) == 1
+    fused = dag.nodes["H3_Attention_pv"]
+    out_shape = list(fused.outputs[0]["shape"])
+    # Same shape as pv's output, i.e. the query layout, last dim = head_dim.
+    assert out_shape == [-1, -1, -1, 128]
+    # And it is the V shape, not the score/prob shape (which would be
+    # [B,H,S,S] and have 128 nowhere).
+    assert out_shape == list(dag.inputs[2]["shape"])
+
+
+def test_a_head_dim_other_than_128_is_not_folded():
+    """head_dim 128 is a hard condition, not a preference.
+
+    It is the only D the fused kernel's H3 self-attention path accepts (see
+    ops/Attention.hpp, which throws for anything else), so a model with a
+    different head_dim must keep the unfused MatMul/Softmax chain. Getting this
+    wrong would either fold a shape the kernel cannot run or leave a dump
+    consumer expecting H3_Attention_* nodes with none to find.
+    """
+    dag = build()
+
+    # Rewrite every 128 to 64: Q/K/V/out all become head_dim 64.
+    def shrink(lst):
+        for d in lst:
+            d["shape"] = [64 if x == 128 else x for x in d["shape"]]
+
+    shrink(dag.inputs)
+    shrink(dag.outputs)
+    for node in dag.nodes.values():
+        shrink(node.inputs)
+        shrink(node.outputs)
+    dag.build_dependencies()
+    assert apply(dag) == 0
+    assert "H3_Attention_pv" not in dag.nodes
+    assert {"qk", "sx", "pv"} <= set(dag.nodes)
+
+
+def test_bhsd_vs_bshd_flattened_dot_is_orthogonal():
+    """Why a per-node dump makes a correct attention look broken.
+
+    The fused node emits [B,H,S,D]; a reference implementation's to_out pre-hook
+    sees the same numbers as [B,S,H,D]. Both are right, but flattening both to
+    1-D and taking a cosine -- which is what a name-paired node dump comparison
+    does -- reports ~4e-3. Since every checkpoint-free H3 run compares this way,
+    the number is a trap worth pinning with its expected magnitude.
+    """
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    bhsd = rng.standard_normal((1, 56, 64, 128))
+    bshd = bhsd.transpose(0, 2, 1, 3)
+
+    def cos(x, y):
+        x = x.ravel().astype(np.float64)
+        y = y.ravel().astype(np.float64)
+        return float(x @ y / np.linalg.norm(x) / np.linalg.norm(y))
+
+    # Same tensor, two layouts: the dot is near zero, NOT near one.
+    assert abs(cos(bhsd, bshd)) < 0.02
+    # The same layout compares as identical, which is what the 0.998 rows of
+    # such a table are (they are [B,H,S,D] on both sides).
+    assert cos(bhsd, bhsd.copy()) > 0.999999
+
+
 def test_fold_keeps_scaled_inputs_and_builds_dependencies():
     dag = build()
     assert apply(dag) == 1

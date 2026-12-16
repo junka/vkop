@@ -157,6 +157,21 @@ std::shared_ptr<Tensor<uint16_t>> i8_fp16_out(I8Env &e, const std::vector<int> &
     return t;
 }
 
+// A bf16 output placeholder. Only the refusal path binds one today (see
+// Bf16ActivationIsRefused); it is still poisoned, so if the bf16 domain ever
+// opens for this op a kernel that writes nothing shows up as +inf rather than
+// uninitialised memory.
+std::shared_ptr<Tensor<uint16_t>> i8_bf16_out(I8Env &e,
+                                              const std::vector<int> &shape) {
+    auto t = std::make_shared<Tensor<uint16_t>>(shape);
+    t->set_elem_kind(ElemKind::kBFloat16);
+    std::vector<uint16_t> seed(i8numel(shape), 0x7F80); // +inf in bf16
+    t->fillToCPU(seed);
+    t->as_storage_buffer(e.dev);
+    t->copyToGPU(e.cmdpool);
+    return t;
+}
+
 std::unique_ptr<vkop::ops::Operator> i8_make_op(I8Env &e, int fp16, const Attrs &attrs) {
     const int tc = e.dev->is_support_nv_tensor_core()      ? 2
                    : e.dev->is_support_cooperate_matrix() ? 1
@@ -331,6 +346,35 @@ TEST(I8Attention, RouteAndNumbers) {
         EXPECT_EQ(bad, 0) << "shape: " << c.why << "  worst=" << worst
                           << "  peak=" << peak;
     }
+}
+
+// An int8 Attention cannot enter the bf16 domain, and the _bf16 archive key is
+// therefore unreachable. Pinning that is worth a test because the two halves
+// disagree on paper: the shader HAS a MASK_BF16 build (mask via unpackBF16x2,
+// Y via packBF16x2) and the host names it, but core/Bf16Gate refuses the
+// operand set first -- bf16_int8_weight_slot only exempts MatMul, and
+// Attention's int8 Q is an ACTIVATION, not a weight. If that gate is ever
+// widened, this test is what says so.
+//
+// Note the ordering: execute() throws before any dispatch, so nothing is
+// written and route_tag() is not to be trusted here.
+TEST(I8Attention, Bf16ActivationIsRefused) {
+    using namespace i8_attn_ns;
+    I8Env e;
+    if (i8attn_tile(e) == 0) {
+        GTEST_SKIP() << "device lists no SINT8 cooperative matrix";
+    }
+    const int H = 2, S = 32, kv = 32, D = 32;
+    I8Tensor q = i8_in(e, {1, H, S, D}, i8values(i8numel({1, H, S, D}), 61), 0.02F);
+    I8Tensor k = i8_in(e, {1, H, kv, D}, i8values(i8numel({1, H, kv, D}), 62), 0.02F);
+    I8Tensor v = i8_in(e, {1, H, kv, D}, i8values(i8numel({1, H, kv, D}), 63), 0.02F);
+    auto y = i8_bf16_out(e, {1, H, S, D});
+    Attrs attrs{{"scale", "0.1767767"},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)}};
+    // fp16 = 2 is the bf16 activation domain (core::op_shader_fp16).
+    auto op = i8_make_op(e, 2, attrs);
+    EXPECT_THROW(op->onExecute({q.t, k.t, v.t}, {y}, 0), std::runtime_error);
 }
 
 // The dtype contract: SINT8 Q/K/V takes the int8 module, and the op REFUSES a
