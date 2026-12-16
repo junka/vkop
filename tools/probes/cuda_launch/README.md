@@ -174,6 +174,31 @@ achieved 2 CTA/SM). What is left is the schedule *inside* the stage: how the
 cp.async issue, the wait and the ldmatrix interleave with the mma — the same
 conclusion the 128×256 probe reached by another route.
 
+**One shot at that schedule, and it loses (`-DBPAIR`).** Reading the SASS killed
+the "reorder the instructions" idea before it cost a build: ptxas has already
+hoisted the next stage's `LDGSTS` to the top of the loop body and interleaved
+every `HMMA` with the next k16's `LDSM`, so a C-level reorder is just a
+suggestion it ignores. What it cannot rewrite is the *instruction count*, and
+that is lopsided: B moves the same 4 KiB per warp per stage as A but in 8
+`x2.trans` reads against A's 4 `x4` — twice the LDSM for the same bytes.
+
+`ldmatrix.x4.trans` fetches two n8 groups where `x2.trans` fetches one, and
+`ldsm_x4_trans_probe.cu` shows the register mapping is *swizzle-independent*:
+`{r0,r1}` is always the fragment this lane addressed (lanes 0-15) and `{r2,r3}`
+the one the lane 16 above it addressed (lanes 16-31), however the XOR swizzle
+ordered the columns. So the pairing is expressible, and it does cut LDSM from 24
+to 16 per stage per warp.
+
+It still measures **2.0% slower** at 4096^3 (interleaved, 9 rounds, cuBLAS
+bracketed at 96.0-96.5): 201 registers becomes 211, because the per-iteration
+`(a0,a1)` select is new live state and B already carries an 8-entry address
+table where A carries 4 coarse indices. Two traps on the way there, both worth
+knowing: indexing the table with the runtime `lanehi` spilled it to local memory
+(`STACK:32`, 3.7% loss), and the spill was only visible as a slowdown until
+`cuobjdump -res-usage` was compared. This is the register-budget wall the
+occupancy analysis predicted: at 211 registers and 2 CTA/SM there is no room to
+trade instructions for state.
+
 ### Decomposition of the full-kernel gap (gemm_cpasync_probe.cu)
 
 Each mechanism elided in isolation (4096^3, tile 128x256x32 wt64x64 s3):

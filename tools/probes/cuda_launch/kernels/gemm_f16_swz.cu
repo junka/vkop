@@ -77,6 +77,12 @@
 #ifndef WS_PRODUCERS
 #define WS_PRODUCERS 0
 #endif
+// Pair the B-fragment reads into one ldmatrix.x4.trans per two n8 groups (see
+// ldsm_x4_trans). Halves B's LDSM count for identical bytes. Off by default so
+// the shipped PTX is byte-identical; enable to A/B it.
+#ifndef BPAIR
+#define BPAIR 0
+#endif
 // Backoff for the barrier poll: after WS_SPIN_TRIES failed polls, sleep
 // WS_SPIN_NS nanoseconds before trying again.
 //
@@ -205,6 +211,23 @@ __device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], unsigned a) {
 __device__ __forceinline__ void ldsm_x2_trans(unsigned (&r)[2], unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+}
+// The 4-register .trans read. Matrices 0,1 come from the addresses held by
+// lanes 0-15 and matrices 2,3 from lanes 16-31, so ONE instruction fetches the
+// B fragments for TWO n8 groups: {r0,r1} is the fragment addressed by this lane,
+// {r2,r3} the one addressed by the lane 16 above it. Established by
+// `ldsm_x4_trans_probe.cu` -- an x4 whose lanes 0-15 and 16-31 address
+// DIFFERENT columns still returns own/partner in that order, so the mapping
+// does not depend on the swizzle. (Which is why pairing is expressible at all:
+// the column order this kernel's XOR swizzle produces is irrelevant.)
+//
+// Why it matters: NT = WTN/8 = 8, and B moves the same 4 KiB per warp per stage
+// as A yet costs 8 x2.trans against A's 4 x4 reads -- twice the LDSM
+// instructions for the same bytes. Pairing halves B's count, 8 -> 4.
+__device__ __forceinline__ void ldsm_x4_trans(unsigned (&r)[4], unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
+                 "{%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 __device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4],
                                         const unsigned (&b)[2]) {
@@ -713,13 +736,31 @@ __device__ __forceinline__ void gemm16_body(
             unsigned sc = swz_chunk((int)colAbase + 0, a3) * 8;
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
         }
+        if constexpr (!TRANSP_B && BPAIR) {
+            // One x4.trans per nt PAIR: lanes 16-31 must address nt = 2p+1 while
+            // lanes 0-15 address nt = 2p. b_addr() keys its row and swizzle off
+            // `lane & 15`, so only the nt index changes between the halves --
+            // which is exactly the own/partner mapping ldsm_x4_trans promises.
+            // `lanehi` must not INDEX colB: a runtime index forces the array
+            // into local memory (it showed up as STACK:32 and a 3.7% loss).
+            // Both candidate addresses are compile-time; only the select is not.
+            const bool lanehi = ((lane >> 4) & 1) != 0;
 #pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            const unsigned ad = oB + b_addr(nt, 0) * 2;
-            if constexpr (TRANSP_B)
-                ldsm_x2(b[0][nt], smem_u32(sB) + ad);
-            else
-                ldsm_x2_trans(b[0][nt], smem_u32(sB) + ad);
+            for (int p = 0; p < NT / 2; p++) {
+                const unsigned a0 = oB + b_addr(2 * p, 0) * 2;
+                const unsigned a1 = oB + b_addr(2 * p + 1, 0) * 2;
+                ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[0][2 * p]),
+                              smem_u32(sB) + (lanehi ? a1 : a0));
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const unsigned ad = oB + b_addr(nt, 0) * 2;
+                if constexpr (TRANSP_B)
+                    ldsm_x2(b[0][nt], smem_u32(sB) + ad);
+                else
+                    ldsm_x2_trans(b[0][nt], smem_u32(sB) + ad);
+            }
         }
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; k16++) {
@@ -731,13 +772,24 @@ __device__ __forceinline__ void gemm16_body(
                     unsigned sc = swz_chunk((int)colAbase + 2 * k1, a3) * 8;
                     ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
                 }
+                if constexpr (!TRANSP_B && BPAIR) {
+                    const bool lanehi = ((lane >> 4) & 1) != 0;
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) {
-                    const unsigned ad = oB + b_addr(nt, k1) * 2;
-                    if constexpr (TRANSP_B)
-                        ldsm_x2(b[nxt][nt], smem_u32(sB) + ad);
-                    else
-                        ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + ad);
+                    for (int p = 0; p < NT / 2; p++) {
+                        const unsigned a0 = oB + b_addr(2 * p, k1) * 2;
+                        const unsigned a1 = oB + b_addr(2 * p + 1, k1) * 2;
+                        ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[nxt][2 * p]),
+                                      smem_u32(sB) + (lanehi ? a1 : a0));
+                    }
+                } else {
+#pragma unroll
+                    for (int nt = 0; nt < NT; nt++) {
+                        const unsigned ad = oB + b_addr(nt, k1) * 2;
+                        if constexpr (TRANSP_B)
+                            ldsm_x2(b[nxt][nt], smem_u32(sB) + ad);
+                        else
+                            ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + ad);
+                    }
                 }
             }
 #pragma unroll
