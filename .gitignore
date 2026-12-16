@@ -84,3 +84,6 @@ image/exporter/ref_tiny/
 /.claude/
 /.trae/
 /VP_VULKANINFO_*.json
+
+# Probe build output (tools/probes/cuda_launch/build.sh --out default)
+/tools/probes/cuda_launch/build/

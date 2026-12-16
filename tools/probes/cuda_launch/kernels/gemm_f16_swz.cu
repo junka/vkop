@@ -22,6 +22,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <type_traits>
 
 #ifndef BM
@@ -64,11 +65,98 @@
 #endif
 
 #define WARPS (WM * WN)
+// Warp specialization: -DWS_PRODUCERS=N adds N producer warps that do nothing
+// but issue cp.async, and the compute warps -- consumers -- drop their staging
+// and their block-wide barriers in favour of per-stage mbarriers. 0 (the
+// default) must produce byte-identical PTX to the pre-WS kernel: every WS block
+// below is inside #if, and the shared arrays/thread counts are only widened
+// when the macro is set.
+//
+// Role split when set: warps 0..WARPS-1 compute, warps WARPS..WARPS+WS_PRODUCERS-1
+// stage. THREADS grows with the roles; the grid does not change.
+#ifndef WS_PRODUCERS
+#define WS_PRODUCERS 0
+#endif
+// Backoff for the barrier poll: after WS_SPIN_TRIES failed polls, sleep
+// WS_SPIN_NS nanoseconds before trying again.
+//
+// bar.sync and cp.async.wait_group are hardware yields -- the warp stops being
+// eligible. The only parity wait sm_89 offers is `test_wait`, which is a POLL,
+// and a warp polling in a tight loop stays eligible every cycle. It therefore
+// takes issue slots from whatever shares its scheduler, and on Ada that is its
+// own CTA's MMA warp (4 schedulers, 2 warps each at 8 warps). See the measured
+// table in README / docs before changing these.
+#ifndef WS_SPIN_NS
+#define WS_SPIN_NS 64
+#endif
+#ifndef WS_SPIN_TRIES
+#define WS_SPIN_TRIES 8
+#endif
+// WS_BARRIER=1 swaps the handoff from mbarriers to NAMED BARRIERS, so that both
+// sides of the split wait in hardware instead of polling.
+//
+// This exists because of what the mbarrier path measured: WS is 69 % slower than
+// the uniform kernel at 4096^3, and the tell is that a long poll backoff makes
+// it 4x worse -- the consumer is *always* waiting. Its wait is a software loop
+// (`mbarrier.test_wait.parity`, the only parity wait sm_89 has; there is no
+// try_wait below sm_90) and a polling warp stays eligible, so it steals issue
+// slots from the MMA warps on the same scheduler. The uniform kernel does not
+// have that problem: it waits with `cp.async.wait_group`, which is DEPBAR, a
+// scoreboard that deschedules the warp for free.
+//
+// So this mode keeps every wait in hardware:
+//   * bytes landing: cp.async.wait_group on the producer (DEPBAR);
+//   * handoff: named barriers. Consumers `bar.sync` (BAR.SYNC.DEFER_BLOCKING,
+//     descheduled); producers `bar.arrive` -- the asymmetric form that counts an
+//     arrival without waiting.
+//
+// The difference from the earlier asymmetric-barrier attempt in the README is
+// where the arrival sits: that one arrived immediately after issue, so it
+// published a stage whose bytes were still in flight and had to lose. Here the
+// producer's bar.arrive is strictly after the DEPBAR for that stage.
+//
+// Budget: 16 named barriers per CTA. Barrier 0 stays __syncthreads, full[s] is
+// 1+s, empty[s] is 1+STAGES+s, and the epilogue takes 1+2*STAGES, so
+// STAGES <= 7.
+#ifndef WS_BARRIER
+#define WS_BARRIER 0
+#endif
+#if WS_BARRIER && !WS_PRODUCERS
+#error "WS_BARRIER needs WS_PRODUCERS > 0 -- it is the WS handoff's wait form"
+#endif
+#if WS_BARRIER && (1 + 2 * STAGES) > 15
+#error "WS_BARRIER needs 2*STAGES named barriers plus one for the epilogue"
+#endif
+// Epilogue barrier id: its own, so it cannot collide with the ring's.
+#if WS_PRODUCERS > 0 && WS_BARRIER
+#define WS_EPI_BAR (1 + 2 * STAGES)
+#else
+#define WS_EPI_BAR 1
+#endif
+#define CTAS (WARPS + WS_PRODUCERS)
+// Threads that run the staging walk. Identical to WARPS*32 in the uniform
+// kernel, so every expression that uses it folds to the shipped one.
+#if WS_PRODUCERS > 0
+#define STG_THREADS (WS_PRODUCERS * 32)
+// First thread id that stages. Consumers sit at 0..WARPS*32-1, so the producer
+// walk is indexed from the end of the compute warps.
+#define STG_TID0 (WARPS * 32)
+#else
+#define STG_THREADS (WARPS * 32)
+#define STG_TID0 0
+#endif
 #define MT (WTM / 16)
 #define NT (WTN / 8)
 #define SA_STAGE (BM * BK)
 #define SB_STAGE (BK * BN)
 #define SMEM_BYTES ((SA_STAGE + SB_STAGE) * STAGES * 2)
+// The WS barriers are STATIC shared, not carved out of the dynamic ring. That
+// is not a style choice: the in-command-buffer CUDA-launch route (NVX/NV)
+// caps the *dynamic* request at exactly 49152 B, which SMEM_BYTES already is,
+// so 2*STAGES*8 = 48 extra bytes of dynamic smem would push the shipped route
+// off the extension. Static shared does not count against that cap -- it only
+// adds to the device's per-block total (49200 B, well under Ada's 101376) --
+// so the launch size stays byte-identical too.
 // The epilogue reuses the pipeline smem as a BM x (BN+8) half scratch tile.
 #define EPI_BYTES (BM * (BN + 8) * 2)
 static_assert(EPI_BYTES <= SMEM_BYTES, "epilogue scratch must fit the pipeline smem");
@@ -138,6 +226,66 @@ __device__ __forceinline__ int swz_chunk(int chunk, int row) {
     return (chunk & ~3) | ((chunk ^ row) & 3);
 }
 
+#if WS_PRODUCERS > 0 && !WS_BARRIER
+// ---- warp-specialization handoff (see the WS_PRODUCERS comment above) ----
+//
+// `test_wait.parity`, not `try_wait.parity`: the non-blocking form is sm_90+
+// (ptxas: "Feature 'mbarrier.try_wait.parity' requires .target sm_90 or
+// higher") while the blocking poll assembles from sm_80, which is what Ada is.
+__device__ __forceinline__ void mbar_init(uint64_t *bar, unsigned count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_u32(bar)),
+                 "r"(count));
+}
+__device__ __forceinline__ void mbar_wait(uint64_t *bar, unsigned phase) {
+    unsigned done = 0, spins = 0;
+    do {
+        asm volatile(
+            "{.reg .pred p;\n"
+            " mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\n"
+            " selp.u32 %0, 1, 0, p;}\n"
+            : "=r"(done)
+            : "r"(smem_u32(bar)), "r"(phase));
+        // Back off once the wait is clearly going to be long. `__nanosleep` is
+        // sm_70+, so it is available here; see WS_SPIN_NS for why a bare poll
+        // loop is not good enough on sm_89.
+        if (!done && ++spins >= WS_SPIN_TRIES) {
+            __nanosleep(WS_SPIN_NS);
+            spins = 0;
+        }
+    } while (!done);
+}
+__device__ __forceinline__ void mbar_arrive(uint64_t *bar) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(
+        smem_u32(bar)));
+}
+#endif
+
+#if WS_BARRIER
+// Named-barrier handoff. `bar.arrive` counts the calling threads' arrival and
+// does NOT block; `bar.sync` blocks until the count is reached. The thread count
+// is a compile-time constant here, which is what lets this be one instruction
+// with no runtime bookkeeping.
+//
+// Both sides run the SAME `bar.sync` when they are on it together; in the
+// split, producers only ever `bar.arrive` (so they never park waiting for
+// consumers) and consumers only ever `bar.sync`.
+__device__ __forceinline__ void nbar_arrive(int id, int nthreads) {
+    asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(nthreads));
+}
+__device__ __forceinline__ void nbar_sync(int id, int nthreads) {
+    asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(nthreads));
+}
+#endif
+#if WS_PRODUCERS > 0 && !WS_BARRIER
+// Arrives when all of THIS thread's prior cp.async complete. `.noinc` is
+// mandatory: the plain form bumps the pending count first, netting zero, and
+// the barrier would never complete.
+__device__ __forceinline__ void cp_async_mbar_arrive(uint64_t *bar) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(
+        smem_u32(bar)));
+}
+#endif
+
 // The two 16-bit element types share every address and every fragment, so the
 // quantized bodies below are templated on E (activation / dequant destination)
 // exactly as gemm16_body is; this is the only place the choice reaches the
@@ -171,17 +319,33 @@ __device__ __forceinline__ unsigned short f2e16(float v) {
 //
 // `Sc` is the optional per-output-column dequant scale (byte / nibble weights):
 // folded in here, once per element, exactly where the direct store did it.
+
+// Epilogue barrier. In the uniform kernel this is exactly __syncthreads(); under
+// warp specialization the producer warps have already returned, so the epilogue
+// barrier must name its participants explicitly (named barrier 1, the compute
+// warps' thread count) rather than count threads that are gone.
+__device__ __forceinline__ void csync_ws() {
+    // WS_EPI_BAR, not 1: under WS_BARRIER the low ids are the ring's (full[s] is
+    // 1+s), and colliding with them would make the epilogue release a stage.
+    asm volatile("bar.sync %0, %1;\n" ::"n"(WS_EPI_BAR), "n"(WARPS * 32));
+}
+
 template <typename OUT>
 __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
                                           int bn, int wm, int wn, __half *smem,
                                           const float (&acc)[MT][NT][4],
-                                          const float *Sc, int rows_valid) {
+                                          const float *Sc, int rows_valid,
+                                          bool ws_sync = false) {
     constexpr int ST = BN + 8;
     OUT *sc = reinterpret_cast<OUT *>(smem);   // reuse the pipeline smem
     const int lane = threadIdx.x & 31;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    __syncthreads();   // every warp's compute reads of smem finished first
+    // every warp's compute reads of smem finished first
+    if (ws_sync)
+        csync_ws();
+    else
+        __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
 #pragma unroll
@@ -207,7 +371,10 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
                 sc[(size_t)(lr + 8) * ST + lc + 1] = __float2bfloat16(v3);
             }
         }
-    __syncthreads();
+    if (ws_sync)
+        csync_ws();
+    else
+        __syncthreads();
     // Stream out: BN/8 16-byte chunks per row, epilogue threads cover the tile.
     // A tail CTA (the M-remainder) writes only its valid rows; leaving the
     // padded rows unread is what keeps the store inside C's [M][N] extent.
@@ -248,6 +415,14 @@ __device__ __forceinline__ void gemm16_body(
     extern __shared__ __half smem_raw[];
     E *sA = reinterpret_cast<E *>(smem_raw);
     E *sB = sA + SA_STAGE * STAGES;
+#if WS_PRODUCERS > 0
+    // Static, deliberately: see the MBAR note above SMEM_BYTES. Under the
+    // default 0 this declaration does not exist at all, so the shipped PTX is
+    // untouched.
+    __shared__ uint64_t mbar[2 * STAGES];
+    uint64_t *mfull = mbar;
+    uint64_t *mempty = mbar + STAGES;
+#endif
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -256,6 +431,13 @@ __device__ __forceinline__ void gemm16_body(
     const int wn = warp / WM;
     const int gid = lane >> 2;
     const int tig = lane & 3;
+#if WS_PRODUCERS > 0
+    // One role test, uniform per warp, taken once. The staging walk below is
+    // index arithmetic only (no MMA, no fragments), so a producer warp running
+    // it is the same code the uniform kernel runs -- what changes is WHO runs
+    // it and that the handoff is a barrier instead of __syncthreads.
+    const bool is_producer = warp >= WARPS;
+#endif
     int bm = blockIdx.y * BM;
     int bn = blockIdx.x * BN;
     // L2-aware workgroup scheduling (NVIDIA vk_cooperative_matrix_perf's
@@ -301,41 +483,59 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
             for (int r = 0; r < 4; r++) acc[i][j][r] = 0.f;
 
-    // Hoisted cp.async walk. With WARPS*32 threads the A chunks (BM*BK/8) and B
-    // chunks (BK*BN/8) each divide evenly, and a thread's chunk column -- hence
+    // Hoisted cp.async walk. With STG_THREADS threads the A chunks (BM*BK/8) and
+    // B chunks (BK*BN/8) each divide evenly, and a thread's chunk column -- hence
     // its swizzle XOR -- is fixed while its rows advance by a constant stride.
     // Precomputing base/strides turns the issue loop into fixed-base pointer
     // increments, dropping the per-iteration div/mod/mul the naive form did
     // inside the hottest part of the kernel (~66 -> ~74 TF/s at 4096^3).
-    static_assert((BM * BK / 8) % (WARPS * 32) == 0 && (BM * BK / 8) >= WARPS * 32,
+    //
+    // STG_THREADS is WARPS*32 in the uniform kernel and the producer thread
+    // count under warp specialization, where the walk is indexed off the
+    // producer-local id. Same expressions, different zero point.
+    static_assert((BM * BK / 8) % STG_THREADS == 0 && (BM * BK / 8) >= STG_THREADS,
                   "hoisted A walk needs BM*BK/8 to split evenly over the warps");
-    static_assert((BK * BN / 8) % (WARPS * 32) == 0 && (BK * BN / 8) >= WARPS * 32,
+    static_assert((BK * BN / 8) % STG_THREADS == 0 && (BK * BN / 8) >= STG_THREADS,
                   "hoisted B walk needs BK*BN/8 to split evenly over the warps");
-    const int a_row0 = tid / (BK / 8);
-    const int a_chunk = tid % (BK / 8);
+    // The swizzle below is computed ONCE per thread from that thread's first
+    // row, which is only sound if a thread's row advance leaves `row & 3`
+    // alone -- i.e. if the row stride is a multiple of 4. That is true for the
+    // uniform kernel (strides 32 and 8 rows) but NOT for a single producer
+    // warp: 32 threads give B a stride of 2 rows, so every other iteration
+    // would write with the wrong XOR and the result is silently wrong (rel
+    // 0.95, which is how this was found). Assert it rather than document it.
+    static_assert(((STG_THREADS / (BK / 8)) % 4) == 0,
+                  "producer row stride must be a multiple of 4 for the hoisted "
+                  "swizzle; use at least 2 producer warps");
+    static_assert(((STG_THREADS / (TRANSP_B ? BK / 8 : BN / 8)) % 4) == 0,
+                  "producer B row stride must be a multiple of 4 for the "
+                  "hoisted swizzle; use at least 2 producer warps");
+    const int stid = tid - STG_TID0;
+    const int a_row0 = stid / (BK / 8);
+    const int a_chunk = stid % (BK / 8);
     const int a_c8 = a_chunk * 8;
     const int a_sc = swz_chunk(a_chunk, a_row0) * 8;
     const int a_sbase = a_row0 * BK + a_sc;
-    const int a_sstride = ((WARPS * 32) / (BK / 8)) * BK;
-    const size_t a_gstride = (size_t)((WARPS * 32) / (BK / 8)) * K;
+    const int a_sstride = ((STG_THREADS) / (BK / 8)) * BK;
+    const size_t a_gstride = (size_t)((STG_THREADS) / (BK / 8)) * K;
     // ---- B staging walk. The two layouts differ only in which index names the
     // shared row: [K][N] -> row is k, chunk is an n-8-group; [N][K] -> row is
     // n, chunk is a k-8-group. Both rows are a whole number of 16-byte chunks
     // (BN/8 and BK/8 = 16 and 4), so the same XOR swizzle applies.
     constexpr int B_CHUNKS_PER_ROW = TRANSP_B ? BK / 8 : BN / 8;
     constexpr int B_ROW_W = TRANSP_B ? BK : BN;
-    const int b_row0 = tid / B_CHUNKS_PER_ROW;
-    const int b_chunk = tid % B_CHUNKS_PER_ROW;
+    const int b_row0 = stid / B_CHUNKS_PER_ROW;
+    const int b_chunk = stid % B_CHUNKS_PER_ROW;
     const int b_c8 = b_chunk * 8;
     const int b_sc = swz_chunk(b_chunk, b_row0) * 8;
     const int b_sbase = b_row0 * B_ROW_W + b_sc;
-    const int b_sstride = ((WARPS * 32) / B_CHUNKS_PER_ROW) * B_ROW_W;
+    const int b_sstride = ((STG_THREADS) / B_CHUNKS_PER_ROW) * B_ROW_W;
     // [K][N] walks K rows (stride N in global); [N][K] walks N rows (stride K).
     const size_t b_gstride =
-        (size_t)((WARPS * 32) / B_CHUNKS_PER_ROW) *
+        (size_t)((STG_THREADS) / B_CHUNKS_PER_ROW) *
         (TRANSP_B ? (size_t)K : (size_t)N);
-    const int A_ITERS = (BM * BK / 8) / (WARPS * 32);
-    const int B_ITERS = (BK * BN / 8) / (WARPS * 32);
+    const int A_ITERS = (BM * BK / 8) / (STG_THREADS);
+    const int B_ITERS = (BK * BN / 8) / (STG_THREADS);
 
     auto issue = [&](int n, int buf) {   // n = local K-tile within this split
         const int kt = kt0 + n;
@@ -357,7 +557,7 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
             for (int i = 0; i < A_ITERS; i++)
                 cpa16_or_zero(dA + a_sbase + i * a_sstride, gA + i * a_gstride,
-                              a_row0 + i * ((WARPS * 32) / (BK / 8)) < rows_left);
+                              a_row0 + i * (STG_THREADS / (BK / 8)) < rows_left);
         } else {
 #pragma unroll
             for (int i = 0; i < A_ITERS; i++)
@@ -368,12 +568,105 @@ __device__ __forceinline__ void gemm16_body(
             cpa16(dB + b_sbase + i * b_sstride, gB + i * b_gstride);
     };
 
+#if WS_PRODUCERS > 0 && WS_BARRIER
+    // ---- named-barrier handoff: every wait in hardware ---------------------
+    //
+    // Motivation is WS_BARRIER's comment: the mbarrier path's consumer wait is a
+    // software poll and measured as most of the 69 % loss. Here both waits are
+    // barrier instructions, which the warp scheduler deschedules
+    // (BAR.SYNC.DEFER_BLOCKING) at no issue cost:
+    //   full[s]  : producers bar.arrive after the bytes LAND; consumers bar.sync.
+    //   empty[s] : consumers bar.arrive after their last ldmatrix of the stage;
+    //              producers bar.sync before overwriting the slot.
+    // The landing wait stays cp.async.wait_group (DEPBAR). That is the piece the
+    // old asymmetric-barrier attempt in the README was missing: publishing right
+    // after issue releases a stage whose bytes are still in flight.
+    //
+    // COUNT ARITHMETIC. bar.sync also performs an arrival, so a barrier that one
+    // side only syncs on still counts that side. Hence both barriers are sized
+    // for the whole CTA: full[s] = producer arrives + consumer syncs = ALL, and
+    // empty[s] = consumer arrives + producer syncs = ALL. Named barriers reset
+    // on trip, so each lap uses one trip.
+    //
+    // WHY THE PRODUCER'S FIRST STAGES-1 SLOTS SKIP THE empty WAIT: nothing has
+    // read those slots yet, so waiting would be waiting for a release that can
+    // never come (the consumer cannot reach lap s until the producer publishes
+    // stage s). This is the same start-state guard as the mbarrier path's
+    // `n >= STAGES`, just stated in terms of the slot being reused.
+    constexpr int ALL = WARPS * 32 + STG_THREADS;
+    if (is_producer) {
+#pragma unroll
+        for (int sp = 0; sp < STAGES - 1; sp++) {
+            if (sp < KTP) issue(sp, sp);
+            cpa_commit();
+        }
+        for (int n = 0; n < KTP; n++) {
+            const int pb = n % STAGES;
+#ifdef WS_BARRIER_WAIT_ALL
+            cpa_wait<0>();                // DIAGNOSTIC: wait for every copy
+#else
+            cpa_wait<STAGES - 2>();       // stage n's bytes have landed
+#endif
+            nbar_arrive(1 + pb, ALL);     // publish it
+            const int nx = n + STAGES - 1;
+            if (nx < KTP) {
+                // Only a slot that has been written before needs a release.
+                if (nx >= STAGES) nbar_sync(1 + STAGES + nx % STAGES, ALL);
+                issue(nx, nx % STAGES);
+            }
+            // Commit EVERY lap, empty group and all. The wait above allows
+            // STAGES-2 groups to still be in flight, and on the last laps one of
+            // those is the stage being published; the trailing empty group is
+            // what absorbs that slack. Committing only inside the `if` leaves the
+            // final stage unpublished-but-released -- correct at KTP<=64, rel
+            // 4e-2 at KTP=128 (4096^3), which is how this was found.
+            cpa_commit();
+        }
+        return;
+    }
+#elif WS_PRODUCERS > 0
+    // ---- warp-specialized handoff -----------------------------------------
+    // Barrier counts: mfull[s] gets ONE arrival per producer THREAD (each
+    // cp.async.mbarrier.arrive covers all of that thread's chunks -- hence
+    // .noinc), mempty[s] one per compute WARP (lane 0 arrives after the warp's
+    // last ldmatrix of the stage).
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < STAGES; s++) {
+            mbar_init(&mfull[s], STG_THREADS);
+            mbar_init(&mempty[s], WARPS);
+        }
+    }
+    __syncthreads();
+    if (is_producer) {
+        // Phase starts at 1 and only the n >= STAGES path waits: the barriers
+        // are pending from mbarrier.init and nothing has released them yet, so
+        // an unconditional wait deadlocks before the ring ever fills. This is
+        // CUTLASS's make_producer_start_state(). No prologue either -- the
+        // producer's loop issues stage n at lap n, and consumers are parked on
+        // mfull[n] until it lands, so there is nothing to pre-issue.
+        // Parity is COMPUTED, not kept in a phase[] array. An array indexed by
+        // a runtime stage index lands in local memory (ptxas: 24 B stack frame,
+        // and `ld.local`/`st.local` in the PTX), which puts an L1 round trip
+        // inside every stage of the hot loop. `test_wait.parity(bar, p)` asks
+        // whether phase p has COMPLETED, and stage s completes for the k-th
+        // time before lap s + k*STAGES; so lap n both waits on and expects
+        // completion number n/STAGES + 1.
+        for (int n = 0; n < KTP; n++) {
+            const int pb = n % STAGES;
+            if (n >= STAGES) mbar_wait(&mempty[pb], (n / STAGES - 1) & 1);
+            issue(n, pb);
+            cp_async_mbar_arrive(&mfull[pb]);
+        }
+        return;
+    }
+#else
 #pragma unroll
     for (int s = 0; s < STAGES - 1; s++) {
         if (s < KTP) issue(s, s);
         cpa_commit();
     }
-
+#endif
     const int a3 = (lane & 15) & 3;
     unsigned rowA[MT];
 #pragma unroll
@@ -459,6 +752,27 @@ __device__ __forceinline__ void gemm16_body(
         }
     };
 
+#if WS_PRODUCERS > 0 && WS_BARRIER
+    // Same counts as the producer: full[s] trips on producer arrivals + these
+    // syncs; empty[s] trips on these arrivals + the producer's syncs. Waiting for
+    // a stage, computing it, then releasing it -- no poll, no spin.
+    for (int n = 0; n < KTP; n++) {
+        const int cb = n % STAGES;
+        nbar_sync(1 + cb, ALL);
+        compute(cb);
+        nbar_arrive(1 + STAGES + cb, ALL);
+    }
+#elif WS_PRODUCERS > 0
+    for (int n = 0; n < KTP; n++) {
+        const int cb = n % STAGES;
+        // Computed parity; see the producer loop.
+        mbar_wait(&mfull[cb], (n / STAGES) & 1);
+        compute(cb);
+        // Release the slot only after this warp's last ldmatrix of it. One
+        // arrival per warp, which is the count mempty was initialized with.
+        if (lane == 0) mbar_arrive(&mempty[cb]);
+    }
+#else
     int buf = 0;
     for (int n = 0; n < KTP; n++) {
         cpa_wait<STAGES - 2>();
@@ -469,12 +783,13 @@ __device__ __forceinline__ void gemm16_body(
         cpa_commit();
         buf = (buf + 1) % STAGES;
     }
+#endif
 
     // KS==1: land C through smem (coalesced; see store_epi). KS>1: fp32 partial
     // for this split index, summed by the reduce pass.
     if (KS == 1) {
         store_epi<OUT>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
-                       rows_left);
+                       rows_left, WS_PRODUCERS > 0);
         return;
     }
     // Split-K is host-gated to aligned M (ks is forced to 1 when a tail
@@ -494,7 +809,7 @@ __device__ __forceinline__ void gemm16_body(
 }
 
 // fp16 entry points (unchanged names -- the shipped route binds these).
-extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+extern "C" __global__ void __launch_bounds__(CTAS * 32, MINBLK)
 vkop_gemm_f16_swz(const __half *__restrict__ A, const __half *__restrict__ B,
                   float *__restrict__ Ws, __half *__restrict__ C, int M, int N,
                   int K, int KTP, int KS, int l2swiz) {
@@ -502,7 +817,7 @@ vkop_gemm_f16_swz(const __half *__restrict__ A, const __half *__restrict__ B,
                                                     KS, l2swiz);
 }
 // bf16 entry points: same body, mma.bf16 + bf16 output.
-extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+extern "C" __global__ void __launch_bounds__(CTAS * 32, MINBLK)
 vkop_gemm_bf16_swz(const __nv_bfloat16 *__restrict__ A,
                    const __nv_bfloat16 *__restrict__ B, float *__restrict__ Ws,
                    __nv_bfloat16 *__restrict__ C, int M, int N, int K, int KTP,
@@ -514,14 +829,14 @@ vkop_gemm_bf16_swz(const __nv_bfloat16 *__restrict__ A,
 // [N][K] (transB=1) siblings. Same tile, same grid, same reduce: only B's
 // staging walk and the B fragment read differ (see gemm16_body). Separate
 // entries rather than a runtime flag so the branch folds away entirely.
-extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+extern "C" __global__ void __launch_bounds__(CTAS * 32, MINBLK)
 vkop_gemm_f16_tb_swz(const __half *__restrict__ A, const __half *__restrict__ B,
                      float *__restrict__ Ws, __half *__restrict__ C, int M,
                      int N, int K, int KTP, int KS, int l2swiz) {
     gemm16_body<__half, __half, /*TRANSP_B=*/true>(A, B, Ws, C, M, N, K, KTP,
                                                    KS, l2swiz);
 }
-extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+extern "C" __global__ void __launch_bounds__(CTAS * 32, MINBLK)
 vkop_gemm_bf16_tb_swz(const __nv_bfloat16 *__restrict__ A,
                       const __nv_bfloat16 *__restrict__ B,
                       float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,

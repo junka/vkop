@@ -46,10 +46,61 @@ Measured what the remaining ~35 TF/s is, and what it is not:
 - **Not DRAM bandwidth.** A pure device copy runs at 303 GB/s aggregate; 96
   TF/s only needs ~150 GB/s of read traffic at this recurrence. The GEMM is at
   ~37% of achievable DRAM, nowhere near a bandwidth wall.
-- **Not issue-slot contention.** Warp specialization (2-6 producer warps owning
+- **Not issue-slot contention.** ~~Warp specialization (2-6 producer warps owning
   `cp.async`, 8 consumer warps doing ldmatrix+mma, asymmetric `bar.arrive`/
-  `bar.sync`) *lost*: 44 TF/s vs 61. It is kept in `../tmp/gemm_ws.cu` only as a
-  falsified hypothesis.
+  `bar.sync`) *lost*: 44 TF/s vs 61.~~ A second attempt with real mbarriers
+  (`gemm_ws_probe.cu`: 4 producer warps posting
+  `cp.async.mbarrier.arrive.noinc`, 8 consumer warps waiting
+  `mbarrier.test_wait.parity`, zero `__syncthreads` in the K loop) beats the
+  same-tile barrier probe by 14-18% (71.8 vs 62.8 at 4096^3) but **still loses
+  to the shipped kernel**.
+
+  **WS applied to the shipped kernel itself (`-DWS_PRODUCERS=2`, same source
+  file, same 128x128x32 tile) loses by 69%:** 46.4 vs 80.5 TF/s at 4096^3 and
+  40.1 vs 54.7 at 1024^3, paired per-round in one process (`jit_pair.cu`), both
+  arms at 2 CTA/SM and 0 spills. This is the comparison that settles it -- the
+  earlier probe numbers compared a 128x256 entry against the 128x128 shipped
+  one, so they were never the same tile.
+
+  Why it loses, in the order the measurements eliminated things:
+  1. *Not occupancy from the extra warps.* 6 warps at `MINBLK=2` still reaches
+     2 CTA/SM (168 regs, 0 spill) -- 12 warps/SM against the uniform kernel's 8.
+     It loses anyway.
+  2. *Not the local-memory phase array.* The probe kept `int phase[STAGES]`,
+     which ptxas puts in local memory (24 B stack frame, `ld.local`/`st.local`
+     inside the loop). Replacing it with a computed parity
+     (`(n / STAGES) & 1`, since `test_wait.parity(bar, p)` asks whether phase p
+     has COMPLETED -- verified by `mbar_sem.cu`) removed the array and the stack
+     frame. No change to the gap.
+  3. *Not the poll's backoff.* Redeclaring the parity wait as a bare software
+     poll instead of `cp.async.wait_group` is a real structural loss: the
+     uniform kernel's `DEPBAR` is a hardware scoreboard that deschedules the
+     warp, while `mbarrier.test_wait` is a load-and-branch loop that stays
+     eligible. 64/256/1024 ns backoff all measure the same; 4096 ns collapses
+     the kernel to 17.9 TF/s, which says the consumer is *always* waiting.
+  4. *It is that the consumer is always waiting.* Deepening the ring is the
+     decisive probe: at `STAGES=6` the gap falls from 68% to 18% (67.4 vs 56.5).
+     So the producer is not far enough ahead, and the 3-stage ring -- which is
+     what the shipped tile size and smem budget allow -- cannot be made deeper
+     without dropping to 1 CTA/SM.
+
+  **Hybrid (`-DWS_BARRIER=1`) gets most of it back, still loses.** Keeping the
+  split but making *every* wait hardware -- producer waits `cp.async.wait_group`
+  (DEPBAR), stage-full and stage-empty are named barriers (`bar.arrive` /
+  `bar.sync`, both descheduled) -- takes 4096^3 from 46.4 to 62.7 TF/s. That is
+  -21% instead of -69%, so the software poll was worth ~20 points and is
+  confirmed as the main cost. It still loses because the ring cannot be deep
+  enough: at 5 stages WS is only 2.7% behind a 5-stage uniform arm, but a
+  5-stage uniform arm is itself 14% slower than the shipped 3-stage one (80 KiB
+  costs the second CTA). Note this is *not* the asymmetric-barrier attempt
+  recorded above as 44 vs 61 -- that one arrived right after issue, publishing
+  bytes that were still in flight; here the arrival sits after the DEPBAR.
+
+  Conclusion: warp specialization buys a stage-granular handoff, and on this
+  shape and this stage count the handoff costs more than the uniform
+  `DEPBAR` + `__syncthreads` it replaces. The shipped 128x128x32 / 4-uniform-warp
+  shape is already getting what WS would buy. Details and the full table:
+  `docs/spirv-opt-and-ada-gemm-ceiling.md` section 2.
 - **It is copy/mma latency hiding.** Compute-only (loads elided) = 79.5 TF/s vs
   full = 61.0 for the same tile: the global->smem pipeline costs 23% even with
   the best tile. Deeper stages do not recover it — not because they do not fit
@@ -57,7 +108,12 @@ Measured what the remaining ~35 TF/s is, and what it is not:
   BK=16 4-6 stage pipeline fits 48 KiB at 2 CTA/SM), but because they do not
   help: measured 4/5/6 stages are *slower* than 3. One CTA/SM at 255 registers
   makes it irreducible without a shared-memory tile smaller than the reuse
-  wants.
+  wants. **The mbarrier split above is the exception that proves this rule:**
+  it recovers ~10 of those 18.5 TF/s (62.8 -> 72), because handing the staging
+  to warps that never run an MMA lets the loads issue during compute instead of
+  around it. What is left of the copy/mma cost after that is the 8192^3
+  regression -- once the operands leave L2 the producer cannot stay ahead of a
+  stage-granular barrier, and that needs TMA (sm_90+) to close.
 - Ruled out by sweep: tile geometry (128x128/192/256/512, wt32/48/64/128), stage
   count 2-6, BK=64, 2-CTA low-register builds (`--maxrregcount=128`), and
   issuing the next tile *before* compute (late-issue is correct: 61 vs 52).
@@ -561,6 +617,118 @@ the scalar `tiled` kernel, the same one NVFP4 replaced:
 | nf4 | 64 | 256,256,128 | 1 | 6.8e-04 |
 | nf4 | 32 | 384,256,256 | 4 | 6.6e-04 |
 | nvfp4 | 16 | 256,256,128 | 1 | 6.9e-04 |
+
+### Against cuBLAS: there is no int4 GEMM to compare to (2026-12-16)
+
+`cublas_int4_probe.cu`. The question "does the bridge's int4 arm beat cuBLAS's
+int4?" has no direct answer on this board, and the reason is structural rather
+than a performance result: **int4 is not a compute type anywhere in cuBLAS**.
+`CUDA_R_4I` is a storage marker with no kernel behind it (`cublasGemmEx` ->
+NOT_SUPPORTED/INVALID_VALUE), and Ada's tensor core has no 4-bit MMA — the
+smallest integer shape is `mma.sync.m16n8k32.s8.s8.s32`. The bridge is in
+exactly the same position: `deq_nib8<FMT,E>` decodes each nibble to `E` and
+scales it by its column factor, then runs the **fp16/bf16** `m16n8k16` MMA
+(`gemm_f16_swz.cu:1065`, `:1196`). So both implementations treat int4 as a
+storage format and compute in a 16-bit float — the comparison is like-for-like
+on that axis, and the interesting number is the gap in the *decode* half.
+
+Measured, M=1024 N=7168 K=5376 (H3 DiT), b3, min of 20, GPU lock held:
+
+| implementation | ms | TF/s | note |
+|---|---|---|---|
+| cuBLAS bf16 dense (`CUBLAS_COMPUTE_32F`) | **0.886** | 89.1 | the ceiling |
+| cuBLAS fp16 dense | 0.898 | 87.3 | |
+| cuBLAS int8 x int8 -> s32 | 1.823 | 43.3 | requires M % 128 == 0 |
+| cuBLAS int4 -> unpack kernel -> int8 GEMM | 2.193 | 36.0 | unpack alone 0.308 ms |
+| **bridge `cuda_bf16` (dense)** | **1.328** | 58.0 | 67% of cuBLAS, matches the 4096^3 figure |
+| **bridge `cuda_int4` (nibble decode + fp16 MMA)** | **2.050** | 37.6 | |
+| bridge `cuda_nvfp4` | 2.192 | 35.1 | |
+| bridge `cuda_s8` (byte weight, fp16 MMA) | 1.679 | 46.9 | |
+
+Two things fall out of this table, and both contradict the obvious reading of
+the question:
+
+1. **The int4 arm is slower than the dense bf16 arm on the same kernel**
+   (2.050 vs 1.328 ms). Every CTA re-decodes its own B tile: 4 nibbles-to-float
+   converts plus 8 multiplies per 8-column chunk, over `K*BN` bytes per stage,
+   while the weight traffic it saves (19.3 MB vs 77.1 MB, and a 77.1 MB read
+   takes 0.233 ms at the measured 331 GB/s) is much smaller than the decode it
+   adds. int4 wins only where the kernel is DRAM-bound *and* the decode is
+   hidden — i.e. the low-M decode regime, which is why the shipped route there
+   is `bf16_w4_coop`/WIDE GEMV, not this arm (m=128: 0.446 ms vs 0.449 ms
+   dense, a wash; M=512 already 1.21 vs 0.70).
+
+2. **A faster int8 MMA does not make a faster int8 GEMM here.** Raw issue rate
+   is `m16n8k32.s8` = 212.7 TF/s vs `m16n8k16.f16` = 106.3 TF/s on this board
+   (2.0x, `peak.cu`), yet cuBLAS's int8 GEMM is **half** the speed of its bf16
+   one (1.823 vs 0.886 ms). cuBLAS's int8 kernels carry a 32-bit accumulator
+   (`m16n8k32` yields s32, twice the epilogue traffic of an fp16 output) and its
+   supported configurations are narrow: `CUBLAS_COMPUTE_32I` with an **int32**
+   output is the only combination that runs (out=fp16 and compute=32F both
+   return NOT_SUPPORTED), and `M % 128 == 0` is mandatory. The H3 body's real
+   m=1018 misses that by 6 rows. The same trade sets the bridge's `s8x8` arm:
+   it is gated to `s8x8_blocks < 96` (small grids only) and wins 2-2.9x there
+   against the byte arm's split-K, but at a full grid it ties or loses — so
+   "compute int4 weights as int8" is not a free 2x; it moves the cost into the
+   epilogue and into the eligibility rules.
+
+Practical upshot for H3: the body is not losing to cuBLAS on the quantization
+axis — it is losing on the dense-GEMM axis (1.328 vs 0.886, the cp.async/gemm
+structure the README's first section is about), and int4's decode takes another
+0.72 ms on top. What the int4 arm actually buys is **memory**: 19.3 MB per
+weight against 77.1 MB for dense bf16, which is the difference between H3's
+DiT fitting in 20 GB and not. That is the trade, and it is worth stating
+plainly: the bridge's int4 is 4x lighter and 1.5x slower than the same kernel
+on dense bf16, while cuBLAS can do neither at all on sm_89 (it refuses an int4
+operand outright and has no 4-bit MMA to run). Against the route it replaced
+(`bf16_w4_coop`, Vulkan coopmat: 9.35 ms at this shape) it is 4.6x faster —
+which is why the body went 5961 -> 1427 ms end to end — but it is not a
+cuBLAS-beating number and should not be reported as one.
+
+### cuBLAS *does* support fp8 on Ada — in exactly one shape (2026-12-16)
+
+`cublas_fp8_probe.cu`. Unlike int4, fp8 is a real compute type here and the
+hardware has it: `mma.sync.aligned.m16n8k32.f32.e4m3.e4m3.f32` assembles for
+sm_89 and peaks at **203.9 TF/s** (the fp16 `m16n8k16` peak on the same probe
+is 106.3). Getting cuBLAS to use it takes three specific things:
+
+1. **`cublasLt`, not `cublasGemmEx`.** `cublasGemmEx` with `CUDA_R_8F_E4M3`
+   operands returns INVALID_VALUE for every output/compute-type combination.
+2. **E4M3 only.** E5M2 has no kernel in any layout (`NOT_SUPPORTED`).
+3. **The TN layout only** — `TRANSA=T, TRANSB=N`. The other three sign/order
+   combinations all return `NOT_SUPPORTED` from
+   `cublasLtMatmulAlgoGetHeuristic`, with no scale-pointer or output-type
+   variation changing that.
+
+| M=1024 N=7168 K=5376, cublasLt, TN | ms | TF/s |
+|---|---|---|
+| fp16 dense (control, same harness) | 0.878 | 89.9 |
+| **fp8 e4m3 -> fp16** | **0.584** | **135.0** |
+
+Scaling across shapes, same harness, fp16 -> fp8 e4m3:
+
+| shape | fp16 TF/s | fp8 TF/s | ratio |
+|---|---|---|---|
+| 1024^3 | 62.0 | 98.5 | 1.59x |
+| 2048^3 | 85.8 | 131.3 | 1.53x |
+| 4096^3 | 99.2 | 138.6 | 1.40x |
+| H3 1024x7168x5376 | 90.7 | 134.5 | 1.48x |
+
+So the answer to "does cuBLAS support fp8" is yes, ~1.5x faster than its own
+fp16 GEMM at every shape measured. The TN constraint is the interesting part:
+vkop stores the activation row-major `[M,K]` and the weight `[K,N]`, which read
+as column-major is precisely A=K-major (T) and B=N-row (N) — the natural vkop
+layout *is* cuBLAS's only fp8 layout. A plain `cublasGemmEx` caller holding the
+same buffers would not find an algorithm at all.
+
+**But this is cuBLAS's number, not the engine's.** The engine's shipped fp8
+coopmat route is measured separately (`tools/float8_probe`, see
+`fp8-coopmat-gemm-rate-measured`): on b3 at 4096^3 its MMA-only rate is 141
+TF/s but the *staged GEMM* is **20.1 TF/s** — the same staging wall that caps
+int8 coopmat. cuBLAS reaches 138.6 on that shape. The 6.9x between them is
+staging (word-wise staging, conflict-free B stride, double buffering), not the
+fp8 format; the format itself is 2x, and cuBLAS has already spent it. Do not
+quote the cuBLAS fp8 rate as an engine rate.
 
 ### bf16 activation on the quantized arms (int4 / byte / nvfp4 / nf4), 2026-12-14
 

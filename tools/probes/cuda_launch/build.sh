@@ -100,7 +100,7 @@ done
 echo "cp.async / mma.sync PTX kernels (nvcc, sm_89):"
 NVCC=nvcc
 if [ "$MODE" = thor ]; then NVCC="$THOR_SDK/bin/nvcc"; fi
-for p in gemm_cpasync_kernel gemm_f16_swz; do
+for p in gemm_cpasync_kernel gemm_f16_swz gemm_ws_probe; do
     src=$HERE/kernels/$p.cu
     [ -f "$src" ] || src=$HERE/$p.cu
     run "$p.ptx" $NVCC -ptx -std=c++17 -arch=sm_89 -I"$HERE" \
@@ -124,7 +124,7 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
     # on any sm_80+ card. gemm_f16_swz.cu is the SHIPPED kernel, so these are the
     # arms that test the thing that actually ships.
     echo "  (native kernel probes)"
-    for p in gemm_cpasync_probe gemm_swz_probe gemm_swz_splitk gemm_rbstream \
+    for p in gemm_cpasync_probe gemm_ws_probe gemm_swz_probe gemm_swz_splitk gemm_rbstream \
              bw_probe s8x8_probe s8x8_bench m_tail_probe bf16_act_probe; do
         [ -f "$HERE/$p.cu" ] || continue
         run "$p" nvcc -O2 -std=c++17 -arch=sm_89 -I"$HERE" "$HERE/$p.cu" \
@@ -145,6 +145,25 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
         run "$p" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/$p.cpp" \
             -lcuda -lcudart -o "$OUT/$p"
     done
+    # jit_ws: loads the warp-specialized GEMM the way the bridge does -- PTX
+    # through the driver API -- so "does the driver JIT accept mbarrier" is
+    # answered before any bridge wiring. Takes gemm_ws_probe.ptx from above.
+    run "jit_ws" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/jit_ws.cu" \
+        -lcuda -o "$OUT/jit_ws"
+    # jit_pair: the SAME process alternates two PTX arms and reports the
+    # per-round ratio. This exists because cross-process A/B is invalid on this
+    # box (an A/A null run measured +27 % from clock state alone), and every
+    # "WS is +61 %" / "JIT is 40 % slower" conclusion here came from comparing
+    # numbers from different windows. Use it for any kernel-vs-kernel claim.
+    run "jit_pair" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/jit_pair.cu" \
+        -lcuda -o "$OUT/jit_pair"
+    # mbar_sem: settles what mbarrier.test_wait.parity MEANS (the completed
+    # phase, not the current one) by experiment. Run it before building any
+    # hand-rolled mbarrier pipeline; getting it backwards is silently wrong.
+    run "mbar_sem.cubin" nvcc -O2 -std=c++17 -arch=sm_89 -cubin \
+        "$HERE/mbar_sem.cu" -o "$OUT/mbar_sem.cubin"
+    run "mbar_sem" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/mbar_sem.cu" \
+        -lcuda -o "$OUT/mbar_sem"
     # cublas_baseline is cuBLAS's own ceiling on the same shape.
     run "cublas_baseline" nvcc -O2 -std=c++17 -arch=sm_89 \
         "$HERE/cublas_baseline.cu" -lcublas -lcudart -o "$OUT/cublas_baseline"
