@@ -104,6 +104,7 @@ set(TEST_SOURCES
     # and Bf16DataMove both `using namespace`) into the same TU -- which they
     # cannot share. A new file goes at the end.
     Fp8AttentionTest.cpp
+    I8AttentionTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

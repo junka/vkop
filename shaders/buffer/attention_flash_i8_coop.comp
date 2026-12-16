@@ -1,0 +1,523 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// attention_flash.comp on 16x16x32 SINT8 cooperative matrices -- the attention
+// half of the w8a8 (DP4A / int8) route, sibling of shaders/buffer/
+// matmul_coop_i8.comp.
+//
+// Same op, bindings, grid and host gates as attention_flash.comp /
+// attention_flash_coop8.comp / attention_flash_bf16_coop.comp /
+// attention_flash_fp8_coop.comp, so the host swaps the module without touching
+// the dispatch: one workgroup per BR = 64 query rows of one (b, h), walking
+// the KV axis in BC = 32-position tiles.
+//
+// WHY A SEPARATE SOURCE rather than a -D of the fp8 kernel: the operand TYPE
+// is part of the cooperative-matrix declaration (coopmat<int8_t,...> vs
+// coopmat<floate4m3_t,...>), the accumulator is int vs float, and the P.V
+// epilogue is a different shape entirely (per-tile absmax vs a fixed grid).
+// Sharing the source would mean #if-ing the whole compute body.
+//
+// ---- WHAT IS DIFFERENT FROM THE FP8 SIBLING, AND WHY ----
+//
+// Q/K/V are SIGNED int8 bytes with ONE per-tensor dequant scale each, exactly
+// the W8A8 contract matmul_coop_i8.comp implements. Y is fp16 (the attention
+// op's output feeds the next MatMul in the fp16 activation domain).
+//
+// 1. THE ACCUMULATOR IS EXACT -- there is no segmentation.
+//    SINT8 x SINT8 -> SINT32 is an INTEGER MMA: the fp8 kernel's
+//    ATTN_O_SEG exists because that accumulator loses bits as its magnitude
+//    grows, and an int32 sum of |a*b| <= 127*127 over a few thousand terms
+//    cannot overflow (2^31 / 16129 = 133k terms). So O accumulates
+//    uninterrupted for the whole KV axis. What DOES need handling is the
+//    scaling, below.
+//
+// 2. P NEEDS A PER-TILE ABSMAX, AND THAT IS MEASURED, NOT ASSUMED.
+//    The fp8 kernel scales P by a CONSTANT (P <= 2^ATTN_RESCALE_LOG2 = 256 is
+//    inside E4M3's range, and a per-tile max agreed with it to 4 digits). The
+//    same trick is WRONG for int8, twice over:
+//
+//      * A fixed grid sized to the lazy window (LSB = 2^ATTN_RESCALE_LOG2/127)
+//        quantizes EVERY P to zero: the lazy reference makes each tile's max
+//        P exactly 1.0, so p/LSB < 0.5 for every element. (This was the first
+//        simulation's answer: 17x error.)
+//      * A fixed grid sized to 1.0 works per tile (1.5%) but its rounding is
+//        BIASED -- P is all-positive, so rint's error does not cancel -- and
+//        the bias compounds across tiles: simulated max relative error 1.5%
+//        at one 32-wide tile, 7.3% at two, 14.1% at four, 21.6% at eight.
+//        E4M3 did not show this because its error is RELATIVE to each value,
+//        and softmax normalizes a common factor away.
+//
+//    So P is re-scaled per tile: one row-max over the 32 scores, P_q =
+//    round(P * 127 / max), and every tile's P.V lands in absolute units
+//    because the scale is folded back before it enters O. A simulation that
+//    mirrors this source line by line (int8 operands, log2 domain, the lazy
+//    reference, the per-tile quantize) measures max relative error FLAT at
+//    1.7-3.0% for every KV length tested (32..1024), against 60-98% for a
+//    fixed int8 P grid at the same shapes. The constant grid blows up because
+//    P is all-positive: rint's error does not cancel, so it compounds.
+//
+//    The cost is two things the fp8 path does not pay: a 32-wide row max per
+//    tile (two shuffles, already needed for the softmax reference), and a
+//    flush of the O accumulator every tile (its scale changed, so the partial
+//    cannot carry over). The flush is the SAME coopMatStore round trip the fp8
+//    kernel already does in its ATTN_O_SEG path, just every tile.
+//
+//    ORDER IS LOAD-BEARING, and getting it wrong is quiet. The online softmax
+//    is O = alpha * O_old + P_new . V_new: alpha rescales what came BEFORE the
+//    tile. Scaling the freshly added tile instead measures 60-112% in the same
+//    simulation -- it shrinks the newest, largest P block by a factor meant
+//    for a stale one. The rescale therefore runs BEFORE this tile's P.V (it is
+//    a plain multiply on the fp32 register sum, so it needs no barrier and no
+//    per-row sA array), and the flush after P.V applies THIS tile's psc only.
+//
+// 3. l IS SUMMED FROM THE QUANTIZED P, in the same absolute units O uses
+//    (float(q) * psc), so the epilogue's O / l cancels psc tile by tile.
+//    Same rule as the fp8 kernel: the normalization must match its numerator,
+//    so l accumulates float(p_q) * p_scale rather than the unquantized sum.
+//
+// The softmax reference is LAZY, as everywhere else in this family, but here
+// it can be refreshed freely: O is flushed every tile anyway, so a reference
+// move is folded into the same flush and costs nothing extra. P_q =
+// exp2(x - m_ref) is quantized with the tile's max as full scale, so m_ref's
+// absolute value only affects which rows share a max, never the result.
+//
+// Because a cooperative-matrix element-to-lane mapping is opaque, every step
+// that needs a specific element (softmax, the O rescale, the Y store) goes
+// through shared memory and reads by index -- the discipline every kernel in
+// this family uses.
+//
+// Shared memory (26.25 KiB at the D = 128 ceiling):
+//   8 KiB  sQ [64 rows][128 bytes]
+//   4 KiB  sK [32 rows][128 bytes]
+//   4 KiB  sV [32 rows][128 bytes]
+//   per subgroup, x4:  2 KiB sS (16x32 fp32) + 1 KiB sFi (16x16 int32)
+//                    + 512 B sP (16x32 int8)
+//
+// Host-gated: SINT8 Q/K/V, a 16x16x32 SINT8/SINT32 tile, no KV cache,
+// head_dim % 32 == 0 and <= 128. Decode (S == 1), the cache forms and every
+// other shape stay on the SIMT / bf16 / row kernels.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Output {
+    uint data[];
+} uOutput;
+layout(set = 0, binding = 1) readonly buffer Q {
+    uint data[];
+} uQ;
+layout(set = 0, binding = 2) readonly buffer K {
+    uint data[];
+} uK;
+layout(set = 0, binding = 3) readonly buffer V {
+    uint data[];
+} uV;
+// The additive mask keeps the ACTIVATION dtype (fp16, or bf16 under
+// -DMASK_BF16): it spans 0 .. -65504 and cannot live in an int8 grid.
+layout(set = 0, binding = 4) readonly buffer Mask {
+    uint data[];
+} uMask;
+layout(set = 0, binding = 5) readonly buffer CacheIn {
+    uint data[];
+} uCacheIn;
+layout(set = 0, binding = 6) buffer CacheOut {
+    uint data[];
+} uCacheOut;
+layout(set = 0, binding = 7) buffer DynParamsBuf {
+    ivec4 p;
+    uvec3 dispatch;
+    uint _pad;
+} uDyn;
+
+// 128-bit views for staging. One uvec4 is 16 int8 elements, and every staged
+// row starts on a multiple of head_dim (% 32 == 0), so it is 16-byte aligned.
+layout(set = 0, binding = 1) readonly buffer Q4 {
+    uvec4 data[];
+} uQ4;
+layout(set = 0, binding = 2) readonly buffer K4 {
+    uvec4 data[];
+} uK4;
+layout(set = 0, binding = 3) readonly buffer V4 {
+    uvec4 data[];
+} uV4;
+
+// Identical to attention.comp's PC_ATTN (one AttentionPC on the host). The
+// three dequant factors ride existing fields: `scale` already carries the
+// score scale, so the host folds q_scale * k_scale into it, and `cache_scale`
+// (unread on a cache-less dispatch) carries v_scale.
+layout(push_constant) uniform PC_ATTN {
+    float scale;       // score scale * q_scale * k_scale
+    int batch;
+    int heads;
+    int kv_heads;
+    int seq;
+    int kv_len;
+    int head_dim;
+    int rep;
+    int causal;
+    int has_mask;
+    int mask_causal;
+    int kv_past;
+    int has_cache;
+    int src_stride;
+    int dst_stride;
+    int inplace;
+    int ring;
+    int ring_head;
+    float cache_scale; // v_scale on this route
+    int cache_fp8;
+    int seq_major;
+    int v_base_extra;
+    int v_step_extra;
+    int dyn_ssbo;
+    int split_phase;
+    int kv_splits;
+    int wg_base;
+    int kv16;
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
+    int gqa_merge;
+} uA;
+
+#include "../common/attn_softmax.comp"
+
+int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
+
+#define BR 64   // query rows per workgroup (4 subgroups x 16)
+#define BC 32   // KV positions per tile -- also the int8 MMA's K
+#define STR 128 // bytes per staged row: the D ceiling
+
+// The 16 possible block counts, unrolled; block i exists when i < the bound
+// (uniform across the workgroup, because head_dim is).
+#define FOR16(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) \
+                 M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
+
+// The SINT8 tile is a BUILD parameter, exactly as in matmul_coop_i8.comp: the
+// devices that expose SINT8 list different shapes (ARL 8x8x32, Ada 16x16x32,
+// 16x8x32) and a shape the driver does not list must never be dispatched --
+// on Ada the 8x8x32 declaration creates a pipeline and returns zeros. K is 32
+// on every one of them.
+//
+// The kernel's structure assumes M == N == 16 (a 16-row subgroup tile splits
+// into 16 query rows, and the softmax/row-sum mapping is written for it), so
+// the declared shape must match: a 16x8 tile would make the two halves of a
+// row a different row, not a different column. That is a build-time assert,
+// not a runtime check -- shipping an 8x8 build of THIS source is a bug.
+#ifndef CM
+#define CM 16
+#endif
+#ifndef CN
+#define CN 16
+#endif
+#ifndef CK
+#define CK 32
+#endif
+#if CM != 16 || CN != 16
+#error "attention_flash_i8_coop: the softmax row mapping needs a 16x16 tile"
+#endif
+#define QA coopmat<int8_t, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA>
+#define BK coopmat<int8_t, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB>
+#define ACC coopmat<int, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>
+
+shared int8_t sQ[BR * STR];
+shared int8_t sK[BC * STR];
+shared int8_t sV[BC * STR];
+shared float sS[4][16 * 32];    // softmax round trip
+shared int sFi[4][16 * 16];     // the int32 accumulator flush (coopMatStore
+                                // needs a matching element type)
+shared int8_t sP[4][16 * 32];   // the P tile the P.V MMA reads
+
+#ifdef MASK_BF16
+#include "../common/bf16.comp"
+#define MASK_WORD unpackBF16x2
+// Y follows the same split, and it has to: the host binds binding 0 as a
+// uint16_t container either way, so the ONLY record of Y's width is which
+// build ran. Same argument as the fp8 and bf16 siblings.
+#define PACK_Y(v) packBF16x2(v)
+#else
+#define MASK_WORD unpackHalf2x16
+#define PACK_Y(v) packHalf2x16(v)
+#endif
+
+// Four bytes of one word -> four shared int8 elements, low byte first. Unlike
+// the fp8 kernel there is no numeric conversion here: an int8 byte IS the
+// value, so the bits are copied through directly.
+#define STORE_WORD(arr, off, w)                                            \
+    arr[(off) + 0] = int8_t(uint((w) & 0xFFu));                            \
+    arr[(off) + 1] = int8_t(uint(((w) >> 8) & 0xFFu));                     \
+    arr[(off) + 2] = int8_t(uint(((w) >> 16) & 0xFFu));                    \
+    arr[(off) + 3] = int8_t(uint((w) >> 24));
+
+void main() {
+    const int lid = int(gl_LocalInvocationIndex);
+    const int sg = int(gl_SubgroupID);
+    const int lane = int(gl_SubgroupInvocationID);
+    const int S = uA.seq;
+    const int H = uA.heads;
+    const int D = uA.head_dim;
+    const int ndo = D >> 4; // D/16: O accumulator blocks
+    const int ndk = D >> 5; // D/32: Q.K^T inner blocks
+    const int HQ = D >> 4;  // uvec4 per staged row (16 int8 each)
+    const int kv = dyn_kv_len();
+    const float s_qk = uA.scale;      // score scale * q_scale * k_scale
+    const float s_v = uA.cache_scale; // v_scale
+
+    const int ntr = (S + BR - 1) / BR;
+    const int wg = int(gl_WorkGroupID.x) + uA.wg_base;
+    // Heaviest row blocks first (same order as attention_flash.comp).
+    const int rt = ntr - 1 - (wg % ntr);
+    const int bh = wg / ntr;
+    const int h = bh % H;
+    const int b = bh / H;
+    const int h_kv = h / uA.rep;
+    const int r0 = rt * BR;
+    const bool smaj = uA.seq_major != 0;
+
+    const int q_rstep = smaj ? H * D : D;
+    const int q_base0 = smaj ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = smaj ? (b * kv * uA.kv_heads + h_kv) * D
+                            : ((b * uA.kv_heads + h_kv) * kv) * D;
+    const int v_base = k_base + uA.v_base_extra;
+    const int kv_step = smaj ? uA.kv_heads * D : D;
+    const int v_step = kv_step + uA.v_step_extra;
+    const int past = kv - S;
+
+    // ---- Q block -> shared -> A fragments ----
+    for (int e = lid; e < BR * HQ; e += 128) {
+        int rr = e / HQ;
+        int w = e - rr * HQ;
+        uvec4 v = uvec4(0u);
+        if (r0 + rr < S) v = uQ4.data[((q_base0 + rr * q_rstep) >> 4) + w];
+        int off = rr * STR + w * 16;
+        STORE_WORD(sQ, off + 0, v.x)
+        STORE_WORD(sQ, off + 4, v.y)
+        STORE_WORD(sQ, off + 8, v.z)
+        STORE_WORD(sQ, off + 12, v.w)
+    }
+    barrier();
+    QA q0; QA q1; QA q2; QA q3;
+    QA q4; QA q5; QA q6; QA q7;
+    QA q8; QA q9; QA q10; QA q11;
+    QA q12; QA q13; QA q14; QA q15;
+#define LOADQ(i) if (i < ndk) { \
+        coopMatLoad(q##i, sQ, uint((sg * 16) * STR + i * 32), uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); }
+    FOR16(LOADQ)
+    barrier(); // Q shared reads retired before anything reuses sQ
+
+    // O accumulator: int32, EXACT (see the header). Unlike the fp8 kernel this
+    // one is flushed every tile, so it only ever holds one tile's P.V product;
+    // the plain fp32 register sum is the running total.
+    ACC o0 = ACC(0); ACC o1 = ACC(0); ACC o2 = ACC(0); ACC o3 = ACC(0);
+    ACC o4 = ACC(0); ACC o5 = ACC(0); ACC o6 = ACC(0); ACC o7 = ACC(0);
+    ACC o8 = ACC(0); ACC o9 = ACC(0); ACC o10 = ACC(0);
+    ACC o11 = ACC(0); ACC o12 = ACC(0); ACC o13 = ACC(0);
+    ACC o14 = ACC(0); ACC o15 = ACC(0);
+
+    // The running fp32 O sum, in ABSOLUTE units (P dequantized, V dequantized
+    // via s_v at the end). Element e of a flushed 16x16 tile is (row lane/2,
+    // column (lane&1)*8 + e) -- the mapping coopMatStore writes.
+    float osum[8 * 8];
+    [[unroll]] for (int e = 0; e < 8 * 8; ++e) osum[e] = 0.0;
+
+    // Lane's softmax row / half within the subgroup's 16 x 32 tile.
+    const int lr = lane >> 1; // 0..15
+    const int lh = lane & 1;  // 0: columns 0..15, 1: 16..31
+    const int srow = r0 + sg * 16 + lr; // query row
+    float m_ref = -3.402823466e38;
+    float l = 0.0;
+
+    int t_end = kv;
+    if (uA.causal != 0 || uA.mask_causal != 0) {
+        int r_last = min(r0 + BR - 1, S - 1);
+        t_end = min(kv, past + r_last + 1);
+    }
+    const int lim = (uA.causal != 0) ? (past + srow) : 0x7fffffff;
+    const bool mrow_ok = uA.has_mask != 0 && srow < S;
+
+    for (int t0 = 0; t0 < t_end; t0 += BC) {
+        barrier(); // previous tile's readers are done
+        // ---- stage K and V tiles ----
+        for (int e = lid; e < BC * HQ; e += 128) {
+            int rr = e / HQ;
+            int w = e - rr * HQ;
+            int j = t0 + rr;
+            uvec4 kw = uvec4(0u);
+            uvec4 vw = uvec4(0u);
+            if (j < kv) {
+                kw = uK4.data[((k_base + j * kv_step) >> 4) + w];
+                vw = uV4.data[((v_base + j * v_step) >> 4) + w];
+            }
+            int off = rr * STR + w * 16;
+            STORE_WORD(sK, off + 0, kw.x)
+            STORE_WORD(sK, off + 4, kw.y)
+            STORE_WORD(sK, off + 8, kw.z)
+            STORE_WORD(sK, off + 12, kw.w)
+            STORE_WORD(sV, off + 0, vw.x)
+            STORE_WORD(sV, off + 4, vw.y)
+            STORE_WORD(sV, off + 8, vw.z)
+            STORE_WORD(sV, off + 12, vw.w)
+        }
+        barrier();
+
+        // ---- S = Q . K^T : columns t0..+15 (s0) and t0+16..+31 (s1) ----
+        // K is staged [kv][D], so its shared element (k, n) sits at
+        // n * STR + k -- a COLUMN-major B whose pitch is STR. The fp8 kernel
+        // measured that any 16-byte-multiple pitch is exact here (16 returned
+        // a wrong matrix silently), and STR = 128 is one.
+        ACC s0 = ACC(0); ACC s1 = ACC(0);
+#define QK(i) if (i < ndk) { \
+        BK ka; BK kb; \
+        coopMatLoad(ka, sK, uint(0 * STR + i * 32), uint(STR), \
+                    gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(kb, sK, uint(16 * STR + i * 32), uint(STR), \
+                    gl_CooperativeMatrixLayoutColumnMajor); \
+        s0 = coopMatMulAdd(q##i, ka, s0); \
+        s1 = coopMatMulAdd(q##i, kb, s1); }
+        FOR16(QK)
+
+        // ---- S -> scratch -> scores / row max -> P ----
+        coopMatStore(s0, sS[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(s1, sS[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // ---- scores (log2 domain) + mask / causal / bounds ----
+        int sb = lr * 32 + lh * 16; // the lane's row, 16 contiguous columns
+        float x[16];
+        [[unroll]] for (int c = 0; c < 16; ++c) x[c] = sS[sg][sb + c];
+        const int j0 = t0 + lh * 16;
+        const int mrow = mrow_ok ? (b * S + srow) * kv : 0;
+        float tmax = -3.402823466e38;
+        [[unroll]] for (int c = 0; c < 16; ++c) {
+            int j = j0 + c;
+            float mk = 0.0;
+            if (mrow_ok && j < kv) {
+                int e = mrow + j;
+                mk = MASK_WORD(uMask.data[e >> 1])[e & 1];
+            }
+            // The same rule as common/attn_softmax.comp's ATTN_SCORE, spelled
+            // inline for the same reason the sibling kernels spell it inline:
+            // a single code path cannot disagree with itself.
+            float v = (x[c] * s_qk + mk) * ATTN_LOG2E;
+            if (isinf(v) && !isinf(mk)) v = -3.4e38;
+            if (j > lim || j >= kv) v = -1.0 / 0.0;
+            x[c] = v;
+            tmax = max(tmax, v);
+        }
+        // Full 32-wide row max: the two lanes of a row each hold 16 columns.
+        tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
+
+        // Lazy reference (same scheme as the other cooperative kernels).
+        //
+        // A row whose tile is entirely masked has tmax = -inf: it contributes
+        // nothing, and clamping its max keeps the per-row P scale finite and
+        // the ratio p / psc at 0.0 rather than NaN. The clamp happens BEFORE
+        // the reference update so m_ref never becomes -inf -- storing it would
+        // make every later `alpha = exp2(-inf - tmax)` a 0 and zero the row.
+        const float tmax_ok = (tmax > -3.0e38) ? tmax : 0.0;
+
+        // A reference move rescales what came BEFORE this tile, never this
+        // tile: the online softmax is O = alpha * O_old + P_new . V_new. osum
+        // is plain registers and alpha is uniform across a row's two lanes, so
+        // the rescale is a multiply here and costs no barrier -- which is why
+        // this kernel needs neither the fp8 kernel's flush-before-rescale nor
+        // its per-row sA array, and no maintenance1 either. (Getting the order
+        // wrong is silent: scaling the tile just computed back down by alpha
+        // shrinks the newest, largest P block instead of the stale one.)
+        const bool need = tmax_ok > m_ref + ATTN_RESCALE_LOG2;
+        if (need) {
+            const float alpha = exp2(m_ref - tmax_ok);
+            m_ref = tmax_ok;
+            l *= alpha;
+            [[unroll]] for (int e = 0; e < 8 * 8; ++e) osum[e] *= alpha;
+        }
+
+        // ---- P (int8, per-tile scale) into the subgroup's P tile ----
+        // The scale is THIS tile's row max in the exp2 domain: the row's
+        // largest P is exp2(tmax_ok - m_ref) by construction (m_ref >= tmax
+        // after the update above), so no extra pass over x is needed. l
+        // accumulates float(p_q) * psc -- the same quantized values the MMA
+        // multiplies, so the normalization matches its numerator.
+        // A fully masked row (tmax = -inf) has every P at 0 but no reference
+        // to scale against -- m_ref can still be the -FLT_MAX sentinel, and
+        // exp2(0 - (-FLT_MAX)) is +inf, so the flush's 0 * inf would be NaN.
+        // Fall back to a scale of 1: the quantized row is all zeros either way,
+        // and l stays 0 so the epilogue's l + 1e-30 gives 0, not NaN.
+        const float pmax = (tmax > -3.0e38) ? exp2(tmax_ok - m_ref) : 0.0;
+        const float psc = (pmax > 0.0) ? (pmax / 127.0) : 1.0;
+        const float inv_psc = (pmax > 0.0) ? (127.0 / pmax) : 0.0;
+        {
+            float ps = 0.0;
+            [[unroll]] for (int c = 0; c < 16; ++c) {
+                float p = exp2(x[c] - m_ref);
+                int q = int(round(p * inv_psc));
+                q = clamp(q, 0, 127); // P >= 0, so the grid is 0..127
+                sP[sg][sb + c] = int8_t(q);
+                ps += float(q) * psc;
+            }
+            l += ps;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+
+        // ---- O += P . V : one A fragment (K == BC) times ndo B slices ----
+        QA pA;
+        coopMatLoad(pA, sP[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+#define PV(i) if (i < ndo) { \
+        BK vd_; \
+        coopMatLoad(vd_, sV, uint(0 * STR + i * 16), uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+        o##i = coopMatMulAdd(pA, vd_, o##i); }
+        FOR16(PV)
+
+        // ---- flush: int32 partial x psc -> absolute units ----
+        // Every tile flushes, because psc is this tile's scale and the int32
+        // accumulator holds nothing else. The barrier before the store is
+        // required, not decorative: lane 2k+1 of a row writes the columns lane
+        // 2k reads (the softmax half split is 16 wide, the flush lane split is
+        // 8), so the accumulator store must land before the sibling's read.
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+#define FLUSH(i) if (i < ndo) { \
+        coopMatStore(o##i, sFi[sg], 0u, 16u, \
+                     gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); \
+        int b_ = (i) * 8; \
+        [[unroll]] for (int e = 0; e < 8; ++e) { \
+            osum[b_ + e] += float(sFi[sg][lane * 8 + e]) * psc; } \
+        o##i = ACC(0); \
+        subgroupMemoryBarrierShared(); subgroupBarrier(); }
+        FOR16(FLUSH)
+    }
+
+
+    // ---- row sums and the Y store ----
+    l += subgroupShuffleXor(l, 1u);
+    const float inv = s_v / (l + 1e-30);
+    const bool row_ok = srow < S;
+    // Y is a 16-bit activation in the [.., H, D] order the PC describes (fp16,
+    // or bf16 under -DMASK_BF16 -- see PACK_Y); osum element e of block i is
+    // (row lr, column i*16 + lh*8 + e), i.e. 4 words per lane.
+    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+#define OUT(i) if (i < ndo) { \
+        int b_ = (i) * 8; \
+        if (row_ok) { \
+            int w = yw + (i) * 8 + lh * 4; \
+            uOutput.data[w + 0] = PACK_Y(vec2(osum[b_ + 0] * inv, \
+                                               osum[b_ + 1] * inv)); \
+            uOutput.data[w + 1] = PACK_Y(vec2(osum[b_ + 2] * inv, \
+                                               osum[b_ + 3] * inv)); \
+            uOutput.data[w + 2] = PACK_Y(vec2(osum[b_ + 4] * inv, \
+                                               osum[b_ + 5] * inv)); \
+            uOutput.data[w + 3] = PACK_Y(vec2(osum[b_ + 6] * inv, \
+                                               osum[b_ + 7] * inv)); } }
+    FOR16(OUT)
+}

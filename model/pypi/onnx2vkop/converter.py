@@ -42,7 +42,7 @@ try:
         W8A8ActivationFold,
         _disabled_passes,
     )
-    from .fp8_attention import Fp8A8AttentionFold
+    from .fp8_attention import Fp8A8AttentionFold, I8AttentionFold
 except ImportError:
     from dag import (
         DAGBasedModel,
@@ -76,7 +76,7 @@ except ImportError:
         W8A8ActivationFold,
         _disabled_passes,
     )
-    from fp8_attention import Fp8A8AttentionFold
+    from fp8_attention import Fp8A8AttentionFold, I8AttentionFold
 
 
 # The graph output the LM head writes in every exporter in this tree.
@@ -1671,6 +1671,13 @@ class ModelConverter:
         # untouched by it.
         if getattr(args, "w8a8", False):
             Fp8A8AttentionFold.fold(dag_model)
+            # The int8 sibling, on the same switch: Q/K/V on a symmetric
+            # per-tensor SINT8 grid. It matches only when all three operands
+            # are INT8 Q/DQ pairs, which the fp8 pass above has just ruled out
+            # (elem_kind is disjoint), so the two never touch one node and the
+            # order between them does not matter. After it, no further pass may
+            # widen Q/K/V back to a float type -- see the fold's gates.
+            I8AttentionFold.fold(dag_model)
 
         if getattr(args, "rgba", False):
             RGBAConverter.convert(dag_model)

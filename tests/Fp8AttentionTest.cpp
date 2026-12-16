@@ -383,3 +383,44 @@ TEST(Fp8Attention, NoModuleIsARefusal) {
     }
     unsetenv("VKOP_ATTN_FP8_COOP");
 }
+
+// A byte operand set with a KV cache must be REFUSED (the same shared check
+// the int8 suite pins from its side). The byte dispatch binds dummy buffers for
+// both cache slots, so without it an fp8 Q/K/V beside a cache would compute
+// against the K/V inputs and never touch the cache. Needs no fp8 MMA: the
+// refusal is checked before the route is planned.
+TEST(Fp8Attention, ACacheBesideByteOperandsIsRefused) {
+    using namespace fp8_attn_ns;
+    Fp8Env e; // initializes the device; no fp8 tile is required
+    const int H = 2, S = 32, kv = 32, D = 64;
+    F8Tensor q = fp8_in(e, {1, H, S, D}, f8values(f8numel({1, H, S, D}), 41), 0.02F);
+    F8Tensor k = fp8_in(e, {1, H, kv, D}, f8values(f8numel({1, H, kv, D}), 42), 0.02F);
+    F8Tensor v = fp8_in(e, {1, H, kv, D}, f8values(f8numel({1, H, kv, D}), 43), 0.02F);
+    auto mk = [&] {
+        auto t = std::make_shared<Tensor<int8_t>>(
+            std::vector<int>{1, 2, H, kv, D});
+        t->as_storage_buffer(e.dev);
+        t->toGPU();
+        return t;
+    };
+    auto past = mk(), pres = mk();
+    auto y = f8_fp16_out(e, {1, H, S, D});
+    Attrs attrs{{"scale", "0.125"},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(H)},
+                {"has_cache", "1"},
+                {"cache_scale", "0.02"}};
+    auto op = f8_make_op(e, 1, attrs);
+    std::vector<std::shared_ptr<ITensor>> ins{q.t, k.t, v.t, past};
+    try {
+        op->onExecute(ins, {y, pres}, 0);
+        ADD_FAILURE() << "an fp8 Q/K/V was accepted beside a KV cache";
+    } catch (const std::runtime_error &err) {
+        const std::string msg = err.what();
+        EXPECT_NE(msg.find("cannot be combined with a KV cache"),
+                  std::string::npos)
+            << "message was: " << msg;
+        EXPECT_NE(msg.find("fp8"), std::string::npos)
+            << "message was: " << msg;
+    }
+}

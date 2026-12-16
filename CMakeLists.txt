@@ -339,6 +339,11 @@ list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_bf16_coop\\.comp$")
 # GL_EXT_float_e4m3 outright (the same reason matmul_coop_fp8.comp is excluded
 # below).
 list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_fp8_coop\\.comp$")
+# The int8 (SINT8) cooperative-matrix flash Attention: its own two keys, and
+# the generic loop's --target-spv=spv1.3 puts shaderc in a Vulkan 1.0
+# environment that rejects the int8 cooperative-matrix load this kernel needs
+# (the same reason matmul_coop_i8_cm2.comp is excluded).
+list(FILTER SHADER_FILES EXCLUDE REGEX "/attention_flash_i8_coop\\.comp$")
 # matmul_coop16_inwg.comp (a b3 SPLITK_INWG experiment) is dead: the host
 # route is disabled (coopmat_inwg_applies returns false). Keep it out of the
 # generic loop -- the explicit vkop_shader_variant entry below builds it with
@@ -1666,6 +1671,61 @@ if(VKOP_GLSLC_HAS_FLOAT8_COOPMAT)
     list(APPEND COOP_FP8_ARCHIVE_FILES ${SPIRV_FILE_ATTN_FP8})
     list(APPEND COOP_FP8_ARCHIVE_FILES ${SPIRV_FILE_ATTN_FP8_BF16})
 endif()
+
+# The int8 (SINT8) cooperative-matrix flash Attention: the attention half of
+# the w8a8 route, sibling of matmul_coop_i8.comp above. The tile is a property
+# of the hardware and a shape the driver does not list must never be dispatched
+# (Ada creates a pipeline for an unlisted 8x8x32 and returns zeros), so both the
+# build and the host gate are written around exactly one shape:
+#
+#   16x16x32  NVIDIA Ada and newer (the tile matmul_coop_i8 runs there)
+#
+# ONE tile, unlike matmul_coop_i8's 16x16x32 / 16x8x32 / 8x8x32 ladder: this
+# kernel's softmax row mapping needs a 16x16 tile (a 16x8 MMA would put a
+# query row's 32 columns on two different rows, and the reduction would mix
+# them), so the source #errors on any other shape. ARL lists only 8x8x32 and
+# therefore never runs this route; that is a property of the design, not a gap.
+# The host gate checks the TILE, not the module's capability set -- glslang
+# emits Float8CooperativeMatrixEXT into every 8-bit cooperative-matrix module
+# (measured: even a minimal 8x8x32 SINT8 probe carries capability 6022), so the
+# SPIR-V does NOT prove what hardware the module needs.
+#
+# --target-env=vulkan1.3 and an explicit rule, not vkop_shader_variant: that
+# macro pins --target-spv=spv1.3, which selects SPIR-V 1.3 but a Vulkan 1.0
+# environment, and shaderc rejects the pointer/int8 staging this kernel uses
+# there. Same reason the fp8 Attention above and matmul_coop_i8_cm2 have their
+# own rules.
+#
+# Two keys, MASK_BF16 crossed in: Q/K/V are int8, but the additive mask keeps
+# the activation dtype (fp16, or bf16 for the H3 domain) because a mask spans
+# 0 .. -65504 and cannot live on an int8 grid.
+# The archive KEY carries no tile suffix, unlike matmul_coop_i8's ladder: this
+# route has exactly one tile, and ops/Attention.hpp resolves the flat name
+# (the same convention as buffer_attention_flash_fp8_coop). A suffix here would
+# be an archive key nothing asks for -- it builds, packs, and never resolves.
+foreach(_i8_mask "" ";bf16")
+    if(_i8_mask STREQUAL "")
+        set(_i8_key "buffer_attention_flash_i8_coop")
+        set(_i8_defs "")
+    else()
+        set(_i8_key "buffer_attention_flash_i8_coop_bf16")
+        set(_i8_defs -DMASK_BF16)
+    endif()
+        set(_i8_spv ${SPIRV_DIR}/${_i8_key}.spv)
+        add_custom_command(
+            OUTPUT ${_i8_spv}
+            COMMAND ${GLSLC_EXECUTABLE} -c
+                    ${SHADER_DIR}/buffer/attention_flash_i8_coop.comp
+                    -fshader-stage=compute --target-env=vulkan1.3 -O
+                    -DCM=16 -DCN=16 -DCK=32 ${_i8_defs}
+                    -o ${_i8_spv}
+            DEPENDS ${SHADER_DIR}/buffer/attention_flash_i8_coop.comp
+                    ${SHADER_INCLUDES}
+            COMMENT "Compiling buffer/attention_flash_i8_coop (16x16x32) to SPIR-V")
+        list(APPEND SPIRV_OUTPUTS ${_i8_spv})
+        list(APPEND COOP_I8_ARCHIVE_KEYS ${_i8_key})
+        list(APPEND COOP_I8_ARCHIVE_FILES ${_i8_spv})
+endforeach()
 # Pack pass: two direct addresses fit in the PC, so no table is needed.
 vkop_shader_variant(buffer_matmul_pack_bda buffer/matmul_pack -DBDA)
 # Primary coop pipelines: one table descriptor, same 128 B PC.
@@ -2202,6 +2262,18 @@ if(COOP_FP8_ARCHIVE_KEYS)
     foreach(_i RANGE ${_f8_last})
         list(GET COOP_FP8_ARCHIVE_KEYS ${_i} _k)
         list(GET COOP_FP8_ARCHIVE_FILES ${_i} _kfile)
+        list(APPEND ARCHIVE_ARGS --spv ${_k}:${_kfile})
+        list(APPEND ARCHIVE_DEPS ${_kfile})
+    endforeach()
+endif()
+# And the int8 (SINT8) cooperative-matrix flash Attention: four keys (two tile
+# shapes x two mask dtypes) whose names the SHADER_FILES loop cannot derive.
+if(COOP_I8_ARCHIVE_KEYS)
+    list(LENGTH COOP_I8_ARCHIVE_KEYS _i8_count)
+    math(EXPR _i8_last "${_i8_count} - 1")
+    foreach(_i RANGE ${_i8_last})
+        list(GET COOP_I8_ARCHIVE_KEYS ${_i} _k)
+        list(GET COOP_I8_ARCHIVE_FILES ${_i} _kfile)
         list(APPEND ARCHIVE_ARGS --spv ${_k}:${_kfile})
         list(APPEND ARCHIVE_DEPS ${_kfile})
     endforeach()

@@ -1,5 +1,10 @@
-"""Fold fp8 (E4M3) Q/DQ pairs into an Attention's Q, K and V -- the attention
-half of the fp8a8 route.
+"""Fold byte-operand Q/DQ pairs into an Attention's Q, K and V -- the attention
+half of the fp8a8 and w8a8 routes.
+
+Two classes live here, ``Fp8A8AttentionFold`` (E4M3) and ``I8AttentionFold``
+(SINT8), because they share every gate and differ only in which element type
+they accept and which archive key the runtime resolves. The walker, the
+zero-point/scale checks and the re-pointing are one implementation.
 
 The sibling of ``Fp8A8ActivationFold``, which does the same for a MatMul's A.
 Both exist for one reason: an fp8 operand has NO float fallback at run time.
@@ -100,9 +105,12 @@ def _scalar_scale(dag_model, name):
     return val if val > 0.0 else None
 
 
-def _find_pair(dag_model, producer, graph_outputs, inp):
-    """Walk `inp` up through Casts and pure shape views to its fp8 Q/DQ pair
+def _find_pair(dag_model, producer, graph_outputs, inp, elems):
+    """Walk `inp` up through Casts and pure shape views to its byte Q/DQ pair
     and return what the fold needs to re-point at it, or None.
+
+    `elems` is the set of quantization element types this route accepts (one
+    type in practice: the kernel has a single build per route).
 
     The dict carries ``feed_name`` (the tensor the consumer should read: the
     outermost shape view's output if there were views -- they stay in the graph
@@ -138,8 +146,11 @@ def _find_pair(dag_model, producer, graph_outputs, inp):
         return None
     elem = int(q.outputs[0].get("dtype", -1))
     if elem == -1:
-        elem = FP8_ELEM
-    if elem != FP8_ELEM:
+        # An untyped graph: the DQ's own value is what matters, and the pair's
+        # element kind is only ever read back here, so assume the sole type the
+        # route serves. (A node this pass cannot type is one it cannot fold.)
+        elem = next(iter(elems))
+    if elem not in elems:
         return None
     # The zero point must exist and be zero: the kernel applies no zero-point
     # term, so a non-symmetric grid would be silently wrong.
@@ -180,12 +191,25 @@ def _find_pair(dag_model, producer, graph_outputs, inp):
     }
 
 
-class Fp8A8AttentionFold:
-    """Fold fp8 Q/DQ pairs into an Attention's Q, K and V. See the module
-    docstring for the gates and the measured accuracy budget."""
+class _ByteAttentionFold:
+    """The shared body: every gate except "which element type", which the
+    subclass names. See Fp8A8AttentionFold / I8AttentionFold."""
+
+    # The quantization element types this route accepts. One element in
+    # practice -- the kernel has a single build per route -- but a set rather
+    # than a value so a future E5M2 build does not need a new class.
+    ELEMS = ()
+    # For the log lines.
+    TAG = ""
+    NAME = ""
+
+    @classmethod
+    def fold(cls, dag_model) -> int:
+        elems = frozenset(cls.ELEMS)
+        return cls._fold(dag_model, elems, cls.TAG, cls.NAME)
 
     @staticmethod
-    def fold(dag_model) -> int:
+    def _fold(dag_model, elems, tag, name) -> int:
         producer = {}
         for n in dag_model.nodes.values():
             for o in n.outputs:
@@ -220,20 +244,20 @@ class Fp8A8AttentionFold:
             if head_dim <= 0 or head_dim > 128 or (head_dim % 32) != 0:
                 continue
 
-            # Each of Q/K/V must be an fp8 Q/DQ pair of its own.
+            # Each of Q/K/V must be a byte Q/DQ pair of its own.
             pairs = []
             for slot in range(3):
                 found = _find_pair(dag_model, producer, graph_outputs,
-                                   node.inputs[slot])
+                                   node.inputs[slot], elems)
                 if found is None:
                     break
                 pairs.append(found)
             if len(pairs) != 3:
                 continue
-            # One module build, one operand grid: all three E4M3.
+            # One module build, one operand grid: all three the same type.
             if len({p["elem"] for p in pairs}) != 1:
                 continue
-            if pairs[0]["elem"] != FP8_ELEM:
+            if pairs[0]["elem"] not in elems:
                 continue
 
             # Re-point Q/K/V at their byte tensors. The mask (input 3) and the
@@ -255,10 +279,10 @@ class Fp8A8AttentionFold:
                            pairs[1]["scale"], pairs[2]["scale"]))
 
         if not folded:
-            print("[fp8a8] no Attention satisfied the fp8 Q/K/V gates (all "
-                  "three of Q/K/V on a symmetric per-tensor E4M3 Q/DQ pair, "
-                  "head_dim % 32 == 0 and <= 128, no KV cache, native "
-                  "[B,H,S,D] layout, 16-bit Y); the graph is unchanged")
+            print(f"[{tag}] no Attention satisfied the {name} Q/K/V gates "
+                  f"(all three of Q/K/V on a symmetric per-tensor Q/DQ pair, "
+                  f"head_dim % 32 == 0 and <= 128, no KV cache, native "
+                  f"[B,H,S,D] layout, 16-bit Y); the graph is unchanged")
             return 0
 
         dag_model.build_dependencies()
@@ -273,9 +297,52 @@ class Fp8A8AttentionFold:
             if not removed:
                 break
 
-        print(f"[fp8a8] folded {len(folded)} Attention node(s) to an fp8 "
-              f"(E4M3) Q/K/V:")
-        for name, hd, q_s, k_s, v_s in folded:
-            print(f"[fp8a8]   {name}: head_dim={hd}  "
+        print(f"[{tag}] folded {len(folded)} Attention node(s) to an "
+              f"{name} Q/K/V:")
+        for n_name, hd, q_s, k_s, v_s in folded:
+            print(f"[{tag}]   {n_name}: head_dim={hd}  "
                   f"q/k/v scale={q_s:.9g}/{k_s:.9g}/{v_s:.9g}")
         return len(folded)
+
+
+class Fp8A8AttentionFold(_ByteAttentionFold):
+    """Fold fp8 (E4M3) Q/DQ pairs into an Attention's Q, K and V. See the
+    module docstring for the gates and the measured accuracy budget."""
+
+    ELEMS = (TensorProto.FLOAT8E4M3FN,)
+    TAG = "fp8a8"
+    NAME = "fp8 (E4M3)"
+
+
+class I8AttentionFold(_ByteAttentionFold):
+    """Fold int8 (SINT8) Q/DQ pairs into an Attention's Q, K and V -- the
+    attention half of the w8a8 route.
+
+    Identical to the fp8 fold in every gate: the kernel
+    (``shaders/buffer/attention_flash_i8_coop.comp``, route ``flash_i8_coop``)
+    takes the same bindings, the same three ``q_scale``/``k_scale``/``v_scale``
+    attributes and the same head_dim envelope, so the runtime needs no new
+    attribute to tell the two apart -- the operands' element kind does that.
+
+    What IS different is the accuracy, and it is the reason this one is
+    measured rather than inherited. Q/K/V quantization is the same kind of
+    error (SINT8's symmetric 1/127 grid vs E4M3's 6.25 % relative step, both
+    about 1 % of full scale on the projections). P is where int8 wins: this
+    kernel re-scales P per tile to a 1/127 grid over [0,1] with a per-tile
+    absmax, which a line-by-line simulation puts at 1.7-3.0 % max relative
+    error at KV 32..1024 -- flat in KV length. A FIXED int8 P grid measures
+    60-98 % at the same shapes, because P is all-positive so rint's error does
+    not cancel and the bias compounds tile after tile. (The fp8 kernel's
+    constant E4M3 grid does not suffer this: its error is relative to each
+    value, and softmax normalizes a common factor away.) See the kernel header
+    for the ordering rule that keeps the rescale honest.
+
+    ``TensorProto.INT8`` only. A ``UINT8`` grid is NOT folded: it is [0,255],
+    not symmetric, and the MMA has no zero-point term. (RTN symmetric weights
+    with a zero_point of 0 are folded to INT8 by the weight quantizer, so the
+    normal path produces INT8.)
+    """
+
+    ELEMS = (TensorProto.INT8,)
+    TAG = "w8a8"
+    NAME = "int8 (SINT8)"
