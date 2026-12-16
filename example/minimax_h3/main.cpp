@@ -93,6 +93,10 @@ constexpr int kAudioFeatureDim = 32;
 constexpr int kTextFeatureDim = 5120;
 // `time_embed_dim` -- the WIDTH of the temb graph input.
 constexpr int kTembDim = 2688;
+// The denoiser's residual width (`hidden_size`). One AdaLN row is
+// `6 * kHidden` wide (shift/scale/gate for msa and mlp) and a timestep
+// occupies MINIMAX_H3_MODALITY_NUM of them -- video, text, audio.
+constexpr int kHidden = 5376;
 // VAE latent channels, and its (patch_size_t, patch_size) = (4, 16).
 constexpr int kVaeLatentChannels = 24;
 constexpr int kVaePatchT = 4;
@@ -891,8 +895,16 @@ int main(int argc, char **argv) {
     // Row order is `temb_times`, i.e. the same order `real_temb` is packed in,
     // so a step's rows are `step_row_offset[step] .. +step_row_count[step]` --
     // exactly the slice the per-step `temb` upload already uses.
-    std::vector<std::vector<float>> adaln_tables;  // [block][T * 6 * 5376]
+    std::vector<std::vector<float>> adaln_tables;  // [block][3T * 6 * 5376]
+    // Rows per block table. The prelude emits [T, 96768] where the second axis
+    // is 6 * hidden * MINIMAX_H3_MODALITY_NUM (three modalities), and the row
+    // count the body indexes is T * 3 -- `adaln_indices = timestep_indices * 3
+    // + token_tags` reaches 3T-1. Deriving this as `elements / shape.back()`
+    // gives T, i.e. one third of the table, and the upload then drops the two
+    // modality variants for every timestep. Measured cost of getting this
+    // wrong is not a crash: the video rows read text-modality modulation.
     int adaln_rows = 0;
+    int adaln_modalities = 3;
     if (!opt.prelude_path.empty()) {
         try {
             if (real_temb.empty()) {
@@ -921,22 +933,38 @@ int main(int argc, char **argv) {
                 auto t = rt_pre->GetOutput("adaln_table_" + std::to_string(b));
                 if (!t) break;
                 std::vector<float> host = tensor_to_float(t);
-                // One row is `6 * hidden` -- six modulation chunks (shift,
-                // scale, gate for msa and mlp). Derived from the tensor rather
-                // than hardcoded so a model with a different hidden width
-                // reports a shape error instead of silently mis-slicing.
+                // The prelude emits [T, 6 * hidden * 3], so one timestep is
+                // THREE rows -- [t0_mod0, t0_mod1, t0_mod2, t1_mod0, ...] -- the
+                // layout `timestep_indices * 3 + token_tags` addresses.
+                //
+                // The row WIDTH therefore is not `shape.back()`: that is the
+                // whole 96768-wide modulation vector for one timestep, not one
+                // row. Dividing by it yields T and silently uploads a third of
+                // the table.
                 const auto shape = t->getShape();
-                const size_t row =
-                    shape.empty() ? 0 : static_cast<size_t>(shape.back());
+                const int hidden = kHidden;  // 5376, the body's residual width
+                const int per_row = 6 * hidden;
+                if (shape.empty() || shape.back() % per_row != 0) {
+                    throw std::runtime_error(
+                        "adaln_table_" + std::to_string(b) + " has last dim " +
+                        std::to_string(shape.empty() ? 0 : shape.back()) +
+                        ", not a multiple of 6 * hidden = " +
+                        std::to_string(per_row));
+                }
+                adaln_modalities =
+                    static_cast<int>(shape.back() / per_row);
+                const size_t row = static_cast<size_t>(per_row);
                 if (row == 0 || host.size() % row != 0) {
                     throw std::runtime_error(
                         "adaln_table_" + std::to_string(b) + " has " +
                         std::to_string(host.size()) +
-                        " elements, not a multiple of its last dim");
+                        " elements, not a multiple of its row width " +
+                        std::to_string(per_row));
                 }
+                const int rows_here = static_cast<int>(host.size() / row);
                 if (adaln_rows == 0) {
-                    adaln_rows = static_cast<int>(host.size() / row);
-                } else if (static_cast<int>(host.size() / row) != adaln_rows) {
+                    adaln_rows = rows_here;
+                } else if (rows_here != adaln_rows) {
                     throw std::runtime_error(
                         "adaln_table_" + std::to_string(b) +
                         " has a different row count than adaln_table_0");
@@ -947,9 +975,11 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("prelude produced no adaln_table_*");
             }
             std::printf(
-                "[prelude] %s\n  %zu block table(s) x [%d, %d] in %.0f ms\n",
+                "[prelude] %s\n  %zu block table(s) x [%d, %d] (%d timestep(s) "
+                "x %d modalities x %d) in %.0f ms\n",
                 opt.prelude_path.c_str(), adaln_tables.size(), adaln_rows,
-                6 * 5376, ms);
+                6 * kHidden, adaln_rows / adaln_modalities, adaln_modalities,
+                6 * kHidden, ms);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "prelude: %s\n", e.what());
             return 1;
@@ -1062,10 +1092,18 @@ int main(int argc, char **argv) {
             // the timestep and the conditioning from every block. That is not
             // a crash, so it has to be checked here.
             if (!adaln_tables.empty()) {
-                if (adaln_rows != step_row_offset[static_cast<size_t>(steps)]) {
+                // The sampler's row count is the number of DISTINCT timesteps it
+                // visits. The tables hold one timestep per modality block, so
+                // the two counts differ by `adaln_modalities` -- compare the
+                // timestep counts, not the row counts.
+                const int table_timesteps = adaln_rows / adaln_modalities;
+                if (table_timesteps !=
+                    step_row_offset[static_cast<size_t>(steps)]) {
                     throw std::runtime_error(
-                        "prelude built " + std::to_string(adaln_rows) +
-                        " adaln row(s) but the sampler visits " +
+                        "prelude built " + std::to_string(table_timesteps) +
+                        " distinct timestep(s) (" + std::to_string(adaln_rows) +
+                        " row(s) / " + std::to_string(adaln_modalities) +
+                        " modalities) but the sampler visits " +
                         std::to_string(
                             step_row_offset[static_cast<size_t>(steps)]) +
                         "; the two disagree on the timestep grid");
