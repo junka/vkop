@@ -187,7 +187,17 @@ void main() {
         pack_pass();
         return;
     }
-    if (uSoft.inner_size == 1 && (uSoft.axis_size & 1) == 0) {
+    // Both tests are folded into integers on purpose. Written as
+    // `inner_size == 1 && (axis_size & 1) == 0` glslc emits an OpPhi
+    // short-circuit block, and MoltenVK's Metal translation of that block took
+    // the FALSE edge on this device even when both operands were true (measured
+    // on the 560X: PC {axis 3, axis_size 8, outer_size 48, inner_size 1} --
+    // dumped from the shader itself -- ran the general path, so the row pass
+    // never wrote and the output stayed uninitialised). Integer adds and one
+    // comparison leave no phi for the translator to get wrong.
+    int inner_is_one = (uSoft.inner_size == 1) ? 1 : 0;
+    int axis_is_even = ((uSoft.axis_size & 1) == 0) ? 1 : 0;
+    if (inner_is_one + axis_is_even == 2) {
         if (gl_WorkGroupID.x < uint(uSoft.outer_size))
             row_pass(gl_WorkGroupID.x, gl_LocalInvocationID.x);
         return;
