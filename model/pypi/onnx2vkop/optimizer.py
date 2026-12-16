@@ -1810,11 +1810,37 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # Transpose-into-MatMul (transB): fold Transpose(last-2-swap) -> MatMul(B)
+        # into a MatMul with transB=1 (28 instances in Qwen3-VL attention).
+        # Saves a Transpose dispatch per instance; the matmul shader reads B
+        # transposed inline.
+        #
+        # LAYOUT, not ATTENTION. This is a pure "what layout is this tensor"
+        # fold -- exactly what this tier is for -- and eliminate_repeat_kv_expand
+        # below DEPENDS on it having run: on the K side the repeat chain sits
+        # under a Transpose([0,1,3,2]), so B is only a Reshape once the
+        # Transpose has become transB=1. It was registered under ATTENTION
+        # while repeat_kv sat in LAYOUT, i.e. *after* its own dependency, and
+        # the tier order silently overrode the prose. The cost was 28 of 28
+        # attention blocks on Qwen3-VL: repeat_kv rewired V in round 0, K only
+        # in round 1 (after transB folded), and fuse_into_attention --
+        # which runs once per round -- never saw both sides in KV-head form.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_transpose_into_matmul",
+                FusionOptimizer.match_transpose_into_matmul,
+                FusionOptimizer.fold_transpose_into_matmul,
+                priority=85,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
         # repeat_kv Expand 消除：MatMul B 侧改接 KV cache 本体，GQA head 复制
         # 下沉到 MatMul（host grouped-batch 检测 + shader bmap）。必须在
         # fuse_transpose_into_matmul (85) 之后——k 链的 Transpose 折成
         # transB=1 后 B 侧才是 Reshape 输出；在 fuse_unsqueeze_eliminate (76)
-        # 之前——整链结构完整时才能匹配消除。
+        # 之前——整链结构完整时才能匹配消除。（两者现在同在 LAYOUT 层，靠
+        # priority 85 > 84 表达这个先后；tier 顺序不会再把它反过来。）
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "eliminate_repeat_kv_expand",
@@ -2117,20 +2143,6 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.fold_residual_rmsnorm,
                 priority=81,
                 tier=PassTier.NORM_ROPE,
-            )
-        )
-
-        # Transpose-into-MatMul (transB): fold Transpose(last-2-swap) -> MatMul(B)
-        # into a MatMul with transB=1 (28 instances in Qwen3-VL attention).
-        # Saves a Transpose dispatch per instance; the matmul shader reads B
-        # transposed inline.
-        optimizer.register_pass(
-            PatternBasedFusionPass(
-                "fuse_transpose_into_matmul",
-                FusionOptimizer.match_transpose_into_matmul,
-                FusionOptimizer.fold_transpose_into_matmul,
-                priority=85,
-                tier=PassTier.ATTENTION,
             )
         )
 

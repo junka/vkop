@@ -41,11 +41,19 @@ def matches_of(dag):
 
 
 def build(scale=True, mask=True, folded=True, qh=4, kvh=4, seq=5, kv=5, hd=64,
-          q_dims=None, k_dims=None, v_dims=None, extra_softmax_consumer=False):
+          q_dims=None, k_dims=None, v_dims=None, extra_softmax_consumer=False,
+          epilogue=False):
     """Assemble the post-fold attention subgraph and return the DAG.
 
     folded=True uses ``transB=1`` (the fuse_transpose_into_matmul form);
     folded=False leaves an explicit 4-D last-two-dims Transpose on K.
+
+    epilogue=True builds the form fuse_scale_bias_into_matmul leaves behind
+    once it has folded ``((QK^T) * s) + mask`` into the MatMul: no Mul/Add
+    nodes, instead a three-input MatMul carrying epi_scale/epi_bias with the
+    mask as its third operand. Every attention block takes this shape from the
+    round that pass runs onward, so the matcher has to accept it or it stops
+    seeing attention altogether (which is exactly what happened).
     """
     m = DAGBasedModel()
     q_dims = q_dims or [1, qh, seq, hd]
@@ -64,6 +72,16 @@ def build(scale=True, mask=True, folded=True, qh=4, kvh=4, seq=5, kv=5, hd=64,
         tp = Node("Transpose", "TP_K", {"perm": [0, 1, 3, 2]},
                   [tdict("k", k_dims)], [tdict("kT", [1, kvh, hd, kv])])
         m.nodes["TP_K"] = tp
+
+    if epilogue:
+        # fuse_scale_bias_into_matmul's output: the scale and the mask live on
+        # the MatMul, the mask as its third input. Rewrite MM_QK in place so
+        # there is no separate Mul/Add for the walk to peel.
+        assert scale and mask, "epilogue form implies both a scale and a bias"
+        mm_qk.inputs = mm_qk.inputs + [tdict("att_mask", [1, 1, seq, kv])]
+        mm_qk.attributes = dict(mm_qk.attributes,
+                                epi_scale=float(np.float32(0.125)), epi_bias=1)
+        scale = mask = False   # handled; skip the node-building below
 
     if scale:
         # A TensorProto, not a bare numpy scalar: the loader folds Constants
@@ -129,6 +147,62 @@ def test_transb_scale_mask_folds():
     assert fused.attributes["causal"] == 0
     # output tensor is reused so downstream consumers still resolve
     assert fused.outputs[0]["name"] == "out"
+
+
+def test_epilogue_qk_folds():
+    """The 3-input form fuse_scale_bias_into_matmul leaves behind.
+
+    Once that pass folds `((QK^T) * s) + mask` into the MatMul, there is no Mul
+    or Add left to peel -- the MatMul itself is [Q, K, mask] with
+    epi_scale/epi_bias. That happens in POST_ELEMWISE, i.e. before the next
+    round's fuse_into_attention, so a matcher that only takes 2-input MatMuls
+    stops matching attention entirely from that round on. It cost 28 of 28
+    blocks on Qwen3-VL, and the failure is silent: the conversion just gets
+    bigger.
+    """
+    m = build(epilogue=True)
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert FusionOptimizer.fold_attention(m, ms[0])
+
+    fused = m.nodes["Attention_fused_MM_V"]
+    # The epilogue's scale and third operand become the op's own attributes and
+    # mask input -- neither may be dropped or double-counted.
+    assert fused.attributes["scale"] == float(np.float32(0.125))
+    assert [i["name"] for i in fused.inputs] == ["q", "k", "v", "att_mask"]
+    for gone in ("MM_QK", "SX", "MM_V"):
+        assert gone not in m.nodes, gone
+
+
+def test_epilogue_refused_without_epi_attributes():
+    """A plain 3-input MatMul is a quantized weight's [A, B, scale], not a QK.
+
+    Without this gate the matcher would accept any third operand as a mask and
+    turn a weight-only MatMul into an Attention op.
+    """
+    m = build(scale=False, mask=False)
+    mm = m.nodes["MM_QK"]
+    mm.inputs = mm.inputs + [tdict("some_scale", [1])]
+    assert matches_of(m) == []
+
+
+def test_epilogue_refused_when_scale_still_outside():
+    """A scale peeled OUTSIDE an already-epilogued MatMul would be applied twice.
+
+    Attention reproduces exactly one scale and one mask; layering the epi on
+    top of a peeled Mul would silently drop one of them.
+    """
+    m = build(epilogue=True)
+    # Put a second scale Mul on top of the epilogued MatMul.
+    from onnx import numpy_helper
+    m.initializers["scale2"] = numpy_helper.from_array(
+        np.float32(2.0), "scale2")
+    m.nodes["MUL2"] = Node("Mul", "MUL2", {},
+                           [tdict("mm_out", [1, 4, 5, 5]),
+                            tdict("scale2", [])],
+                           [tdict("scaled2", [1, 4, 5, 5])])
+    m.nodes["SX"].inputs = [tdict("scaled2", [1, 4, 5, 5])]
+    assert matches_of(m) == []
 
 
 # ------------------------------------------------- mask_causal declaration

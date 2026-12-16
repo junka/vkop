@@ -320,8 +320,42 @@ class AttentionFusionPasses:
                 else:
                     break
 
-            if matmul_qk is None or len(matmul_qk.inputs) != 2:
+            # Two accepted QK forms:
+            #
+            #   [A, B]           plain MatMul, with the scale/mask as separate
+            #                    Mul/Add nodes that the walk above peeled.
+            #   [A, B, bias]     the same thing after
+            #                    fuse_scale_bias_into_matmul folded
+            #                    `((A@B) * s) + bias` into the MatMul as
+            #                    epi_scale/epi_bias (ops/Matmul.hpp binding 6).
+            #                    That pass runs in POST_ELEMWISE, so from its
+            #                    round onward EVERY attention QK is this form.
+            #                    Requiring 2 inputs here is what silently cost
+            #                    28 of 28 blocks on Qwen3-VL once the epilogue
+            #                    had fired.
+            if matmul_qk is None or len(matmul_qk.inputs) not in (2, 3):
                 continue
+            if len(matmul_qk.inputs) == 3:
+                # The fold is only this pattern when the third operand is the
+                # attention bias and the scale is the folded scalar. Any other
+                # 3-input MatMul (a quantized weight's [A, B, scale]) is not a
+                # QK and must not be turned into Attention.
+                if not (matmul_qk.attributes.get("epi_scale") is not None
+                        and matmul_qk.attributes.get("epi_bias")):
+                    continue
+                # `epi_scale` is known here (the walk saw no Mul/Div); the
+                # `epi_bias` operand IS this block's mask. Both are exactly
+                # what fold_attention emits as attributes/inputs, so nothing
+                # is lost by not having peeled them.
+                epi_scale = float(matmul_qk.attributes.get("epi_scale") or 1.0)
+                if scale_node is not None or add_node is not None:
+                    # A scale/mask was peeled *outside* an already-epilogued
+                    # MatMul: `(((A@B)*s1)+b1)*s2 ...`. Attention reproduces
+                    # exactly one scale and one mask, so layering the epi on
+                    # top of a peel would silently drop one of them.
+                    continue
+                scale_val = epi_scale
+                mask_input = matmul_qk.inputs[2]
             if _single_consumer(matmul_qk.outputs[0]["name"]) is None:
                 continue
             # The kernel reads A in [.., rows, dim] and B in [.., dim, rows];

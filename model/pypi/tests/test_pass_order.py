@@ -62,6 +62,14 @@ DEPENDENCIES = [
     # Attention reads what the norm/rope tier produced.
     ("fuse_transpose_into_matmul", "fuse_into_attention",
      "K's transpose is folded to transB first"),
+    # repeat_kv must read a K whose B is already the bare Reshape. On the K side
+    # the repeat chain sits UNDER a Transpose([0,1,3,2]), so until that becomes
+    # transB=1 the matcher sees a Transpose and declines. This pair is the one
+    # that regressed silently: they were in different tiers with transB in
+    # ATTENTION and repeat_kv in LAYOUT, so the tier order ran repeat_kv FIRST
+    # and contradicted the comment above its own registration.
+    ("fuse_transpose_into_matmul", "eliminate_repeat_kv_expand",
+     "K's repeat chain is hidden under a Transpose until transB folds it"),
     ("fuse_rms_norm", "fuse_into_attention", "q/k norms are RMSNorm by then"),
     ("fuse_into_attention", "fuse_kv_cache_append",
      "the cache rewire rewrites the Attention node the fold just made"),
