@@ -203,10 +203,36 @@ class SoftmaxBuffer : public BufferFactory {
             if (scratch_bytes == 0) {
                 scratch_bytes = 16;
             }
-            scratch_ = std::make_shared<VulkanBuffer>(
-                m_dev_, scratch_bytes,
-                STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            // Through the activation pool when one is active, exactly as
+            // Matmul's scratch does. This buffer is as large as the whole
+            // tensor in fp32, and a graph can hold many softmaxes whose
+            // scratch never coexists: a 1x32x4037x4037 attention scores
+            // tensor is 1.94 GiB, and the MiniMax-H3 VAE runs 31 of them.
+            // Allocating one per execute put 31 x 1.94 GiB through the
+            // driver, which sits at the 20 GiB ceiling until
+            // vkAllocateMemory fails -- and NVIDIA's EGL layer SEGVECTS on
+            // that failure rather than returning VK_ERROR_OUT_OF_DEVICE_MEMORY,
+            // so it presented as a crash inside libnvidia-eglcore.
+            // acquire_scratch hands back a free buffer of at least this size
+            // and finish_level() clears the busy flag between levels, so the
+            // 31 sites share one allocation.
+            //
+            // The fallback below stays for a graph without a pool (the
+            // image backend, or a unit test driving the op directly).
+            if (auto *pool = core::ActivationBufferPool::active()) {
+                scratch_ = pool->acquire_scratch(m_dev_, scratch_bytes,
+                                                 /*host_visible=*/false);
+                scratch_is_level_lease_ = true;
+            } else if (!scratch_ || scratch_->getSize() < scratch_bytes) {
+                // Reuse our own previous buffer when it is still big enough:
+                // a shape that recurs every round (a VAE decode) then pays
+                // one allocation for the life of the op, not one per execute.
+                scratch_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, scratch_bytes,
+                    STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                scratch_is_level_lease_ = false;
+            }
             objs_.emplace_back(scratch_);
             objs_.emplace_back(dummy_buffer_);
         } else {
@@ -292,8 +318,25 @@ class SoftmaxBuffer : public BufferFactory {
         }
     }
 
+    void release_recorded_bindings(
+        std::vector<std::shared_ptr<VulkanResource>> &keep_alive) override {
+        BufferFactory::release_recorded_bindings(keep_alive);
+        // The pool owns the lease, so dropping it here frees nothing; it only
+        // stops this op pinning the buffer, which is what lets the next level
+        // lease it again instead of growing the pool.
+        if (scratch_is_level_lease_) {
+            scratch_.reset();
+            scratch_is_level_lease_ = false;
+        }
+    }
+
     int axis_ = 1;
     std::shared_ptr<VulkanBuffer> scratch_;
+    // True when `scratch_` is a lease from ActivationBufferPool rather than a
+    // buffer this op owns. The pool decides when it is free again
+    // (finish_level), so this op must drop its reference at the end of a round
+    // so the next round's level can lease it; see Matmul's twin.
+    bool scratch_is_level_lease_ = false;
 };
 
 // PIMPL façade: buffer SSBO impl (SoftmaxBuffer) when backend_buffer is set,
