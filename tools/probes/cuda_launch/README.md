@@ -104,13 +104,14 @@ Measured what the remaining ~35 TF/s is, and what it is not:
 - **Vulkan has no equivalent, twice over (`split_barrier_probe.cpp`).** The
   obvious shader-side hope is `VK_EXT_shader_split_barrier`: the extension and
   its feature bit are both present on b3 (`splitBarrierReservedSharedMemory=0`),
-  and a hand-built module using `OpControlBarrierArriveEXT`(6142) /
+  and a module using `OpControlBarrierArriveEXT`(6142) /
   `OpControlBarrierWaitEXT`(6143) runs. But it fails on both counts:
-  1. *It cannot partition.* Both ops take a **scope**, never a thread count, so
-     every invocation in scope must execute them; a shader cannot put the arrive
-     in a branch only producer warps take. CUDA's `bar.arrive id, count` takes a
-     count, and that explicit count is exactly what lets its producer and
-     consumer be different instruction streams. The asymmetry does not exist here.
+  1. *It cannot partition.* Neither op takes a thread count. The spec says
+     behavior is undefined unless all invocations in `Execution` scope execute
+     the same dynamic instance of it, and the escape hatches (`Subgroup` scope,
+     or client-defined `Invocation` scope) do not cover a producer-warp ->
+     consumer-warp handoff across subgroups. CUDA's `bar.arrive id, count`
+     *declares how many participants there are*; nothing in Vulkan does.
   2. *It is slower than `barrier()`* — 10.6x at 64 sync points, 14.4x at 256
      (~1.8 us per arrive+wait pair vs ~0.11 us per `OpControlBarrier`; 256x512
      invocations, two runs each, stable to 1%). So even if a partition were
@@ -119,6 +120,13 @@ Measured what the remaining ~35 TF/s is, and what it is not:
   `OpNamedBarrierInitialize`/`OpMemoryNamedBarrier` (the OpenCL-shaped answer)
   need capability `NamedBarrier`, which requires `Kernel` → unavailable in
   Vulkan. What shaders/ actually uses, `barrier()`, is the whole menu.
+
+  Toolchain, since "does a newer glslc help" comes up: **no** (glslang only
+  implemented `GL_EXT_split_barrier` in 16.5.0, 2026-07; this box has shaderc
+  2023.8), but **`spirv-as` can emit these opcodes today under the INTEL
+  spelling** — `SPV_EXT_split_barrier` is a promotion of
+  `SPV_INTEL_split_barrier`, same 6142/6143, same operands — and the b3 driver
+  runs what it produces. `SPLIT_MODULE=<path.spv>` loads such a module.
 - **It is copy/mma latency hiding.** Compute-only (loads elided) = 79.5 TF/s vs
   full = 61.0 for the same tile: the global->smem pipeline costs 23% even with
   the best tile. Deeper stages do not recover it — not because they do not fit

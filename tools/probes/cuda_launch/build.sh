@@ -165,14 +165,47 @@ if [ "$MODE" = native ] || [ "$MODE" = b3 ]; then
     run "mbar_sem" nvcc -O2 -std=c++17 -arch=sm_89 "$HERE/mbar_sem.cu" \
         -lcuda -o "$OUT/mbar_sem"
     # split_barrier_probe: does Vulkan have anything to say about the CUDA
-    # hybrid? Hand-assembled SPIR-V (no glslc/spirv-as here emits opcodes
-    # 6142/6143), three timed arms. Result: VK_EXT_shader_split_barrier exists
-    # and runs, but arrive takes a SCOPE not a thread count, and it is 10-14x
-    # slower than barrier(). Both halves of the answer, no bridge to build.
+    # hybrid? Three timed arms built from one source. Result:
+    # VK_EXT_shader_split_barrier exists and runs, but it has no thread-count
+    # operand (the spec requires all invocations in scope to execute it), and it
+    # is 10-14x slower than barrier(). Both halves of the answer, no bridge.
+    # glslc cannot help at any version here: GL_EXT_split_barrier only landed in
+    # glslang 16.5.0 (2026-07), and this box ships shaderc 2023.8. spirv-as can,
+    # under the INTEL naming -- see split_as.spv below.
     [ -f "$HERE/split_barrier_probe.cpp" ] && \
         run "split_barrier_probe" g++ -O2 -std=c++17 \
             -I"$HERE/../../../include" "$HERE/split_barrier_probe.cpp" \
             -lvulkan -o "$OUT/split_barrier_probe"
+    # A split-barrier module from a real ASSEMBLER, not the probe's hand-emitted
+    # words: proves the driver accepts tool output (the tabulated grammar predates
+    # the EXT spelling, so this uses the INTEL names -- same 6142/6143, same
+    # operands, and SPV_EXT_split_barrier is an explicit promotion of
+    # SPV_INTEL_split_barrier). Run it with SPLIT_MODULE=$OUT/split_as.spv.
+    if command -v spirv-as >/dev/null 2>&1; then
+        cat > "$OUT/split_as.spvasm" <<'SPVASM'
+               OpCapability Shader
+               OpCapability SplitBarrierINTEL
+               OpExtension "SPV_INTEL_split_barrier"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 256 1 1
+       %uint = OpTypeInt 32 0
+     %uint_2 = OpConstant %uint 2
+   %uint_264 = OpConstant %uint 264
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpControlBarrierArriveINTEL %uint_2 %uint_2 %uint_264
+               OpControlBarrierWaitINTEL %uint_2 %uint_2 %uint_264
+               OpReturn
+               OpFunctionEnd
+SPVASM
+        run "split_as.spv" spirv-as --target-env spv1.0 \
+            "$OUT/split_as.spvasm" -o "$OUT/split_as.spv"
+    else
+        skip "split_as.spv" "needs spirv-as (SPIRV-Tools)"
+    fi
     # cublas_baseline is cuBLAS's own ceiling on the same shape.
     run "cublas_baseline" nvcc -O2 -std=c++17 -arch=sm_89 \
         "$HERE/cublas_baseline.cu" -lcublas -lcudart -o "$OUT/cublas_baseline"

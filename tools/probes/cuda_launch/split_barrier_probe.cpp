@@ -24,18 +24,33 @@
 //     OpNamedBarrierInitialize/OpMemoryNamedBarrier. The latter needs the
 //     NamedBarrier capability, which requires Kernel -- NOT available in Vulkan.
 //
-// THE DECIDING PROPERTY IS PARTITIONING, and it is a language constraint, not a
-// driver one: OpControlBarrierArriveEXT takes a SCOPE, never a thread count. Both
-// the arrive and the wait are scoped execution barriers, so every invocation in
-// the scope must execute them; a shader cannot put the arrive in a branch only
-// producer warps take. CUDA's bar.arrive/bar.sync take an explicit count, which
-// is exactly what lets its producer and consumer be different instructions. That
-// asymmetry does not exist here.
+// THE DECIDING PROPERTY IS PARTITIONING. OpControlBarrierArriveEXT takes a
+// SCOPE, never a thread count -- that much is certain. What the spec says about
+// who must execute it is narrower than "everybody, always", and worth quoting
+// because it is the whole question:
+//
+//   "When _Execution_ is Workgroup or larger, behavior is undefined unless all
+//    invocations within _Execution_ execute the same dynamic instance of this
+//    instruction. When _Execution_ is Subgroup or Invocation, the behavior of
+//    this instruction in non-uniform control flow is defined by the client API."
+//
+// So a PARTITIONED split barrier is not forbidden in principle: it needs the
+// scope narrowed to Subgroup, or Vulkan to say what Invocation-scope split
+// barriers do under non-uniform control flow. Neither is usable for the CUDA
+// hybrid:
+//   - Subgroup scope is a barrier WITHIN a subgroup. The CUDA handoff is
+//     producer warps -> consumer warps, i.e. across subgroups, which needs
+//     Workgroup scope and therefore the all-invocations rule.
+//   - Vulkan defines no Invocation-scope split-barrier behaviour for compute
+//     (VUID silence, and the driver is free to do what it does).
+// CUDA's bar.arrive id, count sidesteps this entirely by declaring how many
+// participants there are, so producer and consumer can be different instruction
+// streams. Nothing in Vulkan declares a participant count.
 //
 // So the honest, measurable question is: is a split barrier cheaper than
 // barrier() when BOTH sides run it? If not, no partitioning scheme on top of it
 // can pay either. ANSWER: no, it is 10-14x more expensive, so the question is
-// closed twice over -- the language does not offer the asymmetry, and the
+// closed twice over -- the language cannot express the partition, and the
 // instruction that would carry it is the slow one. The two timed arms below
 // answer it against a no-barrier control that prices the loop body alone.
 //
@@ -43,13 +58,42 @@
 //            -o split_barrier_probe      (needs VK_EXT_shader_split_barrier in
 //            the headers, i.e. a recent Vulkan-Headers)
 // Run:   ./split_barrier_probe [local_size] [blocks] [iters] [reps]
+//   SPLIT_DUMP=1            write module_<kind>.spv for spirv-val
+//   SPLIT_MODULE=<x.spv>    load that module instead of generating one (this is
+//                           how the spirv-as / INTEL-spelling route gets checked;
+//                           it overrides all three arms with the same module)
 //
-// The SPIR-V is emitted word by word: neither glslc (shaderc 2023.8) nor
-// spirv-as on this box emits 6142/6143. CHECK IT WITH THE VALIDATION LAYER, not
-// by trial: the NVIDIA driver segfaults on a malformed module instead of
-// returning an error, and a module missing `Block` or with OpDecorate after a
-// type declaration is exactly that. `SPLIT_DUMP=1` writes module_<kind>.spv so
-// spirv-val can judge it. Two traps this probe actually hit:
+// WHY THE MODULE IS HAND-EMITTED, and what the toolchain can actually do -- this
+// was wrong in an earlier revision of this comment, so it is worth stating
+// precisely:
+//
+//   - glslc/glslang CANNOT, at any version available here. GLSL_EXT_split_barrier
+//     landed in glslang 16.5.0 (2026-07-31); this box's glslc is shaderc 2023.8,
+//     which predates it by three years and has no such builtin in the binary
+//     (`strings glslc | grep -i split_barrier` finds nothing). The upstream
+//     builtins are controlBarrierArrive(exec, mem, storage, semantics) and
+//     controlBarrierWait(...) under `#extension GL_EXT_split_barrier : require`.
+//   - spirv-as CAN, right now, under the INTEL spelling -- 6142/6143 are the
+//     same opcodes with the same operands; SPV_EXT_split_barrier is a promotion
+//     of SPV_INTEL_split_barrier, and the tabulated grammar here (SPIRV-Tools
+//     v2025.1 / SPIRV-Headers Feb 2025) still only has the INTEL names:
+//         OpCapability SplitBarrierINTEL
+//         OpExtension "SPV_INTEL_split_barrier"
+//         OpControlBarrierArriveINTEL <exec> <mem> <semantics>
+//         OpControlBarrierWaitINTEL   <exec> <mem> <semantics>
+//     `spirv-val --target-env vulkan1.2` accepts that, and the NVIDIA driver
+//     runs the bytes. So `SPLIT_MODULE=<path.spv>` exists to load a
+//     spirv-as-built module instead of the generated one: the tool route and
+//     the hand-built route are the same question only if you check.
+//
+// The generator below therefore exists for the TIMING fixture (unrolled bodies,
+// three arms from one source), not because the opcodes are unreachable.
+//
+// CHECK IT WITH THE VALIDATION LAYER, not by trial: the NVIDIA driver segfaults
+// on a malformed module instead of returning an error, and a module missing
+// `Block` or with OpDecorate after a type declaration is exactly that.
+// `SPLIT_DUMP=1` writes module_<kind>.spv so spirv-val can judge it. Two traps
+// this probe actually hit:
 //   - the header's ID BOUND must exceed every id used, including the ones the
 //     unrolled body allocates (it said 100 while the body used 200+);
 //   - SSA: each OpAccessChain/OpLoad needs its OWN id, including for the same
@@ -402,6 +446,30 @@ int main(int argc, char **argv) {
     double ms[3] = {0, 0, 0};
     auto bench = [&](int kind, const char *label) {
         std::vector<uint32_t> code = build_module(kind, ITERS, LOCAL);
+        // SPLIT_MODULE=<path.spv> swaps in a module built by a real tool. This
+        // answers "does the driver accept TOOL output, or only my hand-built
+        // bytes?" -- the two are not the same question. See the header note on
+        // spirv-as and the INTEL spelling.
+        const char *modpath = getenv("SPLIT_MODULE");
+        if (modpath && *modpath) {
+            FILE *f = fopen(modpath, "rb");
+            if (!f) {
+                printf("cannot open %s\n", modpath);
+                return;
+            }
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            code.resize((size_t)sz / 4);
+            if (fread(code.data(), 4, code.size(), f) != code.size()) {
+                printf("short read on %s\n", modpath);
+                fclose(f);
+                return;
+            }
+            fclose(f);
+            printf("%-22s (external module %s, %zu words)\n", label, modpath,
+                   code.size());
+        }
         // The driver segfaults on a malformed module instead of returning an
         // error, so dump each one and run spirv-val on it: that is the only
         // feedback loop this probe has.

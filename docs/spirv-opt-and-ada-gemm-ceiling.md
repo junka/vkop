@@ -394,13 +394,28 @@ It cannot, and the answer is measured rather than argued
 
 **1. The only split-barrier instruction takes a scope, not a count.**
 `VK_EXT_shader_split_barrier` is present on b3 (extension yes, feature bit TRUE,
-`splitBarrierReservedSharedMemory=0`), and a hand-built module using
+`splitBarrierReservedSharedMemory=0`), and a module using
 `OpControlBarrierArriveEXT`(6142) + `OpControlBarrierWaitEXT`(6143) runs. But
-both ops take a **scope** (`Workgroup` etc.), never a thread count, and they are
-scoped *execution* barriers: every invocation in scope must execute them. A
-shader cannot put the arrive in a branch that only producer warps take, so there
-is no way to give the producer its own instruction stream. The asymmetry that
-makes the CUDA hybrid work has no Vulkan spelling.
+neither op has a thread-count operand, and the spec is explicit about who must
+execute them (SPV_EXT_split_barrier rev 1):
+
+> When *Execution* is Workgroup or larger, behavior is undefined unless **all
+> invocations within Execution execute the same dynamic instance** of this
+> instruction. When *Execution* is Subgroup or Invocation, the behavior of this
+> instruction in non-uniform control flow is defined by the client API.
+
+A partitioned barrier is therefore not forbidden outright -- it needs either the
+scope narrowed to `Subgroup`, or Vulkan to define `Invocation`-scope split
+barriers under non-uniform control flow. Neither serves the CUDA hybrid:
+
+* `Subgroup` scope syncs *within* a subgroup; the handoff is producer warps ->
+  consumer warps, i.e. across subgroups, which requires `Workgroup` scope and so
+  the all-invocations rule.
+* Vulkan defines no `Invocation`-scope split-barrier behaviour for compute.
+
+CUDA's `bar.arrive id, count` sidesteps all of it by *declaring a participant
+count*, which is exactly what lets producer and consumer be different instruction
+streams. Nothing in Vulkan declares one.
 
 The alternatives are also closed: `OpNamedBarrierInitialize` /
 `OpMemoryNamedBarrier` need capability `NamedBarrier`, which requires `Kernel`,
@@ -424,12 +439,42 @@ So the Vulkan path has nothing to gain here on either axis. Whatever closes the
 Ada GEMM gap has to do it inside the uniform kernel (fewer live operands, a
 register-budgeted epilogue), not by handing the staging to other warps.
 
+#### The toolchain: what can actually emit these opcodes
+
+Worth recording because the first pass at this got it wrong. Asking "does a newer
+glslc help" splits into two answers:
+
+* **glslc/glslang: no, not at any version available here.** `GL_EXT_split_barrier`
+  landed in glslang **16.5.0 (2026-07-31)**; this box's glslc is shaderc 2023.8,
+  which has no such builtin in the binary (`strings glslc | grep -i
+  split_barrier` finds nothing, and the GLSL front-end rejects the extension).
+  Upstream's spelling is `controlBarrierArrive(exec, mem, storage, semantics)` /
+  `controlBarrierWait(...)` under `#extension GL_EXT_split_barrier : require`.
+  b3 has no glslc, glslangValidator, spirv-as or slangc installed at all.
+* **spirv-as: yes, today, under the INTEL spelling.** 6142/6143 are the same
+  opcodes with the same operands -- `SPV_EXT_split_barrier` is an explicit
+  *promotion of* `SPV_INTEL_split_barrier` -- but the tabulated grammar on this
+  box (SPIRV-Tools v2025.1, headers dated Feb 2025) predates the EXT name and
+  only knows `OpControlBarrierArriveINTEL` / `OpControlBarrierWaitINTEL`:
+
+  ```
+  OpCapability SplitBarrierINTEL
+  OpExtension "SPV_INTEL_split_barrier"
+  OpControlBarrierArriveINTEL <exec> <mem> <semantics>
+  OpControlBarrierWaitINTEL   <exec> <mem> <semantics>
+  ```
+
+  `spirv-val --target-env vulkan1.2` accepts that module, and the b3 driver runs
+  it. So `SPLIT_MODULE=<path.spv>` loads a spirv-as-built module in place of the
+  generated one. The hand-emitted generator in the probe exists for the *timing*
+  fixture (three arms, unrolled bodies, one source), not because the bytes are
+  unreachable.
+
 #### Two traps in hand-assembling that probe
 
 Both produce a **segfault in the driver**, never an error message, so `spirv-val`
-is the only usable feedback loop -- and since neither glslc (shaderc 2023.8) nor
-`spirv-as` on this box emits opcodes 6142/6143, the module has to be emitted
-word by word. Set `SPLIT_DUMP=1` to write `module_<kind>.spv` and validate it.
+is the only usable feedback loop. Set `SPLIT_DUMP=1` to write `module_<kind>.spv`
+and validate it.
 
 * **The header's ID bound must exceed every id used.** It said 100 while the
   unrolled body allocated ids from 200 up -- so every module with more than zero
