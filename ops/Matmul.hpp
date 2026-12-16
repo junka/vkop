@@ -522,6 +522,7 @@ class MatMulBuffer : public BufferFactory {
         if (scratch_is_level_lease_) {
             scratch_.reset();
             scratch_bytes_ = 0;
+            scratch_host_visible_ = false;
             scratch_is_level_lease_ = false;
         }
     }
@@ -2278,17 +2279,29 @@ class MatMulBuffer : public BufferFactory {
             }
             // Grow-only pool: recreating a GPU buffer on every execute churns
             // allocations when shapes are stable across rounds.
+            //
+            // Device-local, and host_visible=false: nothing on the host maps
+            // this buffer. A GEMM route writes the fp32 product here and the
+            // pack pass reads it back on the GPU, so a HOST_VISIBLE request
+            // would only move the product to system memory and make every
+            // dispatch pay for it over PCIe. On b3 at 2048^3 the cooperative
+            // fp8 route measured 16.23 TF/s with the scratch in VRAM against
+            // 1.02 TF/s with it in the host heap -- the same SPIR-V both times.
+            // See acquire_scratch.
             if (auto *pool = core::ActivationBufferPool::active()) {
-                scratch_ = pool->acquire_scratch(m_dev_, scratch_bytes);
+                scratch_ = pool->acquire_scratch(m_dev_, scratch_bytes,
+                                                 /*host_visible=*/false);
                 scratch_bytes_ = scratch_bytes;
+                scratch_host_visible_ = false;
                 scratch_is_level_lease_ = true;
-            } else if (!scratch_ || scratch_bytes_ < scratch_bytes) {
+            } else if (!scratch_ || scratch_bytes_ < scratch_bytes ||
+                       scratch_host_visible_) {
                 scratch_ = std::make_shared<VulkanBuffer>(
                     m_dev_, scratch_bytes,
                     STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 scratch_bytes_ = scratch_bytes;
+                scratch_host_visible_ = false;
             }
             objs_.emplace_back(scratch_);
         } else if (ks_n > 1) {
@@ -2309,13 +2322,21 @@ class MatMulBuffer : public BufferFactory {
                  static_cast<size_t>(batch) * static_cast<size_t>(ks_n) *
                      static_cast<size_t>(m) * static_cast<size_t>(n)) *
                 sizeof(float);
-            if (!scratch_ || scratch_bytes_ < ks_bytes) {
+            if (!scratch_ || scratch_bytes_ < ks_bytes ||
+                !scratch_host_visible_) {
+                // Host-visible on purpose: words 0..KS_PART_OFF are a control
+                // header and slice table written from the CPU through
+                // getMappedMemory() below. On a discrete GPU that means system
+                // memory, which is fine for a few kilobytes of header -- the
+                // partials that follow are large, but this path is the
+                // tile-split-K fallback, not the cooperative-matrix product.
                 scratch_ = std::make_shared<VulkanBuffer>(
                     m_dev_, ks_bytes,
                     STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
                 scratch_bytes_ = ks_bytes;
+                scratch_host_visible_ = true;
                 ks_words_.clear();
             }
             // Stage the control header. HOST_COHERENT host writes are visible
@@ -7154,6 +7175,14 @@ class MatMulBuffer : public BufferFactory {
     matmul::GpuMatMulParam para_;
     std::shared_ptr<VulkanBuffer> scratch_;
     bool scratch_is_level_lease_ = false;
+    // Which placement class the CURRENT scratch_ belongs to. scratch_ is shared
+    // between the GEMM-product branch (device-local) and the tile-split-K
+    // branch (host-visible, because the CPU writes its control header), and
+    // both reuse it by "large enough". Without this flag a model that ran both
+    // would reuse the previous branch's buffer, and the K-split header write --
+    // vkMapMemory on a DEVICE_LOCAL allocation -- would return null and be
+    // skipped silently, leaving the fold pass a stale slice table.
+    bool scratch_host_visible_ = false;
     // SwiGLU-fold scratch: the split-K GEMV's fp32 partials. One 64x64-word
     // slot per (batch, output tile, K slice).
     std::shared_ptr<VulkanBuffer> scratch_da_;

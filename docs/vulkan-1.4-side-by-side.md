@@ -370,14 +370,53 @@ Every 16 K-tiles the MMA accumulator is flushed to shared, added into a plain
 fp32 register sum (ordinary ALU, no MMA in the path), and restarted from zero.
 That caps the MMA-held partial at 16×32 = 512 products, far under the 2^13 where
 the device starts shedding bits, while the outer sum stays IEEE fp32. Measured:
-worst relative error at K=4864 goes from **2.44% to 0.014%**, and the cost is
-**zero** — seg16 and seg0 time identically (512×2048×2048: 1.644 vs 1.644 ms),
-because the kernel is staging-bound and the flush hides under the next stage.
+worst relative error at K=4864 goes from **2.44% to 0.014%**.
 
-The rate measurement above (see "fp8 vs fp16 cooperative-matrix GEMM rate")
-still bounds the payoff: the MMA is 1.94x fp16 at 4096³ but a staging-bound GEMM
-only realizes ~1.2x, and this kernel's staging path is not yet tuned past that
-wall — the route measures 2.6-2.8 TF/s at 2048²×2048, in the same band as fp16.
+The cost is small but not zero once the kernel is measured at its real rate:
+
+| 2048×4864×2048, alternating A/B | rate |
+|---|---|
+| `ACC_SEG=16` (shipped) | 17.55 TF/s |
+| `ACC_SEG=0` | 19.34 TF/s |
+
+About **10%**, against a 170× accuracy improvement. An earlier note called it
+free because the measurement then ran through an engine path that was
+scratch-placement-bound (see below) at ~2.9 TF/s — so far from the kernel's own
+ceiling that removing work could not show. Re-measured with the staging in VRAM
+it costs a few percent, which is the right trade either way.
+
+**The 2.6-2.8 TF/s this route used to measure was NOT the kernel.** The same
+SPIR-V, dispatched with the same grid, runs 16.2 TF/s standalone. The engine
+was 5.4x slower because of where `MatMul` put its scratch buffer: the
+scratch+pack routes rented a `HOST_VISIBLE|HOST_COHERENT` allocation with no
+`DEVICE_LOCAL`, which on a discrete GPU resolves to system memory. A cooperative
+GEMM deposits the whole `M*N*4` fp32 product there, so every dispatch paid the
+product as a PCIe transfer.
+
+Measured on b3 at 2048³ with only the scratch's memory type changed:
+
+| scratch placement | rate |
+|---|---|
+| `DEVICE_LOCAL` (VRAM, type 1) | 16.23 TF/s |
+| `HOST_VISIBLE\|COHERENT` (system RAM, type 3) | 1.02 TF/s |
+
+The scratch is now device-local (`ActivationBufferPool::acquire_scratch`'s
+`host_visible=false`, and the non-pooled allocation beside it); only the
+tile-split-K control header, which the CPU maps, keeps a host-visible
+allocation. End-to-end through `bench_matmul_fp8a8`:
+
+| shape | before | after |
+|---|---|---|
+| 2048×2048×2048 | 2.77 TF/s | **14.90 TF/s** |
+| 1024×2048×2048 | — | 14.13 TF/s |
+| 256×2048×2048 | — | 10.97 TF/s |
+| E5M2 2048³ | — | 14.99 TF/s |
+
+The same allocation is used by every other scratch+pack route (fp16 coopmat,
+int8 coopmat, the odd-N reduce/pack fallback), so they all had the same
+placement; only the fp8 route has been measured end to end since the change.
+What remains above this is the staging wall the fp16 sibling also has: the fp8
+MMA is 1.94x fp16 at 4096³ but a staging-bound GEMM realizes ~1.2x of it.
 
 ### What a converter must emit
 

@@ -275,10 +275,20 @@ F8_BIGINT=1     bench_matmul_fp8a8 1 4864 512       # 整数操作数: 累加上
 累加器，但多次 MMA 之间的累加链是窄的——**累加和越大越丢精度**（和 >2^13 开始，
 交替符号让和恒为 0 时 K=65536 仍精确）。kernel 用 `ACC_SEG=16` 分段累加修掉：
 每 16 个 K-tile flush 到 shared、用普通 fp32 寄存器累加、清零重来。修前 K=4864
-相对误差 2.44%，修后 0.014%，且**性能零代价**（staging-bound，flush 被下一段掩盖）。
+相对误差 2.44%，修后 0.014%，代价约 **10%**（2048×4864×2048: 17.55 vs 19.34
+TF/s）——买 170× 的精度很划算，但**不是零**：早先测成零是因为当时整条引擎路径
+受 scratch 放置拖累只跑到 ~2.9 TF/s，离 kernel 自身上限太远，去掉工作也看不出来。
 
 bench 的容差据此分两档：默认 `1%`（真实量化量级的实测是 0–0.05%），
-`F8_BIGINT` 放宽到 `5%` 作为上限探针。→ `docs/vulkan-1.4-side-by-side.md`
+`F8_BIGINT` 放宽到 `5%` 作为上限探针。
+
+**速率口径**：这条路由以前测到 2.6–2.8 TF/s，那是 **scratch 放置的问题，不是
+kernel**——同一份 SPIR-V、同一套 grid，kernel 单独跑 16.2 TF/s。`MatMul` 的
+scratch+pack 路径租的是 `HOST_VISIBLE|HOST_COHERENT`（无 `DEVICE_LOCAL`）的
+buffer，在独显上落到系统内存，而 cooperative GEMM 每轮把整个 `M*N*4` 的 fp32
+乘积写进去，于是每次都按 PCIe 传输付账。改成 device-local 后 2048³ 从
+2.77 → 14.90 TF/s。**fp16/int8 coopmat 和 odd-N 的 reduce/pack 回退用的是同一块
+分配**，同样受影响；目前只有 fp8 这条做了端到端复测。→ `docs/vulkan-1.4-side-by-side.md`
 
 ### ksplit 512-lane 变体（已证伪，勿重试）
 

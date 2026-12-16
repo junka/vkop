@@ -463,11 +463,66 @@ int run_case(Device &d, const char *spv, int M, int K, int N, int transB,
     }
 
     // ---- device buffers --------------------------------------------------
+    //
+    // F8_SCRATCH picks where the fp32 product goes, because that is the one
+    // buffer whose memory type the ENGINE and this probe do not agree on, and
+    // on a discrete GPU the difference is VRAM vs system RAM behind PCIe.
+    //
+    //   local (default)  first DEVICE_LOCAL type -- what this probe has always
+    //                    used, and what the engine uses for A/B/scale.
+    //   engine           the type the engine's own allocator resolves
+    //                    HOST_VISIBLE|HOST_COHERENT (no DEVICE_LOCAL) to:
+    //                    prefer HOST_CACHED, avoid DEVICE_LOCAL, i.e. host
+    //                    memory. MatMul's scratch is allocated with exactly
+    //                    those flags, so this reproduces its placement.
+    //   <n>              memory type index n, verbatim.
+    //
+    // The product is M*N*4 bytes written by every workgroup; at 2048x2048 that
+    // is 16 MB per dispatch, so the placement is not a rounding detail.
+    uint32_t scratch_type = d.local_type;
+    if (const char *st = std::getenv("F8_SCRATCH")) {
+        if (std::strcmp(st, "local") == 0) {
+            // Leave scratch_type as the probe's own DEVICE_LOCAL choice. Named
+            // explicitly because atoi("local") == 0, which is a real and very
+            // different memory type on a discrete GPU -- silently taking it
+            // made an earlier A/B compare VRAM against host memory by mistake.
+            scratch_type = d.local_type;
+        } else if (std::strcmp(st, "engine") == 0) {
+            constexpr VkMemoryPropertyFlags want =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            int best = -1, best_score = 0;
+            for (uint32_t t = 0; t < d.mem_props.memoryTypeCount; t++) {
+                const auto f = d.mem_props.memoryTypes[t].propertyFlags;
+                if ((f & want) != want) continue;
+                int score = 100;
+                if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) score += 10;
+                if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) score -= 20;
+                if (score > best_score) {
+                    best_score = score;
+                    best = int(t);
+                }
+            }
+            if (best < 0) {
+                std::fprintf(stderr, "F8_SCRATCH=engine: no matching type\n");
+                std::exit(1);
+            }
+            scratch_type = uint32_t(best);
+        } else {
+            scratch_type = uint32_t(std::atoi(st));
+        }
+        const auto f = d.mem_props.memoryTypes[scratch_type].propertyFlags;
+        const char *where = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                                ? ", DEVICE_LOCAL"
+                                : ", HOST";
+        std::printf("  scratch: memory type %u (flags 0x%x%s)\n", scratch_type,
+                    f, where);
+    }
     Buffer da = alloc(d, ha.size(), d.local_type, false);
     Buffer db = alloc(d, hb.size(), d.local_type, false);
     Buffer ds = alloc(d, N * sizeof(float), d.local_type, false);
-    Buffer dscratch =
-        alloc(d, static_cast<size_t>(M) * N * sizeof(float), d.local_type, false);
+    Buffer dscratch = alloc(d, static_cast<size_t>(M) * N * sizeof(float),
+                            scratch_type, false);
     upload(d, da, ha.data(), ha.size());
     upload(d, db, hb.data(), hb.size());
     upload(d, ds, hs.data(), hs.size() * sizeof(float));
@@ -610,6 +665,7 @@ int run_case(Device &d, const char *spv, int M, int K, int N, int transB,
     vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     const uint32_t gx = static_cast<uint32_t>((N + 63) / 64);
     const uint32_t gy = static_cast<uint32_t>((M + 31) / 32);
+    const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < reps; i++) {
         vkCmdDispatch(cb, gx, gy, 1);
     }
@@ -620,6 +676,16 @@ int run_case(Device &d, const char *spv, int M, int K, int N, int transB,
     si.pCommandBuffers = &cb;
     VK_CHECK(vkQueueSubmit(d.queue, 1, &si, VK_NULL_HANDLE));
     VK_CHECK(vkQueueWaitIdle(d.queue));
+    const auto t1 = std::chrono::steady_clock::now();
+    const double gpu_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count() / reps;
+    // Same GFLOP accounting as the sibling probe (2*M*K*N), so the two can be
+    // read side by side. This number is the COUNTERPART of the engine bench's
+    // TF/s: the same module, driven with no route selection, no pack pass and
+    // no per-round host work, so a gap between them is the engine's, not the
+    // kernel's.
+    const double tflops = 2.0 * M * (double)K * N * 1e-9 / gpu_ms;
+    std::printf("  %.3f ms  %.2f TF/s\n", gpu_ms, tflops);
 
     // ---- read back + compare --------------------------------------------
     Buffer st = alloc(d, dscratch.size, d.host_type, true);

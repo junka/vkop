@@ -227,11 +227,27 @@ class ActivationBufferPool {
 
     // Scratch leases may be shared by operators of different levels, never
     // within one level; finish_level() ends this level's leases.
-    std::shared_ptr<VulkanBuffer> acquire_scratch(
-        std::shared_ptr<VulkanDevice> &dev, size_t bytes) {
+    //
+    // host_visible: true for a caller that MAPS the buffer on the host (the
+    // tile-split-K control header). False -- the default -- for a pure
+    // GPU-in/GPU-out scratch (an fp32 GEMM product read only by a pack pass).
+    //
+    // The distinction is not cosmetic on a discrete GPU. A HOST_VISIBLE|
+    // HOST_COHERENT request with no DEVICE_LOCAL resolves to SYSTEM MEMORY
+    // behind PCIe (b3: 46 GB heap, memory type 3), so a kernel that deposits
+    // M*N*4 bytes per dispatch pays the whole product as a bus transfer.
+    // Measured on b3's fp8 cooperative matrix at 2048^3, same SPIR-V and grid:
+    //   scratch in VRAM (DEVICE_LOCAL)      16.23 TF/s
+    //   scratch in system RAM (HOST only)    1.02 TF/s
+    // A 16x difference, and the second number is what every coopmat/int8
+    // route was silently getting. Keep host_visible only where it is used.
+    std::shared_ptr<VulkanBuffer>
+    acquire_scratch(std::shared_ptr<VulkanDevice> &dev, size_t bytes,
+                    bool host_visible = false) {
         Scratch *best = nullptr;
         for (auto &entry : scratch_) {
             if (!entry.busy && entry.device == dev.get() &&
+                entry.host_visible == host_visible &&
                 entry.buffer->getSize() >= bytes &&
                 (!best || entry.buffer->getSize() < best->buffer->getSize())) {
                 best = &entry;
@@ -246,9 +262,10 @@ class ActivationBufferPool {
             dev, bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        scratch_.push_back({buffer, dev.get(), true});
+            host_visible ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        scratch_.push_back({buffer, dev.get(), true, host_visible});
         ++scratch_allocations_;
         return buffer;
     }
@@ -430,6 +447,9 @@ class ActivationBufferPool {
         std::shared_ptr<VulkanBuffer> buffer;
         const VulkanDevice *device;
         bool busy;
+        // Distinguishes the two placement classes, so a device-local lease is
+        // never handed to a caller that maps the bytes (and vice versa).
+        bool host_visible;
     };
 
     struct Rec {
