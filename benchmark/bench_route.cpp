@@ -234,6 +234,23 @@ struct Args {
     double ws_mb = 64.0;
     std::string csv;
     int dev = 0;
+    // --archives A,B: two shader archives measured against each other in ONE
+    // process, alternating pair by pair.
+    //
+    // The obvious A/B -- two processes, one archive each -- cannot resolve a
+    // small effect on this class of shared card. b3 sits at P5/1500 MHz (max
+    // 3105) and a fresh process lands in a different clock state from the last:
+    // the cuda_f16 route, which reads no SPIR-V at all, measured 540.6 vs 317.4
+    // us between two adjacent processes, and an A/A null (the SAME archive on
+    // both sides) produced a +27% pair. With no passwordless sudo the clocks
+    // cannot be pinned, so the pair has to be adjacent in time instead -- a few
+    // milliseconds apart, inside one process, where the clock state is shared.
+    //
+    // Every candidate is built twice, once per archive, and the ops are pinned
+    // with set_shader_archive() (the hook Runtime uses) so the two sets stay
+    // distinguishable at dispatch time even though the SPIR-V differs only
+    // inside one key.
+    std::vector<std::string> archives;
     // W8A8 A/B: build the contract the --w8a8 converter emits -- an int8 A
     // (per-tensor scale) plus the pre-quantization fp16 A as a trailing input --
     // so the prefill tile can be compared against the fp16-A fallback in one
@@ -377,6 +394,12 @@ bool parse_args(int argc, char **argv, Args &a) {
             }
         } else if (k == "--dev") {
             a.dev = std::atoi(val().c_str());
+        } else if (k == "--archives") {
+            a.archives = split(val(), ',');
+            if (a.archives.size() != 2) {
+                std::fprintf(stderr, "--archives wants exactly two files A,B\n");
+                return false;
+            }
         } else if (k == "--w8a8") {
             a.w8a8 = true;
         } else if (k == "--transb") {
@@ -387,7 +410,7 @@ bool parse_args(int argc, char **argv, Args &a) {
                          "[--w8a8] [--transb] [--shapes qwen3-2b|KxN,...] "
                          "[--qs auto,4,8,...] "
                          "[--rounds R] [--target-ms T] [--ws-mb W] "
-                         "[--csv FILE] [--dev N]\n"
+                         "[--csv FILE] [--dev N] [--archives A.bin,B.bin]\n"
                          "       %s attention [--shapes qwen3-2b|S:PAST,...] "
                          "[--heads H:Hkv:D] [--wgs auto,64,...] [common opts]\n",
                          argv[0], argv[0]);
@@ -542,6 +565,7 @@ Weight make_weight(WFmt fmt, int K, int N, uint32_t seed,
 }
 
 struct Candidate {
+    std::string grid_id;                        // grid cell, before dedup suffixes
     std::string knobs_desc;                     // how it was steered
     std::unique_ptr<core::MatmulKnobs> knobs;   // MatMul: stable address for
                                                 // the override; null = none
@@ -628,11 +652,15 @@ using Inputs = std::vector<std::vector<std::shared_ptr<core::ITensor>>>;
 // Size every candidate's chain from a warm estimate, then sample all of them
 // round-robin (odd rounds reversed). Round -1 is discarded: whoever goes first
 // otherwise pays the clock ramp the chain-length probes may have let decay.
-void measure(std::vector<Candidate> &cands, int rounds, double target_ms,
+//
+// Takes pointers so a caller can measure candidates that live in different
+// containers -- the --archives A/B keeps one vector per arm.
+void measure(const std::vector<Candidate *> &cands, int rounds, double target_ms,
              const Inputs &ins, const std::shared_ptr<VulkanQueue> &queue,
              const std::shared_ptr<VulkanCommandPool> &pool,
              const std::shared_ptr<VulkanDevice> &dev) {
-    for (auto &c : cands) {
+    for (auto *cp : cands) {
+        auto &c = *cp;
         record_chain(c, 16, ins, pool, dev);
         for (int w = 0; w < 3; ++w) run_chain(c, queue, dev); // clock up
         double est = 0.0;
@@ -645,9 +673,111 @@ void measure(std::vector<Candidate> &cands, int rounds, double target_ms,
     }
     for (int r = -1; r < rounds; ++r) {
         for (size_t i = 0; i < cands.size(); ++i) {
-            auto &c = cands[(r & 1) ? cands.size() - 1 - i : i];
+            auto &c = *cands[(r & 1) ? cands.size() - 1 - i : i];
             const double ms = run_chain(c, queue, dev);
             if (ms > 0 && r >= 0) c.samples_ms.push_back(ms);
+        }
+    }
+}
+
+std::vector<Candidate *> ptrs(std::vector<Candidate> &v) {
+    std::vector<Candidate *> out;
+    out.reserve(v.size());
+    for (auto &c : v) out.push_back(&c);
+    return out;
+}
+
+// Paired A/B over two archives measured in the same process.
+//
+// The unit of evidence is a PAIR: the same grid cell built from archive A and
+// from archive B, sampled adjacently by `measure`. Per-pair deltas cancel the
+// clock state that makes cross-process runs on this card unusable (see the
+// --archives comment in struct Args), so the report is a distribution of
+// (B/A - 1), not two independent medians.
+//
+// Rows whose route does not depend on the archive are the null control: if the
+// modules are byte-identical (or the route never reads the archive, like
+// cuda_f16) the delta must be 0 and its spread is the harness's own noise.
+struct AbStat {
+    std::string route;
+    double delta = 0.0;   // median of the per-pair (B/A - 1)
+    double mean_abs = 0.0; // harness resolution on this shape
+    size_t pairs = 0;
+};
+
+void report_ab(const std::string &head, const std::string &key,
+               const std::vector<std::pair<const Candidate *, const Candidate *>>
+                   &pairs,
+               FILE *csv, const std::string &device,
+               const char *aname, const char *bname, AbStat *out) {
+    std::printf("\n== %s\n", head.c_str());
+    std::printf("   A=%s\n   B=%s\n", aname, bname);
+    std::printf("  %-38s %10s %10s %8s %12s %9s  %s\n", "route", "A us", "B us",
+                "delta", "samples", "err", "steered by");
+    std::vector<double> deltas;   // per cell: median of its per-round deltas
+    std::vector<double> all_rd;   // every per-round delta, pooled for the tail
+    for (const auto &pr : pairs) {
+        const Candidate &ca = *pr.first, &cb = *pr.second;
+        const double ma = stat_of(ca.samples_ms), mb = stat_of(cb.samples_ms);
+        if (ma <= 0 || mb <= 0) continue;
+        const double d = (mb / ma - 1) * 100;
+        double lo = 1e9, hi = 0;
+        for (double v : ca.samples_ms) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        for (double v : cb.samples_ms) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        const double spread = ma > 0 ? (hi - lo) / ma * 100 : 0;
+        // Per-round deltas, not just one delta of the two medians: `measure`
+        // samples the interleaved list in one pass per round, so A_i[r] and
+        // B_i[r] were taken one chain-length apart. That is the pair the whole
+        // method rests on, and it yields `rounds` observations per grid cell
+        // instead of one.
+        const size_t nr = std::min(ca.samples_ms.size(), cb.samples_ms.size());
+        std::vector<double> rd;
+        for (size_t r = 0; r < nr; ++r) {
+            const double x = ca.samples_ms[r], y = cb.samples_ms[r];
+            if (x > 0 && y > 0) rd.push_back((y / x - 1) * 100);
+        }
+        const double dmed = rd.empty() ? d : median(rd);
+        all_rd.insert(all_rd.end(), rd.begin(), rd.end());
+        // Routes can legitimately differ when the archive lacks the module the
+        // selector wants; printing both makes that visible instead of looking
+        // like a pure timing delta.
+        const std::string ra = route_short(ca.route), rb = route_short(cb.route);
+        char spread_s[32];
+        std::snprintf(spread_s, sizeof(spread_s), "%zu rounds", rd.size());
+        std::printf("  %-38s %10.1f %10.1f %+7.1f%% %10s %9.1e  %s%s\n",
+                    ra.c_str(), ma * 1e3, mb * 1e3, dmed, spread_s,
+                    std::max(ca.err, cb.err), ca.grid_id.c_str(),
+                    ra != rb ? "  [route differs]" : "");
+        if (ca.wrong || cb.wrong) std::printf("      !! WRONG: A=%d B=%d\n", ca.wrong, cb.wrong);
+        deltas.push_back(dmed);
+        if (csv) {
+            std::fprintf(csv,
+                         "\"%s\",%s,\"%s\",\"%s\",%.2f,%.2f,%.2f,%.1f,%.3e,%d,%d\n",
+                         device.c_str(), key.c_str(), ca.grid_id.c_str(),
+                         ra.c_str(), ma * 1e3, mb * 1e3, dmed, spread,
+                         std::max(ca.err, cb.err), ca.wrong ? 1 : 0,
+                         cb.wrong ? 1 : 0);
+        }
+    }
+    if (!deltas.empty()) {
+        // Two aggregation levels on purpose. `deltas` (one median per grid
+        // cell) is what the summary prints: cells are the independent
+        // configurations. `all_rd` (every per-round delta) is the pooled tail,
+        // which says how well the harness resolves a single measurement -- a
+        // 2% cell median sitting on a 15% per-round spread is not a result.
+        double sum = 0;
+        for (double d : deltas) sum += std::fabs(d);
+        double sum_all = 0;
+        for (double d : all_rd) sum_all += std::fabs(d);
+        std::printf("  --- %zu cells, %zu round-pairs   median %+.2f%%   "
+                    "cell mean|d| %.2f%%   per-round mean|d| %.2f%%\n",
+                    deltas.size(), all_rd.size(), median(all_rd), sum / deltas.size(),
+                    all_rd.empty() ? 0.0 : sum_all / all_rd.size());
+        if (out) {
+            out->route = pairs.empty() ? "" : route_short(pairs[0].first->route);
+            out->delta = median(all_rd);
+            out->mean_abs = all_rd.empty() ? 0.0 : sum_all / all_rd.size();
+            out->pairs = all_rd.size();
         }
     }
 }
@@ -1052,7 +1182,7 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
             cands.push_back(std::move(c));
         }
         if (cands.empty()) continue;
-        measure(cands, args.rounds, args.target_ms, ins, queue, pool, dev);
+        measure(ptrs(cands), args.rounds, args.target_ms, ins, queue, pool, dev);
         char head[256];
         std::snprintf(head, sizeof(head),
                       "%s  S=%d past=%d kv=%d  (%.1f MB K/V, %d cop%s, %zu routes)",
@@ -1097,10 +1227,26 @@ int main(int argc, char **argv) {
     Logger::getInstance().setLevel(LOG_ERROR);
     // b3 cannot read the CMake-baked local path (/home/gwm is unreadable by
     // the wjj account), so allow an explicit archive like the probes do.
-    if (const char *archive = std::getenv("VKOP_ADA_ARCHIVE")) {
-        vkop::core::ShaderArchive::set_process_default(archive);
+    // --archives opens both mapped copies here and pins each op to one, which
+    // is what makes the paired A/B resolvable (struct Args explains why).
+    std::unique_ptr<vkop::core::ShaderArchive> ab_a, ab_b;
+    if (args.archives.empty()) {
+        if (const char *archive = std::getenv("VKOP_ADA_ARCHIVE")) {
+            vkop::core::ShaderArchive::set_process_default(archive);
+        } else {
+            vkop::dev::seed_shader_archive_from_build_tree();
+        }
     } else {
-        vkop::dev::seed_shader_archive_from_build_tree();
+        ab_a = vkop::core::ShaderArchive::open(args.archives[0]);
+        ab_b = vkop::core::ShaderArchive::open(args.archives[1]);
+        if (!ab_a || !ab_b) {
+            std::fprintf(stderr, "cannot open %s as a VKSP archive\n",
+                         (!ab_a ? args.archives[0] : args.archives[1]).c_str());
+            return 1;
+        }
+        std::printf("A/B: %s (%zu entries) vs %s (%zu entries)\n",
+                    args.archives[0].c_str(), ab_a->entry_count(),
+                    args.archives[1].c_str(), ab_b->entry_count());
     }
     const auto &phydevs = VulkanInstance::getVulkanInstance().getPhysicalDevices();
     if (args.dev < 0 || args.dev >= static_cast<int>(phydevs.size())) {
@@ -1129,14 +1275,25 @@ int main(int argc, char **argv) {
 
     FILE *csv = args.csv.empty() ? nullptr : std::fopen(args.csv.c_str(), "w");
     if (csv) {
-        std::fprintf(csv, "device,weight,m,k,n,shape,candidate,route,us,gbs,"
-                          "spread_pct,err,wrong,is_auto,is_best\n");
+        if (args.archives.empty()) {
+            std::fprintf(csv, "device,weight,m,k,n,shape,candidate,route,us,gbs,"
+                              "spread_pct,err,wrong,is_auto,is_best\n");
+        } else {
+            // Paired rows: one per (grid cell, shape), A and B side by side.
+            std::fprintf(csv, "device,weight,m,k,n,shape,candidate,route,"
+                              "a_us,b_us,delta_pct,spread_pct,err,wrong_a,wrong_b\n");
+        }
     }
     struct Summary {
         std::string shape, auto_route, best_route, best_knobs;
         double auto_us, best_us;
     };
     std::vector<Summary> summary;
+    struct AbSummary {
+        std::string shape;
+        AbStat st;
+    };
+    std::vector<AbSummary> ab_summary;
 
     for (const auto &s : args.shapes) {
         if (args.fmt == WFmt::kInt4 && s.K % kInt4Group != 0) {
@@ -1216,7 +1373,22 @@ int main(int argc, char **argv) {
         for (double v : ref) ref_max = std::max(ref_max, std::fabs(v));
 
         // ---- candidates: knob grid, deduplicated on the recorded route ----
-        std::vector<Candidate> cands;
+        //
+        // One arm normally; two under --archives, in which case the whole grid
+        // is built once per archive and every op is pinned with
+        // set_shader_archive() (the hook Runtime uses) so the arm survives into
+        // dispatch. Both archives must be mapped at the same time: an op holds
+        // a raw pointer into the SPIR-V it resolved.
+        std::vector<const core::ShaderArchive *> arms;
+        if (args.archives.empty()) {
+            arms.push_back(core::ShaderArchive::process_default());
+        } else {
+            arms.push_back(ab_a.get());
+            arms.push_back(ab_b.get());
+        }
+        std::vector<std::vector<Candidate>> arm_cands(arms.size());
+        for (size_t ai = 0; ai < arms.size(); ++ai) {
+        std::vector<Candidate> &cands = arm_cands[ai];
         std::map<std::string, size_t> seen;
         const std::vector<int> wides = {0, -1, 1};
         const std::vector<int> ks512s = {0, 1};
@@ -1263,6 +1435,7 @@ int main(int argc, char **argv) {
             }
             if (desc.empty()) desc = " auto";
             Candidate c;
+            c.grid_id = desc;
             c.knobs_desc = desc.substr(1);
             c.knobs = std::move(kn);
             c.out = std::make_shared<core::Tensor<uint16_t>>(
@@ -1281,6 +1454,10 @@ int main(int argc, char **argv) {
                 if (args.transb) {
                     op->setAttribute({{"transB", "1"}});
                 }
+                // Must precede set_runtime_device: that is where the op
+                // resolves its primary module and builds every secondary coop
+                // pipeline, and it reads whatever archive is installed here.
+                op->set_shader_archive(arms[ai]);
                 op->set_runtime_device(dev, pool);
                 c.ops.push_back(std::move(op));
             }
@@ -1311,16 +1488,50 @@ int main(int argc, char **argv) {
             seen[key] = cands.size();
             cands.push_back(std::move(c));
         }
+        } // arm
 
-        measure(cands, args.rounds, args.target_ms, ins, queue, pool, dev);
         char head[256];
         std::snprintf(head, sizeof(head),
                       "%s  K=%d N=%d  (%.1f MB %s, %d weight cop%s, %zu routes)",
                       s.name.c_str(), s.K, s.N, wbytes / 1e6, fmt_name(args.fmt),
-                      copies, copies == 1 ? "y" : "ies", cands.size());
+                      copies, copies == 1 ? "y" : "ies",
+                      arm_cands[0].size());
         char key[128];
         std::snprintf(key, sizeof(key), "%s,%d,%d,%d,%s", fmt_name(args.fmt),
                       args.m, s.K, s.N, s.name.c_str());
+
+        if (arm_cands.size() == 2) {
+            // Pair by grid cell, not by index: a dedup on route_short() can
+            // drop a cell from one arm (an archive that lacks a module takes a
+            // different route, and two knob settings that differed under A may
+            // collapse under B). Index pairing would then compare unrelated
+            // configurations.
+            std::map<std::string, Candidate *> in_b;
+            for (auto &c : arm_cands[1]) {
+                in_b.emplace(c.grid_id, &c);
+            }
+            std::vector<std::pair<const Candidate *, const Candidate *>> pairs;
+            std::vector<Candidate *> ordered;
+            for (auto &c : arm_cands[0]) {
+                auto it = in_b.find(c.grid_id);
+                if (it == in_b.end()) continue;
+                pairs.push_back({&c, it->second});
+                ordered.push_back(&c);
+                ordered.push_back(it->second);
+            }
+            // Interleave A0,B0,A1,B1: measure()'s odd-round reversal flips the
+            // whole list, so each couple stays adjacent (B0 before A0, never
+            // separated).
+            measure(ordered, args.rounds, args.target_ms, ins, queue, pool, dev);
+            AbStat st;
+            report_ab(head, key, pairs, csv, dev->getDeviceName(),
+                      args.archives[0].c_str(), args.archives[1].c_str(), &st);
+            ab_summary.push_back({s.name, st});
+            continue;
+        }
+
+        std::vector<Candidate> &cands = arm_cands[0];
+        measure(ptrs(cands), args.rounds, args.target_ms, ins, queue, pool, dev);
         const Candidate *autoc = cands.empty() ? nullptr : &cands[0];
         if (const Candidate *best = report(head, key, cands, wbytes, csv,
                                            dev->getDeviceName())) {
@@ -1329,6 +1540,21 @@ int main(int argc, char **argv) {
                                median(autoc->samples_ms) * 1e3,
                                stat_of(best->samples_ms) * 1e3});
         }
+    }
+
+    if (!ab_summary.empty()) {
+        std::printf("\n== A/B summary (B vs A, negative = B faster)\n");
+        std::printf("  %-10s %-34s %8s %10s %7s\n", "shape", "route", "pairs",
+                    "median", "mean|d|");
+        for (const auto &r : ab_summary) {
+            std::printf("  %-10s %-34s %8zu %+9.2f%% %6.2f%%%s\n",
+                        r.shape.c_str(), r.st.route.c_str(), r.st.pairs,
+                        r.st.delta, r.st.mean_abs,
+                        std::fabs(r.st.delta) < r.st.mean_abs
+                            ? "  <- inside the noise" : "");
+        }
+        if (csv) std::fclose(csv);
+        return 0;
     }
 
     std::printf("\n== summary (%s, m=%d): * = selector, + = fastest correct\n",

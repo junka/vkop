@@ -155,6 +155,31 @@ option(VKOP_ENABLE_FLOAT8 "Build the VK_EXT_shader_float8 fp8 decode modules" ON
 # when this glslc accepts GL_NV_cooperative_vector (shaderc >= 2026.4); the
 # runtime gate still decides per device.
 option(VKOP_ENABLE_COOPVEC "Build the VK_NV_cooperative_vector GEMV module" ON)
+# Run spirv-opt -O over every archived module before it is packed.
+#
+# OFF by default, for a measured reason: on Ada (RTX 4000 Ada, driver 620.73.04)
+# the driver's own compiler already does this work, and running the pass first
+# changes nothing. Paired in-process A/B (`bench_route --archives A,B`, arms
+# interleaved so clock drift cancels) over five route families:
+#
+#   2048^3 fp16 coopmat      +0.88%   m=1 GEMV x10   +0.04%
+#   4096^3 fp16 coopmat      +0.44%   m=1 fp16 x14   -0.02%
+#                                     m=1 int4 x14   -0.03%
+#
+# i.e. zero within the harness's ~1% resolution, and the sign is slightly
+# negative. The archive really does change (551 of 578 keys differ;
+# buffer_matmul_coop16_bda 85,404 -> 77,032 B), so this is not two arms
+# resolving to the same module. See docs/spirv-opt-and-ada-gemm-ceiling.md.
+#
+# It remains worth having for targets where the driver does NOT re-optimize --
+# MoltenVK (SPIR-V -> MSL) and the PPU ICD -- so re-run that same A/B there
+# before turning it on.
+#
+# The optimization happens ONCE, at pack time, not at the ~30 compile sites:
+# the archive rule already owns every module's path, and threading -O through
+# each glslc invocation would have to be repeated (and kept in sync) at every
+# one of them.
+option(VKOP_SPIRV_OPT "Optimize every shader with spirv-opt -O before packing" OFF)
 # Compile-time geometry of the coopvec shared-matrix VMM (matmul_coopvec_vmm).
 # The selector's gates (core::kCoopvecMBlk / Mid / Wide, kCoopvecKBlk) and the
 # op's dispatch must agree with these exactly. Every rung must stay <= the
@@ -392,7 +417,7 @@ foreach(SHADER ${SHADER_FILES})
     # the tensor dtype, since the image ops bind one module for all dtypes).
     add_custom_command(
         OUTPUT ${SPIRV_FILE}
-        COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER} -fshader-stage=compute -g --target-spv=spv1.3 -o ${SPIRV_FILE}
+        COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER} -fshader-stage=compute -g --target-env=vulkan1.1 -o ${SPIRV_FILE}
         DEPENDS ${SHADER} ${SHADER_INCLUDES}
         COMMENT "Compiling ${SHADER_NAME} to SPIR-V"
     )
@@ -1092,10 +1117,16 @@ list(APPEND SPIRV_OUTPUTS ${SPIRV_FILE_DOWN_ACT})
 # VARIANT_* appends land in this directory's scope and reach the archive below.
 macro(vkop_shader_variant KEY SOURCE)
     set(SPIRV_FILE_VARIANT ${SPIRV_DIR}/${KEY}.spv)
+    # --target-env=vulkan1.1, not --target-spv=spv1.3: both select SPIR-V 1.3,
+    # but the bare-version spelling implies a Vulkan 1.0 environment, and
+    # shaderc's optimizer then rejects the 1.3 module it just produced
+    # ("Invalid SPIR-V binary version 1.3 for target environment SPIR-V 1.0").
+    # Verified byte-identical on seven shaders apart from one OpModuleProcessed
+    # string, so the environment form costs nothing and lets -O work anywhere.
     add_custom_command(
         OUTPUT ${SPIRV_FILE_VARIANT}
         COMMAND ${GLSLC_EXECUTABLE} -c ${SHADER_DIR}/${SOURCE}.comp
-                -fshader-stage=compute -g --target-spv=spv1.3
+                -fshader-stage=compute -g --target-env=vulkan1.1
                 -o ${SPIRV_FILE_VARIANT} ${ARGN}
         DEPENDS ${SHADER_DIR}/${SOURCE}.comp ${SHADER_INCLUDES}
         COMMENT "Compiling ${SOURCE} (${KEY}) to SPIR-V"
@@ -2179,16 +2210,70 @@ if(VARIANT_COUNT GREATER 0)
 endif()
 
 set(VKOP_SHADER_ARCHIVE_FILE ${CMAKE_CURRENT_BINARY_DIR}/vkop_shaders.bin)
+# VKOP_SPIRV_OPT: rewrite every module with spirv-opt -O before packing.
+#
+# ARCHIVE_ARGS is a flat list where "--spv" and "key:path" are SEPARATE
+# elements, so this walks it pairwise and only substitutes the path half.
+# Each module's target environment comes from its own SPIR-V header word
+# (see cmake/spirv_opt_one.cmake): the archive mixes 1.3 and 1.6 modules, and
+# spirv-opt refuses a module newer than the environment it is handed.
+if(VKOP_SPIRV_OPT)
+    find_program(VKOP_SPIRV_OPT_EXECUTABLE NAMES spirv-opt)
+    if(NOT VKOP_SPIRV_OPT_EXECUTABLE)
+        message(FATAL_ERROR "VKOP_SPIRV_OPT=ON but spirv-opt was not found. "
+                            "It ships with spirv-tools (Vulkan SDK).")
+    endif()
+    set(SPIRV_OPT_DIR ${CMAKE_CURRENT_BINARY_DIR}/spv_opt)
+    file(MAKE_DIRECTORY ${SPIRV_OPT_DIR})
+    set(ARCHIVE_ARGS_OPT "")
+    set(ARCHIVE_DEPS_OPT "")
+    set(_expect_path FALSE)
+    foreach(_arg IN LISTS ARCHIVE_ARGS)
+        if(_expect_path)
+            # "key:path" -- split on the FIRST colon only, since a path may
+            # contain one.
+            string(FIND "${_arg}" ":" _colon)
+            string(SUBSTRING "${_arg}" 0 ${_colon} _key)
+            math(EXPR _after "${_colon} + 1")
+            string(SUBSTRING "${_arg}" ${_after} -1 _src)
+            set(_dst ${SPIRV_OPT_DIR}/${_key}.spv)
+            add_custom_command(
+                OUTPUT ${_dst}
+                COMMAND ${CMAKE_COMMAND}
+                    -DSRC=${_src} -DDST=${_dst}
+                    -DSPIRV_OPT=${VKOP_SPIRV_OPT_EXECUTABLE}
+                    -P ${CMAKE_SOURCE_DIR}/cmake/spirv_opt_one.cmake
+                DEPENDS ${_src}
+                COMMENT "spirv-opt -O ${_key}"
+                VERBATIM)
+            list(APPEND ARCHIVE_ARGS_OPT --spv ${_key}:${_dst})
+            list(APPEND ARCHIVE_DEPS_OPT ${_dst})
+            set(_expect_path FALSE)
+        elseif(_arg STREQUAL "--spv")
+            set(_expect_path TRUE)
+        else()
+            list(APPEND ARCHIVE_ARGS_OPT ${_arg})
+        endif()
+    endforeach()
+    if(_expect_path)
+        message(FATAL_ERROR "dangling --spv in ARCHIVE_ARGS")
+    endif()
+    list(APPEND ARCHIVE_DEPS ${ARCHIVE_DEPS_OPT})
+    message(STATUS "VKOP_SPIRV_OPT=ON: optimizing every archived module with "
+                   "spirv-opt ${VKOP_SPIRV_OPT_EXECUTABLE}")
+else()
+    set(ARCHIVE_ARGS_OPT ${ARCHIVE_ARGS})
+endif()
 # The --spv list outgrows CreateProcess's 32767-char command line, so on Windows
 # the packer reads the same arguments from a response file, one per line.
 if(WIN32)
     set(ARCHIVE_RSP "${CMAKE_CURRENT_BINARY_DIR}/vkop_shaders.rsp")
-    string(REPLACE ";" "\n" ARCHIVE_RSP_ARGS "${ARCHIVE_ARGS}")
+    string(REPLACE ";" "\n" ARCHIVE_RSP_ARGS "${ARCHIVE_ARGS_OPT}")
     file(WRITE "${ARCHIVE_RSP}"
          "--output\n${VKOP_SHADER_ARCHIVE_FILE}\n${ARCHIVE_RSP_ARGS}\n")
     set(ARCHIVE_CLI_ARGS "@${ARCHIVE_RSP}")
 else()
-    set(ARCHIVE_CLI_ARGS --output "${VKOP_SHADER_ARCHIVE_FILE}" ${ARCHIVE_ARGS})
+    set(ARCHIVE_CLI_ARGS --output "${VKOP_SHADER_ARCHIVE_FILE}" ${ARCHIVE_ARGS_OPT})
 endif()
 add_custom_command(
     OUTPUT ${VKOP_SHADER_ARCHIVE_FILE}
