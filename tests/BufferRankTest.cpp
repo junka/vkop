@@ -28,6 +28,7 @@
 #include "setup.hpp"
 #include "core/Tensor.hpp"
 #include "include/logger.hpp"
+#include "core/CudaBridge.hpp"
 #include "ops/OperatorFactory.hpp"
 #include "ops/Ops.hpp"
 
@@ -2856,6 +2857,155 @@ TEST(BufferRankTest, AttentionSplitKvDecode) {
     // slices; 600 positions -> 3 tiles caps it at 3).
     EXPECT_TRUE(brt_attention_cache_case<uint16_t>(4, 64, 600, 1, 1, false,
                                                    true, true, true));
+}
+
+// The CUDA decode route (core/CudaBridge's vkop_attn_decode_f16) replaces the
+// Vulkan row kernel for the shape decode actually runs: S=1, a preallocated
+// in-place fp16 cache, GQA rep 2, head_dim 128. Two things need pinning that
+// the cache-form cases above do not give:
+//
+//  1. TIGHT numerics. Those cases allow 3% relative, which is wide enough to
+//     hide a wrong softmax BASE. That was a real bug: the kernel runs softmax in
+//     base 2 (ex2 is the hardware instruction) while the scale and mask it is
+//     handed are in natural units like the Vulkan kernel's exp(s-m), so the
+//     weights were computed at temperature 1/ln2. It showed up as 3.5e-3
+//     absolute against a 3e-5 baseline -- indistinguishable from a data race.
+//  2. The ROUTE. A silent fall back to the Vulkan kernel would leave every
+//     number below correct while testing nothing, so the test asserts the op
+//     reports cuda_decode.
+TEST(BufferRankTest, AttentionCudaDecodeRoute) {
+    Dev d;
+    using vkop::cuda::attn_decode_eligible;
+    if (!attn_decode_eligible(d.dev.get(), 16, 8, 1024, 128)) {
+        GTEST_SKIP() << "no VK_NV_cuda_kernel_launch on this device, or the "
+                        "embedded kernel is not built";
+    }
+    const int H = 16, Hkv = 8, D = 128, rep = H / Hkv;
+    const int S0 = 1024, max_kv = 4096;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<uint16_t>();
+
+    // History in fp32 for the reference, rounded to fp16 for the cache (the
+    // cache is what the kernel reads, so the reference must read the same).
+    auto hist = torch::randn({2, Hkv, S0, D}, torch::kFloat32);
+    auto kh = hist.index({0}).unsqueeze(0).contiguous().to(opt.dtype());
+    auto vh = hist.index({1}).unsqueeze(0).contiguous().to(opt.dtype());
+
+    auto past = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(2) * Hkv * max_kv * D);
+    past->resize(std::vector<int>{1, 2, Hkv, max_kv, D});
+    // Fill at the CACHE's shape, not the history's. The cache is
+    // [1,2,Hkv,max_kv,D] with the head pitch equal to max_kv, so a flat upload
+    // of [2,Hkv,S0,D] would put head hk's rows at hk*S0 instead of hk*max_kv --
+    // every head past the first would be read at the wrong offset, which is
+    // precisely the mistake the kernel-side `hpitch` contract exists to avoid.
+    {
+        auto full = torch::zeros({1, 2, Hkv, max_kv, D}, opt.dtype());
+        full.index_put_({Slice(), Slice(), Slice(), Slice(0, S0)},
+                        hist.to(opt.dtype()));
+        brt_fill(past, full);
+    }
+    past->copyToGPU(d.cmdpool);
+    past->resize(std::vector<int>{1, 2, Hkv, S0, D});
+    // present IS past: one allocation, the driver's KVCache layout, and the
+    // only form the CUDA route accepts (pc.inplace).
+    auto pres = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    // One decode round: q, this round's fresh K/V row, and a zero mask.
+    auto qf = torch::randn({1, H, 1, D}, torch::kFloat32);
+    auto q = qf.to(opt.dtype());
+    auto knf = torch::randn({1, Hkv, 1, D}, torch::kFloat32);
+    auto vnf = torch::randn({1, Hkv, 1, D}, torch::kFloat32);
+    auto kn = knf.to(opt.dtype());
+    auto vn = vnf.to(opt.dtype());
+    auto m = torch::zeros({1, 1, 1, S0 + 1}, opt);
+
+    // Reference over the full history INCLUDING the fresh row, in fp32:
+    // softmax(q @ [hist;fresh]^T * scale) @ [hist;fresh].
+    auto kfull = torch::cat({kh.to(torch::kFloat32),
+                             knf.to(opt.dtype()).to(torch::kFloat32)}, 2);
+    auto vfull = torch::cat({vh.to(torch::kFloat32),
+                             vnf.to(opt.dtype()).to(torch::kFloat32)}, 2);
+    auto ref = torch::zeros({1, H, 1, D}, torch::kFloat32);
+    for (int hk = 0; hk < Hkv; ++hk) {
+        auto Qg = qf.index({Slice(), Slice(hk * rep, (hk + 1) * rep)});
+        auto Kg = kfull.index({Slice(), hk}).unsqueeze(1);
+        auto Vg = vfull.index({Slice(), hk}).unsqueeze(1);
+        auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+        auto p = torch::softmax(sc, -1);
+        ref.index_put_({Slice(), Slice(hk * rep, (hk + 1) * rep)},
+                       torch::matmul(p, Vg));
+    }
+
+    auto Qi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, H, 1, D});
+    brt_fill(Qi, q);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, 1, D});
+    brt_fill(Ki, kn);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, 1, D});
+    brt_fill(Vi, vn);
+    brt_upload(Vi, d);
+    auto Mi = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 1, 1, S0 + 1});
+    brt_fill(Mi, m);
+    brt_upload(Mi, d);
+
+    auto Y = brt_make_out<uint16_t>({1, H, 1, D}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, /*fp16=*/true,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"has_cache", "1"}},
+                          d);
+    ASSERT_TRUE(op != nullptr);
+    op->onExecute({Qi, Ki, Vi, past, Mi}, {Y, pres}, 0);
+    brt_run_op(op.get(), d);
+    // This is the assertion that makes the numerics mean something: the Vulkan
+    // kernel is correct too, so a fall back would pass every value check below.
+    EXPECT_EQ(op->route_tag(), "cuda_decode")
+        << "the decode round did not take the CUDA route (got "
+        << op->route_tag() << "), so the numerics below prove nothing";
+
+    Y->copyToCPU(d.cmdpool);
+    auto y = torch::from_blob(Y->data().data(), {1, H, 1, D}, torch::kFloat16)
+                 .clone()
+                 .to(torch::kFloat32);
+    // Absolute tolerance, not relative: the failure mode was a few 1e-3 on
+    // O(1) values, which 3% relative would wave through. It has to be this
+    // tight for another reason too -- with 1024 history rows, dropping ONE row
+    // from the average moves Y by only ~1e-3, so a loose bound would let a
+    // missing or misplaced row pass.
+    const float worst = (y - ref).abs().max().item<float>();
+    EXPECT_LT(worst, 5e-4f) << "max |cuda - ref| = " << worst;
+    // ...and the fresh row really landed at slot S0 of the cache.
+    //
+    // Read the cache at its FULL preallocated shape. The row pitch is max_kv,
+    // not the live length, so a view resized to S0+1 would walk a different
+    // stride and land on the wrong rows for every head but the first -- the
+    // same mistake this test exists to catch on the kernel side.
+    auto view = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    view->alias_gpu_buffer(*past);
+    view->resize(std::vector<int>{1, 2, Hkv, max_kv, D});
+    view->copyToCPU(d.cmdpool);
+    auto cache = torch::from_blob(view->data().data(), {1, 2, Hkv, max_kv, D},
+                                  torch::kFloat16)
+                     .clone()
+                     .to(torch::kFloat32);
+    // Compare against the fp16-rounded inputs: the append copies bytes, so it
+    // must match the half exactly, not the fp32 value it was rounded from.
+    EXPECT_TRUE(torch::equal(cache.index({0, 0, Slice(), S0}),
+                             kn.index({0, Slice(), 0}).to(torch::kFloat32)))
+        << "appended K row is not at slot " << S0;
+    EXPECT_TRUE(torch::equal(cache.index({0, 1, Slice(), S0}),
+                             vn.index({0, Slice(), 0}).to(torch::kFloat32)))
+        << "appended V row is not at slot " << S0;
 }
 
 // ---- NVFP4 KV cache (attention.comp CACHE_NVFP4) ----------------------------

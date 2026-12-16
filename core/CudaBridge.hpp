@@ -245,6 +245,61 @@ bool gemm_f16_eligible(int M, int N, int K, int ks);
 // cp.async at this identity single-stage layout (see the cuda_launch README).
 void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd);
 
+// ---- decode attention (q_len == 1 over a KV cache) ----
+// One query row over a long history is a GEMV: the cost is streaming K and V,
+// and the Vulkan row kernel that serves it spends that budget badly (50-91
+// GB/s against a 294 GB/s cold-cache ceiling on b3). This kernel serves the
+// whole GQA group of a KV head from one workgroup -- K and V are read once, not
+// once per query head -- and reaches 90-98% of the ceiling.
+//
+// The kernel is compiled for ONE GQA group size (VKOP_CUDA_ATTN_REP, default 2)
+// and D == 128; attn_decode_eligible() is the host-side gate and must agree with
+// it. Splitting the history into `splits` slices fills the device at large L;
+// each slice leaves an (acc, m, l) partial that vkop_attn_combine_f16 folds.
+struct AttnDecodeF16 {
+    VkDeviceAddress q = 0;     // [Hq, 1, D] fp16
+    VkDeviceAddress k = 0;     // [Hkv, L, D] fp16, head pitch hpitch
+    VkDeviceAddress v = 0;     // [Hkv, L, D] fp16, head pitch hpitch
+    VkDeviceAddress out = 0;   // [Hq, D] fp16 (splits == 1) or fp32
+    VkDeviceAddress part = 0;  // [splits, Hq, D+2] fp32 otherwise
+    // Additive mask [1,1,1,L] fp16 with one query row (0 = none). The exporter
+    // always supplies one, and on a single row it is a per-history-position
+    // addend -- the kernel applies it after the QK scale, like the Vulkan one.
+    VkDeviceAddress mask = 0;
+    int Hq = 0, Hkv = 0, L = 0, D = 0;
+    // Elements between consecutive K/V heads. The real cache is ONE buffer
+    // [1,2,Hkv,max_kv,D] with `present` aliased onto `past`, so the pitch is the
+    // CAPACITY (max_kv*D) while L is only the live row count. Passing L*D here
+    // reads the wrong rows and is silently wrong, so the caller takes it from
+    // the same `src_stride` the Vulkan kernel addresses with.
+    int hpitch = 0;
+    // This round's fresh K/V rows [Hkv, S, D] and the cache row they append
+    // at. The Vulkan dispatch this route replaces also carried the cache
+    // append; leaving it out would let the cache keep the prefill's values.
+    VkDeviceAddress knew = 0, vnew = 0;
+    int S = 0, kv_past = 0;
+    int splits = 1;
+    int has_mask = 0;
+    float scale = 0.f;   // 1/sqrt(D) * q_scale * k_scale
+    float vscale = 1.f;  // V dequant scale (1.0 for a plain fp16 cache)
+};
+
+// Whether the embedded kernel can serve this shape: it exists in this build,
+// the device exposes one of the CUDA-launch extensions, D == 128, the GQA group
+// size matches the compiled ATTN_REP, and the heads/lengths are positive.
+bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
+
+// How many KV splits to cut `L` into so Hkv*splits workgroups actually fill the
+// device. Pure arithmetic (no device state) so the plan can be tested, and the
+// caller must use the same answer for the grid and the partials.
+int attn_decode_splits(int Hkv, int L, int sms);
+
+// Records the launch (and the combine, when splits > 1) on `cmd`. `part` must
+// be a device-local buffer of at least splits*Hq*(D+2) fp32. The caller brackets
+// it with its own barrier, as for gemm_f16.
+void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
+                     VkCommandBuffer cmd);
+
 // The libcuda fallback (last resort). When VKOP_CUDA_FALLBACK is set, the
 // GEMM can run on a real libcuda context instead of the NVX/NV in-command-
 // buffer launch: the operands' dmabuf fds are imported into CUDA (zero-copy),
@@ -276,6 +331,14 @@ bool fallback_available(VulkanDevice *dev);
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_f16_eligible(int, int, int, int) { return false; }
 inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
+// The decode-attention kernel is likewise absent without the bridge. Its gates
+// still answer, so a caller's plan code needs no #ifdef; they just decline.
+inline bool attn_decode_eligible(VulkanDevice *, int, int, int, int) {
+    return false;
+}
+inline int attn_decode_splits(int, int, int) { return 1; }
+inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
+                            VkCommandBuffer) {}
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }

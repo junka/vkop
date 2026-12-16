@@ -2444,6 +2444,15 @@ endif()
 # is linked, so the .cu source is never part of the library -- it is a
 # custom-command input. gated on finding nvcc; -DVKOP_CUDA_BRIDGE=OFF (default)
 # or a host without nvcc leaves the header's stubs, exactly like MetalBridge.
+# Decode-attention kernel geometry. ATTN_REP is the GQA group size the PTX is
+# compiled for (Qwen3-VL: 16 heads / 8 kv heads = 2); the host gate refuses any
+# shape whose rep differs, so a mismatch costs the route, never an answer.
+# ATTN_WARPS is KV rows in flight per workgroup and ATTN_CHUNK the rows scored
+# per softmax rescale -- both measured on b3, see the kernel's header comment.
+# The rep value reaches the host gate through a compile definition below.
+set(VKOP_CUDA_ATTN_REP 2 CACHE STRING "GQA group size the decode-attention PTX serves")
+set(VKOP_CUDA_ATTN_WARPS 8 CACHE STRING "warps per decode-attention workgroup")
+set(VKOP_CUDA_ATTN_CHUNK 4 CACHE STRING "KV rows per softmax rescale")
 if(VKOP_CUDA_BRIDGE)
     # VKOP_NVCC_EXECUTABLE may be given explicitly: the tcgen05 arm needs an
     # nvcc that knows sm_101a, which the system CUDA (12.0 here) does not --
@@ -2549,6 +2558,40 @@ if(VKOP_CUDA_BRIDGE)
     )
     add_custom_target(cuda_gemm_ptx DEPENDS ${VKOP_CUDA_GEMM_PTX_H}
                       ${VKOP_CUDA_TMA_PTX_H})
+    # Decode attention (q_len == 1 over a KV cache). A GEMV, not a GEMM: the
+    # Vulkan row kernel that serves it streams K/V at 50-91 GB/s where the
+    # device's cold-cache ceiling is 294 GB/s (measured on b3, L=512..4096), so
+    # the kernel is bandwidth-bound by construction and this one reaches 90-98%
+    # of that ceiling. Built as its own PTX so a model without a cache pays
+    # nothing for it beyond the embedded bytes.
+    set(VKOP_CUDA_ATTN_PTX ${CMAKE_CURRENT_BINARY_DIR}/attn_decode_f16.ptx)
+    set(VKOP_CUDA_ATTN_PTX_H ${CMAKE_CURRENT_BINARY_DIR}/attn_decode_f16_ptx.h)
+    set(VKOP_CUDA_ATTN_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/attn_decode_f16.cu)
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_PTX}
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -DATTN_REP=${VKOP_CUDA_ATTN_REP}
+                -DATTN_WARPS=${VKOP_CUDA_ATTN_WARPS}
+                -DATTN_CHUNK=${VKOP_CUDA_ATTN_CHUNK}
+                -o ${VKOP_CUDA_ATTN_PTX} ${VKOP_CUDA_ATTN_SRC}
+        DEPENDS ${VKOP_CUDA_ATTN_SRC}
+        COMMENT "Compiling the CUDA decode-attention kernel to PTX (${VKOP_CUDA_ARCH})"
+    )
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_PTX_H}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+                --input ${VKOP_CUDA_ATTN_PTX}
+                --output ${VKOP_CUDA_ATTN_PTX_H}
+                --array kAttnDecodeF16Ptx
+        DEPENDS ${VKOP_CUDA_ATTN_PTX}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+        COMMENT "Embedding the decode-attention PTX as a C header"
+    )
+    list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_PTX_H})
+    add_custom_target(cuda_attn_ptx DEPENDS ${VKOP_CUDA_ATTN_PTX_H})
     # tcgen05 (Blackwell SM100/SM101 UMMA): a CUBIN, not PTX. The driver's PTX
     # JIT rejects tcgen05 instructions, so this arm can only ship precompiled
     # SASS -- which makes it the one CUDA artifact here that is arch-locked.
@@ -2639,7 +2682,22 @@ if(VKOP_CUDA_BRIDGE)
         "VKOP_CUDA_GEMM_PTX_H=\"${VKOP_CUDA_GEMM_PTX_H}\"")
     target_compile_definitions(vkop PRIVATE
         "VKOP_CUDA_TMA_PTX_H=\"${VKOP_CUDA_TMA_PTX_H}\"")
+    # Decode attention. Its PTX is embedded behind its own define so a build
+    # that predates it (or a source tree without the kernel) still compiles --
+    # the bridge then reports the entry absent and the op keeps the Vulkan row
+    # kernel.
+    target_compile_definitions(vkop PRIVATE
+        "VKOP_CUDA_ATTN_PTX_H=\"${VKOP_CUDA_ATTN_PTX_H}\"")
+    # The same rep the PTX was built with. CudaBridge's eligibility gate reads
+    # it, so the two can never disagree (a mismatch would address the wrong
+    # query head, silently).
+    target_compile_definitions(vkop PRIVATE
+        VKOP_CUDA_ATTN_REP_VAL=${VKOP_CUDA_ATTN_REP}
+        VKOP_CUDA_ATTN_WARPS_VAL=${VKOP_CUDA_ATTN_WARPS})
     add_dependencies(vkop cuda_gemm_ptx)
+    if(VKOP_CUDA_ATTN_PTX_H)
+        add_dependencies(vkop cuda_attn_ptx)
+    endif()
 endif()
 if(MSVC)
     # The feature descriptors in VulkanDevice.cpp are built with designated

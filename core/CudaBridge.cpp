@@ -38,6 +38,14 @@
 // time. The bridge asks the *device* instead: does it load a module with these
 // entries.
 #include VKOP_CUDA_TMA_PTX_H
+// Decode attention (q_len == 1), its own PTX and its own module: the entry
+// names are independent of the GEMM's, and a tree without the kernel still
+// compiles -- attn_ptx_present() then reports false and the op keeps its
+// Vulkan row kernel.
+#ifdef VKOP_CUDA_ATTN_PTX_H
+#include VKOP_CUDA_ATTN_PTX_H
+#define VKOP_HAVE_ATTN_PTX 1
+#endif
 // The tcgen05 (Blackwell UMMA) blob, when this build produced one. It is a
 // CUBIN, not PTX: the driver's PTX JIT rejects tcgen05 instructions, so the SASS
 // must be precompiled for the target arch. Absent on any build whose CMake arch
@@ -83,6 +91,37 @@ bool tma_ptx_present() {
     const char *s = tma_ptx_text();
     return s && std::strstr(s, "vkop_gemm_tma_f16") != nullptr;
 }
+
+#if defined(VKOP_HAVE_ATTN_PTX)
+const char *attn_ptx_text() {
+    return reinterpret_cast<const char *>(kAttnDecodeF16Ptx);
+}
+// Present when the blob carries code at all. A build for an arch nvcc could not
+// target leaves only the comment header, so test for the entry, not emptiness.
+bool attn_ptx_present() {
+    const char *s = attn_ptx_text();
+    return s && std::strstr(s, "vkop_attn_decode_f16") != nullptr;
+}
+#else
+const char *attn_ptx_text() { return nullptr; }
+bool attn_ptx_present() { return false; }
+#endif
+
+// The GQA group size the embedded PTX was compiled for (CMake passes
+// VKOP_CUDA_ATTN_REP). The kernel's register use and its inner loop are both
+// specialised on it, so a shape whose Hq/Hkv differs cannot use this blob --
+// attn_decode_eligible is the single place that checks.
+#ifndef VKOP_CUDA_ATTN_REP_VAL
+#define VKOP_CUDA_ATTN_REP_VAL 2
+#endif
+#ifndef VKOP_CUDA_ATTN_WARPS_VAL
+#define VKOP_CUDA_ATTN_WARPS_VAL 8
+#endif
+constexpr int kAttnRep = VKOP_CUDA_ATTN_REP_VAL;
+constexpr int kAttnWarps = VKOP_CUDA_ATTN_WARPS_VAL;
+constexpr int kAttnD = 128;     // the kernel's one supported head_dim
+// Halves one lane owns; 32 lanes * 4 == a whole 128-wide row.
+constexpr int kAttnPer = kAttnD / 32;
 
 // The tcgen05 SASS blob accessor. The header (included at the top) defines
 // kTcgen05Cubin; without it the stub makes the check below false and the route
@@ -297,6 +336,26 @@ struct Module {
     VkCuFunctionNVX tma_nvx[2] = {};
     bool tma_ok = false;
 
+    // Decode attention: its own module, on both driver paths (the kernel is
+    // plain fp16 arithmetic plus one ex2.approx, so NV and NVX both take it).
+    // Optional -- a build without the kernel leaves these null and the op keeps
+    // its Vulkan row kernel.
+    VkCudaModuleNV attn_mod = VK_NULL_HANDLE;
+    VkCuModuleNVX attn_mod_x = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_nvx = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_comb_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_comb_nvx = VK_NULL_HANDLE;
+    bool attn_ok = false;
+    const void *attn_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_nvx)
+                   : reinterpret_cast<const void *>(attn_nv);
+    }
+    const void *attn_combine_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_comb_nvx)
+                   : reinterpret_cast<const void *>(attn_comb_nv);
+    }
+
     static int dtype_idx(GemmDType dt) { return static_cast<int>(dt); }
     // bf16 quantized-arm slot for a quantized dtype, or -1 if this dtype has no
     // bf16 entry. The seven quantized dtypes pack into 0..6; the dense 16-bit
@@ -403,8 +462,72 @@ std::mutex &cache_mu() {
     return *m;
 }
 
-Module *module_for(VulkanDevice *dev) {
-    VkDevice vk = dev->getLogicalDevice();
+// Load the decode-attention module and its two entries. Kept out of the GEMM's
+// module on purpose: the entry points are unrelated, and a GEMM PTX rebuilt for
+// a different arch should not decide whether attention runs. Returns false (and
+// leaves every handle null) when the kernel is not in this build or the driver
+// refuses the module -- both simply mean "keep the Vulkan row kernel".
+bool load_attn_module_nv(VkDevice vk, Module &m, PFN_vkCreateCudaModuleNV CM,
+                         PFN_vkCreateCudaFunctionNV CF, bool diag) {
+    if (!attn_ptx_present()) {
+        if (diag) fprintf(stderr, "[cuda] no decode-attention PTX in this build\n");
+        return false;
+    }
+    VkCudaModuleCreateInfoNV mci{};
+    mci.sType = VK_STRUCTURE_TYPE_CUDA_MODULE_CREATE_INFO_NV;
+    mci.pData = attn_ptx_text();
+    mci.dataSize = std::strlen(attn_ptx_text()) + 1;
+    if (CM(vk, &mci, nullptr, &m.attn_mod) != VK_SUCCESS) {
+        m.attn_mod = VK_NULL_HANDLE;
+        return false;
+    }
+    auto mk = [&](const char *name, VkCudaFunctionNV *out) {
+        VkCudaFunctionCreateInfoNV fci{};
+        fci.sType = VK_STRUCTURE_TYPE_CUDA_FUNCTION_CREATE_INFO_NV;
+        fci.module = m.attn_mod;
+        fci.pName = name;
+        if (CF(vk, &fci, nullptr, out) != VK_SUCCESS) {
+            *out = VK_NULL_HANDLE;
+            if (diag) fprintf(stderr, "[cuda] attn function %s failed\n", name);
+            return false;
+        }
+        return true;
+    };
+    return mk("vkop_attn_decode_f16", &m.attn_nv) &&
+           mk("vkop_attn_combine_f16", &m.attn_comb_nv);
+}
+
+bool load_attn_module_nvx(VkDevice vk, Module &m, PFN_vkCreateCuModuleNVX CM,
+                          PFN_vkCreateCuFunctionNVX CF, bool diag) {
+    if (!attn_ptx_present()) {
+        if (diag) fprintf(stderr, "[cuda] no decode-attention PTX in this build\n");
+        return false;
+    }
+    VkCuModuleCreateInfoNVX mci{};
+    mci.sType = VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX;
+    mci.pData = attn_ptx_text();
+    mci.dataSize = std::strlen(attn_ptx_text()) + 1;
+    if (CM(vk, &mci, nullptr, &m.attn_mod_x) != VK_SUCCESS) {
+        m.attn_mod_x = VK_NULL_HANDLE;
+        return false;
+    }
+    auto mk = [&](const char *name, VkCuFunctionNVX *out) {
+        VkCuFunctionCreateInfoNVX fci{};
+        fci.sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX;
+        fci.module = m.attn_mod_x;
+        fci.pName = name;
+        if (CF(vk, &fci, nullptr, out) != VK_SUCCESS) {
+            *out = VK_NULL_HANDLE;
+            if (diag) fprintf(stderr, "[cuda] attn functionNVX %s failed\n", name);
+            return false;
+        }
+        return true;
+    };
+    return mk("vkop_attn_decode_f16", &m.attn_nvx) &&
+           mk("vkop_attn_combine_f16", &m.attn_comb_nvx);
+}
+
+Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice();
     std::lock_guard<std::mutex> lk(cache_mu());
     auto &slot = cache()[vk];
     if (slot)
@@ -486,6 +609,8 @@ Module *module_for(VulkanDevice *dev) {
             m.tb_nvx[1] = VK_NULL_HANDLE;
         if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nvx, true))
             m.s8x8_nvx = VK_NULL_HANDLE;
+        // Decode attention, from its own module. Optional like the siblings.
+        m.attn_ok = load_attn_module_nvx(vk, m, CM, CF, diag);
         // bf16 quantized arms -- optional, like the transB siblings: a blob
         // from before them leaves the slot null and such a node declines.
         {
@@ -594,6 +719,8 @@ Module *module_for(VulkanDevice *dev) {
         m.tb_nv[1] = VK_NULL_HANDLE;
     if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nv, true))
         m.s8x8_nv = VK_NULL_HANDLE;
+    // Decode attention, from its own module. Optional like the siblings.
+    m.attn_ok = load_attn_module_nv(vk, m, CM, CF, diag);
     {
         static const char *kQbf[] = {
             "vkop_gemm_s8_bf16_swz",   "vkop_gemm_e4m3_bf16_swz",
@@ -1080,6 +1207,121 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
         ri.param_count = sizeof(rparams) / sizeof(rparams[0]);
         ri.params = rparams;
         m->launch(cmd, m->red_handle(g.dtype, g.act_bf16), ri);
+    }
+}
+
+// ---- decode attention (q_len == 1) ----------------------------------------
+
+bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    // The kernel is compiled for exactly one head_dim and one GQA group size;
+    // a shape outside them would be read at the wrong stride, so refuse rather
+    // than approximate. Hq % Hkv == 0 is what makes the group uniform.
+    if (D != kAttnD || Hq <= 0 || Hkv <= 0 || L <= 0) return false;
+    if (Hq % Hkv != 0 || Hq / Hkv != kAttnRep) {
+        if (diag)
+            fprintf(stderr, "[cuda] attn decline: rep=%d, kernel built for %d\n",
+                    Hkv > 0 ? Hq / Hkv : 0, kAttnRep);
+        return false;
+    }
+    Module *m = module_for(dev);
+    if (!m->ok || !m->attn_ok || !m->attn_handle() || !m->attn_combine_handle()) {
+        if (diag) fprintf(stderr, "[cuda] attn decline: module ok=%d attn=%d\n",
+                          (int)m->ok, (int)m->attn_ok);
+        return false;
+    }
+    return true;
+}
+
+int attn_decode_splits(int Hkv, int L, int sms) {
+    if (Hkv <= 0 || L <= 0 || sms <= 0) return 1;
+    // Aim for TWO workgroups per SM, and never cut a slice below a couple of
+    // rows per warp (the kernel walks ATTN_WARPS rows at a time, so a slice
+    // shorter than that leaves warps idle every step).
+    //
+    // Two per SM, not one: the kernel is a streaming reduction with no
+    // intra-block pipeline, so a single block per SM stalls on every memory
+    // wait. Measured on b3 (RTX 4000 Ada, 48 SMs, 8 KV heads => 96 blocks at
+    // this setting), attention GPU time at L = 2048 / 4096 / 8192:
+    //   1 block/SM  (splits 6)  0.055  0.175  0.399 ms
+    //   2 blocks/SM (splits 12) 0.030  0.042  0.074 ms
+    //   4 blocks/SM (splits 24) 0.034  0.044  0.080 ms
+    // so the knee is at 2 and going further only adds combine traffic.
+    constexpr int kBlocksPerSm = 2;
+    constexpr int kMinRowsPerSlice = kAttnWarps * 2;
+    const int target = sms * kBlocksPerSm;
+    int want = (target + Hkv - 1) / Hkv;
+    if (want < 1) want = 1;
+    if (want > L / kMinRowsPerSlice) want = L / kMinRowsPerSlice;
+    if (want < 1) want = 1;
+    return want;
+}
+
+void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
+                     VkCommandBuffer cmd) {
+    Module *m = module_for(dev);
+    if (!m->ok || !m->attn_ok) return;
+    const void *fn = m->attn_handle();
+    if (!fn) return;
+    int splits = a.splits > 0 ? a.splits : 1;
+
+    // One launch does the whole decode attention: each block appends its own KV
+    // head's fresh rows into the cache and __syncthreads()es before reading
+    // them. Splitting append and attention into two launches looks cleaner but
+    // is wrong -- two CUDA launches recorded into one Vulkan command buffer are
+    // NOT ordered by vkCmdPipelineBarrier, and the read raced the append
+    // (measured: 3.5e-3 error against a 2e-5 Vulkan baseline).
+    //
+    // Parameters are scalars, one per kernel parameter, like the GEMM kernels.
+    // Passing a by-value struct here hung the GPU.
+    uint64_t pq = a.q, pk = a.k, pv = a.v, pout = a.out, ppart = a.part;
+    uint64_t pmask = a.mask;
+    uint64_t pknew = a.knew, pvnew = a.vnew;
+    int32_t pHq = a.Hq, pHkv = a.Hkv, pL = a.L, pD = a.D, pHp = a.hpitch;
+    int32_t pS = a.S, ppast = a.kv_past;
+    int32_t psp = splits, pHasMask = a.has_mask;
+    float psc = a.scale, pvs = a.vscale;
+    // Must match the flattened parameter list of vkop_attn_decode_f16:
+    // q,k,v,mask,out,part,Hq,Hkv,L,D,hpitch,knew,vnew,S,kv_past,splits,
+    // has_mask,scale,vscale.
+    const void *params[] = {&pq,   &pk,   &pv,   &pmask, &pout,  &ppart,
+                            &pHq,  &pHkv, &pL,   &pD,    &pHp,   &pknew,
+                            &pvnew, &pS,  &ppast, &psp,  &pHasMask, &psc,
+                            &pvs};
+    Launch li;
+    li.gx = (uint32_t)a.Hkv;
+    li.gy = (uint32_t)splits;
+    li.bx = (uint32_t)(kAttnWarps * 32);
+    // Zero: the kernel's cross-warp merge tables are STATIC __shared__ (they
+    // are sized by ATTN_WARPS, not by the launch), so any dynamic bytes here
+    // would be added on top and could push the block past the limit.
+    li.smem = 0;
+    li.param_count = sizeof(params) / sizeof(params[0]);
+    li.params = params;
+    m->launch(cmd, fn, li);
+
+    if (splits > 1) {
+        // Same intra-pair ordering as the GEMM's reduce: the combine reads the
+        // partials the launch above just wrote.
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        uint64_t ppart2 = a.part, pout2 = a.out;
+        int32_t pHq2 = a.Hq, pD2 = a.D, psp2 = splits;
+        float pvs2 = a.vscale;
+        const void *cparams[] = {&ppart2, &pout2, &pHq2, &pD2, &psp2, &pvs2};
+        Launch ci;
+        ci.gx = (uint32_t)a.Hq;
+        ci.bx = 32;
+        ci.smem = 0;
+        ci.param_count = sizeof(cparams) / sizeof(cparams[0]);
+        ci.params = cparams;
+        m->launch(cmd, m->attn_combine_handle(), ci);
     }
 }
 

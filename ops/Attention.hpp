@@ -4,6 +4,7 @@
 
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
+#include "core/CudaBridge.hpp"
 #include "core/MetalBridge.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -350,8 +351,8 @@ class AttentionBuffer : public BufferFactory {
     // readback has moved to refresh_dynamic_params(), which the runtime calls
     // on every round INCLUDING replayed ones. So a replay skips nothing.
     bool did_host_work_last_round() const override {
-        // A Metal 4 round is encoded on the host (try_metal4).
-        if (metal_last_) return true;
+        // A Metal 4 or CUDA round is encoded on the host.
+        if (metal_last_ || cuda_attn_last_) return true;
         return host_work_observed_ ? host_work_last_round_ : !dyn_live_;
     }
     // Replayability. The PC used to carry kv_len / kv_past, both of which grow
@@ -372,7 +373,7 @@ class AttentionBuffer : public BufferFactory {
     // dispatch whose PC bakes kv_len/kv_past, so it reports "changes" for as
     // long as the last execute() took that route.
     bool recording_changes_per_round() const override {
-        return !dyn_live_ || flash_cache_last_ || metal_last_;
+        return !dyn_live_ || flash_cache_last_ || metal_last_ || cuda_attn_last_;
     }
 
     // The per-round half of the above: refresh the parameter SSBO and the
@@ -622,6 +623,7 @@ class AttentionBuffer : public BufferFactory {
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) override {
         // Inputs: 0=Q, 1=K, 2=V, then [cache,] [mask].
         metal_last_ = false;
+        cuda_attn_last_ = false;
         auto q_shape = inputs[0]->getShape();
         auto k_shape = inputs[1]->getShape();
         const bool has_cache = has_cache_ != 0;
@@ -1289,6 +1291,15 @@ class AttentionBuffer : public BufferFactory {
         if (try_metal4(outputs, pc, rank3, seq_major, has_cache, has_mask,
                        v_comp_count, batch, heads, kv_heads, seq, kv_len,
                        head_dim)) {
+            return;
+        }
+        // Decode (q_len == 1) through the CUDA kernel, when this build embeds
+        // it and the device can launch it. Same shape of decision as the Metal
+        // route above: a self-contained alternative encoding for the case where
+        // the Vulkan kernel is bandwidth-starved.
+        if (try_cuda_decode(outputs, pc, rank3, seq_major, has_cache, has_mask,
+                            v_comp_count, batch, heads, kv_heads, seq, kv_len,
+                            head_dim)) {
             return;
         }
         if (use_flash && use_flash_split) {
@@ -2258,6 +2269,131 @@ class AttentionBuffer : public BufferFactory {
         return true;
     }
 
+    // ---- decode attention through VK_NV_cuda_kernel_launch ----
+    // q_len == 1 over a long history is a GEMV whose whole cost is streaming K
+    // and V, and the Vulkan row kernel spends that budget at 50-91 GB/s against
+    // a 294 GB/s cold-cache ceiling (measured on b3, L=512..4096). The CUDA
+    // kernel serves a KV head's whole GQA group from one workgroup and reaches
+    // 90-98% of the ceiling -- 3.3x the row kernel at L=4096.
+    //
+    // The eligibility is a pure function of the shapes plus the device, so the
+    // plan (refresh_dynamic_params) and the recording agree; what moves between
+    // rounds is only kv_len, which this kernel takes from the LIVE cache shape.
+    bool try_cuda_decode(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                         const AttentionPC &pc, bool rank3, bool seq_major,
+                         bool has_cache, bool has_mask, int v_comp_count,
+                         int batch, int heads, int kv_heads, int seq,
+                         int kv_len, int head_dim) {
+        if (cuda_attn_unavailable_) return false;
+        // This is the DECODE decode path: one query row, no causal mask (with a
+        // single row every history position is visible), no component V, and a
+        // plain fp16 cache that present aliases (the driver's shared buffer).
+        // A ring rotates the addressing and an fp8/NVFP4 cache changes the row
+        // width, so both keep the Vulkan kernel.
+        const auto ek = outputs[0]->elem_kind();
+        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 ||
+            !has_cache || seq != 1 || batch != 1 || (rank3 && !seq_major) ||
+            v_comp_count != 0 || ring_ != 0 ||
+            pc.inplace == 0 || pc.cache_fp8 != 0 || pc.ring != 0 ||
+            kv_heads <= 0 || heads % kv_heads != 0 || head_dim != 128) {
+            return false;
+        }
+        // Causal is fine (a single row sees everything) and so is an additive
+        // mask: on one query row it is a per-history-position addend the
+        // kernel applies after the scale. mask_causal_ on one row is a no-op.
+        if (!cuda::attn_decode_eligible(m_dev_.get(), heads, kv_heads, kv_len,
+                                        head_dim)) {
+            cuda_attn_unavailable_ = true;
+            return false;
+        }
+        // objs_ = Y, Q, K, V, mask|dummy, cache_in, cache_out (bound above).
+        // With `present` aliasing the past, cache_out IS cache_in, and it is
+        // the buffer the fresh rows were just written into: K/V live at slot 0
+        // and 1 of the last axis, at the CAPACITY pitch, not at kv_len.
+        auto buf = [&](int i) {
+            return std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        };
+        cuda::AttnDecodeF16 a;
+        a.q = buf(1) ? buf(1)->getDeviceAddress() : 0;
+        auto cache = buf(6);
+        a.k = cache ? cache->getDeviceAddress() : 0;
+        if (!a.q || !a.k) return false;
+        // `src_stride` is the cache's row CAPACITY in ROWS; the kernel indexes
+        // K/V in ELEMENTS, so the head pitch it needs is capacity*D halves.
+        // Passing the row count would make every head past the first read at a
+        // 128x-too-small offset -- silently wrong, not a crash.
+        const long cap_rows = pc.src_stride;
+        const long hpitch_elems = cap_rows * head_dim;
+        a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *
+                                      (long)sizeof(uint16_t));
+        a.out = buf(0) ? buf(0)->getDeviceAddress() : 0;
+        if (!a.out) return false;
+        a.Hq = heads;
+        a.Hkv = kv_heads;
+        a.L = kv_len;
+        a.D = head_dim;
+        a.hpitch = (int)hpitch_elems;
+        // The fresh rows this round must land in the cache before attention
+        // reads it: the Vulkan dispatch carried that write in its grid tail
+        // (attention.comp's copy_cache), and skipping it here would leave the
+        // cache at the prefill's values.
+        a.knew = buf(2) ? buf(2)->getDeviceAddress() : 0;
+        a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
+        a.S = seq;
+        a.kv_past = pc.kv_past;
+        if (!a.knew || !a.vnew) return false;
+        // The additive mask, when the graph supplies one. On a single query row
+        // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
+        // is exactly the [1,1,1,kv] shape the kernel indexes linearly.
+        a.mask = 0;
+        a.has_mask = 0;
+        if (has_mask) {
+            auto mb = buf(4);
+            if (!mb || !mb->getDeviceAddress()) return false;
+            a.mask = mb->getDeviceAddress();
+            a.has_mask = 1;
+        }
+        a.scale = scale_;
+        a.vscale = 1.0f;
+        // The split count fills the device; its partials are device-local.
+        a.splits = cuda::attn_decode_splits(kv_heads, kv_len,
+                                            device_sm_estimate());
+        if (a.splits > 1) {
+            const size_t need = (size_t)a.splits * heads * (head_dim + 2) *
+                                sizeof(float);
+            if (!cuda_attn_part_ || cuda_attn_part_bytes_ < need) {
+                cuda_attn_part_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, need, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                cuda_attn_part_bytes_ = need;
+            }
+            if (!cuda_attn_part_) return false;
+            a.part = cuda_attn_part_->getDeviceAddress();
+            if (!a.part) return false;
+        }
+        cuda::attn_decode_f16(m_dev_.get(), a, m_cmd_->get());
+        m_cmd_->fullMemoryBarrier();
+        cuda_attn_last_ = true;
+        route_tag_ = "cuda_decode";
+        splits_last_ = a.splits > 1 ? a.splits : 0;
+        return true;
+    }
+
+    // How many workgroups the split should aim the grid at. Vulkan does not
+    // report SM count, so this is a fixed target rather than a per-device
+    // number: 48 is b3 (RTX 4000 Ada, where the split was measured) and is a
+    // sound value for the Ada/Hopper parts this extension needs anyway. Too
+    // high only adds combine traffic (which is one pass over Hq*D floats), and
+    // too low leaves SMs idle, so an approximate SM count is not a correctness
+    // risk either way.
+    static int device_sm_estimate() {
+        static const int v = [] {
+            const char *e = std::getenv("VKOP_CUDA_ATTN_SMS");
+            return e ? std::atoi(e) : 48;
+        }();
+        return v > 0 ? v : 48;
+    }
+
     // ---- kv16: K/V converted to fp16 once, before the bf16 flash kernel ----
     // The flash kernel stages each 32-row K/V tile once per 64-row Q block,
     // and under -DACT_BF16 every staging decodes bf16, scans the tile max
@@ -2823,6 +2959,17 @@ class AttentionBuffer : public BufferFactory {
     std::shared_ptr<VulkanBuffer> split_buf_;
     std::unique_ptr<VulkanPipeline> split_pipe_;
     VkDescriptorSet split_ds_[vkop::kInflight] = {nullptr};
+    // Decode attention through VK_NV_cuda_kernel_launch (core/CudaBridge.hpp).
+    // Its partials, when the history is split, must be DEVICE-LOCAL for the same
+    // reason the CUDA GEMM's are: a host-visible scratch round trip would cost
+    // more than the kernel saves.
+    std::shared_ptr<VulkanBuffer> cuda_attn_part_;
+    size_t cuda_attn_part_bytes_ = 0;
+    bool cuda_attn_unavailable_ = false;
+    // Set when the CUDA decode kernel recorded this round. Like metal_last_ it
+    // means the segment is not round-invariant: the launch bakes kv_len into
+    // its argument block, so a replay would read a stale history length.
+    bool cuda_attn_last_ = false;
 };
 
 // PIMPL façade. Buffer-only (no image impl), like RMSNorm.

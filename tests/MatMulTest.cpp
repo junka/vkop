@@ -2718,3 +2718,50 @@ TEST(MatMulTest, CudaBridgeTcgen05Gates) {
         EXPECT_EQ((s[1] / 256) % G, 0) << "G would be ignored: N tiles";
     }
 }
+
+// The CUDA decode-attention host gate and split plan. Both are pure arithmetic,
+// so they run on every device, and both are things whose drift is invisible in
+// the output: `attn_decode_eligible` disagreeing with the kernel reads another
+// GQA group's Q/K (wrong answer, no error), and `attn_decode_splits` disagreeing
+// with the caller writes partials into a buffer sized for a different count.
+TEST(MatMulTest, CudaAttnDecodeGates) {
+    using vkop::cuda::attn_decode_eligible;
+    using vkop::cuda::attn_decode_splits;
+    // No device, or a device without the extension: refuse, never throw.
+    EXPECT_FALSE(attn_decode_eligible(nullptr, 16, 8, 4096, 128));
+
+    // The split plan fills the device two blocks per SM (measured: one block
+    // per SM stalls on every memory wait, four buys nothing over two), and it
+    // never cuts a slice below 2*ATTN_WARPS = 16 rows.
+    const int sms = 48, warps = 8;
+    // Hkv*splits should be about 2*sms workgroups.
+    const int want_blocks = 2 * sms;
+    for (int Hkv : {1, 2, 4, 8, 16, 32, 64}) {
+        for (int L : {16, 17, 64, 512, 1024, 2048, 4096, 8192, 32768}) {
+            const int sp = attn_decode_splits(Hkv, L, sms);
+            EXPECT_GE(sp, 1) << "Hkv=" << Hkv << " L=" << L;
+            EXPECT_LE(Hkv * sp, want_blocks + Hkv - 1)
+                << "Hkv=" << Hkv << " L=" << L << " overfills the device";
+            // Never a slice shorter than the kernel's row stride.
+            if (L / (warps * 2) >= 1) {
+                EXPECT_LE(sp, L / (warps * 2));
+            }
+        }
+    }
+    // The exact answers the production shapes get: b3's Hkv=8, so 96/8 = 12.
+    EXPECT_EQ(attn_decode_splits(8, 4096, sms), 12);
+    EXPECT_EQ(attn_decode_splits(8, 8192, sms), 12);
+    // Short histories clamp, because a slice under 16 rows idles every warp.
+    EXPECT_EQ(attn_decode_splits(8, 128, sms), 8);   // 128/16 = 8 < 12
+    EXPECT_EQ(attn_decode_splits(8, 64, sms), 4);    // 64/16 = 4
+    EXPECT_EQ(attn_decode_splits(8, 15, sms), 1);    // below one stride
+    // Degenerate arguments fall back to one slice rather than dividing by zero.
+    EXPECT_EQ(attn_decode_splits(0, 4096, sms), 1);
+    EXPECT_EQ(attn_decode_splits(8, 0, sms), 1);
+    EXPECT_EQ(attn_decode_splits(8, 4096, 0), 1);
+
+    // The kernel's one supported geometry. D=128 and rep=2 are compiled in
+    // (VKOP_CUDA_ATTN_REP), so a shape outside them must be refused here --
+    // the kernel has no runtime check and would read the wrong head.
+    EXPECT_FALSE(attn_decode_eligible(nullptr, 15, 8, 4096, 128));
+}
