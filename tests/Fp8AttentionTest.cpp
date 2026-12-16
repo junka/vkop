@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -190,7 +191,13 @@ std::vector<double> f8_attn_ref(const F8Tensor &q, const F8Tensor &k, const F8Te
     for (int h = 0; h < H; ++h) {
         const int hkv = h / rep;
         for (int i = 0; i < S; ++i) {
-            std::vector<double> p(kv, 0.0);
+            // A causal miss must be -inf, NOT left at the 0.0 the vector was
+            // initialised with: 0 beats every real (negative) score, so a
+            // skipped column wins the softmax instead of being excluded. The
+            // 16-tile causal case is the one that exposes it -- a two-tile
+            // shape masks too few columns for the error to clear the
+            // tolerance. Same defect the int8 suite's reference had.
+            std::vector<double> p(kv, -std::numeric_limits<double>::infinity());
             double mx = -1e300;
             for (int j = 0; j < kv; ++j) {
                 if (causal && j > (kv - S) + i) continue;
@@ -206,7 +213,9 @@ std::vector<double> f8_attn_ref(const F8Tensor &q, const F8Tensor &k, const F8Te
             }
             double sum = 0.0;
             for (int j = 0; j < kv; ++j) {
-                p[j] = mx <= -1e299 ? 0.0 : std::exp(p[j] - mx);
+                p[j] = (mx <= -1e299 || !std::isfinite(p[j]))
+                           ? 0.0
+                           : std::exp(p[j] - mx);
                 sum += p[j];
             }
             for (int d = 0; d < D; ++d) {
