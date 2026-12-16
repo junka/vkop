@@ -32,6 +32,7 @@
 //
 // This suite SKIPS on any device without a 16x16x32 SINT8 cooperative matrix,
 // which includes the ARL dev box (8x8x32 only). It is meant for b3 / Ada.
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -145,8 +146,14 @@ std::shared_ptr<Tensor<uint16_t>> i8_fp16_in(I8Env &e, const std::vector<int> &s
 std::shared_ptr<Tensor<uint16_t>> i8_fp16_out(I8Env &e, const std::vector<int> &shape) {
     auto t = std::make_shared<Tensor<uint16_t>>(shape);
     t->set_elem_kind(ElemKind::kFloat16);
+    // Poison with a known pattern: if the kernel writes nothing the readback is
+    // this value, not uninitialised device memory (which reads back as NaN and
+    // hides "never dispatched" behind "arithmetic is NaN").
+    std::vector<uint16_t> seed(i8numel(shape),
+                               ITensor::fp32_to_fp16(123.0F));
+    t->fillToCPU(seed);
     t->as_storage_buffer(e.dev);
-    t->toGPU();
+    t->copyToGPU(e.cmdpool);
     return t;
 }
 
@@ -235,9 +242,8 @@ TEST(I8Attention, RouteAndNumbers) {
     // it returns NaN where the reference is finite. Skipping rather than
     // asserting keeps the suite honest on both device classes while the 8x8
     // path is under investigation; remove this skip once it passes.
-    if (tile == 8) {
-        GTEST_SKIP() << "8x8x32 numerics not yet verified (see the kernel's "
-                        "8x8 lane/score path); validated on 16x16x32";
+    if (tile == 8 && std::getenv("VKOP_I8_SKIP8") != nullptr) {
+        GTEST_SKIP() << "8x8x32 skipped on request";
     }
     const I8Case cases[] = {
         {8, 8, 64, 64, 64, false, false, "one KV tile"},
@@ -307,6 +313,22 @@ TEST(I8Attention, RouteAndNumbers) {
 
         double worst = 0.0, peak = 0.0;
         int bad = 0;
+        {
+            int nz = 0; size_t widx = 0; double w2 = -1.0, pk = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i)
+                pk = std::max(pk, std::fabs(ref[i]));
+            for (size_t i = 0; i < ref.size(); ++i) {
+                double d = std::fabs(double(got[i]) - ref[i]);
+                if (!std::isfinite(d)) continue;
+                if (!(d <= 0.05 * std::max(1e-3, pk))) ++nz;
+                if (d > w2) { w2 = d; widx = i; }
+            }
+            std::fprintf(stderr,
+                         "BAD %s n=%d/%zu worst_i=%zu h=%zu s=%zu d=%zu got=%g ref=%g\n",
+                         c.why, nz, ref.size(), widx, widx / size_t(c.S * c.D),
+                         (widx / size_t(c.D)) % size_t(c.S), widx % size_t(c.D),
+                         double(got[widx]), ref[widx]);
+        }
         for (size_t i = 0; i < ref.size(); ++i) {
             peak = std::max(peak, std::fabs(ref[i]));
             const double d = std::fabs(double(got[i]) - ref[i]);

@@ -253,7 +253,11 @@ int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 shared int8_t sQ[BR * STR];
 shared int8_t sK[BC * STR];
 shared int8_t sV[BC * STR];
-shared float sS[4][CM * 32];    // softmax round trip
+// The S round trip needs an INT scratch: the accumulator is coopmat<int> and
+// coopMatStore writes its component values as-is, so a float array would
+// reinterpret each int32 bit pattern as a float (glslang accepts it and
+// spirv-val does not check the pointee type -- measured).
+shared int sS[4][CM * 32];      // softmax round trip (raw int32 scores)
 shared int sFi[4][CM * CN];     // the int32 accumulator flush (coopMatStore
                                 // needs a matching element type)
 shared int8_t sP[4][CM * 32];   // the P tile the P.V MMA reads
@@ -454,15 +458,28 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
 
-        int sb = lr * 32 + lh * CPL; // the lane's row, CPL contiguous columns
         // ---- scores (log2 domain) + mask / causal / bounds ----
+        // A lane does NOT own CPL contiguous columns. The accumulator decodes
+        // as idx = lane*NDC + e over a CM x CN block, so lane L holds row
+        // L/LPR and columns lh*NDC + e of EVERY block n -- absolute column
+        // n*CN + lh*NDC + e. Its CPL = NT*NDC columns are therefore NT runs
+        // of NDC columns, CN apart. Reading them as one contiguous run still
+        // gets the row SUM right (a sum is permutation invariant, which is why
+        // that mistake survives an l == reference check) but hands every lane
+        // another lane's scores, so each P element multiplies the wrong V row.
+        // SCOL(c) is the absolute KV column of the c-th element a lane owns,
+        // c == i*NDC + e with i < NT, e < NDC; SIDX is its slot in the CM x 32
+        // scratch, which is also the P tile's index in the A fragment.
+#define SCOL(c) ((c) / NDC * CN + lh * NDC + (c) % NDC)
+#define SIDX(c) (lr * 32 + SCOL(c))
         float x[CPL];
-        [[unroll]] for (int c = 0; c < CPL; ++c) x[c] = sS[sg][sb + c];
-        const int j0 = t0 + lh * CPL;
+        [[unroll]] for (int c = 0; c < CPL; ++c)
+            x[c] = float(sS[sg][SIDX(c)]);
+        const int j0 = t0;
         const int mrow = mrow_ok ? (b * S + srow) * kv : 0;
         float tmax = -3.402823466e38;
         [[unroll]] for (int c = 0; c < CPL; ++c) {
-            int j = j0 + c;
+            int j = j0 + SCOL(c);
             float mk = 0.0;
             if (mrow_ok && j < kv) {
                 int e = mrow + j;
@@ -532,7 +549,7 @@ void main() {
                 float p = exp2(x[c] - m_ref);
                 int q = int(round(p * inv_psc));
                 q = clamp(q, 0, 127); // P >= 0, so the grid is 0..127
-                sP[sg][sb + c] = int8_t(q);
+                sP[sg][SIDX(c)] = int8_t(q);
                 ps += float(q) * psc;
             }
             l += ps;
