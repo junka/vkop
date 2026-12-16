@@ -1,0 +1,1082 @@
+"""The attention family.
+
+The MatMul/Softmax/MatMul fold, the KV-cache rewire, the seq-major head fold,
+the QKV component split, and the constant-index Gather fold the KV round
+depends on.
+"""
+
+import numpy as np
+from onnx import numpy_helper, TensorProto
+
+try:
+    from ..dag import Node
+except ImportError:  # flat-module layout
+    from dag import Node
+
+# `FusionOptimizer` is bound into this module's globals by optimizer.py once the
+# aggregate class exists (see the bottom of that file). The pass bodies below
+# spell shared helpers as `FusionOptimizer.<helper>`, which is a global lookup
+# here, so that binding is all they need.
+
+
+class AttentionFusionPasses:
+    @staticmethod
+    def match_const_index_gather(dag_model):
+        matches = []
+        producer, _consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        for node in dag_model.nodes.values():
+            if node.op_type != "Gather" or len(node.inputs) < 2 or not node.outputs:
+                continue
+            # 三条改写都会改这个张量的来源（换算子 / 变初始器），graph 输出的
+            # 声明对它敏感，不碰。
+            if any(o["name"] in graph_outputs for o in node.outputs):
+                continue
+            idx = FusionOptimizer._guard_const_array(
+                node.inputs[1]["name"], dag_model, producer)
+            if idx is None or idx.dtype.kind not in "iu" or idx.ndim > 1:
+                continue
+            in_shape = list(node.inputs[0].get("shape") or [])
+            if not in_shape or len(idx.reshape(-1)) != idx.size:
+                continue
+            axis = FusionOptimizer._gather_axis(node, len(in_shape))
+            if not (0 <= axis < len(in_shape)):
+                continue
+            matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_const_index_gather(dag_model, match) -> bool:
+        node = match["node"]
+        if node.name not in dag_model.nodes:
+            return False
+        producer = FusionOptimizer._ProducerLookup(dag_model)
+        data_ref = node.inputs[0]
+        data_name = data_ref["name"]
+        out_name = node.outputs[0]["name"]
+        in_shape = list(data_ref.get("shape") or [])
+        idx = FusionOptimizer._guard_const_array(
+            node.inputs[1]["name"], dag_model, producer)
+        if idx is None or idx.dtype.kind not in "iu" or idx.ndim > 1 or not in_shape:
+            return False
+        axis = FusionOptimizer._gather_axis(node, len(in_shape))
+        if not (0 <= axis < len(in_shape)):
+            return False
+
+        # (3) 常量表：转换期切片物化，表和节点一起消失。
+        #     标量索引 + 一维表 → 结果是 rank-0，而 0 维初始器在 C++ 端
+        #     Tensor<T> 里 size_ = 0（数据会丢），这种形状留给 (1)/(2) 与
+        #     ConstantFolder。
+        if not (idx.ndim == 0 and len(in_shape) == 1) \
+                and out_name not in dag_model.initializers:
+            try:
+                table = FusionOptimizer._guard_const_array(
+                    data_name, dag_model, producer)
+            except Exception as e:
+                table = None
+                print(f"[fold_const_index_gather] table '{data_name}' "
+                      f"undecodable ({e}); keeping Gather '{node.name}'")
+            graph_inputs = {i["name"] for i in getattr(dag_model, "inputs", [])}
+            if (table is not None and table.size
+                    and data_name not in graph_inputs
+                    and not FusionOptimizer._tensor_refs_elsewhere(
+                        dag_model, data_name, node.name)):
+                taken = np.ascontiguousarray(np.take(table, idx, axis=axis))
+                dag_model.initializers[out_name] = numpy_helper.from_array(
+                    taken, out_name)
+                del dag_model.nodes[node.name]
+                if data_name in dag_model.initializers:
+                    del dag_model.initializers[data_name]
+                else:
+                    src = producer.get(data_name)
+                    if src is not None and src.name in dag_model.nodes:
+                        del dag_model.nodes[src.name]
+                print(f"Materialized const-index Gather '{node.name}' -> "
+                      f"initializer '{out_name}' ({list(table.shape)} "
+                      f"{table.dtype} -> {list(taken.shape)}; table "
+                      f"'{data_name}' dropped)")
+                return True
+
+        # (1) 单位长度 axis + 标量索引 → Squeeze（唯一的等价去维）。
+        if idx.ndim == 0 and in_shape[axis] == 1:
+            axes_name = f"{node.name}/squeeze_axes"
+            if axes_name not in dag_model.initializers:
+                dag_model.initializers[axes_name] = numpy_helper.from_array(
+                    np.array([axis], dtype=np.int64), axes_name)
+            dag_model.nodes[node.name] = Node(
+                op_type="Squeeze",
+                name=node.name,
+                attributes={},
+                inputs=[dict(data_ref),
+                        {"name": axes_name, "shape": [1],
+                         "dtype": TensorProto.INT64}],
+                outputs=[node.outputs[0]],
+            )
+            print(f"Folded const-index Gather '{node.name}' -> Squeeze"
+                  f"(axes=[{axis}]) (axis {axis} of {in_shape} has extent 1)")
+            return True
+
+        # (2) 索引恰是 [0..n-1] → Identity：删节点，消费者改接 data。
+        if (idx.ndim == 1 and in_shape[axis] == int(idx.size)
+                and np.array_equal(np.arange(idx.size, dtype=idx.dtype),
+                                   idx.reshape(-1))
+                and out_name not in getattr(dag_model, "causal_mask_inputs", ())):
+            for other in dag_model.nodes.values():
+                if other.name == node.name:
+                    continue
+                for inp in other.inputs:
+                    if inp["name"] == out_name:
+                        inp["name"] = data_name
+            del dag_model.nodes[node.name]
+            print(f"Folded identity Gather '{node.name}' (indices "
+                  f"0..{idx.size - 1} over axis {axis}) -> '{data_name}'")
+            return True
+
+        return False
+
+    @staticmethod
+    def match_attention(dag_model):
+        """Match the *post-fold* fused-attention subgraph.
+
+        The pattern (scale and mask optional; the scale must be *inside* the
+        mask Add, which is the order every real export uses):
+
+              Q         K          V
+              |         |          |
+              |     [Transpose]?   |
+              \\        |          |
+               MatMul_qk           |
+                  |                |
+              [Mul/Div(scale)]     |    (HF: QK^T * head_dim**-0.5)
+              [Add(att_mask)]      |    (HF: + attention_bias)
+                  |                |
+               Softmax             |
+                  \\               /
+                   -----MatMul_v--
+                          |
+                          Y
+
+        Emits ``Attention(Q, K, V[, mask]) -> Y``, deleting the scale Mul/Div,
+        the mask Add, the Softmax, both MatMuls and an unfolded K Transpose.
+        ``softmax((QK^T + mask) * s)`` is *not* this pattern — the kernel
+        scales QK^T only, so it declines and the MatMul epilogue keeps it.
+
+        Two properties this matcher must have:
+
+        * **Sound.** Every node it deletes is checked single-consumer first.
+          The version this replaced checked none of that, required a scale-only
+          Q path *and* a scale+transpose K path (so it never matched a modern
+          graph, which scales QK^T after the MatMul), and emitted an op the
+          runtime did not have. A fold here rewrites a live subgraph, so the
+          single-consumer invariant is what makes the deletion safe.
+        * **Bounded by what the kernel actually needs.** rank-4 ``[B,H,s,D]``
+          inputs, a static even head_dim <= 256 (the shader's compile-time
+          envelope), and consistent head counts. Everything else — batch, seq,
+          kv_len — is read from the bound tensors at execute() time, so the
+          decoder graph's symbolic ``[-1,16,-1,128]`` Q is fine and its 28
+          attention blocks route through this op. (The previous kernel staged
+          the whole KV row in shared memory and so declined anything symbolic;
+          the tiled/online-softmax kernel lifted that.)
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        def _single_consumer(name):
+            cs = consumers.get(name, [])
+            return cs[0][0] if len(cs) == 1 else None
+
+        def _to_float(v):
+            """A 1-element scalar as a python float, or None. Initializers
+            arrive as TensorProtos and folded Constants as ndarrays, but a
+            plain numpy scalar (np.float32) is neither an ndarray nor a
+            TensorProto, so fall back to float() rather than failing."""
+            if v is None:
+                return None
+            try:
+                import numpy as np
+
+                arr = v if isinstance(v, np.ndarray) else None
+                if arr is None:
+                    from onnx import numpy_helper
+
+                    arr = numpy_helper.to_array(v)
+                if arr.size == 1:
+                    return float(arr.reshape(-1)[0])
+            except Exception:
+                try:
+                    return float(v)
+                except Exception:
+                    return None
+            return None
+
+        def _scalar_const(node):
+            """(value, input_index) if node is a Mul/Div with a scalar
+            initializer/Constant operand, else None. Constant `value` attrs are
+            stored as ndarrays by the loader while initializers stay
+            TensorProtos — _to_float accepts both."""
+            for i, inp in enumerate(node.inputs):
+                v = _to_float(dag_model.initializers.get(inp["name"]))
+                if v is not None:
+                    return v, i
+                p = producer.get(inp["name"])
+                if p is not None and p.op_type == "Constant":
+                    val = p.attributes.get("value")
+                    if val is not None:
+                        v = _to_float(val)
+                        if v is not None:
+                            return v, i
+                    if "value_float" in p.attributes:
+                        return float(p.attributes["value_float"]), i
+            return None
+
+        def _is_scale_node(node):
+            return (node is not None and node.op_type in ("Mul", "Div")
+                    and len(node.inputs) == 2 and _scalar_const(node) is not None)
+
+        def _add_side(inp):
+            """Classify an Add operand: the QK data side feeds a MatMul or a
+            scale node; the mask side feeds anything else."""
+            p = producer.get(inp["name"])
+            if p is None:
+                return "mask"
+            if p.op_type == "MatMul" or _is_scale_node(p):
+                return "data"
+            return "mask"
+
+        def _dim_ok(got, want):
+            """A recorded dim matches unless both are concrete and differ
+            (<= 0 is the symbolic/unknown sentinel)."""
+            return got <= 0 or want <= 0 or got == want
+
+        matches = []
+        for softmax_node in list(dag_model.nodes.values()):
+            if softmax_node.op_type != "Softmax":
+                continue
+            if len(softmax_node.inputs) != 1 or len(softmax_node.outputs) != 1:
+                continue
+            sx_out = softmax_node.outputs[0]
+
+            # Softmax feeds exactly one MatMul: P @ V.
+            mm_v = _single_consumer(sx_out["name"])
+            if mm_v is None or mm_v.op_type != "MatMul":
+                continue
+            if int(mm_v.attributes.get("transB", 0) or 0) != 0:
+                continue
+            if len(mm_v.inputs) != 2:
+                continue
+            v_side = [i for i in mm_v.inputs if i["name"] != sx_out["name"]]
+            if len(v_side) != 1:
+                continue
+            v_input = v_side[0]
+
+            # Peel the optional scale / mask back down to the QK MatMul.
+            scale_val = 1.0
+            scale_node = None
+            add_node = None
+            mask_input = None
+            matmul_qk = None
+            data_name = softmax_node.inputs[0]["name"]
+            for _ in range(3):
+                p = producer.get(data_name)
+                if p is None:
+                    break
+                if p.op_type == "MatMul":
+                    matmul_qk = p
+                    break
+                if len(p.inputs) != 2:
+                    break
+                # p's output has at least one consumer (the node below); a
+                # _single_consumer() of None means zero *or* several, and
+                # deleting a node with several is the unsound case.
+                if _single_consumer(p.outputs[0]["name"]) is None:
+                    break
+                if p.op_type in ("Mul", "Div"):
+                    if scale_node is not None:
+                        break
+                    sc = _scalar_const(p)
+                    if sc is None:
+                        break
+                    val, idx = sc
+                    if p.op_type == "Div" and idx != 1:
+                        break  # Div(const, x) is not a scale
+                    scale_val = (scale_val * val if p.op_type == "Mul"
+                                 else scale_val / val)
+                    scale_node = p
+                    data_name = p.inputs[1 - idx]["name"]
+                elif p.op_type == "Add":
+                    # The kernel applies scale to QK^T only. Once a scale has
+                    # been peeled, this Add is *outside* it — softmax((QK^T +
+                    # mask) * s) scales the mask too, which this op cannot
+                    # reproduce (the mask is a runtime tensor). Decline; the
+                    # scale+bias MatMul epilogue keeps that form.
+                    if add_node is not None or scale_node is not None:
+                        break
+                    data = [i for i in p.inputs if _add_side(i) == "data"]
+                    masks = [i for i in p.inputs if _add_side(i) == "mask"]
+                    if len(data) != 1 or len(masks) != 1:
+                        break  # ambiguous: both look like data, or neither does
+                    add_node = p
+                    mask_input = masks[0]
+                    data_name = data[0]["name"]
+                else:
+                    break
+
+            if matmul_qk is None or len(matmul_qk.inputs) != 2:
+                continue
+            if _single_consumer(matmul_qk.outputs[0]["name"]) is None:
+                continue
+            # The kernel reads A in [.., rows, dim] and B in [.., dim, rows];
+            # a transA would hand it one of these already transposed and the
+            # head_dim check below would read the wrong axis.
+            if int(matmul_qk.attributes.get("transA", 0) or 0) != 0:
+                continue
+            if int(mm_v.attributes.get("transA", 0) or 0) != 0:
+                continue
+
+            # Q and K. transB=1 (fuse_transpose_into_matmul@85 folded K's
+            # transpose away) means B is the un-transposed [B,Hkv,kv,D] K —
+            # exactly what the op wants. Otherwise accept an explicit 4-D
+            # last-two-dims Transpose on B.
+            q_in = k_in = transpose_k = None
+            if int(matmul_qk.attributes.get("transB", 0) or 0) == 1:
+                q_in, k_in = matmul_qk.inputs[0], matmul_qk.inputs[1]
+            else:
+                tp = producer.get(matmul_qk.inputs[1]["name"])
+                if (tp is not None and tp.op_type == "Transpose"
+                        and len(tp.inputs) == 1
+                        and _single_consumer(tp.outputs[0]["name"]) is not None
+                        and list(tp.attributes.get("perm", [])) == [0, 1, 3, 2]):
+                    q_in, k_in, transpose_k = matmul_qk.inputs[0], tp.inputs[0], tp
+            if q_in is None:
+                continue
+            # The kernel reads Q/K/V in [B,H,s,D] with no further permute; a
+            # Transpose feeding any of them means the memory layout is
+            # something else, so decline.
+            if any(producer.get(t["name"]) is not None
+                   and producer[t["name"]].op_type == "Transpose"
+                   for t in (q_in, k_in, v_input)):
+                continue
+
+            q_shape = list(q_in.get("shape") or [])
+            k_shape = list(k_in.get("shape") or [])
+            v_shape = list(v_input.get("shape") or [])
+            if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4:
+                continue
+            # Batch/seq/kv may be symbolic (recorded as -1): the kernel reads
+            # them from the bound tensors at execute() time, so the decoder
+            # graph's [-1,16,-1,128] Q reaches the op. What must be static is
+            # what the shader's compile-time envelope depends on: head_dim
+            # (MAX_HD, even-for-half2) and the head counts' divisibility.
+            batch, num_heads, _seq, head_dim = q_shape
+            kb, num_kv_heads, kv_len, kd = k_shape
+            vb, vhkv, vkv, vd = v_shape
+            if head_dim <= 0 or head_dim > 256 or head_dim % 2 != 0:
+                continue
+            if kd != head_dim or vd != head_dim:
+                continue
+            if kb != batch or vb != batch:
+                continue
+            if vhkv != num_kv_heads or vkv != kv_len:
+                continue
+            if num_heads == 0 or num_kv_heads == 0 or kv_len == 0:
+                continue  # a genuinely empty dim, not a symbolic one
+            if (num_heads > 0 and num_kv_heads > 0
+                    and num_heads % num_kv_heads != 0):
+                continue
+
+            # The fused kernel reads the additive bias as ONE flat [B,S,kv]
+            # block, indexed (b*S+s)*kv + j. Only a [B,1,S,kv] bias (which is
+            # what HF exports and what the drivers ResizeInput per round) or a
+            # batch-1 [S,kv] matrix lives in that layout. A per-head
+            # [B,H,S,kv] bias, a [1,1,1,kv] row broadcast, or anything else
+            # addresses the wrong element — or runs off the end — and no later
+            # pass can see it. Declining the fusion keeps the graph's own
+            # QK^T + mask Add, which is correct. (Dims the converter baked to
+            # 1 are placeholders the driver resizes at run time, so this
+            # compares the *recorded* dims; the runtime re-checks the real
+            # element count and both are non-negative-or-unknown.)
+            if mask_input is not None:
+                m_shape = list(mask_input.get("shape") or [])
+                ok = False
+                if len(m_shape) == 4:
+                    mb, mh, ms, mkv = m_shape
+                    ok = (mh in (1, -1, 0) and _dim_ok(mb, batch)
+                          and _dim_ok(ms, _seq) and _dim_ok(mkv, kv_len))
+                elif len(m_shape) == 2 and batch == 1:
+                    ok = _dim_ok(m_shape[0], _seq) and _dim_ok(m_shape[1], kv_len)
+                if not ok:
+                    continue
+
+            nodes_to_delete = [matmul_qk, softmax_node, mm_v]
+            for extra in (add_node, scale_node, transpose_k):
+                if extra is not None:
+                    nodes_to_delete.append(extra)
+
+            matches.append({
+                "q_input": q_in,
+                "k_input": k_in,
+                "v_input": v_input,
+                "mask_input": mask_input,
+                "scale_val": scale_val,
+                "num_heads": num_heads,
+                "num_kv_heads": num_kv_heads,
+                "matmul_v": mm_v,
+                "nodes_to_delete": nodes_to_delete,
+            })
+
+        print(f"Found {len(matches)} attention patterns for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_attention(dag_model, match) -> bool:
+        """Emit Attention(Q, K, V[, mask]) -> Y, reusing the final MatMul's
+        output tensor. Q/K/V and the mask are shared tensors (or graph inputs)
+        and are NOT deleted — only the per-layer op chain is."""
+        mm_v = match["matmul_v"]
+
+        inputs = [match["q_input"], match["k_input"], match["v_input"]]
+        if match["mask_input"] is not None:
+            inputs.append(match["mask_input"])
+
+        attrs = {
+            "num_heads": match["num_heads"],
+            "num_kv_heads": match["num_kv_heads"],
+            # Causality rides the additive mask the graph already exports (HF
+            # materializes attention_bias as [B,1,S,kv]) — the kernel does not
+            # synthesize it. Whether that mask is the *standard causal* one
+            # (0 at j <= kv - q + i, fp16 min above) is the one thing the
+            # graph cannot show, so it is taken from the model's declaration
+            # (`vkop_causal_mask:<tensor>` metadata, or VKOP_CAUSAL_MASK at
+            # conversion time). With it the kernel stops a causal row's KV
+            # sweep at its diagonal, which halves a causal prefill; without
+            # it the whole row is swept. The mask itself is applied either
+            # way, so the flag can only change the speed, never the answer.
+            "causal": 0,
+        }
+        if match["mask_input"] is not None and match["mask_input"].get(
+            "name"
+        ) in getattr(dag_model, "causal_mask_inputs", ()):
+            attrs["mask_causal"] = 1
+        if match["scale_val"] != 1.0:
+            attrs["scale"] = match["scale_val"]
+
+        fused = Node(
+            op_type="Attention",
+            name=f"Attention_fused_{mm_v.name}",
+            attributes=attrs,
+            inputs=inputs,
+            outputs=mm_v.outputs[:],
+        )
+        for n in match["nodes_to_delete"]:
+            if n is not None and n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        dag_model.nodes[fused.name] = fused
+
+        print(f"Fused Attention pattern into '{fused.name}'")
+        return True
+
+    @staticmethod
+    def match_kv_cache_append(dag_model):
+        """Match the KV-cache rotation around an already-fused Attention.
+
+        HF's cached decode path never keeps one KV tensor; every layer rotates
+        it with a 7-node chain whose cost is linear in the context:
+
+            past_key_values_L [1,2,Hkv,kv_past,D]        (graph input, driver-
+                |             |                            preallocated to max_kv)
+            Gather(axis=1,0) Gather(axis=1,1)             K history / V history
+                 |               |
+                 |          Transpose_2   Add_1          this round's projections
+                 |               |         |
+              Concat_5(ax=2)  Concat_6(ax=2)              K_full / V_full
+                 |    |          |    |
+                 |    Unsqueeze_32  Unsqueeze_33          (both axes=[1])
+                 |        |             |
+                 |        ---Concat_12(ax=1)---           present_key_values_L
+                 |                            |
+            Attention(Q,K_full,V_full,mask)  |           (both K_full/V_full feed
+                 |                           |            it *and* the rotation)
+                 Y                  present_key_values_L  (graph output)
+
+        Every round both Concats *copy the entire past*, and the two Gathers copy
+        it again: 2 Gather + 2 Concat + 2 Unsqueeze + 1 Concat = 7 dispatches per
+        layer, 196 per round, moving ~4x the cache. Measured on Qwen3-VL that is
+        48-50% of a decode round at kv_len=1024 and 69-71% at 4096.
+
+        The Attention op's cache form subsumes all of it: it takes the history
+        straight from `past` (a preallocated [1,2,Hkv,cap,D] SSBO it reads at the
+        buffer's own row pitch — appending S rows never moves the past) plus the
+        S fresh rows, and appends them to `present` in the same dispatch. So this
+        fold rewires K_full/V_full to their *new-rows* operands, hands `past` to
+        the op as input 3, makes `present` its output 1, and deletes all 7 nodes.
+
+        Every deleted node is checked single-consumer first: K_full and V_full
+        are the only tensors here with two consumers (the Attention and its
+        Unsqueeze), and a fold that mis-deletes one would rewrite a live
+        subgraph. The Gather index must be 0 for K and 1 for V — that is the
+        [1,2,...] layout the op hardcodes — and both gathers must read the *same*
+        graph input, which is what makes it a cache rather than two unrelated
+        slices.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_inputs = {i["name"] for i in dag_model.inputs}
+        graph_outputs = {o["name"] for o in dag_model.outputs}
+
+        def _int_scalar(name):
+            """The value of a scalar initializer / Constant output, or None.
+            The loader folds Constants into initializers, but a pass that ran
+            earlier may have left the node, so check both."""
+            v = dag_model.initializers.get(name)
+            if v is None:
+                p = producer.get(name)
+                if p is not None and p.op_type == "Constant":
+                    v = p.attributes.get("value")
+            if v is None:
+                return None
+            try:
+                import numpy as np
+
+                if not isinstance(v, np.ndarray):
+                    from onnx import numpy_helper
+
+                    v = numpy_helper.to_array(v)
+                if v.size != 1:
+                    return None
+                return int(v.reshape(-1)[0])
+            except Exception:
+                return None
+
+        def _float_scalar(name):
+            """_int_scalar's float twin: the value of a scalar fp32 initializer
+            (an fp8 cache's per-tensor Q/DQ scale), or None."""
+            v = dag_model.initializers.get(name)
+            if v is None:
+                p = producer.get(name)
+                if p is not None and p.op_type == "Constant":
+                    v = p.attributes.get("value")
+            if v is None:
+                return None
+            try:
+                import numpy as np
+
+                if not isinstance(v, np.ndarray):
+                    from onnx import numpy_helper
+
+                    v = numpy_helper.to_array(v)
+                if v.size != 1:
+                    return None
+                return float(v.reshape(-1)[0])
+            except Exception:
+                return None
+
+        def _axis(node, default=0):
+            v = node.attributes.get("axis", default)
+            try:
+                return int(v)
+            except Exception:
+                return default
+
+        def _single_consumer(name):
+            cs = consumers.get(name, [])
+            return cs[0][0] if len(cs) == 1 else None
+
+        def _unsqueezed_at_1(node, src_shape):
+            """`node` is Unsqueeze(src) -> a tensor of one higher rank with the
+            new axis at 1 and every other dim preserved. Reads the shape rather
+            than the axes operand: opset>=13 carries axes as an input, older
+            ones as an attribute, and both mean the same thing here."""
+            if node is None or node.op_type != "Unsqueeze" or len(node.inputs) < 1:
+                return False
+            if _single_consumer(node.outputs[0]["name"]) is None:
+                return False
+            out = list(node.outputs[0].get("shape") or [])
+            if len(out) != len(src_shape) + 1 or out[1] != 1:
+                return False
+            return out[0] == src_shape[0] and out[2:] == list(src_shape[1:])
+
+        matches = []
+        for att in list(dag_model.nodes.values()):
+            if att.op_type != "Attention" or len(att.inputs) < 3:
+                continue
+            k_full, v_full = att.inputs[1], att.inputs[2]
+            kc = producer.get(k_full["name"])
+            vc = producer.get(v_full["name"])
+            if kc is None or vc is None:
+                continue
+            if kc.op_type != "Concat" or vc.op_type != "Concat":
+                continue
+            if _axis(kc) not in (2, -2) or _axis(vc) not in (2, -2):
+                continue
+            if len(kc.inputs) != 2 or len(vc.inputs) != 2:
+                continue
+            # [history, fresh rows] — the order the kernel indexes from kv_past.
+            g_k, k_new = producer.get(kc.inputs[0]["name"]), kc.inputs[1]
+            g_v, v_new = producer.get(vc.inputs[0]["name"]), vc.inputs[1]
+            if g_k is None or g_v is None:
+                continue
+            if g_k.op_type != "Gather" or g_v.op_type != "Gather":
+                continue
+            if len(g_k.inputs) != 2 or len(g_v.inputs) != 2:
+                continue
+            if _axis(g_k, 1) != 1 or _axis(g_v, 1) != 1:
+                continue
+            past_k, past_v = g_k.inputs[0], g_v.inputs[0]
+            if past_k["name"] != past_v["name"]:
+                continue
+            # An fp8 cache stores the graph's past/present as E4M3 bytes and
+            # wraps the boundary in a DequantizeLinear (past -> fp16) /
+            # QuantizeLinear (fp16 -> present), so the Gathers read the DQ's
+            # output rather than the graph input. Follow that pair: folding it
+            # into the op is what lets an fp8 cache stay in place (past ==
+            # present) instead of routing the whole history through an fp16
+            # intermediate every round — and it is the only way an fp8 cache can
+            # take the ring, which requires the history not to move.
+            cache_scale = None
+            dq_node = producer.get(past_k["name"])
+            if dq_node is not None and dq_node.op_type == "DequantizeLinear":
+                if len(dq_node.inputs) < 2:
+                    continue
+                cache_scale = _float_scalar(dq_node.inputs[1]["name"])
+                if cache_scale is None or cache_scale <= 0.0:
+                    continue
+                # The DQ must feed nothing but the two Gathers, or deleting it
+                # would strand a live consumer.
+                dq_cons = consumers.get(past_k["name"], [])
+                if len(dq_cons) != 2:
+                    continue
+                if not ((dq_cons[0][0] is g_k and dq_cons[1][0] is g_v) or
+                        (dq_cons[0][0] is g_v and dq_cons[1][0] is g_k)):
+                    continue
+                past_k = dq_node.inputs[0]
+            if past_k["name"] not in graph_inputs:
+                continue  # a cache the driver did not allocate is not a cache
+            if past_k["name"] in graph_outputs:
+                continue
+            # K on dim-1 index 0, V on 1 — the op's layout, and the layout the
+            # driver's KVCache::feedback() reads back.
+            if _int_scalar(g_k.inputs[1]["name"]) != 0:
+                continue
+            if _int_scalar(g_v.inputs[1]["name"]) != 1:
+                continue
+            # The history slices must feed nothing but their Concat; otherwise
+            # some other consumer is reading the past and would keep doing so
+            # against a tensor this fold stops producing.
+            if _single_consumer(g_k.outputs[0]["name"]) is not kc:
+                continue
+            if _single_consumer(g_v.outputs[0]["name"]) is not vc:
+                continue
+            # K_full/V_full feed exactly the Attention and their Unsqueeze.
+            k_cons = consumers.get(k_full["name"], [])
+            v_cons = consumers.get(v_full["name"], [])
+            if len(k_cons) != 2 or len(v_cons) != 2:
+                continue
+            usq_k = next((c[0] for c in k_cons
+                          if c[0].op_type == "Unsqueeze" and c[1] == 0), None)
+            usq_v = next((c[0] for c in v_cons
+                          if c[0].op_type == "Unsqueeze" and c[1] == 0), None)
+            if usq_k is None or usq_v is None:
+                continue
+            if not any(c[0] is att for c in k_cons):
+                continue
+            if not any(c[0] is att for c in v_cons):
+                continue
+            k_shape = list(k_full.get("shape") or [])
+            v_shape = list(v_full.get("shape") or [])
+            if not _unsqueezed_at_1(usq_k, k_shape):
+                continue
+            if not _unsqueezed_at_1(usq_v, v_shape):
+                continue
+            # Both Unsqueezes feed one Concat(axis=1) — the `present` tensor,
+            # which must be the graph output the driver preallocates.
+            present_node = _single_consumer(usq_k.outputs[0]["name"])
+            if present_node is None or present_node is not _single_consumer(
+                    usq_v.outputs[0]["name"]):
+                continue
+            if present_node.op_type != "Concat" or len(present_node.inputs) != 2:
+                continue
+            if _axis(present_node) not in (1, -4):
+                continue
+            present_out = present_node.outputs[0]
+            q_node = None
+            if present_out["name"] not in graph_outputs:
+                # fp8 cache: the present Concat feeds a QuantizeLinear whose fp8
+                # output is the graph output. Both sides must share one scale —
+                # the exporter emits a single per-tensor initializer — or the
+                # round trip would not be the one the graph describes.
+                if cache_scale is None:
+                    continue
+                q_node = _single_consumer(present_out["name"])
+                if (q_node is None or q_node.op_type != "QuantizeLinear" or
+                        len(q_node.inputs) < 2):
+                    continue
+                q_scale = _float_scalar(q_node.inputs[1]["name"])
+                if q_scale is None or q_scale != cache_scale:
+                    continue
+                if q_node.outputs[0]["name"] not in graph_outputs:
+                    continue
+                present_out = q_node.outputs[0]
+
+            matches.append({
+                "attention": att,
+                "k_new": k_new,
+                "v_new": v_new,
+                "past": past_k,
+                "present": present_out,
+                "cache_scale": cache_scale,
+                "nodes_to_delete": [g_k, g_v, kc, vc, usq_k, usq_v,
+                                    present_node] +
+                                   ([dq_node] if dq_node is not None else []) +
+                                   ([q_node] if q_node is not None else []),
+            })
+
+        print(f"Found {len(matches)} KV-cache append patterns for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_kv_cache_append(dag_model, match) -> bool:
+        """Rewire an Attention to the cache form and drop the rotation.
+
+        `past` and `present` are graph inputs/outputs the driver allocated, so
+        they are NOT deleted — only the 7-node rotation between them. Output 0
+        keeps the MatMul's tensor name; output 1 takes `present`'s, which is how
+        the runtime resolves it back to the preallocated buffer.
+        """
+        att = match["attention"]
+        inputs = [att.inputs[0], match["k_new"], match["v_new"], match["past"]]
+        inputs += att.inputs[3:]  # the additive mask, when the graph has one
+        # A sliding-window ring needs the slot of logical row 0, which no shape
+        # carries. The exporter declares it as a 1-element int32 graph input
+        # `kv_ring_head`; when present, hand it to the op as a trailing input
+        # (after the mask — the op finds it by dtype) and declare the ring. A
+        # graph without it converts exactly as before.
+        has_ring = any(i["name"] == "kv_ring_head"
+                       for i in getattr(dag_model, "inputs", []))
+        if has_ring:
+            inputs.append({"name": "kv_ring_head"})
+        att.inputs = inputs
+        att.outputs = att.outputs[:1] + [match["present"]]
+        # The cache replaces the mask-carried causality *and* the Concat-chain
+        # present tensor; both are attributes the op reads at execute() time.
+        att.attributes = dict(att.attributes)
+        att.attributes["has_cache"] = 1
+        if has_ring:
+            att.attributes["has_ring"] = 1
+        # fp8 cache: the Q/DQ pair that used to wrap the boundary is gone, so
+        # the op owns the scale (it decodes on read, encodes on write). Present
+        # only when the matcher followed that pair, so an fp16 cache is
+        # unaffected.
+        if match.get("cache_scale") is not None:
+            att.attributes["cache_scale"] = float(match["cache_scale"])
+            # NVFP4 cache: the op stores each D-value head-row as D/2 nibble
+            # bytes plus D/16 E4M3 block scales (attention.comp NV_ROW_WORDS),
+            # so past/present are 4-bit slot arrays whose last axis is 9*D/8,
+            # not D. Declared here, where the format stops being a graph Q/DQ
+            # pair and becomes the op's storage, so the runtime allocates and
+            # the driver pitches the cache at the real row size.
+            FusionOptimizer._widen_nvfp4_cache(dag_model, att, match)
+        for n in match["nodes_to_delete"]:
+            del dag_model.nodes[n.name]
+        print(f"Fused KV-cache append into '{att.name}' "
+              f"(present={match['present']['name']})")
+        return True
+
+    @staticmethod
+    def match_attention_seq_major(dag_model):
+        """Match a fused Attention whose Q/K/V are all wrapped in the
+        head-reorder pair and whose output is transposed straight back."""
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        matches = []
+        for node in list(dag_model.nodes.values()):
+            if node.op_type != "Attention" or node.attributes.get("has_cache"):
+                continue
+            if len(node.inputs) < 3 or len(node.outputs) != 1:
+                continue
+            chains = []
+            for i in (0, 1, 2):
+                c = FusionOptimizer._attn_head_reorder(
+                    dag_model, producer, consumers, node.inputs[i])
+                if c is None:
+                    break
+                chains.append(c)
+            else:
+                # The head counts the op will derive from the shapes must be the
+                # ones this graph was built for; a mismatch means the operands
+                # were reordered somewhere upstream and the pairing is wrong.
+                want = [node.attributes.get("num_heads"),
+                        node.attributes.get("num_kv_heads"),
+                        node.attributes.get("num_kv_heads")]
+                if any(w is not None
+                       and not FusionOptimizer._dim_matches(
+                           chains[i]["src"]["shape"][1], int(w))
+                       for i, w in enumerate(want)):
+                    continue
+                # The undo Transpose: Y is written in seq-major order too, so it
+                # must go, or the result comes out swapped twice.
+                y_name = node.outputs[0]["name"]
+                cs = consumers.get(y_name, [])
+                if len(cs) != 1:
+                    continue
+                otr = cs[0][0]
+                # Rank-3 form: Squeeze(0) -> Transpose([1,0,2]) back to
+                # [S,H,D] (MiniMax-H3 DiT/VAE); Y is then written rank-3.
+                osq = None
+                if (otr.op_type == "Squeeze" and len(otr.outputs) == 1
+                        and FusionOptimizer._axes_as_list(dag_model, otr)
+                        == [0]):
+                    sq_cs = consumers.get(otr.outputs[0]["name"], [])
+                    if len(sq_cs) != 1:
+                        continue
+                    osq, otr = otr, sq_cs[0][0]
+                    want_perm = [1, 0, 2]
+                else:
+                    want_perm = [0, 2, 1, 3]
+                if otr.op_type != "Transpose" or len(otr.outputs) != 1:
+                    continue
+                operm = otr.attributes.get("perm")
+                if not isinstance(operm, list) or [int(p) for p in operm] != want_perm:
+                    continue
+                matches.append({
+                    "attention": node,
+                    "chains": chains,
+                    "out_transpose": otr,
+                    "out_tensor": otr.outputs[0],
+                    "nodes_to_delete": [c["unsqueeze"] for c in chains]
+                    + [c["transpose"] for c in chains]
+                    + [otr] + ([osq] if osq is not None else []),
+                })
+        return matches
+
+    @staticmethod
+    def fold_attention_seq_major(dag_model, match) -> bool:
+        """Move the op's read point onto the pre-permute rank-3 operands, take
+        over the undo Transpose's output tensor, and declare seq_major=1."""
+        att = match["attention"]
+        att.inputs = list(att.inputs)
+        for i, chain in enumerate(match["chains"]):
+            att.inputs[i] = chain["src"]
+        # Y now carries the layout the undo Transpose used to produce, so it
+        # takes over that tensor: the consumers that named it keep resolving.
+        att.outputs = [match["out_tensor"]] + list(att.outputs[1:])
+        att.attributes = dict(att.attributes)
+        att.attributes["seq_major"] = 1
+        for n in match["nodes_to_delete"]:
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        print(f"Folded the Q/K/V head-reorder into '{att.name}' (seq_major=1)")
+        return True
+
+    @staticmethod
+    def match_qkv_components(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for tr in list(dag_model.nodes.values()):
+            if (tr.op_type != "Transpose" or len(tr.inputs) != 1
+                    or len(tr.outputs) != 1):
+                continue
+            perm = tr.attributes.get("perm")
+            if not isinstance(perm, list) or [int(p) for p in perm] != [1, 0, 2, 3]:
+                continue
+            src = tr.inputs[0]
+            dims = src.get("shape")
+            if dims is None or len(dims) != 4:
+                continue
+            count = dims[1] if isinstance(dims[1], int) else 0
+            if count <= 1:
+                continue
+            # The Transpose's only consumer is the Split ...
+            cs = consumers.get(tr.outputs[0]["name"], [])
+            if len(cs) != 1:
+                continue
+            split = cs[0][0]
+            if (split.op_type != "Split" or len(split.outputs) != count
+                    or int(split.attributes.get("axis", 0)) != 0):
+                continue
+            # ... and its slices are the even ones: the fold hands each
+            # consumer a component *index*, which only describes an equal split.
+            sizes = FusionOptimizer._split_sizes(dag_model, split, count)
+            if sizes is None:
+                sizes = [1] * count
+            if sizes != [1] * count:
+                continue
+            # Each slice: exactly one consumer, a Squeeze that drops the leading
+            # size-1 axis (so what the role below reads is the rank-3 tensor its
+            # addressing assumes), itself single-consumer.
+            entries = []
+            for comp, out in enumerate(split.outputs):
+                if out["name"] in graph_outputs:
+                    break
+                cs2 = consumers.get(out["name"], [])
+                if len(cs2) != 1:
+                    break
+                sq = cs2[0][0]
+                if (sq.op_type != "Squeeze" or len(sq.inputs) != 2
+                        or len(sq.outputs) != 1
+                        or FusionOptimizer._axes_as_list(dag_model, sq) != [0]):
+                    break
+                if sq.outputs[0]["name"] in graph_outputs:
+                    break
+                cs3 = consumers.get(sq.outputs[0]["name"], [])
+                if len(cs3) != 1:
+                    break
+                role, slot = cs3[0]
+                entries.append({"comp": comp, "squeeze": sq, "role": role,
+                                "slot": slot})
+            else:
+                qk = [e for e in entries
+                      if e["role"].op_type == "RotaryEmbedding" and e["slot"] == 0
+                      and len(e["role"].outputs) == 1]
+                vs = [e for e in entries
+                      if e["role"].op_type == "Attention" and e["slot"] == 2]
+                if len(qk) != 2 or len(vs) != 1:
+                    continue
+                if len(qk) + len(vs) != count:
+                    continue
+                att = vs[0]["role"]
+                if att.attributes.get("has_cache"):
+                    continue
+                # The two REs must be this same Attention's Q and K: the fold
+                # assumes the tensor's components are the q/k/v of one op, and
+                # an RE whose rotated output went elsewhere would mean it is
+                # not that operand.
+                att_slots = []
+                ok = True
+                for e in qk:
+                    if e["role"].attributes.get("input_untransposed"):
+                        ok = False
+                        break
+                    ocs = consumers.get(e["role"].outputs[0]["name"], [])
+                    if (len(ocs) != 1 or ocs[0][0] is not att
+                            or ocs[0][1] not in (0, 1)):
+                        ok = False
+                        break
+                    att_slots.append(ocs[0][1])
+                if not ok or sorted(att_slots) != [0, 1]:
+                    continue
+                matches.append({
+                    "transpose": tr,
+                    "split": split,
+                    "src": src,
+                    "qk": qk,
+                    "v": vs[0],
+                    "attention": att,
+                    "nodes_to_delete": [tr, split]
+                    + [e["squeeze"] for e in entries],
+                })
+        return matches
+
+    @staticmethod
+    def fold_qkv_components(dag_model, match) -> bool:
+        """Point Q's and K's RotaryEmbedding and the Attention's V at the
+        pre-Transpose [N,C,H,D] tensor, each declaring which component it
+        reads, and drop the Transpose/Split/Squeezes."""
+        for e in match["qk"]:
+            e["role"].inputs = list(e["role"].inputs)
+            e["role"].inputs[0] = match["src"]
+            e["role"].attributes = dict(e["role"].attributes)
+            e["role"].attributes["input_component"] = e["comp"]
+        v = match["v"]
+        v["role"].inputs = list(v["role"].inputs)
+        v["role"].inputs[2] = match["src"]
+        v["role"].attributes = dict(v["role"].attributes)
+        v["role"].attributes["v_component"] = v["comp"]
+        for n in match["nodes_to_delete"]:
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        att = match["attention"]
+        print(f"Folded the qkv Transpose/Split/Squeeze chain into '{att.name}' "
+              f"(components {[e['comp'] for e in match['qk']]} for Q/K, "
+              f"{v['comp']} for V)")
+        return True
+
+    @staticmethod
+    def match_transpose_into_matmul(dag_model):
+        producer = {}
+        for n in dag_model.nodes.values():
+            for o in n.outputs:
+                producer[o["name"]] = n
+        consumers = {}
+        for n in dag_model.nodes.values():
+            for i in n.inputs:
+                consumers.setdefault(i["name"], []).append(n)
+
+        def _is_last_two_swap(perm):
+            # perm must be identity except the last two dims swapped:
+            # [0,1,2,...,r-1] with [r-2,r-1] -> [r-1,r-2].
+            r = len(perm)
+            if r < 2:
+                return False
+            for i in range(r - 2):
+                if perm[i] != i:
+                    return False
+            return perm[r - 2] == r - 1 and perm[r - 1] == r - 2
+
+        matches = []
+        for t_node in list(dag_model.nodes.values()):
+            if t_node.op_type != "Transpose":
+                continue
+            perm_attr = t_node.attributes.get("perm")
+            if not isinstance(perm_attr, list) or not _is_last_two_swap(perm_attr):
+                continue
+            # Every consumer must be a MatMul reading it as B (input[1]);
+            # folding into A would need a transA flag the shader doesn't have.
+            # Several MatMuls may share one transposed weight -- a tied
+            # lm_head read by both the tower and a Qwen3.5 MTP head -- and each
+            # gets its own transB fold. Left unfolded, the Transpose re-copies
+            # the 508 MB table every round (44 ms of a 10 ms decode step).
+            out_name = t_node.outputs[0]["name"]
+            cs = consumers.get(out_name, [])
+            if not cs or any(c.op_type != "MatMul" or
+                             c.inputs[1]["name"] != out_name or
+                             c.inputs[0]["name"] == out_name for c in cs):
+                continue
+            # Transpose's input becomes MatMul's B; mark MatMul transB=1.
+            new_b = t_node.inputs[0]
+            for mm in cs:
+                matches.append({
+                    "matmul_node": mm,
+                    "transpose_node": t_node,
+                    "new_b_input": new_b,
+                })
+        print(f"Found {len(matches)} Transpose->MatMul(transB) patterns for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_transpose_into_matmul(dag_model, match) -> bool:
+        mm = match["matmul_node"]
+        t = match["transpose_node"]
+        # Replace MatMul's B input with the Transpose's input, set transB=1.
+        # Anything the two nodes carried past their first two inputs rides
+        # along: a weight-only quantized MatMul is [A, B, scale]. finalize now
+        # puts that scale on the MatMul itself (its terminal consumer), but an
+        # artifact converted before that fix carries it on the Transpose -- and
+        # a graph the exporter quantized some other way may still. Reading both
+        # slots costs nothing and is what keeps those artifacts folding
+        # correctly: rebuilding as [A, B] alone stranded 401 scales on nodes
+        # that then no longer existed, and the runtime rejected every weight
+        # with "MatMul with a int8 weight needs exactly [A, B, scale], got 2
+        # inputs". One of the two lists is always empty.
+        extra = list(t.inputs[1:]) + list(mm.inputs[2:])
+        new_inputs = [mm.inputs[0], match["new_b_input"]] + extra
+        fused = Node(
+            op_type="MatMul",
+            name=mm.name,  # keep MatMul's name (its output tensor stays)
+            attributes=dict(mm.attributes),
+            inputs=new_inputs,
+            outputs=mm.outputs[:],
+        )
+        fused.attributes["transB"] = 1
+        if mm.name not in dag_model.nodes:
+            return False
+        del dag_model.nodes[mm.name]
+        dag_model.nodes[fused.name] = fused
+        # Drop the Transpose once nothing reads it any more (a shared weight's
+        # other MatMuls are folded by their own matches).
+        t_out = t.outputs[0]["name"]
+        if t.name in dag_model.nodes and not any(
+                i["name"] == t_out for n in dag_model.nodes.values()
+                for i in n.inputs):
+            del dag_model.nodes[t.name]
+        return True
+

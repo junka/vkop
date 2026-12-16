@@ -1,0 +1,851 @@
+"""Conv-family folds.
+
+BN, bias, activation and gated-Conv compose into the Conv node; the whole-input
+Conv becomes Reshape + MatMul. annotate_conv_weight_layout (in optimizer.py)
+labels whatever survives, so nothing after this family may create a Conv.
+"""
+
+import numpy as np
+from onnx import numpy_helper, TensorProto
+
+try:
+    from ..dag import Node
+except ImportError:  # flat-module layout
+    from dag import Node
+
+# `FusionOptimizer` is bound into this module's globals by optimizer.py once the
+# aggregate class exists (see the bottom of that file). The pass bodies below
+# spell shared helpers as `FusionOptimizer.<helper>`, which is a global lookup
+# here, so that binding is all they need.
+
+
+class ConvFusionPasses:
+    @staticmethod
+    def match_conv_bn(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        for node in dag_model.nodes.values():
+            if node.op_type != "Conv":
+                continue
+
+            conv_out = node.outputs[0]["name"]
+            conv_consumers = consumers.get(conv_out, [])
+
+            if len(conv_consumers) != 1:
+                continue
+
+            bn_node, _ = conv_consumers[0]
+            if bn_node.op_type != "BatchNormalization":
+                continue
+
+            matches.append(
+                {
+                    "conv_node": node,
+                    "bn_node": bn_node,
+                }
+            )
+
+        return matches
+
+    @staticmethod
+    def fold_conv_bn(dag_model, match) -> bool:
+        node = match["conv_node"]
+        bn_node = match["bn_node"]
+
+        # inputs[1] are merged scale, bias, mean, variance respectively
+        tensor_name = bn_node.inputs[1]["name"]
+        if tensor_name not in dag_model.initializers:
+            print(
+                f"Warning: BatchNormalization parameters {tensor_name} not found, skipping fusion"
+            )
+            return False
+
+        tensor_array = numpy_helper.to_array(dag_model.initializers[tensor_name])
+        total_elements = len(tensor_array)
+        padded_N = total_elements // 4
+
+        scale_array = np.zeros(padded_N, dtype=np.float32)
+        bias_array = np.zeros(padded_N, dtype=np.float32)
+        mean_array = np.zeros(padded_N, dtype=np.float32)
+        var_array = np.zeros(padded_N, dtype=np.float32)
+        for i in range(padded_N // 4):
+            base_idx = i * 16
+            for j in range(4):
+                scale_array[i * 4 + j] = tensor_array[base_idx + j]  # scale
+                bias_array[i * 4 + j] = tensor_array[base_idx + 4 + j]  # bias
+                mean_array[i * 4 + j] = tensor_array[base_idx + 8 + j]  # mean
+                var_array[i * 4 + j] = tensor_array[base_idx + 12 + j]
+
+        eps = float(bn_node.attributes.get("epsilon", 1e-5))
+
+        has_conv_bias = len(node.inputs) > 2  # 输入0是data, 输入1是weights, 输入2是bias(如果有)
+
+        conv_weight_name = node.inputs[1]["name"]
+        if conv_weight_name not in dag_model.initializers:
+            print(f"Warning: Conv weight {conv_weight_name} not found, skipping fusion")
+            return False
+
+        conv_weight = numpy_helper.to_array(dag_model.initializers[conv_weight_name])
+
+        if has_conv_bias:
+            conv_bias_name = node.inputs[2]["name"]
+            if conv_bias_name not in dag_model.initializers:
+                print(f"Warning: Conv bias {conv_bias_name} not found, skipping fusion")
+                return False
+            conv_bias = numpy_helper.to_array(dag_model.initializers[conv_bias_name])
+        else:
+            conv_bias = np.zeros(scale_array.shape, dtype=scale_array.dtype)
+
+        print("Fusing Conv node", node.name, "with BN node", bn_node.name)
+        # 执行参数融合
+        # 计算: gamma / sqrt(var + eps)
+        inv_std = scale_array / np.sqrt(var_array + eps)
+
+        # 新权重 = 旧权重 * (gamma / sqrt(var + eps))
+        # 对于卷积，我们需要正确处理维度
+        fused_weight = conv_weight * inv_std.reshape(
+            -1, 1, 1, 1
+        )  # reshape to match conv weight shape
+
+        # 新偏置 = (旧偏置 - mean) * (gamma / sqrt(var + eps)) + beta
+        fused_bias = (conv_bias - mean_array) * inv_std + bias_array
+
+        # 直接更新dag_model.initializers中的权重和偏置
+        # 更新权重为融合后的权重
+        fused_weight_tensor = numpy_helper.from_array(fused_weight, conv_weight_name)
+        dag_model.initializers[conv_weight_name] = fused_weight_tensor
+
+        # 为偏置创建名称（如果原来没有bias，现在添加）
+        if has_conv_bias:
+            conv_bias_name = node.inputs[2]["name"]
+        else:
+            conv_bias_name = f"{node.name}_fused_bias"
+
+        fused_bias_tensor = numpy_helper.from_array(fused_bias, conv_bias_name)
+        dag_model.initializers[conv_bias_name] = fused_bias_tensor
+
+        fused = Node(
+            op_type=node.op_type,
+            name=node.name,
+            attributes=dict(node.attributes),
+            inputs=[
+                node.inputs[0],  # 输入数据
+                node.inputs[1],  # 权重（名称不变，但数值已更新）
+                {"name": conv_bias_name, "shape": list(fused_bias.shape)},
+            ],
+            outputs=bn_node.outputs,
+        )
+
+        del dag_model.nodes[node.name]
+        del dag_model.nodes[bn_node.name]
+        dag_model.nodes[fused.name] = fused
+
+        print("Fusing Conv+BN patterns...")
+        return True
+
+    @staticmethod
+    def match_gated_conv(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        for node in dag_model.nodes.values():
+            if node.op_type != "Mul" or len(node.inputs) != 2:
+                continue
+
+            inp0, inp1 = node.inputs[0]["name"], node.inputs[1]["name"]
+            candidates = [(inp0, inp1), (inp1, inp0)]
+
+            matched = False
+            for conv_out, sig_out in candidates:
+                if conv_out not in producer or sig_out not in producer:
+                    continue
+
+                conv_node = producer[conv_out]
+                sig_node = producer[sig_out]
+
+                if conv_node.op_type != "Conv" or sig_node.op_type != "Sigmoid":
+                    continue
+
+                if len(sig_node.inputs) != 1:
+                    continue
+
+                if sig_node.inputs[0]["name"] != conv_out:
+                    continue
+
+                conv_consumers = consumers[conv_out]
+                if len(conv_consumers) != 2:
+                    continue
+
+                consumer_names = {c[0].op_type for c in conv_consumers}
+                if consumer_names != {"Sigmoid", "Mul"}:
+                    continue
+
+                matches.append(
+                    {
+                        "conv_node": conv_node,
+                        "sig_node": sig_node,
+                        "mul_node": node,
+                    }
+                )
+                matched = True
+                break
+
+            if matched:
+                continue
+
+        return matches
+
+    @staticmethod
+    def fold_gated_conv(dag_model, match) -> bool:
+        conv_node = match["conv_node"]
+        sig_node = match["sig_node"]
+        mul_node = match["mul_node"]
+
+        fused = Node(
+            op_type=conv_node.op_type,
+            name=conv_node.name,
+            attributes=dict(conv_node.attributes),
+            inputs=conv_node.inputs,
+            outputs=mul_node.outputs,
+        )
+        fused.attributes["activation"] = "Swish"
+
+        del dag_model.nodes[conv_node.name]
+        del dag_model.nodes[sig_node.name]
+        del dag_model.nodes[mul_node.name]
+        dag_model.nodes[fused.name] = fused
+
+        return True
+
+    @staticmethod
+    def match_conv_activation(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        ACTIVATIONS = {"Relu", "Sigmoid", "Tanh", "HardSwish", "Mish"}
+
+        for node in dag_model.nodes.values():
+            if node.op_type not in ["Conv", "BatchNormalization", "Add", "Gemm"]:
+                continue
+
+            if len(node.outputs) != 1:
+                continue
+
+            out_name = node.outputs[0]["name"]
+            outs = consumers.get(out_name, [])
+
+            if len(outs) != 1:
+                continue
+
+            next_node, _ = outs[0]
+
+            if next_node.op_type not in ACTIVATIONS:
+                continue
+
+            if len(next_node.inputs) != 1:
+                continue
+
+            if next_node.inputs[0]["name"] != out_name:
+                continue
+
+            matches.append(
+                {
+                    "base_node": node,
+                    "activation_node": next_node,
+                }
+            )
+
+        return matches
+
+    @staticmethod
+    def fold_conv_activation(dag_model, match) -> bool:
+        base_node = match["base_node"]
+        activation_node = match["activation_node"]
+
+        fused = Node(
+            op_type=base_node.op_type,
+            name=base_node.name,
+            attributes=dict(base_node.attributes),
+            inputs=base_node.inputs,
+            outputs=activation_node.outputs,
+        )
+        fused.attributes["activation"] = activation_node.op_type
+
+        del dag_model.nodes[base_node.name]
+        del dag_model.nodes[activation_node.name]
+        dag_model.nodes[fused.name] = fused
+
+        return True
+
+    @staticmethod
+    def match_gap_conv(dag_model):
+        """
+        Match Conv that follows GlobalAveragePool for GEMM replacement.
+
+        Conditions:
+        1. GlobalAveragePool output shape is [N, C, 1, 1]
+        2. Conv has kernel size 1x1 and stride 1x1
+        3. Conv has no padding or padding that maintains the 1x1 output
+        """
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        for node in dag_model.nodes.values():
+            if node.op_type != "Conv":
+                continue
+
+            conv_input_name = node.inputs[0]["name"]
+
+            if conv_input_name not in producer:
+                continue
+
+            gap_node = producer[conv_input_name]
+
+            if gap_node.op_type != "GlobalAveragePool":
+                continue
+
+            kernel_shape = node.attributes.get("kernel_shape", [1, 1])
+            strides = node.attributes.get("strides", [1, 1])
+            pads = node.attributes.get("pads", [0, 0, 0, 0])
+
+            if kernel_shape == [1, 1] and strides == [1, 1]:
+                if pads == [0, 0, 0, 0] or (
+                    pads[0] == pads[2] and pads[1] == pads[3] and pads[0] <= 1 and pads[1] <= 1
+                ):
+                    weight_name = node.inputs[1]["name"]
+                    weight_tensor = None
+
+                    if weight_name in dag_model.initializers:
+                        weight_tensor = dag_model.initializers[weight_name]
+                        original_shape = list(weight_tensor.dims)
+
+                        if not (
+                            len(original_shape) == 4
+                            and original_shape[2] == 1
+                            and original_shape[3] == 1
+                        ):
+                            continue
+
+                    matches.append(
+                        {
+                            "gap_node": gap_node,
+                            "conv_node": node,
+                            "weight_tensor": weight_tensor,
+                        }
+                    )
+
+        return matches
+
+    @staticmethod
+    def fold_gap_conv(dag_model, match) -> bool:
+        """Fold matched GAP + Conv pattern into GEMM."""
+        gap_node = match["gap_node"]
+        conv_node = match["conv_node"]
+        weight_tensor = match["weight_tensor"]
+
+        weight_name = conv_node.inputs[1]["name"]
+
+        if weight_tensor and weight_name in dag_model.initializers:
+            original_shape = list(weight_tensor.dims)
+            new_shape = [original_shape[0], original_shape[1]]
+
+            weight_data = numpy_helper.to_array(weight_tensor)
+            reshaped_weight = weight_data.reshape(new_shape)
+
+            new_weight_tensor = numpy_helper.from_array(reshaped_weight, weight_name)
+            new_weight_tensor.data_type = weight_tensor.data_type
+
+            dag_model.initializers[weight_name] = new_weight_tensor
+
+        gemm_attributes = {
+            "alpha": 1.0,
+            "beta": 1.0,
+            "transA": 0,
+            "transB": 0,
+        }
+
+        gemm_inputs = [
+            gap_node.outputs[0],
+            {
+                "name": weight_name,
+                "shape": (
+                    [original_shape[0], original_shape[1]]
+                    if weight_tensor
+                    else conv_node.inputs[1]["shape"][:2]
+                ),
+            },
+        ]
+
+        if len(conv_node.inputs) > 2:
+            gemm_inputs.append(conv_node.inputs[2])
+
+        gemm_outputs = []
+        for output in conv_node.outputs:
+            orig_shape = output["shape"]
+            new_shape = orig_shape[:]
+            if len(new_shape) >= 2 and new_shape[-2:] == [1, 1]:
+                new_shape = new_shape[:-2]
+
+            gemm_outputs.append({"name": output["name"], "shape": new_shape})
+
+            if hasattr(dag_model, "outputs"):
+                for model_output in dag_model.outputs:
+                    if model_output["name"] == output["name"]:
+                        model_output["shape"] = new_shape
+
+        gemm_node = Node(
+            op_type="Gemm",
+            name=f"Gemm_after_GAP_{conv_node.name}",
+            attributes=gemm_attributes,
+            inputs=gemm_inputs,
+            outputs=gemm_outputs,
+        )
+
+        del dag_model.nodes[conv_node.name]
+        dag_model.nodes[gemm_node.name] = gemm_node
+
+        print(f"Replaced Conv '{conv_node.name}' after GlobalAveragePool with GEMM")
+        return True
+
+    @staticmethod
+    def match_single_patch_conv(dag_model):
+        """Match a Conv whose kernel covers the whole input -- a plain GEMM.
+
+        The ViT/CLIP patch_embed is this shape: kernel == stride == the input's
+        whole spatial extent, no pad, no dilation, group 1. Every batch item
+        then has exactly one output pixel whose receptive field is the entire
+        input, so
+
+            out[b, oc] = sum_{ic,kd,kh,kw} X[b, ic, kd, kh, kw]
+                                           * W[oc, ic, kd, kh, kw]
+
+        is a MatMul with A = X flattened to [B, C*KD*KH*KW] (row-major identity
+        -- the ONNX element order of X already is that flattening) and
+        B = W flattened to [OC, C*KD*KH*KW] read transposed. No im2col
+        permutation is needed because there is only one window.
+
+        Worth doing: the SSBO direct convolution is one thread per output
+        element with two scalar loads per FMA and no output-channel reuse --
+        measured 8 GFLOP/s (75.9 ms) on the Qwen3-VL patch_embed, the single
+        largest non-MatMul node of the vision tower, while the graph's own
+        MatMuls run at ~270 GFLOP/s.
+
+        Fail-closed on everything that would need a real im2col: overlapping
+        windows (stride != kernel), padding, dilation, groups != 1, an input
+        spatial dim that is not statically known, a weight that is not a
+        constant, a weight shared with another node, or a consumer that would
+        read the dropped all-ones output axes (only Reshape/Flatten are
+        accepted -- the fold removes the [B, OC, 1, .., 1] -> [B, OC] unit
+        dims, which a Concat/Reduce/broadcast consumer would see).
+        """
+        matches = []
+        used = {}
+        for node in dag_model.nodes.values():
+            for inp in node.inputs:
+                used.setdefault(inp["name"], []).append(node.name)
+        # Consumers of the Conv output, by tensor name.
+        consumers = {}
+        for node in dag_model.nodes.values():
+            for inp in node.inputs:
+                consumers.setdefault(inp["name"], []).append(node)
+        for node in dag_model.nodes.values():
+            if node.op_type != "Conv" or len(node.inputs) < 2:
+                continue
+            attrs = node.attributes or {}
+            if int(attrs.get("group", 1)) != 1:
+                continue
+            kernel = [int(k) for k in attrs.get("kernel_shape", [])]
+            ndim = len(kernel)
+            if ndim not in (2, 3):
+                continue
+            strides = [int(s) for s in attrs.get("strides", [1] * ndim)]
+            dilations = [int(d) for d in attrs.get("dilations", [1] * ndim)]
+            pads = [int(p) for p in attrs.get("pads", [0] * (2 * ndim))]
+            if len(strides) != ndim or len(dilations) != ndim:
+                continue
+            if len(pads) != 2 * ndim or any(pads):
+                continue
+            if any(d != 1 for d in dilations):
+                continue
+            # Non-overlapping: the windows tile the input exactly.
+            if strides != kernel:
+                continue
+            in_shape = node.inputs[0].get("shape") or []
+            if len(in_shape) != ndim + 2 or any(
+                not isinstance(d, int) or d <= 0 for d in in_shape[2:]
+            ):
+                continue
+            # One window per batch item: the input *is* the receptive field.
+            if [int(s) for s in in_shape[2:]] != kernel:
+                continue
+            weight_name = node.inputs[1]["name"]
+            if weight_name not in dag_model.initializers:
+                continue
+            if len(used.get(weight_name, [])) != 1:
+                # Sharing the constant would make the reshape below a lie for
+                # the other consumer.
+                continue
+            weight_dims = [int(d) for d in dag_model.initializers[weight_name].dims]
+            if len(weight_dims) != ndim + 2:
+                continue
+            if weight_dims[1] != int(in_shape[1]) or weight_dims[2:] != kernel:
+                continue
+            if any(c.op_type not in ("Reshape", "Flatten")
+                   for c in consumers.get(node.outputs[0]["name"], [])):
+                continue
+            matches.append({
+                "conv": node,
+                "weight_name": weight_name,
+                "kernel": kernel,
+                "in_shape": [int(d) for d in in_shape],
+                "out_channels": weight_dims[0],
+                "has_bias": len(node.inputs) > 2,
+            })
+        if matches:
+            print(f"[fold_single_patch_conv] {len(matches)} whole-input Conv -> "
+                  f"MatMul candidate(s)")
+        return matches
+
+    @staticmethod
+    def fold_single_patch_conv_to_matmul(dag_model, match) -> bool:
+        """Rewrite a matched whole-input Conv as Reshape -> MatMul (-> Add).
+
+        The Conv's output lost its all-ones spatial dims, so the tensor the
+        consumers see is [B, OC] instead of [B, OC, 1, .., 1] -- the same bytes
+        in the same order, and anything down the line either reshapes it (the
+        Qwen3-VL tower reshapes it to [B, hidden] immediately) or reads no
+        spatial axis. Every consumer's input ref and any graph-output
+        declaration are updated to the new rank so shape-based passes
+        downstream agree.
+        """
+        conv = match["conv"]
+        weight_name = match["weight_name"]
+        in_shape = match["in_shape"]
+        out_channels = match["out_channels"]
+
+        weight = dag_model.initializers[weight_name]
+        arr = numpy_helper.to_array(weight)
+        k = 1
+        for d in arr.shape[1:]:
+            k *= int(d)
+        flat_weight = numpy_helper.from_array(arr.reshape(int(arr.shape[0]), k),
+                                              weight_name)
+        flat_weight.data_type = weight.data_type
+        dag_model.initializers[weight_name] = flat_weight
+
+        orig_output = conv.outputs[0]
+        out_name = orig_output["name"]
+        dtype = orig_output.get("dtype")
+        out_shape = [in_shape[0], out_channels]
+        new_nodes = []
+
+        # A must be rank 2. ONNX guarantees a Conv input is [N, C, D, ..], so
+        # there is always a flattening Reshape to insert; it is a 1:1 view of
+        # the same bytes, which the runtime aliases (no copy).
+        a_ref = conv.inputs[0]
+        flat_name = f"{conv.name}_patch_flat"
+        shape_name = f"{conv.name}_patch_flat_shape"
+        shape_arr = np.array([-1, k], dtype=np.int64)
+        dag_model.initializers[shape_name] = numpy_helper.from_array(
+            shape_arr, shape_name)
+        flat_ref = {"name": flat_name, "shape": [-1, k], "dtype": dtype,
+                    "value_dynamic": a_ref.get("value_dynamic", False)}
+        new_nodes.append(Node(
+            op_type="Reshape",
+            name=f"{conv.name}_patch_flatten",
+            attributes={},
+            inputs=[a_ref, {"name": shape_name, "shape": [2],
+                            "dtype": TensorProto.INT64}],
+            outputs=[flat_ref],
+        ))
+        a_ref = flat_ref
+
+        if match["has_bias"]:
+            mm_ref = {"name": f"{out_name}_mm", "shape": out_shape, "dtype": dtype,
+                      "value_dynamic": orig_output.get("value_dynamic", False)}
+        else:
+            mm_ref = {"name": out_name, "shape": out_shape, "dtype": dtype,
+                      "value_dynamic": orig_output.get("value_dynamic", False)}
+
+        # transB: the ONNX weight is [OC, K] -- already the transposed B layout,
+        # so nothing has to be materialized.
+        new_nodes.append(Node(
+            op_type="MatMul",
+            name=f"{conv.name}_mm",
+            attributes={"transB": 1},
+            inputs=[a_ref, {"name": weight_name, "shape": [out_channels, k],
+                            "dtype": dtype}],
+            outputs=[mm_ref],
+        ))
+
+        if match["has_bias"]:
+            bias_ref = dict(conv.inputs[2])
+            bias_ref["shape"] = list(bias_ref.get("shape") or [out_channels])
+            new_nodes.append(Node(
+                op_type="Add",
+                name=f"{conv.name}_bias",
+                attributes={},
+                inputs=[dict(mm_ref), bias_ref],
+                outputs=[{"name": out_name, "shape": out_shape, "dtype": dtype,
+                          "value_dynamic": orig_output.get("value_dynamic", False)}],
+            ))
+
+        # The produced tensor really is rank 2 now: repoint every reference to
+        # the old rank-5 declaration, including a graph-output declaration.
+        for other in dag_model.nodes.values():
+            if other is conv:
+                continue
+            for inp in other.inputs:
+                if inp["name"] == out_name:
+                    inp["shape"] = list(out_shape)
+        if hasattr(dag_model, "outputs"):
+            for model_output in dag_model.outputs:
+                if model_output["name"] == out_name:
+                    model_output["shape"] = list(out_shape)
+
+        del dag_model.nodes[conv.name]
+        for node in new_nodes:
+            dag_model.nodes[node.name] = node
+
+        print(f"Folded whole-input Conv '{conv.name}' -> Reshape+MatMul"
+              f"{'+Add' if match['has_bias'] else ''} "
+              f"(K={k}, OC={out_channels}, weight {list(weight.dims)} -> "
+              f"[{out_channels}, {k}])")
+        return True
+
+    @staticmethod
+    def match_reducemean_reshape(dag_model):
+        """
+        Match ReduceMean + Reshape pattern for GlobalAveragePool replacement.
+
+        Conditions:
+        1. ReduceMean operates on HW dimensions (axes=[2, 3] or [-2, -1])
+        2. Either:
+           - Reshape removes trailing 1x1 dimensions (keepdims=1), OR
+           - No reshape needed (keepdims=0 produces desired output shape)
+        """
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        for node in dag_model.nodes.values():
+            if node.op_type != "ReduceMean":
+                continue
+
+            axes = []
+            keepdims = node.attributes.get("keepdims", 1)
+            noop_with_empty_axes = node.attributes.get("noop_with_empty_axes", 0)
+
+            if "axes" in node.attributes:
+                axes = node.attributes["axes"]
+            else:
+                if len(node.inputs) > 1:
+                    axes_input_name = node.inputs[1]["name"]
+                    if axes_input_name in dag_model.initializers:
+                        axes_tensor = dag_model.initializers[axes_input_name]
+                        axes_array = numpy_helper.to_array(axes_tensor)
+                        axes = (
+                            axes_array.tolist()
+                            if hasattr(axes_array, "tolist")
+                            else list(axes_array)
+                        )
+
+            if len(axes) == 0 and noop_with_empty_axes == 1:
+                continue
+            elif len(axes) == 0 and noop_with_empty_axes == 0:
+                continue
+
+            input_shape = node.inputs[0]["shape"]
+            normalized_axes = []
+            for ax in axes:
+                if ax < 0:
+                    normalized_axes.append(len(input_shape) + ax)
+                else:
+                    normalized_axes.append(ax)
+
+            if sorted(normalized_axes) != [2, 3]:
+                continue
+
+            output_after_reduce = node.outputs[0]["shape"]
+
+            if keepdims == 1:
+                reducemean_output_name = node.outputs[0]["name"]
+                reducemean_consumers = consumers.get(reducemean_output_name, [])
+
+                if len(reducemean_consumers) != 1:
+                    continue
+
+                reshape_node, _ = reducemean_consumers[0]
+
+                if reshape_node.op_type != "Reshape":
+                    continue
+
+                reshape_node = dag_model.nodes.get(reshape_node.name)
+                if not reshape_node:
+                    continue
+
+                output_after_reshape = reshape_node.outputs[0]["shape"]
+
+                if (
+                    len(output_after_reduce) == 4
+                    and output_after_reduce[2] == 1
+                    and output_after_reduce[3] == 1
+                    and len(output_after_reshape) == len(input_shape) - 2
+                    and output_after_reshape[:2] == output_after_reduce[:2]
+                ):
+                    matches.append(
+                        {
+                            "reducemean_node": node,
+                            "reshape_node": reshape_node,
+                            "case": "keepdims_1",
+                        }
+                    )
+
+            elif keepdims == 0:
+                if (
+                    len(input_shape) == 4
+                    and len(output_after_reduce) == 2
+                    and input_shape[0] == output_after_reduce[0]
+                    and input_shape[1] == output_after_reduce[1]
+                ):
+                    matches.append(
+                        {
+                            "reducemean_node": node,
+                            "reshape_node": None,
+                            "case": "keepdims_0",
+                        }
+                    )
+
+        return matches
+
+    @staticmethod
+    def fold_reducemean_reshape(dag_model, match) -> bool:
+        """Fold matched ReduceMean + Reshape pattern into GlobalAveragePool."""
+        reducemean_node = match["reducemean_node"]
+        reshape_node = match["reshape_node"]
+        case = match["case"]
+
+        globalavgpool_node = Node(
+            op_type="GlobalAveragePool",
+            name=f"GlobalAveragePool_from_{reducemean_node.name}"
+            + (f"_to_{reshape_node.name}" if reshape_node else "_keepdims0"),
+            attributes={},
+            inputs=[reducemean_node.inputs[0]],
+            outputs=[],
+        )
+
+        if case == "keepdims_1" and reshape_node:
+            globalavgpool_node.outputs = [
+                {
+                    "name": reshape_node.outputs[0]["name"],
+                    "shape": reshape_node.outputs[0]["shape"],
+                }
+            ]
+            del dag_model.nodes[reshape_node.name]
+        elif case == "keepdims_0":
+            globalavgpool_node.outputs = [reducemean_node.outputs[0]]
+
+        del dag_model.nodes[reducemean_node.name]
+        dag_model.nodes[globalavgpool_node.name] = globalavgpool_node
+
+        print(
+            f"Replaced ReduceMean '{reducemean_node.name}'"
+            + (f" and Reshape '{reshape_node.name}'" if reshape_node else "")
+            + " with GlobalAveragePool"
+        )
+        return True
+
+    @staticmethod
+    def match_add_bias(dag_model):
+        """
+        Match Conv + Add pattern where Add adds bias to Conv output.
+
+        Conditions:
+        1. Conv has no bias (only 2 inputs: data and weights)
+        2. Add's second input is a 1D constant tensor (bias)
+        3. Add has only one consumer or the Conv output is only used by Add
+        """
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+
+        for node in dag_model.nodes.values():
+            if node.op_type != "Conv":
+                continue
+
+            if len(node.inputs) != 2:
+                continue
+
+            conv_out_name = node.outputs[0]["name"]
+            conv_consumers = consumers.get(conv_out_name, [])
+
+            if len(conv_consumers) != 1:
+                continue
+
+            add_node, _ = conv_consumers[0]
+
+            if add_node.op_type != "Add":
+                continue
+
+            if len(add_node.inputs) != 2:
+                continue
+
+            bias_input = None
+            for inp in add_node.inputs:
+                if inp["name"] != conv_out_name:
+                    bias_input = inp
+                    break
+
+            if not bias_input:
+                continue
+
+            bias_name = bias_input["name"]
+            if bias_name not in dag_model.initializers:
+                continue
+
+            bias_tensor = dag_model.initializers[bias_name]
+            bias_array = numpy_helper.to_array(bias_tensor)
+
+            if len(bias_array.shape) != 1:
+                continue
+
+            matches.append(
+                {
+                    "conv_node": node,
+                    "add_node": add_node,
+                    "bias_name": bias_name,
+                    "bias_array": bias_array,
+                }
+            )
+
+        return matches
+
+    @staticmethod
+    def fold_add_bias(dag_model, match) -> bool:
+        """Fold Conv + Add(bias) into Conv with bias."""
+        conv_node = match["conv_node"]
+        add_node = match["add_node"]
+        # bias_name = match["bias_name"]
+        bias_array = match["bias_array"]
+
+        new_bias_name = f"{conv_node.name}_bias"
+        bias_tensor = numpy_helper.from_array(bias_array, new_bias_name)
+        dag_model.initializers[new_bias_name] = bias_tensor
+
+        fused = Node(
+            op_type=conv_node.op_type,
+            name=conv_node.name,
+            attributes=dict(conv_node.attributes),
+            inputs=[
+                conv_node.inputs[0],
+                conv_node.inputs[1],
+                {"name": new_bias_name, "shape": list(bias_array.shape)},
+            ],
+            outputs=add_node.outputs,
+        )
+
+        del dag_model.nodes[conv_node.name]
+        del dag_model.nodes[add_node.name]
+        dag_model.nodes[fused.name] = fused
+
+        print(f"Fused Conv '{conv_node.name}' + Add bias into Conv with bias")
+        return True
+

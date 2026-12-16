@@ -1,0 +1,1016 @@
+"""Layout / dtype-domain / cleanup folds.
+
+These change what a tensor IS -- its rank, its stride, whether a Cast exists --
+without changing what the graph computes. Every later family reads ranks off the
+folded form, so this one runs first.
+"""
+
+from collections import defaultdict
+from typing import Dict, List
+
+import numpy as np
+from onnx import numpy_helper, TensorProto
+
+try:
+    from ..dag import Node
+    from .fuse_shared import concat_axis_ok as _concat_axis_ok
+except ImportError:  # flat-module layout
+    from dag import Node
+    from fuse_shared import concat_axis_ok as _concat_axis_ok
+
+# `FusionOptimizer` is bound into this module's globals by optimizer.py once the
+# aggregate class exists (see the bottom of that file). The pass bodies below
+# spell shared helpers as `FusionOptimizer.<helper>`, which is a global lookup
+# here, so that binding is all they need.
+
+
+class LayoutFusionPasses:
+    @staticmethod
+    def match_identity(dag_model):
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type == "Identity" and len(node.inputs) == 1 and len(node.outputs) == 1:
+                matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_identity(dag_model, match) -> bool:
+        node = match["node"]
+        input_name = node.inputs[0]["name"]
+        output_name = node.outputs[0]["name"]
+
+        if not FusionOptimizer._bypass_value(dag_model, output_name, input_name):
+            return False
+
+        del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def match_redundant_cast(dag_model):
+        matches = []
+
+        # ONNX elem_type int <-> onnx2vkop graph-input dtype string. Cast's
+        # `to` attribute is the ONNX elem_type int (1=float32, 10=float16, ...),
+        # but dag_model.inputs carry a string dtype, so normalize both sides
+        # to the int code before comparing.
+        _DTYPE_STR_TO_INT = {
+            "float32": 1, "uint8": 2, "int8": 3, "uint16": 4, "int16": 5,
+            "int32": 6, "int64": 7, "bool": 9, "float16": 10, "float64": 11,
+            "bfloat16": 16,
+        }
+        # Map a graph-input/initializer/producer-output dtype (str OR int) to
+        # the ONNX elem_type int, or None if unknown.
+        def _dtype_to_int(d):
+            if d is None:
+                return None
+            if isinstance(d, int):
+                return d
+            if isinstance(d, str):
+                return _DTYPE_STR_TO_INT.get(d)
+            return None
+
+        # Build a name -> elem_type-int lookup covering graph inputs AND
+        # initializers AND node outputs, so a Cast whose input is a graph
+        # input (e.g. RMSNorm's Cast(to=1) fed by the fp16 `inputs_embeds`)
+        # resolves its input dtype instead of falling through to the old
+        # "None + to=1 => redundant" heuristic (which wrongly deleted the
+        # required fp16->fp32 upcast and collapsed the RMSNorm fp32 domain).
+        name_to_dtype = {}
+        for gi in getattr(dag_model, "inputs", []):
+            name_to_dtype[gi["name"]] = _dtype_to_int(gi.get("dtype"))
+        for init_name, init in getattr(dag_model, "initializers", {}).items():
+            name_to_dtype[init_name] = (
+                init.dtype if isinstance(getattr(init, "dtype", None), int)
+                else _dtype_to_int(getattr(init, "dtype", None))
+            )
+        for other_node in dag_model.nodes.values():
+            for out in other_node.outputs:
+                if "name" in out:
+                    name_to_dtype.setdefault(
+                        out["name"], _dtype_to_int(out.get("dtype")))
+
+        # 匹配单个冗余Cast（输入输出类型相同）
+        for node in dag_model.nodes.values():
+            if node.op_type == "Cast":
+                input_name = node.inputs[0]["name"]
+                input_dtype = name_to_dtype.get(input_name)
+                output_dtype = node.attributes.get("to")
+
+                if input_dtype is not None and input_dtype == output_dtype:
+                    matches.append({"node": node, "type": "redundant_single"})
+                    continue
+
+                # input dtype genuinely unknown: do NOT assume to=1 is
+                # redundant. The old heuristic deleted required fp16->fp32
+                # upcasts (e.g. RMSNorm's leading Cast) and broke numerics.
+
+        # 匹配连续的Cast，找到可以直接删除的Cast（因为后续Cast会覆盖它的效果）
+        # 构建Cast链，找到可以被跳过的Cast节点
+        for node in dag_model.nodes.values():
+            if node.op_type == "Cast":
+                output_name = node.outputs[0]["name"]
+
+                # 查找下一个连接的Cast节点
+                for other_node in dag_model.nodes.values():
+                    if other_node.op_type == "Cast":
+                        for inp in other_node.inputs:
+                            if inp["name"] == output_name:
+                                # 检查other_node的to类型是否与node的输入类型相同
+                                # 如果是这样，那么node是多余的，因为other_node直接将node的输入类型转换为目标类型
+                                first_input_name = node.inputs[0]["name"]
+                                # 用共享的 name_to_dtype 表（覆盖 graph
+                                # inputs/initializers/node outputs），避免
+                                # graph-input-fed Cast 链查不到 dtype。
+                                first_input_dtype = name_to_dtype.get(
+                                    first_input_name)
+
+                                second_output_dtype = other_node.attributes.get("to")
+
+                                # 如果第一个Cast的输入类型与第二个Cast的输出类型相同，则第一个Cast是冗余的
+                                if first_input_dtype and first_input_dtype == second_output_dtype:
+                                    matches.append(
+                                        {
+                                            "redundant_node": node,  # 第一个Cast是冗余的
+                                            "following_node": other_node,
+                                            "type": "redundant_cast_then_cast",
+                                        }
+                                    )
+
+        # 找到直接将数据转换为其自身类型的Cast（后续Cast覆盖前面的）
+        all_cast_nodes = [node for node in dag_model.nodes.values() if node.op_type == "Cast"]
+
+        # 遍历所有Cast节点，检查是否有后续Cast覆盖了它的转换
+        for cast_node in all_cast_nodes:
+            # 找到所有从这个Cast输出出来的路径
+            output_name = cast_node.outputs[0]["name"]
+
+            # 找到所有使用此输出的Cast节点
+            connected_cast_nodes = []
+            for node in all_cast_nodes:
+                for inp in node.inputs:
+                    if inp["name"] == output_name:
+                        connected_cast_nodes.append(node)
+
+            # 检查连接的Cast节点
+            for connected_node in connected_cast_nodes:
+                # 获取cast_node的输入类型（用共享查找表，覆盖 graph inputs）
+                input_name = cast_node.inputs[0]["name"]
+                input_dtype = name_to_dtype.get(input_name)
+
+                # 获取connected_node的目标类型
+                target_dtype = connected_node.attributes.get("to")
+
+                # 如果cast_node的输入类型与connected_node的目标类型相同，则cast_node是冗余的
+                if input_dtype and input_dtype == target_dtype:
+                    matches.append(
+                        {
+                            "redundant_node": cast_node,
+                            "following_node": connected_node,
+                            "type": "redundant_cast_then_cast",
+                        }
+                    )
+        print(f"Matched redundant casts: {len(matches)}")
+        return matches
+
+    @staticmethod
+    def fold_redundant_cast(dag_model, match) -> bool:
+        match_type = match["type"]
+
+        if match_type == "redundant_single":
+            node = match["node"]
+            input_name = node.inputs[0]["name"]
+            output_name = node.outputs[0]["name"]
+
+            # 将后续节点的输入从output_name重定向到input_name
+            # A Cast that produces a graph output hands that name to its
+            # source instead, or stays when the source cannot be renamed
+            # (_bypass_value).
+            if not FusionOptimizer._bypass_value(dag_model, output_name,
+                                                 input_name):
+                return False
+
+            # 删除此冗余节点
+            to_remove_initializers = []
+            for inp in node.inputs[1:]:
+                if inp["name"] in dag_model.initializers:
+                    to_remove_initializers.append(inp["name"])
+
+            del dag_model.nodes[node.name]
+            for init_name in to_remove_initializers:
+                if init_name in dag_model.initializers:
+                    del dag_model.initializers[init_name]
+
+            return True
+
+        elif match_type == "redundant_chain":
+            first_node = match["first_node"]
+            second_node = match["second_node"]
+
+            initial_input_name = first_node.inputs[0]["name"]
+            final_output_name = second_node.outputs[0]["name"]
+
+            # 将使用最终输出的节点重定向到初始输入
+            if not FusionOptimizer._bypass_value(
+                    dag_model, final_output_name, initial_input_name):
+                return False
+
+            # 删除两个冗余的Cast节点
+            del dag_model.nodes[first_node.name]
+            del dag_model.nodes[second_node.name]
+
+            return True
+
+        return False
+
+    @staticmethod
+    def match_cast_cast_chain(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        for cast1 in dag_model.nodes.values():
+            if cast1.op_type != "Cast":
+                continue
+            out1 = cast1.outputs[0]["name"]
+            # 第一个 Cast 的唯一消费者也必须是 Cast（无其他分叉）
+            cons = consumers.get(out1, [])
+            if len(cons) != 1:
+                continue
+            cast2, _ = cons[0]
+            if cast2.op_type != "Cast":
+                continue
+            # 互抵条件：cast1.to == cast2 的输入 dtype（即 B->A 回到 A）
+            # 简化判定：cast1 的输入 dtype == cast2.to
+            in1 = cast1.inputs[0]["name"]
+            in1_dtype = FusionOptimizer._tensor_dtype(dag_model, in1)
+            to2 = cast2.attributes.get("to")
+            if in1_dtype is not None and to2 is not None and in1_dtype == to2:
+                matches.append({"cast1": cast1, "cast2": cast2})
+        return matches
+
+    @staticmethod
+    def fold_cast_cast_chain(dag_model, match) -> bool:
+        c1, c2 = match["cast1"], match["cast2"]
+        src = c1.inputs[0]["name"]   # 原 dtype A
+        dst = c2.outputs[0]["name"]  # 末尾 dtype A
+        if not FusionOptimizer._bypass_value(dag_model, dst, src):
+            return False
+        if c1.name in dag_model.nodes:
+            del dag_model.nodes[c1.name]
+        if c2.name in dag_model.nodes:
+            del dag_model.nodes[c2.name]
+        return True
+
+    @staticmethod
+    def match_fp32_softmax_island(dag_model):
+        F16, F32 = 10, 1
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        matches = []
+        for sm in dag_model.nodes.values():
+            if sm.op_type != "Softmax" or len(sm.inputs) != 1 or len(sm.outputs) != 1:
+                continue
+            up = producer.get(sm.inputs[0]["name"])
+            if up is None or up.op_type != "Cast" or up.attributes.get("to") != F32:
+                continue
+            if FusionOptimizer._tensor_dtype(dag_model, up.inputs[0]["name"]) != F16:
+                continue
+            up_cons = consumers.get(up.outputs[0]["name"], [])
+            if len(up_cons) != 1 or up_cons[0][0].name != sm.name:
+                continue
+            sm_cons = consumers.get(sm.outputs[0]["name"], [])
+            if len(sm_cons) != 1:
+                continue
+            down = sm_cons[0][0]
+            if down.op_type != "Cast" or down.attributes.get("to") != F16:
+                continue
+            matches.append({"up": up, "softmax": sm, "down": down})
+        print(f"Found {len(matches)} fp32 Softmax islands for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_fp32_softmax_island(dag_model, match) -> bool:
+        up, sm, down = match["up"], match["softmax"], match["down"]
+        for n in (up, sm, down):
+            if n.name not in dag_model.nodes:
+                return False
+        fused = Node(
+            op_type="Softmax",
+            name=sm.name,
+            attributes=dict(sm.attributes),
+            inputs=[up.inputs[0]],
+            outputs=down.outputs[:],
+        )
+        del dag_model.nodes[up.name]
+        del dag_model.nodes[down.name]
+        dag_model.nodes[sm.name] = fused
+        return True
+
+    @staticmethod
+    def match_fp32_router_island(dag_model):
+        F16, F32 = 10, 1
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        matches = []
+        for tk in dag_model.nodes.values():
+            if tk.op_type != "TopK" or len(tk.outputs) != 2:
+                continue
+            sm = producer.get(tk.inputs[0]["name"])
+            if (sm is None or sm.op_type != "Softmax" or len(sm.inputs) != 1
+                    or len(sm.outputs) != 1):
+                continue
+            sm_cons = consumers.get(sm.outputs[0]["name"], [])
+            if len(sm_cons) != 1 or sm_cons[0][0].name != tk.name:
+                continue
+            up = producer.get(sm.inputs[0]["name"])
+            if up is None or up.op_type != "Cast" or up.attributes.get("to") != F32:
+                continue
+            if FusionOptimizer._tensor_dtype(dag_model, up.inputs[0]["name"]) != F16:
+                continue
+            up_cons = consumers.get(up.outputs[0]["name"], [])
+            if len(up_cons) != 1 or up_cons[0][0].name != sm.name:
+                continue
+            v_cons = consumers.get(tk.outputs[0]["name"], [])
+            if len(v_cons) != 1:
+                continue
+            down = v_cons[0][0]
+            if down.op_type != "Cast" or down.attributes.get("to") != F16:
+                continue
+            if tk.outputs[0]["name"] in {o["name"] for o in dag_model.outputs}:
+                continue
+            matches.append({"up": up, "softmax": sm, "topk": tk, "down": down})
+        print(f"Found {len(matches)} fp32 router islands for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_fp32_router_island(dag_model, match) -> bool:
+        up, sm, tk, down = (match["up"], match["softmax"], match["topk"],
+                            match["down"])
+        for n in (up, sm, tk, down):
+            if n.name not in dag_model.nodes:
+                return False
+        probs = dict(sm.outputs[0], dtype=10)
+        dag_model.nodes[sm.name] = Node(
+            op_type="Softmax", name=sm.name, attributes=dict(sm.attributes),
+            inputs=[up.inputs[0]], outputs=[probs])
+        dag_model.nodes[tk.name] = Node(
+            op_type="TopK", name=tk.name, attributes=dict(tk.attributes),
+            inputs=[dict(probs)] + tk.inputs[1:],
+            outputs=[down.outputs[0], tk.outputs[1]])
+        del dag_model.nodes[up.name]
+        del dag_model.nodes[down.name]
+        return True
+
+    @staticmethod
+    def match_cast_wrapped_softmax(dag_model):
+        return FusionOptimizer.match_post_unary_upcast(dag_model, "Softmax")
+
+    @staticmethod
+    def match_cast_wrapped_layernorm(dag_model):
+        return FusionOptimizer.match_post_unary_upcast(dag_model, "LayerNormalization")
+
+    @staticmethod
+    def fold_cast_wrapped_softmax(dag_model, match) -> bool:
+        return FusionOptimizer.fold_post_unary_upcast(dag_model, match)
+
+    @staticmethod
+    def fold_cast_wrapped_layernorm(dag_model, match) -> bool:
+        return FusionOptimizer.fold_post_unary_upcast(dag_model, match)
+
+    @staticmethod
+    def match_aliasable_squeeze_unsqueeze(dag_model):
+        """匹配所有 axes 可解析为常量、且输入 shape 完全 concrete 的 Squeeze/Unsqueeze。
+
+        不再要求单消费者——fold 会把压缩后 shape 传播给全部下游输入，多分叉也安全。
+        唯一排除：输出直接是 graph output（别名会改 graph 输出名，破坏契约）。
+
+        关键：输入 shape 必须完全 concrete（无 -1 dynamic sentinel）。fold 通过把
+        view 后的 shape 写进下游消费者的 recorded shape 字段来生效，但 runtime 的
+        has_dyn 守卫一旦看到 recorded shape 里有 -1 就会跳过 reshape_view，于是下游
+        读到的是输入的 live（view 前）shape —— rank 错位 → 广播错（rotary Expand
+        [1,8,1,128]→[1,8,2,1,128] 被算成 [1,8,8,1,128]）。动态输入必须保留节点，
+        让 runtime 的 Squeeze/Unsqueeze op 真正执行 view。
+        """
+        matches = []
+        graph_outputs = {o["name"] for o in dag_model.outputs}
+        for node in dag_model.nodes.values():
+            if node.op_type not in ("Squeeze", "Unsqueeze"):
+                continue
+            axes = FusionOptimizer._axes_as_list(dag_model, node)
+            if axes is None:
+                continue
+            # 输出不能是 graph output（别名会改外部可见名）
+            if any(o["name"] in graph_outputs for o in node.outputs):
+                continue
+            # 输入 shape 必须完全 concrete：含 -1 dynamic sentinel 的不 fold
+            in_shape = node.inputs[0].get("shape", [])
+            if any(d == -1 for d in in_shape):
+                continue
+            matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_aliasable_squeeze_unsqueeze(dag_model, match) -> bool:
+        """别名 Squeeze/Unsqueeze 输出到输入，并把压缩/扩展后 shape 传播给所有
+        下游消费者的输入 shape 字段。删节点。"""
+        node = match["node"]
+        in_name = node.inputs[0]["name"]
+        out_name = node.outputs[0]["name"]
+
+        # 算出 view 后的 shape，用于传播给下游。
+        in_shape = node.inputs[0].get("shape", [])
+        axes = FusionOptimizer._axes_as_list(dag_model, node)
+        if node.op_type == "Squeeze":
+            new_shape = FusionOptimizer._compute_squeezed_shape(in_shape, axes)
+        else:
+            new_shape = FusionOptimizer._compute_unsqueezed_shape(in_shape, axes)
+
+        # 别名：下游所有指向 out_name 的输入改指 in_name，并更新其 shape 为 view 后值。
+        for n in dag_model.nodes.values():
+            for inp in n.inputs:
+                if inp["name"] == out_name:
+                    inp["name"] = in_name
+                    inp["shape"] = list(new_shape)
+
+        # 同步把 graph output 里若引用了 out_name 也改指（上面已排除 graph output，
+        # 但保险起见仍处理——理论上不会触发）。
+        if node.name in dag_model.nodes:
+            del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def match_unsqueeze(dag_model):
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type == "Unsqueeze":
+                if (
+                    len(node.inputs) >= 1
+                    and len(node.outputs) >= 1
+                    and node.inputs[0]["shape"] == node.outputs[0]["shape"]
+                ):
+                    matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_unsqueeze(dag_model, match) -> bool:
+        node = match["node"]
+        input_name = node.inputs[0]["name"]
+        output_name = node.outputs[0]["name"]
+
+        if not FusionOptimizer._bypass_value(dag_model, output_name, input_name):
+            return False
+
+        del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def match_squeeze(dag_model):
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type == "Squeeze":
+                if (
+                    len(node.inputs) >= 1
+                    and len(node.outputs) >= 1
+                    and node.inputs[0]["shape"] == node.outputs[0]["shape"]
+                ):
+                    matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_squeeze(dag_model, match) -> bool:
+        node = match["node"]
+        input_name = node.inputs[0]["name"]
+        output_name = node.outputs[0]["name"]
+
+        if not FusionOptimizer._bypass_value(dag_model, output_name, input_name):
+            return False
+
+        del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def match_redundant_reshape(dag_model):
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type == "Reshape":
+                if (
+                    len(node.inputs) >= 1
+                    and len(node.outputs) >= 1
+                    and node.inputs[0]["shape"] == node.outputs[0]["shape"]
+                ):
+                    matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_redundant_reshape(dag_model, match) -> bool:
+        node = match["node"]
+        input_name = node.inputs[0]["name"]
+        output_name = node.outputs[0]["name"]
+
+        if not FusionOptimizer._bypass_value(dag_model, output_name, input_name):
+            return False
+
+        to_remove_initializers = []
+        for inp in node.inputs[1:]:
+            if inp["name"] in dag_model.initializers:
+                to_remove_initializers.append(inp["name"])
+
+        del dag_model.nodes[node.name]
+        for init_name in to_remove_initializers:
+            del dag_model.initializers[init_name]
+
+        return True
+
+    @staticmethod
+    def match_redundant_shape(dag_model):
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        initializer_names = set(getattr(dag_model, "initializers", {}))
+
+        groups: Dict[str, List] = {}
+        for node in dag_model.nodes.values():
+            if node.op_type != "Shape" or len(node.inputs) != 1 or len(node.outputs) != 1:
+                continue
+            in_name = node.inputs[0]["name"]
+            out_name = node.outputs[0]["name"]
+            if not in_name or not out_name:
+                continue
+            # Never delete a node that produces a graph output, and stay
+            # explicitly inside the int64 domain (Shape is int64 by
+            # definition; a mis-typed graph must not merge across dtypes).
+            if out_name in graph_outputs or out_name in initializer_names:
+                continue
+            if node.outputs[0].get("dtype") != 7:
+                continue
+            groups.setdefault(in_name, []).append(node)
+
+        matches = []
+        for in_name, nodes in groups.items():
+            if len(nodes) < 2:
+                continue
+            canonical = nodes[0]
+            duplicates = [n for n in nodes[1:]
+                          if n.name in dag_model.nodes
+                          and n.outputs[0]["name"] != in_name]
+            if not duplicates:
+                continue
+            matches.append({"canonical": canonical, "duplicates": duplicates})
+        return matches
+
+    @staticmethod
+    def fold_redundant_shape(dag_model, match) -> bool:
+        canonical = match["canonical"]
+        if canonical.name not in dag_model.nodes:
+            return False
+        canon_out = canonical.outputs[0]["name"]
+        changed = False
+        for dup in match["duplicates"]:
+            if dup.name not in dag_model.nodes:
+                continue
+            dup_out = dup.outputs[0]["name"]
+            # Rebind every consumer of the duplicate's shape vector onto the
+            # canonical one, then drop the duplicate.
+            if dup_out != canon_out:
+                for other in dag_model.nodes.values():
+                    if other.name == dup.name:
+                        continue
+                    for inp in other.inputs:
+                        if inp["name"] == dup_out:
+                            inp["name"] = canon_out
+            del dag_model.nodes[dup.name]
+            changed = True
+        return changed
+
+    @staticmethod
+    def match_expand_negone_guard(dag_model):
+        producer, _ = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        initializers = getattr(dag_model, "initializers", {})
+
+        nonneg_cache = {}
+
+        def is_nonneg(tname, visiting=None):
+            """tname 的值是否被证明逐元素 ≥0（shape 值域）。证不出即否。"""
+            if tname in nonneg_cache:
+                return nonneg_cache[tname]
+            if visiting is None:
+                visiting = set()
+            if tname in visiting:
+                return False  # 环 → 保守 UNKNOWN
+            visiting = visiting | {tname}
+            res = False
+            node = producer.get(tname)
+            if node is None:
+                if tname in initializers:
+                    arr = numpy_helper.to_array(initializers[tname])
+                    # 数值 dtype 均可（int/float）：值是字面量，>=0 即非负
+                    res = (arr.dtype.kind in "iuf" and arr.size > 0
+                           and bool((arr >= 0).all()))
+                # graph 输入等其他来源 → UNKNOWN
+            elif node.op_type == "Shape":
+                res = True  # 张量维度定义非负
+            elif node.op_type == "Concat":
+                res = all(is_nonneg(i["name"], visiting)
+                          for i in node.inputs if i["name"])
+            elif node.op_type in FusionOptimizer._VALUE_FROM_INPUT0_OPS:
+                res = is_nonneg(node.inputs[0]["name"], visiting)
+            elif node.op_type == "Constant":
+                arr = node.attributes.get("value")
+                res = (isinstance(arr, np.ndarray) and arr.dtype.kind in "iuf"
+                       and arr.size > 0 and bool((arr >= 0).all()))
+            nonneg_cache[tname] = res
+            return res
+
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type != "Where" or len(node.inputs) != 3:
+                continue
+            out_name = node.outputs[0]["name"]
+            if not out_name or out_name in graph_outputs:
+                continue
+            cond = producer.get(node.inputs[0]["name"])
+            if cond is None or cond.op_type != "Equal" or len(cond.inputs) != 2:
+                continue
+            neg_name = shape_name = None
+            for inp in cond.inputs:
+                nm = inp["name"]
+                arr = FusionOptimizer._guard_const_array(nm, dag_model, producer)
+                if (arr is not None and arr.dtype.kind in "iuf" and arr.size > 0
+                        and bool((arr < 0).all())):
+                    neg_name = nm
+                elif not shape_name:
+                    shape_name = nm
+            if neg_name is None or shape_name is None:
+                continue
+            if not is_nonneg(shape_name):
+                continue
+            matches.append({"where": node, "equal": cond,
+                            "y_name": node.inputs[2]["name"]})
+        return matches
+
+    @staticmethod
+    def fold_expand_negone_guard(dag_model, match) -> bool:
+        where = match["where"]
+        if where.name not in dag_model.nodes:
+            return False
+        out_name = where.outputs[0]["name"]
+        y_name = match["y_name"]
+        # Where 的消费者全部改接 Y（Equal 恒 False → Where ≡ Y）
+        _, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        for consumer, idx in consumers.get(out_name, []):
+            consumer.inputs[idx]["name"] = y_name
+        del dag_model.nodes[where.name]
+        # Equal 无剩余消费者（且非图输出）才删；否则留给 prune
+        equal = match["equal"]
+        if equal.name in dag_model.nodes:
+            equal_out = equal.outputs[0]["name"]
+            graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+            still_used = (equal_out in graph_outputs
+                          or any(inp["name"] == equal_out
+                                 for n in dag_model.nodes.values()
+                                 for inp in n.inputs))
+            if not still_used:
+                del dag_model.nodes[equal.name]
+        return True
+
+    @staticmethod
+    def match_repeat_kv_expand(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+
+        def sole_consumer(out_name, expected):
+            lst = consumers.get(out_name, [])
+            return len(lst) == 1 and lst[0][0].name == expected.name
+
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type != "MatMul" or len(node.inputs) < 2:
+                continue
+            a_dict, b_dict = node.inputs[0], node.inputs[1]
+            ashape = a_dict.get("shape")
+            rshape = b_dict.get("shape")
+            # An input whose rank is not known yet (a deferred weight, a tensor
+            # a previous pass produced without metadata) simply cannot be this
+            # pattern; `[]` mirrors how the other rank-4 guards read an absent
+            # shape and falls out at the same `continue`.
+            ashape, rshape = ashape or [], rshape or []
+            if len(ashape) != 4 or len(rshape) != 4:
+                continue
+            # B 侧链：R(Reshape) ← E(Expand) ← U(Unsqueeze) ← X，逐环单消费者
+            r_node = producer.get(b_dict["name"])
+            if (r_node is None or r_node.op_type != "Reshape"
+                    or b_dict["name"] in graph_outputs
+                    or not sole_consumer(b_dict["name"], node)):
+                continue
+            e_node = producer.get(r_node.inputs[0]["name"])
+            if e_node is None or e_node.op_type != "Expand":
+                continue
+            e_out = e_node.outputs[0]["name"]
+            if e_out in graph_outputs or not sole_consumer(e_out, r_node):
+                continue
+            u_node = producer.get(e_node.inputs[0]["name"])
+            if u_node is None or u_node.op_type != "Unsqueeze":
+                continue
+            u_out = u_node.outputs[0]["name"]
+            if u_out in graph_outputs or not sole_consumer(u_out, e_node):
+                continue
+            x_dict = u_node.inputs[0]
+            xshape = x_dict.get("shape")
+            ushape = u_node.outputs[0].get("shape")
+            eshape = e_node.outputs[0].get("shape")
+            if len(xshape or ()) != 4 or len(ushape or ()) != 5 or len(eshape or ()) != 5:
+                continue
+            hkv = xshape[1]
+            if hkv in (-1, 0):
+                continue
+            # U = X 在轴 2 插 1（-1 动态轴按逐位相等核对）
+            if not (ushape[0] == xshape[0] and ushape[1] == xshape[1]
+                    and ushape[2] == 1 and ushape[3] == xshape[2]
+                    and ushape[4] == xshape[3]):
+                continue
+            # E 与 U 除轴 2 外同形。E[2] 注解可为 -1（target shape 走动态
+            # Concat 链，转换期解析不出 rep）——rep 改由 R/A 侧静态 head 数
+            # 唯一确定：Reshape 元素数守恒要求 8*E[2] = R[1]，MatMul 批广播
+            # 要求 A[1] = R[1]，故 rep = R[1]/hkv = A[1]/hkv。
+            if not (eshape[0] == ushape[0] and eshape[1] == ushape[1]
+                    and eshape[3] == ushape[3] and eshape[4] == ushape[4]):
+                continue
+            # R 轴结构：(b, hkv*rep, S, D)
+            if not (rshape[0] == xshape[0] and rshape[2] == xshape[2]
+                    and rshape[3] == xshape[3]):
+                continue
+            # rep 静态来源取交集（存在即须一致且 >=2；至少一处静态可证）
+            reps = []
+            if eshape[2] != -1:
+                reps.append(eshape[2])
+            if rshape[1] != -1:
+                if rshape[1] % hkv != 0:
+                    continue
+                reps.append(rshape[1] // hkv)
+            if ashape[1] != -1:
+                if ashape[1] % hkv != 0:
+                    continue
+                reps.append(ashape[1] // hkv)
+            if (not reps or reps[0] < 2
+                    or any(r != reps[0] for r in reps)):
+                continue
+            if x_dict["dtype"] != b_dict["dtype"]:
+                continue
+            matches.append({
+                "mm": node,
+                "x_dict": dict(x_dict),
+                "chain": [r_node, e_node, u_node],
+            })
+        return matches
+
+    @staticmethod
+    def fold_repeat_kv_expand(dag_model, match) -> bool:
+        mm = match["mm"]
+        if mm.name not in dag_model.nodes:
+            return False
+        # B 侧整体改接 X 的输出 dict（A 侧不动）；grouped 复制语义由
+        # runtime 的 host lead 维检测 + shader bmap 接管
+        mm.inputs[1] = match["x_dict"]
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        _, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        for nd in match["chain"]:
+            if nd.name not in dag_model.nodes:
+                continue
+            out = nd.outputs[0]["name"]
+            # 匹配时已验单消费者，此处必为孤儿；防御式保留仍有消费者的节点。
+            # consumers 表是 rewiring 后一次性算的，链内下游（R）先删后，
+            # 上游（E/U）名下仍挂着已出图的消费者——按「仍在图中」过滤后再判。
+            if out in graph_outputs or any(
+                    c.name in dag_model.nodes
+                    for c, _ in consumers.get(out, [])):
+                continue
+            del dag_model.nodes[nd.name]
+        return True
+
+    @staticmethod
+    def match_broadcast_expand(dag_model):
+        consumers = defaultdict(list)
+        for n in dag_model.nodes.values():
+            for i in n.inputs:
+                consumers[i["name"]].append(n)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])
+                         if isinstance(o, dict)}
+
+        def static(shape):
+            return (shape is not None and len(shape) > 0
+                    and all(isinstance(d, int) and d > 0 for d in shape))
+
+        matches = []
+        for ex in dag_model.nodes.values():
+            if ex.op_type != "Expand" or len(ex.outputs) != 1:
+                continue
+            src, out = ex.inputs[0], ex.outputs[0]
+            if out["name"] in graph_outputs:
+                continue
+            s_in, s_out = src.get("shape"), out.get("shape")
+            if not (static(s_in) and static(s_out)):
+                continue
+            readers = consumers.get(out["name"], [])
+            if not readers:
+                continue
+            ok = True
+            for r in readers:
+                if (r.op_type not in FusionOptimizer._BROADCAST_BINARY
+                        or len(r.inputs) != 2 or len(r.outputs) != 1):
+                    ok = False
+                    break
+                if r.inputs[0]["name"] == r.inputs[1]["name"]:
+                    ok = False
+                    break
+                other = r.inputs[1] if r.inputs[0]["name"] == out["name"] \
+                    else r.inputs[0]
+                s_other, s_r = other.get("shape"), r.outputs[0].get("shape")
+                if not (static(s_other) and static(s_r)):
+                    ok = False
+                    break
+                # Dropping the Expand must not change what the reader
+                # produces: the broadcast of its two operands without the
+                # Expand still has to be the reader's output shape.
+                try:
+                    b = list(np.broadcast_shapes(tuple(s_other), tuple(s_in)))
+                except ValueError:
+                    ok = False
+                    break
+                if b != list(s_r):
+                    ok = False
+                    break
+            if ok:
+                matches.append({"expand": ex, "readers": readers})
+        return matches
+
+    @staticmethod
+    def fold_broadcast_expand(dag_model, match) -> bool:
+        ex = match["expand"]
+        if ex.name not in dag_model.nodes:
+            return False
+        src, out_name = ex.inputs[0], ex.outputs[0]["name"]
+        for r in match["readers"]:
+            r.inputs = [dict(src) if i["name"] == out_name else i
+                        for i in r.inputs]
+        del dag_model.nodes[ex.name]
+        return True
+
+    @staticmethod
+    def match_unit_axis_transpose(dag_model):
+        matches = []
+        for t in dag_model.nodes.values():
+            if t.op_type != "Transpose" or len(t.inputs) != 1:
+                continue
+            shape = t.inputs[0].get("shape")
+            out_shape = t.outputs[0].get("shape")
+            perm = t.attributes.get("perm")
+            if not shape or not out_shape or perm is None:
+                continue
+            if not all(isinstance(d, int) and d > 0 for d in shape):
+                continue
+            perm = [int(p) for p in perm]
+            if sorted(perm) != list(range(len(shape))) or perm == sorted(perm):
+                continue
+            moved = [p for p in perm if shape[p] != 1]
+            if moved != sorted(moved):
+                continue
+            if [shape[p] for p in perm] != list(out_shape):
+                continue
+            matches.append({"node": t})
+        return matches
+
+    @staticmethod
+    def fold_unit_axis_transpose(dag_model, match) -> bool:
+        t = match["node"]
+        if t.name not in dag_model.nodes:
+            return False
+        out = t.outputs[0]
+        shape_name = f"{t.name}_unit_reshape_shape"
+        dag_model.initializers[shape_name] = numpy_helper.from_array(
+            np.array(out["shape"], dtype=np.int64), shape_name)
+        dag_model.nodes[t.name] = Node(
+            op_type="Reshape",
+            name=t.name,
+            attributes={},
+            inputs=[t.inputs[0], {"name": shape_name,
+                                  "shape": [len(out["shape"])],
+                                  "dtype": TensorProto.INT64}],
+            outputs=t.outputs[:],
+        )
+        return True
+
+    @staticmethod
+    def match_unsqueeze_eliminate(dag_model):
+        consumers = {}
+        for n in dag_model.nodes.values():
+            for i in n.inputs:
+                name = i["name"] if isinstance(i, dict) else i
+                consumers.setdefault(name, []).append(n)
+        import onnx.numpy_helper as _nh
+        matches = []
+        for u_node in list(dag_model.nodes.values()):
+            if u_node.op_type != "Unsqueeze":
+                continue
+            axes = u_node.attributes.get("axes")
+            if not isinstance(axes, list):
+                axes = None
+                if len(u_node.inputs) >= 2:
+                    axes_name = (u_node.inputs[1]["name"]
+                                 if isinstance(u_node.inputs[1], dict)
+                                 else u_node.inputs[1])
+                    axes_init = dag_model.initializers.get(axes_name)
+                    if axes_init is not None:
+                        try:
+                            axes_arr = _nh.to_array(axes_init)
+                            axes = axes_arr.flatten().tolist()
+                        except Exception:
+                            axes = None
+            if not isinstance(axes, list) or len(axes) != 1:
+                continue
+            u_out = (u_node.outputs[0]["name"] if isinstance(u_node.outputs[0], dict)
+                     else u_node.outputs[0])
+            cs = consumers.get(u_out, [])
+            if not cs:
+                continue
+            # All consumers must be the same op type (so fold logic is uniform)
+            ctype = cs[0].op_type
+            if any(c.op_type != ctype for c in cs):
+                continue
+            # 升秩 Unsqueeze 删掉之后，消费者读到的是 view **前**的秩（fold 只能
+            # 改输入名，改不了生产者的 live shape），所以只有「证明不拿输入秩做
+            # 文章」的消费者能折叠。默认拒绝（fail closed）：新 op 要人工确认。
+            #   - 逐元素一元 op：out = in 的 shape，只搬数，秩对结果无影响；
+            #   - Concat：见下面的轴序条件；
+            #   - 其余（Expand 右对齐广播、Gather/ScatterND 用 shape[-1] 当轴/元组
+            #     长度、Reshape/Shape/Slice/Reduce/Transpose 读秩……）静默算错，
+            #     节点留给 runtime 的 SqueezeUnsqueeze —— 它现在是纯 GPU 别名，
+            #     不读回，成本近乎为零。
+            if ctype not in FusionOptimizer._UNSQUEEZE_RANK_TRANSPARENT:
+                if ctype != "Concat":
+                    continue
+                # 只有「插入轴严格晚于拼接轴」才安全：那时 Concat 的 axis 在
+                # view 前后指向同一个维，输出字节的先后顺序也不变。插入轴等于
+                # 或早于拼接轴，axis 会指到隔壁维 —— Qwen3-VL 的 /rotary_emb
+                # 就是 Unsqueeze(axes=[-1])x3 → Concat(axis=-1) 被折成 [1,1,21]
+                # 而不是 [1,1,20,3]，下游 ScatterND 拿 indices.shape[-1]=21 当
+                # index_rank，每个 scatter 目标都越出 256B 的输出 buffer，把
+                # fp32 的 rope cos/sin 按数据决定的地址写进相邻的 fp16 权重显存
+                # （权重里出现 0xfffa = NaN，decode 从某轮起全 NaN）。
+                # 只需要**秩**（轴序比较用的是 len），所以含 -1 的动态形状也能判。
+                # 没有记录形状（[]）就判不了秩 → 保留节点。
+                in_shape = u_node.inputs[0].get("shape", []) \
+                    if isinstance(u_node.inputs[0], dict) else []
+                if not in_shape:
+                    continue
+                out_rank = len(in_shape) + 1
+                u_ax = int(axes[0])
+                if u_ax < 0:
+                    u_ax += out_rank
+                if not (0 <= u_ax < out_rank):
+                    continue
+                if not all(_concat_axis_ok(c, out_rank, u_ax) for c in cs):
+                    continue
+            # One match per Unsqueeze — fold updates all consumer inputs, then
+            # deletes the Unsqueeze once (handles shared consumers correctly).
+            consumer_updates = []
+            for c in cs:
+                new_inputs = []
+                replaced_any = False
+                for inp in c.inputs:
+                    iname = inp["name"] if isinstance(inp, dict) else inp
+                    if iname == u_out:
+                        new_inputs.append(u_node.inputs[0])
+                        replaced_any = True
+                    else:
+                        new_inputs.append(inp)
+                if replaced_any:
+                    consumer_updates.append({
+                        "consumer_name": c.name,
+                        "consumer_type": ctype,
+                        "new_inputs": new_inputs,
+                        "attributes": dict(c.attributes),
+                        "outputs": c.outputs[:],
+                    })
+            if not consumer_updates:
+                continue
+            matches.append({
+                "unsqueeze_node": u_node,
+                "consumer_updates": consumer_updates,
+            })
+        print(f"Found {len(matches)} generic Unsqueeze elimination patterns ({sum(len(m['consumer_updates']) for m in matches)} consumers)")
+        return matches
+
+    @staticmethod
+    def fold_unsqueeze_eliminate(dag_model, match) -> bool:
+        u = match["unsqueeze_node"]
+        for upd in match["consumer_updates"]:
+            cname = upd["consumer_name"]
+            if cname not in dag_model.nodes:
+                continue
+            fused = Node(
+                op_type=upd["consumer_type"],
+                name=cname,
+                attributes=upd["attributes"],
+                inputs=upd["new_inputs"],
+                outputs=upd["outputs"],
+            )
+            dag_model.nodes[cname] = fused
+        if u.name in dag_model.nodes:
+            del dag_model.nodes[u.name]
+        return True
+
