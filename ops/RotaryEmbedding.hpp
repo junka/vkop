@@ -177,12 +177,74 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // Rank-3 [seq, heads, head_dim] (vision encoder: batch axis squeezed
         // away and seq leading). cos/sin carry `seq` rows, so the row count
         // they cover identifies the layout: xshape[-2] is heads, not seq.
-        bool seq_major =
-            (input_component_ >= 0 ||
-             (xshape.size() == 3 && !input_untransposed_ &&
-              total_elems(inputs[1]->getShape()) / rotary_dim == xshape[0]));
-        if (seq_major && input_component_ < 0)
+        //
+        // The SAME question comes up one rank up, on the [B, seq, heads, dim]
+        // that MiniMax-H3's DiT feeds: nothing marks that tensor (no Transpose
+        // was folded -- it is seq-major straight out of a Reshape/RMSNorm), so
+        // execute() read seq from xshape[-2] and heads from xshape[-3], which
+        // is the swap the wrong way round. The shader then decoded
+        // `s = row % seq` with seq = the HEAD count, i.e. it used the head
+        // index as the cos/sin row: 36 of the 56 head indices ran off the
+        // 20-row table and the rest read a row unrelated to the position, so
+        // the rotation stopped preserving norms (attention core came out
+        // orthogonal to the reference, cos 0.005, while q/k/v before RoPE were
+        // at 0.998).
+        //
+        // The cos/sin row count is the authority in both cases: if it matches
+        // the axis in xshape[-3] (not [-2]) then seq leads. This only ever
+        // FIRES where the shapes disambiguate -- a square layout (seq == heads)
+        // or a table whose rows match neither is left on the historical
+        // reading, so no existing graph changes behaviour.
+        const long cs_rows = rotary_dim > 0
+                                 ? total_elems(inputs[1]->getShape()) / rotary_dim
+                                 : 0;
+        bool seq_leading = false;
+        // Only the RANK-4 [B, S, H, D] case is what this detects. A rank-3
+        // [S, H, D] input is the vision encoder's form and is recognised below
+        // by its own rule; letting this fire there too would route it down the
+        // rank-4 branch, which decodes the position differently.
+        if (!input_untransposed_ && input_component_ < 0 &&
+            xshape.size() == 4) {
+            const int ax_m2 = xshape[xshape.size() - 2];
+            const int ax_m3 = xshape[xshape.size() - 3];
+            // cos/sin are indexed `(b * seq + s) * rotary_dim + d`, so they
+            // carry batch * seq rows -- not seq. Divide the batch factor out
+            // before comparing against an axis, or a batch > 1 silently
+            // defeats the test (B=1 is what H3 happens to use).
+            const long elems = static_cast<long>(total_elems(xshape));
+            const long batch = (head_dim > 0 && ax_m2 > 0 && ax_m3 > 0)
+                                   ? elems / (static_cast<long>(ax_m2) *
+                                              static_cast<long>(ax_m3) *
+                                              static_cast<long>(head_dim))
+                                   : 1;
+            const long rows_per_batch = batch > 0 ? cs_rows / batch : cs_rows;
+            seq_leading = ax_m2 != ax_m3 && rows_per_batch == ax_m3;
+        }
+        // A rank-4 [B, S, H, D] X whose table has S rows is seq-leading, and
+        // the graph H3 exports wants the op to be LAYOUT-PRESERVING there: the
+        // RotaryEmbedding output feeds a Concat and then an explicit
+        // Transpose([0,2,1,3]) on the way to Attention, so the op must return
+        // [B, S, H, D] exactly as it received it. What was wrong was only the
+        // cos/sin ROW: with seq read as the head count (56) the shader decoded
+        // `s = row % 56`, i.e. the head index -- 36 of the 56 head indices ran
+        // off the 20-row table and the rest read a row unrelated to their
+        // position. Setting `input_untransposed` here would be wrong in two
+        // ways: it remaps the X read (input and output are the same layout, so
+        // no remap is wanted) and it swaps the OUTPUT shape, which then no
+        // longer matches the V operand at the Attention op.
+        //
+        // So: seq-leading rank-4 selects the seq_major DECODE only. The
+        // shader's seq_major branch computes s = row / heads, which is exactly
+        // the position in a [B, S, H, D] layout.
+        const bool untransposed = input_untransposed_;
+        if (seq_leading && input_component_ < 0)
             std::swap(seq, num_heads);
+        // Rank 3 with seq leading is the vision encoder's form; rank-4
+        // seq-leading uses the same decode (see above).
+        const bool seq_major =
+            (input_component_ >= 0 ||
+             (xshape.size() == 3 && !untransposed && cs_rows == xshape[0]) ||
+             seq_leading);
         // Output layout is [B, num_heads, seq, head_dim] (the transposed layout
         // downstream MatMul Q@K^T / Concat K-cache expect). When X is
         // untransposed ([B, seq, num_heads, head_dim]), the OUTPUT shape is the
@@ -193,7 +255,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         std::vector<int> out_shape(xshape.begin(), xshape.end());
         if (input_component_ >= 0) {
             out_shape = {seq, num_heads, head_dim};
-        } else if (input_untransposed_ && out_shape.size() >= 3) {
+        } else if (untransposed && out_shape.size() >= 3) {
             std::swap(out_shape[out_shape.size() - 2],
                       out_shape[out_shape.size() - 3]);
         }
@@ -235,7 +297,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         pc.head_dim = head_dim;
         pc.num_heads = num_heads;
         pc.seq = seq;
-        pc.input_untransposed = input_untransposed_ ? 1 : 0;
+        pc.input_untransposed = untransposed ? 1 : 0;
         pc.seq_major = seq_major ? 1 : 0;
         pc.rotary_dim = rotary_dim;
         // cos/sin are read at their own dtype's stride, which is independent of

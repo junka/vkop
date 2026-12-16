@@ -177,7 +177,11 @@ float rotate_one(int gid, int d, int half_dim, int head_dim, int seq,
     int b = 0;
     int s;
     if (uPC.seq_major != 0 || uPC.comp >= 0) {
-        s = (gid / head_dim) / num_heads;
+        // See rotate_pair: seq leads, and the batch term must be decoded once
+        // this branch also serves the rank-4 [B, seq, heads, dim] layout.
+        int row = gid / head_dim;
+        b = row / (num_heads * seq);
+        s = (row / num_heads) % seq;
     } else {
         b = gid / (head_dim * seq * num_heads);
         s = (gid / head_dim) % seq;
@@ -215,7 +219,16 @@ vec2 rotate_pair(int e0, int d0, int half_dim, int head_dim, int seq,
     int b = 0;
     int s;
     if (uPC.seq_major != 0 || uPC.comp >= 0) {
-        s = (e0 / head_dim) / num_heads;
+        // seq leads the head axis. Rank 3 is one batch item, but the rank-4
+        // [B, seq, heads, dim] form (MiniMax-H3's DiT) reaches this branch too
+        // once the host has decided seq leads from the cos/sin row count, so
+        // the batch term has to be decoded rather than assumed zero -- with
+        // seq/heads swapped instead, this is where the head index used to be
+        // taken for the position. (b is 0 for every rank-3 input, so that case
+        // is unchanged.)
+        int row = e0 / head_dim;
+        b = row / (num_heads * seq);
+        s = (row / num_heads) % seq;
     } else {
         b = e0 / (head_dim * seq * num_heads);
         s = (e0 / head_dim) % seq;

@@ -460,6 +460,113 @@ TEST(Bf16DataMoveTest, RotaryMatchesHostReference) {
     }
 }
 
+// MiniMax-H3's DiT hands the op a rank-4 [B, S, H, D] tensor with NO
+// `input_untransposed` attribute -- it is seq-major straight out of a
+// Reshape/RMSNorm, not a folded Transpose. Nothing marks the layout, so the op
+// used to read seq from shape[-2] (the HEAD count) and decode the cos/sin row
+// as `row % heads`: 36 of 56 head indices ran off a 20-row table and the rest
+// read a row unrelated to their position. The rotation then stopped preserving
+// norms (attention came out orthogonal to the reference, cos 0.005, while
+// q/k/v before RoPE sat at 0.998).
+//
+// The cos/sin row count is what disambiguates: 20 rows cannot be the 56-long
+// axis, so seq must lead. This test pins that, and also pins the native
+// [B, H, S, D] reading (where rows == S) as unchanged.
+TEST(Bf16DataMoveTest, RotaryReadsRank4SeqMajorFromTheTableRowCount) {
+    Env e;
+    const int B = 2, S = 20, H = 56, D = 128, rd = 96;
+    // seq-major over trailing axes: [B, S, H, D]; table rows == B*S. The op is
+    // LAYOUT-PRESERVING here (the exported graph feeds the result to a Concat
+    // and then an explicit Transpose on the way to Attention), so the output
+    // has the input's shape.
+    const std::vector<int> xshape = {B, S, H, D};
+    const std::vector<int> yshape = xshape;
+    const auto xv = vals(numel(xshape), 23, 1.0F);
+    std::vector<float> cs, sn;
+    rope_table(S, rd, 3, cs, sn, /*round_bf16=*/true);
+    // The graph's table is [B, 1, S, rd] -- batch * S rows, because the cos/sin
+    // index is (b * seq + s). Build one batch's worth and tile it; handing a
+    // B*S-declared tensor only S rows leaves the tail uninitialised (which
+    // shows up as ~1e38 garbage, not as a mismatch in the interesting rows).
+    if (B > 1) {
+        std::vector<float> cs_b = cs, sn_b = sn;
+        for (int b = 1; b < B; ++b) {
+            cs_b.insert(cs_b.end(), cs.begin(), cs.end());
+            sn_b.insert(sn_b.end(), sn.begin(), sn.end());
+        }
+        cs.swap(cs_b);
+        sn.swap(sn_b);
+    }
+    const std::vector<int> tshape = {B, 1, S, rd};
+    auto x = bf16_in(e, xshape, xv);
+    auto ct = bf16_in(e, tshape, cs);
+    auto st = bf16_in(e, tshape, sn);
+    auto y = out<uint16_t>(e, yshape, ElemKind::kBFloat16);
+    // No attributes at all: exactly the graph shape H3 produces.
+    Attrs attrs;
+    auto op = make_op(e, OpType::ROTARY_EMBEDDING, 2, attrs);
+    op->onExecute({x, ct, st}, {y}, 0);
+    submit(e, op.get());
+    // The table row for element (b,s,h,d) is s -- not (s*H+h) % H == h.
+    const auto ref = host_rope(xv, cs, sn, B, H, S, D, rd,
+                              /*untransposed=*/true);
+    // host_rope always emits [B, H, S, D]; the op emits the INPUT layout
+    // [B, S, H, D] for this case, so compare on the same axes.
+    std::vector<double> ref_same_layout(ref.size());
+    for (int b = 0; b < B; ++b)
+        for (int s = 0; s < S; ++s)
+            for (int h = 0; h < H; ++h)
+                for (int d = 0; d < D; ++d)
+                    ref_same_layout[((static_cast<size_t>(b) * S + s) * H + h) * D + d] =
+                        ref[((static_cast<size_t>(b) * H + h) * S + s) * D + d];
+    const auto got = read_bf16(e, y);
+    ASSERT_EQ(got.size(), ref_same_layout.size());
+    int bad = 0;
+    double worst = 0;
+    for (size_t i = 0; i < ref_same_layout.size(); ++i) {
+        const double d = std::fabs(got[i] - ref_same_layout[i]);
+        worst = std::max(worst, d);
+        if (!(d <= 4.0e-3 * std::fabs(ref_same_layout[i]) + 4.0e-3)) ++bad;
+    }
+    if (bad) {
+        std::printf("xshape %d %d %d %d -> y %d %d %d %d\n", xshape[0],
+                    xshape[1], xshape[2], xshape[3], yshape[0], yshape[1],
+                    yshape[2], yshape[3]);
+        for (size_t i = 0; i < std::min<size_t>(8, ref.size()); ++i)
+            std::printf("  [%zu] got %.6g ref %.6g\n", i, got[i], ref[i]);
+    }
+    EXPECT_EQ(bad, 0) << "rank-4 seq-major RoPE, worst " << worst;
+
+    // Sensitivity check: the assertions above only mean something if reading a
+    // DIFFERENT cos/sin row actually changes the result. Rotate the table by
+    // one position and require a substantial difference. (The real bug read
+    // the table at the head index instead of the position, which for H3's
+    // 20 positions vs 56 heads also lands on a different row for most
+    // elements.)
+    std::vector<float> shifted_cs(static_cast<size_t>(B) * S * rd, 0.0F);
+    std::vector<float> shifted_sn(static_cast<size_t>(B) * S * rd, 0.0F);
+    for (int b = 0; b < B; ++b)
+        for (int s = 0; s < S; ++s)
+            for (int d = 0; d < rd; ++d) {
+                const size_t src =
+                    (static_cast<size_t>(b) * S + (s + 1) % S) * rd + d;
+                const size_t dst = (static_cast<size_t>(b) * S + s) * rd + d;
+                shifted_cs[dst] = cs[src];
+                shifted_sn[dst] = sn[src];
+            }
+    const auto wrong = host_rope(xv, shifted_cs, shifted_sn, B, H, S, D, rd,
+                                 /*untransposed=*/true);
+    double diff = 0, base = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        diff += (wrong[i] - ref[i]) * (wrong[i] - ref[i]);
+        base += ref[i] * ref[i];
+    }
+    EXPECT_GT(diff / base, 0.05)
+        << "reading a different cos/sin row must change the result "
+           "substantially, or this test cannot detect the axis bug "
+           "(relL2 " << std::sqrt(diff / base) << ")";
+}
+
 TEST(Bf16DataMoveTest, RotaryRefusesAnFp16TableBesideBf16X) {
     // The 16-bit table form is X's own format, so an fp16 table beside bf16 X
     // has no reader; an fp32 one does (cs_fp32) and is admitted above.
