@@ -16,7 +16,11 @@ causal Conv3d + GroupNorm stack).
 Host vs device
 --------------
 * `post_quant_conv`, the ViT decoder and the `(t,h,w) -> pixel` reshuffle are
-  in the graph.
+  in the graph. `post_quant_conv` needs saying twice: it is a `Conv3d` on
+  `AutoencoderKLMiniMaxH3`, NOT on the ViT decoder, so exporting "the decoder"
+  left it out and the graph started at `d.proj_in`. See
+  `H3VideoDecoderOnnx` -- for this checkpoint the conv is not identity-shaped
+  and omitting it is what turns the decoded video into noise.
 * The `latents_mean/std` denormalization (`latents * std + mean`) is one
   elementwise line and stays on the host, as does the ImageNet
   un-normalization of the RGB output and the spatial tiling loop
@@ -156,14 +160,31 @@ class H3VideoDecoderOnnx(nn.Module):
 
     Output:
       video          (B, out_channels, F*pt, H*ps, W*ps)
+
+    `post_quant_conv` is applied here, before the patch projection.
+
+    The reference `decode()` is `self.decoder(self.post_quant_conv(z))`, and the
+    conv lives on `AutoencoderKLMiniMaxH3`, NOT on the ViT decoder -- so
+    exporting the decoder module alone silently drops it. That is not a no-op:
+    for this checkpoint the post-quant conv's own weights are a full-strength
+    1x1 conv (|W - I|max = 1.04), and it shrinks the latent by ~17x
+    (rms 2.53 -> 0.15) before the patch projection. Decoding latents without it
+    gave relL2 1.45 / cos 0.26 against the correct reference path, while
+    everything else was at 0.997 -- i.e. the output was pure noise no matter
+    how good the denoiser was.
     """
 
     INPUT_NAMES = ["latents", "position_ids"]
 
-    def __init__(self, decoder, *, onesided_shuffle: bool = False,
+    def __init__(self, decoder, *, post_quant_conv=None,
+                 onesided_shuffle: bool = False,
                  rope_theta: float | None = None):
         super().__init__()
         self.d = decoder
+        # Kept under its own name so the checkpoint's `post_quant_conv.*`
+        # tensors land here (ckpt_rename maps them to `decoder.` only for the
+        # `d.`-prefixed decoder tensors, which this is not).
+        self.post_quant_conv = post_quant_conv
         # `self.rope` is the wrapper that emits the `.tile(2)` as a concat, but
         # the DECODER's own `d.rope` is still the upstream module and remains
         # part of the traced parameter set (its `inv_freq` is a non-persistent
@@ -175,6 +196,8 @@ class H3VideoDecoderOnnx(nn.Module):
 
     def forward(self, latents, position_ids):
         d = self.d
+        if self.post_quant_conv is not None:
+            latents = self.post_quant_conv(latents)
         batch, channels, frames, height, width = latents.shape
 
         x = latents.permute(0, 2, 3, 4, 1).reshape(
@@ -241,6 +264,24 @@ def build_decoder(cfg: dict, *, device: torch.device, tiny: bool):
     else:
         decoder = MiniMaxH3VideoViTDecoder3d(**kwargs)
     return decoder.eval(), kwargs
+
+
+def build_post_quant_conv(cfg: dict, *, device: torch.device):
+    """`AutoencoderKLMiniMaxH3.post_quant_conv`: a 1x1 Conv3d, latent->latent.
+
+    It belongs to the top-level VAE, not to the ViT decoder, which is exactly
+    why exporting the decoder alone dropped it. Built standalone so the
+    exported graph can carry it (see `H3VideoDecoderOnnx`).
+    """
+    import torch.nn as nn
+
+    c = int(cfg["latent_channels"])
+    if device.type == "meta":
+        with torch.device("meta"):
+            conv = nn.Conv3d(c, c, kernel_size=1)
+    else:
+        conv = nn.Conv3d(c, c, kernel_size=1)
+    return conv.eval()
 
 
 def dummy_inputs(decoder, *, device, frames=2, height=4, width=4):
@@ -310,7 +351,9 @@ def run(args) -> int:
         print(f"[meta] {n} computed buffer(s) promoted to graph inputs")
 
     wrapper = H3VideoDecoderOnnx(
-        decoder, rope_theta=float(cfg["decoder_rope_theta"])).eval()
+        decoder,
+        post_quant_conv=build_post_quant_conv(cfg, device=device),
+        rope_theta=float(cfg["decoder_rope_theta"])).eval()
     dummies = dummy_inputs(decoder, device=device)
     out = args.out or "vae_decoder.onnx"
 
