@@ -204,6 +204,28 @@ _BF16_OTHER_FLOAT_SLOTS = {
 }
 
 
+# The same idea for the fp16 pass: operand slots its shader reads at a width
+# OTHER than the node's data width, so a forced/kept-FP32 slot must not drag
+# the node wide through the propagation.
+#
+# RotaryEmbedding is the one op that needs it, and it is what makes a RoPE
+# block's attention affordable at all. rotary.comp reads cos/sin at their own
+# stride, chosen on the host from the table's REAL dtype
+# (ops/RotaryEmbedding.hpp: `pc.cs_fp32 = inputs[1]->dtype() != uint16_t`), and
+# the fp32 build's internal arithmetic is then bit-identical to an
+# fp32-table/fp32-X run -- the header states that property as the reason the
+# Cast pair around RE can be folded away. So an fp16 X beside an fp32 cos/sin
+# is a SUPPORTED combination, not a mixed-width corruption.
+#
+# Without this, _hold_phase_chains correctly keeps the phase (and therefore
+# cos/sin) in FP32, the propagation reaches RotaryEmbedding through that table,
+# forces X wide too, and the whole attention block collapses. Measured on the
+# MiniMax-H3 VAE decoder, where it left `domain` at 255 of 2340 tensors.
+_FP16_OTHER_WIDTH_SLOTS = {
+    "RotaryEmbedding": {1, 2},  # cos, sin
+}
+
+
 def _bf16_slot_rule(op_type, index):
     """None (bf16 only), "any" or "fp32" -- see _BF16_OTHER_FLOAT_SLOTS."""
     rules = _BF16_OTHER_FLOAT_SLOTS.get(op_type)
@@ -533,6 +555,18 @@ class GraphFp16:
             names |= {node.outputs[i].get("name") for i in out_idx
                       if i < len(node.outputs)}
             group_of[node.name] -= names
+        # Same shape of rule, different reason: these slots are read at their
+        # OWN width by the shader (RotaryEmbedding's cos/sin -- see
+        # _FP16_OTHER_WIDTH_SLOTS), so they must not be part of the node's
+        # "one shader over all of these" unit. The propagation then cannot
+        # carry a forced table into X, nor a half X into the table; each side
+        # is decided by its own producers.
+        for node in dag_model.nodes.values():
+            slots = _FP16_OTHER_WIDTH_SLOTS.get(node.op_type)
+            if slots is None:
+                continue
+            group_of[node.name] -= {node.inputs[i].get("name") for i in slots
+                                    if i < len(node.inputs)}
         touched: Dict[str, List[str]] = {}
         for node_name, group in group_of.items():
             for name in group:
@@ -553,6 +587,26 @@ class GraphFp16:
         def classify(op):
             if op == "Cast":
                 return "boundary"
+            if op == "Constant":
+                # A Constant's output IS the literal, so it has no width of
+                # its own: it reads nothing and a shader never picks a build
+                # from it. Its buffer must simply match what its consumers'
+                # shader reads, which the group already encodes -- every
+                # consumer's group holds this name, so a consumer forced FP32
+                # forces the literal too, and one left in the domain takes it
+                # along. Forcing the group HERE (what "blocked" does) instead
+                # seeds the propagation queue with the literal and drags every
+                # consumer wide (471 of 3849 blockers, on the un-folded VAE
+                # decoder graph).
+                #
+                # The conversion pipeline rarely reaches this: ConstantFolder
+                # runs BEFORE this pass and materializes most Constants into
+                # initializers, which are decided by the payload loop in
+                # apply() instead. Where a Constant node survives -- a graph
+                # converted without that folder, or one whose literal was not
+                # foldable -- this is the only thing standing between it and a
+                # whole-graph FP32 collapse.
+                return "literal"
             if op in shader_map.HOST_ONLY_OPS:
                 # No shader at all: a host-side copy whose output dtype is its
                 # input's by construction. It can live in either domain.
@@ -611,6 +665,11 @@ class GraphFp16:
                 if node.op_type == "Cast":
                     # The boundary node: it may read either domain, and its
                     # output was already decided by `to` above.
+                    continue
+                if node.op_type == "Constant":
+                    # A literal has no operands to propagate through; reaching
+                    # it here only means a consumer forced its own output
+                    # name (already recorded under that consumer's reason).
                     continue
                 if node.op_type in independent:
                     blockers.setdefault(
@@ -841,6 +900,12 @@ class GraphFp16:
             # data flows at the activation width: a mixed operand set is what
             # the op is FOR, not the corruption this audit refuses.
             for i in _QDQ_METADATA_SLOTS.get(node.op_type, ()):
+                if i < len(node.inputs):
+                    exempt.add(node.inputs[i].get("name"))
+            # A slot the shader reads at its own width (RE's cos/sin, see
+            # _FP16_OTHER_WIDTH_SLOTS) is not a mixed-width corruption either:
+            # the kernel picks each side's stride independently.
+            for i in _FP16_OTHER_WIDTH_SLOTS.get(node.op_type, ()):
                 if i < len(node.inputs):
                     exempt.add(node.inputs[i].get("name"))
             wide, narrow = [], []
@@ -1665,6 +1730,36 @@ class GraphFp16:
             # fp16 -> fp64 is exact, so no whole-weight fp32 copy is needed.
             if numeric_audit.wanted():
                 numeric_audit.record_roundtrip(name, "fp16", arr, halves)
+
+        # A Constant node is not materialized yet -- save_to_binary does that
+        # at write time -- so its value still lives in node.attributes["value"]
+        # and the loop above cannot see it. It must be converted HERE, in
+        # lockstep with the declaration just flipped: the loader hands the
+        # buffer to whatever shader the domain picked, so an fp32 payload
+        # under an fp16 declaration is read at half density (that is the H3
+        # adaln-bias corruption _downcast_bfloat16 documents). Only the
+        # constants whose tensor the domain took are touched; the rest keep
+        # their width, which is exactly what "literal" classification means.
+        for node in dag_model.nodes.values():
+            if node.op_type != "Constant":
+                continue
+            for entry in node.outputs:
+                name = entry.get("name")
+                if name not in plan["domain"]:
+                    continue
+                value = node.attributes.get("value")
+                if not isinstance(value, np.ndarray) or \
+                        value.dtype != np.float32:
+                    continue
+                summary["bytes_before"] += value.nbytes
+                if value.size and float(np.abs(value).max()) > _FP16_MAX:
+                    summary["out_of_range"].append(
+                        (name, float(np.abs(value).max())))
+                with np.errstate(over="ignore"):
+                    node.attributes["value"] = np.ascontiguousarray(
+                        value.astype(np.float16))
+                summary["bytes_after"] += value.size * 2
+                summary["converted"] += 1
 
         if verbose:
             # The tag says the DOMAIN pass, not the width: under

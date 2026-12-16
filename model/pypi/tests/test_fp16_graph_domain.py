@@ -209,6 +209,38 @@ def test_a_cast_is_the_only_boundary_and_the_island_stops_at_it():
     assert "up" not in summary["blockers"]
 
 
+def test_a_constant_literal_does_not_drag_its_consumers_wide():
+    """A Constant has no shader: its output IS the literal, and no build is
+    ever picked from it. It must therefore not seed the propagation.
+
+    This was a real collapse. A Constant was classified "blocked" like a node
+    with no FP16 build, so force() put its output in the queue, and every
+    consumer of that literal was then forced FP32 in turn -- the whole chain.
+    Measured on the MiniMax-H3 VAE decoder: 471 of 3849 blockers were that
+    one line, and on the folded graph the exponent of each RMSNorm's Pow
+    (`.../norm1/Constant`) is what held all 36 blocks FP32.
+
+    A literal that a consumer DOES leave FP32 still follows it, because the
+    consumer's group holds the name (test_a_shared_weight_forces_every_node_
+    that_reads_it_fp32 is the same mechanism).
+    """
+    chain = [node("Constant", "c", [], ["lit"]),
+             node("Sigmoid", "sig", ["x"], ["y"]),
+             node("Mul", "mul", ["y", "lit"], ["z"]),
+             node("Sqrt", "sq", ["z"], ["out"])]
+    m = build(chain, inputs=["x"], outputs=["out"])
+    m.nodes["c"].attributes["value"] = numpy.array(
+        [2.0, 3.0, 4.0, 5.0], dtype=numpy.float32)
+    summary = apply(m)
+    # The whole chain, literal included, is halves -- and the literal's
+    # PAYLOAD is half too, because the loader hands that buffer to the fp16
+    # build of Mul and would otherwise read it at half density.
+    assert {"lit", "y", "z", "out"} <= summary["domain"]
+    assert "c" not in summary["blockers"]
+    assert m.nodes["c"].attributes["value"].dtype == numpy.float16
+    assert dtype_of(m, "lit") == F16
+
+
 def test_host_only_ops_neither_block_nor_decide():
     """Squeeze/Unsqueeze/Identity/Shape run without a shader, so their output
     dtype is their input's by construction. They may sit inside either domain
@@ -530,6 +562,58 @@ def test_a_sinusoidal_phase_stays_fp32_up_to_the_next_cast():
     for name in ("t", "k", "freq", "phase", "c", "s", "emb"):
         assert name in plan["forced"], name
     assert "h" in plan["domain"] and "W" in plan["domain"]
+    assert not plan["conflicts"]
+
+
+def test_an_fp32_rope_table_does_not_drag_rotary_embedding_wide():
+    """RotaryEmbedding reads cos/sin at their OWN width.
+
+    ops/RotaryEmbedding.hpp picks the table stride from the table's real dtype
+    (`pc.cs_fp32 = inputs[1]->dtype() != uint16_t`), and the shader's internal
+    arithmetic is then bit-identical to an all-fp32 run -- the header states
+    that property as the reason the Cast pair around RE can be folded away. So
+    fp16 X beside an fp32 cos/sin is supported, not a mixed-width corruption.
+
+    Before this exemption the phase rule held cos/sin FP32 (correctly), the
+    propagation reached RE through that table, forced X wide too, and the whole
+    attention block collapsed: measured on the MiniMax-H3 VAE decoder, where
+    `domain` stayed at 255 of 2340 tensors and only 36 of 290 MatMuls got an
+    fp16 A operand. With it, 290/290 and no conflict.
+    """
+    # Q/K/V made fp16-able, then the rotation consumes an fp32 cos/sin table.
+    mm = node("MatMul", "mm", ["x", "W"], ["q"])
+    re = node("RotaryEmbedding", "re", ["q", "cos", "sin"], ["qr"])
+    mm2 = node("MatMul", "mm2", ["qr", "W2"], ["h"])
+    m = build([mm, re, mm2], inputs=["x"], outputs=["h"],
+              initializers={"W": numpy.ones((16, 4), numpy.float32),
+                            "W2": numpy.ones((16, 4), numpy.float32),
+                            "cos": numpy.ones((1, 1, 1, 8), numpy.float32),
+                            "sin": numpy.ones((1, 1, 1, 8), numpy.float32)})
+    # The tables are held fp32 the way the phase rule holds them: a Sin/Cos
+    # producer whose cone must stay wide.
+    phase = node("FusedElemwise", "fe", ["pos", "freq"], ["ph"])
+    c = node("Cos", "c", ["ph"], ["cos_src"])
+    s = node("Sin", "s", ["ph"], ["sin_src"])
+    m.nodes["fe"] = phase
+    m.nodes["c"] = c
+    m.nodes["s"] = s
+    # Rewire RE to read the tables the phase cone produces.
+    m.nodes["re"].inputs[1]["name"] = "cos_src"
+    m.nodes["re"].inputs[2]["name"] = "sin_src"
+    for nm in ("cos", "sin"):
+        del m.initializers[nm]
+    m.inputs.append({"name": "pos", "shape": [1, 8], "dtype": "float32"})
+    m.initializers["freq"] = numpy_helper.from_array(
+        numpy.ones((1, 8), numpy.float32), "freq")
+    m.build_dependencies()
+
+    plan = GraphFp16.plan(m)
+    # The phase (and therefore the cos/sin tables) stays FP32 ...
+    for name in ("pos", "ph", "cos_src", "sin_src"):
+        assert name in plan["forced"], name
+    # ... while the rotation's DATA path is in the domain.
+    for name in ("x", "q", "qr", "h", "W", "W2"):
+        assert name in plan["domain"], name
     assert not plan["conflicts"]
 
 
