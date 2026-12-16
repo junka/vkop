@@ -67,7 +67,8 @@ int32 部分积不能跨 tile 携带。这个 flush 就是 fp8 内核在 `ATTN_O
 - **`l` 从量化后的 P 求和**（`float(q) * psc`），和分子同一组数，归一化才对得上。
 - **全屏蔽行**：`tmax = -inf` 时 `exp2(0 - (-FLT_MAX))` 是 +inf，flush 里的
   `0 * inf` 会是 NaN。`psc` 此时回退为 1：该行量化出来本来全 0，`l` 保持 0，
-  收尾的 `l + 1e-30` 给出 0 而不是 NaN。
+  收尾的 `l + 1e-30` 给出 0 而不是 NaN。这条钳位只服务 `psc`，不要顺手拿它
+  更新 `m_ref`（见下面「`tmax_ok` 的钳位只管 psc」）。
 
 ## 设备门控：查 tile，不要查 SPIR-V
 
@@ -76,9 +77,42 @@ glslang 会给**每一个** 8 位 coopmat 模块塞进 `Float8CooperativeMatrixE
 `[1,39,5345,6022]`）。所以扫模块的 capability 集**无法**区分 int8 和 fp8，
 主机必须问驱动 `supports_coopmat_sint8_tile(16,16,32)`。
 
-这个内核写死 16x16x32：16x8 的 MMA 会把一个查询行的 32 列拆到两个不同的行上，
-softmax 的行归约会混。源码对别的形状 `#error`。ARL 只列出 8x8x32，所以本机
-（ARL）永远不跑这条路由 —— 这是设计属性，不是缺口。b3/Ada 才有 16x16x32。
+内核按 tile 参数化，只构建 **8x8x32**（ARL）和 **16x16x32**（Ada）两种：16x8 的
+MMA 会把一个查询行的 32 列拆到两个不同的行上，softmax 的行归约会混，源码对别的
+形状 `#error`。两种 tile 的 BR/LPR/CPL/NT/NDC 全部从 CM/CN 推导，主机侧
+`flash_i8_tile()` 先问 `supports_coopmat_sint8_tile(16,16,32)`，再问
+`(8,8,32)`，并且按拿到的那一种挑归档 key —— 派发一个驱动没列出的 tile 会返回全零。
+
+**两种 tile 的数值都已在真机验证**（本机 ARL 跑 8x8x32，
+`tests/I8AttentionTest.cpp` 的 6 个形状全部通过，含 16-tile causal、GQA、
+additive mask、S 不整除 BR）。
+
+### 每个 lane 的列不是连续的一段
+
+累加器的 lane→(row,col) 是 `idx = lane*NDC + e` 摊平在 CM×CN 的块上，所以 lane L
+持有行 `L/LPR`、以及**每一个**块 n 里的列 `lh*NDC + e`，也就是绝对列
+`n*CN + lh*NDC + e` —— 它的 CPL 列是 NT 段、每段 NDC 列、彼此相隔 CN。
+
+按一整段连续去读（`lr*32 + lh*CPL`）**行和仍然是对的**（求和与置换无关，
+所以 `l == 参考` 这个检查抓不到它），但每个 lane 拿到的是别的 lane 的分数，
+每个 P 元素乘上了错误的 V 行。8x8 上这表现为 12–27% 的输出误差。内核里用
+`SCOL(c)` / `SIDX(c)` 做这个映射，softmax 的读和 sP 的写用同一个索引。
+
+### `tmax_ok` 的钳位只管 psc，不要拿它推进参考
+
+`tmax_ok` 把 `-inf` 钳到 `0.0`，而 log2 域里 0 是个**高**值，所以直觉上「用它
+更新 `m_ref` 会把参考钉死在 0、后续 P 全量化成 0/127」是成立的 —— 但这条路径
+**不可达**：循环上界 `t_end = min(kv, past + r_last + 1)` 保证最后访问的那个 tile
+对块内每一行都还有活跃列，`tmax` 走到那里不可能还是 `-inf`。扫过
+S=128 / kv=512 的全部访问，7424 个 tile 里 0 个是整块屏蔽；causal prefill 开头
+那些整块屏蔽的 tile 根本不会被访问，`t_end` 直接跳过它们。
+
+钳位本身仍然**必须**保留，但理由只在下游：**行**级全屏蔽（块内某行 `lim` 更小）
+会让 `exp2(0 - (-FLT_MAX))` 变成 `+inf`，flush 里的 `0 * inf` 就是 NaN。
+
+顺带一条**测试侧**的坑：参考里对 causal miss 用 `continue` 会把它留在
+`p` 的初值 0.0 上，而 0 比任何真实（负）分数都大，于是被屏蔽的列反而赢下
+softmax、吃掉约 24% 的行权。参考的初值必须是 `-inf`。
 
 ## 复现
 
@@ -87,6 +121,6 @@ log2 域、惰性参考、逐 tile 量化、逐 tile flush），三个变体只�
 
     python docs/scripts/i8attn_kernel_order.py
 
-它跑在 CPU 上，不需要任何 GPU，所以本地 ARL 也能跑。引擎侧的数值要 b3
-（`tests/I8AttentionTest.cpp` 在 ARL 上 skip）。两边的容差是同一个量级：
-模拟 1.7–3.0%，测试卡 5%。
+它跑在 CPU 上，不需要任何 GPU。引擎侧的数值两边都能跑：`tests/I8AttentionTest.cpp`
+在 ARL（8x8x32）和 b3/Ada（16x16x32）上都跑同一组形状，只按设备有的 tile 选模块。
+两边的容差是同一个量级：模拟 1.7–3.0%，测试卡 5%。

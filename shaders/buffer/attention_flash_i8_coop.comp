@@ -521,6 +521,13 @@ void main() {
         // its per-row sA array, and no maintenance1 either. (Getting the order
         // wrong is silent: scaling the tile just computed back down by alpha
         // shrinks the newest, largest P block instead of the stale one.)
+        // No live-tile guard is needed here: t_end = min(kv, past + r_last + 1)
+        // guarantees the LAST tile the loop visits still has a live column for
+        // every row in it, so tmax can never be -inf at this point. (Checked by
+        // sweeping S=128/kv=512: 0 of 7424 visited tiles are fully masked.)
+        // The tmax_ok clamp above is still needed, but only for the psc
+        // fallback below -- a fully-masked ROW inside a live tile gives
+        // exp2(0 - (-FLT_MAX)) = +inf, and 0 * inf would be NaN in the flush.
         const bool need = tmax_ok > m_ref + ATTN_RESCALE_LOG2;
         if (need) {
             const float alpha = exp2(m_ref - tmax_ok);

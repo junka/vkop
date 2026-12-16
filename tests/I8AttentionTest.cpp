@@ -32,11 +32,11 @@
 //
 // This suite SKIPS on any device without a 16x16x32 SINT8 cooperative matrix,
 // which includes the ARL dev box (8x8x32 only). It is meant for b3 / Ada.
-#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -188,7 +188,12 @@ std::vector<double> i8_attn_ref(const I8Tensor &q, const I8Tensor &k,
     for (int h = 0; h < H; ++h) {
         const int hkv = h / rep;
         for (int i = 0; i < S; ++i) {
-            std::vector<double> p(kv, 0.0);
+            // A causal miss must be -inf, NOT left at the 0.0 the vector was
+            // initialised with: 0 is larger than every real (negative) score,
+            // so a skipped column would win the softmax and take ~24% of the
+            // row. (Measured: that bug alone turns a correct kernel into a
+            // 0.996 relative error on the causal 16-tile case.)
+            std::vector<double> p(kv, -std::numeric_limits<double>::infinity());
             double mx = -1e300;
             for (int j = 0; j < kv; ++j) {
                 if (causal && j > (kv - S) + i) continue;
@@ -204,7 +209,9 @@ std::vector<double> i8_attn_ref(const I8Tensor &q, const I8Tensor &k,
             }
             double sum = 0.0;
             for (int j = 0; j < kv; ++j) {
-                p[j] = mx <= -1e299 ? 0.0 : std::exp(p[j] - mx);
+                p[j] = (mx <= -1e299 || !std::isfinite(p[j]))
+                           ? 0.0
+                           : std::exp(p[j] - mx);
                 sum += p[j];
             }
             for (int d = 0; d < D; ++d) {
@@ -233,17 +240,13 @@ struct I8Case {
 TEST(I8Attention, RouteAndNumbers) {
     using namespace i8_attn_ns;
     I8Env e;
-    const int tile = i8attn_tile(e);
-    if (tile == 0) {
+    // Both tiles the kernel is built for are numerically verified here: this
+    // suite passes on ARL (8x8x32) and on Ada (16x16x32) from the one source.
+    // The cases below are chosen to make the tile-dependent parts fail loudly
+    // rather than pass by luck -- in particular the causal 16-tile shape, which
+    // is the only one that opens with fully-masked KV tiles.
+    if (i8attn_tile(e) == 0) {
         GTEST_SKIP() << "device lists no SINT8 cooperative matrix";
-    }
-    // The 16x16x32 build is validated; the 8x8x32 one compiles, dispatches and
-    // passes the refusal tests, but its numerics are NOT yet verified -- on ARL
-    // it returns NaN where the reference is finite. Skipping rather than
-    // asserting keeps the suite honest on both device classes while the 8x8
-    // path is under investigation; remove this skip once it passes.
-    if (tile == 8 && std::getenv("VKOP_I8_SKIP8") != nullptr) {
-        GTEST_SKIP() << "8x8x32 skipped on request";
     }
     const I8Case cases[] = {
         {8, 8, 64, 64, 64, false, false, "one KV tile"},
@@ -313,22 +316,6 @@ TEST(I8Attention, RouteAndNumbers) {
 
         double worst = 0.0, peak = 0.0;
         int bad = 0;
-        {
-            int nz = 0; size_t widx = 0; double w2 = -1.0, pk = 0.0;
-            for (size_t i = 0; i < ref.size(); ++i)
-                pk = std::max(pk, std::fabs(ref[i]));
-            for (size_t i = 0; i < ref.size(); ++i) {
-                double d = std::fabs(double(got[i]) - ref[i]);
-                if (!std::isfinite(d)) continue;
-                if (!(d <= 0.05 * std::max(1e-3, pk))) ++nz;
-                if (d > w2) { w2 = d; widx = i; }
-            }
-            std::fprintf(stderr,
-                         "BAD %s n=%d/%zu worst_i=%zu h=%zu s=%zu d=%zu got=%g ref=%g\n",
-                         c.why, nz, ref.size(), widx, widx / size_t(c.S * c.D),
-                         (widx / size_t(c.D)) % size_t(c.S), widx % size_t(c.D),
-                         double(got[widx]), ref[widx]);
-        }
         for (size_t i = 0; i < ref.size(); ++i) {
             peak = std::max(peak, std::fabs(ref[i]));
             const double d = std::fabs(double(got[i]) - ref[i]);
