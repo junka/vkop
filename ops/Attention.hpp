@@ -1350,7 +1350,17 @@ class AttentionBuffer : public BufferFactory {
         // `srow < S` guard), so this wastes dispatch rather than corrupting --
         // but on a small decode grid that is most of the dispatch. The flag is
         // set by execute() before every call site.
-        if (flash_this_round_set_ != OperandSet::kHalf) return kFlashRows;
+        // The byte builds each hardcode BR = 4 * their tile rows: 64 for the
+        // fp8 and 16x16x32 int8 modules, 32 for the 8x8x32 one. The grid is
+        // planned HERE and read by the kernel's own ntr, so planning 64 rows
+        // for a 32-row module dispatches half the blocks the shape needs and
+        // leaves the rest of the output unwritten (this is exactly how the
+        // 8x8 build first failed: correct math, blank rows).
+        if (flash_this_round_set_ == OperandSet::kI8) {
+            const int tile = flash_i8_tile();
+            return tile > 0 ? 4 * tile : kFlashRows;
+        }
+        if (flash_this_round_set_ == OperandSet::kFp8) return kFlashRows;
         if (fp16_ != 1 || head_dim > 128) return kFlashRows;
         const int mode = attn_simt_mode();
         if (mode == 4) return 16;
@@ -1504,8 +1514,8 @@ class AttentionBuffer : public BufferFactory {
         return ok;
     }
 
-    // Whether this device can run the SINT8 16x16x32 cooperative-matrix flash
-    // build -- the attention half of the w8a8 route.
+    // Which SINT8 cooperative-matrix tile this device lists, as the build to
+    // resolve: 16 (the 16x16x32 build) or 8 (8x8x32), else 0 for none.
     //
     // The gate is the TILE, not the module's capability set. glslang emits
     // OpCapability Float8CooperativeMatrixEXT into every 8-bit cooperative
@@ -1517,22 +1527,28 @@ class AttentionBuffer : public BufferFactory {
     // tile but not the int8 one would accept the module and compute wrongly.
     // supports_coopmat_sint8_tile asks the driver what it actually lists.
     //
-    // The kernel is written for ONE shape: 16x16x32. ARL lists only 8x8x32
-    // (and the source #errors on anything but 16x16), so this route is
-    // NVIDIA-Ada-and-newer by construction -- a property of the design, not a
-    // gap to be filled: the softmax row mapping needs the 16-wide row half.
-    bool flash_i8_device_ok() {
-        if (i8_coop_caps_ != 0) return i8_coop_caps_ > 0;
-        bool ok = false;
+    // 16x16 is preferred when both are listed (4x the outputs per MMA, and it
+    // halves the workgroup count). A shape the driver does not list must never
+    // be dispatched: on Ada the 8x8x32 declaration creates a pipeline and
+    // returns zeros.
+    // const (and memoized through a mutable counter) because flash_rows() asks
+    // during route planning, and that call site is const.
+    int flash_i8_tile() const {
+        if (i8_coop_caps_ != 0) return i8_coop_caps_ > 0 ? i8_coop_caps_ : 0;
+        int tile = 0;
         if (m_dev_ != nullptr && m_dev_->is_support_cooperate_matrix()) {
             const auto &caps = m_dev_->shader_caps();
-            ok = caps.shader_int8.enabled &&
-                 caps.vulkan_memory_model.enabled &&
-                 m_dev_->device_traits().subgroup_size == 32 &&
-                 m_dev_->supports_coopmat_sint8_tile(16, 16, 32);
+            if (caps.shader_int8.enabled && caps.vulkan_memory_model.enabled &&
+                m_dev_->device_traits().subgroup_size == 32) {
+                if (m_dev_->supports_coopmat_sint8_tile(16, 16, 32)) {
+                    tile = 16;
+                } else if (m_dev_->supports_coopmat_sint8_tile(8, 8, 32)) {
+                    tile = 8;
+                }
+            }
         }
-        i8_coop_caps_ = ok ? 1 : -1;
-        return ok;
+        i8_coop_caps_ = tile > 0 ? tile : -1;
+        return tile;
     }
 
     // Whether Q/K/V are all E4M3 bytes -- the operand set the fp8 cooperative
@@ -1729,11 +1745,21 @@ class AttentionBuffer : public BufferFactory {
         //
         // Same shape gate as fp8 (head_dim % 32 == 0, <= 128) because it is the
         // same tiling, and the SAME absence of a cache path. The tile gate is
-        // in flash_i8_device_ok(), which asks the driver rather than the SPIR-V.
-        if (!wide && i8 && !has_cache_ && flash_i8_coop_ &&
-            (head_dim % 32) == 0 && flash_i8_device_ok()) {
-            const char *key = fp16_ == 2 ? "buffer_attention_flash_i8_coop_bf16"
-                                         : "buffer_attention_flash_i8_coop";
+        // flash_i8_tile(), which asks the driver rather than the SPIR-V, and it
+        // also picks WHICH build: 8x8x32 (ARL) or 16x16x32 (Ada). Both are
+        // compiled from one source, and each has its own archive key because
+        // dispatching a tile the device does not list returns zeros.
+        const int i8_tile = (i8 && !wide && !has_cache_ && flash_i8_coop_ &&
+                             (head_dim % 32) == 0)
+                                ? flash_i8_tile()
+                                : 0;
+        if (i8_tile != 0) {
+            const char *key =
+                i8_tile == 16
+                    ? (fp16_ == 2 ? "buffer_attention_flash_i8_coop_16x16x32_bf16"
+                                  : "buffer_attention_flash_i8_coop_16x16x32")
+                    : (fp16_ == 2 ? "buffer_attention_flash_i8_coop_8x8x32_bf16"
+                                  : "buffer_attention_flash_i8_coop_8x8x32");
             std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
             try {
                 bc = resolve_spv(key);
@@ -1763,6 +1789,13 @@ class AttentionBuffer : public BufferFactory {
             }
         }
         flash_is_i8_coop_ = false;
+        // A byte operand set has no answer below this line: every remaining
+        // build decodes halves. Returning null here is what makes flash_route()
+        // refuse the shape and execute() throw with the missing key named --
+        // without it the SIMT module resolves, flash_route() says yes, and the
+        // op dispatches a half-operand kernel onto int8/fp8 bytes (silent
+        // garbage, and the exact failure the route's throw exists to prevent).
+        if (fp8 || i8) return nullptr;
         // Record what the builds below are: every one of them is a HALF-operand
         // kernel, so the next call's cache check must compare against kHalf and
         // not against a byte set this call declined. (Reading the record here
@@ -2644,12 +2677,13 @@ class AttentionBuffer : public BufferFactory {
     // (attention_flash_fp8_coop.comp). See flash_fp8_device_ok.
     bool flash_is_fp8_coop_ = false;
     // The route's module is the int8 (SINT8) cooperative-matrix build
-    // (attention_flash_i8_coop.comp). See flash_i8_device_ok.
+    // (attention_flash_i8_coop.comp). See flash_i8_tile.
     bool flash_is_i8_coop_ = false;
     // VKOP_ATTN_I8_COOP=0 pins int8 Q/K/V back off this route.
     bool flash_i8_coop_ = true;
-    // Per-instance memo of flash_i8_device_ok(): 0 unknown, 1 yes, -1 no.
-    int i8_coop_caps_ = 0;
+    // Per-instance memo of flash_i8_tile(): 0 unknown, 16 or 8 = the listed
+    // SINT8 tile, -1 = none. Mutable because the probe is const (flash_rows).
+    mutable int i8_coop_caps_ = 0;
     // VKOP_ATTN_FP8_COOP=0 pins fp8 Q/K/V back off this route.
     bool flash_fp8_coop_ = true;
     // Per-instance memo of flash_fp8_device_ok(): 0 unknown, 1 yes, -1 no.

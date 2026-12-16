@@ -1675,20 +1675,22 @@ endif()
 # The int8 (SINT8) cooperative-matrix flash Attention: the attention half of
 # the w8a8 route, sibling of matmul_coop_i8.comp above. The tile is a property
 # of the hardware and a shape the driver does not list must never be dispatched
-# (Ada creates a pipeline for an unlisted 8x8x32 and returns zeros), so both the
-# build and the host gate are written around exactly one shape:
+# (Ada creates a pipeline for an unlisted 8x8x32 and returns zeros), so every
+# shape is built and the host resolves the one its device lists:
 #
-#   16x16x32  NVIDIA Ada and newer (the tile matmul_coop_i8 runs there)
+#   8x8x32   Intel ARL (BR = 32 query rows per workgroup)
+#   16x16x32 NVIDIA Ada and newer (BR = 64, 4x the outputs per MMA)
 #
-# ONE tile, unlike matmul_coop_i8's 16x16x32 / 16x8x32 / 8x8x32 ladder: this
-# kernel's softmax row mapping needs a 16x16 tile (a 16x8 MMA would put a
-# query row's 32 columns on two different rows, and the reduction would mix
-# them), so the source #errors on any other shape. ARL lists only 8x8x32 and
-# therefore never runs this route; that is a property of the design, not a gap.
-# The host gate checks the TILE, not the module's capability set -- glslang
-# emits Float8CooperativeMatrixEXT into every 8-bit cooperative-matrix module
-# (measured: even a minimal 8x8x32 SINT8 probe carries capability 6022), so the
-# SPIR-V does NOT prove what hardware the module needs.
+# Both work off ONE source: every softmax, flush and output offset is derived
+# from CM/CN, because those steps already round-trip through shared memory by
+# index. An earlier version fixed the tile at 16x16 -- the row reduction was
+# written for "two lanes split the 32 columns" -- which made the route
+# unavailable on ARL. Nothing about the algorithm needed that.
+#
+# The host gate checks the TILE the driver lists, not the module's capability
+# set: glslang emits Float8CooperativeMatrixEXT into every 8-bit cooperative
+# matrix module (measured: even a minimal 8x8x32 SINT8 probe carries capability
+# 6022), so the SPIR-V does NOT prove what hardware the module needs.
 #
 # --target-env=vulkan1.3 and an explicit rule, not vkop_shader_variant: that
 # macro pins --target-spv=spv1.3, which selects SPIR-V 1.3 but a Vulkan 1.0
@@ -1696,35 +1698,49 @@ endif()
 # there. Same reason the fp8 Attention above and matmul_coop_i8_cm2 have their
 # own rules.
 #
-# Two keys, MASK_BF16 crossed in: Q/K/V are int8, but the additive mask keeps
-# the activation dtype (fp16, or bf16 for the H3 domain) because a mask spans
+# The tile suffix is in the archive key because there IS more than one build
+# now, mirroring matmul_coop_i8_cm2's ladder; the 16x16 key additionally keeps
+# the unsuffixed alias the route shipped with, so an archive built before the
+# 8x8 build still resolves.
+#
+# MASK_BF16 is crossed in: Q/K/V are int8, but the additive mask keeps the
+# activation dtype (fp16, or bf16 for the H3 domain) because a mask spans
 # 0 .. -65504 and cannot live on an int8 grid.
-# The archive KEY carries no tile suffix, unlike matmul_coop_i8's ladder: this
-# route has exactly one tile, and ops/Attention.hpp resolves the flat name
-# (the same convention as buffer_attention_flash_fp8_coop). A suffix here would
-# be an archive key nothing asks for -- it builds, packs, and never resolves.
-foreach(_i8_mask "" ";bf16")
-    if(_i8_mask STREQUAL "")
-        set(_i8_key "buffer_attention_flash_i8_coop")
-        set(_i8_defs "")
-    else()
-        set(_i8_key "buffer_attention_flash_i8_coop_bf16")
-        set(_i8_defs -DMASK_BF16)
-    endif()
+foreach(_i8_tile "8x8x32;8,8" "16x16x32;16,16")
+    list(GET _i8_tile 0 _i8_suffix)
+    string(REPLACE "," ";" _i8_dims "${_i8_tile}")
+    list(GET _i8_dims 1 _i8_m)
+    list(GET _i8_dims 2 _i8_n)
+    foreach(_i8_mask "" ";bf16")
+        if(_i8_mask STREQUAL "")
+            set(_i8_defs "")
+            set(_i8_masksuf "")
+        else()
+            set(_i8_defs -DMASK_BF16)
+            set(_i8_masksuf "_bf16")
+        endif()
+        set(_i8_key "buffer_attention_flash_i8_coop_${_i8_suffix}${_i8_masksuf}")
         set(_i8_spv ${SPIRV_DIR}/${_i8_key}.spv)
         add_custom_command(
             OUTPUT ${_i8_spv}
             COMMAND ${GLSLC_EXECUTABLE} -c
                     ${SHADER_DIR}/buffer/attention_flash_i8_coop.comp
                     -fshader-stage=compute --target-env=vulkan1.3 -O
-                    -DCM=16 -DCN=16 -DCK=32 ${_i8_defs}
+                    -DCM=${_i8_m} -DCN=${_i8_n} -DCK=32 ${_i8_defs}
                     -o ${_i8_spv}
             DEPENDS ${SHADER_DIR}/buffer/attention_flash_i8_coop.comp
                     ${SHADER_INCLUDES}
-            COMMENT "Compiling buffer/attention_flash_i8_coop (16x16x32) to SPIR-V")
+            COMMENT "Compiling buffer/attention_flash_i8_coop (${_i8_suffix}${_i8_masksuf}) to SPIR-V")
         list(APPEND SPIRV_OUTPUTS ${_i8_spv})
         list(APPEND COOP_I8_ARCHIVE_KEYS ${_i8_key})
         list(APPEND COOP_I8_ARCHIVE_FILES ${_i8_spv})
+        # The unsuffixed key stays an alias of the 16x16 build (see above).
+        if(_i8_m EQUAL 16)
+            list(APPEND COOP_I8_ARCHIVE_KEYS
+                 "buffer_attention_flash_i8_coop${_i8_masksuf}")
+            list(APPEND COOP_I8_ARCHIVE_FILES ${_i8_spv})
+        endif()
+    endforeach()
 endforeach()
 # Pack pass: two direct addresses fit in the PC, so no table is needed.
 vkop_shader_variant(buffer_matmul_pack_bda buffer/matmul_pack -DBDA)

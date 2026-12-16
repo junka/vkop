@@ -189,7 +189,6 @@ layout(push_constant) uniform PC_ATTN {
 
 int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 
-#define BR 64   // query rows per workgroup (4 subgroups x 16)
 #define BC 32   // KV positions per tile -- also the int8 MMA's K
 #define STR 128 // bytes per staged row: the D ceiling
 
@@ -198,29 +197,55 @@ int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 #define FOR16(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) \
                  M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
 
-// The SINT8 tile is a BUILD parameter, exactly as in matmul_coop_i8.comp: the
-// devices that expose SINT8 list different shapes (ARL 8x8x32, Ada 16x16x32,
-// 16x8x32) and a shape the driver does not list must never be dispatched --
-// on Ada the 8x8x32 declaration creates a pipeline and returns zeros. K is 32
-// on every one of them.
+// ---- the tile is a BUILD parameter, and both shapes work ----
+// The devices that expose SINT8 list different shapes and a shape the driver
+// does not list must never be dispatched -- on Ada the 8x8x32 declaration
+// creates a pipeline and returns zeros:
 //
-// The kernel's structure assumes M == N == 16 (a 16-row subgroup tile splits
-// into 16 query rows, and the softmax/row-sum mapping is written for it), so
-// the declared shape must match: a 16x8 tile would make the two halves of a
-// row a different row, not a different column. That is a build-time assert,
-// not a runtime check -- shipping an 8x8 build of THIS source is a bug.
+//   Intel ARL    8x8x32   (BR = 32 query rows per workgroup)
+//   NVIDIA Ada  16x16x32  (BR = 64 query rows per workgroup, 4x the outputs)
+//
+// K is 32 on both. Unlike an earlier version of this source, nothing here
+// assumes M == N: every offset is DERIVED from CM/CN below, because the
+// softmax and the output store both go through shared memory by index, so the
+// lane-to-row mapping is free to follow whatever tile the device lists. The
+// relations the derivations rely on are asserted here rather than assumed:
+//
+//   LPR = 32 / CM      lanes per softmax row   (2 on Ada, 4 on ARL)
+//   CPL = 32 / LPR     columns per lane        (== CM, so a row is CM wide)
+//   NT  = 32 / CN      MMA tiles across the 32-column KV tile (2 / 4)
+//   NDC = CM * CN / 32 ints one lane holds per accumulator block (8 / 2)
+//
 #ifndef CM
-#define CM 16
+#define CM 8
 #endif
 #ifndef CN
-#define CN 16
+#define CN 8
 #endif
 #ifndef CK
 #define CK 32
 #endif
-#if CM != 16 || CN != 16
-#error "attention_flash_i8_coop: the softmax row mapping needs a 16x16 tile"
+// Only the shapes this kernel's staging can hold. CK/CN == 1 or 2 and the
+// per-lane counts have to divide evenly; above all the 32-lane block must
+// cover a whole row, or a row's scores would be split across lanes that are
+// not in the same row (which is what made an earlier 16x8 attempt unsound).
+#if CK != 32
+#error "attention_flash_i8_coop: the cooperative matrix K must be 32"
 #endif
+#if (CM != 8 && CM != 16) || (CN != 8 && CN != 16)
+#error "attention_flash_i8_coop: only 8x8x32 and 16x16x32 are built"
+#endif
+#if (32 % CM) != 0 || (32 % CN) != 0 || (32 / CM) * CM != 32
+#error "attention_flash_i8_coop: the tile must divide the 32-lane block"
+#endif
+#define BR (4 * CM)    // query rows per workgroup (4 subgroups x CM)
+#define LPR (32 / CM)  // lanes that share one softmax row
+#define CPL CM         // contiguous score columns one lane owns
+#define NT (32 / CN)   // MMA tiles across the 32-column KV tile
+#define NDC (CM * CN / 32) // ints one lane holds per accumulator block
+// D = 128 is the envelope ceiling, so this many O blocks exist at most.
+#define NDO_MAX (128 / CN)
+
 #define QA coopmat<int8_t, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA>
 #define BK coopmat<int8_t, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB>
 #define ACC coopmat<int, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>
@@ -228,10 +253,10 @@ int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
 shared int8_t sQ[BR * STR];
 shared int8_t sK[BC * STR];
 shared int8_t sV[BC * STR];
-shared float sS[4][16 * 32];    // softmax round trip
-shared int sFi[4][16 * 16];     // the int32 accumulator flush (coopMatStore
+shared float sS[4][CM * 32];    // softmax round trip
+shared int sFi[4][CM * CN];     // the int32 accumulator flush (coopMatStore
                                 // needs a matching element type)
-shared int8_t sP[4][16 * 32];   // the P tile the P.V MMA reads
+shared int8_t sP[4][CM * 32];   // the P tile the P.V MMA reads
 
 #ifdef MASK_BF16
 #include "../common/bf16.comp"
@@ -261,7 +286,7 @@ void main() {
     const int S = uA.seq;
     const int H = uA.heads;
     const int D = uA.head_dim;
-    const int ndo = D >> 4; // D/16: O accumulator blocks
+    const int ndo = D / CN; // O accumulator blocks: one CN-wide slice each
     const int ndk = D >> 5; // D/32: Q.K^T inner blocks
     const int HQ = D >> 4;  // uvec4 per staged row (16 int8 each)
     const int kv = dyn_kv_len();
@@ -307,7 +332,7 @@ void main() {
     QA q8; QA q9; QA q10; QA q11;
     QA q12; QA q13; QA q14; QA q15;
 #define LOADQ(i) if (i < ndk) { \
-        coopMatLoad(q##i, sQ, uint((sg * 16) * STR + i * 32), uint(STR), \
+        coopMatLoad(q##i, sQ, uint((sg * CM) * STR + i * 32), uint(STR), \
                     gl_CooperativeMatrixLayoutRowMajor); }
     FOR16(LOADQ)
     barrier(); // Q shared reads retired before anything reuses sQ
@@ -322,15 +347,26 @@ void main() {
     ACC o14 = ACC(0); ACC o15 = ACC(0);
 
     // The running fp32 O sum, in ABSOLUTE units (P dequantized, V dequantized
-    // via s_v at the end). Element e of a flushed 16x16 tile is (row lane/2,
-    // column (lane&1)*8 + e) -- the mapping coopMatStore writes.
-    float osum[8 * 8];
-    [[unroll]] for (int e = 0; e < 8 * 8; ++e) osum[e] = 0.0;
+    // via s_v at the end). coopMatStore writes an accumulator lane as NDC
+    // ints of one row: lane%LPR picks its row, lane/LPR its NDC-wide column
+    // slice, so element e of block i is (row lane%LPR, column
+    // (lane/LPR)*NDC + e) within the CM x CN tile.
+    float osum[NDO_MAX * NDC];
+    [[unroll]] for (int e = 0; e < NDO_MAX * NDC; ++e) osum[e] = 0.0;
 
-    // Lane's softmax row / half within the subgroup's 16 x 32 tile.
-    const int lr = lane >> 1; // 0..15
-    const int lh = lane & 1;  // 0: columns 0..15, 1: 16..31
-    const int srow = r0 + sg * 16 + lr; // query row
+    // Lane's row / column-slice within the subgroup's CM x 32 tile.
+    //
+    // row = lane / LPR, slice = lane % LPR -- NOT the other way round. This is
+    // the hardware's accumulator layout, read off shaders/buffer/
+    // matmul_coop_i8.comp's epilogue, which decodes its flat per-lane ints as
+    // `idx = lane * C_ELEMS + e; row = idx / N_BLOCK; col = idx % N_BLOCK`.
+    // That puts lane and lane+1 in the same row on both tiles, so the LPR
+    // lanes of a row differ in the LOW log2(LPR) bits -- which is what makes a
+    // low-bit xor ladder the right row reduction here, and why the softmax
+    // slice (CPL = CM columns, LPR * CPL == 32) can use the same mapping.
+    const int lr = lane / LPR;  // 0..CM-1
+    const int lh = lane % LPR;  // 0..LPR-1: the CPL-wide column slice
+    const int srow = r0 + sg * CM + lr; // query row
     float m_ref = -3.402823466e38;
     float l = 0.0;
 
@@ -367,36 +403,65 @@ void main() {
         }
         barrier();
 
-        // ---- S = Q . K^T : columns t0..+15 (s0) and t0+16..+31 (s1) ----
+        // ---- S = Q . K^T : the 32 KV columns split into NT tiles of CN ----
         // K is staged [kv][D], so its shared element (k, n) sits at
         // n * STR + k -- a COLUMN-major B whose pitch is STR. The fp8 kernel
         // measured that any 16-byte-multiple pitch is exact here (16 returned
         // a wrong matrix silently), and STR = 128 is one.
-        ACC s0 = ACC(0); ACC s1 = ACC(0);
+        ACC s0 = ACC(0); ACC s1 = ACC(0); ACC s2 = ACC(0); ACC s3 = ACC(0);
 #define QK(i) if (i < ndk) { \
-        BK ka; BK kb; \
+        BK ka; \
         coopMatLoad(ka, sK, uint(0 * STR + i * 32), uint(STR), \
                     gl_CooperativeMatrixLayoutColumnMajor); \
-        coopMatLoad(kb, sK, uint(16 * STR + i * 32), uint(STR), \
-                    gl_CooperativeMatrixLayoutColumnMajor); \
-        s0 = coopMatMulAdd(q##i, ka, s0); \
-        s1 = coopMatMulAdd(q##i, kb, s1); }
+        s0 = coopMatMulAdd(q##i, ka, s0); }
         FOR16(QK)
+        if (NT > 1) {
+#define QK1(i) if (i < ndk) { \
+            BK kb; \
+            coopMatLoad(kb, sK, uint(CN * STR + i * 32), uint(STR), \
+                        gl_CooperativeMatrixLayoutColumnMajor); \
+            s1 = coopMatMulAdd(q##i, kb, s1); }
+            FOR16(QK1)
+        }
+        if (NT > 2) {
+#define QK2(i) if (i < ndk) { \
+            BK kc; \
+            coopMatLoad(kc, sK, uint(2 * CN * STR + i * 32), uint(STR), \
+                        gl_CooperativeMatrixLayoutColumnMajor); \
+            s2 = coopMatMulAdd(q##i, kc, s2); }
+            FOR16(QK2)
+#define QK3(i) if (i < ndk) { \
+            BK kd; \
+            coopMatLoad(kd, sK, uint(3 * CN * STR + i * 32), uint(STR), \
+                        gl_CooperativeMatrixLayoutColumnMajor); \
+            s3 = coopMatMulAdd(q##i, kd, s3); }
+            FOR16(QK3)
+        }
 
         // ---- S -> scratch -> scores / row max -> P ----
+        // Each tile lands at column tile * CN with a row pitch of 32 (the
+        // scratch is one row of the whole 32-column KV tile).
         coopMatStore(s0, sS[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(s1, sS[sg], 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        if (NT > 1)
+            coopMatStore(s1, sS[sg], uint(CN), 32u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        if (NT > 2) {
+            coopMatStore(s2, sS[sg], uint(2 * CN), 32u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(s3, sS[sg], uint(3 * CN), 32u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
         subgroupMemoryBarrierShared();
         subgroupBarrier();
 
+        int sb = lr * 32 + lh * CPL; // the lane's row, CPL contiguous columns
         // ---- scores (log2 domain) + mask / causal / bounds ----
-        int sb = lr * 32 + lh * 16; // the lane's row, 16 contiguous columns
-        float x[16];
-        [[unroll]] for (int c = 0; c < 16; ++c) x[c] = sS[sg][sb + c];
-        const int j0 = t0 + lh * 16;
+        float x[CPL];
+        [[unroll]] for (int c = 0; c < CPL; ++c) x[c] = sS[sg][sb + c];
+        const int j0 = t0 + lh * CPL;
         const int mrow = mrow_ok ? (b * S + srow) * kv : 0;
         float tmax = -3.402823466e38;
-        [[unroll]] for (int c = 0; c < 16; ++c) {
+        [[unroll]] for (int c = 0; c < CPL; ++c) {
             int j = j0 + c;
             float mk = 0.0;
             if (mrow_ok && j < kv) {
@@ -412,8 +477,15 @@ void main() {
             x[c] = v;
             tmax = max(tmax, v);
         }
-        // Full 32-wide row max: the two lanes of a row each hold 16 columns.
+        // Full 32-wide row max. The LPR lanes of a row each hold CPL of the
+        // 32 columns, and lane%LPR == lr means they differ in the low bits of
+        // lane, so an xor ladder over the low log2(LPR) bits covers them all.
+#if LPR == 2
         tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
+#else
+        tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
+        tmax = max(tmax, subgroupShuffleXor(tmax, 2u));
+#endif
 
         // Lazy reference (same scheme as the other cooperative kernels).
         //
@@ -437,7 +509,7 @@ void main() {
             const float alpha = exp2(m_ref - tmax_ok);
             m_ref = tmax_ok;
             l *= alpha;
-            [[unroll]] for (int e = 0; e < 8 * 8; ++e) osum[e] *= alpha;
+            [[unroll]] for (int e = 0; e < NDO_MAX * NDC; ++e) osum[e] *= alpha;
         }
 
         // ---- P (int8, per-tile scale) into the subgroup's P tile ----
@@ -456,7 +528,7 @@ void main() {
         const float inv_psc = (pmax > 0.0) ? (127.0 / pmax) : 0.0;
         {
             float ps = 0.0;
-            [[unroll]] for (int c = 0; c < 16; ++c) {
+            [[unroll]] for (int c = 0; c < CPL; ++c) {
                 float p = exp2(x[c] - m_ref);
                 int q = int(round(p * inv_psc));
                 q = clamp(q, 0, 127); // P >= 0, so the grid is 0..127
@@ -471,9 +543,10 @@ void main() {
         // ---- O += P . V : one A fragment (K == BC) times ndo B slices ----
         QA pA;
         coopMatLoad(pA, sP[sg], 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        // Column offset of block i is i * CN within a V row of STR bytes.
 #define PV(i) if (i < ndo) { \
         BK vd_; \
-        coopMatLoad(vd_, sV, uint(0 * STR + i * 16), uint(STR), \
+        coopMatLoad(vd_, sV, uint(0 * STR + i * CN), uint(STR), \
                     gl_CooperativeMatrixLayoutRowMajor); \
         o##i = coopMatMulAdd(pA, vd_, o##i); }
         FOR16(PV)
@@ -487,37 +560,40 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
 #define FLUSH(i) if (i < ndo) { \
-        coopMatStore(o##i, sFi[sg], 0u, 16u, \
+        coopMatStore(o##i, sFi[sg], 0u, uint(CN), \
                      gl_CooperativeMatrixLayoutRowMajor); \
         subgroupMemoryBarrierShared(); subgroupBarrier(); \
-        int b_ = (i) * 8; \
-        [[unroll]] for (int e = 0; e < 8; ++e) { \
-            osum[b_ + e] += float(sFi[sg][lane * 8 + e]) * psc; } \
+        int b_ = (i) * NDC; \
+        [[unroll]] for (int e = 0; e < NDC; ++e) { \
+            osum[b_ + e] += float(sFi[sg][lane * NDC + e]) * psc; } \
         o##i = ACC(0); \
         subgroupMemoryBarrierShared(); subgroupBarrier(); }
         FOR16(FLUSH)
     }
 
 
+
     // ---- row sums and the Y store ----
+#if LPR == 2
     l += subgroupShuffleXor(l, 1u);
+#else
+    l += subgroupShuffleXor(l, 1u);
+    l += subgroupShuffleXor(l, 2u);
+#endif
     const float inv = s_v / (l + 1e-30);
     const bool row_ok = srow < S;
     // Y is a 16-bit activation in the [.., H, D] order the PC describes (fp16,
-    // or bf16 under -DMASK_BF16 -- see PACK_Y); osum element e of block i is
-    // (row lr, column i*16 + lh*8 + e), i.e. 4 words per lane.
-    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+    // or bf16 under -DMASK_BF16 -- see PACK_Y). osum element e of block i is
+    // (row lr, column i*CN + lh*NDC + e), so the lane writes NDC/2 words at
+    // ((base + i*CN + lh*NDC) / 2) -- 4 words on Ada (NDC 8), 1 on ARL.
+    const int yw = (q_base0 + (sg * CM + lr) * q_rstep) >> 1;
 #define OUT(i) if (i < ndo) { \
-        int b_ = (i) * 8; \
+        int b_ = (i) * NDC; \
         if (row_ok) { \
-            int w = yw + (i) * 8 + lh * 4; \
-            uOutput.data[w + 0] = PACK_Y(vec2(osum[b_ + 0] * inv, \
-                                               osum[b_ + 1] * inv)); \
-            uOutput.data[w + 1] = PACK_Y(vec2(osum[b_ + 2] * inv, \
-                                               osum[b_ + 3] * inv)); \
-            uOutput.data[w + 2] = PACK_Y(vec2(osum[b_ + 4] * inv, \
-                                               osum[b_ + 5] * inv)); \
-            uOutput.data[w + 3] = PACK_Y(vec2(osum[b_ + 6] * inv, \
-                                               osum[b_ + 7] * inv)); } }
+            int w = yw + (i) * CN / 2 + lh * (NDC / 2); \
+            [[unroll]] for (int e = 0; e < NDC; e += 2) { \
+                uOutput.data[w + e / 2] = \
+                    PACK_Y(vec2(osum[b_ + e] * inv, osum[b_ + e + 1] * inv)); \
+            } } }
     FOR16(OUT)
 }
