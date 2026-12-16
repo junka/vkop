@@ -151,6 +151,35 @@ class H3VideoRopeOnnx(nn.Module):
 # the export wrapper
 # ---------------------------------------------------------------------------
 
+class PostQuantConv1x1(nn.Module):
+    """`AutoencoderKLMiniMaxH3.post_quant_conv`, applied without a `Conv3d`.
+
+    The reference layer IS `nn.Conv3d(C, C, kernel_size=1)`, but tracing a
+    3-D convolution on the `meta` device trips torch's symbolic-shape
+    assertion (`guard_size_oblivious` gets a tensor where it needs a bool, in
+    `are_strides_like_channels_last`). A kernel-1 conv is exactly a per-
+    position linear map, so this holds the same `[C, C, 1, 1, 1]` weight and
+    `[C]` bias under the same names and applies them as a matmul on a tensor
+    whose channel axis is already last. Numerically identical; the graph then
+    carries MatMul + Add instead of Conv, which the runtime has kernels for.
+
+    The parameter names (`weight`, `bias`) are what make the checkpoint's
+    `post_quant_conv.weight` / `.bias` land here unchanged.
+    """
+
+    def __init__(self, conv):
+        super().__init__()
+        self.weight = nn.Parameter(conv.weight.detach().clone())
+        self.bias = nn.Parameter(conv.bias.detach().clone())
+        self.in_channels = int(conv.weight.shape[1])
+        self.out_channels = int(conv.weight.shape[0])
+
+    def forward(self, x):
+        # x: [B, N, C] (channel last), weight: [out, in, 1, 1, 1].
+        w = self.weight.reshape(self.out_channels, self.in_channels)
+        return torch.nn.functional.linear(x, w, self.bias)
+
+
 class H3VideoDecoderOnnx(nn.Module):
     """`MiniMaxH3VideoViTDecoder3d` with a host-supplied position grid.
 
@@ -196,12 +225,16 @@ class H3VideoDecoderOnnx(nn.Module):
 
     def forward(self, latents, position_ids):
         d = self.d
-        if self.post_quant_conv is not None:
-            latents = self.post_quant_conv(latents)
         batch, channels, frames, height, width = latents.shape
 
+        # [B, C, T, H, W] -> [B, T*H*W, C]. Doing this before post_quant_conv
+        # is what lets that layers be applied as a per-position linear map
+        # (see the module docstring): its channel axis is the one this reshape
+        # puts last.
         x = latents.permute(0, 2, 3, 4, 1).reshape(
             batch, frames * height * width, channels)
+        if self.post_quant_conv is not None:
+            x = self.post_quant_conv(x)
         x = d.proj_in(x)
         num_patches = x.shape[1]
 
@@ -267,21 +300,20 @@ def build_decoder(cfg: dict, *, device: torch.device, tiny: bool):
 
 
 def build_post_quant_conv(cfg: dict, *, device: torch.device):
-    """`AutoencoderKLMiniMaxH3.post_quant_conv`: a 1x1 Conv3d, latent->latent.
+    """`AutoencoderKLMiniMaxH3.post_quant_conv`, as a traceable 1x1 layer.
 
     It belongs to the top-level VAE, not to the ViT decoder, which is exactly
     why exporting the decoder alone dropped it. Built standalone so the
-    exported graph can carry it (see `H3VideoDecoderOnnx`).
+    exported graph can carry it (see `H3VideoDecoderOnnx`), and wrapped in
+    `PostQuantConv1x1` because a real `Conv3d` cannot be traced on `meta`.
     """
-    import torch.nn as nn
-
     c = int(cfg["latent_channels"])
     if device.type == "meta":
         with torch.device("meta"):
             conv = nn.Conv3d(c, c, kernel_size=1)
     else:
         conv = nn.Conv3d(c, c, kernel_size=1)
-    return conv.eval()
+    return PostQuantConv1x1(conv).eval()
 
 
 def dummy_inputs(decoder, *, device, frames=2, height=4, width=4):

@@ -247,9 +247,9 @@ def trace_weightless(spec: GraphSpec, opset: int = OPSET):
     """
     import torch
     from torch.onnx import OperatorExportTypes
-    from torch.onnx._internal.torchscript_exporter import utils as ex
+    from .torch_onnx_compat import exporter_utils as ex, trigger_symbolic_registration
 
-    ex._trigger_symbolic_function_registration()
+    trigger_symbolic_registration()
     ex.GLOBALS.export_onnx_opset_version = opset
     ex.GLOBALS.onnx_shape_inference = True
 

@@ -492,9 +492,17 @@ def trace_weightless(wrapper, dummies, input_names, output_names,
     """
     import onnx
     from torch.onnx import OperatorExportTypes
-    from torch.onnx._internal.torchscript_exporter import utils as ex_utils
+    # The legacy TorchScript exporter helpers moved module between torch 2.8
+    # and 2.9; the shim resolves both. `onnx2vkop` is on the path here because
+    # every caller of this function exports through the streamed path.
+    try:
+        from onnx2vkop.torch_onnx_compat import (
+            exporter_utils as ex_utils, trigger_symbolic_registration)
+    except ImportError:  # flat-module layout (HERE/../pypi directly on path)
+        from torch_onnx_compat import (
+            exporter_utils as ex_utils, trigger_symbolic_registration)
 
-    ex_utils._trigger_symbolic_function_registration()
+    trigger_symbolic_registration()
     ex_utils.GLOBALS.export_onnx_opset_version = OPSET
     ex_utils.GLOBALS.onnx_shape_inference = True
 

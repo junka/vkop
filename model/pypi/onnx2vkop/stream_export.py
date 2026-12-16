@@ -58,7 +58,10 @@ from typing import Dict, Iterable, List, Mapping, Tuple
 import torch
 import torch.nn as nn
 from torch.onnx import OperatorExportTypes
-from torch.onnx._internal.torchscript_exporter import utils as exporter_utils
+
+# The legacy TorchScript exporter helpers live in a different module before
+# torch 2.9; see torch_onnx_compat.
+from .torch_onnx_compat import exporter_utils, trigger_symbolic_registration
 
 import onnx
 import onnx.shape_inference
@@ -231,7 +234,7 @@ def build_graph_without_weights(model: nn.Module, args: Tuple, *,
 
     Returns (onnx.ModelProto, {param name: shape}).
     """
-    exporter_utils._trigger_symbolic_function_registration()
+    trigger_symbolic_registration()
 
     graph, params, _out = exporter_utils._model_to_graph(
         model, args, verbose=False,
