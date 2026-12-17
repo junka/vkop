@@ -1158,6 +1158,80 @@ TEST(BufferRankTest, RotaryEmbeddingComponent) {
     EXPECT_TRUE(brt_rotary_component_case<float>(1, 3, 16, 64, 2, false));
 }
 
+// Fused RMSNorm -> RotaryEmbedding (converter pass fuse_rmsnorm_into_rotary):
+// input[3] is the 1-D [head_dim] weight and attribute norm_eps turns on the
+// per-row normalization inside rotary.comp. The un-fused pair rounds the
+// normalized value to the storage dtype before the rotation, so the reference
+// does the same and the check is exact.
+template <typename T>
+bool brt_rotary_norm_case(const std::vector<int> &xshape_t, bool fp16,
+                          bool untransposed, float eps) {
+    Dev d;
+    int B = xshape_t[0];
+    int heads = xshape_t[1];
+    int seq = xshape_t[2];
+    int head_dim = xshape_t[3];
+    int half = head_dim / 2;
+    auto opt = brt_torch_opt<T>();
+    auto torch_x_t = torch::randn({B, heads, seq, head_dim}, opt);
+    auto torch_w = torch::randn({head_dim}, opt);
+    auto cos_half = torch::randn({B, 1, seq, half}, opt);
+    auto sin_half = torch::randn({B, 1, seq, half}, opt);
+    auto torch_cos = torch::cat({cos_half, cos_half}, -1);
+    auto torch_sin = torch::cat({sin_half, sin_half}, -1);
+
+    auto xf = torch_x_t.to(torch::kFloat32);
+    auto wf = torch_w.to(torch::kFloat32);
+    auto inv = torch::rsqrt(xf.pow(2).mean(-1, /*keepdim=*/true) + eps);
+    auto normed = (xf * inv * wf).to(opt).to(torch::kFloat32);
+    auto torch_out = brt_ref_rotary(normed, torch_cos.to(torch::kFloat32),
+                                    torch_sin.to(torch::kFloat32));
+
+    torch::Tensor torch_x_phys =
+        untransposed ? torch_x_t.transpose(1, 2).contiguous() : torch_x_t;
+    std::vector<int> xshape_phys = untransposed
+                                       ? std::vector<int>{B, seq, heads, head_dim}
+                                       : xshape_t;
+    auto input = std::make_shared<Tensor<T>>(xshape_phys);
+    brt_fill(input, torch_x_phys);
+    brt_upload(input, d);
+    auto cos_t = std::make_shared<Tensor<T>>(brt_to_int_shape(torch_cos));
+    brt_fill(cos_t, torch_cos);
+    brt_upload(cos_t, d);
+    auto sin_t = std::make_shared<Tensor<T>>(brt_to_int_shape(torch_sin));
+    brt_fill(sin_t, torch_sin);
+    brt_upload(sin_t, d);
+    auto weight_t = std::make_shared<Tensor<T>>(std::vector<int>{head_dim});
+    brt_fill(weight_t, torch_w);
+    brt_upload(weight_t, d);
+
+    auto output = brt_make_out<T>(brt_to_int_shape(torch_out), d);
+    std::unordered_map<std::string, std::string> attrs = {
+        {"norm_eps", std::to_string(eps)}};
+    if (untransposed)
+        attrs["input_untransposed"] = "1";
+    auto op = brt_make_op(vkop::ops::OpType::ROTARY_EMBEDDING, fp16, attrs, d);
+    if (!op)
+        return false;
+    op->onExecute({input, cos_t, sin_t, weight_t}, {output}, 0);
+    brt_run_op(op.get(), d);
+    output->copyToCPU(d.cmdpool);
+    float rtol = fp16 ? 0.02f : 0.001f;
+    float atol = fp16 ? 0.02f : 0.001f;
+    return brt_close_to_torch(output, torch_out, rtol, atol);
+}
+
+TEST(BufferRankTest, RotaryEmbeddingFusedRMSNorm) {
+    // LLM prefill/decode shapes (untransposed [B,S,H,D] input).
+    EXPECT_TRUE(brt_rotary_norm_case<float>({1, 16, 5, 128}, false, true, 1e-6f));
+    EXPECT_TRUE(brt_rotary_norm_case<uint16_t>({1, 16, 5, 128}, true, true, 1e-6f));
+    EXPECT_TRUE(brt_rotary_norm_case<float>({1, 8, 1, 128}, false, true, 1e-6f));
+    EXPECT_TRUE(brt_rotary_norm_case<uint16_t>({1, 8, 1, 128}, true, true, 1e-6f));
+    // Native [B,H,S,D] input, batch > 1, and a shorter head_dim.
+    EXPECT_TRUE(brt_rotary_norm_case<float>({2, 8, 3, 64}, false, false, 1e-5f));
+    EXPECT_TRUE(brt_rotary_norm_case<uint16_t>({2, 8, 3, 64}, true, false, 1e-5f));
+}
+
 // =========================================================================
 // RMSNorm — fuses the 9-op Cast->Pow->ReduceMean->Add->Sqrt->Div->Mul->Cast->
 // Mul decomposition into one dispatch. Ref: out = x * rsqrt(mean(x^2)+eps) * w
@@ -1880,6 +1954,51 @@ TEST(BufferRankTest, FusedElemwiseDivScalarProgram) {
     EXPECT_TRUE(brt_fused_divscalar_case<uint16_t>({2, 3, 4, 5}, true));
     EXPECT_TRUE(brt_fused_divscalar_case<float>({17}, false));
     EXPECT_TRUE(brt_fused_divscalar_case<uint16_t>({17}, true));
+}
+
+// Fused POW over a negative base with an integer exponent. GLSL pow(a, b) is
+// exp(b*log(a)) and NaNs for a < 0, so a fused Snake chain
+// (`x + sin^2(ax)/a`, i.e. Pow(Sin(..), 2)) turned all-NaN on the audio VAE.
+// The shader now follows buffer/pow.comp's ONNX rule: odd/even integer
+// exponent flips the sign. Program: POW{5,1,0,100} -> reg1 = A^2.0 (A signed).
+template <typename T>
+bool brt_fused_pow_negative_base_case(const std::vector<int> &shape,
+                                      bool fp16) {
+    Dev d;
+    auto torch_a = torch::randn(
+        std::vector<int64_t>(shape.begin(), shape.end()), brt_torch_opt<T>());
+    const float kExp = 2.0f;
+    auto torch_out = torch::pow(torch_a, kExp);
+
+    auto in_a = std::make_shared<Tensor<T>>(shape);
+    brt_fill(in_a, torch_a);
+    brt_upload(in_a, d);
+
+    auto output = brt_make_out<T>(shape, d);
+    std::string ops_str = "[5,0,0,100]";
+    int n = vkop::ops::total_elems(shape);
+    std::string shp = "[" + std::to_string(n) + "]";
+    auto op = brt_make_op(vkop::ops::OpType::FUSED_ELEMWISE, fp16,
+                          {{"ops", ops_str},
+                           {"input_shapes", shp},
+                           {"out_shape", shp},
+                           {"rank", "1"},
+                           {"scalars", "[2.0]"}},
+                          d);
+    if (!op)
+        return false;
+    op->onExecute({in_a}, {output}, 0);
+    brt_run_op(op.get(), d);
+    output->copyToCPU(d.cmdpool);
+    return brt_close_to_torch(output, torch_out);
+}
+
+TEST(BufferRankTest, FusedElemwisePowNegativeBase) {
+    EXPECT_TRUE(brt_fused_pow_negative_base_case<float>({2, 3, 4, 5}, false));
+    EXPECT_TRUE(
+        brt_fused_pow_negative_base_case<uint16_t>({2, 3, 4, 5}, true));
+    EXPECT_TRUE(brt_fused_pow_negative_base_case<float>({17}, false));
+    EXPECT_TRUE(brt_fused_pow_negative_base_case<uint16_t>({17}, true));
 }
 
 // Broadcast chain where input 0 is a LOWER-RANK / non-scalar broadcast tensor

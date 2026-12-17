@@ -123,6 +123,11 @@ struct Options {
     std::string prelude_path;
     // The VAE's `config.json`, for `latents_mean`/`latents_std`.
     std::string vae_config;
+    // The audio VAE decoder (BigVGAN) graph and its own config.json
+    // (`latents_mean`/`latents_std`, 32 channels). Optional: without it the
+    // sampler still saves the raw audio latent rows as `audio.f32`.
+    std::string audio_vae_path;
+    std::string audio_vae_config;
     int steps = 2;
     int text_tokens = 8;
     int latent_frames = 2;
@@ -150,6 +155,12 @@ void usage(const char *argv0) {
         "                     resident during denoising\n"
         "  --vae-config JSON  the VAE's config.json (latents_mean/std); with it\n"
         "                     the decoder receives de-normalized latents\n"
+        "  --audio-vae PATH   audio VAE decoder graph: the FL2VA BigVGAN export\n"
+        "                     (z [2,32,1,T] -> wave [2,1,1,T*800], denorm folded)\n"
+        "                     or a diffusers-layout graph (latents [2,32,T] ->\n"
+        "                     waveform [2,1,T*800])\n"
+        "  --audio-vae-config JSON  latents_mean/std, needed only for the\n"
+        "                     diffusers-layout graph\n"
         "  --steps N          denoising steps (default 2)\n"
         "  --text-tokens N    synthetic text rows when no --prompt (default 8)\n"
         "  --latent-frames N  video latent frames (default 2)\n"
@@ -190,6 +201,10 @@ bool parse_args(int argc, char **argv, Options &o) {
             o.prelude_path = argv[++i];
         } else if (a == "--vae-config" && i + 1 < argc) {
             o.vae_config = argv[++i];
+        } else if (a == "--audio-vae" && i + 1 < argc) {
+            o.audio_vae_path = argv[++i];
+        } else if (a == "--audio-vae-config" && i + 1 < argc) {
+            o.audio_vae_config = argv[++i];
         } else if (a == "--steps" && next_int(argc, argv, i, o.steps)) {
         } else if (a == "--text-tokens" && next_int(argc, argv, i, o.text_tokens)) {
         } else if (a == "--latent-frames" &&
@@ -338,6 +353,32 @@ std::vector<float> randn_f32(size_t n, uint32_t seed) {
     std::vector<float> out(n);
     for (auto &v : out) v = dist(rng);
     return out;
+}
+
+// IEEE float WAV (32-bit, interleaved from planar channels). Same layout as
+// `fl2va_core.hpp`'s write_wav_f32; kept here because this driver does not
+// include that header.
+inline void write_wav_f32(const std::string &path, const std::vector<float> &planar,
+                          int channels, int rate) {
+    const uint32_t n = static_cast<uint32_t>(planar.size() / channels);
+    std::vector<float> inter(planar.size());
+    for (uint32_t i = 0; i < n; ++i)
+        for (int c = 0; c < channels; ++c)
+            inter[static_cast<size_t>(i) * channels + c] =
+                planar[static_cast<size_t>(c) * n + i];
+    const uint32_t data = static_cast<uint32_t>(inter.size() * 4);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return;
+    auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+    auto u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
+    f.write("RIFF", 4); u32(36 + data); f.write("WAVE", 4);
+    f.write("fmt ", 4); u32(16); u16(3 /* IEEE float */);
+    u16(static_cast<uint16_t>(channels));
+    u32(static_cast<uint32_t>(rate));
+    u32(static_cast<uint32_t>(rate * channels * 4));
+    u16(static_cast<uint16_t>(channels * 4)); u16(32);
+    f.write("data", 4); u32(data);
+    f.write(reinterpret_cast<const char *>(inter.data()), data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1293,156 @@ int main(int argc, char **argv) {
                     std::fclose(f);
                     std::printf("  saved %s (%zu floats)\n", path.c_str(),
                                 video.size());
+                }
+                if (joint) {
+                    // Audio rows are channel-major: row c*T + t, 32 features
+                    // (MiniMaxH3AfterDenoiseStep reshapes (2, T, 32) and
+                    // permutes to (2, 32, T)).
+                    std::string apath = opt.save_dir + "/audio.f32";
+                    std::FILE *af = std::fopen(apath.c_str(), "wb");
+                    if (!af) {
+                        std::fprintf(stderr, "  cannot write %s\n",
+                                     apath.c_str());
+                        ++failures;
+                    } else {
+                        std::fwrite(audio.data(), sizeof(float), audio.size(),
+                                    af);
+                        std::fclose(af);
+                        std::printf("  saved %s (%zu floats)\n", apath.c_str(),
+                                    audio.size());
+                    }
+                }
+            }
+            if (joint && !opt.audio_vae_path.empty()) {
+                try {
+                    const int T = opt.audio_latents;
+                    if (audio.size() !=
+                        static_cast<size_t>(2 * T * kAudioFeatureDim)) {
+                        throw std::runtime_error(
+                            "audio latent rows are not [2, T, 32]");
+                    }
+                    // Reference: audio_rows.reshape(2, T, 32).permute(0,2,1)
+                    // -> z in normalized latent space, [2, 32, T].
+                    std::vector<float> zn(static_cast<size_t>(2) *
+                                          kAudioFeatureDim * T);
+                    for (int c = 0; c < 2; ++c) {
+                        for (int t = 0; t < T; ++t) {
+                            const size_t row =
+                                static_cast<size_t>(c * T + t) *
+                                kAudioFeatureDim;
+                            for (int f = 0; f < kAudioFeatureDim; ++f) {
+                                zn[(static_cast<size_t>(c) *
+                                        kAudioFeatureDim +
+                                    f) *
+                                       T +
+                                   t] =
+                                    audio[row + static_cast<size_t>(f)];
+                            }
+                        }
+                    }
+                    std::printf("\n[audio_vae] %s\n  latents [2, %d, %d]\n",
+                                opt.audio_vae_path.c_str(), kAudioFeatureDim,
+                                T);
+                    auto art = std::make_shared<Runtime>(
+                        pool, opt.audio_vae_path, /*precision=*/0);
+                    art->set_backend_buffer(true);
+                    art->LoadModel();
+                    // Two exporter contracts exist:
+                    //   * `h3_export_fl2va_audio_vae.py`: input `z` [2,32,1,T]
+                    //     with the `z*std+mean` denormalization folded into
+                    //     dec_in_proj, output `wave` [2,1,1,T*800];
+                    //   * the diffusers-layout exporter: input `latents`
+                    //     [2,32,T] expecting denormalized latents (host applies
+                    //     latents_mean/std from --audio-vae-config), output
+                    //     `waveform` [2,1,T*800].
+                    std::string in_name, out_name = "waveform";
+                    std::vector<float> feed = zn;
+                    auto zin = art->GetInput("z");
+                    if (zin) {
+                        in_name = "z";
+                        if (art->GetOutput("wave")) out_name = "wave";
+                        std::printf(
+                            "  exporter z [2,32,1,T]: denormalization folded "
+                            "into dec_in_proj\n");
+                    } else {
+                        in_name = "latents";
+                        std::vector<float> mean, stdv;
+                        if (!opt.audio_vae_config.empty()) {
+                            std::ifstream cf(opt.audio_vae_config);
+                            const std::string json(
+                                (std::istreambuf_iterator<char>(cf)),
+                                std::istreambuf_iterator<char>());
+                            mean = h3::read_float_array(json, "latents_mean");
+                            stdv = h3::read_float_array(json, "latents_std");
+                        }
+                        if (mean.size() !=
+                                static_cast<size_t>(kAudioFeatureDim) ||
+                            stdv.size() !=
+                                static_cast<size_t>(kAudioFeatureDim)) {
+                            throw std::runtime_error(
+                                "audio VAE config needs 32 latents_mean/std "
+                                "(pass --audio-vae-config)");
+                        }
+                        for (int c = 0; c < 2; ++c) {
+                            for (int f = 0; f < kAudioFeatureDim; ++f) {
+                                const size_t plane =
+                                    static_cast<size_t>(c) *
+                                        kAudioFeatureDim * T +
+                                    static_cast<size_t>(f) * T;
+                                for (int t = 0; t < T; ++t) {
+                                    feed[plane + static_cast<size_t>(t)] =
+                                        zn[plane + static_cast<size_t>(t)] *
+                                            stdv[static_cast<size_t>(f)] +
+                                        mean[static_cast<size_t>(f)];
+                                }
+                            }
+                        }
+                    }
+                    std::vector<uint32_t> idims;
+                    const auto ishape = art->GetInput(in_name)->getShape();
+                    if (ishape.size() >= 4) {
+                        idims = {2, static_cast<uint32_t>(kAudioFeatureDim), 1,
+                                 static_cast<uint32_t>(T)};
+                    } else {
+                        idims = {2, static_cast<uint32_t>(kAudioFeatureDim),
+                                 static_cast<uint32_t>(T)};
+                    }
+                    upload_float(art, pool, in_name, feed, idims);
+                    auto ams = art->Run();
+                    std::printf("  run %.1f ms\n", ams);
+                    art->ReadResult();
+                    auto wout = art->GetOutput(out_name);
+                    Stats wst = summarize(art, pool, out_name);
+                    if (wst.nonfinite != 0) ++failures;
+                    const std::vector<float> wave = tensor_to_float(wout);
+                    const size_t per_ch =
+                        static_cast<size_t>(T) * 800;
+                    if (wave.size() == static_cast<size_t>(2) * per_ch) {
+                        if (!opt.save_dir.empty()) {
+                            std::string wpath =
+                                opt.save_dir + "/audio_wave.f32";
+                            std::FILE *wf = std::fopen(wpath.c_str(), "wb");
+                            if (wf) {
+                                std::fwrite(wave.data(), sizeof(float),
+                                            wave.size(), wf);
+                                std::fclose(wf);
+                            }
+                            const std::string wav =
+                                opt.save_dir + "/audio.wav";
+                            write_wav_f32(wav, wave, 2, 32000);
+                            std::printf("  wrote %s (%zu samples/ch)\n",
+                                        wav.c_str(), per_ch);
+                        }
+                    } else {
+                        std::printf(
+                            "  (waveform has %zu floats, expected %zu for "
+                            "2x1x%d; no WAV)\n",
+                            wave.size(), 2 * per_ch, static_cast<int>(per_ch));
+                        ++failures;
+                    }
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "audio_vae: %s\n", e.what());
+                    ++failures;
                 }
             }
         } catch (const std::exception &e) {

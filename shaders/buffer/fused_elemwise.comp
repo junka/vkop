@@ -207,12 +207,30 @@ float load_input_raw(int k, int lin, int dt) {
     }
 }
 
+// ONNX Pow semantics for a negative base with an integer exponent: GLSL pow
+// is exp(b*log(a)) and returns NaN for a < 0, which broke the fused Snake
+// `x + sin^2(ax)/a` on the audio VAE (sin is negative half the time; 127
+// chains -> all-NaN). Same rule as buffer/pow.comp.
+float fused_pow(float a, float b) {
+    if (a < 0.0) {
+        float r = pow(-a, b);
+        float fl = floor(b);
+        if (abs(b - fl) < 1e-5) {
+            int ie = int(fl);
+            if ((ie & 1) != 0) r = -r;
+            return r;
+        }
+        return pow(a, b);
+    }
+    return pow(a, b);
+}
+
 float apply_op(int oc, float av, float bv) {
     if (oc == OP_ADD)      return av + bv;
     if (oc == OP_SUB)      return av - bv;
     if (oc == OP_MUL)      return av * bv;
     if (oc == OP_DIV)      return av / bv;
-    if (oc == OP_POW)      return pow(av, bv);
+    if (oc == OP_POW)      return fused_pow(av, bv);
     if (oc == OP_SQRT)     return sqrt(av);
     if (oc == OP_SIGMOID)  return 1.0 / (1.0 + exp(-av));
     if (oc == OP_NEG)      return -av;
@@ -436,7 +454,7 @@ vec2 apply_op2(int oc, vec2 av, vec2 bv) {
     if (oc == OP_SUB)      return av - bv;
     if (oc == OP_MUL)      return av * bv;
     if (oc == OP_DIV)      return av / bv;
-    if (oc == OP_POW)      return pow(av, bv);
+    if (oc == OP_POW)      return vec2(fused_pow(av.x, bv.x), fused_pow(av.y, bv.y));
     if (oc == OP_SQRT)     return sqrt(av);
     if (oc == OP_SIGMOID)  return 1.0 / (1.0 + exp(-av));
     if (oc == OP_NEG)      return -av;

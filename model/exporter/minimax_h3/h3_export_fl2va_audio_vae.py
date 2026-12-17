@@ -55,14 +55,60 @@ CH0 = 1024
 HOP = 800
 
 
-def load_decoder_sd(path):
+def load_decoder_sd(path, config_path=None):
+    """Load the decoder state dict, resolving torch.nn.utils.weight_norm pairs.
+
+    Two checkpoint layouts carry the same weights:
+      * the ComfyUI repack (`minimax_h3_audio_vae_fp32.safetensors`), with a
+        `minimax_h3_audio_vae` metadata JSON, resolved `*.weight` tensors and
+        `latents_mean`/`latents_std` tensors;
+      * the diffusers `AutoencoderKLMiniMaxH3Audio` checkpoint
+        (`diffusion_pytorch_model.safetensors`, 1087 keys), which stores
+        `weight_g`/`weight_v` pairs (weight_norm dim 0) and keeps
+        `latents_mean`/`latents_std` in config.json instead.
+    Both are reduced to the resolved-`weight` dict `AudioDecoder` expects.
+    """
     from safetensors import safe_open
-    sd = {}
+    raw = {}
+    meta = None
     with safe_open(path, "pt") as f:
-        meta = json.loads(f.metadata()["minimax_h3_audio_vae"])
+        md = f.metadata()
+        if md and "minimax_h3_audio_vae" in md:
+            meta = json.loads(md["minimax_h3_audio_vae"])
         for k in f.keys():
             if k.startswith(("decoder.", "dec_in_proj.", "latents_")):
-                sd[k] = f.get_tensor(k).float()
+                raw[k] = f.get_tensor(k).float()
+    sd = {}
+    for k, t in raw.items():
+        if k.endswith(".weight_g") or k.endswith(".weight_v"):
+            continue
+        sd[k] = t
+    for k in raw:
+        if k.endswith(".weight_g"):
+            base = k[: -len(".weight_g")]
+            g = raw[k]
+            v = raw.get(base + ".weight_v")
+            if v is None:
+                raise KeyError(f"{k} has no matching weight_v")
+            dims = tuple(range(1, v.dim()))
+            sd[base + ".weight"] = g * v / v.norm(dim=dims, keepdim=True).clamp_min(1e-12)
+    if meta is None:
+        if config_path is None:
+            raise SystemExit(
+                "--config is required for a checkpoint without the "
+                "`minimax_h3_audio_vae` metadata (diffusers layout)")
+        with open(config_path) as f:
+            cfg = json.load(f)
+        meta = {
+            "sample_rate": int(cfg.get("sampling_rate", 32000)),
+            "latent_channels": int(cfg.get("latent_channels", 32)),
+        }
+        for key in ("latents_mean", "latents_std"):
+            if key in cfg:
+                sd[key] = torch.tensor(cfg[key], dtype=torch.float32)
+    # `decoder.conv_post.weight` V may be a [1, 8, 7] tensor already; if the
+    # diffusers key carries a bias-less conv with weight_g [1,1,1], the loop
+    # above resolves it identically.
     return sd, meta
 
 
@@ -236,7 +282,12 @@ def cos(a, b):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--ckpt", required=True,
+                    help="ComfyUI repack safetensors, or a diffusers "
+                         "diffusion_pytorch_model.safetensors (weight_g/weight_v)")
+    ap.add_argument("--config", default=None,
+                    help="diffusers config.json holding latents_mean/std "
+                         "(needed when --ckpt has no minimax_h3_audio_vae metadata)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--frames", type=int, default=16, help="T of the trace/reference")
     ap.add_argument("--num-ups", type=int, default=len(UP_RATES),
@@ -249,7 +300,7 @@ def main(argv=None):
                          "(else seeded noise)")
     args = ap.parse_args(argv)
     torch.set_grad_enabled(False)
-    sd, meta = load_decoder_sd(args.ckpt)
+    sd, meta = load_decoder_sd(args.ckpt, args.config)
     assert meta["sample_rate"] == 32000 and meta["latent_channels"] == 32
     model = AudioDecoder(sd, args.num_ups).eval()
 

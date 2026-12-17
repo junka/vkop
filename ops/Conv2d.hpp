@@ -47,6 +47,9 @@ struct alignas(16) GPUConv2dParam {
     int activation;
 
     int accuracy; // only for conv para, 0 : fp32, 1 : fp16, 2: int8
+    // 1 = edge-padding folded from Pad(mode=edge): `padding` carries the
+    // spatial begin pads and out-of-range taps replicate the border.
+    int pad_mode;
 };
 
 // Buffer-backend (SSBO) push constant. Naive direct convolution: one thread
@@ -86,6 +89,10 @@ struct alignas(16) Conv2dBufferPC {
     // ceil(OC / tile rows), N) and the kernel writes the output itself (in
     // fp16: no scratch, no pack pass).
     int igemm;
+    // 1 = edge-padding: the `pads` attribute is the ONNX spatial pads of a
+    // Pad(mode=edge) folded into this Conv (begin + end), and out-of-range
+    // taps replicate the border instead of reading zero.
+    int pad_mode;
 };
 static_assert(sizeof(Conv2dBufferPC) <= 128, "Conv2d push constants > 128 B");
 
@@ -129,6 +136,9 @@ class Conv2dImage : public Operator {
 
         if (attributes.find("pads") != attributes.end()) {
             pads_ = parse_pair(attributes.at("pads"));
+        }
+        if (attributes.find("pad_mode") != attributes.end()) {
+            pad_mode_ = std::stol(attributes.at("pad_mode")) != 0 ? 1 : 0;
         }
 
         if (attributes.find("strides") != attributes.end()) {
@@ -244,12 +254,25 @@ class Conv2dImage : public Operator {
             kernel_shape_[0] == 0 ? weight_shape[2] : kernel_shape_[0];
         int kernel_w =
             kernel_shape_[1] == 0 ? weight_shape[3] : kernel_shape_[1];
+        int pad_h = pads_[0];
+        int pad_w = pads_.size() > 1 ? pads_[1] : pads_[0];
+        int pad_h_end = pad_h;
+        int pad_w_end = pad_w;
+        if (pad_mode_ != 0 && pads_.size() >= 4) {
+            // Folded Pad(mode=edge) spatial pads: [h_b, w_b, h_e, w_e].
+            pad_h = pads_[0];
+            pad_w = pads_[1];
+            pad_h_end = pads_[2];
+            pad_w_end = pads_[3];
+        }
+        const int pad_h_total = pad_mode_ != 0 ? pad_h + pad_h_end : 2 * pad_h;
+        const int pad_w_total = pad_mode_ != 0 ? pad_w + pad_w_end : 2 * pad_w;
         int out_height =
-            ((in_height + 2 * pads_[0] - dilations_[0] * (kernel_h - 1) - 1) /
+            ((in_height + pad_h_total - dilations_[0] * (kernel_h - 1) - 1) /
              strides_[0]) +
             1;
         int out_width =
-            ((in_width + 2 * pads_[1] - dilations_[1] * (kernel_w - 1) - 1) /
+            ((in_width + pad_w_total - dilations_[1] * (kernel_w - 1) - 1) /
              strides_[1]) +
             1;
         dispatch_by_dtype(outputs[0]->dtype(), [&](auto type_tag) {
@@ -322,8 +345,8 @@ class Conv2dImage : public Operator {
         para.kernel_shape[1] = weight_shape[2];
         para.stride[0] = strides_[0];
         para.stride[1] = strides_[1];
-        para.padding[0] = pads_[0];
-        para.padding[1] = pads_[1];
+        para.padding[0] = pad_h;
+        para.padding[1] = pad_w;
         para.dilation[0] = dilations_[0];
         para.dilation[1] = dilations_[1];
 
@@ -333,6 +356,7 @@ class Conv2dImage : public Operator {
         para.pack = inputs[1]->get_pack() ? 1 : 0;
         para.activation = static_cast<int>(activation_);
         para.accuracy = accuracy;
+        para.pad_mode = pad_mode_;
 
         submit(&para, UP_DIV(out_gpu_shape[0], 16),
                UP_DIV(out_gpu_shape[1], 16), out_gpu_shape[2]);
@@ -343,6 +367,7 @@ class Conv2dImage : public Operator {
     std::vector<int> pads_ = {0, 0};
     std::vector<int> dilations_ = {1, 1};
     int groups_ = 1;
+    int pad_mode_ = 0;
 
     conv2d::ActivationMode activation_ = conv2d::ActivationMode::NONE;
 };
@@ -427,6 +452,9 @@ class Conv2dBuffer : public BufferFactory {
         }
         if (attributes.find("pads") != attributes.end()) {
             pads_ = parse_pair(attributes.at("pads"));
+        }
+        if (attributes.find("pad_mode") != attributes.end()) {
+            pad_mode_ = std::stol(attributes.at("pad_mode")) != 0 ? 1 : 0;
         }
         if (attributes.find("strides") != attributes.end()) {
             strides_ = parse_pair(attributes.at("strides"));
@@ -530,10 +558,23 @@ class Conv2dBuffer : public BufferFactory {
         }
         int rank = static_cast<int>(input_shape.size());
         bool is_3d = (rank >= 5);
-        // Same reason as the image path above: [0..3] (or [0..4]) are read
-        // whether or not the tensor has that many dims.
-        if (input_shape.size() < (is_3d ? 5u : 4u) ||
-            weight_shape.size() < (is_3d ? 5u : 4u)) {
+        // 1-D convolution (ONNX Conv on [N, C, L]) is the W-axis degenerate
+        // case: H and D are 1, the single spatial attr maps to stride_w /
+        // pad_w / dil_w and the kernel is [OC, IC, K] flattened exactly like
+        // the 2-D weight's last axis. The MiniMax-H3 BigVGAN audio VAE is 256
+        // such Convs ([N, C, L] in, [N, OC, L'] out); ConvTranspose already
+        // accepts rank 3, and this is the Conv half.
+        const bool is_1d = (rank == 3);
+        if (is_1d) {
+            if (weight_shape.size() != 3) {
+                throw std::runtime_error(
+                    "vkop: " + (name_.empty() ? std::string("Conv") : name_) +
+                    " 1-D input needs a 3-D weight, got input rank " +
+                    std::to_string(input_shape.size()) + " and weight rank " +
+                    std::to_string(weight_shape.size()));
+            }
+        } else if (input_shape.size() < (is_3d ? 5u : 4u) ||
+                   weight_shape.size() < (is_3d ? 5u : 4u)) {
             throw std::runtime_error(
                 "vkop: " + (name_.empty() ? std::string("Conv") : name_) +
                 " needs " + std::to_string(is_3d ? 5 : 4) +
@@ -543,42 +584,60 @@ class Conv2dBuffer : public BufferFactory {
         }
         int batch = input_shape[0];
         int depth = input_shape[1];
-        int in_depth = is_3d ? input_shape[2] : 1;
-        int in_height = is_3d ? input_shape[3] : input_shape[2];
-        int in_width = is_3d ? input_shape[4] : input_shape[3];
+        int in_depth =
+            is_1d ? 1 : (is_3d ? input_shape[2] : 1);
+        int in_height =
+            is_1d ? 1 : (is_3d ? input_shape[3] : input_shape[2]);
+        int in_width =
+            is_1d ? input_shape[2] : (is_3d ? input_shape[4] : input_shape[3]);
         int out_depth = weight_shape[0];
         // kernel_shape_: [KD,KH,KW] for 3-D, [KH,KW] for 2-D (parse_attr_list
         // keeps the full ONNX list). Fall back to weight dims when unset.
         int kd = is_3d ? (kernel_shape_.size() >= 3 ? kernel_shape_[0]
                                                     : weight_shape[2])
                        : 1;
-        int kernel_h = is_3d ? (kernel_shape_.size() >= 3 ? kernel_shape_[1]
-                                                          : weight_shape[3])
-                             : (kernel_shape_[0] == 0 ? weight_shape[2]
-                                                      : kernel_shape_[0]);
-        int kernel_w = is_3d ? (kernel_shape_.size() >= 3 ? kernel_shape_[2]
-                                                          : weight_shape[4])
-                             : (kernel_shape_[1] == 0 ? weight_shape[3]
-                                                      : kernel_shape_[1]);
+        int kernel_h =
+            is_1d ? 1
+                  : (is_3d ? (kernel_shape_.size() >= 3 ? kernel_shape_[1]
+                                                         : weight_shape[3])
+                           : (kernel_shape_[0] == 0 ? weight_shape[2]
+                                                    : kernel_shape_[0]));
+        int kernel_w =
+            is_1d ? (kernel_shape_[0] == 0 ? weight_shape[2]
+                                           : kernel_shape_[0])
+                  : (is_3d ? (kernel_shape_.size() >= 3 ? kernel_shape_[2]
+                                                         : weight_shape[4])
+                           : (kernel_shape_[1] == 0 ? weight_shape[3]
+                                                    : kernel_shape_[1]));
         int stride_d = is_3d ? (strides_.size() >= 3 ? strides_[0] : 1) : 1;
-        int stride_h = is_3d
-                           ? (strides_.size() >= 3 ? strides_[1] : strides_[0])
-                           : strides_[0];
-        int stride_w = is_3d
-                           ? (strides_.size() >= 3 ? strides_[2] : strides_[1])
-                           : strides_[1];
+        int stride_h =
+            is_1d ? 1
+                  : (is_3d ? (strides_.size() >= 3 ? strides_[1] : strides_[0])
+                           : strides_[0]);
+        int stride_w =
+            is_1d ? strides_[0]
+                  : (is_3d ? (strides_.size() >= 3 ? strides_[2] : strides_[1])
+                           : strides_[1]);
         int pad_d = is_3d ? (pads_.size() >= 6 ? pads_[0] : 0) : 0;
         int pad_h =
-            is_3d ? (pads_.size() >= 6 ? pads_[2] : pads_[0]) : pads_[0];
+            is_1d ? 0
+                  : (is_3d ? (pads_.size() >= 6 ? pads_[2] : pads_[0])
+                           : pads_[0]);
         int pad_w =
-            is_3d ? (pads_.size() >= 6 ? pads_[3] : pads_[1]) : pads_[1];
+            is_1d ? pads_[0]
+                  : (is_3d ? (pads_.size() >= 6 ? pads_[3] : pads_[1])
+                           : pads_[1]);
         int dil_d = is_3d ? (dilations_.size() >= 3 ? dilations_[0] : 1) : 1;
         int dil_h =
-            is_3d ? (dilations_.size() >= 3 ? dilations_[1] : dilations_[0])
-                  : dilations_[0];
+            is_1d ? 1
+                  : (is_3d ? (dilations_.size() >= 3 ? dilations_[1]
+                                                     : dilations_[0])
+                           : dilations_[0]);
         int dil_w =
-            is_3d ? (dilations_.size() >= 3 ? dilations_[2] : dilations_[1])
-                  : dilations_[1];
+            is_1d ? dilations_[0]
+                  : (is_3d ? (dilations_.size() >= 3 ? dilations_[2]
+                                                     : dilations_[1])
+                           : dilations_[1]);
         // ONNX pads for 3-D are [d_begin, d_end, h_begin, h_end, w_begin,
         // w_end]; use the begin pads (d_begin, h_begin, w_begin).
         if (is_3d && pads_.size() >= 6) {
@@ -586,18 +645,60 @@ class Conv2dBuffer : public BufferFactory {
             pad_h = pads_[2];
             pad_w = pads_[4];
         }
+        int pad_d_end = pad_d;
+        int pad_h_end = pad_h;
+        int pad_w_end = pad_w;
+        if (pad_mode_ != 0) {
+            // Folded Pad(mode=edge): `pads_` is the aggregate spatial pads
+            // [begin..., end...] (ONNX Conv attribute order).
+            if (is_1d) {
+                pad_h = 0;
+                pad_h_end = 0;
+                pad_d = 0;
+                pad_d_end = 0;
+                pad_w = pads_.empty() ? 0 : pads_[0];
+                pad_w_end = pads_.size() >= 2 ? pads_[1] : pad_w;
+            } else if (!is_3d) {
+                if (pads_.size() >= 4) {
+                    pad_h = pads_[0];
+                    pad_w = pads_[1];
+                    pad_h_end = pads_[2];
+                    pad_w_end = pads_[3];
+                } else {
+                    pad_h = pads_.empty() ? 0 : pads_[0];
+                    pad_w = pads_.size() >= 2 ? pads_[1] : pad_h;
+                    pad_h_end = pad_h;
+                    pad_w_end = pad_w;
+                }
+            } else if (pads_.size() >= 6) {
+                pad_d = pads_[0];
+                pad_h = pads_[1];
+                pad_w = pads_[2];
+                pad_d_end = pads_[3];
+                pad_h_end = pads_[4];
+                pad_w_end = pads_[5];
+            }
+        }
+        const int pad_d_total =
+            pad_mode_ != 0 ? pad_d + pad_d_end : 2 * pad_d;
+        const int pad_h_total =
+            pad_mode_ != 0 ? pad_h + pad_h_end : 2 * pad_h;
+        const int pad_w_total =
+            pad_mode_ != 0 ? pad_w + pad_w_end : 2 * pad_w;
         int out_d =
-            ((in_depth + 2 * pad_d - dil_d * (kd - 1) - 1) / stride_d) + 1;
+            ((in_depth + pad_d_total - dil_d * (kd - 1) - 1) / stride_d) + 1;
         int out_height =
-            ((in_height + 2 * pad_h - dil_h * (kernel_h - 1) - 1) / stride_h) +
+            ((in_height + pad_h_total - dil_h * (kernel_h - 1) - 1) / stride_h) +
             1;
         int out_width =
-            ((in_width + 2 * pad_w - dil_w * (kernel_w - 1) - 1) / stride_w) +
+            ((in_width + pad_w_total - dil_w * (kernel_w - 1) - 1) / stride_w) +
             1;
         std::vector<int> out_shape =
-            is_3d ? std::vector<int>{batch, out_depth, out_d, out_height,
-                                     out_width}
-                  : std::vector<int>{batch, out_depth, out_height, out_width};
+            is_1d ? std::vector<int>{batch, out_depth, out_width}
+                  : (is_3d ? std::vector<int>{batch, out_depth, out_d,
+                                              out_height, out_width}
+                           : std::vector<int>{batch, out_depth, out_height,
+                                              out_width});
         int total = batch * out_depth * out_d * out_height * out_width;
         bool has_bias =
             weight_int8 ? (inputs.size() == 4) : (inputs.size() > 2);
@@ -616,7 +717,8 @@ class Conv2dBuffer : public BufferFactory {
         //
         // VKOP_CONV_ELEM_ONLY=1 pins the element path so the two can be A/B'd
         // on one shape (benchmark/bench_conv_int8.cpp drives it).
-        const bool row_blocked = kernel_w == 3 && stride_w == 1 && dil_w == 1 &&
+        const bool row_blocked = pad_mode_ == 0 && kernel_w == 3 &&
+                                 stride_w == 1 && dil_w == 1 &&
                                  out_width >= conv2d::CONV_OW_BLOCK &&
                                  !std::getenv("VKOP_CONV_ELEM_ONLY");
         const int ow_blk = row_blocked ? conv2d::CONV_OW_BLOCK : 1;
@@ -638,7 +740,8 @@ class Conv2dBuffer : public BufferFactory {
         const std::type_info &act_t =
             fp16_ != 0 ? typeid(uint16_t) : typeid(float);
         const bool ig_ok =
-            !weight_int8 && inputs[0]->dtype() == act_t &&
+            pad_mode_ == 0 && !is_1d && !weight_int8 &&
+            inputs[0]->dtype() == act_t &&
             inputs[1]->dtype() == act_t && outputs[0]->dtype() == act_t &&
             groups_ == 1 && stride_h == 1 && stride_w == 1 && dil_h == 1 &&
             dil_w == 1 && kd == 1 && in_depth == 1 && out_d == 1 &&
@@ -797,6 +900,10 @@ class Conv2dBuffer : public BufferFactory {
         pc.fp8_e5m2 = wkind == core::ElemKind::kFloat8E5M2 ? 1 : 0;
         pc.ow_blk = ow_blk;
         pc.igemm = igemm;
+        pc.pad_mode = pad_mode_;
+        (void)pad_h_end;
+        (void)pad_w_end;
+        (void)pad_d_end;
 
         // Apple: the 3x3 fp16 shape on 8x8x8 cooperative matrices
         // (conv_coop8.comp, MoltenVK only), 64 channels x 64 pixels of one
@@ -1074,6 +1181,7 @@ class Conv2dBuffer : public BufferFactory {
     std::vector<int> pads_ = {0, 0};
     std::vector<int> dilations_ = {1, 1};
     int groups_ = 1;
+    int pad_mode_ = 0;
     conv2d::ActivationMode activation_ = conv2d::ActivationMode::NONE;
 };
 // PIMPL façade: buffer SSBO impl when backend_buffer is set, else image.
