@@ -2425,7 +2425,7 @@ class AttentionBuffer : public BufferFactory {
         // needs seq_major: it is [1,H,D] there, which is the same linear block.
         if (fp16_ != 1 || ek != core::ElemKind::kFloat16 ||
             !has_cache || seq != 1 || batch != 1 || (rank3 && !seq_major) ||
-            v_comp_count != 0 || ring_ != 0 ||
+            v_comp_count != 0 || v_combined_ != 0 || ring_ != 0 ||
             pc.inplace == 0 || pc.cache_fp8 != 0 || pc.ring != 0 ||
             kv_heads <= 0 || heads % kv_heads != 0 || head_dim != 128) {
             return false;
@@ -2473,11 +2473,6 @@ class AttentionBuffer : public BufferFactory {
         a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
         a.S = seq;
         a.kv_past = pc.kv_past;
-        // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh rows
-        // per head; a head's row sits at v_combined_offset + hkv*D inside a
-        // row of v_combined_stride elements rather than in a [Hkv,S,D] block.
-        a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
-        a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
         if (!a.knew || !a.vnew) return false;
         // The additive mask, when the graph supplies one. On a single query row
         // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
