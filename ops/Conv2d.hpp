@@ -653,6 +653,13 @@ class Conv2dBuffer : public BufferFactory {
         int pad_d_end = pad_d;
         int pad_h_end = pad_h;
         int pad_w_end = pad_w;
+        if (is_1d) {
+            // ONNX 1-D Conv pads are [w_begin, w_end]; a symmetric export
+            // repeats the value (parse_pair turns a one-long list into that),
+            // an asymmetric one does not. The kernel's coordinate uses only
+            // the begin pad; the end pad shapes out_width.
+            pad_w_end = pads_.size() >= 2 ? pads_[1] : pad_w;
+        }
         if (pad_mode_ != 0) {
             // Folded Pad(mode=edge): `pads_` is the aggregate spatial pads
             // [begin..., end...] (ONNX Conv attribute order).
@@ -689,7 +696,7 @@ class Conv2dBuffer : public BufferFactory {
         const int pad_h_total =
             pad_mode_ != 0 ? pad_h + pad_h_end : 2 * pad_h;
         const int pad_w_total =
-            pad_mode_ != 0 ? pad_w + pad_w_end : 2 * pad_w;
+            (is_1d || pad_mode_ != 0) ? pad_w + pad_w_end : 2 * pad_w;
         int out_d =
             ((in_depth + pad_d_total - dil_d * (kd - 1) - 1) / stride_d) + 1;
         int out_height =

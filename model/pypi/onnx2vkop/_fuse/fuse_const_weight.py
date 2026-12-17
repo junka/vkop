@@ -162,7 +162,12 @@ def _eval_node(node, values: Dict[str, np.ndarray]) -> Optional[List[np.ndarray]
     becomes "leave the graph alone" rather than a silently wrong weight.
     """
     op = node.op_type
-    names = [i["name"] for i in node.inputs if i.get("name")]
+    # ONNX spells omitted optional inputs as "". Dropping them shifts every
+    # positional decode (e.g. Clip(x, "", max) would become Clip(x, min=max)).
+    # An empty placeholder is therefore fail-closed: the island stays live.
+    names = [i.get("name") for i in node.inputs]
+    if any(not nm for nm in names):
+        return None
     if any(nm not in values for nm in names):
         return None  # an operand this pass could not value: not foldable
     ins = [values[nm] for nm in names]
@@ -390,6 +395,14 @@ def fold_weight_islands(dag_model) -> int:
                     if nm in dag_model.initializers:
                         continue
                     p = producer.get(nm)
+                    # A Constant node is a constant source (const_value knows
+                    # every spelling), so it must not need to be "evaluable"
+                    # itself -- the loop skips Constant nodes entirely.
+                    if p is not None and p.op_type == "Constant":
+                        if const_value(nm) is None:
+                            ok = False
+                            break
+                        continue
                     if p is None or not evaluable.get(p.name, False):
                         ok = False
                         break

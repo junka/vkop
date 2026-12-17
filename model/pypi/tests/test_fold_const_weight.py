@@ -381,3 +381,47 @@ def test_conv_bias_slot_is_a_weight_slot():
     bias = numpy_helper.to_array(m.initializers["bias"])
     assert bias.shape == (16,)
     assert np.array_equal(bias, np.zeros(16, dtype=np.float32))
+
+
+def test_an_empty_optional_input_is_fail_closed():
+    """ONNX spells an omitted optional input as "". Dropping it from the
+    operand list shifts every positional decode: Clip(x, "", max) would turn
+    into Clip(x, min=max). The island must stay live instead of folding to a
+    wrong constant."""
+    m = DAGBasedModel()
+    init(m, "w", np.array([-2.0, 3.0], dtype=np.float32))
+    init(m, "hi", np.array([1.0], dtype=np.float32))
+    m.nodes["clip"] = Node("Clip", "clip", {},
+                           [t("w", [2]), t("", [], F), t("hi", [1])],
+                           [t("wc", [2])])
+    m.nodes["add"] = Node("Add", "add", {},
+                          [t("x", [2]), t("wc", [2])],
+                          [t("y", [2])])
+    m.inputs = [t("x", [2])]
+    m.outputs = [t("y", [2])]
+    m.build_dependencies()
+    apply(m)
+    assert "clip" in m.nodes, "a placeholder input must not be folded"
+    assert "wc" not in m.initializers
+
+
+def test_a_constant_node_input_is_folded():
+    """A Constant node is a constant source: an island reading one must fold,
+    not be refused because the evaluable sweep skips Constant nodes."""
+    m = DAGBasedModel()
+    m.nodes["cst"] = Node("Constant", "cst",
+                          {"value": np.array([2.0, 4.0], dtype=np.float32)},
+                          [], [t("cv", [2])])
+    init(m, "s", np.array([3.0, 5.0], dtype=np.float32))
+    m.nodes["mul"] = Node("Mul", "mul", {},
+                          [t("cv", [2]), t("s", [2])], [t("W", [2])])
+    m.nodes["add"] = Node("Add", "add", {},
+                          [t("x", [2]), t("W", [2])], [t("y", [2])])
+    m.inputs = [t("x", [2])]
+    m.outputs = [t("y", [2])]
+    m.build_dependencies()
+    folded = ConstWeightFoldPass().apply(m)
+    assert folded == 1
+    assert "mul" not in m.nodes
+    assert np.array_equal(numpy_helper.to_array(m.initializers["W"]),
+                          np.array([6.0, 20.0], dtype=np.float32))

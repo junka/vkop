@@ -605,6 +605,40 @@ TEST(ConvEdgePadTest, ZeroPadsIsPlainOp) {
     EXPECT_TRUE(ep_close(out, plain, false));
 }
 
+// A 1-D Conv's pads are [w_begin, w_end]. The non-edge path used to read only
+// pads[0] and assume a symmetric pad, so an asymmetric list produced the wrong
+// out_width.
+TEST(ConvEdgePadTest, AsymmetricPadsOneDimensional) {
+    torch::manual_seed(11);
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto x = torch::randn({1, 2, 6}, opts);
+    auto w = torch::randn({3, 2, 3}, opts);
+    auto b = torch::randn({3}, opts);
+    auto padded = torch::constant_pad_nd(x, {2, 0}, 0.0);
+    auto want = torch::conv1d(padded, w, b, torch::IntArrayRef({1}),
+                              torch::IntArrayRef({0}), torch::IntArrayRef({1}),
+                              1);
+    EpDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONV2D, 0, 0,
+                                          /*backend_buffer=*/true);
+    ASSERT_NE(op, nullptr);
+    op->set_runtime_device(d.dev, d.cmdpool);
+    op->setAttribute({{"pads", "[2, 0]"}, {"strides", "[1]"}, {"group", "1"}});
+    auto xin = ep_make<float>(x);
+    auto wt = ep_make<float>(w);
+    auto bi = ep_make<float>(b);
+    ep_upload(xin, d);
+    ep_upload(wt, d);
+    ep_upload(bi, d);
+    auto out = std::make_shared<Tensor<float>>(ep_shape_of(want));
+    out->as_storage_buffer(d.dev);
+    out->toGPU();
+    op->onExecute({xin, wt, bi}, {out}, 0);
+    ep_run(op.get(), d);
+    out->copyToCPU(d.cmdpool);
+    EXPECT_TRUE(ep_close(out, want, false));
+}
+
 } // namespace
 
 // Conv buffer rows.
