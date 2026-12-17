@@ -302,9 +302,13 @@ def test_keep_bf16_non_qualifying_tensors_still_downcast(tmp_path):
     model2, _ = _bf16_model(numpy.random.RandomState(0))
     out_def, _ = _convert(tmp_path, model2, "def")
     rows, dflt = _rows(out), _rows(out_def)
-    # bias (Add), scale (Mul) and S (MatMul B, but ALSO MatMul A) are not
-    # bf16-slot-only: each is exactly what the default conversion writes.
-    for name in ("bias", "scale", "S"):
+    # The bias is named after the MatMul it was folded onto (fuse_col_bias
+    # turns Add(h0, bias) into that node's trailing input), so the assertion
+    # finds it by construction rather than by the exporter's name.
+    assert set(rows) == {n for n in dflt if n != "bias"} | {"proj_col_bias"}
+    # scale (Mul) and S (MatMul B, but ALSO MatMul A) are not bf16-slot-only:
+    # each is exactly what the default conversion writes.
+    for name in ("proj_col_bias", "scale", "S"):
         assert rows[name] == dflt[name], name
         assert rows[name][0] == "float16", (name, rows[name][0])
     # Nothing in the artifact is bf16 except weights in a qualifying slot.
@@ -623,15 +627,30 @@ def _attrs(path):
             for n in ModelView(str(path)).nodes()}
 
 
+def _attr_of_the_matmul_reading(path, weight):
+    """The attributes of the MatMul that takes `weight` as its B.
+
+    Looked up through the operand rather than by node name: fuse_col_bias
+    renames the projection (`proj` -> `proj_cb`) when it folds the trailing
+    Add into the node, so a name is not a stable key for an assertion about
+    the weight's dtype handling.
+    """
+    for n in ModelView(str(path)).nodes():
+        if n["op_type"] != "MatMul":
+            continue
+        if any(i.get("name") == weight for i in n.get("inputs", [])):
+            return n.get("attributes") or {}
+    raise AssertionError(f"no MatMul reads {weight}")
+
+
 def test_keep_bf16_flags_only_the_overflowing_weight(tmp_path, audits):
     rng = numpy.random.RandomState(0)
     model, _ = _bf16_model(rng, big=True)
     out, _ = _convert(tmp_path, model, "keep", keep_bf16=True)
     audit = audits[-1]
-    attrs = _attrs(out)
-    assert attrs["proj"].get("bf16_wide") == [1]       # W holds 1e6
+    assert _attr_of_the_matmul_reading(out, "W").get("bf16_wide") == [1]
     for other in ("back", "shared_mm", "s_as_a", "embed"):
-        assert "bf16_wide" not in attrs[other], other
+        assert "bf16_wide" not in _attrs(out)[other], other
     rows = {r.tensor: r for r in audit.rows}
     assert rows["W"].tile_overflow == 1
     assert rows["W"].rel_l2 == 0.0                    # kept: lossless

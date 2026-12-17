@@ -814,89 +814,218 @@ class AttentionFusionPasses:
         return True
 
     @staticmethod
+    def _attn_head_reorder_rank4(dag_model, producer, consumers, tdict):
+        """{"transpose", "src", "unsqueeze": None} when `tdict` is the
+        rank-4 native [B,H,S,D] view reached from a rank-4 seq-major
+        [B,S,H,D] tensor by a single Transpose(perm=[0,2,1,3]), else None.
+        This is the chain a transformer export leaves when its Q/K/V
+        projections are reshaped to [B,S,H,D] and then transposed for
+        Attention (Q/K are usually consumed earlier by a RotaryEmbedding that
+        reads the untransposed form; V survives to here)."""
+        cs = consumers.get(tdict["name"], [])
+        if len(cs) != 1:
+            return None
+        tr = producer.get(tdict["name"])
+        if (tr is None or tr.op_type != "Transpose" or len(tr.outputs) != 1
+                or len(consumers.get(tr.outputs[0]["name"], [])) != 1
+                or len(tr.inputs) != 1):
+            return None
+        perm = tr.attributes.get("perm")
+        if not isinstance(perm, list) or [int(p) for p in perm] != [0, 2, 1, 3]:
+            return None
+        src = tr.inputs[0]
+        sdims = src.get("shape")
+        if sdims is None or len(sdims) != 4:
+            return None
+        return {"unsqueeze": None, "transpose": tr, "src": src}
+
+    @staticmethod
+    def _attn_chain_like(dag_model, producer, tdict):
+        """True when an operand this pass refuses to fold anyway still looks
+        like a head-reorder chain (an Unsqueeze of a Transpose [1,0,2], or a
+        Transpose [0,2,1,3]) — a malformed chain is declined rather than
+        treated as an already-native operand."""
+        n = producer.get(tdict["name"])
+        if n is None:
+            return False
+        if n.op_type == "Unsqueeze" and n.inputs:
+            p = producer.get(n.inputs[0]["name"])
+            if p is not None and p.op_type == "Transpose":
+                perm = p.attributes.get("perm")
+                if isinstance(perm, list) and [int(x) for x in perm] == [1, 0, 2]:
+                    return True
+        if n.op_type == "Transpose":
+            perm = n.attributes.get("perm")
+            if isinstance(perm, list) and [int(x) for x in perm] in (
+                    [0, 2, 1, 3], [1, 0, 2]):
+                return True
+        return False
+
+    @staticmethod
     def match_attention_seq_major(dag_model):
-        """Match a fused Attention whose Q/K/V are all wrapped in the
-        head-reorder pair and whose output is transposed straight back."""
+        """Match a fused Attention whose Q/K/V (some or all) are wrapped in a
+        head-reorder chain and/or whose output is transposed straight back.
+
+        The per-operand layout bits the op takes (shaders/common/seq_layout.comp)
+        let a partial fold happen: a transformer's Q/K arrive head-major from a
+        RotaryEmbedding that already read the untransposed tensor, V comes
+        straight from a Reshape-plus-Transpose chain, and Y is transposed back
+        for o_proj. Nothing about the op's addressing requires the four
+        operands to agree, so each matching chain is folded independently and
+        its bit — Q 1, K 2, V 4, Y 8 — is set in the `seq_major` attribute.
+        A mask equal to 1 would be indistinguishable from the legacy "all
+        seq-major" value 1, so that case is refused; all four bits are emitted
+        as the legacy 1 so older readers keep working."""
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
 
         matches = []
         for node in list(dag_model.nodes.values()):
-            if node.op_type != "Attention" or node.attributes.get("has_cache"):
+            if node.op_type != "Attention":
                 continue
-            if len(node.inputs) < 3 or len(node.outputs) != 1:
+            if len(node.inputs) < 3 or len(node.outputs) < 1:
                 continue
+            # An op may already carry a layout mask from an earlier round: a
+            # KV-cache fold in round 2 turns V into a Transpose that was not
+            # visible when the Y bit was set in round 1. Accumulate additional
+            # bits onto the existing mask; operands already declared are done.
+            raw = int(node.attributes.get("seq_major", 0) or 0)
+            old_mask = 15 if (raw == 1 or raw < 0) else (raw & 15)
+            # All four bits already folded: nothing left to match.
+            if old_mask == 15:
+                continue
+            # An op whose operands are already the rank-3 pre-permute form is
+            # malformed for the native read; decline.
             chains = []
+            mask = old_mask
+            ok = True
             for i in (0, 1, 2):
+                if old_mask & (1 << i):
+                    chains.append(None)
+                    continue
+                tdict = node.inputs[i]
                 c = FusionOptimizer._attn_head_reorder(
-                    dag_model, producer, consumers, node.inputs[i])
+                    dag_model, producer, consumers, tdict)
                 if c is None:
+                    c = FusionOptimizer._attn_head_reorder_rank4(
+                        dag_model, producer, consumers, tdict)
+                if c is not None:
+                    chains.append(c)
+                    mask |= 1 << i
+                    continue
+                if FusionOptimizer._attn_chain_like(dag_model, producer, tdict):
+                    ok = False
                     break
-                chains.append(c)
-            else:
-                # The head counts the op will derive from the shapes must be the
-                # ones this graph was built for; a mismatch means the operands
-                # were reordered somewhere upstream and the pairing is wrong.
-                want = [node.attributes.get("num_heads"),
-                        node.attributes.get("num_kv_heads"),
-                        node.attributes.get("num_kv_heads")]
-                if any(w is not None
-                       and not FusionOptimizer._dim_matches(
-                           chains[i]["src"]["shape"][1], int(w))
-                       for i, w in enumerate(want)):
+                if len(tdict.get("shape") or []) != 4:
+                    ok = False
+                    break
+                chains.append(None)
+            if not ok:
+                continue
+
+            # The head counts the op will derive from the shapes must be the
+            # ones this graph was built for; a mismatch means the operands
+            # were reordered somewhere upstream and the pairing is wrong.
+            want = [node.attributes.get("num_heads"),
+                    node.attributes.get("num_kv_heads"),
+                    node.attributes.get("num_kv_heads")]
+            for i, w in enumerate(want):
+                if w is None or (old_mask & (1 << i)):
                     continue
-                # The undo Transpose: Y is written in seq-major order too, so it
-                # must go, or the result comes out swapped twice.
-                y_name = node.outputs[0]["name"]
-                cs = consumers.get(y_name, [])
-                if len(cs) != 1:
-                    continue
-                otr = cs[0][0]
-                # Rank-3 form: Squeeze(0) -> Transpose([1,0,2]) back to
-                # [S,H,D] (MiniMax-H3 DiT/VAE); Y is then written rank-3.
-                osq = None
-                if (otr.op_type == "Squeeze" and len(otr.outputs) == 1
-                        and FusionOptimizer._axes_as_list(dag_model, otr)
-                        == [0]):
-                    sq_cs = consumers.get(otr.outputs[0]["name"], [])
-                    if len(sq_cs) != 1:
-                        continue
-                    osq, otr = otr, sq_cs[0][0]
-                    want_perm = [1, 0, 2]
+                tdict = chains[i]["src"] if chains[i] is not None else node.inputs[i]
+                dims = tdict.get("shape") or []
+                if chains[i] is not None:
+                    # Rank 3 [S,H,D] (vision tower) or rank 4 [B,S,H,D].
+                    got = dims[1] if len(dims) == 3 else (
+                        dims[2] if len(dims) == 4 else None)
                 else:
-                    want_perm = [0, 2, 1, 3]
-                if otr.op_type != "Transpose" or len(otr.outputs) != 1:
-                    continue
-                operm = otr.attributes.get("perm")
-                if not isinstance(operm, list) or [int(p) for p in operm] != want_perm:
-                    continue
-                matches.append({
-                    "attention": node,
-                    "chains": chains,
-                    "out_transpose": otr,
-                    "out_tensor": otr.outputs[0],
-                    "nodes_to_delete": [c["unsqueeze"] for c in chains]
-                    + [c["transpose"] for c in chains]
-                    + [otr] + ([osq] if osq is not None else []),
-                })
+                    got = dims[1] if len(dims) >= 2 else None
+                if not FusionOptimizer._dim_matches(got, int(w)):
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            # The undo Transpose: Y is written in seq-major order too, so it
+            # must go, or the result comes out swapped twice.
+            y_name = node.outputs[0]["name"]
+            cs = consumers.get(y_name, [])
+            out_tensor = node.outputs[0]
+            otr = osq = None
+            if not (old_mask & 8) and len(cs) == 1:
+                cand = cs[0][0]
+                osq_cand = None
+                want_perm = [0, 2, 1, 3]
+                if (cand.op_type == "Squeeze" and len(cand.outputs) == 1
+                        and FusionOptimizer._axes_as_list(dag_model, cand)
+                        == [0]):
+                    sq_cs = consumers.get(cand.outputs[0]["name"], [])
+                    if len(sq_cs) != 1:
+                        cand = None
+                    else:
+                        osq_cand, cand = cand, sq_cs[0][0]
+                        want_perm = [1, 0, 2]
+                if (cand is not None and cand.op_type == "Transpose"
+                        and len(cand.outputs) == 1):
+                    operm = cand.attributes.get("perm")
+                    if (isinstance(operm, list)
+                            and [int(p) for p in operm] == want_perm):
+                        otr, osq = cand, osq_cand
+                        out_tensor = cand.outputs[0]
+                        mask |= 8
+
+            # Nothing new for this node.
+            if mask == old_mask:
+                continue
+            # 1 is the legacy "all seq-major" encoding; a partial mask must
+            # not collide with it (the converter never emits a Q-only mask).
+            if mask == 1:
+                continue
+
+            nodes_to_delete = []
+            for c in chains:
+                if c is not None:
+                    nodes_to_delete.append(c["transpose"])
+                    if c["unsqueeze"] is not None:
+                        nodes_to_delete.append(c["unsqueeze"])
+            if otr is not None:
+                nodes_to_delete.append(otr)
+                if osq is not None:
+                    nodes_to_delete.append(osq)
+            matches.append({
+                "attention": node,
+                "chains": chains,
+                "mask": mask,
+                "out_transpose": otr,
+                "out_unsqueeze": osq,
+                "out_tensor": out_tensor,
+                "nodes_to_delete": nodes_to_delete,
+            })
         return matches
 
     @staticmethod
     def fold_attention_seq_major(dag_model, match) -> bool:
-        """Move the op's read point onto the pre-permute rank-3 operands, take
-        over the undo Transpose's output tensor, and declare seq_major=1."""
+        """Move the op's read point onto the pre-permute operands that matched,
+        take over the undo Transpose's output tensor when it folded, and
+        declare the per-operand layout mask (all four as the legacy 1)."""
         att = match["attention"]
         att.inputs = list(att.inputs)
         for i, chain in enumerate(match["chains"]):
-            att.inputs[i] = chain["src"]
+            if chain is not None:
+                att.inputs[i] = chain["src"]
         # Y now carries the layout the undo Transpose used to produce, so it
         # takes over that tensor: the consumers that named it keep resolving.
         att.outputs = [match["out_tensor"]] + list(att.outputs[1:])
         att.attributes = dict(att.attributes)
-        att.attributes["seq_major"] = 1
+        mask = int(match["mask"])
+        att.attributes["seq_major"] = 1 if mask == 15 else mask
         for n in match["nodes_to_delete"]:
             if n.name in dag_model.nodes:
                 del dag_model.nodes[n.name]
-        print(f"Folded the Q/K/V head-reorder into '{att.name}' (seq_major=1)")
+        what = ("all operands" if mask == 15 else
+                "+".join(s for s, b in
+                         (("Q", 1), ("K", 2), ("V", 4), ("Y", 8)) if mask & b))
+        print(f"Folded the Q/K/V head-reorder into '{att.name}' "
+              f"(seq_major={att.attributes['seq_major']}: {what})")
         return True
 
     @staticmethod

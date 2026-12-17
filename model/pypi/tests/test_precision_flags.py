@@ -428,3 +428,25 @@ def test_cli_rejects_contradiction(tmp_path):
     tiny_fp32_model(src)
     rc, log = run(src, out, "-q", "fp16", "--act", "fp32")
     assert rc != 0 and "-q fp16 --act fp32" in log, log[-800:]
+
+
+def test_the_w8a8_awq_scheme_is_the_smoothquant_pairing():
+    """AWQ's rescale in front of the int8 grid: `-q awq --awq-format int8
+    --w8a8` used to be rejected by validate() because it compared `weight`
+    against "int8" and saw "awq". Every field the w8a8 kernel contract reads
+    has to agree with plain w8a8; only the transform differs."""
+    from onnx2vkop.quant_scheme import scheme_from_flags
+    named = parse_quant_scheme("w8a8-awq")
+    flagged = scheme_from_flags("awq", "fp16", True, 64, "int8")
+    for s in (named, flagged):
+        assert s.weight == "awq" and s.awq_format == "int8"
+        assert s.weight_bits == 8 and s.weight_granularity == "channel"
+        assert s.act_bits == 8 and s.act_granularity == "tensor"
+        assert s.symmetric and s.act in ("", "fp16")
+    named.validate()
+    flagged.validate()
+    plain = parse_quant_scheme("w8a8")
+    # Identical on every kernel-facing field.
+    for field in ("weight_bits", "weight_granularity", "act_bits",
+                  "act_granularity", "act_format", "symmetric", "act"):
+        assert getattr(named, field) == getattr(plain, field), field

@@ -116,13 +116,7 @@ class Conv2dImage : public Operator {
     void setAttribute(const std::unordered_map<std::string, std::string>
                           &attributes) override {
         if (attributes.find("dilations") != attributes.end()) {
-            std::string dila_str = attributes.at("dilations");
-            if (dila_str.find(',') != std::string::npos) {
-                dilations_ = parse_attr_list<int>(dila_str);
-            } else {
-                int d = std::stol(dila_str);
-                dilations_ = {d, d};
-            }
+            dilations_ = parse_pair(attributes.at("dilations"));
         }
 
         if (attributes.find("group") != attributes.end()) {
@@ -130,33 +124,15 @@ class Conv2dImage : public Operator {
         }
 
         if (attributes.find("kernel_shape") != attributes.end()) {
-            std::string kernel_str = attributes.at("kernel_shape");
-            if (kernel_str.find(',') != std::string::npos) {
-                kernel_shape_ = parse_attr_list<int>(kernel_str);
-            } else {
-                int k = std::stol(kernel_str);
-                kernel_shape_ = {k, k};
-            }
+            kernel_shape_ = parse_pair(attributes.at("kernel_shape"));
         }
 
         if (attributes.find("pads") != attributes.end()) {
-            std::string pad_str = attributes.at("pads");
-            if (pad_str.find(',') != std::string::npos) {
-                pads_ = parse_attr_list<int>(pad_str);
-            } else {
-                int p = std::stol(pad_str);
-                pads_ = {p, p};
-            }
+            pads_ = parse_pair(attributes.at("pads"));
         }
 
         if (attributes.find("strides") != attributes.end()) {
-            std::string stride_str = attributes.at("strides");
-            if (stride_str.find(',') != std::string::npos) {
-                strides_ = parse_attr_list<int>(stride_str);
-            } else {
-                int s = std::stol(stride_str);
-                strides_ = {s, s};
-            }
+            strides_ = parse_pair(attributes.at("strides"));
         }
         if (attributes.find("auto_pad") != attributes.end()) {
             std::string auto_pad = attributes.at("auto_pad");
@@ -205,6 +181,41 @@ class Conv2dImage : public Operator {
     }
 
   private:
+    // A per-axis Conv attribute as a list.
+    //
+    // The loader spells an ONNX list attribute as "[a, b]" (attrValueToString),
+    // and this used to test only for a comma -- so a ONE-element list, which is
+    // what a 1-D Conv on a 4-D [N, C, 1, L] input carries (strides=[2],
+    // dilations=[1]), fell through to std::stol("[2]") and threw
+    // std::invalid_argument at LoadModel. The MiniMax-H3 audio VAE decoder is
+    // 256 such Convs plus 134 ConvTransposes. ConvTranspose::parseAttrList
+    // already had the right test (`front() == '['`); this is the same rule.
+    //
+    // A list of >= 2 entries is kept as written so the 3-D (Conv3d) path still
+    // sees its third axis. A bare scalar ("2", from a hand-written attribute map
+    // in the tests) and a one-element list both broadcast, which by ONNX's "the
+    // last value repeats" rule is what they mean: every axis gets that value,
+    // so a two-long {v, v} is correct for the 2-D path and degrades to the
+    // default on the two 3-D reads that index past it.
+    std::vector<int> parse_pair(const std::string &raw) {
+        if (raw.empty()) {
+            return {1, 1};
+        }
+        std::vector<int> v;
+        if (raw.front() == '[') {
+            v = parse_attr_list<int>(raw);
+        } else {
+            v = {static_cast<int>(std::stol(raw))};
+        }
+        if (v.empty()) {
+            return {1, 1};
+        }
+        if (v.size() == 1) {
+            v.push_back(v.front());
+        }
+        return v;
+    }
+
     void execute(
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) override {
@@ -406,43 +417,19 @@ class Conv2dBuffer : public BufferFactory {
         // kernel_shape/auto_pad) plus fused activation (applied in the fp32
         // reduce domain before the pack pass).
         if (attributes.find("dilations") != attributes.end()) {
-            std::string dila_str = attributes.at("dilations");
-            if (dila_str.find(',') != std::string::npos) {
-                dilations_ = parse_attr_list<int>(dila_str);
-            } else {
-                int d = std::stol(dila_str);
-                dilations_ = {d, d};
-            }
+            dilations_ = parse_pair(attributes.at("dilations"));
         }
         if (attributes.find("group") != attributes.end()) {
             groups_ = std::stol(attributes.at("group"));
         }
         if (attributes.find("kernel_shape") != attributes.end()) {
-            std::string kernel_str = attributes.at("kernel_shape");
-            if (kernel_str.find(',') != std::string::npos) {
-                kernel_shape_ = parse_attr_list<int>(kernel_str);
-            } else {
-                int k = std::stol(kernel_str);
-                kernel_shape_ = {k, k};
-            }
+            kernel_shape_ = parse_pair(attributes.at("kernel_shape"));
         }
         if (attributes.find("pads") != attributes.end()) {
-            std::string pad_str = attributes.at("pads");
-            if (pad_str.find(',') != std::string::npos) {
-                pads_ = parse_attr_list<int>(pad_str);
-            } else {
-                int p = std::stol(pad_str);
-                pads_ = {p, p};
-            }
+            pads_ = parse_pair(attributes.at("pads"));
         }
         if (attributes.find("strides") != attributes.end()) {
-            std::string stride_str = attributes.at("strides");
-            if (stride_str.find(',') != std::string::npos) {
-                strides_ = parse_attr_list<int>(stride_str);
-            } else {
-                int s = std::stol(stride_str);
-                strides_ = {s, s};
-            }
+            strides_ = parse_pair(attributes.at("strides"));
         }
         if (attributes.find("auto_pad") != attributes.end()) {
             std::string auto_pad = attributes.at("auto_pad");
@@ -481,6 +468,29 @@ class Conv2dBuffer : public BufferFactory {
     }
 
   private:
+    // Same rule as Conv2dImage::parse_pair (see the comment there): a
+    // one-element list is a broadcast, not a scalar, and must not reach
+    // std::stol. Kept as written when it has >= 2 entries so the 3-D path's
+    // [2] reads still have a third axis.
+    std::vector<int> parse_pair(const std::string &raw) {
+        if (raw.empty()) {
+            return {1, 1};
+        }
+        std::vector<int> v;
+        if (raw.front() == '[') {
+            v = parse_attr_list<int>(raw);
+        } else {
+            v = {static_cast<int>(std::stol(raw))};
+        }
+        if (v.empty()) {
+            return {1, 1};
+        }
+        if (v.size() == 1) {
+            v.push_back(v.front());
+        }
+        return v;
+    }
+
     struct alignas(16) MatMulPackPC {
         int total;
         int _pad0;

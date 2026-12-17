@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#include "../common/seq_layout.comp"
 
 // attention_flash.comp on 16x16x32 SINT8 cooperative matrices -- the attention
 // half of the w8a8 (DP4A / int8) route, sibling of shaders/buffer/
@@ -306,16 +307,25 @@ void main() {
     const int b = bh / H;
     const int h_kv = h / uA.rep;
     const int r0 = rt * BR;
-    const bool smaj = uA.seq_major != 0;
+    // Per-operand layout bits (seq_layout.comp).
+    const bool q_sm = seq_q_major(uA.seq_major);
+    const bool k_sm = seq_k_major(uA.seq_major);
+    const bool v_sm = seq_v_major(uA.seq_major);
+    const bool y_sm = seq_y_major(uA.seq_major);
 
-    const int q_rstep = smaj ? H * D : D;
-    const int q_base0 = smaj ? ((b * S + r0) * H + h) * D
+    const int q_rstep = q_sm ? H * D : D;
+    const int q_base0 = q_sm ? ((b * S + r0) * H + h) * D
                              : ((b * H + h) * S + r0) * D;
-    const int k_base = smaj ? (b * kv * uA.kv_heads + h_kv) * D
+    const int y_rstep = y_sm ? H * D : D;
+    const int y_base0 = y_sm ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = k_sm ? (b * kv * uA.kv_heads + h_kv) * D
                             : ((b * uA.kv_heads + h_kv) * kv) * D;
-    const int v_base = k_base + uA.v_base_extra;
-    const int kv_step = smaj ? uA.kv_heads * D : D;
-    const int v_step = kv_step + uA.v_step_extra;
+    const int v_base = (v_sm ? (b * kv * uA.kv_heads + h_kv) * D
+                             : ((b * uA.kv_heads + h_kv) * kv) * D)
+                       + uA.v_base_extra;
+    const int kv_step = k_sm ? uA.kv_heads * D : D;
+    const int v_step = (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
     const int past = kv - S;
 
     // ---- Q block -> shared -> A fragments ----
@@ -610,7 +620,7 @@ void main() {
     // or bf16 under -DMASK_BF16 -- see PACK_Y). osum element e of block i is
     // (row lr, column i*CN + lh*NDC + e), so the lane writes NDC/2 words at
     // ((base + i*CN + lh*NDC) / 2) -- 4 words on Ada (NDC 8), 1 on ARL.
-    const int yw = (q_base0 + (sg * CM + lr) * q_rstep) >> 1;
+    const int yw = (y_base0 + (sg * CM + lr) * y_rstep) >> 1;
 #define OUT(i) if (i < ndo) { \
         int b_ = (i) * NDC; \
         if (row_ok) { \

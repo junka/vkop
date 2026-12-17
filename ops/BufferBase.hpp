@@ -194,27 +194,47 @@ struct alignas(16) LayerNormPC {
     // fuse_skip_layernorm folds the Add of a post-norm residual block into
     // this op, so no separate Add dispatch and no round-trip of x+skip.
     int has_skip;
+    // 1 = also store the un-normalized x + skip to binding 5, and the node has
+    // TWO outputs [y, x + skip]. This is a pre-norm block's residual stream:
+    // the Add's result is read by BOTH the norm and the next residual Add, so
+    // a one-output fold could never fire (the matcher requires the Add to be
+    // single-consumer). RMSNorm has carried the same `residual=1` mode; this is
+    // the LayerNorm half of it.
+    int residual_out;
 };
 
-// Device-address variant (buffer/layernorm.comp built with -DBDA). out/x/w/b
-// addresses, then the skip slot (aliases x when has_skip == 0). The GLSL block
-// is 56 bytes; the struct is 64 because alignas(16) pads the tail.
-struct alignas(16) LayerNormBdaPC {
-    LayerNormPC base;
+// Device-address variant (buffer/layernorm.comp built with -DBDA). The scalar
+// prefix is repeated rather than embedded as LayerNormPC: that struct is
+// alignas(16), so its 20 bytes of scalars pad to 32 and the pointers would
+// land 8 bytes later than std430 places them (24, immediately after the last
+// field). Same trap ReduceBdaPC documents. GLSL block is 72 bytes; alignas(8)
+// means sizeof matches it exactly.
+struct alignas(8) LayerNormBdaPC {
+    float eps;
+    int inner_size;
+    int outer_size;
+    int has_skip;
+    int residual_out;
+    // out/x/w/b, then the skip slot (aliases x when has_skip == 0), then the
+    // residual-sum slot (aliases out when residual_out == 0).
     VkDeviceAddress out_addr;
     VkDeviceAddress in_addr;
     VkDeviceAddress weight_addr;
     VkDeviceAddress bias_addr;
     VkDeviceAddress skip_addr;
+    VkDeviceAddress residual_addr;
 };
-static_assert(offsetof(LayerNormBdaPC, out_addr) == 16, "LayerNormBdaPC drift");
-static_assert(offsetof(LayerNormBdaPC, in_addr) == 24, "LayerNormBdaPC drift");
-static_assert(offsetof(LayerNormBdaPC, weight_addr) == 32,
+static_assert(offsetof(LayerNormBdaPC, out_addr) == 24, "LayerNormBdaPC drift");
+static_assert(offsetof(LayerNormBdaPC, in_addr) == 32, "LayerNormBdaPC drift");
+static_assert(offsetof(LayerNormBdaPC, weight_addr) == 40,
               "LayerNormBdaPC drift");
-static_assert(offsetof(LayerNormBdaPC, bias_addr) == 40,
+static_assert(offsetof(LayerNormBdaPC, bias_addr) == 48,
               "LayerNormBdaPC drift");
-static_assert(offsetof(LayerNormBdaPC, skip_addr) == 48,
+static_assert(offsetof(LayerNormBdaPC, skip_addr) == 56,
               "LayerNormBdaPC drift");
+static_assert(offsetof(LayerNormBdaPC, residual_addr) == 64,
+              "LayerNormBdaPC drift");
+static_assert(sizeof(LayerNormBdaPC) == 72, "LayerNormBdaPC drift");
 static_assert(sizeof(LayerNormBdaPC) <= 128, "LayerNormBdaPC PC overflow");
 
 struct alignas(16) ReducePC {

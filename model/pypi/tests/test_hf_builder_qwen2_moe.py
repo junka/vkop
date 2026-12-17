@@ -298,8 +298,20 @@ def _convert(ckpt, out, quant, env=None):
 
 def _qkv_tensors(path):
     """Per layer, (weight, scale, bias) of the fused projection, found through
-    the graph (MatMul -> Add -> Split) since an in-memory weight is renamed.
-    Each is (dtype, dims, bytes), or None for a missing scale."""
+    the graph (MatMul -> Split) since an in-memory weight is renamed.
+    Each is (dtype, dims, bytes), or None for a missing scale.
+
+    Two spellings reach the artifact, and both mean the same projection:
+
+      MatMul -> Add -> Split   (an export whose bias Add was not folded)
+      MatMul -> Split          (fuse_col_bias folded the Add into the node:
+                                `col_bias=1`, the bias as inputs[2] and, for
+                                a quantized weight, the scale as inputs[3])
+
+    Anything that reads only the first would break the moment the fold fires,
+    which is why this resolves the bias through the attribute instead of
+    assuming an intervening Add.
+    """
     from onnx2vkop.inspect import ModelView
     view = ModelView(str(path))
     data = open(path, "rb").read()
@@ -316,25 +328,48 @@ def _qkv_tensors(path):
             raw = blob[r["offset"]:r["offset"] + r["size"]]
         return r["dtype"], r["dims"], raw
 
+    def as_bool(v):
+        if isinstance(v, list):
+            v = v[0] if v else 0
+        return bool(v)
+
     nodes = {n["name"]: n for n in view.nodes()}
     out = []
     for n in view.nodes():
         if n["op_type"] != "Split":
             continue
-        (add,) = [nodes[d] for d in n["dependencies"]]
-        assert add["op_type"] == "Add"
-        (mm,) = [nodes[d] for d in add["dependencies"]]
+        # combine_parallel_matmul merges other sibling projections (the MoE
+        # router and shared-expert gates) into 2-way Splits; the q/k/v
+        # projection is the 3-way one.
+        if len(n["outputs"]) != 3:
+            continue
+        (src,) = [nodes[d] for d in n["dependencies"]]
+        bias_name = None
+        if src["op_type"] == "Add":
+            (mm,) = [nodes[d] for d in src["dependencies"]]
+            mm_out = mm["outputs"][0]["name"]
+            bias_name = [i["name"] for i in src["inputs"]
+                         if i["name"] != mm_out][0]
+        else:
+            mm = src
+            attrs = mm.get("attributes") or {}
+            if as_bool(attrs.get("col_bias")):
+                bias_name = mm["inputs"][2]["name"]
         assert mm["op_type"] == "MatMul"
-        mm_out = mm["outputs"][0]["name"]
-        bias = [i["name"] for i in add["inputs"] if i["name"] != mm_out]
         w = mm["inputs"][1]["name"]
         scale = mm["inputs"][2]["name"] if len(mm["inputs"]) > 2 else None
-        out.append((get(w), get(scale) if scale else None, get(bias[0])))
+        if bias_name is not None and scale == bias_name:
+            # col_bias with a quantized weight: [A, W, bias, scale].
+            scale = mm["inputs"][3]["name"] if len(mm["inputs"]) > 3 else None
+        if bias_name is not None and scale == bias_name:
+            scale = None
+        out.append((get(w), get(scale) if scale else None,
+                    get(bias_name) if bias_name else None))
     return out
 
 
 def test_qkv_is_one_projection_streamed_from_the_checkpoint(tmp_path):
-    """q/k/v_proj run as ONE MatMul + bias Add + Split; the fused weight and
+    """q/k/v_proj run as ONE MatMul + bias + Split; the fused weight and
     bias are the checkpoint's q, k, v tensors back to back (a stack, never
     concatenated in RAM when it streams), converted bf16 -> fp16."""
     safetensors = pytest.importorskip("safetensors.torch")

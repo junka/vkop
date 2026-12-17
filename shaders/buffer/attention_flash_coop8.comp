@@ -8,6 +8,7 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_EXT_shader_16bit_storage : enable
+#include "../common/seq_layout.comp"
 
 // attention_flash.comp on 8x8x8 cooperative matrices, for Apple GPUs through
 // MoltenVK (SPIRV-Cross lowers them to simdgroup_matrix; see
@@ -234,7 +235,11 @@ void copy_cache(int cwg) {
         word = uCacheIn
                    .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
     } else {
-        int off = (h * uA.seq + (j - dyn_kv_past())) * R + w;
+        int jr = j - dyn_kv_past();
+        bool major = (c == 0) ? seq_k_major(uA.seq_major)
+                              : seq_v_major(uA.seq_major);
+        int off = major ? (jr * nkv + h) * R + w
+                        : (h * uA.seq + jr) * R + w;
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
     uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
@@ -268,16 +273,25 @@ void main() {
     const int b = bh / H;
     const int h_kv = h / uA.rep;
     const int r0 = rt * BR;
-    const bool smaj = uA.seq_major != 0;
+    // Per-operand layout bits (seq_layout.comp).
+    const bool q_sm = seq_q_major(uA.seq_major);
+    const bool k_sm = seq_k_major(uA.seq_major);
+    const bool v_sm = seq_v_major(uA.seq_major);
+    const bool y_sm = seq_y_major(uA.seq_major);
 
-    const int q_rstep = smaj ? H * D : D;
-    const int q_base0 = smaj ? ((b * S + r0) * H + h) * D
+    const int q_rstep = q_sm ? H * D : D;
+    const int q_base0 = q_sm ? ((b * S + r0) * H + h) * D
                              : ((b * H + h) * S + r0) * D;
-    const int k_base = smaj ? (b * kv_new * uA.kv_heads + h_kv) * D
+    const int y_rstep = y_sm ? H * D : D;
+    const int y_base0 = y_sm ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = k_sm ? (b * kv_new * uA.kv_heads + h_kv) * D
                             : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    const int v_base = k_base + uA.v_base_extra;
-    const int kv_step = smaj ? uA.kv_heads * D : D;
-    const int v_step = kv_step + uA.v_step_extra;
+    const int v_base = (v_sm ? (b * kv_new * uA.kv_heads + h_kv) * D
+                             : ((b * uA.kv_heads + h_kv) * kv_new) * D)
+                       + uA.v_base_extra;
+    const int kv_step = k_sm ? uA.kv_heads * D : D;
+    const int v_step = (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
     const int c_base = (h_kv * uA.src_stride) * D;
     const int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     const int past = kv - S;
@@ -648,7 +662,7 @@ void main() {
 #else
 #define OUT_PACK(y) packHalf2x16(y)
 #endif
-    const int yw = (q_base0 + (sg * 8 + lr) * q_rstep) >> 1;
+    const int yw = (y_base0 + (sg * 8 + lr) * y_rstep) >> 1;
 #define OUT(i) if (i < nd) { \
         coopMatStore(o##i, sPool, uint(scr), 2u, \
                      gl_CooperativeMatrixLayoutRowMajor); \

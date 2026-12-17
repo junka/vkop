@@ -32,6 +32,7 @@
 // wholesale -- both 16-bit float formats use the same two-per-word packing, so
 // only the two-to-float step differs (see common/bf16.comp).
 #include "../common/bf16.comp"
+#include "../common/seq_layout.comp"
 
 #if defined(FP16)
 vec2 dec2(uint w) {
@@ -194,7 +195,7 @@ layout(push_constant) uniform PC_ATTN {
     int ring_head;
     float cache_scale;
     int cache_fp8;
-    int seq_major;
+    int seq_major;    // per-operand layout mask (seq_layout.comp)
     int v_base_extra;
     int v_step_extra;
     int dyn_ssbo;
@@ -333,7 +334,11 @@ void copy_cache(int cwg) {
         word = uCacheIn
                    .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
     } else {
-        int off = (h * uA.seq + (j - dyn_kv_past())) * R + w;
+        int jr = j - dyn_kv_past();
+        bool major = (c == 0) ? seq_k_major(uA.seq_major)
+                              : seq_v_major(uA.seq_major);
+        int off = major ? (jr * nkv + h) * R + w
+                        : (h * uA.seq + jr) * R + w;
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
     uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
@@ -385,17 +390,27 @@ void main() {
     const int b = bh / H;
     const int h_kv = h / uA.rep;
     const int r0 = rt * BR;
-    const bool sm = uA.seq_major != 0;
 
-    // Element offsets, exactly attention.comp's addressing.
-    const int q_rstep = sm ? H * D : D;
-    const int q_base0 = sm ? ((b * S + r0) * H + h) * D
-                           : ((b * H + h) * S + r0) * D;
-    const int k_base = sm ? (b * kv_new * uA.kv_heads + h_kv) * D
-                          : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    const int v_base = k_base + uA.v_base_extra;
-    const int kv_step = sm ? uA.kv_heads * D : D;
-    const int v_step = kv_step + uA.v_step_extra;
+    // Element offsets, exactly attention.comp's per-operand addressing: each of
+    // Q/K/V/Y has its own seq-major bit (seq_layout.comp), so the q_* pair is
+    // what Q is read with and the y_* pair is what Y is written with.
+    const bool q_sm = seq_q_major(uA.seq_major);
+    const bool k_sm = seq_k_major(uA.seq_major);
+    const bool v_sm = seq_v_major(uA.seq_major);
+    const bool y_sm = seq_y_major(uA.seq_major);
+    const int q_rstep = q_sm ? H * D : D;
+    const int q_base0 = q_sm ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int y_rstep = y_sm ? H * D : D;
+    const int y_base0 = y_sm ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = k_sm ? (b * kv_new * uA.kv_heads + h_kv) * D
+                            : ((b * uA.kv_heads + h_kv) * kv_new) * D;
+    const int v_base = (v_sm ? (b * kv_new * uA.kv_heads + h_kv) * D
+                             : ((b * uA.kv_heads + h_kv) * kv_new) * D)
+                       + uA.v_base_extra;
+    const int kv_step = k_sm ? uA.kv_heads * D : D;
+    const int v_step = (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
     // Cache head-rows (kvq_word's CROW) of this kv head's K and V.
     const int c_row = h_kv * uA.src_stride;
     const int c_v_row = c_row + uA.kv_heads * uA.src_stride;
@@ -920,7 +935,7 @@ void main() {
             }
 #else
             float inv = 1.0 / (lt + 1e-30);
-            int yw = (q_base0 + (ty * ATTN_ROWS + r) * q_rstep) >> 1;
+            int yw = (y_base0 + (ty * ATTN_ROWS + r) * y_rstep) >> 1;
             // o[r][c] holds word 2tx + (c & 1) + 32 * (c >> 1).
             [[unroll]] for (int c = 0; c < 2 * NC2; ++c) {
                 int w = 2 * tx + (c & 1) + 32 * (c >> 1);

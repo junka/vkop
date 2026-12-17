@@ -152,7 +152,20 @@ class ElemwiseFusionPasses:
                 continue
             visited = set()
             chain = grow(node)
-            if chain and len(chain) >= FusionOptimizer._FUSED_MIN_CHAIN:
+            if not chain:
+                continue
+            # A single-op chain buys no dispatch saving for an op that already
+            # has its own kernel -- that is what _FUSED_MIN_CHAIN protects. But
+            # for an op with NO standalone kernel (Abs/Exp/Log/Round/Sign/
+            # Ceil/LeakyRelu: the shader defines their opcodes, the runtime has
+            # no op_type for them) a one-op FusedElemwise is the difference
+            # between "runs" and "conversion refused" -- measured on a graph
+            # whose only op was a lone Log. It costs exactly what the missing
+            # kernel would have cost, so the floor does not apply.
+            floor = 1 if (len(chain) == 1 and chain[0].op_type
+                          in FusionOptimizer._FUSED_ONLY_OP_CODES) \
+                else FusionOptimizer._FUSED_MIN_CHAIN
+            if len(chain) >= floor:
                 all_chains.append(chain)
 
         # Keep maximal chains: drop a chain whose op-name set is a subset of a

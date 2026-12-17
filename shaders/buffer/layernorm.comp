@@ -55,6 +55,15 @@ layout(set = 0, binding = 3) readonly buffer Bias {
 layout(set = 0, binding = 4) readonly buffer Skip {
     uint data[];
 } uSkip;
+// Optional residual-sum output (residual_out == 1): the un-normalized
+// x + skip, written in the SAME pass. That is the tensor a pre-norm block's
+// NEXT residual Add reads, so producing it here is what lets the converter
+// fold that Add away -- the symmetry RMSNorm's residual=1 mode already has.
+// Without it the Add's output has two consumers (this op and the next Add)
+// and the skip fold cannot fire at all.
+layout(set = 0, binding = 5) buffer Residual {
+    uint data[];
+} uResidual;
 #endif
 
 layout(push_constant) uniform PC_uLN {
@@ -62,6 +71,7 @@ layout(push_constant) uniform PC_uLN {
     int inner_size;   // number of elements normalized together
     int outer_size;   // number of independent normalization slices
     int has_skip;     // 1 = add uSkip to x before the reduce (fused residual)
+    int residual_out; // 1 = also store x + skip to uResidual (residual=1 mode)
 #ifdef BDA
     // Matches ops::LayerNormBdaPC: 16-byte scalar prefix, then out/x/w/b/skip
     // addresses (skip aliases x when has_skip == 0).
@@ -70,6 +80,7 @@ layout(push_constant) uniform PC_uLN {
     DataBuf uWeight;
     DataBuf uBias;
     DataBuf uSkip;
+    DataBuf uResidual;
 #endif
 } uLN;
 
@@ -81,6 +92,7 @@ layout(push_constant) uniform PC_uLN {
 #define uWeight uLN.uWeight
 #define uBias uLN.uBias
 #define uSkip uLN.uSkip
+#define uResidual uLN.uResidual
 #endif
 
 // Pass 1 partials, (sum, sum_sq) packed so the subgroup build folds both with
@@ -166,6 +178,7 @@ void main() {
         int gi = base + 2 * w; // global element index of this word's low half
         vec2 x = dec2(uInput.data[gi / 2]);
         if (uLN.has_skip != 0) x += dec2(uSkip.data[gi / 2]);
+        if (uLN.residual_out != 0) uResidual.data[gi / 2] = enc2(x);
         vec2 g = dec2(uWeight.data[w]);
         vec2 b = dec2(uBias.data[w]);
         float r0 = ((x.x - mean) * inv_std) * g.x + b.x;
@@ -179,6 +192,8 @@ void main() {
     for (int i = int(lid); i < uLN.inner_size; i += int(gl_WorkGroupSize.x)) {
         float x = uintBitsToFloat(uInput.data[base + i]);
         if (uLN.has_skip != 0) x += uintBitsToFloat(uSkip.data[base + i]);
+        if (uLN.residual_out != 0)
+            uResidual.data[base + i] = floatBitsToUint(x);
         float n = (x - mean) * inv_std;
         uOutput.data[base + i] = floatBitsToUint(n * uintBitsToFloat(uWeight.data[i]) + uintBitsToFloat(uBias.data[i]));
     }

@@ -45,7 +45,9 @@ struct alignas(16) AttentionPC {
     int ring_head;     // physical slot of logical row 0 (0 when ring == 0)
     float cache_scale; // fp8 cache dequant/quant scale (1.0 for an fp16 cache)
     int cache_fp8;     // 0/1: the cache holds E4M3 bytes, not Q-dtype elements
-    int seq_major;     // 0/1: Q/K/V are [B,S,H,D] and Y is written likewise
+    int seq_major;     // per-operand layout mask (shaders/common/seq_layout.comp):
+                       // 0 = all native [B,H,S,D], 1 = all [B,S,H,D] (legacy),
+                       // 2..15 = bitmask bit0 Q, bit1 K, bit2 V, bit3 Y
     int v_base_extra;  // elements added to V's row base (see ops/Attention.hpp)
     int v_step_extra;  // elements added to V's kv step (see ops/Attention.hpp)
     // 1 = kv_len / kv_past / ring_head come from the per-round parameter SSBO
@@ -203,12 +205,14 @@ class AttentionBuffer : public BufferFactory {
         if (attributes.find("has_ring") != attributes.end()) {
             ring_ = static_cast<int>(std::stol(attributes.at("has_ring")));
         }
-        // seq_major: Q/K/V arrive as [B,S,H,D] (or the rank-3 [S,H,D] the
-        // vision encoder's fold leaves) and Y is written as [B,S,H,D], instead
-        // of the kernel's native [B,H,S,D]. The converter sets it when it drops
-        // the head-reorder Transpose+Unsqueeze that exists only to hand this op
-        // its native order. Purely an addressing change: a row is D contiguous
-        // elements in either order.
+        // seq_major: per-operand layout mask. 0 leaves every operand in the
+        // kernel's native [B,H,S,D]; 1 is the legacy "all operands and Y are
+        // [B,S,H,D]" (also what a rank-3 [S,H,D] vision-tower fold leaves);
+        // 2..15 is a bitmask -- bit0 Q, bit1 K, bit2 V, bit3 Y -- for a graph
+        // where only some operands arrive seq-major (the converter drops each
+        // head-reorder Transpose independently, see
+        // shaders/common/seq_layout.comp). Purely an addressing change: a row
+        // is D contiguous elements in either order.
         if (attributes.find("seq_major") != attributes.end()) {
             seq_major_ =
                 static_cast<int>(std::stol(attributes.at("seq_major")));
@@ -404,9 +408,11 @@ class AttentionBuffer : public BufferFactory {
             return false;
         }
         const bool rank3 = k_shape.size() == 3;
+        const bool q_sm = q_seq_major();
+        const bool k_sm = k_seq_major();
         const int kv_new =
-            rank3 ? dim(k_shape, 0) : (seq_major_ ? dim(k_shape, 1)
-                                                  : dim(k_shape, 2));
+            rank3 ? dim(k_shape, 0)
+                  : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
         const int kv_past = dim(c_shape, 3);
         const int kv_len = kv_past + kv_new;
         if (kv_new <= 0 || kv_past < 0 || kv_len <= 0) {
@@ -414,16 +420,16 @@ class AttentionBuffer : public BufferFactory {
         }
         const int heads =
             rank3 ? dim(inputs[0]->getShape(), 1)
-                  : (seq_major_ ? dim(inputs[0]->getShape(), 2)
-                                : dim(inputs[0]->getShape(), 1));
+                  : (q_sm ? dim(inputs[0]->getShape(), 2)
+                          : dim(inputs[0]->getShape(), 1));
         const int seq =
             rank3 ? dim(inputs[0]->getShape(), 0)
-                  : (seq_major_ ? dim(inputs[0]->getShape(), 1)
-                                : dim(inputs[0]->getShape(), 2));
+                  : (q_sm ? dim(inputs[0]->getShape(), 1)
+                          : dim(inputs[0]->getShape(), 2));
         const int head_dim = dim(k_shape, k_shape.size() - 1);
         const int kv_heads =
-            rank3 ? dim(k_shape, 1) : (seq_major_ ? dim(k_shape, 2)
-                                                  : dim(k_shape, 1));
+            rank3 ? dim(k_shape, 1)
+                  : (k_sm ? dim(k_shape, 2) : dim(k_shape, 1));
         if (heads <= 0 || seq <= 0 || kv_heads <= 0 || head_dim <= 0) {
             return false;
         }
@@ -514,18 +520,18 @@ class AttentionBuffer : public BufferFactory {
         const auto q_shape = inputs[0]->getShape();
         const auto k_shape = inputs[1]->getShape();
         const bool rank3 = q_shape.size() == 3;
-        if (rank3 ? !seq_major_ : q_shape.size() != 4) return false;
+        const bool q_sm = q_seq_major();
+        const bool k_sm = k_seq_major();
+        if (rank3 ? !q_sm : q_shape.size() != 4) return false;
         if (k_shape.size() != q_shape.size()) return false;
+        if (rank3 && !k_sm) return false;
         const int heads = rank3 ? dim(q_shape, 1)
-                                : (seq_major_ ? dim(q_shape, 2)
-                                              : dim(q_shape, 1));
+                                : (q_sm ? dim(q_shape, 2) : dim(q_shape, 1));
         const int seq = rank3 ? dim(q_shape, 0)
-                              : (seq_major_ ? dim(q_shape, 1)
-                                            : dim(q_shape, 2));
+                              : (q_sm ? dim(q_shape, 1) : dim(q_shape, 2));
         const int batch = rank3 ? 1 : dim(q_shape, 0);
         const int kv_len = rank3 ? dim(k_shape, 0)
-                                 : (seq_major_ ? dim(k_shape, 1)
-                                               : dim(k_shape, 2));
+                                 : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
         if (heads <= 0 || seq <= 0 || batch <= 0 || kv_len <= 0) return false;
         // Same reason as execute(): the route planner branches on whether this
         // round is an fp8 operand set, and it must branch on THIS round's
@@ -627,7 +633,27 @@ class AttentionBuffer : public BufferFactory {
         auto q_shape = inputs[0]->getShape();
         auto k_shape = inputs[1]->getShape();
         const bool has_cache = has_cache_ != 0;
-        const bool seq_major = seq_major_ != 0;
+        // Per-operand layout (seq_layout.comp): each tensor's bit says its
+        // [B,S,H,D] vs native [B,H,S,D]. `seq_major` below is "any operand is
+        // seq-major" and is only used for the legacy whole-op gates.
+        const bool q_sm = q_seq_major();
+        const bool k_sm = k_seq_major();
+        const bool v_sm = v_seq_major();
+        const bool y_sm = y_seq_major();
+        const bool seq_major = seq_bits() != 0u;
+        if (mixed_seq_major()) {
+            // A pre-mask module reads any non-zero seq_major as "all", so a
+            // partial mask would mis-address silently there. Checked once for
+            // the primary module here; the tiled / split modules are checked
+            // as they resolve (they come from the same archive).
+            if (!spv_ || spv_len_ == 0) resolve_primary_spv();
+            if (!spv_names({reinterpret_cast<const uint32_t *>(spv_), spv_len_},
+                           "seq_layout_bits")) {
+                throw std::runtime_error(
+                    "Attention: this model's attention shader predates the "
+                    "per-operand seq_major layout; reconvert the model.");
+            }
+        }
         // Rank 4 is [B,H,S,D] natively and [B,S,H,D] under seq_major. Under
         // seq_major a rank-3 [S,H,D] (batch 1) is also accepted: that is the
         // vision encoder's form, and it is what the converter's
@@ -636,7 +662,7 @@ class AttentionBuffer : public BufferFactory {
         // tensor those read is the rank-3 one. Addressing is identical to the
         // rank-4 [1,S,H,D] case because the batch term is 0 either way.
         const bool rank3 = q_shape.size() == 3;
-        if (rank3 ? !seq_major : q_shape.size() != 4) {
+        if (rank3 ? !q_sm : q_shape.size() != 4) {
             throw std::runtime_error(
                 "Attention: Q and K must be rank-4 [B,H,S,D] / [B,Hkv,kv,D]"
                 " (or rank-3 [S,H,D] under seq_major)");
@@ -645,28 +671,24 @@ class AttentionBuffer : public BufferFactory {
             throw std::runtime_error(
                 "Attention: K must have the same rank as Q");
         }
-        // The cache form's fresh-row operands are addressed by the shader's
-        // copy_cache/copy_cache_f8 at the native [H,S,D] pitch; seq_major would
-        // silently mis-read them. The converter never sets both, so this is a
-        // declaration check, not a live path.
-        if (seq_major && has_cache) {
+        if (rank3 && !k_sm) {
             throw std::runtime_error(
-                "Attention: seq_major cannot be combined with has_cache");
+                "Attention: a rank-3 K needs its seq_major layout bit");
         }
         int batch = rank3 ? 1 : dim(q_shape, 0);
         // Heads/seq trade places with the layout: [B,H,S,D] natively, [B,S,H,D]
-        // under seq_major — where the batch axis may be gone entirely. Every
-        // axis of Q belongs to exactly one of these cases.
+        // under that operand's seq_major bit — where the batch axis may be gone
+        // entirely. Every axis of Q belongs to exactly one of these cases.
         int heads = rank3 ? dim(q_shape, 1)
-                          : (seq_major ? dim(q_shape, 2) : dim(q_shape, 1));
+                          : (q_sm ? dim(q_shape, 2) : dim(q_shape, 1));
         int seq = rank3 ? dim(q_shape, 0)
-                        : (seq_major ? dim(q_shape, 1) : dim(q_shape, 2));
+                        : (q_sm ? dim(q_shape, 1) : dim(q_shape, 2));
         int head_dim = dim(q_shape, q_shape.size() - 1);
         int kv_heads = rank3 ? dim(k_shape, 1)
-                             : (seq_major ? dim(k_shape, 2) : dim(k_shape, 1));
+                             : (k_sm ? dim(k_shape, 2) : dim(k_shape, 1));
         // Fresh rows: S with a cache, kv without.
         int kv_new = rank3 ? dim(k_shape, 0)
-                           : (seq_major ? dim(k_shape, 1) : dim(k_shape, 2));
+                           : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
 
         if (h3_self_attention_) {
             const auto v_shape = inputs[2]->getShape();
@@ -711,7 +733,7 @@ class AttentionBuffer : public BufferFactory {
         // read another component's bytes as V.
         int v_comp_count = 0;
         if (v_component_ >= 0) {
-            if (!seq_major || has_cache) {
+            if (!v_sm || has_cache) {
                 throw std::runtime_error(
                     "Attention: v_component requires the seq_major, no-cache "
                     "form");
@@ -949,7 +971,10 @@ class AttentionBuffer : public BufferFactory {
         pc.ring_head = ring_head;
         pc.cache_scale = (cache_fp8 || cache_nv) ? cache_scale_ : 1.0f;
         pc.cache_fp8 = cmode; // 0, kCacheF8 or kCacheNv (attention.comp)
-        pc.seq_major = seq_major ? 1 : 0;
+        // Encode "all four seq-major" as the legacy 1 so a module built
+        // before the per-operand mask (which reads any non-zero as all) still
+        // addresses every operand right; a partial mask travels as its bits.
+        pc.seq_major = pc_seq_major();
         // V's component addressing (0/0 when v_component is off, which leaves
         // the shader's V base and step exactly as they were).
         pc.v_base_extra =
@@ -1025,16 +1050,17 @@ class AttentionBuffer : public BufferFactory {
             pc.kv_splits = flash_splits;
             ensure_split_buf(rows, head_dim);
         }
-        // Y is written in the [B,S,H,D] order under seq_major whatever rank Q
-        // arrived at, because its bytes always land at the rank-4 seq-major
-        // offset: for rank 3 that is the [1,S,H,D] form the converter's fold
-        // hands over (the dropped undo-Transpose's output). Resizing to Q's
-        // rank-3 shape would declare the wrong dims on that tensor, and the
-        // element count can be unchanged, so the shape has to be compared too.
-        std::vector<int> y_shape = q_shape;
-        if (seq_major) {
-            y_shape = {batch, seq, heads, head_dim};
-        }
+        // Y is written in the [B,S,H,D] order under its own seq_major bit
+        // whatever rank Q arrived at, because its bytes land at the rank-4
+        // seq-major offset: for rank 3 that is the [1,S,H,D] form the
+        // converter's fold hands over (the dropped undo-Transpose's output).
+        // Otherwise it is the native rank-4 [B,H,S,D]. Resizing to Q's rank-3
+        // shape would declare the wrong dims on that tensor, and the element
+        // count can be unchanged, so the shape has to be compared too.
+        std::vector<int> y_shape =
+            y_sm ? std::vector<int>{batch, seq, heads, head_dim}
+                 : std::vector<int>{batch, heads, seq, head_dim};
+        const bool y_relayout = y_sm || rank3;
         // ---- byte operand set: the fp8a8 / w8a8 attention routes ----
         // Every operand has its OWN container type here, so this cannot ride the
         // single-T dispatch below: Q/K/V are one byte per element (E4M3 or
@@ -1052,7 +1078,7 @@ class AttentionBuffer : public BufferFactory {
         if (byte_ops) {
             auto output = core::as_tensor<uint16_t>(outputs[0]);
             if (output->num_elements() != total_elems(y_shape) ||
-                (seq_major && output->getShape() != y_shape)) {
+                (y_relayout && output->getShape() != y_shape)) {
                 output->resize(y_shape);
             }
             bind_ssbo<uint16_t>(outputs[0], /*is_output=*/true); // 0
@@ -1116,7 +1142,7 @@ class AttentionBuffer : public BufferFactory {
             using T = decltype(type_tag);
             auto output = core::as_tensor<T>(outputs[0]);
             if (output->num_elements() != total_elems(y_shape) ||
-                (seq_major && output->getShape() != y_shape)) {
+                (y_relayout && output->getShape() != y_shape)) {
                 output->resize(y_shape);
             }
             bind_ssbo<T>(outputs[0], /*is_output=*/true); // binding 0
@@ -1737,6 +1763,7 @@ class AttentionBuffer : public BufferFactory {
                 // also cannot) leaves the op to throw. Say so once.
             }
             if (bc.first != nullptr) try {
+                require_seq_mask_support(bc, key);
                 flash_wg_base_ = spv_names(bc, "wg_base");
                 flash_pipe_ = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
@@ -1789,6 +1816,7 @@ class AttentionBuffer : public BufferFactory {
                 // throws with the key named -- same contract as fp8.
             }
             if (bc.first != nullptr) try {
+                require_seq_mask_support(bc, key);
                 flash_wg_base_ = spv_names(bc, "wg_base");
                 flash_pipe_ = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
@@ -1855,6 +1883,7 @@ class AttentionBuffer : public BufferFactory {
                 }
                 if (bc.first == nullptr) continue;
                 try {
+                    require_seq_mask_support(bc, keys[k]);
                     flash_wg_base_ = spv_names(bc, "wg_base");
                     flash_pipe_ = std::make_unique<VulkanPipeline>(
                         m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
@@ -1896,6 +1925,9 @@ class AttentionBuffer : public BufferFactory {
                 // the SIMT tiled kernel.
             }
             if (c8.first != nullptr) try {
+                require_seq_mask_support(
+                    c8, fp16_ == 2 ? "buffer_attention_flash_coop8_bf16"
+                                   : "buffer_attention_flash_coop8");
                 flash_wg_base_ = spv_names(c8, "wg_base");
                 flash_kv16_ = fp16_ == 2 && spv_names(c8, "kv16_flag");
                 flash_pipe_ = std::make_unique<VulkanPipeline>(
@@ -1923,6 +1955,7 @@ class AttentionBuffer : public BufferFactory {
         if (smode == 3 && head_dim > 128) smode = 0;
         auto build_simt = [&](const char *key) {
             std::pair<const uint32_t *, uint32_t> s = resolve_spv(key);
+            require_seq_mask_support(s, key);
             flash_wg_base_ = spv_names(s, "wg_base");
             flash_kvq_ = spv_names(s, "kvq_word");
             flash_pipe_ = std::make_unique<VulkanPipeline>(
@@ -2009,6 +2042,9 @@ class AttentionBuffer : public BufferFactory {
             auto spv = resolve_spv(rows == 16
                                        ? "buffer_attention_flash_fp16_br16_split"
                                        : "buffer_attention_flash_fp16_split");
+            require_seq_mask_support(
+                spv, rows == 16 ? "buffer_attention_flash_fp16_br16_split"
+                                : "buffer_attention_flash_fp16_split");
             flash_split_pipe_ = std::make_unique<VulkanPipeline>(
                 m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                 spv.first, static_cast<int>(spv.second), use_uab, 0,
@@ -2190,6 +2226,7 @@ class AttentionBuffer : public BufferFactory {
         if (!VulkanCommandBuffer::foreign_queue_hook ||
             fp16_ != (half16 ? 1 : 2) ||
             !(half16 || ek == core::ElemKind::kBFloat16) ||
+            mixed_seq_major() || (has_cache && seq_major) ||
             (rank3 && !seq_major) || (rank3 && batch != 1) ||
             v_comp_count != 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
             (!has_cache && kv_len != seq) ||
@@ -2291,6 +2328,10 @@ class AttentionBuffer : public BufferFactory {
         // A ring rotates the addressing and an fp8/NVFP4 cache changes the row
         // width, so both keep the Vulkan kernel.
         const auto ek = outputs[0]->elem_kind();
+        // S == 1 makes [B,S,H,D] and [B,H,S,D] byte-identical for Q, the
+        // fresh K/V rows and Y, so the decode kernel's linear reads are right
+        // under either layout (including a per-operand mask). A rank-3 operand
+        // needs seq_major: it is [1,H,D] there, which is the same linear block.
         if (fp16_ != 1 || ek != core::ElemKind::kFloat16 ||
             !has_cache || seq != 1 || batch != 1 || (rank3 && !seq_major) ||
             v_comp_count != 0 || ring_ != 0 ||
@@ -2626,6 +2667,7 @@ class AttentionBuffer : public BufferFactory {
             }
             if (spv.first == nullptr) continue;
             try {
+                require_seq_mask_support(spv, key.c_str());
                 split_pipe_ = std::make_unique<VulkanPipeline>(
                     m_dev_->getLogicalDevice(), types_, sizeof(AttentionPC),
                     spv.first, static_cast<int>(spv.second), use_uab, 0,
@@ -2741,6 +2783,39 @@ class AttentionBuffer : public BufferFactory {
     // head-reorder feeding this op; 0 keeps the native [B,H,S,D] addressing
     // every existing graph relies on.
     int seq_major_ = 0;
+    // Per-operand layout mask decode (see shaders/common/seq_layout.comp):
+    // 0 = all native, 1 (or negative) = all seq-major, else bitmask bit0 Q,
+    // bit1 K, bit2 V, bit3 Y. The host and shader decode must agree exactly.
+    static uint32_t seq_bits(int v) {
+        return (v == 1 || v < 0) ? 15u : (static_cast<uint32_t>(v) & 15u);
+    }
+    uint32_t seq_bits() const { return seq_bits(seq_major_); }
+    bool q_seq_major() const { return (seq_bits() & 1u) != 0u; }
+    bool k_seq_major() const { return (seq_bits() & 2u) != 0u; }
+    bool v_seq_major() const { return (seq_bits() & 4u) != 0u; }
+    bool y_seq_major() const { return (seq_bits() & 8u) != 0u; }
+    // A partial mask needs a module carrying the per-operand decode; a
+    // pre-mask module treats any non-zero seq_major as "all".
+    bool mixed_seq_major() const {
+        const uint32_t b = seq_bits();
+        return b != 0u && b != 15u;
+    }
+    int pc_seq_major() const {
+        const uint32_t b = seq_bits();
+        return b == 0u ? 0 : (b == 15u ? 1 : static_cast<int>(b));
+    }
+    // Refuse a module that cannot decode a partial mask rather than silently
+    // addressing every operand as seq-major (the pre-mask reading).
+    void require_seq_mask_support(std::pair<const uint32_t *, uint32_t> spv,
+                                  const char *key) const {
+        if (!mixed_seq_major()) return;
+        if (!spv_names(spv, "seq_layout_bits")) {
+            throw std::runtime_error(
+                std::string("Attention: per-operand seq_major needs shader '") +
+                key + "' with the per-operand layout decode; this model's "
+                "module predates it -- reconvert the model.");
+        }
+    }
     int h3_self_attention_ = 0;
     // Read V as component `v_component_` of a rank-4 [S,C,Hkv,D] qkv tensor;
     // -1 (default) keeps the native V addressing. Set by the converter's

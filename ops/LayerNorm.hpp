@@ -121,10 +121,12 @@ class LayerNormImage : public Operator {
 //
 // A 4th input (skip) makes it LayerNorm(x + skip): the converter's
 // fuse_skip_layernorm folds `Add(x, skip) -> LayerNormalization(X, scale,
-// bias)` into that form when the Add's only consumer is the LayerNormalization.
-// The pattern needs a post-norm residual (BERT-style); in a pre-norm block the
-// residual stream also feeds the next sub-layer's Add, so the matcher rejects
-// it. Keeping it inside this op rather than adding a SkipLayerNormalization op
+// bias)` into that form. Two shapes occur. Post-norm (BERT-style) has the Add
+// single-consumer and the fused node has ONE output. Pre-norm transformer
+// blocks are the common case in a ViT and have the sum live on as the residual
+// stream; there the fold keeps the Add's tensor as a SECOND output [y, x+skip]
+// (residual_out=1) instead of declining, so no Add node or dispatch remains.
+// Keeping it inside this op rather than adding a SkipLayerNormalization op
 // means the fused node still resolves to LAYERNORM and no new kernel/shaders
 // exist to keep in sync — the added cost to the no-skip path is one uniform
 // scalar test per element.
@@ -134,7 +136,7 @@ class LayerNormBuffer : public BufferFactory {
         : BufferFactory(OpType::LAYERNORM,
                         {DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
                          DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
-                         DESCRIPTOR_TYPE_STORAGE},
+                         DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE},
                         sizeof(LayerNormPC), fp16),
           fp16_(fp16) {}
 
@@ -221,6 +223,30 @@ class LayerNormBuffer : public BufferFactory {
                 "LayerNorm: skip dtype differs from the input");
         }
 
+        // Optional residual-SUM output (residual_out=1): outputs [y, x+skip].
+        // That tensor is a pre-norm block's residual stream, read by the next
+        // residual Add -- emitting it here is what lets the converter fold
+        // that Add away. Binding 5 in the shader.
+        //
+        // Gated on has_skip: the sum the residual stream needs is x + skip, and
+        // without a skip input `skip_buf` aliases x, so the shader would write
+        // 2x under the Add's name and every reader of it would see the wrong
+        // tensor. A second output with no skip is a malformed node.
+        const bool residual_out = has_skip && outputs.size() > 1 &&
+                                  outputs[1] != nullptr &&
+                                  outputs[1]->size() > 0;
+        if (residual_out && outputs[1]->dtype() != outputs[0]->dtype()) {
+            throw std::runtime_error(
+                "LayerNorm: residual output dtype differs from the normalized "
+                "output");
+        }
+        if (outputs.size() > 1 && outputs[1] != nullptr &&
+            outputs[1]->size() > 0 && !has_skip) {
+            throw std::runtime_error(
+                "LayerNorm: a second output (x + skip) needs a skip input; the "
+                "node has no 4th input");
+        }
+
         std::shared_ptr<VulkanBuffer> out_buf;
         std::shared_ptr<VulkanBuffer> in_buf;
         std::shared_ptr<VulkanBuffer> weight_buf;
@@ -254,31 +280,51 @@ class LayerNormBuffer : public BufferFactory {
             skip_buf = bind_ssbo<T>(has_skip ? inputs[3] : inputs[0],
                                     /*is_output=*/false);
         });
+        // Binding 5 likewise: without a residual output, alias the normalized
+        // output so the descriptor is valid and the branch never stores.
+        std::shared_ptr<VulkanBuffer> residual_buf;
+        dispatch_by_dtype(outputs[0]->dtype(), [&](auto dummy) {
+            using T = decltype(dummy);
+            residual_buf = bind_ssbo<T>(residual_out ? outputs[1] : outputs[0],
+                                        /*is_output=*/residual_out);
+        });
 
         LayerNormPC pc{};
         pc.eps = eps_;
         pc.inner_size = inner_size;
         pc.outer_size = outer_size;
         pc.has_skip = has_skip ? 1 : 0;
+        pc.residual_out = residual_out ? 1 : 0;
         if (bda_ready() && out_buf && in_buf && weight_buf && bias_buf &&
-            skip_buf && out_buf->hasDeviceAddress() &&
+            skip_buf && residual_buf && out_buf->hasDeviceAddress() &&
             in_buf->hasDeviceAddress() && weight_buf->hasDeviceAddress() &&
-            bias_buf->hasDeviceAddress() && skip_buf->hasDeviceAddress()) {
+            bias_buf->hasDeviceAddress() && skip_buf->hasDeviceAddress() &&
+            residual_buf->hasDeviceAddress()) {
             const VkDeviceAddress out_addr = out_buf->getDeviceAddress();
             const VkDeviceAddress in_addr = in_buf->getDeviceAddress();
             const VkDeviceAddress weight_addr = weight_buf->getDeviceAddress();
             const VkDeviceAddress bias_addr = bias_buf->getDeviceAddress();
             const VkDeviceAddress skip_addr = skip_buf->getDeviceAddress();
+            const VkDeviceAddress residual_addr =
+                residual_buf->getDeviceAddress();
             if ((out_addr % 4) == 0 && (in_addr % 4) == 0 &&
                 (weight_addr % 4) == 0 && (bias_addr % 4) == 0 &&
-                (skip_addr % 4) == 0) {
+                (skip_addr % 4) == 0 && (residual_addr % 4) == 0) {
                 LayerNormBdaPC bpc{};
-                bpc.base = pc;
+                // Assigned field by field, not `bpc.base = pc`: the BDA struct
+                // repeats the scalars instead of embedding LayerNormPC, whose
+                // alignas(16) tail padding std430 does not have.
+                bpc.eps = pc.eps;
+                bpc.inner_size = pc.inner_size;
+                bpc.outer_size = pc.outer_size;
+                bpc.has_skip = pc.has_skip;
+                bpc.residual_out = pc.residual_out;
                 bpc.out_addr = out_addr;
                 bpc.in_addr = in_addr;
                 bpc.weight_addr = weight_addr;
                 bpc.bias_addr = bias_addr;
                 bpc.skip_addr = skip_addr;
+                bpc.residual_addr = residual_addr;
                 submit_bda(&bpc, sizeof(bpc), outer_size, 1, 1);
                 return;
             }

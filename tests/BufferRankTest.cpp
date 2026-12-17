@@ -2688,6 +2688,223 @@ bool brt_attention_cache_case(int H, int D, int S0, int S1, int rep,
     return true;
 }
 
+// Per-operand seq-major layout (shaders/common/seq_layout.comp): the
+// `seq_major` attribute is a bitmask -- bit0 Q, bit1 K, bit2 V, bit3 Y -- so
+// each operand can independently be [B,S,H,D] (bit set) or the native
+// [B,H,S,D] (bit clear), and Y is stored in the layout its bit names (or the
+// native rank-4 without a bit). This covers both the row kernel and the tiled
+// kernel (which have separate addressing code) at a few masks, including the
+// transformer mask 12 (Q/K native from RoPE, V seq-major from Reshape,
+// Y seq-major for o_proj).
+template <typename T>
+bool brt_attention_perop_case(int B, int H, int S, int D, int kv, int rep,
+                              int mask, bool causal, bool use_mask) {
+    Dev d;
+    const int Hkv = H / rep;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+
+    auto opt = brt_torch_opt<T>();
+    auto q = torch::randn({B, H, S, D}, opt);
+    auto k = torch::randn({B, Hkv, kv, D}, opt);
+    auto v = torch::randn({B, Hkv, kv, D}, opt);
+    torch::Tensor bias;
+    if (use_mask) {
+        bias = torch::randn({B, 1, S, kv}, opt);
+    }
+
+    // Reference in fp32, native [B,H,S,D] order.
+    auto qf = q.to(torch::kFloat32);
+    auto kf = k.to(torch::kFloat32);
+    auto vf = v.to(torch::kFloat32);
+    auto yf = torch::zeros({B, H, S, D}, torch::kFloat32);
+    for (int g = 0; g < Hkv; ++g) {
+        auto Qg = qf.index(
+            {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+        auto Kg = kf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto Vg = vf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+        if (use_mask) {
+            auto m =
+                bias.to(torch::kFloat32).index({Slice(), 0, Slice(), Slice()});
+            sc = sc + m.unsqueeze(1);
+        }
+        if (causal) {
+            auto j = torch::arange(kv, torch::kFloat32);
+            auto pos = torch::arange(S, torch::kFloat32) + float(kv - S);
+            auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+            sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+        }
+        auto p = torch::softmax(sc, -1);
+        yf.index_put_(
+            {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+            torch::matmul(p, Vg));
+    }
+    const bool q_sm = (mask & 1) != 0;
+    const bool k_sm = (mask & 2) != 0;
+    const bool v_sm = (mask & 4) != 0;
+    const bool y_sm = (mask & 8) != 0;
+    auto ref = yf.to(opt.dtype());
+    if (y_sm) ref = ref.transpose(1, 2).contiguous();
+    auto qi = q_sm ? q.transpose(1, 2).contiguous() : q;
+    auto ki = k_sm ? k.transpose(1, 2).contiguous() : k;
+    auto vi = v_sm ? v.transpose(1, 2).contiguous() : v;
+    std::vector<int> q_shape = q_sm ? std::vector<int>{B, S, H, D}
+                                    : std::vector<int>{B, H, S, D};
+    auto kv_shape = [&](bool sm) {
+        return sm ? std::vector<int>{B, kv, Hkv, D}
+                  : std::vector<int>{B, Hkv, kv, D};
+    };
+
+    auto Qi = std::make_shared<Tensor<T>>(q_shape);
+    brt_fill(Qi, qi);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<T>>(kv_shape(k_sm));
+    brt_fill(Ki, ki);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<T>>(kv_shape(v_sm));
+    brt_fill(Vi, vi);
+    brt_upload(Vi, d);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi};
+    if (use_mask) {
+        auto Mi = std::make_shared<Tensor<T>>(std::vector<int>{B, 1, S, kv});
+        brt_fill(Mi, bias);
+        brt_upload(Mi, d);
+        ins.push_back(Mi);
+    }
+    auto output = brt_make_out<T>(brt_to_int_shape(ref), d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION,
+                          std::is_same_v<T, uint16_t>,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"causal", causal ? "1" : "0"},
+                           {"seq_major", std::to_string(mask == 15 ? 1 : mask)}},
+                          d);
+    if (!op)
+        return false;
+    op->onExecute(ins, {output}, 0);
+    brt_run_op(op.get(), d);
+    output->copyToCPU(d.cmdpool);
+    const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+    return brt_close_to_torch(output, ref, rtol, rtol);
+}
+
+// Same, for the KV-cache form: every operand layout can be mixed independently
+// and copy_cache must read each fresh row at its own layout while `present`
+// stays the native [1,2,Hkv,kv,D].
+template <typename T>
+bool brt_attention_perop_cache_case(int H, int D, int S0, int S1, int rep,
+                                    int mask, bool causal) {
+    Dev d;
+    const int Hkv = H / rep;
+    const int kv_total = S0 + S1;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<T>();
+    const bool q_sm = (mask & 1) != 0;
+    const bool k_sm = (mask & 2) != 0;
+    const bool v_sm = (mask & 4) != 0;
+    const bool y_sm = (mask & 8) != 0;
+
+    auto kf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto vf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    const int rounds[2] = {S0, S1};
+    auto reference = [&](const torch::Tensor &q, int past, int S) {
+        const int kv = past + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+            if (causal) {
+                auto j = torch::arange(kv, torch::kFloat32);
+                auto pos = torch::arange(S, torch::kFloat32) + float(past);
+                auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+                sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+            }
+            auto p = torch::softmax(sc, -1);
+            yf.index_put_(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+                torch::matmul(p, Vg));
+        }
+        auto r = yf.to(opt.dtype());
+        return y_sm ? r.transpose(1, 2).contiguous() : r;
+    };
+    auto past = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->as_storage_buffer(d.dev);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->as_storage_buffer(d.dev);
+    pres->toGPU();
+
+    const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+    for (int r = 0; r < 2; ++r) {
+        const int S = rounds[r];
+        const int past_len = (r == 0) ? 0 : S0;
+        const int kv = past_len + S;
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype());
+        auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype());
+        auto layout = [&](const torch::Tensor &t, bool sm) {
+            return sm ? t.transpose(1, 2).contiguous() : t;
+        };
+        std::vector<int> q_shape = q_sm ? std::vector<int>{1, S, H, D}
+                                        : std::vector<int>{1, H, S, D};
+        auto k_shape = k_sm ? std::vector<int>{1, S, Hkv, D}
+                            : std::vector<int>{1, Hkv, S, D};
+        auto v_shape = v_sm ? std::vector<int>{1, S, Hkv, D}
+                            : std::vector<int>{1, Hkv, S, D};
+        auto Qi = std::make_shared<Tensor<T>>(q_shape);
+        brt_fill(Qi, layout(q, q_sm));
+        brt_upload(Qi, d);
+        auto Ki = std::make_shared<Tensor<T>>(k_shape);
+        brt_fill(Ki, layout(kn, k_sm));
+        brt_upload(Ki, d);
+        auto Vi = std::make_shared<Tensor<T>>(v_shape);
+        brt_fill(Vi, layout(vn, v_sm));
+        brt_upload(Vi, d);
+
+        auto ref = reference(q, past_len, S);
+        auto Y = brt_make_out<T>(brt_to_int_shape(ref), d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION,
+                              std::is_same_v<T, uint16_t>,
+                              {{"scale", std::to_string(scale)},
+                               {"num_heads", std::to_string(H)},
+                               {"num_kv_heads", std::to_string(Hkv)},
+                               {"causal", causal ? "1" : "0"},
+                               {"has_cache", "1"},
+                               {"seq_major", std::to_string(mask == 15 ? 1 : mask)}},
+                              d);
+        if (!op)
+            return false;
+        op->onExecute({Qi, Ki, Vi, past}, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        Y->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(Y, ref, rtol, rtol))
+            return false;
+        // `present` must still hold the native [1,2,Hkv,kv,D] history.
+        auto want =
+            torch::cat({kf.index({Slice(), Slice(), Slice(0, kv), Slice()}),
+                        vf.index({Slice(), Slice(), Slice(0, kv), Slice()})},
+                       /*dim=*/1)
+                .to(opt.dtype());
+        pres->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(pres, want, rtol, rtol))
+            return false;
+        std::swap(past, pres);
+        past->resize(std::vector<int>{1, 2, Hkv, kv, D});
+    }
+    return true;
+}
+
 // Tensor::alias_gpu_buffer — the one-buffer KV cache. `present` becomes a
 // second handle on `past`'s preallocated buffer, so a round boundary is a
 // logical resize instead of a device copy (or a handle swap). Two properties
@@ -3537,35 +3754,59 @@ TEST(BufferRankTest, AttentionTiledRingMatchesRowKernel) {
     }
 }
 
-// seq_major is defined only for the no-cache form. The cache form addresses its
-// fresh K/V rows at the native [H,S,D] pitch inside copy_cache / copy_cache_f8,
-// which seq_major does not touch, so accepting both would read the wrong rows
-// with no other symptom. The converter never emits both; the op rejects the
-// combination rather than compute wrong numbers.
-TEST(BufferRankTest, AttentionSeqMajorRejectsCacheForm) {
-    Dev d;
-    auto qh = torch::randn({1, 4, 2, 8}, brt_torch_opt<float>());
-    auto kh = torch::randn({1, 2, 4, 8}, brt_torch_opt<float>());
-    auto vh = torch::randn({1, 2, 4, 8}, brt_torch_opt<float>());
-    auto qi = std::make_shared<Tensor<float>>(std::vector<int>{1, 4, 2, 8});
-    brt_fill(qi, qh);
-    brt_upload(qi, d);
-    auto ki = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, 4, 8});
-    brt_fill(ki, kh);
-    brt_upload(ki, d);
-    auto vi = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, 4, 8});
-    brt_fill(vi, vh);
-    brt_upload(vi, d);
-    auto out = brt_make_out<float>({1, 2, 4, 8}, d);
-    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
-                          {{"scale", "0.35355339"},
-                           {"num_heads", "4"},
-                           {"num_kv_heads", "4"},
-                           {"seq_major", "1"},
-                           {"has_cache", "1"}},
-                          d);
-    ASSERT_TRUE(op);
-    EXPECT_THROW(op->onExecute({qi, ki, vi}, {out}, 0), std::runtime_error);
+// Per-operand seq-major layouts (shaders/common/seq_layout.comp): each of
+// Q/K/V/Y carries its own bit in the seq_major attribute, and the kernels
+// address each operand with its own base and step. mask 12 is the transformer
+// case (Q/K native from a RotaryEmbedding that read the untransposed tensor,
+// V seq-major from its Reshape, Y seq-major for o_proj); the others pin
+// subsets, including a single bit per operand and the all-ones mask.
+TEST(BufferRankTest, AttentionPerOperandSeqMajor) {
+    // Row kernel (S small): every operand flipped independently, fp32 and fp16.
+    for (int mask : {4, 8, 12, 7, 3, 5, 6, 10, 15}) {
+        EXPECT_TRUE(brt_attention_perop_case<float>(2, 4, 5, 64, 5, 1, mask,
+                                                    false, false))
+            << "mask " << mask;
+        EXPECT_TRUE(brt_attention_perop_case<uint16_t>(2, 4, 5, 64, 5, 1, mask,
+                                                       false, false))
+            << "mask " << mask;
+    }
+    // GQA with causal + mask on the transformer mask 12 and the inverse 3.
+    EXPECT_TRUE(brt_attention_perop_case<float>(1, 8, 6, 128, 6, 2, 12, true,
+                                                false));
+    EXPECT_TRUE(brt_attention_perop_case<uint16_t>(1, 8, 6, 128, 6, 2, 12, false,
+                                                   true));
+    EXPECT_TRUE(brt_attention_perop_case<float>(1, 8, 6, 128, 6, 2, 3, true,
+                                                true));
+    // Tiled route (S large enough for the flash kernel): same masks.
+    for (int mask : {4, 12, 7, 15}) {
+        EXPECT_TRUE(brt_attention_perop_case<uint16_t>(2, 4, 96, 64, 96, 2, mask,
+                                                       false, false))
+            << "tiled mask " << mask;
+        EXPECT_TRUE(brt_attention_perop_case<uint16_t>(2, 4, 96, 128, 130, 2,
+                                                       mask, true, false))
+            << "tiled mask " << mask;
+    }
+    EXPECT_TRUE(brt_attention_perop_case<uint16_t>(1, 8, 192, 64, 250, 2, 12,
+                                                   false, true));
+}
+
+// The KV-cache form with per-operand layouts: copy_cache must read each fresh
+// row at its own layout (Q's bit never matters for the copy, K's and V's do)
+// and `present` stays native [1,2,Hkv,kv,D]. mask 12 is the transformer case.
+TEST(BufferRankTest, AttentionPerOperandSeqMajorCache) {
+    for (int mask : {3, 12, 15, 6}) {
+        EXPECT_TRUE(brt_attention_perop_cache_case<float>(4, 64, 5, 3, 1, mask,
+                                                          false))
+            << "cache mask " << mask;
+        EXPECT_TRUE(brt_attention_perop_cache_case<uint16_t>(4, 64, 5, 3, 1,
+                                                             mask, true))
+            << "cache mask " << mask;
+    }
+    // Tiled cache form (S0 large -> flash route) with a mixed mask.
+    EXPECT_TRUE(brt_attention_perop_cache_case<uint16_t>(8, 64, 70, 90, 1, 12,
+                                                         false));
+    EXPECT_TRUE(brt_attention_perop_cache_case<uint16_t>(8, 128, 130, 20, 2, 12,
+                                                         true));
 }
 
 // V read as a component of the rank-4 qkv tensor. Q/K stay the rank-3

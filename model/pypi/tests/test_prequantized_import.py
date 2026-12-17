@@ -861,14 +861,12 @@ BYTE_GATES = [
                  "non-zero zero_point", id="non-zero-zero-point"),
     pytest.param(lambda px: byte_graph(px, zp_init=px.zp_u8),
                  "requires them to match", id="zero-point-dtype-disagrees"),
-    pytest.param(lambda px: byte_graph(px, s=px.scalar),
-                 "rank 0", id="per-tensor-scale"),
     pytest.param(lambda px: byte_graph(px, s=px.blocked),
                  "rank 2", id="blocked-scale-on-a-byte-weight"),
     pytest.param(lambda px: byte_graph(px, attrs={"axis": 0}),
                  "output columns", id="scale-indexes-the-wrong-axis"),
     pytest.param(lambda px: byte_graph(px, s=px.short),
-                 "dim 1 (length 8)", id="scale-length-is-not-n"),
+                 "has 8 entries", id="scale-length-is-not-n"),
     pytest.param(lambda px: byte_graph(px, s=px.nan),
                  "non-finite", id="non-finite-scale"),
     pytest.param(lambda px: byte_graph(px, s=px.int_scale),
@@ -903,6 +901,36 @@ BYTE_GATES = [
 def test_byte_weight_gate_raises(byte_pieces, build, needle):
     """Each case breaks exactly one input of an otherwise valid INT8 import."""
     expect_error(build(byte_pieces), needle)
+
+
+@pytest.mark.parametrize("kind", ["rank0", "one_element_1d"])
+def test_per_tensor_scale_is_broadcast_to_the_column_table(byte_pieces, kind):
+    """A per-tensor scale is accepted by broadcasting it to the per-column table
+    the kernel reads.
+
+    onnxruntime's quantize_static emits exactly this by default (per_channel
+    defaults to False), so refusing it would reject a default ORT QDQ export
+    while accepting only the non-default per-channel one. Broadcasting a scalar
+    is lossless: every column multiplies by the same value.
+
+    ONNX spells per-tensor as a 1-element 1-D tensor; a hand-built graph may use
+    a true rank-0 scalar. Both mean one value for the whole payload."""
+    if kind == "rank0":
+        scale = numpy_helper.from_array(numpy.float32(0.01), "W_scale")
+    else:
+        scale = numpy_helper.from_array(
+            numpy.full((1,), 0.01, dtype=numpy.float32), "W_scale")
+    m = byte_graph(byte_pieces, s=scale, attrs={})
+    fold(m)
+    n = int(byte_pieces.payload.dims[1])
+    got = m.initializers["W_scale"]
+    assert list(got.dims) == [n], "the scale has to be a per-column table"
+    assert got.data_type == TensorProto.FLOAT
+    table = numpy_helper.to_array(got)
+    assert numpy.all(table == numpy.float32(0.01)), table
+    # The MatMul now reads [x, W, scale] — the weight-only kernel's slot order.
+    mm = m.nodes["mm"]
+    assert [i["name"] for i in mm.inputs] == ["x", "W", "W_scale"]
 
 
 @pytest.fixture(scope="module")

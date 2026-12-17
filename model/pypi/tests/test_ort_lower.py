@@ -268,6 +268,45 @@ def test_attention_seq_major_rank3_v_component():
     close(y, ref, 1e-4)
 
 
+def test_attention_per_operand_seq_major_mask():
+    """seq_major as the per-operand bitmask: Q/K native, V [B,S,Hkv,D], Y
+    [B,S,H,D] (mask 4|8 = 12) -- the shape fuse_attention_seq_major leaves
+    on a transformer graph."""
+    B, H, Hkv, S, KV, D = 1, 4, 2, 3, 5, 8
+    q, k = rnd(B, H, S, D), rnd(B, Hkv, KV, D)
+    v = rnd(B, KV, Hkv, D)                      # seq-major
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": Hkv, "causal": 0,
+                          "scale": 0.3, "seq_major": 12},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("v", v.shape)], [td("y", [B, S, H, D])])],
+                   [td(n, a.shape) for n, a in (("q", q), ("k", k), ("v", v))],
+                   [td("y", [B, S, H, D])])
+    y = run_lowered(dag, {"q": q, "k": k, "v": v})["y"]
+    ref = attn_ref(q, k, v.transpose(0, 2, 1, 3), 0.3).transpose(0, 2, 1, 3)
+    close(y, ref, 1e-4)
+
+
+def test_attention_per_operand_mask_legacy_one_is_all():
+    """seq_major=1 keeps the legacy 'all operands seq-major' reading."""
+    B, H, Hkv, S, KV, D = 1, 4, 2, 3, 5, 8
+    q, k, v = (rnd(B, S, H, D), rnd(B, KV, Hkv, D), rnd(B, KV, Hkv, D))
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": Hkv, "causal": 0,
+                          "scale": 0.3, "seq_major": 1},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("v", v.shape)], [td("y", [B, S, H, D])])],
+                   [td(n, a.shape) for n, a in (("q", q), ("k", k), ("v", v))],
+                   [td("y", [B, S, H, D])])
+    y = run_lowered(dag, {"q": q, "k": k, "v": v})["y"]
+    # q is named q but given [B,S,H,D] bytes here; interpret accordingly.
+    qb = q.transpose(0, 2, 1, 3)
+    kb = k.transpose(0, 2, 1, 3)
+    vb = v.transpose(0, 2, 1, 3)
+    ref = attn_ref(qb, kb, vb, 0.3).transpose(0, 2, 1, 3)
+    close(y, ref, 1e-4)
+
+
 def test_matmul_transb_and_gqa_b():
     a, b = rnd(1, 4, 3, 8), rnd(1, 2, 5, 8)           # B has 2 kv heads, transB
     dag = make_dag([Node("MatMul", "mm", {"transB": 1},

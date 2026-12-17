@@ -1,0 +1,32 @@
+// Per-operand seq-major layout, decoded from the AttentionPC `seq_major` int.
+//
+// The op's one `seq_major` flag started as a global layout switch: 0 = every
+// operand is the kernel's native [B,H,S,D]; 1 = every operand (and Y) is
+// [B,S,H,D]. A transformer's QKV projections do not all arrive in the same
+// order, though -- RoPE happens to emit Q/K head-major while V comes straight
+// out of a Reshape seq-major, and the Attention output wants to land back in
+// the seq-major shape for o_proj -- so the flag became a mask:
+//
+//   0          all native (unchanged)
+//   1          legacy "all seq-major" (every pre-mask artifact writes this,
+//              and an old shader treats any non-zero as all, which is why the
+//              host still encodes "all" as 1 rather than 15)
+//   2..15      bitmask: bit0 Q, bit1 K, bit2 V, bit3 Y
+//
+// A mask that comes out as 1 (Q alone) is indistinguishable from the legacy
+// value, so the converter never emits one: a layout is folded only when the
+// mask is either 0, 1, or has a bit above 0.
+//
+// `seq_layout_bits` is also the capability signal the host looks for with
+// spv_names: a module that does not carry it treats any non-zero seq_major as
+// "all seq-major", so a mask must be refused there rather than mis-addressed.
+
+uint seq_layout_bits(int seq_major) {
+    return (seq_major == 1 || seq_major < 0) ? 15u
+                                                : (uint(seq_major) & 15u);
+}
+
+bool seq_q_major(int seq_major) { return (seq_layout_bits(seq_major) & 1u) != 0u; }
+bool seq_k_major(int seq_major) { return (seq_layout_bits(seq_major) & 2u) != 0u; }
+bool seq_v_major(int seq_major) { return (seq_layout_bits(seq_major) & 4u) != 0u; }
+bool seq_y_major(int seq_major) { return (seq_layout_bits(seq_major) & 8u) != 0u; }

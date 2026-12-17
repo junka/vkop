@@ -104,7 +104,7 @@ _FE_BINARY = {1: "Add", 2: "Sub", 3: "Mul", 4: "Div", 5: "Pow", 15: "Min",
               16: "Max"}
 _FE_UNARY = {6: "Sqrt", 7: "Sigmoid", 8: "Neg", 9: "Exp", 10: "Tanh",
              13: "Erf", 17: "Abs", 18: "Log", 19: "Floor", 20: "Round",
-             22: "Softplus", 23: "Sign"}
+             22: "Softplus", 23: "Sign", 24: "Sin", 25: "Cos", 26: "Ceil"}
 _FE_CAST, _FE_SILU = 11, 14
 # LeakyRelu's alpha is an ONNX attribute, but the register program carries it
 # as a scalar OPERAND in b's slot (optimizer._FUSED_SCALAR_ATTR).
@@ -733,7 +733,15 @@ class _Lowerer:
         heads = int(attrs.get("num_heads", -1))
         kv_heads = int(attrs.get("num_kv_heads", heads))
         scale = float(attrs.get("scale", 1.0))
-        seq_major = bool(attrs.get("seq_major", 0))
+        # Per-operand layout mask (shaders/common/seq_layout.comp): 0 all
+        # native, 1 (legacy) all seq-major, else bit0 Q, bit1 K, bit2 V,
+        # bit3 Y. Decoded exactly as the C++ host does.
+        _raw_sm = int(attrs.get("seq_major", 0) or 0)
+        _bits = 15 if (_raw_sm == 1 or _raw_sm < 0) else (_raw_sm & 15)
+        q_sm = bool(_bits & 1)
+        k_sm = bool(_bits & 2)
+        v_sm = bool(_bits & 4)
+        y_sm = bool(_bits & 8)
         v_comp = int(attrs.get("v_component", -1))
         has_cache = bool(attrs.get("has_cache", 0))
         ins = list(node.inputs)
@@ -747,8 +755,8 @@ class _Lowerer:
         else:
             mask = _tname(ins[3]) if len(ins) > 3 and _tname(ins[3]) else None
 
-        def to_bhsd(t, rank):
-            if not seq_major:
+        def to_bhsd(t, rank, sm):
+            if not sm:
                 return t
             if rank == 3:   # [S,H,D] -> [1,H,S,D]
                 return self.unsqueeze(self.emit("Transpose", [t], perm=[1, 0, 2]),
@@ -760,9 +768,9 @@ class _Lowerer:
             v_rank = 3
         else:
             v_rank = len(_tshape(ins[2]) or [0] * q_rank)
-        q = to_bhsd(q, q_rank)
-        k = to_bhsd(k, len(_tshape(ins[1]) or [0] * q_rank))
-        v = to_bhsd(v, v_rank)
+        q = to_bhsd(q, q_rank, q_sm)
+        k = to_bhsd(k, len(_tshape(ins[1]) or [0] * q_rank), k_sm)
+        v = to_bhsd(v, v_rank, v_sm)
 
         if has_cache:
             pk = self.gather_scalar(past, 0, axis=1)       # [1,Hkv,P,D]
@@ -802,7 +810,7 @@ class _Lowerer:
             s = self.emit("Where", [keep, s, self.f32(-np.inf)])
         p = self.emit("Softmax", [s], axis=-1)
         out = _tname(node.outputs[0])
-        if seq_major:
+        if y_sm:
             y = self.emit("MatMul", [p, v])
             self.emit("Transpose", [y], out, perm=[0, 2, 1, 3])
         else:

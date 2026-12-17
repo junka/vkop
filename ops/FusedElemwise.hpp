@@ -68,6 +68,18 @@ enum class FusedOp {
     SILU = 14,
     MIN = 15,
     MAX = 16,
+    ABS = 17,
+    LOG = 18,
+    FLOOR = 19,
+    ROUND = 20,
+    LEAKY_RELU = 21,
+    SOFTPLUS = 22,
+    SIGN = 23,
+    // Snake's primitive (BigVGAN's `x + sin^2(ax)/a`): 127 sites on the audio
+    // VAE decoder, each a standalone dispatch before these existed.
+    SIN = 24,
+    COS = 25,
+    CEIL = 26,
 };
 
 struct alignas(16) FusedElemwisePC {

@@ -1002,6 +1002,54 @@ class MatMulBuffer : public BufferFactory {
         // the two sites that really write; a segment holding a plain MatMul is
         // then replayable.
         set_did_host_work_last_round(false);
+        // An EMPTY output (M == 0 or N == 0) has nothing to compute, and an
+        // epilogue that owns a scratch buffer cannot be served here: the
+        // col_bias pack pass sizes its scratch from batch*m*n, so it would ask
+        // Vulkan for a 0-byte buffer and the allocation fails. A graph hands
+        // this shape to a MatMul whenever an upstream tile-merging op rounds
+        // to nothing -- the vision tower's deepstack merger at a 1-patch image
+        // (a 2x2 merge over one token) is the one measured. The unfolded graph
+        // never saw it because the trailing Add was a no-op on an empty
+        // tensor; folding the Add onto the MatMul moved the shape here.
+        //
+        // Only the CONTRACTED-away axes count: a zero in K is not empty, it is
+        // a zero product ([M, 0] x [0, N] = zeros [M, N]), so this tests the M
+        // and N axes alone and leaves that case to the normal ladder.
+        if (inputs.size() > 1 && inputs[0] && inputs[1]) {
+            const auto a_dims = inputs[0]->getShape();
+            const auto b_dims = inputs[1]->getShape();
+            // M is A's CONTRACTED-adjacent axis (the last one before K), N is
+            // B's last axis (or first under transB).
+            const int a_m = a_dims.size() < 2 ? 0 : a_dims[a_dims.size() - 2];
+            const int b_n = b_dims.empty() ? 0
+                          : (transB_ ? b_dims.front() : b_dims.back());
+            if (a_dims.size() >= 2 && b_dims.size() >= 2 &&
+                (a_m == 0 || b_n == 0)) {
+                // Size the output to the shape the graph declared before
+                // returning: every downstream op reads getShape() to size
+                // itself, so an empty [0, N] output must still BE [0, N] to
+                // its consumer. Only the tensor's metadata changes -- there are
+                // no elements to write.
+                if (!outputs.empty() && outputs[0]) {
+                    std::vector<int> shape(a_dims.begin(), a_dims.end() - 1);
+                    shape.back() = transB_ ? b_dims.front() : b_dims.back();
+                    if (swiglu_) shape.back() /= 2;
+                    if (outputs[0]->getShape() != shape) {
+                        dispatch_by_dtype(outputs[0]->dtype(), [&](auto dummy) {
+                            using T = decltype(dummy);
+                            auto o = core::as_tensor<T>(outputs[0]);
+                            if (o->size() == 0) {
+                                o->resize(shape);
+                            } else {
+                                o->reshape_view(shape);
+                            }
+                        });
+                    }
+                }
+                set_route("empty", 1, a_m, b_n, 0, 1);
+                return;
+            }
+        }
         // Element formats. A and the output must be float or half; B may also
         // be a quantized weight, in which case the graph carries its dequant
         // scale as the last input — the same appended-scale convention the
@@ -1193,8 +1241,35 @@ class MatMulBuffer : public BufferFactory {
         // plain quantized gate below (exactly [A, B, scale]) stays strict; the
         // table's LENGTH is checked in the fold block, where n / n_up are known.
         const bool down_act_byte = down_act_ && weight_byte && inputs.size() == 5;
-        if (col_bias_ && (!(weight_byte || weight_int4) || down_act_ ||
-                          inputs.size() != 4 || epi_bias_)) {
+        // Column bias on a FLOAT weight (the converter's dense
+        // MatMul -> Add(bias[N]) fold): inputs are [A, B, bias] -- no scale
+        // table, so the bias is inputs[2] rather than the quantized form's
+        // inputs[3]. It takes the SAME scratch + pack pass as the quantized
+        // form, NOT the kernel's epi_bias epilogue, and that choice is
+        // measured rather than stylistic: every route carrying epi_bias is
+        // excluded from split-K and from the cooperative-matrix GEMM
+        // (core/KernelSelect.cpp), so folding a dense bias onto it drops the
+        // GEMM from kTiledKs/kKsplit to fused_fp16. On the Qwen3-VL vision
+        // tower that is 105 biased projections at 102 ms against 49 ms for
+        // the unfolded (separate Add) graph -- a 2x regression for one saved
+        // dispatch. The pack pass costs exactly the dispatch the standalone
+        // Add cost, and leaves every route available.
+        const bool col_bias_dense =
+            col_bias_ && !(weight_byte || weight_int4);
+        const bool act_16bit = act_bf16 ||
+                               inputs[a_index]->elem_kind() ==
+                                   core::ElemKind::kFloat16;
+        if (col_bias_dense &&
+            (!act_16bit || inputs.size() != 3 || epi_bias_ || down_act_ ||
+             swiglu_ || attn_softmax_)) {
+            throw std::runtime_error(
+                "vkop: MatMul col_bias on a float weight needs a 16-bit "
+                "activation, [A, B, bias] and no other epilogue (got " +
+                std::to_string(inputs.size()) + " inputs)");
+        }
+        if (col_bias_ && !col_bias_dense &&
+            (!(weight_byte || weight_int4) || down_act_ || inputs.size() != 4 ||
+             epi_bias_)) {
             throw std::runtime_error(
                 "vkop: MatMul col_bias needs an int8/fp8/int4 weight as "
                 "[A, B, bias, scale], got " +
@@ -1314,6 +1389,15 @@ class MatMulBuffer : public BufferFactory {
                 " B cannot carry transB (the folded Transpose had rank >= 2)");
         }
         int n = transB_ ? b_eff[rb - 2] : b_eff[rb - 1];
+        // The pack pass turns four product columns into one output word by
+        // name, so the dense column-bias fold needs N % 8 == 0 just like the
+        // quantized one. The converter only folds that shape; refuse one it
+        // somehow missed rather than letting the pack pass clamp a tail.
+        if (col_bias_ && !(weight_byte || weight_int4) && (n % 8) != 0) {
+            throw std::runtime_error(
+                "vkop: MatMul col_bias on a float weight needs N % 8 == 0, got " +
+                std::to_string(n));
+        }
 
         int batch = 1;
         int lead_a = ra - 2;
@@ -2479,9 +2563,14 @@ class MatMulBuffer : public BufferFactory {
         swiglu_in_pack_ = false;
         swiglu_bias_ = nullptr;
         if (col_bias_) {
-            // No Vulkan kernel adds a column bias: every route writes the
-            // plain (scaled) [rows, N] product to the scratch and the pack
-            // pass adds the bias (then silu(g) * u under swiglu).
+            // No Vulkan kernel adds a column bias on the routes reached here:
+            // every one of them writes the plain [rows, N] product (scaled, for
+            // a quantized weight) into the scratch and the pack pass adds the
+            // bias (then silu(g) * u under swiglu). That includes a FLOAT
+            // weight: the epi_bias epilogue would avoid the second dispatch,
+            // but every route that carries it forbids split-K, and split-K is
+            // what a dense decode MatMul depends on -- so the bias belongs on
+            // the pack pass, which costs the dispatch the standalone Add cost.
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(batch) * m *
                                        n * sizeof(uint16_t);
             if (!swiglu_scratch_ || swiglu_scratch_bytes_ < bytes) {

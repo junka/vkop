@@ -27,6 +27,7 @@ try:
     from . import quant_format
     from . import bf16_weights
     from . import moe_quant
+    from . import legalize
     from .fp16_graph import GraphFp16
     from .optimizer import (
         FusionOptimizer,
@@ -61,6 +62,7 @@ except ImportError:
     import quant_format
     import bf16_weights
     import moe_quant
+    import legalize
     from fp16_graph import GraphFp16
     from optimizer import (
         FusionOptimizer,
@@ -183,29 +185,30 @@ def _fusions_the_target_cannot_run(args) -> dict:
     The unfolded gate/up/SiLU/Mul/down chain runs everywhere, so drop the
     folds instead.
     """
-    if activation_dtype(args) == "fp32":
-        why = ("--act fp32 keeps fp32 activations and the SwiGLU fold kernels "
-               "only run on fp16/bf16 activations")
-    elif _declared_widths_backend(args) == "image":
-        why = "the image backend has no SwiGLU fold kernels"
-    elif activation_dtype(args) == "bf16":
+    act = activation_dtype(args)
+    if act == "bf16":
         # The gate/up fold runs on bf16 (coop8 / WIDE epilogues and the
         # swiglu_pack pass read and write bf16); the down fold's module
         # (matmul_down_act.comp) reads fp16 only, so its node would be held
         # FP32 by the bf16 gate -- and no fold kernel takes fp32.
+        # fuse_col_bias is not restricted: both of its forms finish in the
+        # pack pass (matmul_swiglu_pack.comp's bf16 build reads and writes
+        # bf16 words), and the fp16 domain pass now keeps that node's fp32
+        # bias out of the half rewrite (onnx2vkop/fp16_graph.py's col_bias
+        # slot rule), so the pack pass gets the fp32 table it reads.
         return {"fuse_swiglu_down_proj":
                 "--act bf16: the down-projection fold kernel reads fp16 "
                 "only (the gate/up fold still runs)"}
+    if act == "fp32":
+        why = ("--act fp32 keeps fp32 activations and the SwiGLU fold kernels "
+               "only run on fp16/bf16 activations")
+    elif _declared_widths_backend(args) == "image":
+        why = "the image backend has no SwiGLU fold kernels"
     else:
-        # fuse_col_bias pays only where the Metal 4 route adds the bias in
-        # its epilogue (bf16 activations); elsewhere its pack pass costs what
-        # the Add did, so fp16 graphs keep their Add.
-        return {"fuse_col_bias": "only --act bf16 graphs fold a column bias",
-                "fuse_col_scale": "only --act bf16 graphs fold a column scale"}
+        # fp16 / bf16 on the buffer backend: every SwiGLU fold has a kernel.
+        return {}
     return {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
-            "fuse_swiglu_interleaved": why,
-            "fuse_col_bias": "only --act bf16 graphs fold a column bias",
-            "fuse_col_scale": "only --act bf16 graphs fold a column scale"}
+            "fuse_swiglu_interleaved": why}
 
 class UnsupportedOpError(RuntimeError):
     """A graph contains an op_type the runtime cannot execute.
@@ -1309,6 +1312,16 @@ class ModelConverter:
             getattr(args, "exclude_downstream_of", None),
         )
 
+        # Legalize FIRST: rewrite standard-ONNX spellings that have an exact,
+        # kernel-backed form (CastLike -> Cast, Reciprocal -> Div) before any
+        # pass reads the graph. The final gate (validate_supported_ops) is a
+        # HARD refusal, so without this step a graph that is fully coverable
+        # except for one spelling is rejected outright -- the H3 audio VAE
+        # decoder was refused over exactly these two. Every rewrite is
+        # bit-exact; legalize.py explains why the position is before the
+        # fusions rather than after.
+        legalize.apply(dag_model)
+
         self.fusion_optimizer.optimize(
             dag_model, skip=_fusions_the_target_cannot_run(args))
 
@@ -1531,6 +1544,7 @@ class ModelConverter:
                 getattr(args, "awq_alpha", 0.5),
                 getattr(args, "awq_grid", 20),
                 exclude=excluded_weights,
+                calib_percentile=getattr(args, "awq_calib_percentile", None),
             )
         elif args.quant == "bf16":
             # Weight-only bf16 for the MatMul/Gemm B and Gather table slots;

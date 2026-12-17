@@ -228,24 +228,41 @@ def test_rank4_q_source_declined():
     assert matches_of(m) == []
 
 
-def test_kv_cache_form_declined():
-    """The cache form reads its fresh rows at the native pitch; the op rejects
-    seq_major together with has_cache, so the pass must not emit it."""
+def test_kv_cache_form_folds_with_per_operand_mask():
+    """The cache form is addressable now: the shaders' copy_cache reads each
+    fresh operand at its own layout (seq_layout.comp), and the Y output keeps
+    its own bit. All four bits still fold when every operand matches."""
     m = build(has_cache=True)
-    assert matches_of(m) == []
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 15
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    # 15 is encoded as the legacy 1 so older readers keep working.
+    assert m.nodes["ATT"].attributes["seq_major"] == 1
 
 
-def test_wrong_out_perm_declined():
-    """The undo Transpose must be the exact inverse. Anything else means the
-    output is not the [B,S,H,D] the fold claims, and keeping it would swap the
-    result twice."""
+def test_wrong_out_perm_leaves_y_native():
+    """A non-inverse undo Transpose is not folded; Q/K/V still fold, and the
+    emitted mask carries only their bits (bit 3 stays clear so Y is written
+    in its native [B,H,S,D] order)."""
     m = build(out_perm=(1, 0, 2, 3))
-    assert matches_of(m) == []
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 7
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    att = m.nodes["ATT"]
+    assert att.attributes["seq_major"] == 7
+    assert att.outputs[0]["name"] == "att_out"
+    assert "OTR" in m.nodes and "TP_q" not in m.nodes
 
 
-def test_missing_out_transpose_declined():
+def test_missing_out_transpose_leaves_y_native():
     m = build(drop_out_transpose=True)
-    assert matches_of(m) == []
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 7
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    assert m.nodes["ATT"].attributes["seq_major"] == 7
 
 
 def test_head_count_mismatch_declined():
@@ -265,4 +282,128 @@ def test_shared_transpose_declined():
                [tdict("unsq_dup", [1, H, S, HD])])
     m.nodes[dup.name] = dup
     axis_init(m, "unsq_dup_ax", 0)
+    assert matches_of(m) == []
+
+
+# ------------------------------------------------- partial / rank-4 folds
+
+def test_rank4_v_chain_folds_with_qk_native():
+    """The transformer export: Q/K arrive head-major from a RotaryEmbedding
+    with input_untransposed=1, V comes straight from Reshape -> Transpose
+    [0,2,1,3], and Y is transposed back [0,2,1,3] for o_proj. Only V and Y
+    fold; the mask is bit2|bit3 = 12."""
+    m = DAGBasedModel()
+    vtr = Node("Transpose", "VTR", {"perm": [0, 2, 1, 3]},
+               [tdict("v_bshd", [-1, -1, 8, 128])],
+               [tdict("v_bhsd", [-1, 8, -1, 128])])
+    m.nodes["VTR"] = vtr
+    m.nodes["ATT"] = Node("Attention", "ATT",
+                          {"num_heads": 16, "num_kv_heads": 8, "causal": 0,
+                           "has_cache": 1, "scale": 0.088},
+                          [tdict("q_bhsd", [-1, 16, -1, 128]),
+                           tdict("k_bhsd", [-1, 8, -1, 128]),
+                           tdict("v_bhsd", [-1, 8, -1, 128]),
+                           tdict("past", [-1, 2, 8, -1, 128])],
+                          [tdict("att_out", [-1, 16, -1, 128]),
+                           tdict("present", [-1, 2, 8, -1, 128])])
+    m.nodes["OTR"] = Node("Transpose", "OTR", {"perm": [0, 2, 1, 3]},
+                          [tdict("att_out", [-1, 16, -1, 128])],
+                          [tdict("att_bshd", [-1, -1,16, 128])])
+    m.nodes["RS"] = Node("Reshape", "RS", {},
+                         [tdict("att_bshd", [-1, -1, 16, 128])],
+                         [tdict("flat", [-1, 2048])])
+    m.outputs = [m.nodes["RS"].outputs[0]]
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 12
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    att = m.nodes["ATT"]
+    assert att.attributes["seq_major"] == 12
+    assert att.inputs[0]["name"] == "q_bhsd"
+    assert att.inputs[1]["name"] == "k_bhsd"
+    assert att.inputs[2]["name"] == "v_bshd"
+    assert [o["name"] for o in att.outputs] == ["att_bshd", "present"]
+    for gone in ("VTR", "OTR"):
+        assert gone not in m.nodes
+    # Q/K untouched: their native layout is still what the op reads.
+    assert att.inputs[0]["shape"] == [-1, 16, -1, 128]
+
+
+def test_rank4_chain_only_no_out_leaves_y_native():
+    """A rank-4 V chain alone folds with mask 4; Y stays native."""
+    m = DAGBasedModel()
+    m.nodes["VTR"] = Node("Transpose", "VTR", {"perm": [0, 2, 1, 3]},
+                          [tdict("v_bshd", [1, 5, 8, 128])],
+                          [tdict("v_bhsd", [1, 8, 5, 128])])
+    m.nodes["ATT"] = Node("Attention", "ATT",
+                          {"num_heads": 16, "num_kv_heads": 8, "causal": 0},
+                          [tdict("q_bhsd", [1, 16, 5, 128]),
+                           tdict("k_bhsd", [1, 8, 5, 128]),
+                           tdict("v_bhsd", [1, 8, 5, 128])],
+                          [tdict("att_out", [1, 16, 5, 128])])
+    m.outputs = [m.nodes["ATT"].outputs[0]]
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 4
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    assert m.nodes["ATT"].attributes["seq_major"] == 4
+    assert m.nodes["ATT"].outputs[0]["name"] == "att_out"
+
+
+def test_mask_accumulates_across_rounds():
+    """A KV-cache fold in a later optimizer round rewires V to a Transpose
+    that was hidden behind the Concat in round 1. The pass must fold that new
+    chain onto the mask already on the node (8 -> 12), not skip the node."""
+    m = DAGBasedModel()
+    m.nodes["VTR"] = Node("Transpose", "VTR", {"perm": [0, 2, 1, 3]},
+                          [tdict("v_bshd", [-1, -1, 8, 128])],
+                          [tdict("v_bhsd", [-1, 8, -1, 128])])
+    m.nodes["ATT"] = Node("Attention", "ATT",
+                          {"num_heads": 16, "num_kv_heads": 8, "causal": 0,
+                           "has_cache": 1, "seq_major": 8},
+                          [tdict("q_bhsd", [-1, 16, -1, 128]),
+                           tdict("k_bhsd", [-1, 8, -1, 128]),
+                           tdict("v_bhsd", [-1, 8, -1, 128]),
+                           tdict("past", [-1, 2, 8, -1, 128])],
+                          [tdict("att_bshd", [-1, -1, 16, 128]),
+                           tdict("present", [-1, 2, 8, -1, 128])])
+    m.outputs = [m.nodes["ATT"].outputs[0]]
+    ms = matches_of(m)
+    assert len(ms) == 1, ms
+    assert ms[0]["mask"] == 12
+    assert ms[0]["out_transpose"] is None
+    assert FusionOptimizer.fold_attention_seq_major(m, ms[0])
+    att = m.nodes["ATT"]
+    assert att.attributes["seq_major"] == 12
+    assert att.inputs[2]["name"] == "v_bshd"
+    assert att.outputs[0]["name"] == "att_bshd"
+    assert "VTR" not in m.nodes
+    # Already complete: a third round finds nothing.
+    assert matches_of(m) == []
+
+
+def test_q_only_fold_refused():
+    """A mask of exactly 1 collides with the legacy 'all seq-major' value, so
+    a Q-only chain is not folded."""
+    m = DAGBasedModel()
+    m.nodes["SQ_q"] = Node("Squeeze", "SQ_q", {},
+                           [tdict("q_src", [1, 5, 16, 64]),
+                            tdict("sq_ax_q", [1], 7)],
+                           [tdict("sq_q", [5, 16, 64])])
+    axis_init(m, "sq_ax_q", 0)
+    m.nodes["TP_q"] = Node("Transpose", "TP_q", {"perm": [1, 0, 2]},
+                           [tdict("sq_q", [5, 16, 64])],
+                           [tdict("tp_q", [16, 5, 64])])
+    m.nodes["UNSQ_q"] = Node("Unsqueeze", "UNSQ_q", {},
+                             [tdict("tp_q", [16, 5, 64]),
+                              tdict("unsq_ax_q", [1], 7)],
+                             [tdict("unsq_q", [1, 16, 5, 64])])
+    axis_init(m, "unsq_ax_q", 0)
+    m.nodes["ATT"] = Node("Attention", "ATT",
+                          {"num_heads": 16, "num_kv_heads": 16, "causal": 0},
+                          [tdict("unsq_q", [1, 16, 5, 64]),
+                           tdict("k_native", [1, 16, 5, 64]),
+                           tdict("v_native", [1, 16, 5, 64])],
+                          [tdict("att_out", [1, 16, 5, 64])])
+    m.outputs = [m.nodes["ATT"].outputs[0]]
     assert matches_of(m) == []

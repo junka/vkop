@@ -169,11 +169,20 @@ class QuantScheme:
             # it promises no int8 weight will exist.
             if not self.weight:
                 pass  # pre-quantized weights: the fold reports at graph time
-            elif self.weight != "int8":
+            elif self.weight != "int8" and not (
+                    self.weight == "awq" and self.awq_format == "int8"):
+                # AWQ is a weight RESCALE, not a grid: `-q awq --awq-format
+                # int8 --w8a8` is the SmoothQuant-shaped pairing (scale the
+                # weight, fold 1/s into the input, then quantize the int8
+                # grid that follows). Its `weight` field names the transform,
+                # so the grid the int8-activation contract cares about lives
+                # in awq_format. Refusing it here was the one pairing the
+                # transform exists for that no validator would admit.
                 raise ValueError(
                     f"an int8 activation (w8a8) needs an int8 weight, but the "
                     f"weight format is {self.weight!r}; pass "
-                    f"-q int8 or use --quant-scheme w8a8")
+                    f"-q int8, -q awq --awq-format int8, or use "
+                    f"--quant-scheme w8a8")
             elif self.weight_granularity != "channel":
                 raise ValueError(
                     f"an int8 activation (w8a8) pairs with a per-channel int8 "
@@ -270,6 +279,12 @@ _QUANT_SCHEMES = {
     "w8a8": dict(weight="int8", act="fp16", weight_bits=8,
                  weight_granularity="channel", act_bits=8,
                  act_granularity="tensor", symmetric=True),
+    # w8a8 with AWQ's rescale in front: the SmoothQuant-shaped pairing --
+    # the weight is rescaled (W*s) and 1/s folded into the norm, then both
+    # sides go to the int8 grid. Same kernel contract as w8a8.
+    "w8a8-awq": dict(weight="awq", act="fp16", weight_bits=8,
+                     weight_granularity="channel", awq_format="int8",
+                     act_bits=8, act_granularity="tensor", symmetric=True),
     # fp8a8: fp8 weight AND fp8 activation, the cooperative-matrix fp8
     # contract (route kCoopmatFp8). Same shape of intent as w8a8 -- symmetric,
     # per-tensor activation -- but over the fp8 grid, so the weight format and
@@ -363,6 +378,8 @@ def scheme_name_for_flags(quant, w8a8=False, awq_format="int4"):
     if w8a8:
         if quant == "int8":
             return "w8a8"
+        if quant == "awq" and awq_format == "int8":
+            return "w8a8-awq"
         if quant == "fp8e4m3":
             return "fp8a8"
         if quant == "fp8e5m2":

@@ -601,3 +601,142 @@ def test_awq_then_quantize_tracks_the_fp32_graph(fmt, group, tol):
     node.inputs = node.inputs[:2]
     got = evaluate(m, feeds)["y"]
     assert rel_l2(got, want) < tol, rel_l2(got, want)
+
+
+# --------------------------------------------------------------------------
+# calibration: percentile stats and the ONNX Runtime collector
+# --------------------------------------------------------------------------
+
+def test_percentile_reduction_ignores_a_single_outlier():
+    """The reason percentile calibration exists. One row in 1000 carries a
+    100x spike: absmax sets that channel's magnitude to the spike, so the
+    scale search stops seeing the channel's real range."""
+    rng = numpy.random.default_rng(0)
+    rows = rng.standard_normal((1000, 16)).astype(numpy.float32)
+    rows[0, 3] = 100.0
+    amax, _ = awq._per_channel_reduce(rows, None)
+    p99, _ = awq._per_channel_reduce(rows, 99.0)
+    assert amax[3] > 50.0, amax[3]          # the outlier owns the max
+    assert p99[3] < 10.0, p99[3]            # -- and not the percentile
+    # Every other channel is essentially unmoved by the reduction: a
+    # percentile of |normal| sits below its max but keeps the same order of
+    # magnitude (a ratio near 1 once normalized, not a factor of 50).
+    clean = numpy.arange(16) != 3
+    ratio = p99[clean] / amax[clean]
+    assert numpy.all((ratio > 0.5) & (ratio < 1.0)), ratio
+
+
+def test_load_stats_percentile_keeps_one_dimensional_files():
+    """A 1-D value is an absmax by contract: there is no distribution left to
+    take a percentile of, so it must pass through untouched."""
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "s.npz")
+        numpy.savez(path, a=numpy.array([1.0, 2.0, 3.0], numpy.float32),
+                    b=numpy.ones((100, 3), numpy.float32) * numpy.array(
+                        [1, 5, 9], numpy.float32))
+        got = awq.load_stats(path, percentile=50.0)
+        numpy.testing.assert_allclose(got["a"], [1, 2, 3])
+        # b's per-channel median over 100 identical rows is the row itself.
+        numpy.testing.assert_allclose(got["b"], [1, 5, 9])
+        # Default stays absmax, so existing files read exactly as before.
+        got_max = awq.load_stats(path, percentile=None)
+        numpy.testing.assert_allclose(got_max["b"], [1, 5, 9])
+
+
+def test_load_stats_rejects_a_nonsense_percentile():
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "s.npz")
+        numpy.savez(path, a=numpy.ones((4, 3), numpy.float32))
+        with pytest.raises(ValueError):
+            awq.load_stats(path, percentile=150.0)
+
+
+def _calib_model(path, k=16, n=8, dtype=TensorProto.FLOAT):
+    """A minimal ONNX model: x -> MatMul(W) -> Relu -> MatMul(V) -> y, with
+    the first MatMul's A being the graph input (so it is not hookable) and the
+    second's being the Relu output (an intermediate, the real case)."""
+    import onnx
+    from onnx import helper
+    from onnx import TensorProto as TP
+
+    w1 = numpy.random.default_rng(1).standard_normal((k, k)).astype(numpy.float32)
+    w2 = numpy.random.default_rng(2).standard_normal((k, n)).astype(numpy.float32)
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "W1"], ["h"]),
+         helper.make_node("Relu", ["h"], ["r"]),
+         helper.make_node("MatMul", ["r", "W2"], ["y"])],
+        "calib",
+        [helper.make_tensor_value_info("x", dtype, ["N", k])],
+        [helper.make_tensor_value_info("y", TP.FLOAT, ["N", n])],
+        initializer=[
+            numpy_helper.from_array(w1, "W1"),
+            numpy_helper.from_array(w2, "W2"),
+        ])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.save(model, path)
+    return path
+
+
+def test_collect_stats_records_matmul_activations(tmp_path):
+    """The collector hooks every MatMul's A, exposes intermediates ORT would
+    not otherwise return, and reduces them per channel."""
+    path = str(tmp_path / "m.onnx")
+    _calib_model(path, k=16, n=8)
+    # Fixed feed so the numbers are checkable: h = x @ W1, r = relu(h).
+    x = numpy.random.default_rng(3).standard_normal((4, 16)).astype(numpy.float32)
+    got = awq.collect_stats(path, rows=4, feed={"x": x})
+    # 'x' is a graph input: no profile to collect.
+    assert "x" not in got
+    # 'r' is the A of the second MatMul and IS an intermediate; its per-channel
+    # absmax must equal the max of |relu(x @ W1)| over the 4 rows.
+    w1 = numpy.load  # not used
+    import onnx as _onnx
+    m = _onnx.load(path)
+    w1 = numpy_helper.to_array(m.graph.initializer[0]).astype(numpy.float32)
+    r = numpy.maximum(x @ w1, 0.0)
+    numpy.testing.assert_allclose(got["r"], numpy.max(numpy.abs(r), axis=0),
+                                  rtol=1e-4)
+
+
+def test_collect_stats_honours_the_percentile(tmp_path):
+    path = str(tmp_path / "m.onnx")
+    _calib_model(path, k=16, n=8)
+    rng = numpy.random.default_rng(4)
+    x = rng.standard_normal((64, 16)).astype(numpy.float32)
+    x[0] *= 50.0                       # one loud row
+    amax = awq.collect_stats(path, rows=64, feed={"x": x}, percentile=None)
+    p90 = awq.collect_stats(path, rows=64, feed={"x": x}, percentile=90.0)
+    assert numpy.all(p90["r"] <= amax["r"] + 1e-6)
+    assert numpy.any(p90["r"] < amax["r"] * 0.9), "percentile did not bite"
+    assert numpy.all(p90["r"] > 0)
+
+
+def test_save_and_load_stats_round_trip(tmp_path):
+    stats = {"a": numpy.array([1.0, 2.0, 3.0], numpy.float32),
+             "b": numpy.arange(4.0, dtype=numpy.float32)}
+    path = awq.save_stats(stats, str(tmp_path / "s.npz"))
+    back = awq.load_stats(path)
+    assert sorted(back) == ["a", "b"]
+    for k in stats:
+        numpy.testing.assert_allclose(back[k], stats[k])
+
+
+def test_collect_stats_exposes_an_intermediate_and_matches_a_manual_run(
+        tmp_path):
+    """Cross-check against the arithmetic, not just the plumbing: the hooked
+    tensor is an intermediate the graph does not declare, and its collected
+    absmax must be the max of |relu(x @ W1)| over the feed."""
+    path = str(tmp_path / "m.onnx")
+    _calib_model(path, k=16, n=8)
+    import onnx as _onnx
+    x = numpy.random.default_rng(9).standard_normal((6, 16)).astype(
+        numpy.float32)
+    m = _onnx.load(path)
+    w1 = numpy_helper.to_array(m.graph.initializer[0]).astype(numpy.float32)
+    r = numpy.maximum(x @ w1, 0.0)
+    got = awq.collect_stats(path, rows=6, feed={"x": x})
+    numpy.testing.assert_allclose(got["r"], numpy.max(numpy.abs(r), axis=0),
+                                  rtol=1e-4)

@@ -6,6 +6,7 @@ import os.path as _osp
 import sys
 from pathlib import Path
 
+import numpy as np
 import onnx
 
 # filter_shaders.py lives in tools/, outside the wheel. Reach it via a path
@@ -462,7 +463,33 @@ Examples:
         "--awq-stats", metavar="NPZ",
         help="-q awq: a .npz of activation magnitudes keyed by tensor name, "
              "used to pick each channel's scale. Without it the scale comes "
-             "from the weights alone (AWQ's w_only variant).",
+             "from the weights alone (AWQ's w_only variant). Produce one with "
+             "--awq-calibrate or `onnx2vkop.awq.collect_stats`.",
+    )
+    parser.add_argument(
+        "--awq-calibrate", metavar="NPZ",
+        help="-q awq: record activation magnitudes from ONNX Runtime forwards "
+             "and write them to this .npz, so the conversion needs no separate "
+             "stats step. Pair with --awq-calib-rows / --awq-calib-feed. Real "
+             "input rows give a relevant scale; the default is seeded noise.",
+    )
+    parser.add_argument(
+        "--awq-calib-rows", type=int, default=256,
+        help="--awq-calibrate: how many forward rows to run (default: 256).",
+    )
+    parser.add_argument(
+        "--awq-calib-feed", metavar="NPZ",
+        help="--awq-calibrate: a .npz of graph inputs (name -> array) to run "
+             "instead of seeded noise. This is what makes calibration "
+             "representative of the deployment prompt.",
+    )
+    parser.add_argument(
+        "--awq-stats-percentile", type=float, default=None,
+        metavar="P",
+        help="-q awq: reduce the calibration dump with the P-th percentile of "
+             "|x| per channel instead of the maximum (0 < P <= 100). The "
+             "maximum is the AWQ paper's rule but a single outlier token then "
+             "sets a channel's range; 99.9 is TensorRT's typical choice.",
     )
     parser.add_argument(
         "--awq-alpha", type=float, default=0.5,
@@ -900,6 +927,31 @@ def main():
         # quant/unify/rgba decide whether weights may be streamed, so the parse
         # step needs them: all three either rewrite a payload or concatenate
         # payloads, and a tensor they touch must be in memory.
+        # --awq-calibrate writes the stats file before parsing, so the parse
+        # step's AWQ pass reads it exactly as it would read a hand-made one.
+        # Decided here rather than inside the quantizer because it is a
+        # forward-pass job on the ONNX file, not a graph rewrite.
+        awq_stats_path = args.awq_stats
+        if args.awq_calibrate:
+            if args.quant != "awq":
+                print("[awq-calibrate] ignored: it applies to -q awq only",
+                      file=sys.stderr)
+            else:
+                from . import awq as _awq
+                feed = None
+                if args.awq_calib_feed:
+                    _d = np.load(args.awq_calib_feed)
+                    feed = {k: _d[k] for k in _d.files}
+                print(f"[awq-calibrate] running {args.awq_calib_rows} row(s) "
+                      f"of {input_path.name} through ONNX Runtime...")
+                stats = _awq.collect_stats(
+                    str(input_path), rows=args.awq_calib_rows, feed=feed,
+                    percentile=args.awq_stats_percentile)
+                _awq.save_stats(stats, args.awq_calibrate)
+                print(f"[awq-calibrate] wrote {len(stats)} tensor profile(s) to "
+                      f"{args.awq_calibrate}")
+                awq_stats_path = args.awq_calibrate
+
         dag_model = converter.parse_onnx_model(
             str(input_path), args.batch, quant=args.quant,
             unify=args.unify, rgba=args.rgba,
@@ -916,7 +968,8 @@ def main():
                          awq_stats, awq_alpha, awq_grid, exclude_nodes,
                          exclude_scopes, exclude_downstream_of, w8a8,
                          keep_bf16, emit_ort_onnx, ort_keep_dtype,
-                         act="fp16", target_backend="auto"):
+                         act="fp16", target_backend="auto",
+                         awq_calib_percentile=None):
                 self.quant = quant
                 self.unify = unify
                 self.rgba = rgba
@@ -925,6 +978,7 @@ def main():
                 self.awq_stats = awq_stats
                 self.awq_alpha = awq_alpha
                 self.awq_grid = awq_grid
+                self.awq_calib_percentile = awq_calib_percentile
                 self.exclude_nodes = exclude_nodes
                 self.exclude_scopes = exclude_scopes
                 self.exclude_downstream_of = exclude_downstream_of
@@ -942,14 +996,15 @@ def main():
 
         converter.apply_optimizations(
             dag_model, Args(args.quant, args.unify, args.rgba, args.group_size,
-                            args.awq_format, args.awq_stats, args.awq_alpha,
+                            args.awq_format, awq_stats_path, args.awq_alpha,
                             args.awq_grid, args.exclude_nodes,
                             args.exclude_scopes,
                             args.exclude_downstream_of, args.w8a8,
                             args.keep_bf16, args.emit_ort_onnx,
                             args.ort_keep_dtype,
                             args.act,
-                            getattr(args, "target_backend", "auto")))
+                            getattr(args, "target_backend", "auto"),
+                            args.awq_stats_percentile))
 
         # Post-hoc RegisterPostProcess ops are not graph nodes, so fusion can
         # neither create nor remove them: the extra census is set after the

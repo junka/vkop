@@ -94,12 +94,16 @@ def test_emitting_a_known_op_is_fine():
     assert opt.optimize(m, verbose=False).patterns_fused == {"fuse_known": 1}
 
 
-def _residual_graph(shared_residual=False, n_ln_inputs=3):
+def _residual_graph(shared_residual=False, n_ln_inputs=3,
+                    extra_reader=None):
     """Add(x, skip) -> LayerNormalization(X, scale, bias) -> out.
 
     With shared_residual the Add's output also feeds a second consumer, which is
-    what a pre-norm transformer looks like (the residual stream continues into
-    the next sub-layer) and makes the fold invalid.
+    what a pre-norm transformer looks like: the residual stream continues into
+    the next sub-layer's Add. That shape DOES fold now -- the fused node emits
+    the sum as a second output instead of dropping it -- so `extra_reader`
+    selects what reads it: an "Add" (foldable), anything else such as a MatMul
+    (not foldable), or None with shared_residual for the plain Add case.
     """
     m = DAGBasedModel()
     m.inputs = [td("x"), td("skip"), td("scale"), td("bias")]
@@ -111,7 +115,8 @@ def _residual_graph(shared_residual=False, n_ln_inputs=3):
                          ln_inputs, [td("out")])
     if shared_residual:
         # A second consumer of the residual stream (the next sub-layer's Add).
-        m.nodes["next_add"] = Node("Add", "next_add", {}, [td("sum"), td("x")],
+        reader = extra_reader or "Add"
+        m.nodes["next_add"] = Node(reader, "next_add", {}, [td("sum"), td("x")],
                                    [td("out2")])
         m.outputs.append(td("out2"))
     return m
@@ -134,10 +139,29 @@ def test_matching_residual_folds_into_a_four_input_layernorm():
     assert fused[0].op_type in RUNTIME_OPS
 
 
-def test_shared_residual_is_not_fused():
-    """A pre-norm residual keeps a second consumer, so deleting the Add would
-    strand it — the case that covered 47 of visual.onnx's 48 Add -> LN pairs."""
+def test_shared_residual_folds_and_carries_the_sum_as_a_second_output():
+    """A pre-norm residual keeps a second consumer, so the fold may not drop the
+    Add -- but it can still take it over, by emitting x+skip as a second output
+    under the Add's own name. That is the shape covering 45 of visual.onnx's 52
+    LayerNorms; requiring a single consumer left every one of them unfolded."""
     m = _residual_graph(shared_residual=True)
+    matches = FusionOptimizer.match_skip_layernorm(m)
+    assert len(matches) == 1 and matches[0]["residual"] is True
+
+    assert FusionOptimizer.fold_skip_layernorm(m, matches[0])
+    fused = [n for n in m.nodes.values() if n.op_type == "LayerNormalization"]
+    assert len(fused) == 1
+    assert [o["name"] for o in fused[0].outputs] == ["out", "sum"]
+    assert fused[0].attributes.get("residual") == 1
+    # The next block's Add still finds its input under the original name.
+    assert "sum" in [i["name"] for i in m.nodes["next_add"].inputs]
+
+
+def test_a_shared_residual_read_by_a_non_add_is_left_alone():
+    """Only an Add reading the sum can be served: emitting x+skip replaces the
+    Add's output, and any other reader needs the tensor as a real input, which
+    the one-way op cannot produce."""
+    m = _residual_graph(shared_residual=True, extra_reader="MatMul")
     assert FusionOptimizer.match_skip_layernorm(m) == []
 
 

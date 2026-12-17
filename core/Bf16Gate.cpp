@@ -187,6 +187,19 @@ bool bf16_int8_weight_slot(ops::OpType type,
         return inputs.size() == 4 && index == 2 && inputs[2] &&
                inputs[2]->elem_kind() == ElemKind::kFloat32;
     }
+    // The FLOAT-weight form of the column-bias fold: [A, W (a 16-bit float),
+    // bias fp32] with col_bias=1 (fuse_col_bias on a dense weight). A float
+    // weight is not a quantized payload, so the int8/int4 gate below would
+    // reject the node; the slot contract is the same one the quantized form
+    // has, because the pack pass reads the product and the bias either way.
+    const bool col_bias_float =
+        inputs.size() == 3 && (w == ElemKind::kFloat16 ||
+                               w == ElemKind::kBFloat16);
+    if (col_bias_float) {
+        if (index == 1) return true;
+        return index == 2 && inputs[2] &&
+               inputs[2]->elem_kind() == ElemKind::kFloat32;
+    }
     if (w != ElemKind::kInt8 && w != ElemKind::kInt4 &&
         w != ElemKind::kUint4 && w != ElemKind::kNF4) {
         return false;

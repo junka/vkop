@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_bfloat16 : require
+#include "../common/seq_layout.comp"
 // -DATTN_FRAG_SOFTMAX runs the softmax on the fragments instead of through
 // shared (shaders/common/attn_softmax.comp). It is a SEPARATE ARCHIVE KEY, not
 // a switch on the shipped one, because it changes the module's OpCapability
@@ -242,16 +243,26 @@ void main() {
     const int b = bh / H;
     const int h_kv = h / uA.rep;
     const int r0 = rt * BR;
-    const bool smaj = uA.seq_major != 0;
+    // Per-operand layout bits (seq_layout.comp): Q/K/V/Y each address their
+    // own [B,H,S,D] or [B,S,H,D] form.
+    const bool q_sm = seq_q_major(uA.seq_major);
+    const bool k_sm = seq_k_major(uA.seq_major);
+    const bool v_sm = seq_v_major(uA.seq_major);
+    const bool y_sm = seq_y_major(uA.seq_major);
 
-    const int q_rstep = smaj ? H * D : D;
-    const int q_base0 = smaj ? ((b * S + r0) * H + h) * D
+    const int q_rstep = q_sm ? H * D : D;
+    const int q_base0 = q_sm ? ((b * S + r0) * H + h) * D
                              : ((b * H + h) * S + r0) * D;
-    const int k_base = smaj ? (b * kv * uA.kv_heads + h_kv) * D
+    const int y_rstep = y_sm ? H * D : D;
+    const int y_base0 = y_sm ? ((b * S + r0) * H + h) * D
+                             : ((b * H + h) * S + r0) * D;
+    const int k_base = k_sm ? (b * kv * uA.kv_heads + h_kv) * D
                             : ((b * uA.kv_heads + h_kv) * kv) * D;
-    const int v_base = k_base + uA.v_base_extra;
-    const int kv_step = smaj ? uA.kv_heads * D : D;
-    const int v_step = kv_step + uA.v_step_extra;
+    const int v_base = (v_sm ? (b * kv * uA.kv_heads + h_kv) * D
+                             : ((b * uA.kv_heads + h_kv) * kv) * D)
+                       + uA.v_base_extra;
+    const int kv_step = k_sm ? uA.kv_heads * D : D;
+    const int v_step = (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
     const int past = kv - S;
 
     // ---- Q block -> shared -> A fragments ----
@@ -541,7 +552,7 @@ void main() {
     // reuses sPool[scr], and on this path sPool still holds the V tile the
     // last P.V is reading.
     const bool row_ok = srow < S;
-    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+    const int yw = (y_base0 + (sg * 16 + lr) * y_rstep) >> 1;
     ACC inv_f;
     coopMatPerElementEXT(inv_f, l_f, attn_frag_inv);
 #define OUT(i) if (i < nd) { \
@@ -563,7 +574,7 @@ void main() {
     l += subgroupShuffleXor(l, 1u);
     const float inv = 1.0 / (l + 1e-30);
     const bool row_ok = srow < S;
-    const int yw = (q_base0 + (sg * 16 + lr) * q_rstep) >> 1;
+    const int yw = (y_base0 + (sg * 16 + lr) * y_rstep) >> 1;
 #define OUT(i) if (i < nd) { \
         coopMatStore(o##i, sPool, uint(scr), 4u, \
                      gl_CooperativeMatrixLayoutRowMajor); \

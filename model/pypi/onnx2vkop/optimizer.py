@@ -21,11 +21,15 @@ try:
     from . import numeric_audit
     from . import quant_format
     from .bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
+    from ._fuse import fuse_const_weight
+    from ._fuse import fuse_parallel_matmul
 except ImportError:  # flat-module layout
     from dag import Node, _init_byte_len
     import numeric_audit
     import quant_format
     from bf16_weights import bf16_bits_to_fp32, fp32_to_bf16_bits
+    from _fuse import fuse_const_weight
+    from _fuse import fuse_parallel_matmul
 
 
 def _env_int(name: str, default: int) -> int:
@@ -106,6 +110,40 @@ class ConstantFolder:
     }
 
     @staticmethod
+    def _constant_value(node):
+        """The value of an ONNX Constant node as an ndarray, in EVERY form.
+
+        ONNX spells a Constant eight ways and the tensor form (`value`) is only
+        the common one. The exporter picks `value_ints` for every small integer
+        list it emits -- Reshape targets, Reduce axes, Squeeze axes, Slice
+        bounds -- so reading `value` alone made those constants UNKNOWN: the
+        consumer simply never folded.
+
+        The H3 audio VAE is where this showed: all 33 weight-norm chains start
+        `Reshape(weight_v, Constant(value_ints=[-1]))`, so the norm's axis list
+        never resolved and 135 ReduceL2/Div/Mul weight expressions stayed in the
+        graph as live ops over 232 MiB of weights. `_eval`'s fallback made it
+        worse than not folding: it returned `np.array(0)` for a Constant it
+        could not read, and a *wrong* constant folds silently -- a test built
+        from the same spellings had `Reshape(W, [-1])` come out as the scalar 0.
+        """
+        for a in node.attribute:
+            if a.name == "value":
+                return numpy_helper.to_array(a.t)
+            # The scalar/list spellings below carry the dtype implicitly, which
+            # is why they are decoded to the type ONNX assigns (int64 / float32
+            # / string) rather than to whatever numpy picks.
+            if a.name == "value_int":
+                return np.array(a.i, dtype=np.int64)
+            if a.name == "value_ints":
+                return np.array(list(a.ints), dtype=np.int64)
+            if a.name == "value_float":
+                return np.array(a.f, dtype=np.float32)
+            if a.name == "value_floats":
+                return np.array(list(a.floats), dtype=np.float32)
+        return None
+
+    @staticmethod
     def _collect_constants(model):
         """收集所有已知常量值：initializer + Constant 节点。返回 {name: ndarray}。"""
         const = {}
@@ -119,9 +157,9 @@ class ConstantFolder:
                 pass
         for n in model.graph.node:
             if n.op_type == "Constant":
-                for a in n.attribute:
-                    if a.name == "value":
-                        const[n.output[0]] = numpy_helper.to_array(a.t)
+                value = ConstantFolder._constant_value(n)
+                if value is not None:
+                    const[n.output[0]] = value
         return const
 
     @staticmethod
@@ -197,10 +235,12 @@ class ConstantFolder:
             return default
 
         if op == "Constant":
-            for a in node.attribute:
-                if a.name == "value":
-                    return [numpy_helper.to_array(a.t)]
-            return [np.array(0)]
+            value = ConstantFolder._constant_value(node)
+            if value is None:
+                # Every other form (sparse_value, value_string, value_strings)
+                # is either unreadable here or has no consumer that folds.
+                raise NotImplementedError("Constant without a readable value")
+            return [value]
         if op == "Shape":
             return [np.array(ConstantFolder._shape_of(model, node.input[0]),
                             dtype=np.int64)]
@@ -216,9 +256,17 @@ class ConstantFolder:
             return [np.tile(const[node.input[0]],
                             const[node.input[1]].astype(int).tolist())]
         if op == "Expand":
+            # ONNX Expand's result is the BROADCAST of the input shape with the
+            # target, not the target: `Expand([1,1,12], [512,1,1])` is
+            # `[512,1,12]`. Using the target alone raised on every case where the
+            # two differ in rank-alignment, which is the majority shape of a
+            # filter broadcast, and where they happened to align it produced a
+            # WRONG value with no exception at all.
+            target = const[node.input[1]].astype(int).tolist()
             return [np.broadcast_to(
                 const[node.input[0]],
-                const[node.input[1]].astype(int).tolist()).copy()]
+                np.broadcast_shapes(const[node.input[0]].shape, target)
+            ).copy()]
         if op == "Concat":
             axis = _attr_i("axis", 0)
             return [np.concatenate(ins, axis=axis)]
@@ -1410,6 +1458,53 @@ class ConvWeightLayoutPass(OptimizationPass):
         return changed
 
 
+class ConstWeightFoldPass(OptimizationPass):
+    """Evaluate a pure-constant weight subgraph into one initializer.
+
+    The engine is `_fuse/fuse_const_weight.py`; this class is only the
+    registration. Read that module's docstring for the contract and the
+    measurement that motivated it (the H3 audio VAE's 135 weight-norm
+    expressions, which read 232 MiB of weights three times per forward).
+
+    Highest priority in CLEANUP, i.e. before every fusion: `fuse_conv_bn` skips
+    a Conv whose weight is not an initializer, `ConvWeightLayoutPass` annotates
+    nothing for one, and quantization -- after all passes -- cannot read one.
+    Folding first is what puts the weight where all three can see it.
+    """
+
+    def __init__(self, priority: int = 99):
+        super().__init__("fold_const_weight", priority, tier=PassTier.CLEANUP)
+
+    def apply(self, dag_model) -> int:
+        folded = fuse_const_weight.fold_weight_islands(dag_model)
+        if folded:
+            dag_model.build_dependencies()
+        return folded
+
+
+class CombineParallelMatMulPass(OptimizationPass):
+    """Merge sibling MatMuls that share an activation into one MatMul + Split.
+
+    The engine is `_fuse/fuse_parallel_matmul.py`; this class is only the
+    registration. Read that module's docstring for the contract, and
+    `tests/test_combine_parallel_matmul.py` for the alignment check that keeps
+    the merged weight's column order in step with the Split's widths.
+
+    Registered in MATMUL_EPILOGUE, i.e. after every epilogue fold has decided
+    what each MatMul's inputs mean and after quantization's own folds have run
+    their course: only a BARE two-input float MatMul is mergeable, so running
+    earlier would either merge a node that later grows a bias or decline a node
+    that later loses one.
+    """
+
+    def __init__(self, priority: int = 50):
+        super().__init__("combine_parallel_matmul", priority,
+                         tier=PassTier.MATMUL_EPILOGUE)
+
+    def apply(self, dag_model) -> int:
+        return fuse_parallel_matmul.combine_parallel_matmul(dag_model)
+
+
 class MultiRoundOptimizer:
     def __init__(self, max_rounds: int = None, skip: dict = None):
         self.passes: List[OptimizationPass] = []
@@ -1705,6 +1800,18 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
     def create_default_optimizer(max_rounds: int = None,
                                  skip: dict = None) -> MultiRoundOptimizer:
         optimizer = MultiRoundOptimizer(max_rounds=max_rounds, skip=skip)
+
+        # Weight-space constant folding, first in CLEANUP so it lands before
+        # every pass that reads a weight VALUE: fuse_conv_bn skips a Conv whose
+        # weight is not an initializer, ConvWeightLayoutPass annotates nothing
+        # for one, and quantization (after all passes) cannot read one. See
+        # _fuse/fuse_const_weight.py for the contract and the measurement.
+        optimizer.register_pass(ConstWeightFoldPass())
+
+        # Sibling projections (q/k/v, gate/up) -> one wide product + Split.
+        # MATMUL_EPILOGUE, so every epilogue fold has already decided what each
+        # MatMul's inputs mean: only a bare two-input float MatMul is mergeable.
+        optimizer.register_pass(CombineParallelMatMulPass())
 
         optimizer.register_pass(
             PatternBasedFusionPass(
@@ -3633,7 +3740,16 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
         # fused chain, so the chain used to break right at them.
         # tests/test_fused_op_codes.py holds this table to the shader's defines.
         "Abs": 17, "Log": 18, "Floor": 19, "Round": 20, "Sign": 23,
+        "Ceil": 26,
         "Softplus": 22,
+        # Sin/Cos: Snake (BigVGAN's `x + sin^2(ax)/a`, 127 sites on the audio
+        # VAE decoder) and every hand-written positional-encoding table are
+        # built from them, and without a code here the chain fuser stops at the
+        # sin -- each one stays its own dispatch and the
+        # `1 + 2*sin^2(ax)` half of Snake never joins it. The phase-chain rule
+        # in fp16_graph (a Sin/Cos phase stays fp32) reads the graph BEFORE the
+        # fusions, so it still sees the Sin/Cos nodes it must protect.
+        "Sin": 24, "Cos": 25, "Ceil": 26,
         # LeakyRelu reads its alpha from b's slot; the folder appends the
         # attribute value to the scalars block, so it is NOT a plain unary here
         # (see _FUSED_SCALAR_ATTR and fold_fuse_elemwise_chain).
@@ -3654,6 +3770,14 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
     _FUSED_MAX_REGS = 16
     _FUSED_MAX_OPS = 32
     _FUSED_MIN_CHAIN = 2  # don't fuse trivial 1-op chains (no dispatch saving)
+    # Ops with an OP_ code but NO standalone runtime kernel (no entry in
+    # shader_map.runtime_op_names(), so OpType::UNKNOWN and a refused
+    # conversion). A one-op chain is allowed for these: without it the op has
+    # nowhere to run at all. model/pypi/tests/test_fused_op_codes.py derives
+    # the set from shader_map, so a later kernel landing here fails loudly
+    # rather than keeping a pointless indirection.
+    _FUSED_ONLY_OP_CODES = frozenset(
+        {"Abs", "Exp", "Log", "Round", "Sign", "Ceil", "LeakyRelu"})
 
 
 
@@ -6232,7 +6356,7 @@ class Quantizer:
     def quantize_to_awq_weight_only(dag_model, group_size: int = 64,
                                     fmt: str = "int4", stats_path=None,
                                     alpha: float = 0.5, n_grid: int = 20,
-                                    exclude=None):
+                                    exclude=None, calib_percentile=None):
         """AWQ-scale the weights, then quantize each to `fmt`.
 
         `fmt` is any of -q's weight-only values (int8, fp8e4m3, fp8e5m2,
@@ -6253,10 +6377,16 @@ class Quantizer:
         carries s and lost its 1/s, which is the wrong model. A name in it is
         never multiplied, never folded, and therefore never in `scaled` -- so it
         stays at its source dtype and runs the wide kernel, AWQ included.
+
+        `calib_percentile` --awq-stats-percentile: which reduction over the
+        dumped rows produces each channel's magnitude. None/"absmax" is the
+        maximum (what every existing stats file holds); a number in (0, 100]
+        takes that percentile, so one outlier token cannot set the range.
         """
         from . import awq as awq_mod
 
-        stats = awq_mod.load_stats(stats_path) if stats_path else None
+        stats = (awq_mod.load_stats(stats_path, calib_percentile)
+                 if stats_path else None)
         scaled = awq_mod.apply(dag_model, group_size, fmt=fmt, stats=stats,
                                alpha=alpha, n_grid=n_grid, exclude=exclude)
         print(f"AWQ: {len(scaled)} weight(s) carry an AWQ scale; quantizing "
@@ -8237,17 +8367,41 @@ class PreQuantizedWeights:
         cols_axis = 1 if tb == 0 else 0
         n = dims[cols_axis]
         scale = PreQuantizedWeights._scale_array(scale_init, payload.name, label)
-        if scale.ndim != 1:
+        per_tensor = (scale.ndim == 0
+                      or (scale.ndim == 1 and scale.shape[0] == 1))
+        if scale.ndim > 1:
             raise ValueError(
                 f"'{payload.name}': {label} scale has rank {scale.ndim}. The "
-                f"{label} kernel walks one fp32 scale per output column, so neither "
-                f"a per-tensor scalar nor a blocked table has a kernel here."
+                f"{label} kernel walks one fp32 scale per output column, so a "
+                f"blocked table has no kernel here."
             )
+        if per_tensor:
+            # A per-tensor scale is broadcast to the per-column table the
+            # kernel reads. onnxruntime's quantize_static emits this by
+            # default (per_channel defaults to False), so refusing it would
+            # reject a default ORT QDQ export while accepting only the
+            # non-default per-channel one. Broadcasting one value over n
+            # columns is lossless.
+            PreQuantizedWeights._require_finite(scale, payload.name, label)
+            val = np.float32(scale.reshape(-1)[0])
+            dag_model.initializers[scale_init.name] = numpy_helper.from_array(
+                np.full((n,), val, dtype=np.float32), scale_init.name
+            )
+            PreQuantizedWeights._rewire(cs, node, payload, dims,
+                                        scale_init.name, [n])
+            return
         axis = PreQuantizedWeights._axis(node, 1, len(dims))
-        if axis != cols_axis or scale.shape[0] != n:
+        if axis != cols_axis:
             raise ValueError(
                 f"'{payload.name}': per-axis {label} scale indexes dim {axis} "
                 f"(length {scale.shape[0]}), but the kernel's scale indexes the "
+                f"output columns — dim {cols_axis} (length {n}) of a {dims} "
+                f"{'[K, N]' if tb == 0 else '[N, K]'} weight."
+            )
+        if scale.shape[0] != n:
+            raise ValueError(
+                f"'{payload.name}': per-axis {label} scale has "
+                f"{scale.shape[0]} entries, but the kernel's scale indexes the "
                 f"output columns — dim {cols_axis} (length {n}) of a {dims} "
                 f"{'[K, N]' if tb == 0 else '[N, K]'} weight."
             )

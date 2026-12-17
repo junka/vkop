@@ -479,6 +479,31 @@ class MatMulEpilogueFusionPasses:
 
     @staticmethod
     def match_col_bias(dag_model):
+        """MatMul(A, W) -> Add(bias[N]) with W float or int8/4-bit.
+
+        The folded node keeps the bias as an extra input, and WHICH input
+        depends on whether the weight carries a scale table:
+
+          quantized W: [A, W, bias, scale] -- the existing contract.
+          float W:     [A, W, bias] -- the same scratch + pack-pass bias,
+                       with no scale table to sit ahead of.
+
+        The float form deliberately does NOT take the kernel's epi_bias
+        epilogue, which also implements a per-output-column add. Every route
+        carrying epi_bias is excluded from split-K and from the cooperative-
+        matrix GEMM (core/KernelSelect.cpp), so folding onto it moves the GEMM
+        to fused_fp16: on the Qwen3-VL vision tower the 105 biased projections
+        took 102 ms against 49 ms for the unfolded graph (a separate Add each).
+        The pack pass costs the dispatch the Add cost and keeps every route, so
+        the fold is dispatch-neutral rather than a 2x regression. 16-bit
+        activations only, and N % 8 == 0 (the pack pass writes four product
+        columns per output word).
+
+        Measured on the Qwen3-VL vision tower: 102 such Adds reach the final
+        graph, 92 below a MatMul (the MLP's 3-deep Gemms and the qkv/proj
+        projections, all lowered by lower_gemm_to_matmul). Each was its own
+        dispatch and its own graph level.
+        """
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
             dag_model)
         deferred = getattr(dag_model, "deferred_weights", {}) or {}
@@ -509,11 +534,35 @@ class MatMulEpilogueFusionPasses:
             if wp is not None and wp.op_type == "Transpose":
                 wname = wp.inputs[0]["name"]
             e = deferred.get(wname)
-            if e is None or e.get("quant") not in ("int8", "int4"):
+            quant = (e or {}).get("quant")
+            if e is not None and quant in ("int8", "int4"):
+                # A quantized fold carries a scale table, so the bias sits
+                # ahead of it. Only the rank-2 [A, W, bias, scale] contract
+                # exists; the deferred entry does not record the payload's
+                # rank, so let the runtime refuse one it cannot serve rather
+                # than guess here.
+                matches.append({"mm": mm, "add": add, "bias_arr": arr,
+                                "float_weight": False})
                 continue
-            matches.append({"mm": mm, "add": add, "bias_arr": arr})
+            # Float weight: [A, W, bias] on the col_bias pack-pass contract.
+            # N % 8 == 0 is the pack pass's four-columns-per-word geometry
+            # (the quantized form has the same requirement, enforced on the
+            # runtime side); a 16-bit activation because no fp32 route reads
+            # that fp32 bias table into its packed half output.
+            wshape = list(mm.inputs[1].get("shape") or [])
+            if len(wshape) != 2:
+                continue
+            if (n % 8) != 0:
+                continue
+            act_dtype = mm.inputs[0].get("dtype")
+            if act_dtype not in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                continue
+            matches.append({"mm": mm, "add": add, "bias_arr": arr,
+                            "float_weight": True})
         if matches:
-            print(f"[fuse_col_bias] {len(matches)} MatMul + column bias")
+            nf = sum(1 for m in matches if m["float_weight"])
+            print(f"[fuse_col_bias] {len(matches)} MatMul + column bias "
+                  f"({nf} float weight, {len(matches) - nf} quantized)")
         return matches
 
     @staticmethod
@@ -522,16 +571,30 @@ class MatMulEpilogueFusionPasses:
         if mm.name not in dag_model.nodes or add.name not in dag_model.nodes:
             return False
         bname = mm.name + "_col_bias"
+        float_weight = match.get("float_weight", False)
+        n = int(match["bias_arr"].shape[0])
+        # inputs[2] either way, and always an fp32 [N] table: the pack pass
+        # reads it as float and adds it after rounding the product to the
+        # activation's width, exactly like a separate Add would. (The epi_bias
+        # route would need it pre-packed as half2/bf16x2, but that route is
+        # not taken -- see match_col_bias.)
         dag_model.initializers[bname] = numpy_helper.from_array(
             np.ascontiguousarray(match["bias_arr"], dtype=np.float32), bname)
-        n = int(match["bias_arr"].shape[0])
-        fused = Node(
-            op_type="MatMul", name=mm.name + "_cb",
-            attributes=dict(mm.attributes, col_bias=[1]),
-            inputs=mm.inputs[:2] + [{"name": bname, "shape": [n],
-                                     "dtype": TensorProto.FLOAT}]
-            + mm.inputs[2:],
-            outputs=add.outputs[:])
+        bias_in = {"name": bname, "shape": [n], "dtype": TensorProto.FLOAT}
+        if float_weight:
+            # Same col_bias contract as the quantized form; only the absence of
+            # a trailing scale table differs.
+            fused = Node(
+                op_type="MatMul", name=mm.name + "_cb",
+                attributes=dict(mm.attributes, col_bias=[1]),
+                inputs=mm.inputs[:2] + [bias_in],
+                outputs=add.outputs[:])
+        else:
+            fused = Node(
+                op_type="MatMul", name=mm.name + "_cb",
+                attributes=dict(mm.attributes, col_bias=[1]),
+                inputs=mm.inputs[:2] + [bias_in] + mm.inputs[2:],
+                outputs=add.outputs[:])
         del dag_model.nodes[mm.name]
         del dag_model.nodes[add.name]
         dag_model.nodes[fused.name] = fused

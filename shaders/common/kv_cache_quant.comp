@@ -144,7 +144,13 @@ void copy_cache_f8(int cwg) {
         // Fresh rows, batch 0 (the host requires B == 1 with a cache). They are
         // fp16 rows of D/2 words; this lane owns elements [4w, 4w+4), i.e. half2
         // words 2w and 2w+1.
-        int krow = (h * uA.seq + (j - dyn_kv_past())) * (D >> 1) + (w << 1);
+        // Per-operand layout (seq_layout.comp): the fresh source rows follow
+        // K's or V's own [H,S,D]/[S,H,D] order.
+        int jr = j - dyn_kv_past();
+        bool major = (c == 0) ? seq_k_major(uA.seq_major)
+                              : seq_v_major(uA.seq_major);
+        int krow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
+                   (w << 1);
         // Two packed half2 words unpacked into scalars rather than vec2: the
         // branch-assigned vec2 form makes MoltenVK's MSL compile fail with an
         // ICE on GCN (VK_ERROR_INITIALIZATION_FAILED, "Compiler encountered an
@@ -223,7 +229,11 @@ void copy_cache_nv(int cwg) {
     }
 
     // Fresh row, batch 0: D/2 half2 words; this quad is words [32*qd, +32).
-    int hrow = (h * uA.seq + (j - dyn_kv_past())) * (D >> 1) + qd * 32;
+    int jr = j - dyn_kv_past();
+    bool major = (c == 0) ? seq_k_major(uA.seq_major)
+                          : seq_v_major(uA.seq_major);
+    int hrow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
+               qd * 32;
     float gs = uA.cache_scale;
     uint scale_word = 0u;
     for (int b = 0; b < 4; ++b) {

@@ -1360,12 +1360,35 @@ class NormFusionPasses:
                 continue
             if len(add_node.inputs) != 2 or len(add_node.outputs) != 1:
                 continue
-            # The Add's output must have exactly one consumer: this
-            # LayerNormalization. Otherwise the residual is still live and
-            # deleting the Add strands it.
-            cons = consumers.get(add_node.outputs[0]["name"], [])
-            if len(cons) != 1 or cons[0][0].name != ln_node.name:
+            # Where the Add's output goes decides which fold this is:
+            #
+            #   * only this LayerNormalization -- the plain skip fold, the Add
+            #     disappears and `x + skip` never materializes;
+            #   * also the block's NEXT residual Add (the pre-norm shape: the
+            #     residual stream is live for both readers) -- `residual` mode,
+            #     where the op writes BOTH y and x+skip. Before LayerNorm grew
+            #     that second output this shape could only be rejected, and it
+            #     is the common one: 45 of 52 LayerNorms on the Qwen3-VL vision
+            #     tower. RMSNorm's residual=1 mode has covered the LLM half.
+            #
+            # A consumer that is neither is a reader the fold would delete, so
+            # that shape stays unmatched.
+            add_out = add_node.outputs[0]
+            cons = consumers.get(add_out["name"], [])
+            residual_readers = [c for c in cons if c[0].name != ln_node.name]
+            if not cons:
                 continue
+            is_residual = False
+            if residual_readers:
+                # Every other reader must be an Add (the next residual sum);
+                # anything else (a graph output, a MatMul) needs the tensor
+                # under its own name, which the op no longer writes.
+                if not all(c[0].op_type == "Add" for c in residual_readers):
+                    continue
+                if any(o.get("name") == add_out["name"]
+                       for o in getattr(dag_model, "outputs", [])):
+                    continue
+                is_residual = True
 
             matches.append({
                 "add_node": add_node,
@@ -1378,7 +1401,12 @@ class NormFusionPasses:
                 # inputs[0] stays X.
                 "inputs": ([add_node.inputs[0]] + ln_node.inputs[1:]
                            + [add_node.inputs[1]]),
-                "output": ln_node.outputs[:],
+                # residual mode appends the Add's own output tensor, which the
+                # op now writes as its second output. The Add's readers keep
+                # resolving because the name is unchanged.
+                "output": (ln_node.outputs[:] + [add_out] if is_residual
+                           else ln_node.outputs[:]),
+                "residual": is_residual,
                 "epsilon": ln_node.attributes.get("epsilon", 1e-5),
                 "axis": ln_node.attributes.get("axis", -1),
             })
@@ -1387,14 +1415,24 @@ class NormFusionPasses:
 
     @staticmethod
     def fold_skip_layernorm(dag_model, match) -> bool:
-        """Fold Add -> LayerNormalization into a 4-input LayerNormalization."""
+        """Fold Add -> LayerNormalization into a 4-input LayerNormalization.
+
+        In `residual` mode the fused node has TWO outputs, [y, x+skip], and the
+        Add's own output tensor becomes the second one (see
+        match_skip_layernorm). The runtime writes both in the same pass
+        (LayerNormPC::residual_out), which is what RMSNorm's residual=1 mode
+        already did.
+        """
         add_node = match["add_node"]
         ln_node = match["ln_node"]
 
+        attributes = {"epsilon": match["epsilon"], "axis": match["axis"]}
+        if match.get("residual"):
+            attributes["residual"] = 1
         fused = Node(
             op_type="LayerNormalization",
             name=f"SkipLayerNorm_fused_{ln_node.name}",
-            attributes={"epsilon": match["epsilon"], "axis": match["axis"]},
+            attributes=attributes,
             inputs=match["inputs"],
             outputs=match["output"],
         )

@@ -314,10 +314,22 @@ _MIXED_WIDTH_OPS = {"FusedElemwise"}
 _VARIANCE_CHAIN = ("Pow", "Reduce", "FusedElemwise")
 
 # What a Sin/Cos phase is computed from (see GraphFp16._hold_phase_chains).
+# FusedElemwise is here for the two reasons its result may need to stay wide:
+# the exported phase (t*1000*freq) and -- since Sin/Cos became chainable
+# opcodes -- the pointwise program that computes it (see
+# GraphFp16._hold_fused_narrow_phase).
 _PHASE_OPS = {"FusedElemwise", "Mul", "Add", "Sub", "Div", "Neg", "Unsqueeze",
               "Squeeze", "Reshape", "Expand", "Concat", "Transpose", "MatMul",
               "Gather", "Slice", "Cast", "Where"}
 _PHASE_CONE_MAX = 32
+
+# FusedElemwise op codes OP_SIN / OP_COS (shaders/buffer/fused_elemwise.comp,
+# mirrored by optimizer.FusionOptimizer._FUSED_OP_CODES). Duplicated as plain
+# ints because fp16_graph must not import the optimizer (the optimizer imports
+# this module); model/pypi/tests/test_fused_op_codes.py holds them to the
+# shader's #defines.
+_FUSED_SIN = 24
+_FUSED_COS = 25
 
 # Largest finite half. Past this a value rounds to Inf, and the fp16 kernels
 # have no saturation path -- the reference exporter does the same and calls it
@@ -511,6 +523,19 @@ class GraphFp16:
             for i in _QDQ_METADATA_SLOTS.get(node.op_type, ()):
                 if i < len(node.inputs):
                     candidates.discard(node.inputs[i].get("name"))
+        # A `col_bias` MatMul's bias (and the per-column scale after it) is an
+        # fp32 table the pack pass reads with `as_tensor<float>`, never
+        # activation data: dropping it from the candidates is what keeps the
+        # payload fp32 when the graph around it goes half. (The bf16 pass has
+        # the same rule -- _BF16_OTHER_FLOAT_SLOTS + the cb_w exemption in
+        # _apply_bf16_casts.)
+        for node in dag_model.nodes.values():
+            if node.op_type != "MatMul" or not _set(
+                    node.attributes.get("col_bias")):
+                continue
+            for i in (2, 3):
+                if i < len(node.inputs):
+                    candidates.discard(node.inputs[i].get("name"))
         return candidates
 
     @staticmethod
@@ -566,6 +591,24 @@ class GraphFp16:
             if slots is None:
                 continue
             group_of[node.name] -= {node.inputs[i].get("name") for i in slots
+                                    if i < len(node.inputs)}
+        # The column bias of a `col_bias` MatMul is read by the pack pass as an
+        # fp32 table (`core::as_tensor<float>(inputs[2])` in ops/Matmul.hpp's
+        # execute_core scratch branch, consumed by matmul_swiglu_pack.comp),
+        # whatever width the product around it runs at. It is
+        # therefore NOT part of the node's "one shader over all of these" unit:
+        # leaving it in would downcast the [N] table to fp16 with the
+        # activation and the runtime would read a half tensor as floats. The
+        # bf16 pass already exempts the same two slots for the same reason
+        # (_BF16_OTHER_FLOAT_SLOTS + the cb_w rule in _apply_bf16_casts); this
+        # is the fp16 half of that contract. Slots: 2 is the bias, 3 the
+        # per-column scale a quantized fold puts after it.
+        for node in dag_model.nodes.values():
+            if node.op_type != "MatMul" or not _set(
+                    node.attributes.get("col_bias")):
+                continue
+            group_of[node.name] -= {node.inputs[i].get("name")
+                                    for i in (2, 3)
                                     if i < len(node.inputs)}
         touched: Dict[str, List[str]] = {}
         for node_name, group in group_of.items():
@@ -647,6 +690,8 @@ class GraphFp16:
         if half != "bf16":
             GraphFp16._hold_phase_chains(dag_model, candidates, force,
                                          blockers)
+            GraphFp16._hold_fused_narrow_phase(dag_model, candidates, force,
+                                               blockers)
 
         # Ops whose operands are independent widths: a forced input says
         # nothing about the others, so it must not propagate.
@@ -764,6 +809,60 @@ class GraphFp16:
             force(cone, f"phase of {node.op_type} '{node.name}': fp16 cannot "
                         "hold t*freq")
             blockers.setdefault(node.name, f"{node.op_type}: phase held in FP32")
+            held += 1
+        return held
+
+    @staticmethod
+    def _hold_fused_narrow_phase(dag_model, candidates, force, blockers) -> int:
+        """Keep a FusedElemwise whose program contains a Sin/Cos in FP32.
+
+        Sin and Cos became chainable opcodes (fused_elemwise.comp OP_SIN=24 /
+        OP_COS=25) so Snake (`x + sin^2(ax)/a`) and every written-out
+        sinusoidal table stop paying one dispatch per triangle function. But a
+        fused chain hides the sinusoid from _hold_phase_chains, which is the
+        rule that keeps a phase out of fp16 -- it looks for a node whose
+        op_type is Sin/Cos, and after fusion there is no such node.
+
+        Half is fine for a bare sin. It is NOT fine for the two shapes this
+        pattern always appears in:
+
+          * sin^2: the identity Snake evaluates, `0.5 - 0.5*cos(2x)`, is
+            6.3e-5 at x = 0.01, and fp16's spacing near 1 is 2.4e-4 -- the
+            square is not representable at all, so the result is a rounding
+            random walk over [0, 1] rather than a small angle;
+          * a React/Snake style `x + sin(ax)^2 / a` divides by a, so even the
+            half-typed sin's 5e-4 relative error lands in the output at full
+            weight instead of being band-limited.
+
+        So: a FusedElemwise program containing OP_SIN/OP_COS is declared FP32
+        at its OUTPUT. That is enough and is cheap -- a FusedElemwise reads
+        every leaf at its own width (per-input dtype codes) and computes in
+        fp32 registers, so the phase chain itself stays half as it was, the
+        program runs wide, and the graph's own Cast back to the graph width
+        follows a node later. Before the fold, the same protection came from
+        _hold_phase_chains seeing the standalone Sin/Cos.
+
+        Deliberately wider than "only when squared": telling `sin(x)` from
+        `sin^2(x)` inside a register program means tracking self-multiplies
+        through the whole chain, and the cost of being wide here is one node's
+        width, not the graph's (a FusedElemwise is a leaf-input kernel, so the
+        declaration stops at it).
+        """
+        held = 0
+        for node in dag_model.nodes.values():
+            if node.op_type != "FusedElemwise":
+                continue
+            ops = node.attributes.get("ops") or []
+            # 4 ints per program word: (op_code, dst, a, b).
+            codes = {int(ops[i]) for i in range(0, len(ops) - 3, 4)}
+            if not (codes & {_FUSED_SIN, _FUSED_COS}):
+                continue
+            out = node.outputs[0].get("name") if node.outputs else None
+            if out not in candidates:
+                continue
+            force({out}, f"Sin/Cos in FusedElemwise '{node.name}': a squared "
+                         "sinusoid is below fp16's resolution")
+            blockers.setdefault(node.name, "sin/cos: sinusoid held in FP32")
             held += 1
         return held
 
@@ -908,6 +1007,14 @@ class GraphFp16:
             for i in _FP16_OTHER_WIDTH_SLOTS.get(node.op_type, ()):
                 if i < len(node.inputs):
                     exempt.add(node.inputs[i].get("name"))
+            # Same argument for a `col_bias` MatMul's fp32 bias (and the
+            # per-column scale a quantized fold puts after it): the pack pass
+            # reads both as float whatever width the product runs at.
+            if node.op_type == "MatMul" and _set(
+                    node.attributes.get("col_bias")):
+                for i in (2, 3):
+                    if i < len(node.inputs):
+                        exempt.add(node.inputs[i].get("name"))
             wide, narrow = [], []
             halves16, halvesbf = [], []
             for entry in list(node.inputs) + list(node.outputs):

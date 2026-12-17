@@ -571,6 +571,103 @@ TEST(MatMulTest, MatMulEpilogueScaleBias) {
     }
 }
 
+// A DENSE column bias: MatMul(A[M,K], B[K,N]) + bias[N] with a 2-D A, which is
+// what the converter's fuse_col_bias writes for a float weight (the qkv/proj/
+// mlp projections of every transformer block). The attention test above covers
+// the 3-D broadcast-over-heads indexing; this one pins the rank-1 case, where
+// M and the batch are real and the bias must only advance along the column.
+namespace {
+template <typename T>
+class MatMulColBiasTest : public TestCase<T> {
+public:
+    int M, K, N;
+    std::shared_ptr<Tensor<T>> inputa, inputb, output;
+    // The bias is an fp32 [N] table on the col_bias contract: the pack pass
+    // reads it with as_tensor<float> whatever width the product around it
+    // runs at, so it is NOT an activation tensor and must not be half.
+    std::shared_ptr<Tensor<float>> bias;
+    std::shared_ptr<Tensor<T>> logits;
+
+    MatMulColBiasTest(int M, int K, int N)
+        : TestCase<T>("MatMul"), M(M), K(K), N(N) {
+        inputa = std::make_shared<Tensor<T>>(std::vector<int>{M, K});
+        inputb = std::make_shared<Tensor<T>>(std::vector<int>{K, N});
+        bias = std::make_shared<Tensor<float>>(std::vector<int>{N});
+        output = std::make_shared<Tensor<T>>(std::vector<int>{M, N});
+
+        auto ta = torch::randn({M, K}, this->getTorchConf());
+        auto tb = torch::randn({K, N}, this->getTorchConf());
+        // The bias is an fp32 [N] table (see the member comment), so it is
+        // generated in fp32 whatever the activation width is.
+        auto tbias = torch::randn({N}, torch::TensorOptions().dtype(
+            torch::kFloat32));
+        auto ref = torch::matmul(ta, tb) + tbias;
+        this->fillTensorFromTorch(inputa, ta);
+        this->fillTensorFromTorch(inputb, tb);
+        this->fillTensorFromTorch(bias, tbias);
+        // The fp32 addend promotes `ref` to fp32; the output tensor is the
+        // activation's width, so hand it back the half it expects.
+        this->fillTensorFromTorch(output,
+                                  ref.to(this->getTorchConf().dtype()));
+        logits = std::make_shared<Tensor<T>>(true);
+        logits->resize(std::vector<int>{M, N});
+        this->fillTensorFromTorch(logits,
+                                  ref.to(torch::kFloat16).to(torch::kFloat16));
+    }
+
+    bool verify_output(const std::unique_ptr<vkop::ops::Operator> &op, int idx,
+                       const std::shared_ptr<vkop::core::ITensor> &out_t,
+                       const std::shared_ptr<vkop::core::ITensor> &exp_t)
+        override {
+        auto out = vkop::core::as_tensor<T>(out_t);
+        auto lg = vkop::core::as_tensor<T>(logits);
+        for (int i = 0; i < out->num_elements(); i++) {
+            float ov = vkop::core::ITensor::fp16_to_fp32((*out)[i]);
+            float lv = vkop::core::ITensor::fp16_to_fp32((*lg)[i]);
+            if (std::isnan(ov)) {
+                LOG_ERROR("col-bias MatMul NaN at %d, expected %f", i, lv);
+                return false;
+            }
+            // A dropped bias or one indexed by the row moves an element by an
+            // O(1) amount; only the final fp16 rounding is allowed here.
+            float band = 0.005F + 0.01F * std::abs(lv);
+            if (std::abs(ov - lv) > band) {
+                LOG_ERROR("col-bias MatMul Fail (%d): %f vs fp16 ref %f "
+                          "(band %f)", i, ov, lv, band);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+} // namespace
+
+TEST(MatMulTest, DenseColumnBiasEpilogue) {
+    // fuse_col_bias's float-weight form: [A, B, bias] with col_bias=1 and an
+    // fp32 [N] bias, finished by the pack pass. Covers M == 1 (decode) and
+    // M > 1 (prefill), and both an N that divides the pack pass's 8-column
+    // groups and one that is a multiple of 8 but not of 32.
+    vkop::tests::ScopedBufferBackend buffer;
+    const std::vector<std::tuple<int, int, int>> cases = {
+        {1, 32, 16},
+        {4, 32, 16},
+        {3, 64, 8},
+        {8, 128, 24},
+        {5, 96, 40},
+    };
+    for (const auto &c : cases) {
+        auto [M, K, N] = c;
+        MatMulColBiasTest<uint16_t> t(M, K, N);
+        std::unordered_map<std::string, std::string> attr = {
+            {"col_bias", "1"},
+        };
+        EXPECT_TRUE(t.run_test({t.inputa, t.inputb, t.bias}, {t.output},
+            [&attr](std::unique_ptr<vkop::ops::Operator> &op) {
+                op->setAttribute(attr);
+            })) << "M=" << M << " K=" << K << " N=" << N;
+    }
+}
+
 // Plan B: fused QK^T + scale/bias epilogue + Softmax. The MatMul kernel does
 // the K-dot, applies epi_scale*result + epi_bias[col], then an in-kernel online
 // softmax (per-row max -> sum-of-exp -> normalize) and stores exp(x-max)/sum.

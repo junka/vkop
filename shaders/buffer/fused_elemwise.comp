@@ -97,6 +97,14 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define OP_LEAKY    21  // unary, leaky_relu(a, alpha) — alpha in b's slot
 #define OP_SOFTPLUS 22  // unary, log(1 + exp(a)) with the large-a shortcut
 #define OP_SIGN     23  // unary, sign(a)
+// Trigonometry. Snake (BigVGAN's `x + sin^2(ax)/a`, the audio VAE's 127 sites)
+// and every hand-written positional-encoding table are built from Sin/Cos, and
+// without them the chain fuser stops at the sin and leaves it a separate
+// dispatch. Not to be confused with the RotaryEmbedding op, which computes its
+// own cos/sin in a dedicated kernel.
+#define OP_SIN      24  // unary, sin(a)
+#define OP_COS      25  // unary, cos(a)
+#define OP_CEIL     26  // unary, ceil(a) -- Round's sibling in quant/dequant code
 
 #ifdef BDA
 #extension GL_EXT_buffer_reference : require
@@ -233,6 +241,9 @@ float apply_op(int oc, float av, float bv) {
     if (oc == OP_SOFTPLUS) return av > 20.0 ? av + log(1.0 + exp(-av))
                                             : log(1.0 + exp(av));
     if (oc == OP_SIGN)     return av > 0.0 ? 1.0 : (av < 0.0 ? -1.0 : 0.0);
+    if (oc == OP_SIN)      return sin(av);
+    if (oc == OP_COS)      return cos(av);
+    if (oc == OP_CEIL)     return ceil(av);
     return 0.0;
 }
 
@@ -448,6 +459,9 @@ vec2 apply_op2(int oc, vec2 av, vec2 bv) {
         av.y > 20.0 ? av.y + log(1.0 + exp(-av.y)) : log(1.0 + exp(av.y)));
     if (oc == OP_SIGN)     return vec2(av.x > 0.0 ? 1.0 : (av.x < 0.0 ? -1.0 : 0.0),
                                        av.y > 0.0 ? 1.0 : (av.y < 0.0 ? -1.0 : 0.0));
+    if (oc == OP_SIN)      return sin(av);
+    if (oc == OP_COS)      return cos(av);
+    if (oc == OP_CEIL)     return ceil(av);
     return vec2(0.0);
 }
 

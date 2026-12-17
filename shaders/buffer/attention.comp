@@ -1,6 +1,7 @@
 #version 450 core
 #include "../common/subgroup_reduce.comp"
 #include "../common/bf16.comp"
+#include "../common/seq_layout.comp"
 
 // Fused Attention (SSBO/fp16+fp32), tiled / online-softmax form. One workgroup
 // per query row (b, h, s): grid = (B*H*S, 1, 1). Computes
@@ -154,7 +155,9 @@ layout(push_constant) uniform PC_ATTN {
     int ring_head;    // physical slot of logical row 0 (0 when ring == 0)
     float cache_scale; // fp8 cache scale (dequant multiplies, quant divides)
     int cache_fp8;    // 0 compute-dtype cache, 1 E4M3 bytes, 2 NVFP4 rows
-    int seq_major;    // 0/1: Q/K/V are [B,S,H,D] and Y is written the same way
+    int seq_major;    // per-operand layout mask (seq_layout.comp): 0 = all
+                      // [B,H,S,D], 1 = all [B,S,H,D], else bit0 Q / bit1 K /
+                      // bit2 V / bit3 Y are [B,S,H,D]
     int v_base_extra; // elements added to V's row base: comp*Hkv*D for a
                       // component read of the vision tower's [S,C,Hkv,D] qkv
                       // tensor, 0 otherwise
@@ -648,8 +651,13 @@ void copy_cache(int cwg) {
         word = uCacheIn
                    .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
     } else {
-        // Fresh rows, batch 0 (the host requires B == 1 with a cache).
-        int off = (h * uA.seq + (j - dyn_kv_past())) * R + w;
+        // Fresh rows, batch 0 (the host requires B == 1 with a cache). The
+        // cursor is this operand's own [H,S,D]/[S,H,D] layout (seq_layout.comp).
+        int jr = j - dyn_kv_past();
+        bool major = (c == 0) ? seq_k_major(uA.seq_major)
+                              : seq_v_major(uA.seq_major);
+        int off = major ? (jr * nkv + h) * R + w
+                        : (h * uA.seq + jr) * R + w;
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
     uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
@@ -678,8 +686,9 @@ void combine_partials() {
         int s = row % S;
         int h = (row / S) % H;
         int b = row / (S * H);
-        int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
-                                         : ((b * H + h) * S + s) * D;
+        int y_base = seq_y_major(uA.seq_major)
+                         ? ((b * S + s) * H + h) * D
+                         : ((b * H + h) * S + s) * D;
         int base = row * KS * PD;
         float M = ATTN_M_INIT;
         float L = 0.0;
@@ -701,7 +710,7 @@ void combine_partials() {
             a1 += uPart.data[pk + 3 + d0] * w;
         }
         float inv = 1.0 / (L + 1e-30);
-        int y_off = q_base + d0;
+        int y_off = y_base + d0;
 #ifdef FP16
         uOutput.data[y_off >> 1] = enc2(vec2(a0 * inv, a1 * inv));
 #else
@@ -758,14 +767,17 @@ void attend() {
     int h_kv = h / uA.rep;
 
     // ---- stage the Q row (every lane needs all of it) ----
-    // Q/K/V/Y are [B,H,S,D] by default, or [B,S,H,D] when seq_major is set —
-    // the layout the producer already holds, which is what lets the converter
-    // drop the head-reorder Transpose that would otherwise exist only to hand
-    // this kernel its native order. A row is D contiguous elements either way;
-    // what changes is its base address and the step between consecutive kv
-    // positions, so the load/store patterns are untouched.
-    int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
-                                     : ((b * H + h) * S + s) * D;
+    // Q/K/V/Y are [B,H,S,D] natively, or each [B,S,H,D] where seq_major's
+    // per-operand bit says so (seq_layout.comp) -- the layout the producer
+    // already holds, which is what lets the converter drop the head-reorder
+    // Transpose that would otherwise exist only to hand this kernel its native
+    // order. A row is D contiguous elements either way; what changes is its
+    // base address and the step between consecutive kv positions, so the
+    // load/store patterns are untouched. Q, K, V and Y each carry their own
+    // layout: a RoPE'd Q/K come head-major while V comes straight out of a
+    // Reshape seq-major.
+    int q_base = seq_q_major(uA.seq_major) ? ((b * S + s) * H + h) * D
+                                           : ((b * H + h) * S + s) * D;
     for (int d = lid; d < D; d += 256) {
         sQ[d] = LOADF(uQ, q_base + d);
     }
@@ -776,17 +788,22 @@ void attend() {
     // at j - kv_past. Element offsets; LOADF folds the fp16 >>1. K/V hold
     // kv_new rows per head — kv without a cache, S with one.
     int kv_new = kv - kv_past;
-    int k_base = (uA.seq_major != 0)
+    int k_base = seq_k_major(uA.seq_major)
                      ? (b * kv_new * uA.kv_heads + h_kv) * D
                      : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    int v_base = k_base + uA.v_base_extra;
+    int v_base = seq_v_major(uA.seq_major)
+                     ? (b * kv_new * uA.kv_heads + h_kv) * D
+                     : ((b * uA.kv_heads + h_kv) * kv_new) * D;
+    v_base += uA.v_base_extra;
     // Elements between two consecutive kv positions of one head. D in the
     // native [.., S, D] order, a whole head stride when the seq axis leads.
-    int kv_step = (uA.seq_major != 0) ? uA.kv_heads * D : D;
-    // V's own step. Identical to K's unless V is read as a component of the
-    // vision tower's [S,C,Hkv,D] qkv tensor, where consecutive positions are
-    // C*Hkv*D apart instead of Hkv*D. (v_step_extra is 0 when not.)
-    int v_step = kv_step + uA.v_step_extra;
+    int kv_step = seq_k_major(uA.seq_major) ? uA.kv_heads * D : D;
+    // V's own step. Same rule on its own layout, plus the component term when V
+    // is read out of the vision tower's [S,C,Hkv,D] qkv tensor (0 otherwise).
+    int v_step = seq_v_major(uA.seq_major)
+                     ? uA.kv_heads * D
+                     : D;
+    v_step += uA.v_step_extra;
     int c_base = (h_kv * uA.src_stride) * D; // c = 0 (K); V adds nkv rows
     int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S; // absolute position of query row s is past + s
@@ -964,7 +981,12 @@ void attend() {
     if (lid < n_pair) {
         int d0 = lid * 2;
         float inv = 1.0 / (l + 1e-30);
-        int y_off = q_base + d0;
+        // Y's own layout: when the converter drops the undo Transpose this is
+        // the seq-major [B,S,H,D] the next op (o_proj's Reshape) expects,
+        // which need not match Q's layout.
+        int y_off = (seq_y_major(uA.seq_major)
+                         ? ((b * S + s) * H + h) * D
+                         : ((b * H + h) * S + s) * D) + d0;
 #ifdef FP16
         uOutput.data[y_off >> 1] = enc2(vec2(o0 * inv, o1 * inv));
 #else
@@ -1007,9 +1029,12 @@ void attend2() {
     int h = h_kv * uA.rep; // rep == 2, so the group is (h, h + 1)
 
     // ---- stage both Q rows ----
-    int q_head_step = (uA.seq_major != 0) ? D : S * D;
-    int q_base = (uA.seq_major != 0) ? ((b * S + s) * H + h) * D
-                                     : ((b * H + h) * S + s) * D;
+    // The head step follows this operand's own layout: D between adjacent
+    // heads in the seq-major [B,S,H,D] (heads are contiguous within a row) and
+    // a whole S*D seq block in the native [B,H,S,D] (heads are the outer axis).
+    int q_head_step = seq_q_major(uA.seq_major) ? D : S * D;
+    int q_base = seq_q_major(uA.seq_major) ? ((b * S + s) * H + h) * D
+                                           : ((b * H + h) * S + s) * D;
     for (int d = lid; d < D; d += 256) {
         sQ[d] = LOADF(uQ, q_base + d);
         sQ2[d] = LOADF(uQ, q_base + q_head_step + d);
@@ -1017,12 +1042,16 @@ void attend2() {
     barrier();
 
     int kv_new = kv - kv_past;
-    int k_base = (uA.seq_major != 0)
+    int k_base = seq_k_major(uA.seq_major)
                      ? (b * kv_new * uA.kv_heads + h_kv) * D
                      : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    int v_base = k_base + uA.v_base_extra;
-    int kv_step = (uA.seq_major != 0) ? uA.kv_heads * D : D;
-    int v_step = kv_step + uA.v_step_extra;
+    int v_base = seq_v_major(uA.seq_major)
+                     ? (b * kv_new * uA.kv_heads + h_kv) * D
+                     : ((b * uA.kv_heads + h_kv) * kv_new) * D;
+    v_base += uA.v_base_extra;
+    int kv_step = seq_k_major(uA.seq_major) ? uA.kv_heads * D : D;
+    int v_step = seq_v_major(uA.seq_major) ? uA.kv_heads * D : D;
+    v_step += uA.v_step_extra;
     int c_base = (h_kv * uA.src_stride) * D;
     int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S;

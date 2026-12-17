@@ -633,6 +633,44 @@ def test_a_sin_on_a_long_activation_chain_is_not_a_phase():
     assert "x" in plan["domain"] and "out" in plan["domain"]
 
 
+def test_a_fused_snake_chain_is_declared_fp32():
+    """Sin/Cos are chainable opcodes now, so Snake folds into ONE dispatch --
+    and a fused chain hides the sinusoid from _hold_phase_chains, which looks
+    for a node whose op_type is Sin/Cos.
+
+    Snake is `x + sin^2(ax)/a`: the square (`0.5 - 0.5*cos(2x)`, or just
+    sin*sin) is 6.3e-5 at x=0.01 while fp16's spacing near 1 is 2.4e-4, so a
+    half-typed square is a rounding random walk rather than a small angle.
+    The folded node is therefore forced FP32 at its output. Only that node:
+    a FusedElemwise reads each leaf at its own width, so the phase chain stays
+    half and the declaration does not drag the graph wide."""
+    fe = node("FusedElemwise", "snake", ["a", "x"], ["out"],
+              ops=[3, 1, 0, 1, 24, 2, 1, 0, 3, 1, 2, 2])
+    down = node("Cast", "down", ["out"], [ref("o16", F16)], to=F16)
+    mm = node("MatMul", "mm", [ref("o16", F16), "W"], ["h"])
+    m = build([fe, down, mm], inputs=["x"], outputs=["h"],
+              initializers={"W": numpy.ones((16, 4), numpy.float32),
+                            "a": numpy.ones((1,), numpy.float32)})
+    plan = GraphFp16.plan(m)
+    assert "out" in plan["forced"], plan["forced"]
+    assert "h" in plan["domain"], plan["domain"]
+    assert not plan["conflicts"]
+
+
+def test_a_fused_chain_without_sin_or_cos_stays_half():
+    """The guard is the sinusoid, not FusedElemwise: a plain pointwise chain
+    is exactly what the fp16 domain exists to make half-typed."""
+    fe = node("FusedElemwise", "plain", ["a", "x"], ["out"],
+              ops=[3, 1, 0, 1, 7, 2, 1, 0])
+    mm = node("MatMul", "mm", ["out", "W"], ["h"])
+    m = build([fe, mm], inputs=["x"], outputs=["h"],
+              initializers={"W": numpy.ones((16, 4), numpy.float32),
+                            "a": numpy.ones((1,), numpy.float32)})
+    plan = GraphFp16.plan(m)
+    assert "out" in plan["domain"] and "h" in plan["domain"]
+    assert not plan["conflicts"]
+
+
 def test_a_variance_chain_behind_an_fp32_cast_gets_no_second_cast():
     """The export's own Cast(to=fp32) already makes the square wide. Inserting
     the widening Cast anyway declared that fp32 tensor half and read its bytes

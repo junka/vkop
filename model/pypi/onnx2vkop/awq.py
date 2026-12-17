@@ -176,27 +176,278 @@ def _group_error(scaled, s, group_size, fmt):
 # activation statistics
 # --------------------------------------------------------------------------
 
-def load_stats(path: str):
+def _per_channel_reduce(arr, how):
+    """Reduce a calibration dump to one magnitude per channel.
+
+    `absmax` is the AWQ paper's rule and what every existing `--awq-stats`
+    file holds. It is also the fragile one: a single outlier token in a few
+    million rows sets the channel's range, and the scale search then moves
+    quantization error off a channel whose *typical* activation is ordinary.
+    That is the failure percentile calibration exists to fix (TensorRT's
+    `--calibrate-percentile`, ModelOpt's default), so it is offered here.
+
+    Returns `(values, was_reduced)`; a value that is already 1-D is returned
+    as-is (it is an absmax by contract, see the docstring of load_stats), and
+    `was_reduced` lets the caller say which rule actually ran.
+    """
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim <= 1:
+        return np.abs(arr).reshape(-1), False
+    chan_axes = tuple(range(arr.ndim - 1))
+    mag = np.abs(arr)
+    if how is None or how == "absmax":
+        return np.max(mag, axis=chan_axes), True
+    # percentile: P(how) of |x| over every axis but the channel one.
+    q = float(how)
+    if not 0.0 < q <= 100.0:
+        raise ValueError(f"calibration percentile must be in (0, 100], got {q}")
+    out = np.percentile(mag, q, axis=chan_axes)
+    # A percentile can land on 0 for an all-zero channel; the scale search
+    # clamps at _EPS, but a zero here would make log() useless one step later.
+    return np.maximum(out, _EPS), True
+
+
+def load_stats(path: str, percentile=None):
     """Read a `.npz` of per-tensor activation magnitudes.
 
     Keys are tensor names. A value may carry any trailing shape (a raw
     [samples, K] dump, or a [K] absmax) — it is reduced to its per-channel
-    absmax here, along every axis but the last: the channel axis of these
+    magnitude here, along every axis but the last: the channel axis of these
     graphs is the last one (inputs_embeds / hidden_states are [B, S, H]).
     A value that is already 1-D is taken as-is.
+
+    `percentile` selects the reduction for the >1-D case: None/"absmax" keeps
+    the maximum (every file written before this option existed), a number in
+    (0, 100] takes that percentile of |x| instead. See `_per_channel_reduce`
+    for why the maximum alone is not a calibration rule.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"--awq-stats: {path!r} does not exist")
     data = np.load(path)
     stats = {}
     for key in data.files:
-        arr = np.asarray(data[key], dtype=np.float32)
-        if arr.ndim > 1:
-            arr = np.max(np.abs(arr), axis=tuple(range(arr.ndim - 1)))
-        else:
-            arr = np.abs(arr).reshape(-1)
-        stats[key] = arr.reshape(-1)
+        values, reduced = _per_channel_reduce(data[key], percentile)
+        stats[key] = values
     return stats
+
+
+# How many input rows the collector runs before folding its partial results
+# into the running statistics. A calibration set is a few thousand rows, and
+# holding every MatMul input of all of them at once is what makes calibration
+# an OOM on a multi-GB model; chunking caps the peak at one chunk.
+_COLLECT_CHUNK_ROWS = 32
+# Rows a floating-point percentile keeps per tensor, per chunk, so the
+# requested quantile is exact-ish without storing the whole dump. 4095 is the
+# reservoir size TensorRT uses for the same reason (a power of two minus one,
+# so `size // 2` splits evenly in its GPU sampler).
+_RESERVOIR_ROWS = 4095
+
+
+def collect_stats(model_path: str, input_names=None, rows: int = 256,
+                  percentile=None, seed: int = 0, feed=None,
+                  providers=None):
+    """Run `rows` forward passes and return per-tensor per-channel magnitudes.
+
+    This is the piece `--awq-stats` always assumed somebody else had produced:
+    a `.npz` of activation magnitudes keyed by tensor name. Nothing in this
+    repo wrote one, so AWQ's calibrated form needed a hand-built file. The
+    collector is deliberately ONNX Runtime rather than a vkop runner: the
+    numbers only choose a scale, so the cheapest correct executor wins, and
+    calibration has to work on a model this backend cannot load.
+
+    What it records is the A operand of every MatMul/Gemm -- the K-axis
+    profile the scale search consumes -- plus any tensor named in
+    `input_names`. Those are usually intermediates (a MatMul's A is rarely a
+    graph output), and ORT only returns what the graph declares, so the model
+    is first rewritten in memory to expose them. The rewrite is on a copy:
+    the file on disk is not touched.
+
+    `feed` supplies the input data: a dict of name -> array, or None in which
+    case every float input is filled with seeded noise. All-zero input is not
+    a neutral case for calibration -- a flat activation profile is exactly what
+    `solve_scales` refuses and falls back to the weight-only form for -- so the
+    default is random, and a caller who wants a meaningful scale passes real
+    rows.
+
+    `percentile` picks the reduction over the accumulated rows: None/"absmax"
+    keeps the maximum (exact, and what the existing option did), a number in
+    (0, 100] returns that percentile of |x| through a per-channel reservoir,
+    so one outlier token cannot set a whole channel's range.
+
+    The result is directly usable as `awq.apply(..., stats=...)`; `save_stats`
+    writes the `.npz` `--awq-stats` reads.
+    """
+    try:
+        import onnxruntime as ort
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError(
+            "calibration needs onnxruntime (pip install onnxruntime)") from exc
+    import onnx
+
+    model = onnx.load(model_path, load_external_data=False)
+    graph = model.graph
+    init_names = {i.name for i in graph.initializer}
+    graph_inputs = {i.name for i in graph.input}
+    producers = {o: n for n in graph.node for o in n.output}
+    hooked = set(input_names or [])
+    # A MatMul's A is input 0; Gemm's is too. Both are the operands AWQ's
+    # per-channel scale is solved for.
+    for node in graph.node:
+        if node.op_type in ("MatMul", "Gemm") and node.input:
+            hooked.add(node.input[0])
+    # A name that is a graph input or an initializer is a source, not an
+    # activation: it has no profile to collect (and ORT will not return it as
+    # a value we can hook).
+    hooked = {n for n in hooked
+              if n not in init_names and n not in graph_inputs
+              and n in producers}
+
+    if not hooked:
+        raise RuntimeError(
+            "calibration found no MatMul/Gemm activation to record: the "
+            "graph's A operands are all graph inputs or initializers")
+    _expose_as_outputs(model, hooked)
+
+    # ORT runs from the in-memory ModelProto, which is where the rewrite
+    # lives; the external weights still resolve from the file's directory.
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    so.intra_op_num_threads = 1
+    sess = ort.InferenceSession(
+        model.SerializeToString(),
+        providers=providers or ["CPUExecutionProvider"],
+        sess_options=so)
+
+    run_names = sorted(hooked)
+    acc = {}
+    for feed_chunk in _calib_feeds(sess, feed, rows, seed):
+        outs = sess.run(run_names, feed_chunk)
+        for name, arr in zip(run_names, outs):
+            _acc_channels(acc, name, np.asarray(arr), percentile)
+    stats = {}
+    for name, (amax, reservoir) in acc.items():
+        stats[name] = _finish_stat(amax, reservoir, percentile)
+    return stats
+
+
+def _expose_as_outputs(model, names):
+    """Append `names` to the graph's outputs so ORT returns them.
+
+    ORT only returns values the graph declares as outputs. A MatMul's A is
+    normally an intermediate, so it must be promoted; the element type and
+    shape come from the graph's own value_info after shape inference (guessing
+    FLOAT would refuse a legitimate fp16 graph). The model is mutated in
+    memory only -- the file on disk is not touched.
+    """
+    import onnx
+    from onnx import helper
+
+    inferred = onnx.shape_inference.infer_shapes(model)
+    info = {}
+    g = inferred.graph
+    for v in list(g.value_info) + list(g.output) + list(g.input):
+        info[v.name] = v
+    have = {o.name for o in model.graph.output}
+    for name in sorted(names):
+        if name in have:
+            continue
+        vi = info.get(name)
+        if vi is None:
+            raise RuntimeError(
+                f"calibration: shape inference gave no type for '{name}'")
+        model.graph.output.append(
+            helper.make_tensor_value_info(name, vi.type.tensor_type.elem_type,
+                                          None))
+
+
+def _calib_feeds(sess, feed, rows, seed):
+    """Chunked input dicts. `feed` given: one chunk, its own batch. Else
+    seeded noise sized from the session's input metadata, symbolic dims 1
+    except a leading axis, which carries the chunk's rows."""
+    import numpy as _np
+
+    if feed is not None:
+        yield {k: _np.asarray(v) for k, v in feed.items()}
+        return
+    rng = _np.random.default_rng(seed)
+    made = 0
+    batch = min(rows, _COLLECT_CHUNK_ROWS)
+    while made < rows:
+        b = min(batch, rows - made)
+        chunk = {}
+        for inp in sess.get_inputs():
+            shape = []
+            for i, d in enumerate(inp.shape):
+                if isinstance(d, int) and d > 0:
+                    shape.append(d)
+                elif i == 0:
+                    shape.append(b)
+                else:
+                    shape.append(1)
+            if inp.type == "tensor(float16)":
+                chunk[inp.name] = rng.standard_normal(shape).astype(_np.float16)
+            elif inp.type == "tensor(float)":
+                chunk[inp.name] = rng.standard_normal(shape).astype(_np.float32)
+            elif inp.type.startswith("tensor(int") or inp.type == "tensor(bool":
+                chunk[inp.name] = _np.zeros(shape, _np.int64)
+            else:
+                chunk[inp.name] = rng.standard_normal(shape).astype(_np.float32)
+        yield chunk
+        made += b
+
+
+def _acc_channels(acc, name, arr, percentile):
+    """Fold one tensor's rows into the running per-channel statistics.
+
+    `absmax` keeps a running maximum. A percentile needs the distribution, so
+    a bounded per-channel reservoir of row values is kept instead (see
+    `_RESERVOIR_ROWS`); the reservoir is over flattened leading axes, i.e. it
+    samples rows for each channel independently.
+    """
+    if arr.ndim == 0 or arr.size == 0:
+        return
+    axes = tuple(range(arr.ndim - 1))
+    mag = np.abs(arr.astype(np.float32, copy=False))
+    amax = np.max(mag, axis=axes) if axes else mag
+    chans = amax.reshape(-1)
+    if percentile is not None and percentile != "absmax":
+        # Rows of this channel profile: [rows, K] after the reduce axes merge.
+        rows_here = int(np.prod([arr.shape[a] for a in axes])) if axes else 1
+        flat = mag.reshape(rows_here, -1)
+        if name in acc:
+            amax_prev, res = acc[name]
+            chans = np.maximum(amax_prev.reshape(-1), chans)
+        else:
+            res = np.empty((0, flat.shape[1]), np.float32)
+        room = _RESERVOIR_ROWS - res.shape[0]
+        if room > 0:
+            res = np.concatenate([res, flat[:room]], axis=0)
+        acc[name] = (chans, res)
+        return
+    if name in acc:
+        prev, _ = acc[name]
+        if prev.shape != chans.shape:
+            return  # a shape that moved between rounds is not one profile
+        amax = np.maximum(prev, chans)
+    acc[name] = (amax.reshape(-1), None)
+
+
+def _finish_stat(amax, reservoir, percentile):
+    """The per-channel magnitude the scale search consumes."""
+    if percentile is None or percentile == "absmax" or reservoir is None:
+        return np.maximum(amax.reshape(-1), _EPS).astype(np.float32)
+    q = float(percentile)
+    if not 0.0 < q <= 100.0:
+        raise ValueError(f"calibration percentile must be in (0, 100], got {q}")
+    out = np.percentile(reservoir, q, axis=0)
+    return np.maximum(out, _EPS).reshape(-1).astype(np.float32)
+
+
+def save_stats(stats, path: str):
+    """Write the `.npz` `--awq-stats` reads (a `load_stats` round trip)."""
+    np.savez(os.path.abspath(path),
+             **{k: np.asarray(v) for k, v in stats.items()})
+    return path
 
 
 # --------------------------------------------------------------------------
