@@ -103,6 +103,27 @@ constexpr int kVaePatchT = 4;
 constexpr int kVaePatch = 16;
 // Register tokens (4) + the single all-zero CLS row the ViT appends.
 constexpr int kVaeSuffixTokens = 5;
+// `AutoencoderKLMiniMaxH3`'s temporal-chunking and spatial-tiling geometry,
+// straight from the checkpoint's config.json. `clip_length` pixel frames are
+// encoded at a time (not a multiple of the temporal ratio), so the decoder
+// re-derives the leading pad (`frame_pre_padding`), the latent chunk
+// (`tokens_chunk_size`), the overlap `token_drop` leaves behind, and the
+// pixel-space cross-fade (`frame_overlap`). Tiling is on by default
+// (`use_tiling = True`): tiles are 256 px with at least a 64 px overlap,
+// slack distributed in 16-px steps, and the released frames are the blended
+// tiles. Decoding the whole latent in one call instead (the old driver path)
+// both mis-counts frames (`T*4` instead of `temporal_frames(T)`) and, past
+// ~3-4k tokens, materialises unfused O(N^2) attention scores that overflow a
+// 32-bit element count.
+constexpr int kVaeClipLength = 17;
+constexpr int kVaeTokenDrop = 3;
+constexpr int kVaeTokensChunk = (kVaeClipLength + kVaePatchT - 1) / kVaePatchT;
+constexpr int kVaeFramePrePad = ((-kVaeClipLength) % kVaePatchT + kVaePatchT) % kVaePatchT;
+constexpr int kVaeTokenOverlap = ((-kVaeTokenDrop) % kVaeTokensChunk + kVaeTokensChunk) % kVaeTokensChunk;
+constexpr int kVaeFrameOverlap =
+    std::max(kVaeTokenOverlap * kVaePatchT - kVaeFramePrePad, 0);
+constexpr int kVaeTileSize = 256;
+constexpr int kVaeTileOverlapMin = 64;
 
 struct Options {
     std::string transformer_path;
@@ -622,6 +643,201 @@ std::vector<float> build_vae_position_grid(int frames, int height, int width) {
         }
     }
     return grid;
+}
+
+// ---------------------------------------------------------------------------
+// video VAE decoder: temporal chunking + spatial tiling
+// ---------------------------------------------------------------------------
+
+// `AutoencoderKLMiniMaxH3` treats the latent volume [C, T, H, W] as a
+// C-major, then T/H/W array; this is the same layout the graph's `video`
+// output uses ([1, 3, F*4, H*16, W*16]).
+struct VaeVolume {
+    int C = 3, F = 0, H = 0, W = 0;
+    std::vector<float> v;
+    VaeVolume() = default;
+    VaeVolume(int c, int f, int h, int w)
+        : C(c), F(f), H(h), W(w), v(static_cast<size_t>(c) * f * h * w, 0.0F) {}
+    float &at(int c, int f, int y, int x) {
+        return v[((static_cast<size_t>(c) * F + f) * H + y) * W + x];
+    }
+    float at(int c, int f, int y, int x) const {
+        return v[((static_cast<size_t>(c) * F + f) * H + y) * W + x];
+    }
+    bool empty() const { return v.empty(); }
+};
+
+VaeVolume vae_crop(const VaeVolume &a, int f0, int nf, int h0, int nh, int w0,
+                   int nw) {
+    VaeVolume o(a.C, nf, nh, nw);
+    for (int c = 0; c < a.C; ++c) {
+        for (int f = 0; f < nf; ++f) {
+            for (int y = 0; y < nh; ++y) {
+                const float *src =
+                    &a.v[((static_cast<size_t>(c) * a.F + (f0 + f)) * a.H +
+                          (h0 + y)) *
+                         a.W + w0];
+                float *dst =
+                    &o.v[((static_cast<size_t>(c) * o.F + f) * o.H + y) * o.W];
+                std::copy_n(src, nw, dst);
+            }
+        }
+    }
+    return o;
+}
+
+// `_blend(a, b, blend_extent, dim)`: the first `extent` slices of b fade in
+// from the last `extent` slices of a, with weight (1 - p/extent) and
+// (p/extent). `dim`: 1 = frames, 2 = height, 3 = width.
+VaeVolume vae_blend(const VaeVolume &a, const VaeVolume &b, int blend_extent,
+                    int dim) {
+    const int asize = dim == 1 ? a.F : dim == 2 ? a.H : a.W;
+    const int bsize = dim == 1 ? b.F : dim == 2 ? b.H : b.W;
+    const int extent = std::min({asize, bsize, blend_extent});
+    VaeVolume out = b;
+    if (extent <= 0) {
+        return out;
+    }
+    for (int c = 0; c < out.C; ++c) {
+        for (int f = 0; f < out.F; ++f) {
+            for (int y = 0; y < out.H; ++y) {
+                for (int x = 0; x < out.W; ++x) {
+                    const int p = dim == 1 ? f : dim == 2 ? y : x;
+                    if (p >= extent) {
+                        continue;
+                    }
+                    const int af = dim == 1 ? a.F - extent + p : f;
+                    const int ay = dim == 2 ? a.H - extent + p : y;
+                    const int ax = dim == 3 ? a.W - extent + p : x;
+                    const float wb = static_cast<float>(p) /
+                                     static_cast<float>(extent);
+                    out.at(c, f, y, x) = a.at(c, af, ay, ax) * (1.0F - wb) +
+                                         b.at(c, f, y, x) * wb;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+VaeVolume vae_concat(const std::vector<VaeVolume> &parts, int dim) {
+    if (parts.empty()) {
+        return {};
+    }
+    const VaeVolume &first = parts.front();
+    int total = 0;
+    for (const auto &p : parts) {
+        total += dim == 1 ? p.F : dim == 2 ? p.H : p.W;
+    }
+    VaeVolume o(first.C, dim == 1 ? total : first.F, dim == 2 ? total : first.H,
+                dim == 3 ? total : first.W);
+    int off = 0;
+    for (const auto &p : parts) {
+        const int len = dim == 1 ? p.F : dim == 2 ? p.H : p.W;
+        for (int c = 0; c < o.C; ++c) {
+            for (int f = 0; f < p.F; ++f) {
+                for (int y = 0; y < p.H; ++y) {
+                    const int of = dim == 1 ? off + f : f;
+                    const int oy = dim == 2 ? off + y : y;
+                    const int ox = dim == 3 ? off : 0;
+                    const float *src =
+                        &p.v[((static_cast<size_t>(c) * p.F + f) * p.H + y) *
+                             p.W];
+                    float *dst =
+                        &o.v[((static_cast<size_t>(c) * o.F + of) * o.H + oy) *
+                             o.W + ox];
+                    std::copy_n(src, p.W, dst);
+                }
+            }
+        }
+        off += len;
+    }
+    return o;
+}
+
+// `_split_tiles(length, tile_size, min_overlap)`: lay `tile_size`-wide tiles
+// over `length` pixels; the number of tiles is the smallest one whose union
+// covers `length` with every overlap >= min_overlap; slack is distributed
+// round-robin in `spatial_compression_ratio` steps so boundaries stay
+// latent-aligned.
+struct VaeTiles {
+    std::vector<int> idx;      // tile start positions (pixels)
+    std::vector<int> len;      // tile lengths (pixels)
+    std::vector<int> overlap;  // overlap of tile i with tile i+1 (pixels)
+};
+
+VaeTiles vae_split_tiles(int length, int tile_size, int min_overlap) {
+    VaeTiles t;
+    if (tile_size >= length) {
+        t.idx = {0};
+        t.len = {length};
+        return t;
+    }
+    int n = (length + tile_size - 1) / tile_size;
+    while (tile_size * n - min_overlap * (n - 1) - length < 0) {
+        ++n;
+    }
+    t.overlap.assign(static_cast<size_t>(n - 1), min_overlap);
+    const int remaining = tile_size * n - min_overlap * (n - 1) - length;
+    for (int i = 0; i < remaining / kVaePatch; ++i) {
+        t.overlap[static_cast<size_t>(i % (n - 1))] += kVaePatch;
+    }
+    t.idx = {0};
+    for (int i = 0; i < n - 1; ++i) {
+        t.idx.push_back(t.idx.back() + tile_size -
+                        t.overlap[static_cast<size_t>(i)]);
+    }
+    t.len.assign(static_cast<size_t>(n), tile_size);
+    return t;
+}
+
+// temporal_chunks(vae) / temporal_frames(vae): the chunk geometry from
+// `AutoencoderKLMiniMaxH3._decode`, including the `fl2va_core` fallback for
+// T = 2 (diffusers' own formula yields zero chunks there; the fallback pads
+// one chunk and trims it back to 5 frames).
+void vae_temporal_chunks(int z_len, int &pad, int &num) {
+    int pseudo = z_len + kVaeTokenDrop;
+    pad = ((-pseudo) % kVaeTokensChunk + kVaeTokensChunk) % kVaeTokensChunk;
+    pseudo += pad;
+    num = pseudo / kVaeTokensChunk - (kVaeTokenDrop > 0 ? 1 : 0);
+    if (num < 1) {
+        pad += kVaeTokensChunk;
+        num += 1;
+    }
+}
+
+int vae_temporal_frames(int z_len) {
+    int pad = 0, num = 0;
+    vae_temporal_chunks(z_len, pad, num);
+    const int zl = z_len + pad;
+    const int chunk_dec = kVaeTokensChunk * kVaePatchT;
+    int total = 0, final_overlap = 0;
+    for (int i = 0; i < num; ++i) {
+        const int t0 = i * kVaeTokensChunk;
+        const int t1 = t0 + kVaeTokensChunk + kVaeTokenOverlap;
+        const int clip_frames =
+            std::max(0, std::min(t1, zl) - std::min(t0, zl)) * kVaePatchT;
+        for (int j = 0; j < 2; ++j) {
+            const int fs = j * chunk_dec;
+            const int fe = std::min(fs + chunk_dec, clip_frames);
+            const int cf = std::max(0, fe - fs - kVaeFramePrePad);
+            if (j == 0) {
+                total += cf;
+            } else {
+                final_overlap = cf;
+            }
+        }
+    }
+    total += final_overlap;
+    int pad_frames = 0;
+    const int intra_tail = kVaeClipLength % kVaePatchT;
+    for (int k = 0; k < pad; ++k) {
+        pad_frames += (intra_tail == 0)
+                          ? kVaePatchT
+                          : ((z_len + k) % kVaeTokensChunk == 0 ? intra_tail
+                                                             : kVaePatchT);
+    }
+    return total - pad_frames;
 }
 
 // ---------------------------------------------------------------------------
@@ -1519,11 +1735,20 @@ int main(int argc, char **argv) {
             const int height = opt.latent_h;
             const int width = opt.latent_w;
             const int tokens = frames * height * width;
+            const int out_frames = vae_temporal_frames(frames);
+            const int ph_px = height * kVaePatch;
+            const int pw_px = width * kVaePatch;
             std::printf(
                 "\n[vae] %s\n  latents: 1x%d(frames)x%d(h)x%d(w) -> %d tokens "
                 "+ %d suffix\n",
                 opt.vae_path.c_str(), frames, height, width, tokens,
                 kVaeSuffixTokens);
+            std::printf(
+                "  decode: temporal chunk %d latents (clip %d), overlap %d, "
+                "pre-pad %d px; %d -> %d frames (%dx%d px)\n",
+                kVaeTokensChunk, kVaeTokensChunk + kVaeTokenOverlap,
+                kVaeFrameOverlap, kVaeFramePrePad, frames, out_frames, pw_px,
+                ph_px);
 
             auto rt = std::make_shared<Runtime>(pool, opt.vae_path,
                                                 /*precision=*/1);
@@ -1582,106 +1807,315 @@ int main(int argc, char **argv) {
                         width,
                     0xc0deu);
             }
-            const std::vector<float> grid =
-                build_vae_position_grid(frames, height, width);
 
-            upload_float(rt, pool, "latents", latents,
-                         {1, kVaeLatentChannels, static_cast<uint32_t>(frames),
-                          static_cast<uint32_t>(height),
-                          static_cast<uint32_t>(width)});
-            upload_float(rt, pool, "position_ids", grid,
-                         {1, static_cast<uint32_t>(tokens + kVaeSuffixTokens),
-                          3});
+            if (!opt.save_dir.empty()) {
+                // The exact de-normalized latents the graph sees, for
+                // reference comparison (`AutoencoderKLMiniMaxH3._decode`).
+                std::string path = opt.save_dir + "/latents.f32";
+                std::FILE *f = std::fopen(path.c_str(), "wb");
+                if (f) {
+                    std::fwrite(latents.data(), sizeof(float),
+                                latents.size(), f);
+                    std::fclose(f);
+                    std::printf("  saved %s (%zu floats)\n", path.c_str(),
+                                latents.size());
+                }
+            }
 
-            auto ms = rt->Run();
-            std::printf("  run %.1f ms\n", ms);
-            rt->ReadResult();
+            // One decoder call: a latent clip [24][T][h][w] -> raw pixels
+            // [3][T*4][h*16][w*16] (ImageNet-normalized, as the model emits).
+            int decoder_calls = 0;
+            double decoder_ms = 0.0;
+            auto decode_tile = [&](const std::vector<float> &z, int T, int h,
+                                   int w) -> VaeVolume {
+                const int tok = T * h * w;
+                upload_float(
+                    rt, pool, "latents", z,
+                    {1, kVaeLatentChannels, static_cast<uint32_t>(T),
+                     static_cast<uint32_t>(h), static_cast<uint32_t>(w)});
+                upload_float(
+                    rt, pool, "position_ids",
+                    build_vae_position_grid(T, h, w),
+                    {1, static_cast<uint32_t>(tok + kVaeSuffixTokens), 3});
+                decoder_ms += rt->Run();
+                ++decoder_calls;
+                rt->ReadResult();
+                auto v = rt->GetOutput("video");
+                if (!v) {
+                    throw std::runtime_error("no `video` output on the VAE graph");
+                }
+                std::vector<float> px = tensor_to_float(v);
+                const int vf = T * kVaePatchT;
+                const int vh = h * kVaePatch;
+                const int vw = w * kVaePatch;
+                const size_t need = static_cast<size_t>(3) * vf * vh * vw;
+                if (px.size() != need) {
+                    throw std::runtime_error(
+                        "VAE tile output has " + std::to_string(px.size()) +
+                        " values, expected " + std::to_string(need) + " for "
+                        "3x" + std::to_string(vf) + "x" + std::to_string(vh) +
+                        "x" + std::to_string(vw));
+                }
+                VaeVolume out(3, vf, vh, vw);
+                out.v = std::move(px);
+                return out;
+            };
 
-            auto v = rt->GetOutput("video");
-            Stats st = summarize(rt, pool, "video");
-            if (st.nonfinite != 0) ++failures;
+            // `_decode_clip`: spatial tiles in pixel space (256 px, overlap
+            // >= 64 px, latent-aligned), each decoded by its own call, then
+            // stitched with linear cross-fades exactly as `_stitch_tiles`.
+            auto decode_clip = [&](const std::vector<float> &z, int Tc,
+                                   int Hl, int Wl) -> VaeVolume {
+                const int hp = Hl * kVaePatch;
+                const int wp = Wl * kVaePatch;
+                const VaeTiles yt = vae_split_tiles(hp, kVaeTileSize,
+                                                    kVaeTileOverlapMin);
+                const VaeTiles xt = vae_split_tiles(wp, kVaeTileSize,
+                                                    kVaeTileOverlapMin);
+                std::vector<std::vector<VaeVolume>> rows;
+                rows.reserve(yt.idx.size());
+                for (size_t i = 0; i < yt.idx.size(); ++i) {
+                    std::vector<VaeVolume> row;
+                    row.reserve(xt.idx.size());
+                    const int zi = yt.idx[i] / kVaePatch;
+                    const int zl = yt.len[i] / kVaePatch;
+                    for (size_t j = 0; j < xt.idx.size(); ++j) {
+                        const int zj = xt.idx[j] / kVaePatch;
+                        const int zw = xt.len[j] / kVaePatch;
+                        std::vector<float> zt(
+                            static_cast<size_t>(kVaeLatentChannels) * Tc * zl *
+                            zw);
+                        for (int c = 0; c < kVaeLatentChannels; ++c) {
+                            for (int t = 0; t < Tc; ++t) {
+                                for (int y = 0; y < zl; ++y) {
+                                    const float *src =
+                                        &z[((static_cast<size_t>(c) * Tc + t) *
+                                                Hl + (zi + y)) *
+                                               Wl + zj];
+                                    float *dst =
+                                        &zt[((static_cast<size_t>(c) * Tc + t) *
+                                                 zl + y) *
+                                                zw];
+                                    std::copy_n(src, zw, dst);
+                                }
+                            }
+                        }
+                        row.push_back(decode_tile(zt, Tc, zl, zw));
+                    }
+                    rows.push_back(std::move(row));
+                }
+                // `_stitch_tiles`: blend with the previous row's/column's
+                // ORIGINAL tile over the overlap, then crop the end that the
+                // next tile will cover.
+                std::vector<VaeVolume> result_rows;
+                result_rows.reserve(rows.size());
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    std::vector<VaeVolume> result_row;
+                    result_row.reserve(rows[i].size());
+                    for (size_t j = 0; j < rows[i].size(); ++j) {
+                        VaeVolume tile = rows[i][j];
+                        if (i > 0) {
+                            tile = vae_blend(rows[i - 1][j], tile,
+                                             yt.overlap[i - 1], 2);
+                        }
+                        if (j > 0) {
+                            tile = vae_blend(rows[i][j - 1], tile,
+                                             xt.overlap[j - 1], 3);
+                        }
+                        if (i + 1 < rows.size()) {
+                            tile = vae_crop(
+                                tile, 0, tile.F, 0,
+                                tile.H - yt.overlap[i], 0, tile.W);
+                        }
+                        if (j + 1 < rows[i].size()) {
+                            tile = vae_crop(
+                                tile, 0, tile.F, 0, tile.H, 0,
+                                tile.W - xt.overlap[j]);
+                        }
+                        result_row.push_back(std::move(tile));
+                    }
+                    result_rows.push_back(vae_concat(result_row, 3));
+                }
+                return vae_concat(result_rows, 2);
+            };
 
-            if (!opt.save_dir.empty() && v) {
-                const bool packed16 = v->dtype() == typeid(uint16_t);
+            // `_decode`: temporal chunking. Each chunk decodes
+            // tokens_chunk_size + token_overlap = 7 latent frames; the clip's
+            // first 20 pixel frames lose the 3 pre-pad frames (17 kept), the
+            // next 20 lose the same 3 (5 overlap frames), and consecutive
+            // chunks cross-fade those 5 frames. Padded latent frames repeat
+            // the last frame and their trailing pixels are trimmed again.
+            int pad = 0, num_chunks = 0;
+            vae_temporal_chunks(frames, pad, num_chunks);
+            const int Tp = frames + pad;
+            const size_t plane = static_cast<size_t>(height) * width;
+            std::vector<float> z(static_cast<size_t>(kVaeLatentChannels) * Tp *
+                                 plane);
+            for (int c = 0; c < kVaeLatentChannels; ++c) {
+                for (int t = 0; t < Tp; ++t) {
+                    const int ts = std::min(t, frames - 1);
+                    const float *src = &latents[(static_cast<size_t>(c) * frames +
+                                                 ts) * plane];
+                    float *dst =
+                        &z[(static_cast<size_t>(c) * Tp + t) * plane];
+                    std::copy_n(src, plane, dst);
+                }
+            }
+
+            int pad_frames = 0;
+            if (pad > 0) {
+                const int intra_tail = kVaeClipLength % kVaePatchT;
+                for (int k = 0; k < pad; ++k) {
+                    pad_frames += (intra_tail != 0 &&
+                                   (frames + k) % kVaeTokensChunk == 0)
+                                      ? intra_tail
+                                      : kVaePatchT;
+                }
+            }
+
+            VaeVolume dec(3, out_frames, ph_px, pw_px);
+            int write_pos = 0;
+            auto write_part = [&](const VaeVolume &part) {
+                const int n = std::min(part.F, out_frames - write_pos);
+                for (int c = 0; c < 3; ++c) {
+                    for (int f = 0; f < n; ++f) {
+                        const float *src =
+                            &part.v[((static_cast<size_t>(c) * part.F + f) *
+                                         part.H) *
+                                    part.W];
+                        float *dst =
+                            &dec.v[((static_cast<size_t>(c) * out_frames +
+                                     (write_pos + f)) *
+                                        ph_px) *
+                                   pw_px];
+                        std::copy_n(src, static_cast<size_t>(ph_px) * pw_px,
+                                    dst);
+                    }
+                }
+                write_pos += std::max(0, n);
+            };
+
+            VaeVolume overlap;
+            const int chunk_dec = kVaeTokensChunk * kVaePatchT;
+            for (int i = 0; i < num_chunks; ++i) {
+                const int t0 = i * kVaeTokensChunk;
+                const int tl =
+                    std::min(kVaeTokensChunk + kVaeTokenOverlap, Tp - t0);
+                std::vector<float> clip(
+                    static_cast<size_t>(kVaeLatentChannels) * tl * plane);
+                for (int c = 0; c < kVaeLatentChannels; ++c) {
+                    std::copy_n(
+                        &z[(static_cast<size_t>(c) * Tp + t0) * plane],
+                        static_cast<size_t>(tl) * plane,
+                        &clip[static_cast<size_t>(c) * tl * plane]);
+                }
+                const VaeVolume cd = decode_clip(clip, tl, height, width);
+                for (int j = 0; j < 2; ++j) {
+                    const int fs = j * chunk_dec;
+                    const int fe = std::min(fs + chunk_dec, cd.F);
+                    const int nf = fe - fs - kVaeFramePrePad;
+                    if (nf <= 0) {
+                        continue;
+                    }
+                    VaeVolume part = vae_crop(
+                        cd, fs + kVaeFramePrePad, nf, 0, cd.H, 0, cd.W);
+                    if (j == 0) {
+                        if (!overlap.empty()) {
+                            part = vae_blend(overlap, part, kVaeFrameOverlap, 1);
+                            overlap = VaeVolume();
+                        }
+                        write_part(part);
+                    } else {
+                        overlap = std::move(part);
+                    }
+                }
+                std::printf(
+                    "  [vae] clip %d/%d done (%d decoder call(s), %.1f s)\n",
+                    i + 1, num_chunks, decoder_calls, decoder_ms / 1000.0);
+            }
+            if (!overlap.empty()) {
+                write_part(overlap);
+            }
+            std::printf("  run %.1f ms (%d decoder call(s))\n", decoder_ms,
+                        decoder_calls);
+            if (write_pos != out_frames) {
+                std::fprintf(stderr,
+                             "  vae: wrote %d frames, expected %d\n", write_pos,
+                             out_frames);
+                ++failures;
+            }
+
+            if (!opt.save_dir.empty()) {
+                // Raw decoder output (ImageNet-normalized) in the graph's
+                // 16-bit storage dtype when it emitted 16-bit, else fp32.
+                auto v = rt->GetOutput("video");
+                const bool packed16 = v && v->dtype() == typeid(uint16_t);
                 const bool bf16 =
-                    v->elem_kind() == vkop::core::ElemKind::kBFloat16;
+                    v && v->elem_kind() == vkop::core::ElemKind::kBFloat16;
                 const std::string suffix =
                     packed16 ? (bf16 ? ".bf16" : ".f16") : ".f32";
                 std::string path = opt.save_dir + "/video" + suffix;
                 std::FILE *f = std::fopen(path.c_str(), "wb");
                 if (f) {
+                    const size_t n = dec.v.size();
                     if (packed16) {
-                        auto typed = as_tensor<uint16_t>(v);
-                        std::fwrite(&(*typed)[0], sizeof(uint16_t),
-                                    typed->num_elements(), f);
-                        std::printf("  saved %s (%d 16-bit values)\n",
-                                    path.c_str(), typed->num_elements());
+                        std::vector<uint16_t> bits(n);
+                        for (size_t i = 0; i < n; ++i) {
+                            bits[i] =
+                                bf16 ? static_cast<uint16_t>(
+                                           vkop::core::float_to_bf16(dec.v[i]))
+                                     : vkop::core::ITensor::fp32_to_fp16(
+                                           dec.v[i]);
+                        }
+                        std::fwrite(bits.data(), sizeof(uint16_t), n, f);
+                        std::printf("  saved %s (%zu 16-bit values)\n",
+                                    path.c_str(), n);
                     } else {
-                        auto typed = as_tensor<float>(v);
-                        std::fwrite(&(*typed)[0], sizeof(float),
-                                    typed->num_elements(), f);
-                        std::printf("  saved %s (%d floats)\n", path.c_str(),
-                                    typed->num_elements());
+                        std::fwrite(dec.v.data(), sizeof(float), n, f);
+                        std::printf("  saved %s (%zu floats)\n", path.c_str(),
+                                    n);
                     }
                     std::fclose(f);
                 }
 
                 // `MiniMaxH3VideoDecodeStep`: the decoder emits ImageNet-
                 // normalized RGB, so `v * std + mean`, then clamp to [0,1].
-                const int pw_frames = frames * kVaePatchT;
-                const int ph_px = height * kVaePatch;
-                const int pw_px = width * kVaePatch;
-                const size_t need =
-                    static_cast<size_t>(3) * pw_frames * ph_px * pw_px;
-                const std::vector<float> f32 = tensor_to_float(v);
-                if (f32.size() == need) {
-                    // Count non-finite pixels once: the clamp below turns NaN
-                    // into 0.0 and Inf into 1.0, so a fully broken decode still
-                    // writes a plausible-looking image. Say so instead.
-                    size_t bad = 0;
-                    for (float x : f32) {
-                        if (!std::isfinite(x)) ++bad;
-                    }
-                    if (bad != 0) {
-                        std::fprintf(stderr,
-                                     "  vae: %zu/%zu decoded values are not "
-                                     "finite -- the PNGs below are clamped, not "
-                                     "the model's output\n",
-                                     bad, f32.size());
-                        ++failures;
-                    }
-                    const float im_mean[3] = {0.485F, 0.456F, 0.406F};
-                    const float im_std[3] = {0.229F, 0.224F, 0.225F};
-                    const size_t plane =
-                        static_cast<size_t>(ph_px) * pw_px;
-                    int written = 0;
-                    for (int t = 0; t < pw_frames; ++t) {
-                        std::vector<uint8_t> rgb(plane * 3);
-                        for (int c = 0; c < 3; ++c) {
-                            const size_t off =
-                                (static_cast<size_t>(c) * pw_frames + t) * plane;
-                            for (size_t i = 0; i < plane; ++i) {
-                                float x = f32[off + i] * im_std[c] + im_mean[c];
-                                x = std::min(1.0F, std::max(0.0F, x));
-                                rgb[i * 3 + static_cast<size_t>(c)] =
-                                    static_cast<uint8_t>(x * 255.0F + 0.5F);
-                            }
-                        }
-                        char name[64];
-                        std::snprintf(name, sizeof(name), "/frame_%03d.png", t);
-                        if (png::write_rgb(opt.save_dir + name, pw_px, ph_px,
-                                           rgb)) {
-                            ++written;
-                        }
-                    }
-                    std::printf("  wrote %d PNG frame(s) %dx%d\n", written,
-                                pw_px, ph_px);
-                } else {
-                    std::printf(
-                        "  (video has %zu floats, expected %zu for 3x%dx%dx%d; "
-                        "no PNG)\n",
-                        f32.size(), need, pw_frames, ph_px, pw_px);
+                size_t bad = 0;
+                for (float x : dec.v) {
+                    if (!std::isfinite(x)) ++bad;
                 }
+                if (bad != 0) {
+                    std::fprintf(stderr,
+                                 "  vae: %zu/%zu decoded values are not "
+                                 "finite -- the PNGs below are clamped, not "
+                                 "the model's output\n",
+                                 bad, dec.v.size());
+                    ++failures;
+                }
+                const float im_mean[3] = {0.485F, 0.456F, 0.406F};
+                const float im_std[3] = {0.229F, 0.224F, 0.225F};
+                const size_t fplane = static_cast<size_t>(ph_px) * pw_px;
+                int written = 0;
+                for (int t = 0; t < out_frames; ++t) {
+                    std::vector<uint8_t> rgb(fplane * 3);
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t off =
+                            (static_cast<size_t>(c) * out_frames + t) * fplane;
+                        for (size_t i = 0; i < fplane; ++i) {
+                            float x = dec.v[off + i] * im_std[c] + im_mean[c];
+                            x = std::min(1.0F, std::max(0.0F, x));
+                            rgb[i * 3 + static_cast<size_t>(c)] =
+                                static_cast<uint8_t>(x * 255.0F + 0.5F);
+                        }
+                    }
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "/frame_%03d.png", t);
+                    if (png::write_rgb(opt.save_dir + name, pw_px, ph_px, rgb)) {
+                        ++written;
+                    }
+                }
+                std::printf("  wrote %d PNG frame(s) %dx%d\n", written, pw_px,
+                            ph_px);
             }
         } catch (const std::exception &e) {
             std::fprintf(stderr, "vae: %s\n", e.what());

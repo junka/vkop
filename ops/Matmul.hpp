@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -1548,7 +1549,26 @@ class MatMulBuffer : public BufferFactory {
         if (out_shape.empty())
             out_shape = {1};
 
-        int total = batch * m * n_out;
+        // The element count must fit the int push-constant `total` the pack pass
+        // and the dispatch math use. It genuinely overflows for a materialized
+        // un-fused attention score tensor (e.g. [1,32,10705,10705] = 3.67e9
+        // fp16 elements): the old `batch * m * n_out` wrapped negative, the
+        // output shape stayed huge while num_elements() went negative, and the
+        // aligned buffer size sign-extended to ~2^64. Refuse with the shape
+        // instead of silently corrupting; callers chunk such shapes (the H3
+        // VAE decoder decodes 7-latent clips of <=256 px tiles).
+        const int64_t total_wide =
+            static_cast<int64_t>(batch) * static_cast<int64_t>(m) *
+            static_cast<int64_t>(n_out);
+        if (total_wide > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error(
+                "vkop: MatMul " + get_name() + " output has " +
+                std::to_string(total_wide) +
+                " elements (> INT_MAX); shape " +
+                vkop::core::shape_to_string(out_shape) +
+                " must be chunked by the caller");
+        }
+        int total = static_cast<int>(total_wide);
 
         if (weight_byte && !down_act_byte) {
             // The scale indexes output columns, so its length IS N. A mismatch

@@ -334,8 +334,9 @@ int compare_round(const std::shared_ptr<Runtime>& rt,
     size_t ref_off = 0, n = 0;
     ref_window(ref, lg->getShape(), ref_off, n);
     if (size_t(lg->num_elements()) != n) {
-        std::fprintf(stderr, "[%s] logits size mismatch out=%d ref=%zu\n",
-                     round_dir.c_str(), lg->num_elements(), n);
+        std::fprintf(stderr, "[%s] logits size mismatch out=%lld ref=%zu\n",
+                     round_dir.c_str(),
+                     static_cast<long long>(lg->num_elements()), n);
         return -1;
     }
     const uint16_t* ref_bits =
@@ -544,8 +545,8 @@ int main(int argc, char** argv) {
                         float d = std::fabs(ITensor::fp16_to_fp32(p[i]) - ITensor::fp16_to_fp32(s[i]));
                         if (d > maxd) maxd = d;
                     }
-                    std::printf("[vin] %s: ne=%d maxdiff_vs_npy=%.4g first=[", tname.c_str(),
-                                tg->num_elements(), maxd);
+                    std::printf("[vin] %s: ne=%lld maxdiff_vs_npy=%.4g first=[", tname.c_str(),
+                                static_cast<long long>(tg->num_elements()), maxd);
                     for (int i = 0; i < ne; ++i) std::printf("%04x,", p[i]);
                     std::printf("]\n");
                 }

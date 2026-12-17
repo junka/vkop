@@ -1574,9 +1574,10 @@ bool brt_down_act_case(int m, int k_out, int n_up, int n, bool fp16,
                 }
             }
         }
-        std::printf("[down_act m=%d k_out=%d n_up=%d n=%d] FAIL: %d/%d "
+        std::printf("[down_act m=%d k_out=%d n_up=%d n=%d] FAIL: %d/%lld "
                     "elements in %d/%d rows, maxdiff=%f\n",
-                    m, k_out, n_up, n, bad, output->num_elements(), bad_rows, m,
+                    m, k_out, n_up, n, bad,
+                    static_cast<long long>(output->num_elements()), bad_rows, m,
                     maxdiff);
     }
     return ok;

@@ -388,11 +388,11 @@ class alignas(128) ITensor {
     // right-align its broadcast correctly. The caller MUST verify element-count
     // equivalence before calling.
     template <typename U> void reshape_view(const std::vector<U> &shape) {
-        int ne_new = 1;
+        int64_t ne_new = 1;
         for (U d : shape) {
-            ne_new *= static_cast<int>(d);
+            ne_new *= static_cast<int64_t>(d);
         }
-        int ne_old = 1;
+        int64_t ne_old = 1;
         for (uint8_t i = 0; i < n_dims_; ++i) {
             ne_old *= dims_[i];
         }
@@ -402,11 +402,13 @@ class alignas(128) ITensor {
             shape_view_stats().views_rejected++;
             if (shape_debug_enabled()) {
                 std::fprintf(stderr,
-                             "[shapeview] REJECTED view %s -> %s (elements %d "
-                             "!= %d); tensor keeps rank %u and the caller "
+                             "[shapeview] REJECTED view %s -> %s (elements %lld "
+                             "!= %lld); tensor keeps rank %u and the caller "
                              "silently sees the old shape\n",
                              shape_to_string(dims_, n_dims_).c_str(),
-                             shape_to_string(shape).c_str(), ne_new, ne_old,
+                             shape_to_string(shape).c_str(),
+                             static_cast<long long>(ne_new),
+                             static_cast<long long>(ne_old),
                              static_cast<unsigned>(n_dims_));
             }
             return;
@@ -414,9 +416,10 @@ class alignas(128) ITensor {
         shape_view_stats().views_applied++;
         if (shape_debug_enabled()) {
             std::fprintf(stderr,
-                         "[shapeview] applied view %s -> %s (%d elements)\n",
+                         "[shapeview] applied view %s -> %s (%lld elements)\n",
                          shape_to_string(dims_, n_dims_).c_str(),
-                         shape_to_string(shape).c_str(), ne_new);
+                         shape_to_string(shape).c_str(),
+                         static_cast<long long>(ne_new));
         }
         check_rank(shape.size());
         memset(dims_, 0, sizeof(dims_));
@@ -791,8 +794,8 @@ template <typename T> class Tensor : public ITensor {
         }
         size_ = sizeof(T) * n * c * h * w;
         if (elem_kind_packed(elem_kind())) {
-            size_ = static_cast<int>(
-                elem_bytes(elem_kind(), static_cast<size_t>(n) * c * h * w));
+            size_ = elem_bytes(elem_kind(),
+                               static_cast<size_t>(n) * c * h * w);
         }
         if (!is_on_GPU())
             reserveOnCPU();
@@ -821,8 +824,7 @@ template <typename T> class Tensor : public ITensor {
         // the 4-bit KV cache resize past/present with ResizeInput like the
         // fp16/fp8 caches do.
         if (elem_kind_packed(elem_kind())) {
-            size_ = static_cast<int>(elem_bytes(
-                elem_kind(), static_cast<size_t>(size_ / sizeof(T))));
+            size_ = elem_bytes(elem_kind(), size_ / sizeof(T));
         }
         if (!is_on_GPU()) {
             // data_ may exist but be empty: copyToGPU clears it after upload,
@@ -939,7 +941,14 @@ template <typename T> class Tensor : public ITensor {
         }
         return (*data_)[index];
     }
-    int num_elements() { return size_ / sizeof(T); }
+    // Element count, 64-bit on purpose: a shape like [1, 32, 10705, 10705]
+    // (an unfused VAE attention score matrix) is 3.67e9 fp16 elements — past
+    // INT_MAX. As `int` it wrapped negative, the aligned-buffer arithmetic
+    // `sizeof(T) * UP_DIV(num_elements(), 4) * 4` sign-extended to ~2^64 and
+    // VulkanBuffer failed with "Failed to create buffer! size=18446744...".
+    // Signed 64-bit keeps the many `num_elements() != <int>` comparisons
+    // warning-free (-Werror) while staying wide enough for any real payload.
+    int64_t num_elements() const { return static_cast<int64_t>(size_ / sizeof(T)); }
 
     // Shrink this tensor's payload to `bytes` while keeping its logical dims.
     // Only for the packed (sub-byte) element formats, whose value count is not
@@ -1227,7 +1236,7 @@ template <typename T> class Tensor : public ITensor {
             // tail or a resize to a non-multiple-of-4 element count would be
             // judged too small and churn anyway.
             const size_t need =
-                sizeof(T) * UP_DIV(num_elements(), 4) * 4;
+                sizeof(T) * UP_DIV(static_cast<size_t>(num_elements()), 4) * 4;
             if (buff->getSize() >= need) {
                 converted_ = false;
                 return;
@@ -1480,7 +1489,7 @@ template <typename T> class Tensor : public ITensor {
             return buff;
         }
 
-        auto aligned = sizeof(T) * UP_DIV(num_elements(), 4) * 4;
+        auto aligned = sizeof(T) * UP_DIV(static_cast<size_t>(num_elements()), 4) * 4;
         VkFormat format = VK_FORMAT_R32G32B32A32_SFLOAT;
         if constexpr (std::is_same_v<T, int8_t>) {
             format = VK_FORMAT_R8G8B8A8_SNORM;
@@ -1824,7 +1833,7 @@ template <typename T> class Tensor : public ITensor {
     void fillFP32ToCPU(std::vector<float> &data) {
         if (typeid(T) == typeid(uint16_t)) {
             reserveOnCPU();
-            for (int i = 0; i < num_elements(); i++) {
+            for (int64_t i = 0; i < num_elements(); i++) {
                 (*data_)[i] = fp32_to_fp16(data[i]);
             }
             toCPU();
@@ -1839,7 +1848,7 @@ template <typename T> class Tensor : public ITensor {
     void fillFP32ToCPU(float *data) {
         if (typeid(T) == typeid(uint16_t)) {
             reserveOnCPU();
-            for (int i = 0; i < num_elements(); i++) {
+            for (int64_t i = 0; i < num_elements(); i++) {
                 (*data_)[i] = fp32_to_fp16(data[i]);
             }
         } else if (typeid(T) == typeid(float)) {
@@ -1982,7 +1991,7 @@ template <typename T> class Tensor : public ITensor {
     }
 
     void make_vkbuff(std::shared_ptr<VulkanDevice> &vd, uint32_t flags) {
-        auto aligned = sizeof(T) * UP_DIV(num_elements(), 4) * 4;
+        auto aligned = sizeof(T) * UP_DIV(static_cast<size_t>(num_elements()), 4) * 4;
         // Vulkan requires buffer size > 0; empty tensors (e.g. kv_len=0
         // past_key_values) get a minimal dummy buffer so creation succeeds.
         if (aligned == 0)
@@ -2133,7 +2142,7 @@ template <typename T> class Tensor : public ITensor {
         std::shared_ptr<VulkanCommandBuffer> cmd =
             batch ? batch : std::make_shared<VulkanCommandBuffer>(cmdpool);
         auto stpool = cmdpool->getStagingBufferPool();
-        auto aligned = sizeof(T) * UP_DIV(num_elements(), 4) * 4;
+        auto aligned = sizeof(T) * UP_DIV(static_cast<size_t>(num_elements()), 4) * 4;
         if (aligned == 0) {
             // Empty tensor (0 elements): nothing to upload, and the staging
             // pool asserts size != 0. The SSBO was already given a minimal

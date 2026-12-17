@@ -376,11 +376,11 @@ int main(int argc, char** argv) {
             if (v > mx) mx = v;
             sum += v;
         }
-        std::printf("[%s] ne=%d shape=[", name, og->num_elements());
+        std::printf("[%s] ne=%lld shape=[", name, static_cast<long long>(og->num_elements()));
         for (size_t k = 0; k < og->getShape().size(); ++k)
             std::printf("%d ", og->getShape()[k]);
         std::printf("] min=%.4f max=%.4f mean=%.4f\n", mn, mx,
-                    sum / std::max(1, og->num_elements()));
+                    sum / std::max<int64_t>(1, og->num_elements()));
         // save to /tmp/vkop_<name>.bin
         std::string outp = std::string("/tmp/vkop_") + name + ".bin";
         std::ofstream of(outp, std::ios::binary);
