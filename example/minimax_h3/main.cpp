@@ -1052,16 +1052,13 @@ int main(int argc, char **argv) {
                 prompt_embeds.empty()
                     ? random_f32(n_txt, -1.0F, 1.0F, 0x9abcu)
                     : prompt_embeds;
-            // A real checkpoint supplies this step's rows inside the loop; the
-            // synthetic path uploads its single row here.
+            // A real checkpoint supplies EVERY timestep's row here; the sampler
+            // selects one per step by uploading global `timestep_indices` (the
+            // same indices that address the prelude-built adaln tables, so
+            // `timestep_indices * 3 + token_tags` lands on the right table
+            // rows). The synthetic path uploads its single row.
             const std::vector<float> temb =
-                real_temb.empty()
-                    ? make_temb(1, 0xdef0u)
-                    : std::vector<float>(
-                          real_temb.begin(),
-                          real_temb.begin() +
-                              static_cast<std::ptrdiff_t>(
-                                  step_row_count[0] * kTembDim));
+                real_temb.empty() ? make_temb(1, 0xdef0u) : real_temb;
 
             upload_float(rt, pool, "hidden_states", video,
                          {1, static_cast<uint32_t>(l.n_video), kVideoFeatureDim});
@@ -1162,33 +1159,28 @@ int main(int argc, char **argv) {
                            {static_cast<uint32_t>(l.n_audio)});
             }
 
-            // `sigmas` was built before the timestep MLP: it doubles as the
-            // `t` grid that produces `temb`, so it must exist by then.
-            const size_t temb_stride = static_cast<size_t>(kTembDim);
             const bool real_mlp = !real_temb.empty();
 
             for (int step = 0; step < steps; ++step) {
                 if (real_mlp) {
-                    // This step's DISTINCT timesteps, sorted, and the matching
-                    // `timestep_indices`. Uploading both per step is what makes
-                    // the trajectory track t; a single fixed row is the
-                    // smoke-test shortcut.
+                    // `temb` holds every distinct timestep and the adaln tables
+                    // hold three rows (one per modality) per timestep, so the
+                    // per-step `timestep_indices` MUST be global: local 0/1
+                    // would re-select timestep 0's rows from both the adaln
+                    // tables and `temb` on every step, freezing AdaLN
+                    // modulation at t=0 while the scheduler walks to t=1 (the
+                    // observed symptom: a 1-step run is right because its
+                    // offset is 0, a 50-step run never denoises).
                     const int off = step_row_offset[static_cast<size_t>(step)];
-                    const int cnt = step_row_count[static_cast<size_t>(step)];
-                    const std::vector<float> rows(
-                        real_temb.begin() +
-                            static_cast<std::ptrdiff_t>(off) * temb_stride,
-                        real_temb.begin() +
-                            static_cast<std::ptrdiff_t>(off + cnt) * temb_stride);
-                    upload_float(rt, pool, "temb", rows,
-                                 {static_cast<uint32_t>(cnt),
-                                  static_cast<uint32_t>(kTembDim)});
                     // `build_row_timesteps`: text inherits the video row (0);
                     // the audio rows take their own when the two differ.
                     std::vector<int64_t> idx = l.timestep_indices;
+                    for (size_t k = 0; k < idx.size(); ++k) {
+                        idx[k] += off;
+                    }
                     for (int r : l.audio_indices) {
                         idx[static_cast<size_t>(r)] =
-                            audio_row_index[static_cast<size_t>(step)];
+                            off + audio_row_index[static_cast<size_t>(step)];
                     }
                     upload_i64(rt, pool, "timestep_indices", idx,
                                {static_cast<uint32_t>(l.seq)});
