@@ -531,13 +531,14 @@ struct DeviceProfile {
     // (op default 48).
     int attn_flash_min_rows = 0;
     // Whether split-KV decode may take the GQA head-pair module
-    // (buffer_attention_split_*_gqa). That form reads a K/V slice once for
-    // both q heads of a kv head's group, which only pays when the slice can
-    // stay in cache between the reads it removes -- so it is a device fact,
-    // not a shape one. The module also costs 6 KiB more workgroup storage
-    // than the plain build, which is charged per workgroup regardless of the
-    // runtime branch; that is why the two are separate modules at all. Off by
-    // default: only a part that measured a win turns it on.
+    // (buffer_attention_split_*_gqa). That form folds each K/V word into both
+    // q heads of a kv head's group (SCORE_DOT2/ACC_PAIR2), reading a K/V slice
+    // once instead of once per q head -- so it halves the slice's DRAM traffic
+    // at the source, with no reliance on cache retention. The module also
+    // costs 6 KiB more workgroup storage than the plain build, which is
+    // charged per workgroup regardless of the runtime branch; that is why the
+    // two are separate modules at all. Off by default: only a part that
+    // measured a win turns it on.
     bool attn_gqa_merge = false;
 };
 

@@ -451,20 +451,23 @@ class AttentionBuffer : public BufferFactory {
         }
         // The dispatch width: one workgroup per query row, plus the cache-copy
         // workgroups. Must mirror execute()'s arithmetic exactly.
-        // Split route: rows * slices attention workgroups. Whether this op is
-        // on it was settled by execute() (a function of shapes that do not
-        // move during decode); the slice count follows kv_len.
+        // Split route: (rows or rows/2 with the GQA pair form) * slices
+        // attention workgroups. Whether this op is on it was settled by
+        // execute() (a function of shapes that do not move during decode);
+        // the slice count follows kv_len.
         const int cmode = cache_mode(inputs[3]);
-        // The partials carry the merged (per-q-row) slice count; the grid is
-        // rows * base either way (see split_slices). Same eligibility as
-        // execute(): the module gate, rep == 2 and an unquantized cache.
+        // The partials carry the split count the shader slices tiles with.
+        // Same eligibility as execute(): the module gate, rep == 2 and an
+        // unquantized cache. The head-pair form halves the rows (one workgroup
+        // serves both q heads), so its grid is (heads/2)*seq*splits, not
+        // heads*seq*splits.
         const bool gqa_pair = split_last_ && gqa_pair_ok() &&
                               (heads / kv_heads) == 2 && cmode == 0;
         const int base_splits =
             split_last_ ? kv_splits_for(heads * seq, kv_len, gqa_pair) : 0;
         const int splits = split_slices(base_splits, gqa_pair);
-        const int attn_wgs =
-            1 * heads * seq * (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
+        const int attn_wgs = (gqa_pair ? heads / 2 : heads) * seq *
+                             (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
         const auto &cache_dtype = inputs[3]->dtype();
         const int elem_bytes =
             cache_dtype == typeid(int8_t)
@@ -1027,11 +1030,12 @@ class AttentionBuffer : public BufferFactory {
                      : use_split ? "split_kv"
                                  : "row";
         // GQA head-pair form: both q heads of one kv head share a workgroup and
-        // one K/V read, so the partials carry twice the slices per q row while
-        // the rows halve -- the grid (the parallelism) is rows * base_splits
-        // either way. The gate is the same one split_pipeline uses to pick the
-        // module: planning the merged grid while the plain module runs would
-        // dispatch half the workgroups the shader expects.
+        // one K/V read, so the grid halves (rows/2 per slice). Each workgroup
+        // writes its own two rows' slices, so the combine pass sees the same
+        // slice count per row as the plain form. The gate is the same one
+        // split_pipeline uses to pick the module: planning the merged grid
+        // while the plain module runs would dispatch half the workgroups the
+        // shader expects.
         const bool gqa_pair =
             use_split && gqa_pair_ok() && rep == 2 && cmode == 0;
         const int base_splits =
@@ -1041,7 +1045,7 @@ class AttentionBuffer : public BufferFactory {
             use_split ? split_slices(base_splits, gqa_pair) : 0;
         splits_last_ = splits;
         if (use_split) {
-            grid = rows * base_splits;
+            grid = (gqa_pair ? rows / 2 : rows) * base_splits;
             pc.kv_splits = splits;
             pc.gqa_merge = gqa_pair ? 1 : 0;
             ensure_split_buf(rows, head_dim, split_buf_max_splits(gqa_pair));
@@ -2573,22 +2577,27 @@ class AttentionBuffer : public BufferFactory {
 
     int kv_splits_for(int rows, int kv_len, bool gqa_pair = false) const {
         const int n_tiles = (kv_len + kTileKv - 1) / kTileKv;
-        // The head-pair form serves both q heads from one slice, so halving
-        // the DRAM traffic per slice makes many short slices win: one tile per
-        // slice (measured on a GTX 1070, dec@16k 525 -> 470 us, dec@4k 148 ->
-        // 139). The plain form keeps aiming at the profile's workgroup count.
+        // The head-pair form serves both q heads from one slice and writes
+        // both q rows' partials in one workgroup, so there is no doubling of
+        // the slice count: each workgroup is one slice of one kv head's pair.
+        // One tile per slice keeps the grid (kv_heads * n_tiles) wide enough
+        // for short decode histories (measured on b3 2026-12-17, H=16 Hkv=8
+        // D=128: 1:1024 62 -> 48 us, 1:4096 94 -> 81 us). The cap is 2x the
+        // plain form's because the pair form's grid is half as wide per slice.
+        const int cap = gqa_pair ? kMaxSplits * 2 : kMaxSplits;
         int ks = gqa_pair ? n_tiles
                           : split_target_wgs() / (rows > 0 ? rows : 1);
         if (ks > n_tiles) ks = n_tiles;
-        if (ks > kMaxSplits) ks = kMaxSplits;
+        if (ks > cap) ks = cap;
         return ks < 1 ? 1 : ks;
     }
 
-    // Slices stored per QUERY row in the partials. The GQA head-pair form gives
-    // each workgroup both q heads of a kv head and twice the slices, so the
-    // combine pass reads 2*base and the grid stays rows*base.
+    // Slices stored per QUERY row in the partials. The head-pair form writes
+    // each q row's own slice set from its workgroup, so the slice count is
+    // the shader's KS either way -- no doubling.
     int split_slices(int base, bool gqa_pair) const {
-        return gqa_pair ? base * 2 : base;
+        (void)gqa_pair;
+        return base;
     }
     int split_buf_max_splits(bool gqa_pair) const {
         return kMaxSplits * (gqa_pair ? 2 : 1);

@@ -159,6 +159,15 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     //     below (3@512 68 vs 76, 3@256 51 vs 71); 3 is the aggregate winner.
     //     S=1..2 stays on split_kv (2@4k split 213 vs flash 244, 2@8k 394 vs
     //     471, 2@1k a tie).
+    //     GQA head-pair on (attn_gqa_merge): the split decode form read every
+    //     K/V row once per q head, so a 16/8-head decode moved 2x the unique
+    //     K/V bytes. The pair module folds each K/V word into both q heads'
+    //     dots (SCORE_DOT2/ACC_PAIR2), halving the reads. b3 2026-12-17,
+    //     interleaved 2 rounds: 1:1024 67 -> 62 -> 48 us, 1:2048 87 -> 64,
+    //     1:4096 139 -> 94 -> 81, 1:8192 220 -> 147, 1:16384 370 -> 249 ->
+    //     241, 1:32768 440; err unchanged (2e-4..4e-4). The pair form also
+    //     drops the duplicate-slice planning that used to dispatch 2x the
+    //     workgroups (half of them empty), which is the second number.
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0,
       /*coopmat=*/1, /*coopmat_fp16_8x8x16=*/-1,
       /*coopmat_fp16_16x16x16=*/1},
@@ -168,6 +177,7 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
                                         32, 512);
          p.attn_split_target_wgs = 256;
          p.attn_flash_min_rows = 3;
+         p.attn_gqa_merge = true;
          // Ada's coopMatLoad returns a WRONG matrix, silently, when the int8
          // coop kernels' shared row stride is not a multiple of 16 bytes --
          // pad 4 (36 B) computes err 1.6e+00 against an fp32 reference on b3,
