@@ -66,7 +66,9 @@ constexpr int kTileM = 128;
 constexpr int kTileN = 128;
 constexpr int kTileK = 32;
 constexpr int kThreads = 4 * 32;  // WM(2) * WN(2) warps, 64x64 each
-constexpr int kSmemBytes = 49152; // 16-bit: (128*32 + 32*128) * 3 * 2
+// 16-bit (k8 + TAIL_OUT arm, the kernel's default build): STAGES=2 with the
+// register-buffered LDG_STAGE ring, so (128*32 + 32*128) * 2 * 2 = 32 KiB.
+constexpr int kSmemBytes = 32768; // 16-bit: (128*32 + 32*128) * 2 * 2
 // Byte weight: per stage A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB; the kernel's
 // BSTAGES defaults to 2, so 40 KiB (which also fits a 48 KiB-class device).
 constexpr int kSmemBytesByte = 40960;
@@ -1691,20 +1693,19 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
             fprintf(stderr, "[cuda] fallback decline: no libcuda context\n");
         return false;
     }
-    // The module is the STAGES=3 kernel, so the dynamic smem must be its 48 KiB
-    // tile: 3 stages of (128x32 + 32x128) halves. The `stages` argument is the
-    // caller's intent and is accepted only at 3, the depth this blob carries;
-    // an STAGES=4 launch over/under-subscribes the shared tile and reads the
-    // wrong bytes. (A deeper blob was measured on Thor and does not help -- see
-    // the cuda_launch README's dmabuf-import note -- so only the shipped depth
-    // is offered.)
-    if (stages != 3)
+    // The module is the STAGES=2 kernel (the LDG_STAGE two-buffer ring), so the
+    // dynamic smem must be its 32 KiB tile: 2 stages of (128x32 + 32x128)
+    // halves. The `stages` argument is the caller's intent and is accepted only
+    // at 2, the depth this blob carries; any other value would under/over-
+    // subscribe the shared tile and read the wrong bytes. The older cp.async
+    // STAGES=3/4 blobs were measured on Thor and the deeper pipeline did not
+    // help -- see the cuda_launch README's dmabuf-import note.
+    if (stages != 2)
         return false;
     void *fn = g.dtype == GemmDType::kBF16 ? f->fn_bf16 : f->fn_f16;
     if (!fn)
         return false;
-    const int smem =
-        (kTileM * kTileK + kTileK * kTileN) * stages * 2; // 16-bit stages
+    const int smem = kSmemBytes; // 16-bit STAGES=2 ring (see kSmemBytes)
     CudaShim &s = cuda_shim();
 
     // The whole fallback body: import, launch, sync, release. Run it now if

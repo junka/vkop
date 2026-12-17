@@ -199,6 +199,73 @@ knowing: indexing the table with the runtime `lanehi` spilled it to local memory
 occupancy analysis predicted: at 211 registers and 2 CTA/SM there is no room to
 trade instructions for state.
 
+### Two rewrite hypotheses closed by measurement (2026-12-16)
+
+Both came from disassembling what cuBLAS *actually launches* on b3. CUPTI shows
+it is `ampere_fp16_s1688gemm_fp16_128x128_ldg8_f2f_stages_32x1_nn` out of
+`libcublasLt.so.12` — not the `sm80_xmma_*` cubins in libcublas that the earlier
+analysis used. Its SASS is checked in as `cbref/cublas_k.nn.sass`; the probe that
+identifies it is `cbname.cu`.
+
+Two things in that SASS looked like the explanation for 81 vs 96, and both were
+implemented and benchmarked. Both are dead:
+
+| hypothesis | change | loop instructions | measured |
+|---|---|---|---|
+| copy cuBLAS's load path (LDG+STS, no cp.async) | `-DLDG_STAGE=1 -DSTAGES=2` | 260 -> 226 | **-13.3%** |
+| copy its instruction shape (m16n8k8, twice the HMMA) | `hmma_shape.cu` | — | **±0%** |
+
+The second one is the important negative: `hmma_shape.cu` runs HMMA and nothing
+else and measures m16n8k16 at 105.7, m16n8k8 at 103.7, and an explicit
+k8-issued-twice body at 104.9 TF/s. **The two shapes have the same MAC
+throughput.** cuBLAS's "1.41 instructions per HMMA" is a counting artefact of its
+halved K, so the rewrite plan that followed from it (switch shape, restage B as
+[N][K]) has no throughput argument behind it.
+
+The third hypothesis — spend the 55 spare registers on a second tile of
+fragments, so every LDSM is a whole tile of MMA away from its consumer — is
+built as `-DFRAG_DB=1` and is the **one positive result at production
+occupancy**: 228 registers, no spill, shipped 48 KiB smem, still 2 CTA/SM, and
+`+0.7 %` / `+1.3 %` in two interleaved runs. Small, and it removes a cost rather
+than closing the gap, but its loop is *longer* than the shipped one (265 vs 260
+instructions, 2 barriers vs 1) and still faster — scheduling, not instruction
+count, again.
+
+It does not need STAGES=4: `cp.async.wait_group 0` at the shipped 3 stages
+already drains the ring before the preload. Building it at 4 stages to leave a
+group in flight is what produced a first measurement of -24.8 %, and an unchanged
+kernel at 4 stages already loses 2.8 % — so most of that was the stage count.
+
+Pairing it with B-fragment pairing (`-DFRAG_DB=1 -DBPAIR=1`) is the **best
+configuration measured**, and the only one more than 2 % up:
+
+| arm | loop LDSM | registers | vs shipped |
+|---|---|---|---|
+| shipped | 24 | 201 | — |
+| `-DBPAIR=1` alone | 16 | ~211 | -2.4 % |
+| `-DFRAG_DB=1` alone | 24 | 228 | +1.3 % |
+| **both** | **16** | **228** | **+2.4 % / +2.5 %** |
+
+The combination beats the sum of its parts by a wide margin, so the two really do
+complement rather than just net out. Still the shipped 48 KiB and 2 CTA/SM —
+both levers spend only registers.
+
+**Caveat worth knowing before trusting the older BPAIR4 numbers anywhere in this
+file:** `BPAIR4` is inert. Its consumer `mma_f16_2` is never called, so enabling
+the flag changes `colB`'s table size and nothing else — the SASS is identical. Any
+`-DBPAIR4=1` measurement was an unmodified kernel. `BPAIR` (nt/nt+1) is the one
+that works, because its x4.trans lands contiguously over two adjacent 2-element
+arrays and feeds the plain mma wrapper.
+
+What survives from the comparison: cuBLAS reaches 96.5 against a 106 TF/s
+arithmetic-only ceiling (91%), the shipped kernel reaches 81 against the same
+ceiling (76%). It is not occupancy — cuBLAS runs the same 2 CTA/SM (234 registers,
+32 KiB smem) the shipped kernel does — and it is not the instruction count, which
+has now been cut five different ways without moving the result. It is how well
+the memory path and the MMA path overlap inside the same register and smem
+budget, which is the conclusion the ablation table above reached from the other
+direction.
+
 ### Decomposition of the full-kernel gap (gemm_cpasync_probe.cu)
 
 Each mechanism elided in isolation (4096^3, tile 128x256x32 wt64x64 s3):

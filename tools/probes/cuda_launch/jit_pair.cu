@@ -28,6 +28,7 @@
 // 49152 B, which the ring already is.
 //
 // Build: nvcc -O2 -std=c++17 -arch=sm_89 jit_pair.cu -lcuda -o jit_pair
+#include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda_fp16.h>
 
@@ -72,11 +73,12 @@ static double tf(int M, int N, int K, double ms) {
 }
 
 namespace {
-constexpr int BM = 128, BK_DEFAULT = 32;
-// Dynamic smem for a tile. Both BN and BK are per-arm properties, not constants
-// of the driver: the shipped kernel is 128x128x32 (49152 B) and the side probe
-// was 128x256x32.
-constexpr int smem_for(int BN, int BK, int stages) {
+constexpr int BK_DEFAULT = 32;
+// Dynamic smem for a tile. BN, BK, BM and the stage count are all per-arm
+// properties, not constants of the driver: the shipped kernel is
+// 128x128x32 s3 (49152 B), the side probe was 128x256x32, and the cuBLAS-shaped
+// arms add a 160-row CTA.
+constexpr int smem_for(int BM, int BN, int BK, int stages) {
     return (BM * BK + BK * BN) * stages * 2;
 }
 
@@ -91,6 +93,9 @@ struct Arm {
     int bk = BK_DEFAULT;
     int stages = 3;   // the shipped STAGES
     int bm_n = 128;   // the BN this PTX was built with (-DBN)
+    int bm_m = 128;   // the BM this PTX was built with (-DBM)
+    int pad = 0;      // extra dynamic smem, JIT_PAIR_PAD_x (occupancy probe)
+    int smem = 0;     // dynamic smem actually requested
     int bm_bk = BK_DEFAULT;   // the BK this PTX was built with (-DBK)
     int bm_stages = 3;        // the STAGES this PTX was built with (-DSTAGES)
     int gx = 0, gy = 0;
@@ -122,12 +127,25 @@ int main(int argc, char **argv) {
     if (argc > 15) arm[1].bm_bk = atoi(argv[15]);
     if (argc > 16) arm[0].bm_stages = atoi(argv[16]);
     if (argc > 17) arm[1].bm_stages = atoi(argv[17]);
+    // Per-arm BM, same reason as BN: the cuBLAS-shaped arm is a 160-row CTA and
+    // the grid, the smem request and the cross-check all have to agree with what
+    // the PTX was built as.
+    if (argc > 18) arm[0].bm_m = atoi(argv[18]);
+    if (argc > 19) arm[1].bm_m = atoi(argv[19]);
     const int M = atoi(argv[7]), N = atoi(argv[8]), K = atoi(argv[9]);
     const int iters = atoi(argv[10]);
     const int rounds = argc > 11 ? atoi(argv[11]) : 5;
-    if (M % BM) {
-        printf("M must be a multiple of %d\n", BM);
-        return 2;
+    // M does NOT have to be a multiple of BM: the kernel stages the M-remainder
+    // with cpa16_or_zero and the epilogue writes only rows_left rows, which is
+    // what lets a 160-row CTA run on M=4096 (25 full tiles + a 96-row tail). The
+    // old check was a leftover from before that tail path existed. N still has to
+    // divide, because there is no N tail.
+    for (int a = 0; a < 2; ++a) {
+        if (N % arm[a].bm_n) {
+            printf("arm %c: N=%d is not a multiple of its BN=%d\n", 'A' + a, N,
+                   arm[a].bm_n);
+            return 2;
+        }
     }
 
     CK(cuInit(0));
@@ -139,6 +157,11 @@ int main(int argc, char **argv) {
     CK(cuDevicePrimaryCtxRetain(&ctx, dev));
     CK(cuCtxSetCurrent(ctx));
     printf("device: %s\n", gname);
+
+    // JIT_PAIR_CUBLAS=1 replaces arm B's TIMING with cublasGemmEx (arm B's PTX
+    // is still loaded, but only so the shared B operand buffer is the same one;
+    // pass any valid PTX as B). See the bench section for why this lives here.
+    const bool cublas_b = std::getenv("JIT_PAIR_CUBLAS") != nullptr;
 
     // ---- load both modules up front: the JIT cost is per process, not per arm
     size_t lens[2] = {0, 0};
@@ -168,16 +191,30 @@ int main(int argc, char **argv) {
             return 2;
         }
         arm[a].gx = N / arm[a].bn;
-        arm[a].gy = (M + BM - 1) / BM;
+        arm[a].gy = (M + arm[a].bm_m - 1) / arm[a].bm_m;
+        // Occupancy control: JIT_PAIR_PAD_A / _B add bytes to the dynamic smem
+        // REQUEST without the kernel touching them. That isolates "how much does
+        // 1 CTA/SM cost" from "how does this variant differ", which every
+        // geometry change otherwise confounds (a bigger tile changes both at
+        // once). The kernel's own indexing is derived from -DBM/-DBN/-DSTAGES,
+        // so padding is inert: it only moves the occupancy calculation.
+        {
+            char envn[32];
+            snprintf(envn, sizeof(envn), "JIT_PAIR_PAD_%c", 'A' + a);
+            const char *pad = std::getenv(envn);
+            arm[a].pad = pad ? atoi(pad) : 0;
+        }
+        arm[a].smem = smem_for(arm[a].bm_m, arm[a].bn, arm[a].bk, arm[a].stages) +
+                      arm[a].pad;
         CK(cuFuncSetAttribute(arm[a].fn,
                               CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                              smem_for(arm[a].bn, arm[a].bk, arm[a].stages)));
+                              arm[a].smem));
         // Occupancy is the first thing to check on a warp-specialized variant:
         // adding producer warps changes the CTA's register footprint, and one
         // extra warp can drop the device from 2 CTAs/SM to 1. Printing it stops
         // that from being mistaken for the cost of the schedule itself.
         CK(cuOccupancyMaxActiveBlocksPerMultiprocessor(
-            &arm[a].ctas_per_sm, arm[a].fn, arm[a].threads, smem_for(arm[a].bn, arm[a].bk, arm[a].stages)));
+            &arm[a].ctas_per_sm, arm[a].fn, arm[a].threads, arm[a].smem));
     }
 
     // ---- operands: one A and one B shared by both arms, so the only variable
@@ -210,7 +247,7 @@ int main(int argc, char **argv) {
         int32_t ktp = K / a.bk;
         void *args[] = {&dA, &dB, &dB, &dC, &pM, &pN, &pK, &ktp, &pKS, &pL2};
         return cuLaunchKernel(a.fn, a.gx, a.gy, 1, a.threads, 1, 1,
-                              smem_for(a.bn, a.bk, a.stages), nullptr, args, nullptr);
+                              a.smem, nullptr, args, nullptr);
     };
     auto sync_run = [&](Arm &a, int n) {
         for (int i = 0; i < n; ++i) {
@@ -282,7 +319,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (arm[0].bad || arm[1].bad) {
+    if (arm[0].bad || (!cublas_b && arm[1].bad)) {
         // JIT_PAIR_ALLOW_BAD=1 is for diagnostics-only arms (a kernel built with
         // WS_NOWAIT, which deliberately skips the consumer's wait). Timing a
         // wrong kernel is meaningless as a result but tells you what the correct
@@ -297,16 +334,60 @@ int main(int argc, char **argv) {
                "schedule, not a result\n");
     }
 
+    // ---- optional: arm B IS cuBLAS, timed in the same process --------------
+    //
+    // Cross-process comparison has repeatedly produced wrong conclusions on
+    // this shared box (the clock swings 210 <-> 2205 MHz between runs), so the
+    // only trustworthy "how far from cuBLAS are we" number is one where both
+    // arms are timed alternately in one process, exactly as arm-vs-arm is.
+    // JIT_PAIR_CUBLAS=1 makes arm B a cublasGemmEx call on the same operands.
+    cublasHandle_t cb = nullptr;
+    if (cublas_b) {
+        if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) {
+            printf("cublasCreate failed\n");
+            return 1;
+        }
+        cublasSetPointerMode(cb, CUBLAS_POINTER_MODE_HOST);
+        // Pin the handle to the same stream the cuEvent pair records on. Without
+        // this the handle uses the legacy default stream while the events sit on
+        // the per-thread default stream, the interval can close before the work
+        // is accounted for, and cuBLAS reads low (76.7 TF/s against its own
+        // 96.6 measured standalone). B300-style boxes make this silent.
+        cublasSetStream(cb, nullptr);
+        // f16 in, f16 out on the same row-major buffers. cuBLAS is column-major,
+        // so C = A*B in row-major is C^T = B^T*A^T in column-major: swap the
+        // roles (the N x M view) exactly as cublas_baseline.cu does.
+        arm[1].ctas_per_sm = 0;   // not a function: no occupancy to report
+    }
+    float cb_one = 1.f, cb_zero = 0.f;
+    auto launch_cublas = [&]() {
+        // Column-major: C(N x M) = B^T(N x K) * A^T(K x M).
+        cublasGemmEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &cb_one,
+                     (const void *)dB, CUDA_R_16F, N, (const void *)dA,
+                     CUDA_R_16F, K, &cb_zero, (void *)dC, CUDA_R_16F, N,
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    };
+
     // ---- warm up both, then interleave
-    for (int a = 0; a < 2; ++a)
-        if (!sync_run(arm[a], 3)) return 1;
+    for (int a = 0; a < 2; ++a) {
+        if (cublas_b && a == 1) {
+            for (int i = 0; i < 3; ++i) launch_cublas();
+            CK(cuStreamSynchronize(nullptr));
+        } else if (!sync_run(arm[a], 3)) {
+            return 1;
+        }
+    }
 
     CUevent e0, e1;
     CK(cuEventCreate(&e0, 0));
     CK(cuEventCreate(&e1, 0));
     auto timed = [&](Arm &a) -> double {
+        const bool is_cb = cublas_b && &a == &arm[1];
         cuEventRecord(e0, nullptr);
-        for (int i = 0; i < iters; ++i) launch(a);
+        for (int i = 0; i < iters; ++i) {
+            if (is_cb) launch_cublas();
+            else launch(a);
+        }
         cuEventRecord(e1, nullptr);
         cuEventSynchronize(e1);
         float ms = 0;

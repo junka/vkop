@@ -79,7 +79,8 @@ int main(int argc, char **argv) {
     const int BM = 128;
     const int BN = prod ? 128 : 256;
     const int THREADS = prod ? (4 + pwarps) * 32 : 12 * 32;
-    const int SMEM = prod ? 49152 : 81456;
+    // prod: the shipped STAGES=2 LDG_STAGE ring = 32768 B (was 49152 at s3).
+    const int SMEM = prod ? 32768 : 81456;
 
     size_t len = 0;
     char *src = read_file(ptx, &len);

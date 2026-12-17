@@ -88,7 +88,7 @@ int run_dtype(int argc, char **argv) {
     const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS, &pL2};
 
     GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)(M / 128), (uint32_t)KS, 128,
-                    49152, 10, params};
+                    32768, 10, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
 
     uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;

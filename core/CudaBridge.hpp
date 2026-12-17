@@ -322,8 +322,8 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
 // is a real CUDA stream -- full sharedMemPerBlockOptin (228 KiB) and tcgen05
 // from a cubin -- which the in-command-buffer path cannot reach. Returns false
 // (caller keeps the NVX route) when the fallback is not requested, not
-// available, or the shape/dtype is unsupported. `stages` must be 3, the depth
-// the embedded PTX carries.
+// available, or the shape/dtype is unsupported. `stages` must be 2, the depth
+// the embedded PTX carries (the LDG_STAGE two-buffer ring).
 bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd,
                        int stages);
 bool fallback_available(VulkanDevice *dev);

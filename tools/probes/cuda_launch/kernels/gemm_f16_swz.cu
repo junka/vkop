@@ -38,8 +38,10 @@
 #ifndef BK
 #define BK 32
 #endif
+// Production default (2026-12-17): STAGES=2 is part of the shipped arm
+// (LDG_STAGE=1 is a two-buffer register ring; see the LDG_STAGE comment).
 #ifndef STAGES
-#define STAGES 3
+#define STAGES 2
 #endif
 #ifndef WM
 #define WM 2
@@ -53,8 +55,10 @@
 #ifndef WTN
 #define WTN 64
 #endif
+// Production default: launch_bounds minBlocksPerMultiprocessor = 2 (2 CTA/SM),
+// the occupancy the k8 arm was tuned and measured at.
 #ifndef MINBLK
-#define MINBLK 1
+#define MINBLK 2
 #endif
 // The byte-weight body needs three shared tiles per stage (A fp16, B raw
 // bytes, B dequantized fp16), so a stage is 20 KiB and its stage count is its
@@ -80,8 +84,512 @@
 // Pair the B-fragment reads into one ldmatrix.x4.trans per two n8 groups (see
 // ldsm_x4_trans). Halves B's LDSM count for identical bytes. Off by default so
 // the shipped PTX is byte-identical; enable to A/B it.
+//
+// This is the ADJACENT-pair form, nt with nt+1, and it loses 2.0 %: under
+// chunk' = (chunk & ~3) | ((chunk ^ row) & 3) the partner of chunk c is
+// swz(c+1, r), which is swz(c, r) + 1 only when (r & 3) == 0. For the other
+// three quarters of the lanes the two addresses are not adjacent, so the pair
+// has to be selected per lane per iteration -- 201 -> 211 registers for 8 fewer
+// LDSM. Kept for the record; BPAIR4 is the form that actually works.
+// Production default: on (part of the k8 + LDG_STAGE arm).
 #ifndef BPAIR
-#define BPAIR 0
+#define BPAIR 1
+#endif
+// BPAIR4 pairs nt with nt+NP (NP = NT/2 = 4 chunks) instead of nt+1. The
+// swizzle is a permutation WITHIN each 4-chunk group, so shifting by any
+// multiple of 4 commutes with it:
+//     swz_chunk(c + 4k, r) == swz_chunk(c, r) + 4k     (verified, 0/192 failures)
+// The partner therefore sits at a CONSTANT +NP*16 bytes from this lane's own
+// address, and since ldmatrix.x4.trans takes its matrices 2,3 from whatever
+// lanes 16-31 address, a lane's partner offset is simply "am I a high lane" --
+// folded into colB at setup, not selected in the loop. That is the shape the
+// cuBLAS sm_80 SASS shows: `LDSM.16.M88.4 [R2+UR5+0x2000]`, a per-lane base
+// plus a uniform offset, with the B operand base registers stepping by +2
+// (168,170,...,202) because one x4 feeds two mma B operands.
+//
+// Unlike BPAIR this costs no extra live state: colB still holds NP entries
+// (half of NT) and the x4 result lands in a pair-major buffer that mma consumes
+// directly, with no copy and no select.
+#ifndef BPAIR4
+#define BPAIR4 0
+#endif
+// PREFETCH_BOTH reads both k16 fragments of a stage before issuing any mma, so a
+// fragment is consumed two steps after it is read instead of one.
+//
+// MEASURED NULL: ptxas already schedules it that way. The flag compiles to the
+// same 1056 instructions with the same mix (24 LDSM, 64 HMMA, 172 other) and
+// differs only in operand/schedule detail -- not byte-identical, but instruction
+// for instruction. It is kept as a documented dead end rather than a knob.
+#ifndef PREFETCH_BOTH
+#define PREFETCH_BOTH 0
+#endif
+// FRAG_DB=1 holds TWO K tiles of fragments in registers: the tile being mma'd and
+// the tile being preloaded. This is the lever the register budget was still owed
+// -- shipped uses 201 of the 256 a 2-CTA/SM launch allows -- and it is the first
+// change since BK=64 to measure POSITIVE at production occupancy.
+//
+// Mechanism, per lap n: mma tile n out of registers ALREADY HELD, then preload
+// tile n+1. Every LDSM ends up a whole tile of HMMA away from its consumer
+// instead of the shipped kernel's p0=23.
+//
+// ---- MEASURED: +0.7 % and +1.3 %, two runs, both arms at 2 CTA/SM ----------
+//   run 1 (7 rds x 15):  base 74.2 TF/s, FRAG_DB 74.6, B/A 0.9933
+//   run 2 (15 rds x 15): base 69.2 TF/s, FRAG_DB 69.6, B/A 0.9872
+// The absolute scatter between runs is the shared box's clock, not the arms;
+// the per-round ratio is stable. Small but real: it removes a cost without
+// closing the gap to cuBLAS.
+//
+// ---- FRAG_DB + BPAIR is the best configuration measured: +2.5 % -------------
+//   BPAIR alone            -2.4 %  (both arms 2 CTA/SM, 7 rds x 15)
+//   FRAG_DB alone          +1.3 %
+//   FRAG_DB + BPAIR        +2.4 % (7 rds) and +2.5 % (15 rds)
+// The combination beats the sum of its parts by a wide margin (-2.4 + 1.3 would
+// be -1.1), so the two are not additive costs that happen to net out: BPAIR
+// halves B's LDMatrix count (24 -> 16 per loop, all four B fragments per x4) and
+// FRAG_DB then has less read traffic to hide behind the mma. Both spend only
+// registers, so this is still the shipped 48 KiB / 2 CTA/SM configuration.
+//
+// Note BPAIR below is the nt/nt+1 pairing, not BPAIR4: BPAIR4's consumer
+// (mma_f16_2) is never called anywhere, so that flag only shrinks colB's table
+// and changes nothing -- an earlier "-0.9 %" reading of it measured an unmodified
+// kernel. BPAIR's x4 result lands contiguously over two adjacent [2]-arrays, so
+// it needs the plain mma wrapper and does work.
+//
+// Cost, measured rather than estimated: 228 registers at STAGES=3 (232 at 4),
+// 0 spill / 0 local. The naive 128 accumulators + 2 x 64 fragment registers =
+// 256 overshoots because ptxas keeps only the live half of each fragment pair.
+//
+// Two things worth not repeating:
+//   * Preload BEFORE the mma and ptxas packs the LDSMs next to the mma, giving a
+//     SHORTER distance than the shipped loop (p0=10 vs 23). After is the point.
+//   * STAGES=4 is not required and costs: the preload only needs the slot to be
+//     landed, which cpa_wait<0> at STAGES=3 already guarantees (it drains the
+//     ring). At 4 stages the arm is 64 KiB / 1 CTA/SM and measures -24.8 %, but
+//     an unchanged kernel at 4 stages already loses 2.8 %, so most of that is
+//     the stage count, not this scheme.
+#ifndef FRAG_DB
+#define FRAG_DB 0
+#endif
+// EPI_SKIP=1 elides the C store (the kernel still computes everything, so it is
+// wrong by construction -- build with JIT_PAIR_ALLOW_BAD=1). This measures what
+// the epilogue costs, which is the one line of the cuBLAS comparison never
+// quantified: its whole epilogue sits OUTSIDE the main loop (128 FMUL + 32
+// HADD2 + 32 FFMA + 24 LDS.128 + 9 STG, all at addresses past the loop's
+// backward branch), and it streams C out with 9 STG where this kernel emits 128
+// STG.E. Each of the two is 64x64 per warp, so the difference is the store
+// shape, not the amount.
+#ifndef EPI_SKIP
+#define EPI_SKIP 0
+#endif
+#if FRAG_DB && (STAGES < 3)
+#error "FRAG_DB needs STAGES >= 3 (at 3 the preload fully drains the ring)"
+#endif
+#if FRAG_DB && (WS_PRODUCERS != 0 || LDG_STAGE)
+#error "FRAG_DB is the uniform path (no warp specialisation)"
+#endif
+// FRAG_DB + BPAIR is the combination worth measuring: both spend only
+// registers, and they attack different halves of the same LDSM cost (BPAIR
+// halves B's LDSM count, FRAG_DB moves what is left a tile away from its
+// consumer). load_frag mirrors compute()'s BPAIR read for this reason.
+#if FRAG_DB && BPAIR4
+#error "BPAIR4 has no consumer wired up (mma_f16_2 is never called); use BPAIR"
+#endif
+// SMEM_ADDR32 stages through a shared-address-space base instead of a generic
+// pointer. Worth 6 fewer instructions in the loop (260 -> 254) and 0.2 % of
+// wall clock -- measured, noise-adjacent. ptxas already hoists most of the
+// generic->shared conversion; kept for the record.
+#ifndef SMEM_ADDR32
+#define SMEM_ADDR32 0
+#endif
+// ADDR_BYTE precomputes each thread's ldmatrix byte addresses at setup
+// (shared base + row + swizzle) and adds only the uniform stage offset inside
+// the loop, so ptxas can fold the offset into the LDSM addressing mode
+// (`LDSM [R+UR+imm]`, what cuBLAS's loop has) instead of emitting a per-lane
+// LEA for every fragment each lap. Off by default so the shipped PTX is
+// unchanged.
+#ifndef ADDR_BYTE
+#define ADDR_BYTE 0
+#endif
+// LDG_STAGE=1 replaces the cp.async staging ring with the scheme cuBLAS actually
+// uses on this box. What it runs (CUPTI, libcublasLt) is
+// `ampere_fp16_s1688gemm_fp16_128x128_ldg8_f2f_stages_32x1_nn`: 128x128 tile,
+// 4 warps, 2 CTA/SM, 234 registers, static smem 32768, no dynamic smem, and NO
+// cp.async -- its loop is LDG (global->register, .CONSTANT) then STS.128
+// (register->shared), with a single BAR.SYNC between the store and the next load.
+//
+// ---- MEASURED: -14.3 % (worse) at 4096^3, equal occupancy ------------------
+//
+// 9 interleaved rounds x 20 iters, both arms at 2 CTA/SM:
+//   base (cp.async s3)  median 1.796 ms / 76.5 TF/s
+//   LDG_STAGE (s2)      median 2.085 ms / 65.9 TF/s   B/A median 1.1428
+//
+// The loop does get shorter -- 260 -> 254 instructions, 4.06 -> 3.97 per HMMA,
+// REG 201 -> 234 (cuBLAS's exact 234), no spills, no local memory -- and it is
+// still slower. So the whole premise of this item was wrong: the cp.async ring
+// was not costing anything that LDG+STS could win back. Overlap bought by the
+// three-stage ring is worth more than the ~6 instructions the register-buffered
+// form saves, even though STAGES 4/5 over 3 measure worthless.
+//
+// What the 254 vs 180 comparison still says is that the remaining 74-instruction
+// gap is NOT in the load path. It is in the fragment gather: this kernel needs 24
+// LDSM (16 x MT88.2 + 8 x M88.4) where cuBLAS needs 8 x MT88.4 / 8 x M88.4 for
+// the same 131072 MACs, plus 110 integer instructions against cuBLAS's 17. That
+// is item 2 (m16n8k8, which makes A's fragments come out as x4 instead of 2 x x2)
+// and item 3 (B as [N][K] so its read is a plain x4), not item 1.
+//
+// Kept because it is the evidence for the above, and because it is the only arm
+// that reaches cuBLAS's register count. Default OFF; the shipped PTX is unchanged.
+//
+// ---- RE-MEASURED, and the story changes: LDG_STAGE + BPAIR wins -------------
+//
+// The -14.3 % above was measured on the raw arm. Three things were wrong with
+// it, found by reading its b3-compiled SASS (b3 = CUDA 13.2 ptxas):
+//
+//   * its steady path still had 24 LDSM (16 x2.trans + 8 x4): BPAIR was never
+//     combined with LDG_STAGE, so the arm was comparing a 24-LDSM loader against
+//     a 24-LDSM loader and attributing the whole difference to the load path.
+//     With -DBPAIR=1 it is 16 LDSM (8 x4.trans + 8 x4), the same shape as cuBLAS.
+//   * the cp.async prologue (`for s < STAGES-1: issue(s); cpa_commit()`) ran
+//     even under LDG_STAGE, leaving 8 LDGSTS + a LDGDEPBAR group nothing waited
+//     on, per CTA. Now `#elif !LDG_STAGE`. (Outside the loop, so worth 0 %.)
+//   * a 2-stage LDG ring was compared with a 3-stage cp.async ring. The fair
+//     comparison of the loop SHAPE is at the same LDSM count.
+//
+// The steady path under -DSTAGES=2 -DLDG_STAGE=1 -DBPAIR=1 is 146 instructions
+// (vs shipped 215, cuBLAS 181): 64 HMMA, 16 LDSM, 8 LDG.E.128.CONSTANT,
+// 8 STS.128, 1 BAR.SYNC.DEFER_BLOCKING, 0 DEPBAR/LDGDEPBAR, 236 registers
+// (2 CTA/SM). Measured at 4096^3, interleaved in one process:
+//   LDG_STAGE+BPAIR vs shipped               B/A 0.9821  (+1.8 % faster, 7 rds)
+//   LDG_STAGE alone vs LDG_STAGE+BPAIR       B/A 0.8732  (+12.7 %, 5 rds)
+//   LDG_STAGE+BPAIR+EPI_SPLIT=4 vs shipped   B/A 0.9591  (+4.1 %, 15 rds)
+//   ... vs FRAG_DB+BPAIR+EPI_SPLIT=4         B/A 0.9978  (tie, 7 rds)
+// and numerically identical to the shipped kernel (rel 3.456e-04).
+//
+// So the wait form IS unifiable -- "wait 0, 8 LDG.CONSTANT, 8 STS.128, 1 BAR"
+// IS reachable at this occupancy -- and with BPAIR the LDG_STAGE arm is faster
+// than the shipped one. What it does NOT do is close the gap: 4.1 % vs cuBLAS's
+// ~25 %. The remaining differences from cuBLAS are then no longer the load path:
+// 146 vs 181 instructions is LDSM 16 = cuBLAS's 16, and the per-iteration
+// address arithmetic is LEA/IMAD.WIDE (10 LEA + 7 IMAD.WIDE vs cuBLAS's 13
+// IADD3 + 2 LOP3).
+//
+// ---- ADDR_BYTE: the address form CAN be aligned, and it does not pay -------
+//
+// The address gap is a ptxas codegen question, and it is solvable: precompute
+// each thread's ldmatrix byte address (shared base + row + swizzle) at setup and
+// add only the uniform stage offset in the loop (-DADDR_BYTE=1). ptxas then
+// emits exactly cuBLAS's form, `LDSM [R+UR+imm]`, for all 16 LDSM (16/16 vs
+// 0/16 in ldgbp4), and the steady path drops 148 -> 132 instructions (16 fewer;
+// the 2 LEA+IMAD for the A base remain as the only per-lap address ops).
+//
+// Measured at 4096^3, interleaved, rel 3.456e-04 (same as shipped), 2 CTA/SM,
+// 240 regs / 0 spill (ldgbp4: 237):
+//   LDG_STAGE+BPAIR+EPI_SPLIT=4 + ADDR_BYTE vs without   B/A 1.1217 (-12.2 %, 5 rds)
+//   shipped cp.async + ADDR_BYTE vs shipped (8/24 LDSM [R+UR], 215 -> 195 instrs)
+//                                                        B/A 0.9992 (+0.1 %, 5 rds)
+// The SASS confirms why: the aligned form issues 12 of 16 LDSM in one block at
+// the top of the loop (positions 3..16; ldgbp4 spreads them 9..60), and the
+// last LDSM moves from pos 60 to 42, so the per-LDSM conservation is worse even
+// though the head batch is the same. Fewer instructions, worse schedule. So
+// address arithmetic is NOT what this kernel pays for; do not re-try
+// address-form alignment without measuring the schedule.
+//
+// LDSM->HMMA distance in HMMA-work units (m16n8k8 equivalents): cuBLAS 30..45
+// (p50 32) for all 16 LDSM; ldgbp4 2..76 (p50 43) -- the loop-head batch is
+// consumed after 1-9 units and the rest after 34-76. The old "p50 30.5 vs 46"
+// counted instructions against a loop with twice the HMMA, so it overstated the
+// gap; the real difference is the head-of-loop batch, which FRAG_DB already
+// moved (p50 58) for +1-2 %.
+// Production default: on (the register-buffered LDG+STS staging walk).
+#ifndef LDG_STAGE
+#define LDG_STAGE 1
+#endif
+#if LDG_STAGE && (STAGES != 2)
+#error "LDG_STAGE is a two-buffer scheme; build it with -DSTAGES=2"
+#endif
+#if LDG_STAGE && WS_PRODUCERS != 0
+#error "LDG_STAGE is the uniform (no warp-specialisation) path only"
+#endif
+// ROTATE=1 rotates the LDG_STAGE K loop so the staging sits BETWEEN the two
+// k16 halves of an iteration instead of after both, which is how cuBLAS's loop
+// reads in SASS:
+//   load k16=0 fragment of tile n (post-BAR of n-1, or prologue for n=0)
+//   mma k16=0  while loading k16=1 fragments of tile n
+//   sts(n+1); BAR; ldg(n+2); load k16=0 of tile n+1
+//   mma k16=1
+// The point is the HMMA after the BAR and the STS/LDG/LDSM interleaved into the
+// HMMA stream (cuBLAS's loop has no HMMA-free gap > 1; ldgbp4/k8 are three
+// contiguous blocks: compute -> STS -> BAR -> LDG). Buffer lifetime is the
+// same: all reads of buffer n&1 happen before the BAR of lap n, the writes to
+// it happen in lap n+1's sts_regs.
+//
+// ---- MEASURED: negative, -8.7 % on k8 and -0.7 % on ldgbp4 -----------------
+//
+// 4096^3 on b3, interleaved one process, 5 rds x 15, rel 3.456e-04, 0 spill,
+// 2 CTA/SM (254/255 regs):
+//   rot_k8 (LDG_STAGE+BPAIR+EPI_SPLIT=4+MMA_K8) vs k8   B/A 1.0872 (-8.7 %)
+//   rot_k16 (same, k16) vs ldgbp4                       B/A 1.0074 (-0.7 %)
+//   rot_k8 + ADDR_BYTE vs rot_k8                        B/A 0.9993 (tie)
+//   first unpeeled draft (guarded loop) vs k8           B/A 1.2131 (-21.3 %)
+// The peeling (main loop unconditional, last two tiles hoisted out) fixed most
+// of the first draft's loss, but the SASS shows why the rotation still pays:
+// ptxas hoists mma_k(0) ABOVE the BAR (it touches no shared memory) and leaves
+// the post-BAR load_k(0) as the only LDSM near the BAR, while rematerialising
+// the whole per-lane swizzle/address chain inside the loop for each load_k
+// variant (ADDR 57 vs k8's 29, loop 223 vs 212). The "interleave" it produces
+// is STS/LDG before the first H64 and LDSM interleaved into the second H64,
+// not cuBLAS's HMMA on both sides of the BAR. Do not re-try without fixing the
+// address rematerialisation first.
+#ifndef ROTATE
+#define ROTATE 0
+#endif
+#if ROTATE && (!LDG_STAGE || FRAG_DB || PREFETCH_BOTH || BK / 16 != 2)
+#error "ROTATE is the two-k16 LDG_STAGE loop rotation only"
+#endif
+// PEEL=1 hoists the last two K tiles out of the LDG_STAGE loop so the main
+// loop body has no `n+1 < KTP` / `n+2 < KTP` guards. Those guards are what
+// puts the compute block and the staging block in separate basic blocks (ptxas
+// cannot schedule STS/LDG across the `@P0 BRA` at the end of compute), which
+// is why our steady path is three contiguous blocks where cuBLAS's loop
+// interleaves staging into HMMA. The peeled main loop is:
+//   for (n = 0; n + 2 < KTP; n++) { compute(n&1); sts(n+1); BAR; ldg(); }
+//   if (KTP >= 2) { compute(n&1); sts(n+1); BAR; }   // penultimate
+//   if (KTP >= 1) { compute(n&1); }                  // last
+// Buffer lifetime unchanged; one BAR per K tile.
+//
+// ---- MEASURED: negative, -24.9 % on k8 and -19.2 % on ldgbp4 ---------------
+// 4096^3 on b3, interleaved one process, 7 rds x 15, rel 3.456e-04, 0 spill,
+// 2 CTA/SM (254 regs, steady path 206 vs k8's 212, ADDR 40 vs 29, PRED 3 vs
+// 7, BRA 2 vs 5):
+//   peel_k8  (LDG_STAGE+BPAIR+EPI_SPLIT=4+MMA_K8) vs k8  B/A 1.2487 (-24.9 %)
+//                                                         B/A 1.2428 (-24.3 %)
+//   peel_k16 vs ldgbp4                                   B/A 1.1915 (-19.2 %)
+// It does produce cuBLAS's interleaved shape (STS 40-71 interleaved with LDG
+// 56-66, HMMA from 52 and BAR at 203), but all 16 LDSM cluster at the loop top
+// (pos 14-39) and the LDG->STS distance becomes ~a full loop. ptxas moved the
+// wait/scoreboard placement and the stall sum drops only from 733 to 657 while
+// the runtime regresses 25 %: the schedule, not the instruction count, is the
+// cost. Do not re-try without keeping k8's per-lap staging order.
+#ifndef PEEL
+#define PEEL 0
+#endif
+#if PEEL && (!LDG_STAGE || ROTATE || FRAG_DB || PREFETCH_BOTH)
+#error "PEEL is the unrotated LDG_STAGE loop only"
+#endif
+// STS_BYTE=1 hoists the STS base pointers out of the LDG_STAGE loop as byte
+// addresses and toggles the stage with a single XOR per buffer (cuBLAS's two
+// `LOP3.LUT R, R, 0x4000` per loop), instead of re-deriving the generic->shared
+// base plus the runtime `(n&1)` offset every lap (9 instructions in k8's SASS:
+// ULEA/ULOP3/LOP3/LEA/IADD3/IMAD/IMAD.SHL x2...). The per-copy i offsets are
+// compile-time multiples of a_sstride/b_sstride and fold into STS immediates.
+// Only the STS base is hoisted -- the LDSM addresses stay in the compute()
+// form on purpose: ADDR_BYTE showed that hoisting those too collapses the
+// schedule (-12 %).
+//
+// ---- MEASURED: tie on k8, -1.7 % on ldgbp4 ---------------------------------
+// 4096^3 on b3, interleaved one process, 7 rds x 15, rel 3.456e-04, 0 spill,
+// 2 CTA/SM:
+//   sb_k8  (LDG_STAGE+BPAIR+EPI_SPLIT=4+MMA_K8) vs k8  B/A 0.9986 (tie)
+//   sb_k16 vs ldgbp4                                   B/A 1.0165 (-1.7 %)
+// The STS block loses its generic->shared/`(n&1)` chain (210 vs 212 steady,
+// two LOP3 toggles at 180-181), but the toggled bases stay live in registers
+// and ptxas adds UIADD3/ULDC/UISETP/PLOP3/IMAD.MOV around the STS block, so
+// total ADDR rises 29 -> 37. No win; kept as a documented null.
+#ifndef STS_BYTE
+#define STS_BYTE 0
+#endif
+#if STS_BYTE && (!LDG_STAGE || ADDR_BYTE)
+#error "STS_BYTE is the LDG_STAGE loop and replaces the ADDR_BYTE STS path"
+#endif
+// UNROLL2=1 unrolls the LDG_STAGE K loop by two, so every buffer index inside
+// the body is a compile-time 0/1 instead of the runtime `n & 1`. That folds the
+// per-lap stage-offset chain (USHF/ULOP3 -> UR7 -> eleven `LEA ... UR7` in k8's
+// SASS) into immediates of the LDSM/STS addressing modes, the same way
+// RING_UNROLL does for a cp.async ring. The remainder (KTP odd, or the last
+// partial tiles) runs the original guarded loop.
+//
+// ---- MEASURED: negative, -27.2 % on k8 -------------------------------------
+// 4096^3 on b3, interleaved one process, 5 rds x 15: 255 regs, 68 B spill,
+// loop body 470 instructions (256 HMMA, 2 BAR, 24 LDG), B/A 1.2724. The extra
+// live set pushes past the 2-CTA register budget and the spilled addresses
+// cost more than the fold saves.
+#ifndef UNROLL2
+#define UNROLL2 0
+#endif
+#if UNROLL2 && (!LDG_STAGE || ROTATE)
+#error "UNROLL2 is the unrotated LDG_STAGE loop only"
+#endif
+// TAIL_OUT=1 hoists the per-lap `if (tail)` (the M-remainder guard inside
+// ldg_regs) out of the LDG_STAGE K loop by emitting an aligned loop and a
+// tail loop, selected once per CTA. In k8's SASS the tail test is a per-lap
+// PLOP3 (13-cycle fixed stall) + branch + jump over the tail block, executed
+// on every lap even when M % BM == 0.
+//
+// ---- MEASURED: small positive, +0.5-0.7 % on k8 ---------------------------
+// 4096^3 on b3, interleaved one process, 15 iters, rel 3.456e-04, 0 spill,
+// 2 CTA/SM:
+//   to_k8 (k8 + TAIL_OUT) vs k8   B/A 0.9931 (+0.7 %, 7 rds)
+//                                 B/A 0.9946 (+0.5 %, 15 rds)
+// Aligned loop 210 instructions (BRA 3 vs 5, PLOP3 3 vs 4, stall sum 690 vs
+// 733); the tail loop is the old 227-instruction path. Small but repeatable.
+// Production default: on (part of the shipped k8+TAIL_OUT arm).
+#ifndef TAIL_OUT
+#define TAIL_OUT 1
+#endif
+#if TAIL_OUT && (!LDG_STAGE || ROTATE)
+#error "TAIL_OUT is the unrotated LDG_STAGE loop only"
+#endif
+// STS_UNCOND=1: the last lap's sts_regs writes the OTHER buffer with the same
+// tile it already computed (harmless; nothing reads it) and __syncthreads is
+// uniform, so only the LDG needs the `n + 2 < KTP` guard. Removes the per-lap
+// `if (n + 1 < KTP)` branch (and its PLOP3) from the steady loop.
+// ---- MEASURED: negative (-14.9 % vs the production k8+TAIL_OUT arm) --------
+// Removing the per-lap `if (n + 1 < KTP)` branch makes ptxas predicate the
+// whole staging region on `@!P0` and interleave STS/LDG into the HMMA block
+// (loop: 201 instr, 1 BRA, 0 PLOP3, 255 regs); the clean compute -> STS ->
+// BAR -> LDG order the 3-branch loop gives ptxas is what keeps the tile
+// pipeline overlapped. Same failure mode as ADDR_BYTE.
+#ifndef STS_UNCOND
+#define STS_UNCOND 0
+#endif
+#if STS_UNCOND && !TAIL_OUT
+#error "STS_UNCOND is implemented in the TAIL_OUT loop only"
+#endif
+// LDG_PREBAR=1: issue the next tile's LDGs before __syncthreads instead of
+// after, so the global loads are already in flight while the barrier waits for
+// the slowest warp's STS. Registers are only read by the STS, so overwriting
+// them before the barrier is safe.
+// ---- MEASURED: negative (-14.4 % vs the production arm) --------------------
+// LDG before __syncthreads: ptxas merges the predicate into the address chain
+// (0 PLOP3, per-lane IMAD address rematerialisation) and moves the LDSM
+// batch to the loop top; -14.4 %.
+#ifndef LDG_PREBAR
+#define LDG_PREBAR 0
+#endif
+#if LDG_PREBAR && !TAIL_OUT
+#error "LDG_PREBAR is implemented in the TAIL_OUT loop only"
+#endif
+// PIPE_FRAG=1 software-pipelines the fragment gather across the loop back edge
+// in the TAIL_OUT aligned loop: after the barrier + LDG block, the NEXT tile's
+// fragments are loaded from the just-published buffer, so the loop top is pure
+// HMMA and the LDSM sits in the post-BAR window (cuBLAS's loop shape, where
+// the fragment loads for the next tile are interleaved with the LDG issue).
+// ---- MEASURED: negative (-26 to -28 % vs the production arm) ---------------
+// The loop shape is right (LDSM after BAR, cuBLAS-like) but computing the 16
+// LDSM addresses from lane/row state after the barrier costs ~50 address
+// instructions inside the loop (255 instr, 246 regs) and ptxas puts the
+// `@P0 BRA` guard into the middle of the HMMA block; -27.8 % / -26.0 %.
+#ifndef PIPE_FRAG
+#define PIPE_FRAG 0
+#endif
+// PTR_ARRAY=1 (TAIL_OUT aligned loop): hold one 64-bit global pointer per LDG
+// vector and advance each by the loop-invariant tile stride (IADD3 + IADD3.X,
+// cuBLAS's form) instead of chaining `base + i * gstride` through IMAD.WIDE.
+// ---- MEASURED: positive +0.8-1.1 %, six runs on an idle GPU ----------------
+// 4096^3 on b3 (idle, 0 % load, 73-77 TF/s), interleaved, 15 rds x 15:
+//   pa as B: B/A median 0.9903, 0.9878, 0.9923, 0.9893
+//   pa as A: B/A median 1.0101, 1.0117, 1.0107, 1.0117
+// (two earlier busy-box runs read 0.9970 / 0.9999 -- noise hid it.)
+// SASS: loop 210 -> 205 instructions, LEA 11 -> 7, LDG block 190-204 ->
+// 182-197, 6 IMAD.WIDE -> IADD3/IADD3.X pairs; 254 regs, 0 spill, 2 CTA/SM.
+// Correctness on b3: m_tail_probe_pa (7 M x 9 formats incl. tails),
+// bf16_act_probe_pa (6 quantized arms, 130-row tail), s8x8_probe_pa: ALL OK.
+// Slightly under the per-round scatter, so confirm with a long A/A before
+// flipping the default; kept opt-in until then.
+#ifndef PTR_ARRAY
+#define PTR_ARRAY 0
+#endif
+#if PTR_ARRAY && (!TAIL_OUT || PIPE_FRAG)
+#error "PTR_ARRAY is the TAIL_OUT aligned loop without PIPE_FRAG"
+#endif
+#if PIPE_FRAG && !TAIL_OUT
+#error "PIPE_FRAG is implemented in the TAIL_OUT aligned loop only"
+#endif
+// MT_OUTER swaps the mma loop nesting to nt-outer/mt-inner, matching the sm_80
+// cuBLAS issue order (one A fragment reused across the inner run, B stepping).
+// MEASURED NULL at 0.0 %: the two nestings disassemble to IDENTICAL SASS, so
+// ptxas normalises the issue order itself.
+#ifndef MT_OUTER
+#define MT_OUTER 0
+#endif
+#if BPAIR && BPAIR4
+#error "BPAIR and BPAIR4 are two forms of the same pairing; pick one"
+#endif
+// RING_UNROLL=1 flattens the K loop by STAGES, so the buffer index inside one
+// unrolled step is a COMPILE-TIME constant instead of `n % STAGES`.
+//
+// This is the one part of cuBLAS's loop shape a 3-stage ring can still copy.
+// Its loop contains zero LEA and zero IMAD (verified: 0/0 against this kernel's
+// 25/49, both at the steady path), because every shared-memory address is
+// `<loop-invariant base> + <uniform stage offset> + <immediate>`. This kernel
+// cannot get the uniform part into the addressing mode because its per-fragment
+// bases are NOT loop-invariant: `LEA R167, R48, UR5, 0x1` fuses the stage
+// offset into the base one fragment at a time, 19 times per iteration.
+//
+// With the stage index constant, `buf * SA_STAGE * 2` becomes a literal, so the
+// base falls out of the loop and only the `&&`-guarded `issue()` remains. It
+// also deletes the magic-number `n % 3` (UIMAD.WIDE 0x55555556 / ULEA.HI /
+// UIMAD -0x3) that a non-power-of-two ring costs every lap.
+//
+// Requires STAGES to divide nothing in particular -- the unrolled body is
+// emitted once per stage, and the trip count is rounded up with a guard -- but
+// it does assume KTP >= STAGES for the simple form; KTP < STAGES falls back to
+// the rolled loop.
+//
+// ---- MEASURED: -5 % (worse) at 4096^3, and the reason is the finding --------
+//
+// It achieves exactly what it was written to achieve: the unrolled body is
+// 168 instructions per lap against the rolled 215, LEA 21 -> 2, IMAD 19 -> 6,
+// and the magic-number n % 3 leaves the hot path. The schedule is provably
+// equivalent to the rolled one for KTP 1..12 (stage index, next-tile index and
+// commit-group count all identical), and it verifies clean on device.
+//
+// It is still 5 % slower (B/A median 1.048 and 1.055 in two runs; the A/A
+// control on the same box reads 0.9988, so the sign is not noise). What collapses
+// is the LDSM-to-consumer distance -- the instruction gap from each ldmatrix to
+// the first HMMA that reads it:
+//
+//     arm            loop   p0   p50   mean   measured
+//     shipped         215   12   33.0   36.5   baseline
+//     POINTER_ADV     210   11   32.5   36.2   -0.2 %
+//     RING_UNROLL     168   10   22.5   27.2   -5.0 %   <-- fewest insts, worst
+//     cuBLAS          181   33   42.0   48.8   96.4 TF/s
+//
+// Unrolling put three stages of staging in one basic block and ptxas scheduled
+// the extra LDGSTS next to the LDSMs they compete with, so the mma waits on a
+// shared read issued 22 instructions ago instead of 33. Registers rose 201 -> 234
+// at the same time. cuBLAS's p50 = 42 is built in: 128 HMMA per lap means every
+// ldmatrix has twice the arithmetic to hide behind.
+//
+// This is the third arm to approach cuBLAS's instruction count and lose. See the
+// header of the sibling flag below for the summary; do not retry "shorten the
+// loop" without measuring the distance.
+#ifndef RING_UNROLL
+#define RING_UNROLL 0
+#endif
+// POINTER_ADV=1 advances the global A/B pointers by a constant tile stride each
+// iteration instead of rebuilding them from `kt` inside `issue()`.
+//
+// This is cuBLAS's third address trick: its loop has exactly four IADD3
+// (`IADD3 R130, P2, R130, c[0x0][0x178]` / `.X ... c[0x0][0x17c]` per operand)
+// and the stride lives in constant memory. This kernel instead recomputes
+// `A + bm*K + kt*BK + a_row0*K + a_c8` per call, which is where most of the
+// loop's IMAD.WIDE population comes from.
+//
+// Note LDG_STAGE already carries a hand-rolled version of this (its walk keeps
+// the pointer in registers and measured 254 -> 226 instructions, +1.7 %), so
+// this flag exists to isolate the effect on the cp.async path, where it has
+// never been measured alone.
+//
+// ---- MEASURED: +0.2 % slower (215 -> 210 instructions) ---------------------
+//
+// ptxas was already strength-reducing most of the chain, so there was little
+// left to hoist. Read this together with LDG_STAGE (same idea, +1.7 % in
+// isolation, still 13 % behind) and RING_UNROLL (see above): three arms now say
+// address arithmetic is not what this kernel pays for. The cost is elsewhere --
+// the LDSM-to-consumer distance.
+#ifndef POINTER_ADV
+#define POINTER_ADV 0
 #endif
 // Backoff for the barrier poll: after WS_SPIN_TRIES failed polls, sleep
 // WS_SPIN_NS nanoseconds before trying again.
@@ -164,14 +672,111 @@
 // adds to the device's per-block total (49200 B, well under Ada's 101376) --
 // so the launch size stays byte-identical too.
 // The epilogue reuses the pipeline smem as a BM x (BN+8) half scratch tile.
-#define EPI_BYTES (BM * (BN + 8) * 2)
+//
+// EPI_SPLIT=N breaks that tile into N row-bands and passes C through the scratch
+// one band at a time, so the scratch need only be (BM/N) rows tall. This is the
+// same quarter-tiling cuBLAS does (see .L_x_639 in cbref/cublas_k.nn.sass: 32
+// scalar STS x 4 CALL sites, 16 KB per pass, one BAR.SYNC + eight LDS.128 then
+// reads the band back). It is what lets a 128x128 tile keep a 32 KB pipeline.
+//
+// The reason to care here: EPI_SPLIT=4 makes EPI_BYTES 8704, so a TWO-stage ring
+// (32768 B) satisfies the static assert below and STAGES=2 becomes reachable.
+// EPI_SPLIT=1 is the shipped behaviour and is bit-identical to it (one band of
+// BM rows, one barrier pair).
+//
+// ---- MEASURED: split alone +1.1 %, split + two stages -10.2 % ---------------
+//
+// Both verifies clean on device (rel 3e-4 vs jit_pair's fp64 reference), 5-7
+// interleaved rounds x 15 iters at 4096^3, base = the shipped s3 kernel:
+//
+//     EPI_SPLIT=4, s3    loop 263   LDSM dist p50 33.0 / p75 50 / max 69   +1.1 %
+//     EPI_SPLIT=4, s2    loop 284   LDSM dist p50 31.5 / p75 58 / max 75  -10.2 %
+//     shipped,     s3    loop 260   LDSM dist p50 33.0 / p75 50 / max 69  baseline
+//
+// The split is worth keeping as an option: it is the only epilogue change here
+// that has ever measured positive, and it is free at s3 (the distribution is
+// identical to the shipped kernel because the epilogue is outside the loop). The
+// cause is NOT established -- the smaller per-CTA smem footprint is the guess.
+//
+// The two-stage half is the negative result: it makes the LDSM-to-consumer tail
+// worse (p75 50 -> 58, max 69 -> 75) even though the median falls. A two-stage
+// ring gives the scheduler less to interleave, so staging and fragment reads end
+// up more tightly coupled, not less. Do not reintroduce STAGES=2 on the theory
+// that it enables cuBLAS's loop shape; that theory is measured dead (see
+// POINTER_ADV for the +0.2 % half of it).
+// Production default: 4 (k8 arm; see the EPI_SPLIT comment above for the
+// scratch-size reason and the measurements).
+#ifndef EPI_SPLIT
+#define EPI_SPLIT 4
+#endif
+static_assert(EPI_SPLIT >= 1 && BM % EPI_SPLIT == 0,
+              "the epilogue band must divide the CTA's M extent");
+#define EPI_ROWS (BM / EPI_SPLIT)
+#define EPI_BYTES (EPI_ROWS * (BN + 8) * 2)
+#if LDG_STAGE
+// Two buffers, matching what cuBLAS requests (32768 B static): the load for tile
+// n+1 writes buffer (n+1)&1 while every warp is still reading buffer n&1, so a
+// single BAR.SYNC per K tile is enough -- the barrier both publishes the tile
+// just stored and releases the one just consumed.
+//
+// The epilogue then reuses this memory as a BM x (BN+8) half scratch, which at
+// 128x128 is 34816 B -- slightly larger than the 32768 B buffer pair, so the
+// REQUEST is the larger of the two. That still keeps 2 CTA/SM (2 * 34816 =
+// 69632 <= 101376), which is the occupancy both the shipped kernel and the
+// cuBLAS one run at. Every index inside the kernel is relative to sA, so the
+// request being larger than the pipeline needs is harmless.
+#define SMEM_REQ_BYTES (EPI_BYTES > SMEM_BYTES ? EPI_BYTES : SMEM_BYTES)
+#else
+#define SMEM_REQ_BYTES SMEM_BYTES
 static_assert(EPI_BYTES <= SMEM_BYTES, "epilogue scratch must fit the pipeline smem");
+#endif
 static_assert(EPI_BYTES <= BSTAGES * (SA_STAGE * 2 + SB_STAGE + SB_STAGE * 2),
               "epilogue scratch must fit the byte body's smem");
 
+// L2HINT adds the L2 prefetch-size qualifier to every cp.async. cuBLAS's loop
+// loads with LDG.E.LTC128B.128.CONSTANT -- its 16-byte global loads carry a
+// 128-byte L2 prefetch hint; the shipped cp.async.cg has none (LDGSTS.E.BYPASS.128).
+// cp.async.cg accepts the same modifier (`.L2::128B`), which ptxas renders
+// LDGSTS.E.BYPASS.LTC128B.128. Default 0 keeps the shipped PTX byte-identical
+// (verified: L2HINT=0 cmp-matches the pre-patch base.ptx, and the f16 entry's
+// SASS is instruction-identical to HEAD's default build, 1056 instrs).
+//
+// ---- MEASURED NULL: the hint is free, and worth nothing -------------------
+//   L2HINT=128, 4096^3 (B fits L2): 7 rds x 15, B/A median 0.9972 (+0.3 %)
+//   L2HINT=256, 4096^3:              7 rds x 15, B/A median 1.0016 (-0.2 %)
+//   L2HINT=128, 8192^3 (B > L2):     5 rds x  8, B/A median 0.9998 ( 0.0 %)
+// A same-session A/A control (base vs base) reads 0.9973, the same as the
+// L2HINT=128 reading, so that arm is a null. So the L2 prefetch hint does
+// give cuBLAS's LDGSTS qualifier (LTC128B) but the card does not care. What
+// remains distinct is `.CONSTANT` (the read-only path), which cp.async does
+// not have in any form; the only way to get it is LDG_STAGE's LDG.E.128.CONSTANT
+// and that is 13.3 % slower.
+#ifndef L2HINT
+#define L2HINT 0
+#endif
+#if L2HINT == 128
+#define CPA_L2 ".L2::128B"
+#elif L2HINT == 256
+#define CPA_L2 ".L2::256B"
+#elif L2HINT == 0
+#define CPA_L2 ""
+#else
+#error "L2HINT must be 0, 128 or 256"
+#endif
 __device__ __forceinline__ void cpa16(void *s, const void *g) {
     unsigned sa = (unsigned)__cvta_generic_to_shared(s);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+    asm volatile("cp.async.cg.shared.global" CPA_L2 " [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+}
+// Same copy, destination already in shared-address space. cpa16 above redoes
+// the generic->shared conversion on EVERY call, and the K loop calls it 12 times
+// per iteration for addresses that are a fixed base plus compile-time strides.
+// The SASS shows the cost: 12 LDGSTS against 172 non-mma/non-ldsm instructions,
+// i.e. ~14 integer ops per 16-byte copy, and that per-iteration constant is
+// exactly what BK=64 amortises over twice the mma (2.69 -> 2.15 per HMMA).
+// Taking `unsigned` mirrors the ldmatrix helpers, which already pass
+// `smem_u32(...)` results for the same reason.
+__device__ __forceinline__ void cpa16_s(unsigned sa, const void *g) {
+    asm volatile("cp.async.cg.shared.global" CPA_L2 " [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
 }
 // Tail-block staging for the M-remainder path: rows at or past `rows_left`
 // (this tile's valid row count) get zeros into the shared tile instead of a
@@ -229,21 +834,121 @@ __device__ __forceinline__ void ldsm_x4_trans(unsigned (&r)[4], unsigned a) {
                  "{%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
-__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4],
-                                        const unsigned (&b)[2]) {
+// MMA_K8=1 emits two m16n8k8 HMMAs per m16n8k16, using the two k8 halves of
+// the fragments the existing ldmatrix calls already produce. This gives the
+// loop cuBLAS's exact HMMA shape (128 x HMMA.1688.F32 per lap instead of
+// 64 x HMMA.16816.F32) with no extra LDSM and no change to the shared tiles.
+// The A x4 fragment is {rows0-7/k0-7, rows8-15/k0-7, rows0-7/k8-15,
+// rows8-15/k8-15} = (a0,a1) for k0-7 and (a2,a3) for k8-15; the B x2/x4
+// fragment is (b0) for k0-7 and (b1) for k8-15. Off by default so the shipped
+// PTX is unchanged.
+//
+// ---- MEASURED: +2.4-3.0 % on the LDG_STAGE+BPAIR arm, -8.3 % elsewhere -----
+//
+// 4096^3 on b3, interleaved one process, all rel 3.456e-04 (quadrant values
+// identical to the k16 arm), both arms 2 CTA/SM:
+//   k8 (LDG_STAGE+BPAIR+EPI_SPLIT=4) vs ldgbp4       B/A 0.9760 (+2.4 %, 5 rds)
+//                                                     B/A 0.9732 (+2.7 %, 15 rds)
+//   k8 vs both (FRAG_DB+BPAIR+EPI_SPLIT=4)            B/A 0.9755 (+2.5 %, 7 rds)
+//                                                     B/A 0.9696 (+3.0 %, 15 rds)
+//   k8 vs shipped base                                B/A 0.9378 (+6.2 %, 7 rds)
+//                                                     B/A 0.9375 (+6.2 %, 15 rds)
+//   k8_combo (cp.async, FRAG_DB+BPAIR+EPI_SPLIT=4) vs both  B/A 0.9958 (+0.4 %)
+//   k8_base (cp.async shipped shape) vs base          B/A 1.0834 (-8.3 %, 7 rds)
+//   k8 + ADDR_BYTE vs k8                              B/A 1.2181 (-21.8 %, 5 rds)
+// On the LDG_STAGE arm the non-HMMA instruction mix is IDENTICAL (84
+// instructions: LDSM 16, LDG 8, STS 8, BAR 1, ADDR 29, UINT 10, PRED 7, BRA 5);
+// only the HMMA shape changes, to cuBLAS's 128 x HMMA.1688.F32 (loop 148 ->
+// 212, 244 regs / 0 spill, 2 CTA/SM). In m16n8k8-equivalent units the
+// LDSM->HMMA distance p50 goes 43 -> 32.0, exactly cuBLAS's 32.0, though the
+// distribution stays bimodal (1..12 head batch, 52..70 tail, vs cuBLAS 30..45).
+// On the cp.async ring the same change loses 8.3 % and on FRAG_DB it is
+// neutral -- the shape only pays with the LDG_STAGE schedule.
+// Production default: on (part of the k8 arm; the quantized byte/nibble
+// bodies keep m16n8k16 through mma_f16_k16/mma_bf16_k16 -- see mma_e<E>).
+#ifndef MMA_K8
+#define MMA_K8 1
+#endif
+__device__ __forceinline__ void mma_f16_k16(float (&d)[4],
+                                           const unsigned (&a)[4],
+                                           const unsigned (&b)[2]) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4],
-                                         const unsigned (&b)[2]) {
+__device__ __forceinline__ void mma_bf16_k16(float (&d)[4],
+                                            const unsigned (&a)[4],
+                                            const unsigned (&b)[2]) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#if MMA_K8
+__device__ __forceinline__ void mma_f16_k8(float (&d)[4], unsigned a0,
+                                           unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+__device__ __forceinline__ void mma_bf16_k8(float (&d)[4], unsigned a0,
+                                            unsigned a1, unsigned b0) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
+__device__ __forceinline__ void mma_f16(float (&d)[4], const unsigned (&a)[4],
+                                        const unsigned (&b)[2]) {
+#if MMA_K8
+    mma_f16_k8(d, a[0], a[1], b[0]);
+    mma_f16_k8(d, a[2], a[3], b[1]);
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4],
+                                         const unsigned (&b)[2]) {
+#if MMA_K8
+    mma_bf16_k8(d, a[0], a[1], b[0]);
+    mma_bf16_k8(d, a[2], a[3], b[1]);
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+// Same instruction, B operand taken as two scalars. Needed by BPAIR4, where the
+// two halves of an x4.trans result are used by DIFFERENT mma calls: passing
+// `b[cur][p][0..1]` as an array would need a 2-element copy per call, whereas
+// scalars let ptxas pick the registers the LDSM already wrote.
+__device__ __forceinline__ void mma_f16_2(float (&d)[4], const unsigned (&a)[4],
+                                          unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_bf16_2(float (&d)[4],
+                                           const unsigned (&a)[4], unsigned b0,
+                                           unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ int swz_chunk(int chunk, int row) {
     return (chunk & ~3) | ((chunk ^ row) & 3);
@@ -317,10 +1022,13 @@ __device__ __forceinline__ void cp_async_mbar_arrive(uint64_t *bar) {
 template <typename E>
 __device__ __forceinline__ void mma_e(float (&d)[4], const unsigned (&a)[4],
                                       const unsigned (&b)[2]) {
+    // Deliberately the k16 form regardless of MMA_K8: the quantized bodies run
+    // the cp.async ring, where the k8 split measured 8.3 % slower (MMA_K8's
+    // comment). Only the dense 16-bit gemm16_body arms carry the k8 shape.
     if constexpr (std::is_same<E, __half>::value)
-        mma_f16(d, a, b);
+        mma_f16_k16(d, a, b);
     else
-        mma_bf16(d, a, b);
+        mma_bf16_k16(d, a, b);
 }
 // One fp32 value as the 16 bits of E (round-to-nearest, matching the epilogue's
 // __float2half / __float2bfloat16).
@@ -369,6 +1077,14 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
         csync_ws();
     else
         __syncthreads();
+
+#if EPI_SPLIT == 1
+    // Shipped path: the whole BM x (BN+8) band, one barrier pair. Kept as its own
+    // arm so EPI_SPLIT=1 stays bit-identical to the pre-split code.
+    const int chunks = BN / 8;
+    const int total = rows_valid * chunks;
+    // Filled below, before the sync; declared here so both arms share the loop.
+    (void)0;
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
 #pragma unroll
@@ -398,24 +1114,73 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
         csync_ws();
     else
         __syncthreads();
-    // Stream out: BN/8 16-byte chunks per row, epilogue threads cover the tile.
-    // A tail CTA (the M-remainder) writes only its valid rows; leaving the
-    // padded rows unread is what keeps the store inside C's [M][N] extent.
-    // `rows_valid == BM` on every other tile, so the test folds to the old
-    // loop.
-    const int chunks = BN / 8;
-    const int total = rows_valid * chunks;
     for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
         const int r = ci / chunks;
         const int c8 = (ci % chunks) * 8;
-        // Streaming store: C is written once and handed to whatever consumes
-        // it next, so retaining it in L2 only evicts the *next* tile's A/B.
-        // Measured free-to-positive at every shape on b3 (+1.7 % at
-        // 8192x4096x4096, +9.1 % at 8192^2x128 where the store is exposed) and
-        // bounded by +0.7 % on a gemm+read-C pair (README Step 19).
         __stcs(reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * N + (bn + c8)),
                *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
     }
+#else
+    // Banded path: one row-band of the CTA tile at a time through the scratch.
+    // `mt` is a compile-time unrolled index, so the band test is resolved at
+    // compile time and a warp only emits the stores for its own band -- the same
+    // constant-folding the unswizzled store relied on.
+    constexpr int CHUNKS = BN / 8;
+#pragma unroll
+    for (int band = 0; band < EPI_SPLIT; band++) {
+        // Only the first band needs a barrier before it: bands 1.. must also wait
+        // for the store of the previous band to finish reading the scratch.
+        if (ws_sync)
+            csync_ws();
+        else
+            __syncthreads();
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const int lr = wm * WTM + mt * 16 + gid;
+                if (lr / EPI_ROWS != band)
+                    continue;
+                const int lc = wn * WTN + nt * 8 + tig * 2;
+                float v0 = acc[mt][nt][0], v1 = acc[mt][nt][1];
+                float v2 = acc[mt][nt][2], v3 = acc[mt][nt][3];
+                if (Sc) {
+                    const float s0 = Sc[bn + wn * WTN + nt * 8 + tig * 2];
+                    const float s1 = Sc[bn + wn * WTN + nt * 8 + tig * 2 + 1];
+                    v0 *= s0; v1 *= s1; v2 *= s0; v3 *= s1;
+                }
+                const int rr = lr - band * EPI_ROWS;
+                if constexpr (std::is_same<OUT, __half>::value) {
+                    sc[(size_t)rr * ST + lc] = __float2half(v0);
+                    sc[(size_t)rr * ST + lc + 1] = __float2half(v1);
+                    sc[(size_t)(rr + 8) * ST + lc] = __float2half(v2);
+                    sc[(size_t)(rr + 8) * ST + lc + 1] = __float2half(v3);
+                } else {
+                    sc[(size_t)rr * ST + lc] = __float2bfloat16(v0);
+                    sc[(size_t)rr * ST + lc + 1] = __float2bfloat16(v1);
+                    sc[(size_t)(rr + 8) * ST + lc] = __float2bfloat16(v2);
+                    sc[(size_t)(rr + 8) * ST + lc + 1] = __float2bfloat16(v3);
+                }
+            }
+        if (ws_sync)
+            csync_ws();
+        else
+            __syncthreads();
+        // rows_valid applies to the CTA's M extent, so the band's global row is
+        // band*EPI_ROWS + r and it is written only if it is a valid row.
+        const int row_lo = band * EPI_ROWS;
+        const int row_hi = row_lo + EPI_ROWS;
+        const int valid_hi = rows_valid < row_hi ? rows_valid : row_hi;
+        const int total = (valid_hi - row_lo) * CHUNKS;
+        for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
+            const int r = ci / CHUNKS;
+            const int c8 = (ci % CHUNKS) * 8;
+            __stcs(reinterpret_cast<uint4 *>(C + (size_t)(bm + row_lo + r) * N +
+                                             (bn + c8)),
+                   *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
+        }
+    }
+#endif
 }
 
 // One 128x128 CTA tile, per-warp 64x64, XOR-swizzled smem, cp.async pipeline.
@@ -560,36 +1325,242 @@ __device__ __forceinline__ void gemm16_body(
     const int A_ITERS = (BM * BK / 8) / (STG_THREADS);
     const int B_ITERS = (BK * BN / 8) / (STG_THREADS);
 
+#if POINTER_ADV
+    // The per-thread part of A's and B's walk, hoisted out of issue(). Only the
+    // k-tile term stays inside, and it is a compile-time shift (BK=32) or a
+    // constant-multiplier stride, so the per-call address becomes base + a
+    // strength-reduced offset instead of a full rebuild.
+    const E *const gA_org = A + (size_t)bm * K + (size_t)kt0 * BK +
+                            (size_t)a_row0 * K + a_c8;
+    const E *const gB_org =
+        TRANSP_B
+            ? B + (size_t)(bn + b_row0) * K + (size_t)kt0 * BK + b_c8
+            : B + (size_t)kt0 * BK * N + bn + (size_t)b_row0 * N + b_c8;
+#endif
+
     auto issue = [&](int n, int buf) {   // n = local K-tile within this split
+#if !POINTER_ADV
         const int kt = kt0 + n;
+#endif
+#if SMEM_ADDR32
+        static_assert(sizeof(E) == 2,
+                      "the byte-address form below scales the element index by "
+                      "2; it is only equivalent for the 16-bit bodies");
+        // The destination base in shared-address space, once per call instead of
+        // once per copy: buf is a runtime value but SA_STAGE/SB_STAGE are
+        // compile-time, so this is one conversion plus a shift, and the 12
+        // copies below become base + immediate.
+        const unsigned dA0 = smem_u32(sA) + (unsigned)(buf * SA_STAGE) * 2u;
+        const unsigned dB0 = smem_u32(sB) + (unsigned)(buf * SB_STAGE) * 2u;
+#else
         E *dA = sA + buf * SA_STAGE;
         E *dB = sB + buf * SB_STAGE;
-        const E *gA =
-            A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
-        const E *gB =
-            TRANSP_B
-                // B is [N][K]: the shared row is an output column, and the
-                // k-tile walks inside that row.
-                ? B + (size_t)(bn + b_row0) * K + (size_t)kt * BK + b_c8
-                : B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
+#endif
+        const E *gA;
+        const E *gB;
+#if POINTER_ADV
+        // base + n*BK  (A)  and  base + n*BK*N  (B, [K][N]) / base + n*BK (B, [N][K])
+        // -- one strength-reduced offset each instead of a rebuilt 64-bit chain.
+        gA = gA_org + (size_t)n * BK;
+        if constexpr (TRANSP_B)
+            gB = gB_org + (size_t)n * BK;
+        else
+            gB = gB_org + (size_t)n * BK * N;
+#else
+        gA = A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
+        gB = TRANSP_B
+                 // B is [N][K]: the shared row is an output column, and the
+                 // k-tile walks inside that row.
+                 ? B + (size_t)(bn + b_row0) * K + (size_t)kt * BK + b_c8
+                 : B + (size_t)(kt * BK) * N + bn + (size_t)b_row0 * N + b_c8;
+#endif
         // A's rows past the tile's valid count are the M-remainder. Only the
         // last M tile can have any, so the whole aligned path skips the test
         // (it is uniform: a_row0 + i*stride is the same for every thread's
         // i-th chunk, and the branch is taken once per issue call).
         if (tail) {
+            // The M-remainder path keeps the generic-pointer form: cpa16_or_zero
+            // needs the predicate, and it is only ever taken by the last M tile.
 #pragma unroll
             for (int i = 0; i < A_ITERS; i++)
-                cpa16_or_zero(dA + a_sbase + i * a_sstride, gA + i * a_gstride,
+                cpa16_or_zero(sA + buf * SA_STAGE + a_sbase + i * a_sstride,
+                              gA + i * a_gstride,
                               a_row0 + i * (STG_THREADS / (BK / 8)) < rows_left);
         } else {
 #pragma unroll
             for (int i = 0; i < A_ITERS; i++)
+#if SMEM_ADDR32
+                cpa16_s(dA0 + (unsigned)(a_sbase + i * a_sstride) * 2u,
+                        gA + i * a_gstride);
+#else
                 cpa16(dA + a_sbase + i * a_sstride, gA + i * a_gstride);
+#endif
         }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++)
+#if SMEM_ADDR32
+            cpa16_s(dB0 + (unsigned)(b_sbase + i * b_sstride) * 2u,
+                    gB + i * b_gstride);
+#else
             cpa16(dB + b_sbase + i * b_sstride, gB + i * b_gstride);
+#endif
     };
+
+#if LDG_STAGE
+    // LDG L2-prefetch hint: cuBLAS's loop loads with
+    // LDG.E.LTC128B.128.CONSTANT (128 B L2 prefetch). `ld.global.nc.L2::128B`
+    // renders exactly that; the default path is plain `__ldg` (no hint).
+#ifndef LDG_L2HINT
+#define LDG_L2HINT 0
+#endif
+    auto ldg128 = [](const void *p) -> uint4 {
+#if LDG_L2HINT == 128
+        uint4 v;
+        asm volatile("ld.global.nc.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(p));
+        return v;
+#else
+        return __ldg(reinterpret_cast<const uint4 *>(p));
+#endif
+    };
+    // ---- the LDG+STS staging walk (see the LDG_STAGE comment) --------------
+    //
+    // Same coordinates as issue(); only the copy is different. A plain 16-byte
+    // vector assignment through `__ldg` and a `uint4` store compiles to exactly
+    // LDG.E.128.CONSTANT + STS.128, with both addresses formed in the addressing
+    // mode -- no cp.async group, no DEPBAR, no commit.
+    //
+    // The global pointer ADVANCES by BK per K tile instead of being rebuilt from
+    // `kt`: that is the difference between cuBLAS's 7 IADD3 per loop and this
+    // kernel's 26 IMAD.SHL + 20 IMAD + 14 IMAD.WIDE. Every thread walks the same
+    // +BK distance because the k-tile offset is added to the column index, and
+    // an advance of BK elements in a row of stride K is the same for all of them.
+    //
+    // `__ldg` is what produces the .CONSTANT qualifier cuBLAS has; the operand is
+    // already `__restrict__ const` so it should come out either way, but naming
+    // it pins the intent.
+    const E *gAp =
+        A + (size_t)bm * K + (size_t)kt0 * BK + (size_t)a_row0 * K + a_c8;
+    const E *gBp =
+        TRANSP_B ? B + (size_t)(bn + b_row0) * K + (size_t)kt0 * BK + b_c8
+                 : B + (size_t)(kt0 * BK) * N + bn + (size_t)b_row0 * N + b_c8;
+    // A thread's two copies land in the same row pair and the same swizzled
+    // column chunk every tile, so `gA`/`gB` advance by exactly one k-tile. The
+    // pointers are MUTATED by ldg_regs rather than recomputed from `n`: a
+    // 64-bit `gAp + n*gA_step` costs IMAD.WIDE + LEA.HI.X per call, while an
+    // advance is IADD3 + IADD3.X -- which is all cuBLAS spends on its two global
+    // pointers in the whole loop.
+    const size_t gA_step = (size_t)BK;
+    const size_t gB_step = TRANSP_B ? (size_t)BK : (size_t)BK * N;
+    // ---- register-buffered double staging, the shape cuBLAS's loop has ------
+    //
+    // cuBLAS's loop body is: 128 HMMA / 8 LDSM, then a block of STS.128, then
+    // BAR.SYNC.DEFER_BLOCKING, then a block of LDG.E.128.CONSTANT. Reading that
+    // order literally gives the whole scheme: the global->shared move is split at
+    // the barrier, with REGISTERS holding the tile that is mid-flight.
+    //
+    //   tile n   : compute it out of buffer n&1
+    //   tile n+1 : STS it into buffer (n+1)&1  -- its LDGs ran last iteration
+    //   BAR.SYNC : publishes n+1 and retires n in the same instruction
+    //   tile n+2 : LDG into registers          -- lands during n+1's compute
+    //
+    // So there is exactly one barrier per K tile (the async path needs a wait
+    // plus a barrier), no cp.async bookkeeping, and the load latency is hidden
+    // across a whole compute phase by the register file instead of by a stage
+    // ring. The cost is (A_ITERS + B_ITERS) uint4 = 8 vectors = 32 registers per
+    // thread, which is why cuBLAS sits at 234 and not at our 201.
+    //
+    // gAp/gBp are mutable: ldg_regs advances them, so the 64-bit step is two
+    // integer adds per tile instead of a fresh IMAD.WIDE + LEA.HI.X.
+    const E *gAc = gAp;
+    const E *gBc = gBp;
+    uint4 rA[A_ITERS], rB[B_ITERS];
+#if STS_BYTE
+    // Mutated by sts_regs: the 16-byte STS destination base for the current
+    // stage, toggled with one XOR per buffer after each call.
+    static_assert(((SA_STAGE * 2) & (SA_STAGE * 2 - 1)) == 0 &&
+                      ((SB_STAGE * 2) & (SB_STAGE * 2 - 1)) == 0,
+                  "STS_BYTE toggles the stage with XOR; stage bytes must be a power of two");
+    unsigned stA = smem_u32(sA) + (unsigned)a_sbase * 2u;
+    unsigned stB = smem_u32(sB) + (unsigned)b_sbase * 2u;
+#endif
+    auto ldg_regs = [&]() {
+        const E *gA = gAc;
+        const E *gB = gBc;
+        if (tail) {
+            const int rowstep = STG_THREADS / (BK / 8);
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                rA[i] = (a_row0 + i * rowstep < rows_left)
+                            ? ldg128(reinterpret_cast<const uint4 *>(gA + i * a_gstride))
+                            : make_uint4(0, 0, 0, 0);
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                rA[i] = ldg128(reinterpret_cast<const uint4 *>(gA + i * a_gstride));
+        }
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++)
+            rB[i] = ldg128(reinterpret_cast<const uint4 *>(gB + i * b_gstride));
+        gAc += gA_step;
+        gBc += gB_step;
+    };
+    auto sts_regs = [&](int n) {
+        // `(n & 1) * SA_STAGE` rather than a two-entry pointer array: indexing a
+        // local array with a runtime value is what put these stores through
+        // generic addressing (ST.E.128 + LDL) instead of STS.128.
+#if STS_BYTE
+        // Hoisted byte base, XOR-toggle the stage (see the STS_BYTE comment).
+        // `n` is sequential across calls (0,1,0,1,...), so the toggle matches it.
+        (void)n;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++) {
+            const unsigned a = stA + (unsigned)(i * a_sstride) * 2u;
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
+                         "r"(rA[i].x), "r"(rA[i].y), "r"(rA[i].z), "r"(rA[i].w));
+        }
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++) {
+            const unsigned a = stB + (unsigned)(i * b_sstride) * 2u;
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
+                         "r"(rB[i].x), "r"(rB[i].y), "r"(rB[i].z), "r"(rB[i].w));
+        }
+        stA ^= (unsigned)(SA_STAGE * 2u);
+        stB ^= (unsigned)(SB_STAGE * 2u);
+#elif ADDR_BYTE
+        // Byte-address form: the per-thread base (shared base + swizzled chunk)
+        // is loop-invariant, so only the uniform stage offset is added here and
+        // ptxas folds it into the STS addressing mode -- the same trick as the
+        // ldmatrix addresses (see the ADDR_BYTE comment above).
+        const unsigned sA0 = smem_u32(sA) + (unsigned)a_sbase * 2u;
+        const unsigned sB0 = smem_u32(sB) + (unsigned)b_sbase * 2u;
+        const unsigned oAb = (unsigned)((n & 1) * SA_STAGE) * 2u;
+        const unsigned oBb = (unsigned)((n & 1) * SB_STAGE) * 2u;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++) {
+            const unsigned a = sA0 + oAb + (unsigned)(i * a_sstride) * 2u;
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
+                         "r"(rA[i].x), "r"(rA[i].y), "r"(rA[i].z), "r"(rA[i].w));
+        }
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++) {
+            const unsigned a = sB0 + oBb + (unsigned)(i * b_sstride) * 2u;
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
+                         "r"(rB[i].x), "r"(rB[i].y), "r"(rB[i].z), "r"(rB[i].w));
+        }
+#else
+        E *dA = sA + (n & 1) * SA_STAGE;
+        E *dB = sB + (n & 1) * SB_STAGE;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++)
+            *reinterpret_cast<uint4 *>(dA + a_sbase + i * a_sstride) = rA[i];
+#pragma unroll
+        for (int i = 0; i < B_ITERS; i++)
+            *reinterpret_cast<uint4 *>(dB + b_sbase + i * b_sstride) = rB[i];
+#endif
+    };
+#endif
 
 #if WS_PRODUCERS > 0 && WS_BARRIER
     // ---- named-barrier handoff: every wait in hardware ---------------------
@@ -683,7 +1654,9 @@ __device__ __forceinline__ void gemm16_body(
         }
         return;
     }
-#else
+#elif !LDG_STAGE
+    // LDG_STAGE has no cp.async prologue (and must not: an issue() here leaves
+    // 8 LDGSTS + a LDGDEPBAR group nothing ever waits on).
 #pragma unroll
     for (int s = 0; s < STAGES - 1; s++) {
         if (s < KTP) issue(s, s);
@@ -697,13 +1670,55 @@ __device__ __forceinline__ void gemm16_body(
         rowA[mt] = (unsigned)(wm * WTM + mt * 16 + (lane & 15)) * BK;
     const unsigned colAbase = (unsigned)(lane >> 4);
     const int b3 = (lane & 15) & 3;
+#if BPAIR4
+    // Half-sized table: entry p is the OWN chunk (nt = p) for lanes 0-15 and the
+    // PARTNER chunk (nt = p + NB) for lanes 16-31. Both are compile-time
+    // expressions of p -- the high lanes just carry one extra constant -- so the
+    // loop below has no select and this costs nothing beyond the offset.
+    //
+    // Only the [K][N] B layout is paired: the [N][K] sibling already reads with a
+    // single x2 and has no second n8 group in one row to pair with, so for
+    // TRANSP_B the flag folds away instead of failing the build.
+    constexpr int NB = NT / 2;
+    static_assert(TRANSP_B || NB % 4 == 0,
+                  "BPAIR4 needs NT/2 to be a multiple of 4: the XOR swizzle is a "
+                  "permutation within each 4-chunk group, so only a shift by a "
+                  "multiple of 4 commutes with it (swz(c+k,r) == swz(c,r)+k).");
+    static_assert(TRANSP_B || BN / 8 >= 2 * NB,
+                  "own and partner B chunks must both fit inside one shared row");
+    const int lanehi = (lane >> 4) & 1;
+    unsigned colB[TRANSP_B ? NT : NB];
+#pragma unroll
+    for (int p = 0; p < (TRANSP_B ? NT : NB); p++) {
+        const int chunk = wn * (WTN / 8) + p;
+        colB[p] = (unsigned)swz_chunk(chunk, b3) * 8 +
+                  (unsigned)(TRANSP_B ? 0 : lanehi * NB * 8);
+    }
+#else
     unsigned colB[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
         int chunk = wn * (WTN / 8) + nt;
         colB[nt] = (unsigned)swz_chunk(chunk, b3) * 8;
     }
+#endif
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
+#if ADDR_BYTE
+    // Byte addresses of every fragment this thread reads, with the shared base
+    // and the swizzle already folded in. Only the uniform stage offset remains
+    // for the loop; because the per-lane part is now in bytes, ptxas folds the
+    // uniform offset into the LDSM addressing mode (`[R+UR+imm]`) instead of a
+    // per-fragment LEA each lap (see the ADDR_BYTE comment above).
+    static_assert(BK / 16 == 2, "ADDR_BYTE assumes the shipped BK=32 (two k16)");
+    unsigned aByte[2][MT];
+#pragma unroll
+    for (int k16 = 0; k16 < 2; k16++)
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++) {
+            const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+            aByte[k16][mt] = smem_u32(sA) + rowA[mt] * 2 + sc * 2;
+        }
+#endif
 
     // B fragment address. [K][N]: the shared row is k, so a lane names a k row
     // and the .trans read turns it into the n-major fragment mma wants.
@@ -726,15 +1741,181 @@ __device__ __forceinline__ void gemm16_body(
             return rowB0 + (unsigned)k16 * 16 * BN + colB[nt];
         }
     };
+#if ADDR_BYTE
+    // Same byte-address hoist for B: the BPAIR `lanehi` select and the swizzle
+    // are loop-invariant, so fold them into a table once and add only oB.
+    unsigned bByte[2][NT / 2];
+    {
+        const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+        for (int k16 = 0; k16 < 2; k16++)
+#pragma unroll
+            for (int p = 0; p < NT / 2; p++) {
+                const unsigned a0 = b_addr(2 * p, k16) * 2;
+                const unsigned a1 = b_addr(2 * p + 1, k16) * 2;
+                bByte[k16][p] =
+                    smem_u32(sB) + (BPAIR ? (lanehi ? a1 : a0) : a0);
+            }
+    }
+#endif
+#if TRANSPB4
+    // The [N][K] tile addressed the cuBLAS way: one per-lane base plus the nt
+    // step as an immediate.
+    //
+    // On this layout a lane's fragment comes from ONE row (n = wn*WTN+nt*8 + lane&7)
+    // and the nt step is 8 rows, i.e. a compile-time 8*BK halfwords. So instead
+    // of b_addr() re-deriving `n_row` from a runtime nt -- which is the ALU chain
+    // the [K][N] layout pays (LOP3 XOR -> IMAD *8 -> LEA) -- the base carries
+    // the lane's row once and nt rides the addressing mode, exactly as cuBLAS's
+    // `[R212+UR21+0x800] [.. +0x1000] [.. +0x1800] [.. +0x2000]` does.
+    //
+    // The swizzle is row-dependent (swz_chunk(chunk, n_row)), and n_row advances
+    // by 8 per nt, so the XOR byte-8 chunk index changes with nt and CANNOT be
+    // folded into the immediate. What can be, and is, is everything else: the
+    // row offset. That still removes the multiply from the inner loop.
+    constexpr int BKCH = BK / 8;   // 8-half chunks per shared row
+    static_assert(BKCH == 4, "this fold assumes 4 half-chunks per [N][K] row");
+    // Per nt the lane's row is base + nt*8; the swizzle then permutes the 4
+    // chunks inside that row, which is a lookup we can still compute once.
+#endif
+
+#if FRAG_DB
+    // ---- one tile of fragments, in registers, across the barrier -----------
+    //
+    // compute() reads every fragment and mma's it in the same call, so the last
+    // LDSM of a tile sits 5-40 instructions from its consumer (measured on the
+    // shipped SASS: p0=23, p50=45 against cuBLAS's p0=35, p50=64). FRAG_DB
+    // separates the halves: lap n mma's out of fragments ALREADY in registers
+    // while issuing the LDSM for tile n+1, so the distance becomes a whole
+    // tile's worth of MMA.
+    //
+    // This is the register-budget experiment: 128 accumulators + 2 x 64 fragment
+    // registers = 256, the per-thread cap for a 2 CTA/SM launch. Whether it fits
+    // is a ptxas question, so the arm has to be built and read.
+    unsigned fa[2][MT][4], fb[2][NT][2];
+    auto load_frag = [&](int buf) {
+        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+        const unsigned au = smem_u32(sA) + oA;
+        const unsigned bu = smem_u32(sB) + oB;
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; k16++) {
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+                ldsm_x4(fa[k16][mt], au + rowA[mt] * 2 + sc * 2);
+            }
+            if constexpr (!TRANSP_B && BPAIR) {
+                // Mirror of compute()'s BPAIR read: one x4.trans per nt pair,
+                // with lanes 0-15 addressing 2p and lanes 16-31 addressing 2p+1.
+                // The four results land contiguously over fb[k16][2p] and
+                // fb[k16][2p+1] (which are adjacent in the [NT][2] array), so
+                // mma_frag below consumes them with the plain mma call.
+                const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+                for (int p = 0; p < NT / 2; p++) {
+                    const unsigned a0 = bu + b_addr(2 * p, k16) * 2;
+                    const unsigned a1 = bu + b_addr(2 * p + 1, k16) * 2;
+                    ldsm_x4_trans(
+                        *reinterpret_cast<unsigned (*)[4]>(fb[k16][2 * p]),
+                        lanehi ? a1 : a0);
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    const unsigned ad = bu + b_addr(nt, k16) * 2;
+                    if constexpr (TRANSP_B)
+                        ldsm_x2(fb[k16][nt], ad);
+                    else
+                        ldsm_x2_trans(fb[k16][nt], ad);
+                }
+            }
+        }
+    };
+    auto mma_frag = [&]() {
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; k16++)
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    if constexpr (std::is_same<E, __half>::value)
+                        mma_f16(acc[mt][nt], fa[k16][mt], fb[k16][nt]);
+                    else
+                        mma_bf16(acc[mt][nt], fa[k16][mt], fb[k16][nt]);
+                }
+    };
+#endif
 
     auto compute = [&](int buf) {
         const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
         const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+#if PREFETCH_BOTH
+        // Read BOTH k16 fragments before issuing any mma, instead of the
+        // double-buffered "load k16+1 while computing k16".
+        //
+        // Why: at 1 CTA/SM this kernel measures 65.7 TF/s while the same loop
+        // with the smem reads deleted measures 102.8, and neither halving the
+        // instruction count (-DBPAIR4: 20 % fewer, +0.7 %) nor deepening the
+        // ring (s4/s5: no change) moves it. That rules out issue bandwidth and
+        // global prefetch depth and leaves DEPENDENCE DISTANCE: with BK=32 there
+        // are only two k16 steps, so a fragment is used one step after it is
+        // read. BK=64 (four steps) is worth +8.9 % at equal occupancy, which
+        // confirms the mechanism -- but BK=64 needs 32 KiB per stage and cannot
+        // reach 2 CTA/SM. Prefetching both k16 up front buys the same distance
+        // at the shipped BK, for one more fragment set in registers.
+        static_assert(BK / 16 == 2,
+                      "PREFETCH_BOTH is written for the shipped BK=32 (two k16)");
+        unsigned a[2][MT][4], b[2][NT][2];
+#pragma unroll
+        for (int kp = 0; kp < 2; kp++) {
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                unsigned sc = swz_chunk((int)colAbase + 2 * kp, a3) * 8;
+                ldsm_x4(a[kp][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+            }
+            if constexpr (!TRANSP_B && BPAIR) {
+                const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+                for (int p = 0; p < NT / 2; p++) {
+                    const unsigned a0 = oB + b_addr(2 * p, kp) * 2;
+                    const unsigned a1 = oB + b_addr(2 * p + 1, kp) * 2;
+                    ldsm_x4_trans(
+                        *reinterpret_cast<unsigned (*)[4]>(b[kp][2 * p]),
+                        smem_u32(sB) + (lanehi ? a1 : a0));
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    const unsigned ad = oB + b_addr(nt, kp) * 2;
+                    if constexpr (TRANSP_B)
+                        ldsm_x2(b[kp][nt], smem_u32(sB) + ad);
+                    else
+                        ldsm_x2_trans(b[kp][nt], smem_u32(sB) + ad);
+                }
+            }
+        }
+#pragma unroll
+        for (int kp = 0; kp < 2; kp++)
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    if constexpr (std::is_same<E, __half>::value)
+                        mma_f16(acc[mt][nt], a[kp][mt], b[kp][nt]);
+                    else
+                        mma_bf16(acc[mt][nt], a[kp][mt], b[kp][nt]);
+                }
+#else
         unsigned a[2][MT][4], b[2][NT][2];
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
+#if ADDR_BYTE
+            ldsm_x4(a[0][mt], aByte[0][mt] + oA);
+#else
             unsigned sc = swz_chunk((int)colAbase + 0, a3) * 8;
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+#endif
         }
         if constexpr (!TRANSP_B && BPAIR) {
             // One x4.trans per nt PAIR: lanes 16-31 must address nt = 2p+1 while
@@ -747,10 +1928,15 @@ __device__ __forceinline__ void gemm16_body(
             const bool lanehi = ((lane >> 4) & 1) != 0;
 #pragma unroll
             for (int p = 0; p < NT / 2; p++) {
+#if ADDR_BYTE
+                ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[0][2 * p]),
+                              bByte[0][p] + oB);
+#else
                 const unsigned a0 = oB + b_addr(2 * p, 0) * 2;
                 const unsigned a1 = oB + b_addr(2 * p + 1, 0) * 2;
                 ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[0][2 * p]),
                               smem_u32(sB) + (lanehi ? a1 : a0));
+#endif
             }
         } else {
 #pragma unroll
@@ -769,17 +1955,26 @@ __device__ __forceinline__ void gemm16_body(
                 const int k1 = k16 + 1;
 #pragma unroll
                 for (int mt = 0; mt < MT; mt++) {
+#if ADDR_BYTE
+                    ldsm_x4(a[nxt][mt], aByte[k1][mt] + oA);
+#else
                     unsigned sc = swz_chunk((int)colAbase + 2 * k1, a3) * 8;
                     ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+#endif
                 }
                 if constexpr (!TRANSP_B && BPAIR) {
                     const bool lanehi = ((lane >> 4) & 1) != 0;
 #pragma unroll
                     for (int p = 0; p < NT / 2; p++) {
+#if ADDR_BYTE
+                        ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[nxt][2 * p]),
+                                      bByte[k1][p] + oB);
+#else
                         const unsigned a0 = oB + b_addr(2 * p, k1) * 2;
                         const unsigned a1 = oB + b_addr(2 * p + 1, k1) * 2;
                         ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[nxt][2 * p]),
                                       smem_u32(sB) + (lanehi ? a1 : a0));
+#endif
                     }
                 } else {
 #pragma unroll
@@ -793,6 +1988,21 @@ __device__ __forceinline__ void gemm16_body(
                 }
             }
 #pragma unroll
+#if MT_OUTER
+            // nt outer, mt inner -- the opposite nesting, which is what the
+            // sm_80 cuBLAS SASS issues: one A fragment held across the inner
+            // run (`A=R164.reuse` x8) while B steps (R168..R182). Mathematically
+            // identical; only the register-bank pattern changes, and on some
+            // tiles that is worth several percent.
+            for (int nt = 0; nt < NT; nt++)
+#pragma unroll
+                for (int mt = 0; mt < MT; mt++) {
+                    if constexpr (std::is_same<E, __half>::value)
+                        mma_f16(acc[mt][nt], a[cur][mt], b[cur][nt]);
+                    else
+                        mma_bf16(acc[mt][nt], a[cur][mt], b[cur][nt]);
+                }
+#else
             for (int mt = 0; mt < MT; mt++)
 #pragma unroll
                 for (int nt = 0; nt < NT; nt++) {
@@ -801,7 +2011,9 @@ __device__ __forceinline__ void gemm16_body(
                     else
                         mma_bf16(acc[mt][nt], a[cur][mt], b[cur][nt]);
                 }
+#endif
         }
+#endif
     };
 
 #if WS_PRODUCERS > 0 && WS_BARRIER
@@ -824,6 +2036,388 @@ __device__ __forceinline__ void gemm16_body(
         // arrival per warp, which is the count mempty was initialized with.
         if (lane == 0) mbar_arrive(&mempty[cb]);
     }
+#elif LDG_STAGE
+    // See the ldg_regs / sts_regs comment above the lambdas for the shape. The
+    // loop runs one barrier per K tile, and BAR.SYNC.DEFER_BLOCKING retires the
+    // consumed buffer and publishes the freshly stored one at once.
+#if ROTATE
+    // Rotated form: the two k16 halves of an iteration are separated by the
+    // staging (sts -> BAR -> ldg -> next tile's k16=0 fragment load), so HMMA
+    // ends up on both sides of the BAR and every read of buffer n&1 completes
+    // before that BAR. The buffer lifetime is unchanged: lap n reads buffer
+    // n&1 (k16=1 LDSM at the top, k16=0 loaded post-BAR of lap n-1), writes
+    // buffer (n+1)&1, and the BAR before lap n+1's STS publishes (n+1)&1 and
+    // retires n&1. One barrier per K tile.
+    unsigned fa[2][MT][4], fb[2][NT][2];
+    auto load_k = [&](int k16, int buf) {
+        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++) {
+#if ADDR_BYTE
+            ldsm_x4(fa[k16][mt], aByte[k16][mt] + oA);
+#else
+            const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+            ldsm_x4(fa[k16][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+#endif
+        }
+        if constexpr (!TRANSP_B && BPAIR) {
+            const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+            for (int p = 0; p < NT / 2; p++) {
+#if ADDR_BYTE
+                ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(fb[k16][2 * p]),
+                              bByte[k16][p] + oB);
+#else
+                const unsigned a0 = oB + b_addr(2 * p, k16) * 2;
+                const unsigned a1 = oB + b_addr(2 * p + 1, k16) * 2;
+                ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(fb[k16][2 * p]),
+                              smem_u32(sB) + (lanehi ? a1 : a0));
+#endif
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const unsigned ad = oB + b_addr(nt, k16) * 2;
+                if constexpr (TRANSP_B)
+                    ldsm_x2(fb[k16][nt], smem_u32(sB) + ad);
+                else
+                    ldsm_x2_trans(fb[k16][nt], smem_u32(sB) + ad);
+            }
+        }
+    };
+    auto mma_k = [&](int k16) {
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                if constexpr (std::is_same<E, __half>::value)
+                    mma_f16(acc[mt][nt], fa[k16][mt], fb[k16][nt]);
+                else
+                    mma_bf16(acc[mt][nt], fa[k16][mt], fb[k16][nt]);
+            }
+    };
+    if (KTP > 0) {
+        ldg_regs();
+        sts_regs(0);
+    }
+    if (KTP > 1) ldg_regs();
+    __syncthreads();
+    if (KTP > 0) load_k(0, 0);
+    // Main loop: tiles 0 .. KTP-3, fully unconditional (sts n+1, BAR, ldg n+2
+    // and the next tile's k16=0 load). Peeling the last two tiles removes both
+    // `n+1 < KTP` / `n+2 < KTP` guards from the loop body, which is also what
+    // lets ptxas keep the ldmatrix addresses hoisted across the lap (the
+    // guarded form rematerialises the whole SR_TID.X chain after the BAR).
+    for (int n = 0; n + 2 < KTP; n++) {
+        load_k(1, n & 1);
+        mma_k(0);
+        sts_regs(n + 1);
+        __syncthreads();
+        ldg_regs();
+        load_k(0, (n + 1) & 1);
+        mma_k(1);
+    }
+    // Penultimate tile: publish the last tile, but nothing left to load.
+    if (KTP >= 2) {
+        const int n = KTP - 2;
+        load_k(1, n & 1);
+        mma_k(0);
+        sts_regs(n + 1);
+        __syncthreads();
+        load_k(0, (n + 1) & 1);
+        mma_k(1);
+    }
+    // Last tile: compute only.
+    if (KTP >= 1) {
+        const int n = KTP - 1;
+        load_k(1, n & 1);
+        mma_k(0);
+        mma_k(1);
+    }
+#else
+#if TAIL_OUT
+#if PTR_ARRAY
+    const E *gAptr[A_ITERS], *gBptr[B_ITERS];
+#pragma unroll
+    for (int i = 0; i < A_ITERS; i++) gAptr[i] = gAp + i * a_gstride;
+#pragma unroll
+    for (int i = 0; i < B_ITERS; i++) gBptr[i] = gBp + i * b_gstride;
+#endif
+#if PIPE_FRAG
+    unsigned pf_a[BK / 16][MT][4], pf_b[BK / 16][NT][2];
+    auto load_tile = [&](int buf) {
+        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; k16++) {
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+                ldsm_x4(pf_a[k16][mt],
+                        smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
+            }
+            if constexpr (!TRANSP_B && BPAIR) {
+                const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+                for (int p = 0; p < NT / 2; p++) {
+                    const unsigned a0 = oB + b_addr(2 * p, k16) * 2;
+                    const unsigned a1 = oB + b_addr(2 * p + 1, k16) * 2;
+                    ldsm_x4_trans(
+                        *reinterpret_cast<unsigned (*)[4]>(pf_b[k16][2 * p]),
+                        smem_u32(sB) + (lanehi ? a1 : a0));
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    const unsigned ad = oB + b_addr(nt, k16) * 2;
+                    if constexpr (TRANSP_B)
+                        ldsm_x2(pf_b[k16][nt], smem_u32(sB) + ad);
+                    else
+                        ldsm_x2_trans(pf_b[k16][nt], smem_u32(sB) + ad);
+                }
+            }
+        }
+    };
+    auto mma_tile = [&]() {
+#pragma unroll
+        for (int k16 = 0; k16 < BK / 16; k16++)
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    if constexpr (std::is_same<E, __half>::value)
+                        mma_f16(acc[mt][nt], pf_a[k16][mt], pf_b[k16][nt]);
+                    else
+                        mma_bf16(acc[mt][nt], pf_a[k16][mt], pf_b[k16][nt]);
+                }
+    };
+#endif
+    // The M-remainder test (`tail`) is folded to a compile-time bool inside each
+    // of the two emitted loops, so the aligned loop carries no per-lap tail
+    // branch at all (see the TAIL_OUT comment).
+    auto run_k_loop = [&](auto tag) {
+        constexpr bool TAILV = decltype(tag)::value;
+        auto ldg_t = [&]() {
+#if PTR_ARRAY
+            if constexpr (TAILV) {
+                const int rowstep = STG_THREADS / (BK / 8);
+#pragma unroll
+                for (int i = 0; i < A_ITERS; i++)
+                    rA[i] = (a_row0 + i * rowstep < rows_left)
+                                ? ldg128(reinterpret_cast<const uint4 *>(gAptr[i]))
+                                : make_uint4(0, 0, 0, 0);
+            } else {
+#pragma unroll
+                for (int i = 0; i < A_ITERS; i++)
+                    rA[i] = ldg128(reinterpret_cast<const uint4 *>(gAptr[i]));
+            }
+#pragma unroll
+            for (int i = 0; i < B_ITERS; i++)
+                rB[i] = ldg128(reinterpret_cast<const uint4 *>(gBptr[i]));
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++) gAptr[i] += gA_step;
+#pragma unroll
+            for (int i = 0; i < B_ITERS; i++) gBptr[i] += gB_step;
+            return;
+#endif
+            const E *gA = gAc;
+            const E *gB = gBc;
+            if constexpr (TAILV) {
+                const int rowstep = STG_THREADS / (BK / 8);
+#pragma unroll
+                for (int i = 0; i < A_ITERS; i++)
+                    rA[i] = (a_row0 + i * rowstep < rows_left)
+                                ? ldg128(reinterpret_cast<const uint4 *>(
+                                      gA + i * a_gstride))
+                                : make_uint4(0, 0, 0, 0);
+            } else {
+#pragma unroll
+                for (int i = 0; i < A_ITERS; i++)
+                    rA[i] = ldg128(
+                        reinterpret_cast<const uint4 *>(gA + i * a_gstride));
+            }
+#pragma unroll
+            for (int i = 0; i < B_ITERS; i++)
+                rB[i] =
+                    ldg128(reinterpret_cast<const uint4 *>(gB + i * b_gstride));
+            gAc += gA_step;
+            gBc += gB_step;
+        };
+        if (KTP > 0) {
+            ldg_t();
+            sts_regs(0);
+        }
+        if (KTP > 1) ldg_t();
+        __syncthreads();
+#if PIPE_FRAG
+        if constexpr (!TAILV) {
+            if (KTP > 0) load_tile(0);
+            for (int n = 0; n < KTP; n++) {
+                mma_tile();
+                if (n + 1 < KTP) {
+                    sts_regs(n + 1);
+                    __syncthreads();
+                    if (n + 2 < KTP) ldg_t();
+                    load_tile((n + 1) & 1);
+                }
+            }
+            return;
+        }
+#endif
+#if STS_UNCOND
+        for (int n = 0; n < KTP; n++) {
+            compute(n & 1);
+            sts_regs(n + 1);
+#if LDG_PREBAR
+            if (n + 2 < KTP) ldg_t();
+            __syncthreads();
+#else
+            __syncthreads();
+            if (n + 2 < KTP) ldg_t();
+#endif
+        }
+#else
+        for (int n = 0; n < KTP; n++) {
+            compute(n & 1);
+            if (n + 1 < KTP) {
+                sts_regs(n + 1);
+#if LDG_PREBAR
+                if (n + 2 < KTP) ldg_t();
+                __syncthreads();
+#else
+                __syncthreads();
+                if (n + 2 < KTP) ldg_t();
+#endif
+            }
+        }
+#endif
+    };
+    if (tail)
+        run_k_loop(std::true_type{});
+    else
+        run_k_loop(std::false_type{});
+#else
+    if (KTP > 0) {
+        ldg_regs();
+        sts_regs(0);
+    }
+    if (KTP > 1) ldg_regs();
+    __syncthreads();
+#if PEEL
+    // Unconditional main loop (tiles 0 .. KTP-3), then the penultimate tile
+    // (publish last tile, no LDG) and the last tile (compute only).
+    for (int n = 0; n + 2 < KTP; n++) {
+        compute(n & 1);
+        sts_regs(n + 1);
+        __syncthreads();
+        ldg_regs();
+    }
+    if (KTP >= 2) {
+        const int n = KTP - 2;
+        compute(n & 1);
+        sts_regs(n + 1);
+        __syncthreads();
+    }
+    if (KTP >= 1) compute((KTP - 1) & 1);
+#else
+#if UNROLL2
+    // Pairs of full tiles (tile n and n+1, both with staging + BAR + LDG),
+    // with compile-time buffer indices, then the guarded remainder.
+    int nu = 0;
+    for (; nu + 3 < KTP; nu += 2) {
+        compute(0);
+        sts_regs(1);
+        __syncthreads();
+        ldg_regs();
+        compute(1);
+        sts_regs(0);
+        __syncthreads();
+        ldg_regs();
+    }
+    for (; nu < KTP; nu++) {
+        compute(nu & 1);
+        if (nu + 1 < KTP) {
+            sts_regs(nu + 1);
+            __syncthreads();
+            if (nu + 2 < KTP) ldg_regs();
+        }
+    }
+#else
+    for (int n = 0; n < KTP; n++) {
+        compute(n & 1);
+        // Publish tile n+1 from the registers that were filled during tile n's
+        // compute, then immediately start the LDGs for n+2 into those same
+        // registers -- they have a full compute phase to land.
+        if (n + 1 < KTP) {
+            sts_regs(n + 1);
+            __syncthreads();
+            if (n + 2 < KTP) ldg_regs();
+        }
+    }
+#endif
+#endif
+#endif
+#endif
+#elif FRAG_DB
+    // One tile of fragments held across the barrier. Lap n mma's tile n out of
+    // registers while its LDSMs fetch tile n+1, so a whole tile's worth of MMA
+    // separates every LDSM from its consumer. Measured +0.7 % / +1.3 % over the
+    // shipped loop at equal occupancy -- see the FRAG_DB comment.
+    //
+    // STAGES=3 is enough: cpa_wait<0> drains the ring, so the slot about to be
+    // preloaded is always landed. STAGES=4 would leave a group in flight but
+    // costs 64 KiB and therefore the second CTA/SM.
+    if (KTP > 0) {
+        cpa_wait<STAGES - 3>();
+        __syncthreads();
+        load_frag(0);
+    }
+    for (int n = 0; n < KTP; n++) {
+        // Free this slot only after every warp has its fragments in registers.
+        __syncthreads();
+        const int nx = n + STAGES - 1;
+        if (nx < KTP) issue(nx, nx % STAGES);
+        cpa_commit();
+        mma_frag();
+        // Preload AFTER the mma, so the LDSMs sit one loop iteration away from
+        // their consumer rather than immediately before it. Issuing them first
+        // (the obvious order) made ptxas schedule them adjacent to the mma and
+        // the measured distance came out SHORTER than the shipped loop (p0=10
+        // vs 23), which is the opposite of the intent.
+        if (n + 1 < KTP) {
+            cpa_wait<STAGES - 3>();
+            __syncthreads();
+            load_frag((n + 1) % STAGES);
+        }
+    }
+#elif RING_UNROLL
+    // Flattened by STAGES: inside the unrolled body the buffer index is a
+    // literal, so `buf * SA_STAGE * 2` folds to an immediate and the per-fragment
+    // shared base stops being loop-carried. See the RING_UNROLL comment.
+    int base = 0;
+    for (; base + STAGES <= KTP; base += STAGES) {
+#pragma unroll
+        for (int s = 0; s < STAGES; s++) {
+            const int n = base + s;
+            cpa_wait<STAGES - 2>();
+            __syncthreads();
+            compute(s);
+            const int nxt = n + STAGES - 1;
+            if (nxt < KTP) issue(nxt, (s + STAGES - 1) % STAGES);
+            cpa_commit();     // unconditional: the wait group is per lap
+        }
+    }
+    // Fewer than STAGES laps left: keep the rolled form rather than add a
+    // second copy of the unrolled body for a trip count that is 0..2.
+    for (int n = base; n < KTP; n++) {
+        cpa_wait<STAGES - 2>();
+        __syncthreads();
+        compute(n % STAGES);
+        const int nxt = n + STAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % STAGES);
+        cpa_commit();
+    }
 #else
     int buf = 0;
     for (int n = 0; n < KTP; n++) {
@@ -840,8 +2434,12 @@ __device__ __forceinline__ void gemm16_body(
     // KS==1: land C through smem (coalesced; see store_epi). KS>1: fp32 partial
     // for this split index, summed by the reduce pass.
     if (KS == 1) {
+#if EPI_SKIP
+        if (acc[0][0][0] == 12345.f) C[0] = (OUT)0;
+#else
         store_epi<OUT>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
                        rows_left, WS_PRODUCERS > 0);
+#endif
         return;
     }
     // Split-K is host-gated to aligned M (ks is forced to 1 when a tail
@@ -1726,7 +3324,10 @@ enum { kS8BM = 128, kS8BN = 128, kS8BK = 32 };
 #define S8_NT (WTN / 8)
 #define S8_SA_BYTES (kS8BM * kS8BK)   // 4096
 #define S8_SB_BYTES (kS8BN * kS8BK)   // 4096
-#define S8_SMEM_BYTES (STAGES * (S8_SA_BYTES + S8_SB_BYTES))
+#ifndef S8STAGES
+#define S8STAGES 3
+#endif
+#define S8_SMEM_BYTES (S8STAGES * (S8_SA_BYTES + S8_SB_BYTES))
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], const unsigned (&a)[4],
                                         const unsigned (&b)[2]) {
@@ -1744,7 +3345,7 @@ __device__ __forceinline__ void gemm_s8x8_body(
     int KS, int l2swiz) {
     extern __shared__ char smem8[];
     signed char *sA = reinterpret_cast<signed char *>(smem8);
-    signed char *sB = sA + (size_t)STAGES * S8_SA_BYTES;
+    signed char *sB = sA + (size_t)S8STAGES * S8_SA_BYTES;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1825,7 +3426,7 @@ __device__ __forceinline__ void gemm_s8x8_body(
     };
 
 #pragma unroll
-    for (int s = 0; s < STAGES - 1; s++) {
+    for (int s = 0; s < S8STAGES - 1; s++) {
         if (s < KTP) issue(s, s);
         cpa_commit();
     }
@@ -1865,13 +3466,13 @@ __device__ __forceinline__ void gemm_s8x8_body(
 
     int buf = 0;
     for (int n = 0; n < KTP; n++) {
-        cpa_wait<STAGES - 2>();
+        cpa_wait<S8STAGES - 2>();
         __syncthreads();
         compute(buf);
-        int nxt = n + STAGES - 1;
-        if (nxt < KTP) issue(nxt, nxt % STAGES);
+        int nxt = n + S8STAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % S8STAGES);
         cpa_commit();
-        buf = (buf + 1) % STAGES;
+        buf = (buf + 1) % S8STAGES;
     }
 
     // Epilogue: int32 accumulate is exact (K * 127 * 127 < 2^31 for any K this

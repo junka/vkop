@@ -6393,7 +6393,7 @@ class MatMulBuffer : public BufferFactory {
             g.a_buf = a.get();
             g.b_buf = b.get();
             g.c_buf = c.get();
-            via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/3);
+            via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/2);
             g.a_buf = g.b_buf = g.c_buf = nullptr;
         }
         if (!via_fallback && !via_tcgen05) {
