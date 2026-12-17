@@ -512,6 +512,65 @@ void ep_ct_rows(bool fp16) {
     }
 }
 
+// Output crop (out_crop, folded from a following Slice): the kernel computes
+// the natural edge-padded transposed conv and writes only the uncropped
+// window [begin, natural - end).
+void ep_ct_crop_rows(bool fp16) {
+    // Audio VAE upsampler shape: stride 2, kernel 12, edge pad 5, crop 15:15.
+    {
+        const std::vector<int> sp{5, 5};
+        const int C = 8;
+        auto ref = [C](const torch::Tensor &x, const torch::Tensor &w,
+                       const torch::Tensor &b) {
+            auto full = torch::conv_transpose1d(
+                x, w, b, torch::IntArrayRef({2}), torch::IntArrayRef({0}),
+                torch::IntArrayRef({0}), C, torch::IntArrayRef({1}));
+            return full.index({torch::indexing::Slice(),
+                               torch::indexing::Slice(),
+                               torch::indexing::Slice(15, full.size(2) - 15)});
+        };
+        EXPECT_TRUE(ep_ct_case(
+            {1, C, 9}, {C, 1, 12}, /*groups=*/C, fp16, sp,
+            {{"strides", ep_list({2})}, {"output_padding", ep_list({0})},
+             {"dilations", ep_list({1})}, {"out_crop", ep_list({15, 15})}},
+            ref));
+    }
+    // 2-D asymmetric crop on both axes, stride 1, no edge pads (only crop).
+    {
+        auto ref = [](const torch::Tensor &x, const torch::Tensor &w,
+                      const torch::Tensor &b) {
+            auto full = torch::conv_transpose2d(
+                x, w, b, torch::IntArrayRef({1, 1}), torch::IntArrayRef({0, 0}),
+                torch::IntArrayRef({0, 0}), 1, torch::IntArrayRef({1, 1}));
+            return full.index({torch::indexing::Slice(),
+                               torch::indexing::Slice(),
+                               torch::indexing::Slice(1, full.size(2) - 2),
+                               torch::indexing::Slice(2, full.size(3) - 1)});
+        };
+        torch::manual_seed(20261218);
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        auto x = torch::randn({1, 3, 5, 6}, opts);
+        auto w = torch::randn({3, 4, 3, 3}, opts);
+        auto bias = torch::randn({4}, opts);
+        if (fp16) {
+            x = x.to(torch::kFloat16).to(torch::kFloat32);
+            w = w.to(torch::kFloat16).to(torch::kFloat32);
+            bias = bias.to(torch::kFloat16).to(torch::kFloat32);
+        }
+        auto want = ref(x, w, bias);
+        std::unordered_map<std::string, std::string> attrs{
+            {"strides", ep_list({1, 1})},
+            {"pads", ep_list({0, 0, 0, 0})},
+            {"output_padding", ep_list({0, 0})},
+            {"dilations", ep_list({1, 1})},
+            {"out_crop", ep_list({1, 2, 2, 1})}};
+        EXPECT_TRUE(fp16 ? ep_ct_run<uint16_t>(x, w, bias, true, attrs, want,
+                                               true)
+                         : ep_ct_run<float>(x, w, bias, true, attrs, want,
+                                            false));
+    }
+}
+
 // pad_mode=1 with a zero pads list is the plain op (the fold pass never emits
 // it — it rejects all-zero pads — but the kernels' edge branch must agree with
 // the ordinary pad-0 path when there is nothing to clamp).
@@ -571,3 +630,5 @@ TEST(ConvEdgePadTest, ConvImageFp16) {
 // ConvTranspose rows.
 TEST(ConvEdgePadTest, ConvTransposeFp32) { ep_ct_rows(false); }
 TEST(ConvEdgePadTest, ConvTransposeFp16) { ep_ct_rows(true); }
+TEST(ConvEdgePadTest, ConvTransposeCropFp32) { ep_ct_crop_rows(false); }
+TEST(ConvEdgePadTest, ConvTransposeCropFp16) { ep_ct_crop_rows(true); }

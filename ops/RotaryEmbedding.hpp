@@ -55,13 +55,23 @@ struct alignas(16) RotaryPC {
     // converter's fuse_rmsnorm_into_rotary (Qwen3 q_norm/k_norm -> RoPE).
     int norm;
     float norm_eps; // RMSNorm epsilon; only read when norm != 0.
+    // 1 = X is a rank-3 combined projection [B, S, C_total] (e.g. one merged
+    // qkv MatMul before a Split): read component `comp` of H*D contiguous
+    // elements at offset comp*H*D within each row, and write the head-major
+    // [B, H, S, D] output. `in_seq_stride` then holds the row width
+    // C_total. Set by fuse_parallel_qkv_components (LLM qkv Split+Reshape
+    // fold); 0 keeps every other layout unchanged.
+    int combined;
+    int comp_offset; // element offset of the component within one row
+                     // (combined mode only; `comp` stays -1 there).
 };
 static_assert(sizeof(RotaryPC) <= 128, "RotaryPC PC overflow");
 
 // Device-address variant. The base struct's alignas(16) tail padding (64 vs the
-// last field ending at 48) is NOT part of the std430 layout, so the pointers
-// are listed explicitly at offset 48 (the GLSL block: 12 scalars = 48 bytes,
-// then 5 addresses = 88 bytes).
+// last field ending at 52) is NOT part of the std430 layout, so the pointers
+// are listed explicitly after the 52-byte scalar prefix (8-byte aligned, so 4
+// bytes of padding) and the GLSL block declares the same order: 13 scalars =
+// 52 bytes, pad to 56, then 5 addresses = 96 bytes.
 struct alignas(8) RotaryBdaPC {
     int total;
     int head_dim;
@@ -75,15 +85,17 @@ struct alignas(8) RotaryBdaPC {
     int in_seq_stride;
     int norm;
     float norm_eps;
+    int combined;
+    int comp_offset;
     VkDeviceAddress out_addr;
     VkDeviceAddress x_addr;
     VkDeviceAddress cos_addr;
     VkDeviceAddress sin_addr;
     VkDeviceAddress weight_addr;
 };
-static_assert(offsetof(RotaryBdaPC, out_addr) == 48, "RotaryBdaPC drift");
-static_assert(offsetof(RotaryBdaPC, weight_addr) == 80, "RotaryBdaPC drift");
-static_assert(sizeof(RotaryBdaPC) == 88, "RotaryBdaPC drift");
+static_assert(offsetof(RotaryBdaPC, out_addr) == 56, "RotaryBdaPC drift");
+static_assert(offsetof(RotaryBdaPC, weight_addr) == 88, "RotaryBdaPC drift");
+static_assert(sizeof(RotaryBdaPC) == 96, "RotaryBdaPC drift");
 
 // Buffer-backend (SSBO) RotaryEmbedding. Half-split (non-interleaved); 整维旋转
 // (rotary_dim == head_dim) 或 partial rotary（cos/sin
@@ -129,6 +141,23 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         if (attributes.find("norm_eps") != attributes.end()) {
             norm_eps_ = std::stof(attributes.at("norm_eps"));
         }
+        // input_combined: rank-3 combined component read. The attribute is the
+        // list [offset, heads, head_dim, row_stride] (element offset of the
+        // component within each C_total row, its head count and head dim, and
+        // the row width C_total).
+        if (attributes.find("input_combined") != attributes.end()) {
+            auto vals = parse_attr_list<int>(attributes.at("input_combined"));
+            if (vals.size() != 4) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined needs 4 values "
+                    "[offset, heads, head_dim, stride]");
+            }
+            input_combined_ = true;
+            combined_offset_ = vals[0];
+            input_heads_ = vals[1];
+            input_head_dim_ = vals[2];
+            combined_stride_ = vals[3];
+        }
     }
 
   private:
@@ -145,6 +174,49 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         int head_dim = xshape.back();
         int seq = xshape[xshape.size() - 2];
         int num_heads = xshape.size() >= 3 ? xshape[xshape.size() - 3] : 1;
+        // Combined read (LLM qkv merge): X is rank-3 [B, S, C_total], and the
+        // op reads component `input_component_` (H*D contiguous elements) out of
+        // each row and writes the head-major [B, H, S, D] layout. H and D come
+        // from input_heads/input_head_dim (the row width alone cannot tell q
+        // heads from kv heads), and the component must lie inside the row.
+        int combined_batch = 0;
+        int combined_offset = 0;
+        if (input_combined_) {
+            if (xshape.size() != 3) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined needs a rank-3 "
+                    "[B, S, C_total] input");
+            }
+            combined_batch = xshape[0];
+            seq = xshape[1];
+            const int row_width = xshape[2];
+            if (input_heads_ <= 0 || input_head_dim_ <= 0 ||
+                combined_stride_ <= 0) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined needs positive "
+                    "heads/head_dim/stride");
+            }
+            if (combined_stride_ != row_width) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined stride " +
+                    std::to_string(combined_stride_) + " disagrees with the "
+                    "input row width " + std::to_string(row_width));
+            }
+            if (combined_offset_ < 0 ||
+                combined_offset_ + input_heads_ * input_head_dim_ > row_width) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined component is outside "
+                    "the row width");
+            }
+            num_heads = input_heads_;
+            head_dim = input_head_dim_;
+            combined_offset = combined_offset_;
+            if (combined_batch <= 0 || seq <= 0) {
+                throw std::runtime_error(
+                    "RotaryEmbedding: input_combined needs resolved "
+                    "batch/seq");
+            }
+        }
         // Component read: X is the vision tower's rank-4 qkv tensor
         // [seq, C, heads, dim] and only component `input_component_` is
         // rotated. Y is still the rank-3 [seq, heads, dim] the Split+Squeeze
@@ -152,7 +224,9 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // and C is the component count. Checked rather than assumed: reading
         // the wrong axis here would rotate the wrong tensor silently.
         int comp_count = 1;
-        if (input_component_ >= 0) {
+        if (input_combined_) {
+            // handled above; keep comp_count = 1
+        } else if (input_component_ >= 0) {
             if (xshape.size() != 4) {
                 throw std::runtime_error(
                     "RotaryEmbedding: input_component needs a rank-4 "
@@ -187,8 +261,10 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // Leading dims (batch etc.) collapse into `total - heads*seq*head_dim`.
         // A component read outputs the rank-3 [seq, heads, dim], not X's
         // [seq, C, heads, dim], so its total is the product of those three.
-        int total = (input_component_ >= 0) ? seq * num_heads * head_dim
-                                            : total_elems(xshape);
+        int total = input_combined_
+                        ? combined_batch * seq * num_heads * head_dim
+                        : ((input_component_ >= 0) ? seq * num_heads * head_dim
+                                                   : total_elems(xshape));
         // Rank-3 [seq, heads, head_dim] (vision encoder: batch axis squeezed
         // away and seq leading). cos/sin carry `seq` rows, so the row count
         // they cover identifies the layout: xshape[-2] is heads, not seq.
@@ -218,7 +294,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // [S, H, D] input is the vision encoder's form and is recognised below
         // by its own rule; letting this fire there too would route it down the
         // rank-4 branch, which decodes the position differently.
-        if (!input_untransposed_ && input_component_ < 0 &&
+        if (!input_untransposed_ && input_component_ < 0 && !input_combined_ &&
             xshape.size() == 4) {
             const int ax_m2 = xshape[xshape.size() - 2];
             const int ax_m3 = xshape[xshape.size() - 3];
@@ -251,15 +327,18 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // So: seq-leading rank-4 selects the seq_major DECODE only. The
         // shader's seq_major branch computes s = row / heads, which is exactly
         // the position in a [B, S, H, D] layout.
-        const bool untransposed = input_untransposed_;
-        if (seq_leading && input_component_ < 0)
+        const bool untransposed = input_combined_ ? false : input_untransposed_;
+        if (seq_leading && input_component_ < 0 && !input_combined_)
             std::swap(seq, num_heads);
         // Rank 3 with seq leading is the vision encoder's form; rank-4
         // seq-leading uses the same decode (see above).
         const bool seq_major =
-            (input_component_ >= 0 ||
-             (xshape.size() == 3 && !untransposed && cs_rows == xshape[0]) ||
-             seq_leading);
+            input_combined_
+                ? false
+                : (input_component_ >= 0 ||
+                   (xshape.size() == 3 && !untransposed &&
+                    cs_rows == xshape[0]) ||
+                   seq_leading);
         // Output layout is [B, num_heads, seq, head_dim] (the transposed layout
         // downstream MatMul Q@K^T / Concat K-cache expect). When X is
         // untransposed ([B, seq, num_heads, head_dim]), the OUTPUT shape is the
@@ -268,7 +347,9 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // downstream op that reads getShape() for dispatch/broadcast math.
         // A component read likewise outputs [seq, heads, dim], not X's rank-4.
         std::vector<int> out_shape(xshape.begin(), xshape.end());
-        if (input_component_ >= 0) {
+        if (input_combined_) {
+            out_shape = {combined_batch, num_heads, seq, head_dim};
+        } else if (input_component_ >= 0) {
             out_shape = {seq, num_heads, head_dim};
         } else if (untransposed && out_shape.size() >= 3) {
             std::swap(out_shape[out_shape.size() - 2],
@@ -294,7 +375,8 @@ class RotaryEmbeddingBuffer : public BufferFactory {
             using T = decltype(type_tag);
             auto output = core::as_tensor<T>(outputs[0]);
             if (output->num_elements() != total ||
-                (input_component_ >= 0 && output->getShape() != out_shape)) {
+                ((input_component_ >= 0 || input_combined_) &&
+                 output->getShape() != out_shape)) {
                 output->resize(out_shape);
             }
             out_buf = bind_ssbo<T>(outputs[0], /*is_output=*/true);
@@ -351,9 +433,12 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // feed this op, leaving fp16 X next to the exporter's fp32 cos/sin.
         pc.cs_fp32 = (inputs[1]->dtype() == typeid(uint16_t)) ? 0 : 1;
         pc.comp = input_component_;
-        pc.in_seq_stride = comp_count * num_heads * head_dim;
+        pc.in_seq_stride = input_combined_ ? combined_stride_
+                                           : comp_count * num_heads * head_dim;
         pc.norm = fused_norm ? 1 : 0;
         pc.norm_eps = norm_eps_;
+        pc.combined = input_combined_ ? 1 : 0;
+        pc.comp_offset = combined_offset;
 
         // Dispatch: the fused-norm path runs one 64-lane group per output row
         // (4 rows per 256-thread workgroup), independent of dtype; the plain
@@ -398,6 +483,13 @@ class RotaryEmbeddingBuffer : public BufferFactory {
     int input_component_ = -1;
     // RMSNorm epsilon for the fused-norm mode (attribute norm_eps).
     float norm_eps_ = 1e-6f;
+    // Rank-3 combined component read (fuse_parallel_qkv_components):
+    // input_combined=[offset, heads, head_dim, stride].
+    bool input_combined_ = false;
+    int combined_offset_ = 0;
+    int combined_stride_ = 0;
+    int input_heads_ = 0;
+    int input_head_dim_ = 0;
 };
 
 // PIMPL façade. Buffer-only (per the runtime-op authorization); the image

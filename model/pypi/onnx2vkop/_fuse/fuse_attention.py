@@ -1154,6 +1154,242 @@ class AttentionFusionPasses:
         return True
 
     @staticmethod
+    def _split_sizes_attr_or_input(dag_model, split, count):
+        """The Split's per-output widths from either the `split` attribute or
+        the input[1] initializer (CombineParallelMatMulPass writes the former).
+        Returns None when the widths are not statically known or disagree with
+        `count` -- the component fold needs them to compute component offsets."""
+        raw = split.attributes.get("split")
+        vals = None
+        if isinstance(raw, (list, tuple)):
+            vals = [int(v) for v in raw]
+        elif isinstance(raw, str):
+            txt = raw.strip()
+            if txt.startswith("[") and txt.endswith("]"):
+                try:
+                    vals = [int(x.strip()) for x in txt[1:-1].split(",") if x.strip()]
+                except ValueError:
+                    vals = None
+        if vals is None and len(split.inputs) >= 2:
+            name = split.inputs[1].get("name")
+            init = dag_model.initializers.get(name)
+            if init is not None:
+                try:
+                    arr = numpy_helper.to_array(init).reshape(-1)
+                    vals = [int(v) for v in arr.tolist()]
+                except Exception:
+                    vals = None
+        if vals is None:
+            return None
+        return vals if len(vals) == count else None
+
+    @staticmethod
+    def match_parallel_qkv_components(dag_model):
+        """A merged QKV projection split into K/Q/V then reshaped and consumed
+        by two RotaryEmbeddings (Q, K) and one Attention (V).
+
+        CombineParallelMatMulPass turns three sibling q/k/v MatMuls into one
+        wide MatMul + Split(axis=-1). The three Split outputs then each feed a
+        Reshape to [B,S,H,D] and the two REs read theirs with input_untransposed
+        (seq-major), while the Attention reads its V with seq_major bit 4.
+        Those pieces are still three Reshape dispatches plus the Split (a host
+        readback each round for its widths, or a multi-output dispatch), and
+        the three views are adjacent columns of the merged product. Point both
+        REs and the Attention's V at the merged [B,S,C_total] tensor with an
+        explicit [offset, heads, head_dim, stride] component descriptor and
+        delete the Split and its three Reshapes.
+
+        Roles are mapped by Attention input slot, never by Split output order,
+        so a graph that packs q/k/v differently still gets the right offsets.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for split in list(dag_model.nodes.values()):
+            if (split.op_type != "Split" or len(split.outputs) != 3
+                    or len(split.inputs) < 1):
+                continue
+            src = split.inputs[0]
+            src_shape = list(src.get("shape") or [])
+            if len(src_shape) != 3:
+                continue
+            total = src_shape[2]
+            if not isinstance(total, int) or total <= 0:
+                continue
+            axis = int(split.attributes.get("axis", 0))
+            if axis < 0:
+                axis += len(src_shape)
+            if axis != len(src_shape) - 1:
+                continue
+            widths = AttentionFusionPasses._split_sizes_attr_or_input(
+                dag_model, split, 3)
+            if widths is None or len(widths) != 3 or any(w <= 0 for w in widths):
+                continue
+            if sum(widths) != total:
+                continue
+            if any(o["name"] in graph_outputs for o in split.outputs):
+                continue
+            entries = []
+            ok = True
+            for i, out in enumerate(split.outputs):
+                cs = consumers.get(out["name"], [])
+                if len(cs) != 1:
+                    ok = False
+                    break
+                rs, slot = cs[0]
+                if (slot != 0 or rs.op_type != "Reshape"
+                        or len(rs.inputs) < 1 or len(rs.outputs) != 1):
+                    ok = False
+                    break
+                if any(o["name"] in graph_outputs for o in rs.outputs):
+                    ok = False
+                    break
+                if int(rs.attributes.get("allowzero", 0)) != 0:
+                    ok = False
+                    break
+                rshape = list(rs.outputs[0].get("shape") or [])
+                if len(rshape) != 4:
+                    ok = False
+                    break
+                heads, head_dim = rshape[2], rshape[3]
+                if (not isinstance(heads, int) or not isinstance(head_dim, int)
+                        or heads <= 0 or head_dim <= 0
+                        or heads * head_dim != widths[i]):
+                    ok = False
+                    break
+                rcs = consumers.get(rs.outputs[0]["name"], [])
+                if len(rcs) != 1:
+                    ok = False
+                    break
+                role, rslot = rcs[0]
+                entries.append({"comp": i, "width": widths[i], "reshape": rs,
+                                "head_shape": rshape, "heads": heads,
+                                "head_dim": head_dim, "role": role,
+                                "slot": rslot})
+            if not ok:
+                continue
+            qk = []
+            v_ent = None
+            att = None
+            for e in entries:
+                role, rslot = e["role"], e["slot"]
+                if (role.op_type == "RotaryEmbedding" and rslot == 0
+                        and len(role.outputs) == 1):
+                    if ("input_component" in role.attributes
+                            or "input_combined" in role.attributes):
+                        ok = False
+                        break
+                    if not role.attributes.get("input_untransposed"):
+                        ok = False
+                        break
+                    # RE output is head-major [B, H, S, D]; H and D must be
+                    # the static values the component window describes.
+                    rshape = list(role.outputs[0].get("shape") or [])
+                    if (len(rshape) != 4
+                            or rshape[3] != e["head_dim"]
+                            or rshape[1] != e["heads"]):
+                        ok = False
+                        break
+                    qk.append(e)
+                elif role.op_type == "Attention" and rslot == 2:
+                    if att is not None and att is not role:
+                        ok = False
+                        break
+                    att = role
+                    v_ent = e
+                else:
+                    ok = False
+                    break
+            if not ok or att is None or len(qk) != 2:
+                continue
+            if ("v_component" in att.attributes
+                    or "v_combined" in att.attributes):
+                continue
+            raw_sm = att.attributes.get("seq_major", 0) or 0
+            try:
+                raw_sm = int(raw_sm)
+            except (TypeError, ValueError):
+                continue
+            bits = 15 if (raw_sm == 1 or raw_sm < 0) else (raw_sm & 15)
+            if not (bits & 4):
+                continue
+            att_slots = []
+            bad = False
+            for e in qk:
+                ocs = consumers.get(e["role"].outputs[0]["name"], [])
+                if (len(ocs) != 1 or ocs[0][0] is not att
+                        or ocs[0][1] not in (0, 1)):
+                    bad = True
+                    break
+                e["att_slot"] = ocs[0][1]
+                att_slots.append(ocs[0][1])
+            if bad or sorted(att_slots) != [0, 1]:
+                continue
+            q_ent = next(e for e in qk if e["att_slot"] == 0)
+            k_ent = next(e for e in qk if e["att_slot"] == 1)
+            num_heads = int(att.attributes.get("num_heads", -1))
+            num_kv = int(att.attributes.get("num_kv_heads", num_heads))
+            if num_heads > 0 and q_ent["heads"] != num_heads:
+                continue
+            if num_kv > 0 and (k_ent["heads"] != num_kv
+                               or v_ent["heads"] != num_kv):
+                continue
+            if k_ent["heads"] != v_ent["heads"]:
+                continue
+            if not (q_ent["head_dim"] == k_ent["head_dim"]
+                    == v_ent["head_dim"]):
+                continue
+            offsets = []
+            acc = 0
+            for w in widths:
+                offsets.append(acc)
+                acc += w
+            for e in entries:
+                e["offset"] = offsets[e["comp"]]
+                e["stride"] = total
+            matches.append({
+                "split": split,
+                "src": src,
+                "qk": qk,
+                "v": v_ent,
+                "attention": att,
+                "nodes_to_delete": [split]
+                + [e["reshape"] for e in entries],
+            })
+        return matches
+
+    @staticmethod
+    def fold_parallel_qkv_components(dag_model, match) -> bool:
+        """Point the two REs and the Attention's V at the merged projection,
+        each declaring its component window, and drop Split + Reshapes."""
+        src = match["src"]
+        for e in match["qk"]:
+            re = e["role"]
+            re.inputs = list(re.inputs)
+            re.inputs[0] = dict(src)
+            re.attributes = dict(re.attributes)
+            re.attributes.pop("input_untransposed", None)
+            re.attributes["input_combined"] = [
+                int(e["offset"]), int(e["heads"]), int(e["head_dim"]),
+                int(e["stride"])]
+        att = match["attention"]
+        v = match["v"]
+        att.inputs = list(att.inputs)
+        att.inputs[2] = dict(src)
+        att.attributes = dict(att.attributes)
+        att.attributes["v_combined"] = [
+            int(v["offset"]), int(v["heads"]), int(v["head_dim"]),
+            int(v["stride"])]
+        for n in match["nodes_to_delete"]:
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        print(f"Folded the parallel qkv Split/Reshape chain into '{att.name}' "
+              f"(Q@{match['qk'][0]['offset']} K@{match['qk'][1]['offset']} "
+              f"V@{v['offset']} of {src.get('shape', [0, 0, 0])[2]})")
+        return True
+
+    @staticmethod
     def match_transpose_into_matmul(dag_model):
         producer = {}
         for n in dag_model.nodes.values():

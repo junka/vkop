@@ -275,11 +275,17 @@ void main() {
                              : ((b * H + h) * S + r0) * D;
     const int k_base = k_sm ? (b * kv * uA.kv_heads + h_kv) * D
                             : ((b * uA.kv_heads + h_kv) * kv) * D;
-    const int v_base = (v_sm ? (b * kv * uA.kv_heads + h_kv) * D
-                             : ((b * uA.kv_heads + h_kv) * kv) * D)
-                       + uA.v_base_extra;
+    const bool v_comb = seq_v_combined(uA.seq_major);
+    const int v_row = uA.kv_heads * D + uA.v_step_extra;
+    const int v_base = v_comb
+                           ? b * kv * v_row + h_kv * D + uA.v_base_extra
+                           : (v_sm ? (b * kv * uA.kv_heads + h_kv) * D
+                                   : ((b * uA.kv_heads + h_kv) * kv) * D) +
+                                 uA.v_base_extra;
     const int kv_step = k_sm ? uA.kv_heads * D : D;
-    const int v_step = (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
+    const int v_step = v_comb
+                           ? v_row
+                           : (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
     const int past = kv - S;
 
     // ---- Q block -> shared -> A fragments ----

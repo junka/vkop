@@ -231,6 +231,26 @@ class AttentionBuffer : public BufferFactory {
             v_component_ =
                 static_cast<int>(std::stol(attributes.at("v_component")));
         }
+        // v_combined: V is the rank-3 combined projection [B, S, C_total]
+        // (the merged qkv MatMul before its Split), and this op reads the
+        // component `[offset, offset + heads*head_dim)` out of each row (with
+        // `stride` = C_total elements between rows). Set by
+        // fuse_parallel_qkv_components; unlike the vision form this IS
+        // addressable with a KV cache. Fields come as one bracketed list:
+        // "[offset, heads, head_dim, stride]".
+        if (attributes.find("v_combined") != attributes.end()) {
+            auto vals = parse_attr_list<int>(attributes.at("v_combined"));
+            if (vals.size() != 4) {
+                throw std::runtime_error(
+                    "Attention: v_combined needs 4 values "
+                    "[offset, heads, head_dim, stride]");
+            }
+            v_combined_ = 1;
+            v_combined_offset_ = vals[0];
+            v_combined_heads_ = vals[1];
+            v_combined_head_dim_ = vals[2];
+            v_combined_stride_ = vals[3];
+        }
         // fp8 cache: the cache SSBO holds E4M3 bytes and the op does the
         // decode/encode itself, which is what lets an fp8 cache be written in
         // place (past == present) instead of through a fp16 intermediate. The
@@ -644,17 +664,28 @@ class AttentionBuffer : public BufferFactory {
         const bool v_sm = v_seq_major();
         const bool y_sm = y_seq_major();
         const bool seq_major = seq_bits() != 0u;
-        if (mixed_seq_major()) {
+        if (mixed_seq_major() || v_combined_) {
             // A pre-mask module reads any non-zero seq_major as "all", so a
             // partial mask would mis-address silently there. Checked once for
             // the primary module here; the tiled / split modules are checked
             // as they resolve (they come from the same archive).
             if (!spv_ || spv_len_ == 0) resolve_primary_spv();
-            if (!spv_names({reinterpret_cast<const uint32_t *>(spv_), spv_len_},
+            if (mixed_seq_major() &&
+                !spv_names({reinterpret_cast<const uint32_t *>(spv_),
+                            spv_len_},
                            "seq_layout_bits")) {
                 throw std::runtime_error(
                     "Attention: this model's attention shader predates the "
                     "per-operand seq_major layout; reconvert the model.");
+            }
+            if (v_combined_ &&
+                !spv_names({reinterpret_cast<const uint32_t *>(spv_),
+                            spv_len_},
+                           "seq_v_combined")) {
+                throw std::runtime_error(
+                    "Attention: v_combined needs shaders built with the "
+                    "combined-V addressing (seq_v_combined); reconvert the "
+                    "model.");
             }
         }
         // Rank 4 is [B,H,S,D] natively and [B,S,H,D] under seq_major. Under
@@ -735,7 +766,51 @@ class AttentionBuffer : public BufferFactory {
         // are checked, not assumed — a wrong C or head count would silently
         // read another component's bytes as V.
         int v_comp_count = 0;
-        if (v_component_ >= 0) {
+        int v_combined_offset = 0;
+        if (v_combined_) {
+            if (!v_sm) {
+                throw std::runtime_error(
+                    "Attention: v_combined requires the V seq_major layout bit");
+            }
+            const auto v_shape = inputs[2]->getShape();
+            if (v_shape.size() != 3) {
+                throw std::runtime_error(
+                    "Attention: v_combined needs a rank-3 [B,S,C_total] V");
+            }
+            if (v_combined_heads_ != kv_heads ||
+                v_combined_head_dim_ != head_dim) {
+                throw std::runtime_error(
+                    "Attention: v_combined heads/head_dim disagree with K");
+            }
+            if (v_combined_stride_ <= 0 ||
+                v_combined_stride_ != dim(v_shape, 2)) {
+                throw std::runtime_error(
+                    "Attention: v_combined stride disagrees with V's row width");
+            }
+            if (v_combined_offset_ < 0 ||
+                v_combined_offset_ + kv_heads * head_dim >
+                    v_combined_stride_) {
+                throw std::runtime_error(
+                    "Attention: the v_combined component is outside the row");
+            }
+            if ((head_dim % 16) != 0 ||
+                (v_combined_stride_ % 16) != 0 ||
+                (v_combined_offset_ % 16) != 0) {
+                throw std::runtime_error(
+                    "Attention: v_combined needs head_dim, stride and offset "
+                    "multiples of 16 (the vectorized V addressing)");
+            }
+            if (dim(v_shape, 0) > 0 && dim(v_shape, 0) != batch) {
+                throw std::runtime_error(
+                    "Attention: the [B,S,C_total] V's batch axis disagrees "
+                    "with Q");
+            }
+            if (dim(v_shape, 1) > 0 && dim(v_shape, 1) != kv_new) {
+                throw std::runtime_error(
+                    "Attention: the [B,S,C_total] V's seq axis disagrees with K");
+            }
+            v_combined_offset = v_combined_offset_;
+        } else if (v_component_ >= 0) {
             if (!v_sm || has_cache) {
                 throw std::runtime_error(
                     "Attention: v_component requires the seq_major, no-cache "
@@ -978,12 +1053,23 @@ class AttentionBuffer : public BufferFactory {
         // before the per-operand mask (which reads any non-zero as all) still
         // addresses every operand right; a partial mask travels as its bits.
         pc.seq_major = pc_seq_major();
+        if (v_combined_) pc.seq_major |= 1 << 16;
         // V's component addressing (0/0 when v_component is off, which leaves
-        // the shader's V base and step exactly as they were).
-        pc.v_base_extra =
-            v_comp_count > 0 ? v_component_ * head_dim * kv_heads : 0;
-        pc.v_step_extra =
-            v_comp_count > 0 ? (v_comp_count - 1) * head_dim * kv_heads : 0;
+        // the shader's V base and step exactly as they were). For the
+        // combined form v_base_extra is the component's element offset inside
+        // one row and v_step_extra is C_total - kv_heads*head_dim, so the
+        // shader reconstructs the row width as kv_heads*head_dim + v_step_extra.
+        if (v_combined_) {
+            pc.v_base_extra = v_combined_offset;
+            pc.v_step_extra =
+                v_combined_stride_ - head_dim * kv_heads;
+        } else {
+            pc.v_base_extra =
+                v_comp_count > 0 ? v_component_ * head_dim * kv_heads : 0;
+            pc.v_step_extra =
+                v_comp_count > 0 ? (v_comp_count - 1) * head_dim * kv_heads
+                                 : 0;
+        }
 
         // The tiled many-row kernel: one workgroup per 64-row block of a head
         // instead of one per query row (see flash_route for what it serves).
@@ -2232,7 +2318,8 @@ class AttentionBuffer : public BufferFactory {
             !(half16 || ek == core::ElemKind::kBFloat16) ||
             mixed_seq_major() || (has_cache && seq_major) ||
             (rank3 && !seq_major) || (rank3 && batch != 1) ||
-            v_comp_count != 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
+            v_comp_count != 0 || v_combined_ != 0 ||
+            kv_heads <= 0 || heads % kv_heads != 0 ||
             (!has_cache && kv_len != seq) ||
             (has_cache && (pc.cache_fp8 != 0 || pc.ring != 0 || batch != 1 ||
                            pc.dst_stride < kv_len ||
@@ -2386,6 +2473,11 @@ class AttentionBuffer : public BufferFactory {
         a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
         a.S = seq;
         a.kv_past = pc.kv_past;
+        // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh rows
+        // per head; a head's row sits at v_combined_offset + hkv*D inside a
+        // row of v_combined_stride elements rather than in a [Hkv,S,D] block.
+        a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
+        a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
         if (!a.knew || !a.vnew) return false;
         // The additive mask, when the graph supplies one. On a single query row
         // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
@@ -2473,8 +2565,9 @@ class AttentionBuffer : public BufferFactory {
             return e ? std::atoi(e) : 256;
         }();
         if (!enabled || !flash_is_coop8_ || !flash_kv16_ || kv16_unavailable_ ||
-            seq < min_rows || pc->kv_past != 0 || pc->v_base_extra != 0 ||
-            pc->v_step_extra != 0 || objs_.size() < 6) {
+            seq < min_rows || pc->kv_past != 0 || v_combined_ != 0 ||
+            pc->v_base_extra != 0 || pc->v_step_extra != 0 ||
+            objs_.size() < 6) {
             return false;
         }
         const int64_t ke = total_elems(K->getShape());
@@ -2831,6 +2924,14 @@ class AttentionBuffer : public BufferFactory {
     // fuse_qkv_components, always together with seq_major_ and never with a
     // cache.
     int v_component_ = -1;
+    // Combined V component: v_combined=1 when V is rank-3 [B, S, C_total] and
+    // component v_component_ is read at v_combined_heads_*v_combined_head_dim_
+    // elements within each row of width v_combined_stride_. See setAttribute.
+    int v_combined_ = 0;
+    int v_combined_offset_ = 0;
+    int v_combined_heads_ = 0;
+    int v_combined_head_dim_ = 0;
+    int v_combined_stride_ = 0;
     // Sliding-window ring (see execute()). Off unless the converter declares
     // it, so a graph without the ring is byte-identical to before.
     int ring_ = 0;

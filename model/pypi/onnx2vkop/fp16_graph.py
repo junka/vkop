@@ -117,8 +117,8 @@ def _elem_of(dtype):
 
 # MatMul attributes whose epilogue has not been verified with an int8 weight
 # beside a bf16 activation (Bf16ActivationTest covers the plain product only).
-_BF16_INT8_UNVERIFIED_ATTRS = ("swiglu", "epi_bias", "attn_softmax",
-                               "down_act")
+_BF16_INT8_UNVERIFIED_ATTRS = ("swiglu", "gelu", "epi_bias",
+                               "attn_softmax", "down_act")
 
 
 def _set(v):
@@ -131,7 +131,8 @@ def _int8_folded(node):
     (the verified bf16 path) and the pack pass (bf16 mode) adds the bias and
     applies silu(g) * u; the Metal 4 route reads bf16 natively."""
     cb = _set(node.attributes.get("col_bias"))
-    return any(_set(node.attributes.get(a)) and not (a == "swiglu" and cb)
+    return any(_set(node.attributes.get(a))
+               and not (a in ("swiglu", "gelu") and cb)
                for a in _BF16_INT8_UNVERIFIED_ATTRS)
 
 # The ops whose `_bf16` build decodes AND encodes bf16 end to end -- the

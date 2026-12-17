@@ -136,7 +136,11 @@ struct alignas(16) ConcatPC {
     int inDims[8];
     int outDims[8];
     int offset;
-    int _pad0;
+    // Number of copies of the single bound input to write in this dispatch
+    // (Concat(x, x, ...) with all inputs the same tensor). 0 or 1 = one pass
+    // (back-compatible with zero-initialized PCs). Mirrors concat.comp /
+    // concat_int64.comp `repeat`.
+    int repeat;
     int _pad1;
     int _pad2;
 };

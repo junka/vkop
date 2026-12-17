@@ -30,3 +30,11 @@ bool seq_q_major(int seq_major) { return (seq_layout_bits(seq_major) & 1u) != 0u
 bool seq_k_major(int seq_major) { return (seq_layout_bits(seq_major) & 2u) != 0u; }
 bool seq_v_major(int seq_major) { return (seq_layout_bits(seq_major) & 4u) != 0u; }
 bool seq_y_major(int seq_major) { return (seq_layout_bits(seq_major) & 8u) != 0u; }
+
+// Bit 16 of the AttentionPC seq_major int marks the combined-V form: V is a
+// rank-3 [B,S,C_total] row-major tensor (one merged qkv projection) and this
+// op reads one head-block component out of every row. v_base_extra holds the
+// component's element offset within a row and v_step_extra holds
+// C_total - kv_heads*head_dim (so row_width = kv_heads*head_dim +
+// v_step_extra). The high bit is ignored by every layout helper above.
+bool seq_v_combined(int seq_major) { return (uint(seq_major) & 65536u) != 0u; }

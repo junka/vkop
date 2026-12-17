@@ -279,7 +279,10 @@ def test_cast_to_bf16_under_act_bf16_still_runs_bf16(tmp_path):
     cast_export(tmp_path / "bf.onnx", "bf16")
     convert(tmp_path / "bf.onnx", tmp_path / "bf.vkopbin", "--act", "bf16")
     ins = dict(node_inputs(tmp_path / "bf.vkopbin"))
-    assert ins["MatMul"] == [("xc", "bfloat16"), ("W", "bfloat16")]
+    # The post-domain cleanup drops the leading Cast(x -> bf16): the domain
+    # pass already made the graph input bf16, so the Cast is a no-op and the
+    # MatMul reads `x` directly.
+    assert [dt for _, dt in ins["MatMul"]] == ["bfloat16", "bfloat16"]
 
 
 # ---------------------------------------------------------------------------

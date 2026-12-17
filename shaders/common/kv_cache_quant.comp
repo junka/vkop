@@ -149,8 +149,18 @@ void copy_cache_f8(int cwg) {
         int jr = j - dyn_kv_past();
         bool major = (c == 0) ? seq_k_major(uA.seq_major)
                               : seq_v_major(uA.seq_major);
-        int krow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
+        int krow;
+        if (c != 0 && seq_v_combined(uA.seq_major)) {
+            // Combined V: [1,S,C_total] fp16 rows, this cache word's two source
+            // half2 words start at element (jr*row_width + h*D + comp_offset)
+            // + 4w.
+            int base = jr * (nkv * D + uA.v_step_extra) + h * D +
+                       uA.v_base_extra + (w << 2);
+            krow = (base >> 1);
+        } else {
+            krow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
                    (w << 1);
+        }
         // Two packed half2 words unpacked into scalars rather than vec2: the
         // branch-assigned vec2 form makes MoltenVK's MSL compile fail with an
         // ICE on GCN (VK_ERROR_INITIALIZATION_FAILED, "Compiler encountered an
@@ -232,8 +242,15 @@ void copy_cache_nv(int cwg) {
     int jr = j - dyn_kv_past();
     bool major = (c == 0) ? seq_k_major(uA.seq_major)
                           : seq_v_major(uA.seq_major);
-    int hrow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
+    int hrow;
+    if (c != 0 && seq_v_combined(uA.seq_major)) {
+        int base = jr * (nkv * D + uA.v_step_extra) + h * D +
+                   uA.v_base_extra + qd * 64;
+        hrow = base >> 1;
+    } else {
+        hrow = (major ? (jr * nkv + h) : (h * uA.seq + jr)) * (D >> 1) +
                qd * 32;
+    }
     float gs = uA.cache_scale;
     uint scale_word = 0u;
     for (int b = 0; b < 4; ++b) {

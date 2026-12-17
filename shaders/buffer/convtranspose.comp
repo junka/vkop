@@ -80,6 +80,9 @@ layout(push_constant) uniform PC {
     // Packed (h << 16) | (w & 0xFFFF) edge pads per axis.
     int edge_begin;
     int edge_end;
+    // Packed output crop per axis (folded from a following Slice).
+    int crop_begin;
+    int crop_end;
 } uPC;
 
 // The kernel-x window, i.e. the kx values whose tap position can land inside
@@ -112,6 +115,12 @@ void conv_transpose_element(const int gid) {
     const int eb_w = edge_mode ? (uPC.edge_begin & 0xFFFF) : 0;
     const int ee_h = edge_mode ? (uPC.edge_end >> 16) : 0;
     const int ee_w = edge_mode ? (uPC.edge_end & 0xFFFF) : 0;
+    const int cb_h = uPC.crop_begin >> 16;
+    const int cb_w = uPC.crop_begin & 0xFFFF;
+    const int cb_d = 0;
+    const int oh_nat = oh + cb_h;
+    const int ow_nat = ow + cb_w;
+    const int od_nat = od + cb_d;
     // Padded input length along each axis: original samples plus replicated
     // edge samples on both sides (D has no edge pads; ConvTranspose is 1-D/2-D).
     const int ID_eff = uPC.ID;
@@ -124,7 +133,7 @@ void conv_transpose_element(const int gid) {
         kx0 = 0;
         kx1 = uPC.KW - 1;
     } else {
-        const int pos0 = ow + uPC.pad_w;
+        const int pos0 = ow_nat + uPC.pad_w;
         const int num = pos0 - (uPC.IW - 1) * uPC.stride_w;
         kx0 = (num <= 0) ? 0 : (num + dilw - 1) / dilw;
         kx1 = min(uPC.KW - 1, pos0 / dilw);
@@ -137,7 +146,7 @@ void conv_transpose_element(const int gid) {
         // Weight [IC, OCG, KD, KH, KW], row-major.
         const int wch = (ic * uPC.ocg + j) * (uPC.KD * KHW);
         for (int kd = 0; kd < uPC.KD; ++kd) {
-            const int posd = od + uPC.pad_d - kd * uPC.dil_d;
+            const int posd = od_nat + uPC.pad_d - kd * uPC.dil_d;
             if (edge_mode) {
                 if (posd < 0 || posd % uPC.stride_d != 0) continue;
             } else if (posd < 0 || posd >= uPC.ID * uPC.stride_d ||
@@ -149,7 +158,7 @@ void conv_transpose_element(const int gid) {
             const int xdp = xch + pdd * HW;
             const int wd = wch + kd * KHW;
             for (int kh = 0; kh < uPC.KH; ++kh) {
-                const int posh = oh + uPC.pad_h - kh * uPC.dil_h;
+                const int posh = oh_nat + uPC.pad_h - kh * uPC.dil_h;
                 if (edge_mode) {
                     if (posh < 0 || posh % uPC.stride_h != 0) continue;
                 } else if (posh < 0 || posh >= uPC.IH * uPC.stride_h ||
@@ -164,7 +173,7 @@ void conv_transpose_element(const int gid) {
                 const int xrow = xdp + ph * uPC.IW;
                 const int wrow = wd + kh * uPC.KW;
                 for (int kx = kx0; kx <= kx1; ++kx) {
-                    const int posw = ow + uPC.pad_w - kx * dilw;
+                    const int posw = ow_nat + uPC.pad_w - kx * dilw;
                     if (posw < 0 || posw % uPC.stride_w != 0) continue;
                     int pw = posw / uPC.stride_w;
                     if (edge_mode) {

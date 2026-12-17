@@ -6,6 +6,7 @@ consumes whatever the specific passes above left. fuse_scale_bias_into_matmul
 then folds the (MatMul * scalar + bias) program it produced back into the MatMul.
 """
 
+import numpy as np
 from onnx import numpy_helper
 
 try:
@@ -715,5 +716,264 @@ class ElemwiseFusionPasses:
         if softmax_node is not None and softmax_node.name in dag_model.nodes:
             del dag_model.nodes[softmax_node.name]
         dag_model.nodes[fused.name] = fused
+        return True
+
+    # ---- GELU epilogue fold into a column-biased MatMul ----
+    # A single-consumer pointwise tail the chain fuser turned into one
+    # FusedElemwise over a MatMul(col_bias) output is the ViT MLP's GELU
+    # (tanh approximation: 0.5*x*(1+tanh(c0*(x + c1*x^3))), or the exact
+    # erf form: 0.5*x*(1+erf(x/c0))). Folding it into the MatMul makes the
+    # pack pass add the bias and apply the activation in the same dispatch
+    # the bias alone took, deleting one FusedElemwise per site (24 + 4 on
+    # the Qwen3-VL vision tower).
+    #
+    # The MatMul must already carry col_bias=1 on a dense 16-bit [A, W, bias]
+    # contract (fuse_col_bias runs at priority 63, before this). The GELU
+    # constants are copied from the FusedElemwise program's scalars block and
+    # written as exact decimal strings: the generic attribute serializer
+    # prints a float32 with std::to_string (6 decimals), while the string
+    # form carries the full value the exported program used.
+    @staticmethod
+    def _fe_gelu_kind(words, scalars):
+        """(kind, c0, c1) if the FusedElemwise program is one of the two GELU
+        forms, else None. kind 1 = tanh form, 2 = erf form.
+
+        Evaluated symbolically through the register machine (leaf registers
+        are ('r', i), scalars ('s', idx), the result of an op is a nested
+        tuple) and matched against the two target expression trees, with the
+        operand order of commutative ops ignored. This does not depend on
+        which registers the chain fuser happened to allocate."""
+        def norm(e):
+            if not isinstance(e, tuple):
+                return e
+            if len(e) == 3 and e[0] in ("mul", "add"):
+                a, b = norm(e[1]), norm(e[2])
+                return (e[0],) + tuple(sorted((a, b), key=repr))
+            return (e[0],) + tuple(norm(x) for x in e[1:])
+
+        def val(code, regs):
+            if code >= 100:
+                return ("s", code - 100)
+            return regs.get(code)
+
+        regs = {}
+        n_inputs = 1 + sum(1 for _ in range(0))  # not known here; leaf regs
+        # Leaf registers are whatever the programs reference below 100 but
+        # never wrote; treat every unwritten register code as a leaf.
+        for w in words:
+            op, dst, a, b = w
+            av = val(a, regs)
+            bv = val(b, regs)
+            if av is None:
+                av = ("r", a)
+            if bv is None:
+                bv = ("r", b)
+            if op == 1:
+                e = ("add", av, bv)
+            elif op == 3:
+                e = ("mul", av, bv)
+            elif op == 4:
+                e = ("div", av, bv)
+            elif op == 10:
+                e = ("tanh", av)
+            elif op == 13:
+                e = ("erf", av)
+            else:
+                return None
+            regs[dst] = e
+        if not words or 0 not in regs:
+            return None
+        tree = norm(regs[0])
+
+        def const_of(e, want):
+            if isinstance(e, tuple) and e[0] == "s":
+                v = float(scalars[e[1]])
+                if abs(v - want) < 1e-6:
+                    return True
+            return False
+
+        def scalar_val(e):
+            return float(scalars[e[1]]) if isinstance(e, tuple) and \
+                e[0] == "s" else None
+
+        # Find the single leaf register in the expression.
+        leaves = set()
+
+        def collect(e):
+            if isinstance(e, tuple):
+                if e[0] == "r":
+                    leaves.add(e[1])
+                else:
+                    for x in e[1:]:
+                        collect(x)
+        collect(tree)
+        if len(leaves) != 1:
+            return None
+        lreg = next(iter(leaves))
+        X = ("r", lreg)
+
+        # tanh form: 0.5 * (x * (1 + tanh(c0 * (x + c1 * x^3))))
+        def is_s(e, want):
+            return const_of(e, want)
+
+        # top: mul(s0.5, mul(X, add(s1, tanh(...))))  (any order inside mul)
+        def split_mul(e):
+            return (e[1], e[2]) if isinstance(e, tuple) and e[0] == "mul" else None
+
+        def split_add(e):
+            return (e[1], e[2]) if isinstance(e, tuple) and e[0] == "add" else None
+
+        def match_scale_of(e, want, other):
+            p = split_mul(e)
+            if not p:
+                return False
+            a, b = p
+            return (is_s(a, want) and b == other) or (is_s(b, want) and a == other)
+
+        top = split_mul(tree)
+        if top:
+            # 0.5 * inner
+            for c, inner in (top, top[::-1]):
+                if is_s(c, 0.5):
+                    # inner = X * (1 + tanh(t))
+                    im = split_mul(inner)
+                    if im:
+                        for (i1, i2) in (im, im[::-1]):
+                            ad = split_add(i2)
+                            if i1 == X and ad:
+                                for s1, th in (ad, ad[::-1]):
+                                    if isinstance(th, tuple) and th[0] == "tanh" \
+                                            and is_s(s1, 1.0):
+                                        tm = split_mul(th[1])
+                                        if tm:
+                                            for (a1, targ) in (tm, tm[::-1]):
+                                                c0v = scalar_val(a1)
+                                                if c0v is None:
+                                                    continue
+                                                tadd = split_add(targ)
+                                                if not tadd:
+                                                    continue
+                                                for x1, x3t in (tadd, tadd[::-1]):
+                                                    if x1 != X:
+                                                        continue
+                                                    x3m = split_mul(x3t)
+                                                    if not x3m:
+                                                        continue
+                                                    for c1e, cube in (x3m,
+                                                                      x3m[::-1]):
+                                                        c1v = scalar_val(c1e)
+                                                        if c1v is None:
+                                                            continue
+                                                        cm = split_mul(cube)
+                                                        if cm and (
+                                                                (cm[0] == X and cm[1] == ("mul", X, X)) or
+                                                                (cm[1] == X and cm[0] == ("mul", X, X))):
+                                                            return (1, c0v, c1v)
+        # erf form: 0.5 * (x * (1 + erf(x / c0)))
+        if top:
+            for c, inner in (top, top[::-1]):
+                if is_s(c, 0.5):
+                    im = split_mul(inner)
+                    if im:
+                        for (i1, i2) in (im, im[::-1]):
+                            ad = split_add(i2)
+                            if i1 == X and ad:
+                                for s1, er in (ad, ad[::-1]):
+                                    if isinstance(er, tuple) and er[0] == "erf" \
+                                            and is_s(s1, 1.0):
+                                        dv = er[1]
+                                        if isinstance(dv, tuple) and dv[0] == "div":
+                                            if dv[1] == X:
+                                                c0v = scalar_val(dv[2])
+                                                if c0v is not None:
+                                                    return (2, c0v, 0.0)
+        return None
+
+    @staticmethod
+    def match_gelu_into_matmul(dag_model):
+        from onnx import TensorProto
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        matches = []
+        for fe in dag_model.nodes.values():
+            if fe.op_type != "FusedElemwise":
+                continue
+            out_name = fe.outputs[0]["name"]
+            if any(o["name"] == out_name for o in getattr(dag_model, "outputs", [])
+                   if isinstance(o, dict)):
+                continue
+            words, scalars = FusionOptimizer._fe_program(fe)
+            kind = FusionOptimizer._fe_gelu_kind(words, scalars)
+            if kind is None:
+                continue
+            # Exactly one non-scalar leaf input, and it must be a MatMul
+            # output; scalar leaves must be single-element constants.
+            mm = None
+            ok = True
+            for i, inp in enumerate(fe.inputs):
+                arr = FusionOptimizer._guard_const_array(inp["name"], dag_model,
+                                                         producer)
+                if arr is not None and arr.size == 1:
+                    continue
+                p = producer.get(inp["name"])
+                if p is None or p.op_type != "MatMul":
+                    ok = False
+                    break
+                if mm is not None:
+                    ok = False
+                    break
+                mm = p
+            if not ok or mm is None:
+                continue
+            # The MatMul must be the dense col_bias form: transB allowed,
+            # col_bias=1, 3 inputs [A, W, bias], 16-bit activation and weight.
+            attrs = mm.attributes or {}
+            if any(k not in ("transB", "col_bias") for k in attrs):
+                continue
+            cb = attrs.get("col_bias")
+            cb = int((cb[0] if isinstance(cb, list) and cb else cb) or 0)
+            if not cb or len(mm.inputs) != 3:
+                continue
+            if mm.inputs[1].get("dtype") not in (TensorProto.FLOAT16,
+                                                 TensorProto.BFLOAT16):
+                continue
+            if mm.inputs[0].get("dtype") not in (TensorProto.FLOAT16,
+                                                 TensorProto.BFLOAT16,
+                                                 None):
+                continue
+            if FusionOptimizer._guard_const_array(
+                    mm.inputs[2]["name"], dag_model, producer) is None:
+                continue
+            od = list(mm.outputs[0].get("shape") or [])
+            if len(od) != 2 or not isinstance(od[-1], int) or od[-1] <= 0:
+                continue
+            if od[-1] % 8 != 0:
+                continue
+            # The FusedElemwise is the MatMul output's only consumer.
+            cs = consumers.get(mm.outputs[0]["name"], [])
+            if len(cs) != 1 or cs[0][0] is not fe:
+                continue
+            matches.append({"mm": mm, "fe": fe, "kind": kind[0],
+                            "c0": kind[1], "c1": kind[2]})
+        if matches:
+            print(f"[fuse_gelu_into_matmul] {len(matches)} MatMul + GELU "
+                  f"epilogue fold(s)")
+        return matches
+
+    @staticmethod
+    def fold_gelu_into_matmul(dag_model, match) -> bool:
+        mm, fe = match["mm"], match["fe"]
+        if mm.name not in dag_model.nodes or fe.name not in dag_model.nodes:
+            return False
+        attrs = dict(mm.attributes)
+        attrs["gelu"] = [int(match["kind"])]
+        # Full-precision decimal strings (the flat serializers truncate a
+        # float32 to 6 decimals; std::stof reads the string exactly).
+        attrs["gelu_c0"] = repr(float(np.float32(match["c0"])))
+        if match["kind"] == 1:
+            attrs["gelu_c1"] = repr(float(np.float32(match["c1"])))
+        mm.attributes = attrs
+        mm.outputs = fe.outputs[:]
+        del dag_model.nodes[fe.name]
         return True
 

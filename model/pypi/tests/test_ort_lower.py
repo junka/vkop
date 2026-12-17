@@ -186,6 +186,73 @@ def test_rotary_component_seq_major():
     close(y, rope_ref(x[:, 1], cos[:, None], sin[:, None]))
 
 
+def test_rotary_input_combined_with_norm():
+    # fuse_parallel_qkv_components: X is the merged [B,S,C_total] projection;
+    # component Q is window [offset, H, D, stride]. The lowerer slices, applies
+    # the fused RMSNorm per head, transposes to head-major and rotates.
+    B, S, H, D, C_total, off = 2, 3, 2, 8, 24, 8
+    x = rnd(B, S, C_total)
+    w = rnd(D)
+    cos, sin = rnd(B, S, D), rnd(B, S, D)
+    spec = [off, H, D, C_total]
+    dag = make_dag([Node("RotaryEmbedding", "re",
+                         {"input_combined": spec, "norm_eps": 1e-6},
+                         [td("x", x.shape), td("c", cos.shape),
+                          td("s", sin.shape), td("w", w.shape)],
+                         [td("y", [B, H, S, D])])],
+                   [td("x", x.shape), td("c", cos.shape), td("s", sin.shape),
+                    td("w", w.shape)], [td("y", [B, H, S, D])], {"w": w})
+    y = run_lowered(dag, {"x": x, "c": cos, "s": sin})["y"]
+    comp = x[..., off:off + H * D].reshape(B, S, H, D)
+    n = comp / np.sqrt((comp * comp).mean(-1, keepdims=True) + 1e-6) * w
+    ref = rope_ref(n.transpose(0, 2, 1, 3), cos[:, None], sin[:, None])
+    close(y, ref)
+
+
+def test_rotary_input_combined_without_norm():
+    B, S, H, D, C_total, off = 1, 4, 3, 8, 48, 16
+    x = rnd(B, S, C_total)
+    cos, sin = rnd(B, S, D), rnd(B, S, D)
+    spec = [off, H, D, C_total]
+    dag = make_dag([Node("RotaryEmbedding", "re", {"input_combined": spec},
+                         [td("x", x.shape), td("c", cos.shape),
+                          td("s", sin.shape)], [td("y", [B, H, S, D])])],
+                   [td("x", x.shape), td("c", cos.shape), td("s", sin.shape)],
+                   [td("y", [B, H, S, D])])
+    y = run_lowered(dag, {"x": x, "c": cos, "s": sin})["y"]
+    comp = x[..., off:off + H * D].reshape(B, S, H, D).transpose(0, 2, 1, 3)
+    close(y, rope_ref(comp, cos[:, None], sin[:, None]))
+
+
+def test_attention_v_combined_with_cache():
+    # V is the merged [B,S,C_total] projection with V in a trailing window;
+    # Q/K are head-major native, V's seq_major bit is set, Y stays native.
+    B, H, Hkv, S, P, D, C_total, off = 1, 4, 2, 2, 3, 8, 32, 16
+    q = rnd(B, H, S, D)
+    k = rnd(B, Hkv, S, D)
+    qkv = rnd(B, S, C_total)
+    past = rnd(B, 2, Hkv, P, D)
+    spec = [off, Hkv, D, C_total]
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": Hkv, "causal": 0,
+                          "has_cache": 1, "seq_major": 4, "v_combined": spec,
+                          "scale": 0.5},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("qkv", qkv.shape), td("past", past.shape)],
+                         [td("y", q.shape),
+                          td("present", [1, 2, Hkv, P + S, D])])],
+                   [td(n, a.shape) for n, a in
+                    (("q", q), ("k", k), ("qkv", qkv), ("past", past))],
+                   [td("y", q.shape), td("present", [1, 2, Hkv, P + S, D])])
+    r = run_lowered(dag, {"q": q, "k": k, "qkv": qkv, "past": past})
+    vn = qkv[..., off:off + Hkv * D].reshape(B, S, Hkv, D)
+    vn = vn.transpose(0, 2, 1, 3)
+    kfull = np.concatenate([past[:, 0], k], 2)
+    vfull = np.concatenate([past[:, 1], vn], 2)
+    close(r["present"], np.stack([kfull, vfull], 1))
+    close(r["y"], attn_ref(q, kfull, vfull, 0.5), 1e-4)
+
+
 def softmax(x):
     e = np.exp(x - x.max(-1, keepdims=True))
     return e / e.sum(-1, keepdims=True)
@@ -350,6 +417,47 @@ def test_matmul_gqa_b_with_a_dynamic_a_takes_heads_from_the_output():
     close(y, a @ np.repeat(b, 2, 1).transpose(0, 1, 3, 2) * 0.5 + m, 1e-4)
 
 
+@pytest.mark.parametrize("kind,c0,c1", [
+    (1, 0.7978515625, 0.044708251953125),
+    (2, 1.4140625, None),
+])
+def test_matmul_col_bias_gelu(kind, c0, c1):
+    """The fused GELU pack-pass contract lowers to MatMul + Add(bias) + the
+    GELU decomposition the FusedElemwise it replaced used."""
+    from scipy.special import erf as _erf
+    K, N = 8, 16
+    a, w, b = rnd(3, K), rnd(K, N), rnd(N)
+    attrs = {"col_bias": [1], "gelu": [kind],
+             "gelu_c0": repr(c0)}
+    if c1 is not None:
+        attrs["gelu_c1"] = repr(c1)
+    dag = make_dag([Node("MatMul", "mm", attrs,
+                         [td("a", a.shape), td("w", w.shape),
+                          td("b", b.shape)],
+                         [td("y", [3, N])])],
+                   [td("a", a.shape)], [td("y", [3, N])],
+                   {"w": w, "b": b})
+    y = run_lowered(dag, {"a": a})["y"]
+    z = a @ w + b
+    if kind == 1:
+        ref = 0.5 * z * (1 + np.tanh(c0 * (z + c1 * z ** 3)))
+    else:
+        ref = 0.5 * z * (1 + _erf(z / c0))
+    close(y, ref, 1e-4)
+
+
+def test_matmul_col_bias_without_gelu():
+    K, N = 8, 16
+    a, w, b = rnd(3, K), rnd(K, N), rnd(N)
+    dag = make_dag([Node("MatMul", "mm", {"col_bias": [1]},
+                         [td("a", a.shape), td("w", w.shape),
+                          td("b", b.shape)],
+                         [td("y", [3, N])])],
+                   [td("a", a.shape)], [td("y", [3, N])],
+                   {"w": w, "b": b})
+    close(run_lowered(dag, {"a": a})["y"], a @ w + b, 1e-5)
+
+
 def test_matmul_swiglu_interleaved_weight():
     K, N = 8, 12
     x, g, u = rnd(2, K), rnd(K, N), rnd(K, N)
@@ -509,6 +617,25 @@ def test_convtranspose_edge_pad_mode_emits_edge_pad_before_op():
     y = run_lowered(dag, {"x": x})["y"]
     # Reference: ConvTranspose on the replicate-padded input, pads 0.
     ref = ort_conv_ref(xp, w, b, "ConvTranspose", strides=[2], group=4)
+    assert y.shape == ref.shape
+    close(y, ref, 1e-5)
+
+
+def test_convtranspose_out_crop_lowered_to_slice():
+    """out_crop (folded from a following Slice) lowers to ConvTranspose+Slice."""
+    x, w, b = rnd(1, 4, 6), rnd(4, 2, 4), rnd(8)
+    xp = np.pad(x, ((0, 0), (0, 0), (2, 1)), mode="edge")
+    dag = make_dag([Node("ConvTranspose", "ct",
+                         {"pads": [2, 1], "pad_mode": 1, "out_crop": [3, 5],
+                          "strides": [2], "group": 4},
+                         [td("x", x.shape), td("w", w.shape),
+                          td("b", b.shape)],
+                         [td("y", [1, 8, 5])])],
+                   [td("x", x.shape)], [td("y", [1, 8, 5])],
+                   {"w": w, "b": b})
+    y = run_lowered(dag, {"x": x})["y"]
+    ref = ort_conv_ref(xp, w, b, "ConvTranspose", strides=[2], group=4)
+    ref = ref[:, :, 3:ref.shape[2] - 5]
     assert y.shape == ref.shape
     close(y, ref, 1e-5)
 
@@ -829,6 +956,34 @@ def test_e2e_conv_edge_pad_folds_and_matches(tmp_path):
              inits, opset=18)
     feeds = {"x": rnd(1, 2, 13)}
     assert_fusion_preserved(p, feeds, expect_ops=("ConvTranspose",))
+
+
+def test_e2e_convtranspose_slice_crop_folds_and_matches(tmp_path):
+    """ConvTranspose -> Slice crop folds into out_crop; lowered graph equals
+    the source graph bit-for-bit in shape and value."""
+    nodes = [
+        helper.make_node("Pad", ["x", "pads1"], ["xp"], mode="edge"),
+        helper.make_node("ConvTranspose", ["xp", "w", "b"], ["ct"],
+                         strides=[2], group=1),
+        helper.make_node("Slice", ["ct", "s0", "s1", "ax"], ["y"]),
+    ]
+    inits = {
+        "pads1": np.array([0, 0, 5, 0, 0, 5], np.int64),
+        "s0": np.array([15], np.int64),
+        "s1": np.array([-15], np.int64),
+        "ax": np.array([2], np.int64),
+        "w": rnd(4, 4, 12), "b": rnd(16),
+    }
+    p = save(tmp_path, nodes, [vi("x", [1, 4, 9])], [vi("y", [1, 16, 18])],
+             inits, opset=18)
+    feeds = {"x": rnd(1, 4, 9)}
+    assert_fusion_preserved(p, feeds, expect_ops=("ConvTranspose",))
+    dag = fused_dag(p)
+    sl = [n for n in dag.nodes.values() if n.op_type == "Slice"
+          and any(i["name"] == "ct" for i in n.inputs)]
+    assert not sl, "Slice should have folded into out_crop"
+    cts = [n for n in dag.nodes.values() if n.op_type == "ConvTranspose"]
+    assert cts and cts[0].attributes.get("out_crop") == [15, 15]
 
 
 @pytest.mark.parametrize("rel", [

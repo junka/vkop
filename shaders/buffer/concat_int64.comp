@@ -45,7 +45,7 @@ layout(push_constant) uniform PC_ConcatInt64 {
     IArr8 inDims;
     IArr8 outDims;
     int offset;
-    int _pad0;
+    int repeat;
     int _pad1;
     int _pad2;
 } uConcat;
@@ -79,20 +79,28 @@ int concat_nd_to_linear(IArr8 coord, IArr8 dims, int rank) {
 }
 
 // Map an input element index to the output element index (axis offset added).
-int concat_elem(int gid) {
+// `extra` is the repeat copy's axis shift (r * inDims[axis]).
+int concat_elem(int gid, int extra) {
     IArr8 in_coord = concat_linear_to_nd(gid, uConcat.inDims, uConcat.rank);
     IArr8 out_coord;
     for (int i = 0; i < 8; ++i) out_coord.v[i] = in_coord.v[i];
-    out_coord.v[uConcat.axis] += uConcat.offset;
+    int axis = uConcat.axis;
+    out_coord.v[axis] += uConcat.offset + extra;
     return concat_nd_to_linear(out_coord, uConcat.outDims, uConcat.rank);
 }
 
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
     int rank = uConcat.rank;
-    int in_total = concat_total(uConcat.inDims, rank);
+    IArr8 id = uConcat.inDims;
+    int in_total = concat_total(id, rank);
     if (gid >= in_total) return;
-    int out_linear = concat_elem(gid);
+    int reps = uConcat.repeat > 1 ? uConcat.repeat : 1;
+    int in_axis = id.v[uConcat.axis];
     // Copy the int64 element (both words of the ivec2) verbatim.
-    uOutput.data[out_linear] = uInput.data[gid];
+    ivec2 v = uInput.data[gid];
+    for (int r = 0; r < reps; ++r) {
+        int out_linear = concat_elem(gid, r * in_axis);
+        uOutput.data[out_linear] = v;
+    }
 }

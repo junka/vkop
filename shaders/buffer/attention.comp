@@ -656,8 +656,18 @@ void copy_cache(int cwg) {
         int jr = j - dyn_kv_past();
         bool major = (c == 0) ? seq_k_major(uA.seq_major)
                               : seq_v_major(uA.seq_major);
-        int off = major ? (jr * nkv + h) * R + w
+        int off;
+        if (c != 0 && seq_v_combined(uA.seq_major)) {
+            // Combined V: [1,S,C_total] rows; this cache word's element base
+            // inside the row is (jr * row_width + h * D + comp_offset).
+            int elems_per_word = D / R;
+            int base = jr * (nkv * D + uA.v_step_extra) + h * D +
+                       uA.v_base_extra;
+            off = base / elems_per_word + w;
+        } else {
+            off = major ? (jr * nkv + h) * R + w
                         : (h * uA.seq + jr) * R + w;
+        }
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
     uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
@@ -791,19 +801,22 @@ void attend() {
     int k_base = seq_k_major(uA.seq_major)
                      ? (b * kv_new * uA.kv_heads + h_kv) * D
                      : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    int v_base = seq_v_major(uA.seq_major)
-                     ? (b * kv_new * uA.kv_heads + h_kv) * D
-                     : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    v_base += uA.v_base_extra;
+    int v_row = uA.kv_heads * D + uA.v_step_extra;
+    bool v_comb = seq_v_combined(uA.seq_major);
+    int v_base = v_comb
+                     ? b * kv_new * v_row + h_kv * D + uA.v_base_extra
+                     : (seq_v_major(uA.seq_major)
+                            ? (b * kv_new * uA.kv_heads + h_kv) * D
+                            : ((b * uA.kv_heads + h_kv) * kv_new) * D) +
+                           uA.v_base_extra;
     // Elements between two consecutive kv positions of one head. D in the
     // native [.., S, D] order, a whole head stride when the seq axis leads.
     int kv_step = seq_k_major(uA.seq_major) ? uA.kv_heads * D : D;
     // V's own step. Same rule on its own layout, plus the component term when V
     // is read out of the vision tower's [S,C,Hkv,D] qkv tensor (0 otherwise).
-    int v_step = seq_v_major(uA.seq_major)
-                     ? uA.kv_heads * D
-                     : D;
-    v_step += uA.v_step_extra;
+    int v_step = v_comb ? v_row
+                        : (seq_v_major(uA.seq_major) ? uA.kv_heads * D : D) +
+                              uA.v_step_extra;
     int c_base = (h_kv * uA.src_stride) * D; // c = 0 (K); V adds nkv rows
     int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S; // absolute position of query row s is past + s
@@ -1045,13 +1058,18 @@ void attend2() {
     int k_base = seq_k_major(uA.seq_major)
                      ? (b * kv_new * uA.kv_heads + h_kv) * D
                      : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    int v_base = seq_v_major(uA.seq_major)
-                     ? (b * kv_new * uA.kv_heads + h_kv) * D
-                     : ((b * uA.kv_heads + h_kv) * kv_new) * D;
-    v_base += uA.v_base_extra;
+    int v_row = uA.kv_heads * D + uA.v_step_extra;
+    bool v_comb = seq_v_combined(uA.seq_major);
+    int v_base = v_comb
+                     ? b * kv_new * v_row + h_kv * D + uA.v_base_extra
+                     : (seq_v_major(uA.seq_major)
+                            ? (b * kv_new * uA.kv_heads + h_kv) * D
+                            : ((b * uA.kv_heads + h_kv) * kv_new) * D) +
+                           uA.v_base_extra;
     int kv_step = seq_k_major(uA.seq_major) ? uA.kv_heads * D : D;
-    int v_step = seq_v_major(uA.seq_major) ? uA.kv_heads * D : D;
-    v_step += uA.v_step_extra;
+    int v_step = v_comb ? v_row
+                        : (seq_v_major(uA.seq_major) ? uA.kv_heads * D : D) +
+                              uA.v_step_extra;
     int c_base = (h_kv * uA.src_stride) * D;
     int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S;

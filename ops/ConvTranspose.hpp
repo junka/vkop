@@ -46,12 +46,18 @@ struct alignas(16) ConvTransposePC {
     // so the 2-D pair fits one int each (ConvTranspose is 1-D/2-D only).
     int edge_begin;
     int edge_end;
+    // Output crop folded from a following Slice (out_crop attr), same packing
+    // as edge_begin/edge_end. The kernel evaluates the natural output at
+    // coordinate ow + crop_begin_w and the host sizes the output to
+    // natural - begin - end.
+    int crop_begin;
+    int crop_end;
 };
-// 28 ints = 112 B of fields, rounded to 112 by alignas(16) (Conv2dBufferPC
+// 30 ints = 120 B of fields, rounded to 128 by alignas(16) (Conv2dBufferPC
 // carries the same tail padding). The push-constant range covers the fields;
 // the padding bytes are never read by the shader.
-static_assert(sizeof(ConvTransposePC) == 112,
-              "ConvTransposePC is 28 ints + alignas(16) tail padding");
+static_assert(sizeof(ConvTransposePC) == 128,
+              "ConvTransposePC is 30 ints + alignas(16) tail padding");
 static_assert(offsetof(ConvTransposePC, ocg) == 92,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, icg) == 96,
@@ -61,6 +67,10 @@ static_assert(offsetof(ConvTransposePC, pad_mode) == 100,
 static_assert(offsetof(ConvTransposePC, edge_begin) == 104,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, edge_end) == 108,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, crop_begin) == 112,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, crop_end) == 116,
               "ConvTransposePC field order drifted from the GLSL block");
 
 } // namespace convtranspose
@@ -109,6 +119,9 @@ class ConvTransposeBuffer : public BufferFactory {
         }
         if (has("pad_mode")) {
             pad_mode_ = std::stol(attributes.at("pad_mode")) != 0 ? 1 : 0;
+        }
+        if (has("out_crop")) {
+            out_crop_ = parseAttrList(attributes.at("out_crop"));
         }
         if (has("dilations")) {
             dilations_ = parseAttrList(attributes.at("dilations"));
@@ -331,6 +344,31 @@ class ConvTransposeBuffer : public BufferFactory {
                         dil[i] * (K[i] - 1) + 1 - pad_begin[i] - pad_end[i];
         }
 
+        int crop_begin[kMaxSpatial] = {0, 0};
+        int crop_end[kMaxSpatial] = {0, 0};
+        if (!out_crop_.empty()) {
+            if (auto_pad_ != AutoPad::NOTSET || output_shape_set_) {
+                throw std::runtime_error(
+                    "ConvTranspose: out_crop cannot be combined with "
+                    "auto_pad SAME or output_shape");
+            }
+            if (static_cast<int>(out_crop_.size()) != 2 * spatial) {
+                throw std::runtime_error(
+                    "ConvTranspose: out_crop needs " +
+                    std::to_string(2 * spatial) + " values for rank " +
+                    std::to_string(rank) + ", got " +
+                    std::to_string(out_crop_.size()));
+            }
+            for (int i = 0; i < spatial; ++i) {
+                crop_begin[i] = out_crop_[i];
+                crop_end[i] = out_crop_[spatial + i];
+                if (crop_begin[i] < 0 || crop_end[i] < 0) {
+                    throw std::runtime_error(
+                        "ConvTranspose: out_crop values must be >= 0");
+                }
+                out_sp[i] -= crop_begin[i] + crop_end[i];
+            }
+        }
         if (auto_pad_ == AutoPad::SAME_UPPER ||
             auto_pad_ == AutoPad::SAME_LOWER) {
             // ONNX pins the SAME size to in*stride (the formula above does not
@@ -470,9 +508,13 @@ class ConvTransposeBuffer : public BufferFactory {
         if (rank == 4) {
             pc.edge_begin = (edge_begin[0] << 16) | (edge_begin[1] & 0xFFFF);
             pc.edge_end = (edge_end[0] << 16) | (edge_end[1] & 0xFFFF);
+            pc.crop_begin = (crop_begin[0] << 16) | (crop_begin[1] & 0xFFFF);
+            pc.crop_end = (crop_end[0] << 16) | (crop_end[1] & 0xFFFF);
         } else {
             pc.edge_begin = edge_begin[0] & 0xFFFF;
             pc.edge_end = edge_end[0] & 0xFFFF;
+            pc.crop_begin = crop_begin[0] & 0xFFFF;
+            pc.crop_end = crop_end[0] & 0xFFFF;
         }
 
         submit(&pc, UP_DIV(total, 256), 1, 1);
@@ -486,6 +528,7 @@ class ConvTransposeBuffer : public BufferFactory {
     std::vector<int> output_shape_;
     bool pads_set_ = false;
     int pad_mode_ = 0;
+    std::vector<int> out_crop_;
     bool output_shape_set_ = false;
     int groups_ = 1;
     AutoPad auto_pad_ = AutoPad::NOTSET;

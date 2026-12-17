@@ -1,15 +1,26 @@
 #version 450 core
 
-// Pack pass of the SwiGLU gate/up fold (MatMul swiglu=1) for the routes whose
-// kernel has no swiglu epilogue: the MatMul wrote the plain product of x and
-// the interleaved [K, 2*N_up] weight, so every 8 halves of a row are four gate
-// columns then the same four up columns. One lane turns one such octet into
-// four silu(g) * u halves of the [rows, N_up] output.
+// Pack pass of the SwiGLU gate/up fold (MatMul swiglu=1) and of the dense
+// column-bias / GELU epilogues: the MatMul wrote the plain product of x and
+// the weight into swiglu_scratch_ (half2 for fp16, bf16 words for bf16), and
+// this pass finishes it into the real output.
 //
-// A col_bias MatMul (inputs [A, B, bias, scale]) always lands here: flags bit
-// 0 adds the fp32 column bias to the product first (rounded like a separate
-// Add would), and bit 1 means there is no SwiGLU -- one lane then copies four
-// columns of the [rows, n_up] product plus their bias.
+// SwiGLU: every 8 halves of a row are four gate columns then the same four up
+// columns. One lane turns one such octet into four silu(g) * u halves of the
+// [rows, N_up] output.
+//
+// flags:
+//   bit 0  add the fp32 column bias (input 2) to the product first, rounded
+//          like a separate Add would.
+//   bit 1  no SwiGLU: one lane copies four columns of the [rows, n_up]
+//          product (plus their bias) -- the col_bias-only / GELU pack.
+//   bit 2  tanh GELU: 0.5*x*(1+tanh(c0*(x + c1*x^3))), applied in fp32 after
+//          the bias rounding, with c0/c1 from pad2/pad3.
+//   bit 3  erf GELU: 0.5*x*(1+erf(x / c0)), c0 from pad2.
+// The GELU constants are passed in the push constant (as float bits in the
+// pad slots) so the converter can carry the exact fp16-rounded scalars the
+// FusedElemwise program it replaces had -- the pack pass and the unfolded
+// chain must agree bit for bit on the same model.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -33,9 +44,33 @@ layout(push_constant) uniform PC {
     // routes ahead of this pass wrote bf16 words), 0 = fp16.
     int bf16;
     int flags;
+    // GELU constants, as float bits in int slots (floats are not allowed in
+    // std140/uniform push constants without a layout qualifier portably here).
+    int gelu_c0_bits;
+    int gelu_c1_bits;
 } uPC;
 
 #include "../common/bf16.comp"
+
+// Same Abramowitz & Stegun 7.1.26 erf the FusedElemwise op uses
+// (shaders/common/buffer_common.comp's buffer_erf); copied here so the pack
+// shader does not drag in the whole buffer-op infrastructure.
+float pack_erf(float x) {
+    const float a1 =  0.254829592;
+    const float a2 = -0.284496736;
+    const float a3 =  1.421413741;
+    const float a4 = -1.453152027;
+    const float a5 =  1.061405429;
+    const float p  =  0.3275911;
+    if (isnan(x)) {
+        return x;
+    }
+    float sign = sign(x);
+    x = abs(x);
+    float t = 1.0 / (1.0 + p * x);
+    float y = 1.0 - ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t * exp(-x * x);
+    return sign * y;
+}
 
 vec4 unpack4(uvec2 w) {
     if (uPC.bf16 != 0) return vec4(unpackBF16x2(w.x), unpackBF16x2(w.y));
@@ -50,6 +85,27 @@ vec4 bias4(int c) {
                 uBias.data[c + 3]);
 }
 
+vec4 gelu4(vec4 x) {
+    if ((uPC.flags & 4) != 0) {
+        float c0 = uintBitsToFloat(uint(uPC.gelu_c0_bits));
+        float c1 = uintBitsToFloat(uint(uPC.gelu_c1_bits));
+        vec4 x2 = x * x;
+        vec4 x3 = x * x2;
+        vec4 t = c1 * x3;
+        t = x + t;
+        t = c0 * t;
+        vec4 th = tanh(t);
+        vec4 one = vec4(1.0) + th;
+        return vec4(0.5) * (x * one);
+    }
+    // erf GELU: 0.5*x*(1+erf(x / c0))
+    float c0 = uintBitsToFloat(uint(uPC.gelu_c0_bits));
+    vec4 u = x / c0;
+    vec4 e = vec4(pack_erf(u.x), pack_erf(u.y), pack_erf(u.z),
+                  pack_erf(u.w));
+    return vec4(0.5) * (x * (vec4(1.0) + e));
+}
+
 void main() {
     int gid = int(gl_GlobalInvocationID.x);
     int per_row = uPC.n_up >> 2;
@@ -57,7 +113,12 @@ void main() {
     int o = gid - (gid / per_row) * per_row;
     if ((uPC.flags & 2) != 0) {
         vec4 v = unpack4(uInput2.data[gid]);
-        if ((uPC.flags & 1) != 0) v += bias4(o * 4);
+        if ((uPC.flags & 1) != 0) {
+            // Round the product + bias to the activation type, as a separate
+            // Add would, before an activation reads it.
+            v = unpack4(pack4(v + bias4(o * 4)));
+        }
+        if ((uPC.flags & 12) != 0) v = gelu4(v);
         uOutput.data[gid] = pack4(v);
         return;
     }

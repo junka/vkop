@@ -1157,3 +1157,197 @@ class ConvFusionPasses:
         del dag_model.nodes[mul_node.name]
         dag_model.nodes[fused.name] = fused
         return True
+
+    @staticmethod
+    def _const_int_list(dag_model, producer, name, depth=0):
+        """Read a small integer constant (initializer, Constant or a pure
+        Cast/Reshape/Squeeze/Unsqueeze/Identity/Concat chain over one) as a
+        flat list of ints, or None when it is not a static integer constant."""
+        if depth > 8 or not name:
+            return None
+        init = dag_model.initializers.get(name)
+        if init is not None:
+            if init.data_type not in (
+                    TensorProto.INT64, TensorProto.INT32, TensorProto.INT16,
+                    TensorProto.INT8, TensorProto.UINT8, TensorProto.UINT16,
+                    TensorProto.UINT32, TensorProto.UINT64):
+                return None
+            try:
+                arr = numpy_helper.to_array(init)
+            except Exception:
+                return None
+            return [int(v) for v in np.asarray(arr).reshape(-1).tolist()]
+        node = producer.get(name)
+        if node is None:
+            return None
+        op = node.op_type
+        attrs = node.attributes or {}
+        if op == "Constant":
+            v = attrs.get("value")
+            if isinstance(v, np.ndarray) and v.dtype.kind in "iu":
+                return [int(x) for x in v.reshape(-1).tolist()]
+            if "value_int" in attrs:
+                return [int(attrs["value_int"])]
+            if "value_ints" in attrs:
+                return [int(x) for x in attrs["value_ints"]]
+            return None
+        if op in ("Cast", "Reshape", "Squeeze", "Unsqueeze", "Identity"):
+            if not node.inputs:
+                return None
+            return ConvFusionPasses._const_int_list(
+                dag_model, producer, node.inputs[0]["name"], depth + 1)
+        if op == "Concat":
+            out = []
+            for inp in node.inputs:
+                part = ConvFusionPasses._const_int_list(
+                    dag_model, producer, inp["name"], depth + 1)
+                if part is None:
+                    return None
+                out.extend(part)
+            return out
+        return None
+
+    @staticmethod
+    def match_convtranspose_slice(dag_model):
+        """ConvTranspose -> Slice(begin:end on spatial axes) -> ConvTranspose
+        with `out_crop`.
+
+        The audio VAE upsamplers append a Slice(15:-15) on the length axis to
+        undo the 15-sample overhang of an edge-padded transposed conv. The
+        natural output is 15 longer at each end, so the kernel evaluates the
+        natural coordinate ow + crop_begin and writes only the uncropped
+        window; the host sizes the output to natural - begin - end.
+        """
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        for node in dag_model.nodes.values():
+            if node.op_type != "Slice":
+                continue
+            if len(node.inputs) < 1:
+                continue
+            src_name = node.inputs[0]["name"]
+            if src_name in graph_outputs:
+                continue
+            base = producer.get(src_name)
+            if base is None or base.op_type != "ConvTranspose":
+                continue
+            if len(base.outputs) != 1:
+                continue
+            cs = consumers.get(src_name, [])
+            if len(cs) != 1 or cs[0][0] is not node:
+                continue
+            if len(node.outputs) != 1:
+                continue
+            attrs = dict(base.attributes or {})
+            if attrs.get("out_crop") is not None:
+                continue
+            auto_pad = attrs.get("auto_pad", "NOTSET")
+            if isinstance(auto_pad, bytes):
+                auto_pad = auto_pad.decode("utf-8")
+            if auto_pad not in ("NOTSET", None, "VALID"):
+                continue
+            if attrs.get("output_shape") is not None:
+                continue
+            in_shape = base.inputs[0].get("shape") if base.inputs else None
+            rank = len(in_shape) if isinstance(in_shape, (list, tuple)) else 0
+            if rank not in (3, 4):
+                rank = len(node.inputs[0].get("shape") or [])
+            if rank not in (3, 4):
+                continue
+            spatial = rank - 2
+
+            # Slice(starts, ends, axes, steps): inputs 1..4 may be omitted in
+            # opset 10+; axes defaults to 0..n-1, steps to 1s.
+            def read_param(idx, default):
+                if len(node.inputs) <= idx or not node.inputs[idx].get("name"):
+                    return default
+                return ConvFusionPasses._const_int_list(
+                    dag_model, producer, node.inputs[idx]["name"])
+            starts = read_param(1, None)
+            ends = read_param(2, None)
+            if starts is None or ends is None:
+                continue
+            axes = read_param(3, list(range(len(starts))))
+            steps = read_param(4, [1] * len(starts))
+            if not axes or not steps or len(axes) != len(starts) or \
+                    len(ends) != len(starts) or len(steps) != len(starts):
+                continue
+            if any(s != 1 for s in steps):
+                continue
+            out_shape = node.inputs[0].get("shape")
+            if not isinstance(out_shape, (list, tuple)) or len(out_shape) != rank:
+                out_shape = (base.outputs[0].get("shape")
+                             if base.outputs else None)
+            in_dims = out_shape if isinstance(out_shape, (list, tuple)) else []
+            crop_begin = [0] * spatial
+            crop_end = [0] * spatial
+            ok = True
+            for a, st, en in zip(axes, starts, ends):
+                if a < 0:
+                    a += rank
+                if a < 2 or a >= rank:
+                    ok = False
+                    break
+                sp = a - 2
+                if sp >= spatial:
+                    ok = False
+                    break
+                if st < 0:
+                    ok = False
+                    break
+                if en == 0:
+                    ok = False
+                    break
+                cb = int(st)
+                if en < 0:
+                    ce = -int(en)
+                else:
+                    dim = in_dims[a] if a < len(in_dims) else -1
+                    # A positive end needs the static axis length to turn
+                    # into a tail crop; without it we cannot know the crop.
+                    if not isinstance(dim, (int, np.integer)) or int(dim) <= 0:
+                        ok = False
+                        break
+                    ce = int(dim) - int(en)
+                    if ce < 0:
+                        ok = False
+                        break
+                crop_begin[sp] += cb
+                crop_end[sp] += ce
+                if crop_begin[sp] < 0 or crop_end[sp] < 0:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if not any(crop_begin) and not any(crop_end):
+                continue
+            crop = crop_begin + crop_end
+            matches.append({"slice": node, "base": base, "crop": crop})
+        if matches:
+            print(f"[fold_convtranspose_slice] {len(matches)} ConvTranspose -> "
+                  f"Slice output crops")
+        return matches
+
+    @staticmethod
+    def fold_convtranspose_slice(dag_model, match) -> bool:
+        slice_node = match["slice"]
+        base = match["base"]
+        if slice_node.name not in dag_model.nodes or \
+                base.name not in dag_model.nodes:
+            return False
+        if len(base.outputs) != 1:
+            return False
+        base_out = base.outputs[0]["name"]
+        # If the premable tensor is also a graph output we cannot rename it
+        # away; decline (the matcher already filters this, this is the guard
+        # for a mutated graph between match and fold).
+        if any(o.get("name") == base_out
+               for o in getattr(dag_model, "outputs", [])):
+            return False
+        attrs = dict(base.attributes or {})
+        attrs["out_crop"] = [int(v) for v in match["crop"]]
+        base.attributes = attrs
+        base.outputs = slice_node.outputs
+        del dag_model.nodes[slice_node.name]
+        return True

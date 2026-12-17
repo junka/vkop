@@ -642,6 +642,110 @@ public:
 };
 } // namespace
 
+// The GELU epilogue: the same dense col_bias contract plus gelu=1 (tanh
+// approximation) or gelu=2 (erf form), applied in the pack pass after the
+// bias. The reference is computed in fp32 with the exact constants the
+// converter carries from the FusedElemwise program.
+namespace {
+template <typename T>
+class MatMulGeluTest : public TestCase<T> {
+public:
+    int M, K, N, kind;
+    std::shared_ptr<Tensor<T>> inputa, inputb, output;
+    std::shared_ptr<Tensor<float>> bias;
+    std::shared_ptr<Tensor<T>> logits;
+
+    MatMulGeluTest(int M, int K, int N, int kind)
+        : TestCase<T>("MatMul"), M(M), K(K), N(N), kind(kind) {
+        inputa = std::make_shared<Tensor<T>>(std::vector<int>{M, K});
+        inputb = std::make_shared<Tensor<T>>(std::vector<int>{K, N});
+        bias = std::make_shared<Tensor<float>>(std::vector<int>{N});
+        output = std::make_shared<Tensor<T>>(std::vector<int>{M, N});
+
+        auto ta = torch::randn({M, K}, this->getTorchConf());
+        auto tb = torch::randn({K, N}, this->getTorchConf());
+        auto tbias = torch::randn({N}, torch::TensorOptions().dtype(
+            torch::kFloat32));
+        auto z = torch::matmul(ta, tb) + tbias;
+        auto zf = z.to(torch::kFloat32);
+        torch::Tensor ref;
+        if (kind == 1) {
+            const float c0 = 0.7978515625f;
+            const float c1 = 0.044708251953125f;
+            auto x2 = zf * zf;
+            auto x3 = zf * x2;
+            auto t = c1 * x3;
+            t = zf + t;
+            t = c0 * t;
+            t = torch::tanh(t);
+            ref = 0.5f * (zf * (1.0f + t));
+        } else {
+            const float c0 = 1.4140625f;
+            ref = 0.5f * (zf * (1.0f + torch::erf(zf / c0)));
+        }
+        this->fillTensorFromTorch(inputa, ta);
+        this->fillTensorFromTorch(inputb, tb);
+        this->fillTensorFromTorch(bias, tbias);
+        auto refh = ref.to(this->getTorchConf().dtype());
+        this->fillTensorFromTorch(output, refh);
+        logits = std::make_shared<Tensor<T>>(true);
+        logits->resize(std::vector<int>{M, N});
+        this->fillTensorFromTorch(logits, refh);
+    }
+
+    bool verify_output(const std::unique_ptr<vkop::ops::Operator> &op, int idx,
+                       const std::shared_ptr<vkop::core::ITensor> &out_t,
+                       const std::shared_ptr<vkop::core::ITensor> &exp_t)
+        override {
+        auto out = vkop::core::as_tensor<T>(out_t);
+        auto lg = vkop::core::as_tensor<T>(logits);
+        for (int i = 0; i < out->num_elements(); i++) {
+            float ov = vkop::core::ITensor::fp16_to_fp32((*out)[i]);
+            float lv = vkop::core::ITensor::fp16_to_fp32((*lg)[i]);
+            if (std::isnan(ov)) {
+                LOG_ERROR("gelu MatMul NaN at %d, expected %f", i, lv);
+                return false;
+            }
+            float band = 0.01F + 0.02F * std::abs(lv);
+            if (std::abs(ov - lv) > band) {
+                LOG_ERROR("gelu MatMul Fail (%d): %f vs fp16 ref %f "
+                          "(band %f)", i, ov, lv, band);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+} // namespace
+
+TEST(MatMulTest, DenseColumnBiasGeluEpilogue) {
+    vkop::tests::ScopedBufferBackend buffer;
+    const std::vector<std::tuple<int, int, int>> cases = {
+        {1, 32, 16},
+        {4, 32, 16},
+        {3, 64, 8},
+        {8, 128, 24},
+        {5, 96, 40},
+    };
+    for (int kind = 1; kind <= 2; ++kind) {
+        for (const auto &c : cases) {
+            auto [M, K, N] = c;
+            MatMulGeluTest<uint16_t> t(M, K, N, kind);
+            std::unordered_map<std::string, std::string> attr = {
+                {"col_bias", "1"},
+                {"gelu", std::to_string(kind)},
+                {"gelu_c0", kind == 1 ? "0.7978515625" : "1.4140625"},
+                {"gelu_c1", "0.044708251953125"},
+            };
+            EXPECT_TRUE(t.run_test({t.inputa, t.inputb, t.bias}, {t.output},
+                [&attr](std::unique_ptr<vkop::ops::Operator> &op) {
+                    op->setAttribute(attr);
+                })) << "kind=" << kind << " M=" << M << " K=" << K
+                    << " N=" << N;
+        }
+    }
+}
+
 TEST(MatMulTest, DenseColumnBiasEpilogue) {
     // fuse_col_bias's float-weight form: [A, B, bias] with col_bias=1 and an
     // fp32 [N] bias, finished by the pack pass. Covers M == 1 (decode) and

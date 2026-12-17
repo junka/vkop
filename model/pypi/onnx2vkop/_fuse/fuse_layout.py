@@ -46,6 +46,207 @@ class LayoutFusionPasses:
         return True
 
     @staticmethod
+    def _elem_dtype_int(dag_model, name):
+        """ONNX elem_type int declared for `name` on any node slot/input/init."""
+        for node in dag_model.nodes.values():
+            for e in list(node.inputs) + list(node.outputs):
+                if e.get("name") == name:
+                    d = e.get("dtype")
+                    if isinstance(d, int):
+                        return d
+                    if isinstance(d, str):
+                        return {"float32": 1, "float16": 10, "bfloat16": 16,
+                                "float64": 11, "int32": 6, "int64": 7,
+                                "bool": 9, "uint8": 2, "int8": 3,
+                                "uint16": 4, "int16": 5}.get(d)
+        for e in list(getattr(dag_model, "inputs", [])) + \
+                list(getattr(dag_model, "outputs", [])):
+            if e.get("name") == name:
+                d = e.get("dtype")
+                if isinstance(d, int):
+                    return d
+                if isinstance(d, str):
+                    return {"float32": 1, "float16": 10, "bfloat16": 16,
+                            "float64": 11, "int32": 6, "int64": 7,
+                            "bool": 9, "uint8": 2, "int8": 3,
+                            "uint16": 4, "int16": 5}.get(d)
+        init = dag_model.initializers.get(name)
+        if init is not None:
+            return int(init.data_type)
+        return None
+
+    @staticmethod
+    def match_cast_to_own_dtype(dag_model):
+        """A Cast whose input is already the type its `to` names.
+
+        This is the same rule as eliminate_redundant_cast but it looks at the
+        dtype the graph declares at the moment the pass runs; a Cast that became
+        a no-op after GraphFp16 widened a tensor (or after a fold rewrote a
+        producer's declaration) is caught here instead of staying as a dispatch.
+        """
+        matches = []
+        for node in dag_model.nodes.values():
+            if (node.op_type != "Cast" or len(node.inputs) != 1
+                    or len(node.outputs) != 1):
+                continue
+            to = node.attributes.get("to")
+            if to is None:
+                continue
+            src = node.inputs[0].get("name")
+            in_t = FusionOptimizer._elem_dtype_int(dag_model, src)
+            if in_t is None:
+                continue
+            if int(in_t) == int(to):
+                matches.append({"node": node})
+        return matches
+
+    @staticmethod
+    def fold_cast_to_own_dtype(dag_model, match) -> bool:
+        node = match["node"]
+        if node.name not in dag_model.nodes:
+            return False
+        src = node.inputs[0]["name"]
+        dst = node.outputs[0]["name"]
+        if not FusionOptimizer._bypass_value(dag_model, dst, src):
+            return False
+        del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def _const_scalar_value(dag_model, name):
+        init = dag_model.initializers.get(name)
+        if init is None:
+            return None
+        try:
+            arr = numpy_helper.to_array(init).reshape(-1)
+        except Exception:
+            return None
+        if arr.size != 1:
+            return None
+        return float(arr[0])
+
+    @staticmethod
+    def match_algebraic_noop(dag_model):
+        """x*1, 1*x, x+0, 0+x, x-0, x/1 (constant scalar operand)."""
+        matches = []
+        for node in dag_model.nodes.values():
+            if (node.op_type not in ("Mul", "Add", "Sub", "Div", "Pow")
+                    or len(node.inputs) != 2 or len(node.outputs) != 1):
+                continue
+            out_name = node.outputs[0]["name"]
+            if any(o.get("name") == out_name
+                   for o in getattr(dag_model, "outputs", [])):
+                continue
+            lhs, rhs = node.inputs[0], node.inputs[1]
+            a = FusionOptimizer._const_scalar_value(dag_model, lhs.get("name"))
+            b = FusionOptimizer._const_scalar_value(dag_model, rhs.get("name"))
+            keep = None
+            if node.op_type == "Mul" and ((a == 1.0) ^ (b == 1.0)):
+                keep = rhs if a == 1.0 else lhs
+            elif node.op_type == "Sub" and b == 0.0:
+                keep = lhs  # x - 0; 0 - x is NOT x
+            elif node.op_type == "Add" and ((a == 0.0) ^ (b == 0.0)):
+                # x + 0 and 0 + x both happen in exports.
+                keep = rhs if a == 0.0 else lhs
+            elif node.op_type == "Div" and b == 1.0:
+                keep = lhs
+            if keep is not None:
+                matches.append({"node": node, "keep": keep})
+        return matches
+
+    @staticmethod
+    def fold_algebraic_noop(dag_model, match) -> bool:
+        node = match["node"]
+        if node.name not in dag_model.nodes:
+            return False
+        keep = match["keep"]
+        if keep.get("name") == node.outputs[0]["name"]:
+            return False
+        if not FusionOptimizer._bypass_value(
+                dag_model, node.outputs[0]["name"], keep["name"]):
+            return False
+        del dag_model.nodes[node.name]
+        for inp in node.inputs:
+            nm = inp.get("name")
+            if nm in dag_model.initializers and not any(
+                    i.get("name") == nm for n in dag_model.nodes.values()
+                    for i in n.inputs):
+                # Leave initializer pruning to the terminal sweep: dropping it
+                # here could remove a weight another node still needs if the
+                # graph has duplicate readers; the sweep proves it dead.
+                pass
+        return True
+
+    _CSE_OPS = frozenset((
+        "Expand", "Cast", "Concat", "Transpose", "Reshape", "Unsqueeze",
+        "Squeeze", "Slice", "Gather", "Add", "Mul", "Sub", "Div", "Neg",
+        "Sqrt", "Sin", "Cos", "Tanh", "Sigmoid", "Exp",
+    ))
+
+    @staticmethod
+    def match_common_subexpression(dag_model):
+        """DAG-level CSE for pure nodes with identical op/attrs/inputs.
+
+        ORT and onnxoptimizer do this on the ONNX proto before the fusion
+        passes; after those passes (and after GraphFp16 inserts declarations)
+        duplicate Expands/Casts/Shape chains can survive. The key includes the
+        resolved input shapes and dtypes so a different view never merges.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        sigs = {}
+        matches = []
+        for node in dag_model.nodes.values():
+            if node.op_type not in FusionOptimizer._CSE_OPS:
+                continue
+            if len(node.outputs) != 1:
+                continue
+            out_name = node.outputs[0]["name"]
+            if out_name in graph_outputs:
+                continue
+            attrs = []
+            for k, v in sorted((node.attributes or {}).items()):
+                if k in ("vkop_host_shape",):
+                    attrs.append((k, str(v)))
+                elif isinstance(v, list):
+                    attrs.append((k, tuple(v)))
+                else:
+                    attrs.append((k, str(v)))
+            in_sig = []
+            ok = True
+            for i in node.inputs:
+                nm = i.get("name")
+                if nm in dag_model.initializers:
+                    in_sig.append(("I", nm))
+                    continue
+                in_t = FusionOptimizer._elem_dtype_int(dag_model, nm)
+                in_sh = tuple(i.get("shape") or [])
+                in_sig.append(("T", nm, in_sh, in_t))
+            key = (node.op_type, tuple(attrs), tuple(in_sig))
+            first = sigs.get(key)
+            if first is not None:
+                matches.append({"node": node, "keep": first})
+            else:
+                sigs[key] = node
+        return matches
+
+    @staticmethod
+    def fold_common_subexpression(dag_model, match) -> bool:
+        node = match["node"]
+        keep = match["keep"]
+        if node.name not in dag_model.nodes or keep.name not in dag_model.nodes:
+            return False
+        if (node.op_type != keep.op_type
+                or len(keep.outputs) != 1):
+            return False
+        if not FusionOptimizer._bypass_value(
+                dag_model, node.outputs[0]["name"], keep.outputs[0]["name"]):
+            return False
+        del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
     def match_redundant_cast(dag_model):
         matches = []
 
@@ -432,6 +633,278 @@ class LayoutFusionPasses:
         # 但保险起见仍处理——理论上不会触发）。
         if node.name in dag_model.nodes:
             del dag_model.nodes[node.name]
+        return True
+
+    @staticmethod
+    def match_nonzero_transpose_squeeze(dag_model):
+        """NonZero -> Transpose(perm=[1,0] or default) -> Squeeze(axes=[1]).
+
+        NonZero emits a [1, count] row vector for a 1-D input; the exporter
+        then transposes it to [count, 1] and squeezes the trailing 1 to get
+        the [count] row indices. Both are pure layout moves: the Squeeze can
+        read the NonZero output directly if its axis becomes [0] and its
+        recorded input is the [1, count] tensor. Deleting the Transpose saves
+        a dispatch and keeps the shared axes initializer intact (a fresh
+        initializer is written instead of mutating the shared one).
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for n in dag_model.nodes.values():
+            if n.op_type != "NonZero" or len(n.inputs) != 1 or len(n.outputs) != 1:
+                continue
+            n_out = n.outputs[0]["name"]
+            nshape = n.outputs[0].get("shape") or []
+            if len(nshape) != 2 or nshape[0] != 1:
+                continue
+            if n_out in graph_outputs:
+                continue
+            t = FusionOptimizer.single_consumer(dag_model, consumers, n_out)
+            if t is None or t.op_type != "Transpose":
+                continue
+            if len(t.inputs) != 1 or len(t.outputs) != 1:
+                continue
+            if t.inputs[0]["name"] != n_out:
+                continue
+            perm = t.attributes.get("perm")
+            if perm is not None and list(perm) != [1, 0]:
+                continue
+            t_out = t.outputs[0]["name"]
+            tshape = t.outputs[0].get("shape") or []
+            if len(tshape) != 2 or tshape[1] != 1:
+                continue
+            if t_out in graph_outputs:
+                continue
+            q = FusionOptimizer.single_consumer(dag_model, consumers, t_out)
+            if q is None or q.op_type != "Squeeze":
+                continue
+            if len(q.inputs) not in (1, 2) or len(q.outputs) != 1:
+                continue
+            if q.inputs[0]["name"] != t_out:
+                continue
+            axes = FusionOptimizer._axes_as_list(dag_model, q)
+            if axes is None:
+                continue
+            norm = sorted({(int(a) + 2 if int(a) < 0 else int(a))
+                           for a in axes})
+            if norm != [1]:
+                continue
+            # 2-input opset-13 form must have a constant initializer (already
+            # implied by _axes_as_list returning a list); attr form has 1 input.
+            matches.append({"nonzero": n, "transpose": t, "squeeze": q})
+        return matches
+
+    @staticmethod
+    def fold_nonzero_transpose_squeeze(dag_model, match) -> bool:
+        n = match["nonzero"]
+        t = match["transpose"]
+        q = match["squeeze"]
+        if (n.name not in dag_model.nodes or t.name not in dag_model.nodes
+                or q.name not in dag_model.nodes):
+            return False
+        n_out = n.outputs[0]["name"]
+        t_out = t.outputs[0]["name"]
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        _, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        if n_out in graph_outputs or t_out in graph_outputs:
+            return False
+        if FusionOptimizer.single_consumer(dag_model, consumers, n_out) is not t:
+            return False
+        if FusionOptimizer.single_consumer(dag_model, consumers, t_out) is not q:
+            return False
+        if q.inputs[0]["name"] != t_out:
+            return False
+        axes = FusionOptimizer._axes_as_list(dag_model, q)
+        if axes is None:
+            return False
+
+        if len(q.inputs) >= 2:
+            # New initializer: the existing one is often shared with an
+            # Unsqueeze (which must stay [1]); never mutate it.
+            base = f"{q.name}_squeeze_axis0"
+            new_name = base
+            used_nodes = set(dag_model.nodes)
+            suffix = 1
+            while (new_name in dag_model.initializers
+                   or new_name in used_nodes):
+                new_name = f"{base}_{suffix}"
+                suffix += 1
+            dag_model.initializers[new_name] = numpy_helper.from_array(
+                np.array([0], dtype=np.int64), new_name)
+            q.inputs[1] = {"name": new_name, "shape": [1],
+                           "dtype": TensorProto.INT64}
+        else:
+            q.attributes["axes"] = [0]
+        q.inputs[0] = dict(n.outputs[0])
+        del dag_model.nodes[t.name]
+        return True
+
+    @staticmethod
+    def match_deepstack_scatter(dag_model):
+        """Deepstack injection:
+            Gather(X, idx, 0) + emb  ->  ScatterElements(X, Expand(Unsq(idx,1)),
+                                                          updates, axis=0)
+
+        `X` is [R, C], `idx` is [r] (NonZero-derived, unique), `emb` is
+        [r, C]; the Expand indices repeat `idx[r]` across every column, so the
+        overwrite writes `X[idx[r]] + emb[r]` into rows `idx[r]`. ONNX
+        ScatterElements with `reduction="add"` computes exactly
+        `X[idx[r], c] += updates[r, c]` -- with the updates being just `emb`,
+        and the Gather + Add gone. Indices from NonZero are unique by
+        construction, so add-reduction never double-counts.
+
+        The Expand/Unsqueeze/idx chain is shared by all deepstack layers (CSE),
+        so those nodes are kept and only the per-layer Gather and Add are
+        deleted. Conservative: anything uncertain declines.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for s in dag_model.nodes.values():
+            if s.op_type != "ScatterElements":
+                continue
+            if len(s.inputs) != 3 or len(s.outputs) != 1:
+                continue
+            red = s.attributes.get("reduction")
+            if red is not None and red not in ("none", b"none"):
+                continue
+            data_dict = s.inputs[0]
+            dshape = data_dict.get("shape") or []
+            if len(dshape) != 2:
+                continue
+            axis = s.attributes.get("axis", 0)
+            if not isinstance(axis, int):
+                continue
+            if axis < 0:
+                axis += 2
+            if axis != 0:
+                continue
+            a = producer.get(s.inputs[2]["name"])
+            if a is None or a.op_type != "Add":
+                continue
+            if len(a.inputs) != 2 or len(a.outputs) != 1 or a.attributes:
+                continue
+            a_out = a.outputs[0]["name"]
+            if a_out in graph_outputs:
+                continue
+            if FusionOptimizer.single_consumer(dag_model, consumers, a_out) is not s:
+                continue
+            # Exactly one of A's inputs is a Gather; the other is the embedding.
+            g = None
+            emb = None
+            gather_count = 0
+            for inp in a.inputs:
+                p = producer.get(inp["name"])
+                if p is not None and p.op_type == "Gather":
+                    gather_count += 1
+                    g = p
+                    continue
+                emb = dict(inp)
+            if gather_count != 1 or g is None or emb is None:
+                continue
+            if len(g.inputs) != 2 or len(g.outputs) != 1:
+                continue
+            if not set(g.attributes).issubset({"axis"}):
+                continue
+            if g.attributes.get("axis", 0) != 0:
+                continue
+            g_out = g.outputs[0]["name"]
+            if g_out in graph_outputs:
+                continue
+            if FusionOptimizer.single_consumer(dag_model, consumers, g_out) is not a:
+                continue
+            if emb["name"] in (g_out, a_out):
+                continue
+            if g.inputs[0]["name"] != s.inputs[0]["name"]:
+                continue
+            gdata_shape = g.inputs[0].get("shape") or []
+            if len(gdata_shape) != 2:
+                continue
+            g_idx = g.inputs[1]
+            s_idx = s.inputs[1]
+            if s_idx["name"] != g_idx["name"]:
+                e = producer.get(s_idx["name"])
+                if e is None or e.op_type != "Expand":
+                    continue
+                if len(e.inputs) < 1 or len(e.outputs) != 1:
+                    continue
+                u = producer.get(e.inputs[0]["name"])
+                if u is None or u.op_type != "Unsqueeze":
+                    continue
+                if len(u.inputs) < 1 or len(u.outputs) != 1:
+                    continue
+                u_axes = FusionOptimizer._axes_as_list(dag_model, u)
+                if u_axes is None:
+                    continue
+                ushape = u.outputs[0].get("shape") or []
+                if len(ushape) != 2:
+                    continue
+                u_norm = sorted({(int(x) + 2 if int(x) < 0 else int(x))
+                                 for x in u_axes})
+                if u_norm != [1]:
+                    continue
+                if ushape[1] != 1:
+                    continue
+                if u.inputs[0]["name"] != g_idx["name"]:
+                    continue
+                eshape = e.outputs[0].get("shape") or []
+                if len(eshape) != 2:
+                    continue
+                gidx_shape = g_idx.get("shape") or []
+                if len(gidx_shape) >= 1 and gidx_shape[0] is not None:
+                    g0 = gidx_shape[0]
+                    if eshape[0] != -1 and g0 != -1 and eshape[0] != g0:
+                        continue
+                emb_shape = emb.get("shape") or []
+                if len(emb_shape) == 2 and emb_shape[1] is not None:
+                    e1 = eshape[1]
+                    c1 = emb_shape[1]
+                    if (isinstance(e1, int) and isinstance(c1, int)
+                            and e1 >= 0 and c1 >= 0 and e1 != c1):
+                        continue
+            a_shape = a.outputs[0].get("shape") or []
+            if (emb.get("shape") or []) != a_shape:
+                continue
+            if emb.get("dtype") != a.outputs[0].get("dtype"):
+                continue
+            g_dtype = g.outputs[0].get("dtype")
+            if g_dtype is not None and emb.get("dtype") != g_dtype:
+                continue
+            matches.append({"scatter": s, "add": a, "gather": g,
+                            "emb": dict(emb)})
+        return matches
+
+    @staticmethod
+    def fold_deepstack_scatter(dag_model, match) -> bool:
+        s = match["scatter"]
+        a = match["add"]
+        g = match["gather"]
+        emb = match["emb"]
+        if (s.name not in dag_model.nodes or a.name not in dag_model.nodes
+                or g.name not in dag_model.nodes):
+            return False
+        a_out = a.outputs[0]["name"]
+        g_out = g.outputs[0]["name"]
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        if a_out in graph_outputs or g_out in graph_outputs:
+            return False
+        _, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        if FusionOptimizer.single_consumer(dag_model, consumers, a_out) is not s:
+            return False
+        if FusionOptimizer.single_consumer(dag_model, consumers, g_out) is not a:
+            return False
+        if len(s.inputs) != 3 or s.inputs[2]["name"] != a_out:
+            return False
+        if emb["name"] in (a_out, g_out):
+            return False
+        if emb["name"] == s.outputs[0]["name"]:
+            return False
+        # Mutate in place: S keeps its name/outputs; only updates and reduction
+        # change, then the now-dead Gather/Add are deleted.
+        s.inputs[2] = dict(emb)
+        s.attributes["reduction"] = "add"
+        del dag_model.nodes[g.name]
+        del dag_model.nodes[a.name]
         return True
 
     @staticmethod

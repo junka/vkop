@@ -116,6 +116,72 @@ private:
         output->print_tensor();
     }
 };
+
+// Minimal harness exposing TestCase's torch fill helper without the class's
+// own input/output allocations (ConcatTest always makes distinct inputs).
+template <typename T>
+class ConcatDupHarness : public TestCase<T> {
+public:
+    ConcatDupHarness() : TestCase<T>("Concat") {}
+    using TestCase<T>::fillTensorFromTorch;
+    using TestCase<T>::getTorchConf;
+    using TestCase<T>::run_test;
+};
+
+// Concat(x, x) where the SAME tensor object is passed once per input. The
+// buffer op must take its duplicate-input path (one bind + one dispatch, the
+// shader writing every copy via its `repeat` loop, including the fp16 word /
+// odd-block paths). Buffer backend is forced because that is the production
+// path for 3-D fp32 activations.
+template <typename T>
+void run_duplicate_concat(const std::vector<int> &shape, int axis) {
+    auto input = std::make_shared<Tensor<T>>(shape);
+    std::vector<int64_t> inshape(shape.begin(), shape.end());
+    ConcatDupHarness<T> helper;
+    auto torch_input = torch::randn(inshape, helper.getTorchConf());
+    helper.fillTensorFromTorch(input, torch_input);
+
+    int norm_axis = axis < 0 ? axis + static_cast<int>(shape.size()) : axis;
+    std::vector<int> out_shape = shape;
+    out_shape[norm_axis] *= 2;
+    auto expect = std::make_shared<Tensor<T>>(out_shape);
+    std::vector<torch::Tensor> torch_pair = {torch_input, torch_input};
+    auto torch_expect = torch::cat(torch_pair, norm_axis);
+    helper.fillTensorFromTorch(expect, torch_expect);
+
+    vkop::tests::ScopedBufferBackend force_buffer;
+    std::unordered_map<std::string, std::string> attrs = {
+        {"axis", std::to_string(axis)}};
+    EXPECT_TRUE(helper.run_test(
+        {input, input}, {expect},
+        [&attrs](std::unique_ptr<vkop::ops::Operator> &op) {
+            auto *concat_op = dynamic_cast<Concat *>(op.get());
+            if (!concat_op) {
+                LOG_ERROR("Failed to cast operator to Concat");
+                return;
+            }
+            concat_op->setAttribute(attrs);
+        }));
+}
+
+TEST(ConcatTest, DuplicateInputs) {
+    struct Case {
+        std::vector<int> shape;
+        int axis;
+    };
+    const std::vector<Case> cases = {
+        {{1, 14, 64}, -1},  // axis=-1 (the visual cos/sin table)
+        {{1, 14, 64}, 0},   // axis 0
+        {{1, 14, 64}, 1},   // axis 1
+        {{2, 3, 8}, 2},     // even block (fp16 word-aligned)
+        {{2, 3, 5}, 2},     // odd block (fp16 per-half atomics)
+        {{2, 5, 6}, 1},     // odd axis block on a non-last axis
+    };
+    for (const auto &c : cases) {
+        run_duplicate_concat<float>(c.shape, c.axis);
+        run_duplicate_concat<uint16_t>(c.shape, c.axis);
+    }
+}
 }
 
 TEST(ConcatTest, ConcatComprehensiveTest) {

@@ -104,8 +104,15 @@ layout(push_constant) uniform PC {
                       // the rotation (weight in binding 4 / uInputWeight, eps in
                       // norm_eps). 0 = plain RotaryEmbedding (default).
     float norm_eps;   // RMSNorm epsilon, meaningful only when norm != 0.
+    int combined;     // 1 = X is rank-3 [B, S, C_total] (a merged qkv
+                      // projection), read component `comp` of H*D elements at
+                      // `comp_offset` within each row and write head-major
+                      // [B, H, S, D]; in_seq_stride is then the row width
+                      // C_total. 0 = the historical layouts.
+    int comp_offset;  // element offset of the component inside one combined
+                      // row (0 otherwise).
 #ifdef BDA
-    // Matches ops::RotaryBdaPC: 48-byte scalar prefix + out/X/cos/sin/weight.
+    // Matches ops::RotaryBdaPC: 56-byte scalar prefix + out/X/cos/sin/weight.
     DataBuf uOutput;
     DataBuf uInputX;
     DataBuf uInputCos;
@@ -166,6 +173,15 @@ int rotary_width() {
 // Same argument for the pair: head_dim is the fastest axis here too, so
 // +/- half_dim lands in the same head row of the same component.
 int in_index(int gid, int b, int s, int d, int head_dim, int seq, int num_heads) {
+    if (uPC.combined != 0) {
+        // Rank-3 [B, S, C_total] -> head-major [B, H, S, D]. `gid` is the
+        // OUTPUT (b, h, s, d) word; recover h from it and rebuild the input
+        // index at row stride in_seq_stride (C_total).
+        int hd = num_heads * head_dim;
+        int h = (gid / (head_dim * seq)) % num_heads;
+        return b * (seq * uPC.in_seq_stride) + s * uPC.in_seq_stride +
+               uPC.comp_offset + h * head_dim + d;
+    }
     if (uPC.comp >= 0) {
         int hd = num_heads * head_dim;
         return gid + s * (uPC.in_seq_stride - hd) + uPC.comp * hd;
@@ -187,7 +203,12 @@ float rotate_one(int gid, int d, int half_dim, int head_dim, int seq,
     // seq_major (a disagreement here would silently read the wrong row).
     int b = 0;
     int s;
-    if (uPC.seq_major != 0 || uPC.comp >= 0) {
+    if (uPC.combined != 0) {
+        // Output is head-major [B, H, S, D]: row = (b * H + h) * S + s.
+        int row = gid / head_dim;
+        s = row % seq;
+        b = row / (num_heads * seq);
+    } else if (uPC.seq_major != 0 || uPC.comp >= 0) {
         // See rotate_pair: seq leads, and the batch term must be decoded once
         // this branch also serves the rank-4 [B, seq, heads, dim] layout.
         int row = gid / head_dim;
@@ -229,7 +250,12 @@ vec2 rotate_pair(int e0, int d0, int half_dim, int head_dim, int seq,
                  int num_heads) {
     int b = 0;
     int s;
-    if (uPC.seq_major != 0 || uPC.comp >= 0) {
+    if (uPC.combined != 0) {
+        // Head-major [B, H, S, D]: row = (b * H + h) * S + s.
+        int row = e0 / head_dim;
+        s = row % seq;
+        b = row / (num_heads * seq);
+    } else if (uPC.seq_major != 0 || uPC.comp >= 0) {
         // seq leads the head axis. Rank 3 is one batch item, but the rank-4
         // [B, seq, heads, dim] form (MiniMax-H3's DiT) reaches this branch too
         // once the host has decided seq leads from the cos/sin row count, so
@@ -309,7 +335,11 @@ void fused_norm_main() {
     int xrow = 0;
     if (live) {
         // Same row -> (b, s) decode as rotate_one/rotate_pair.
-        if (uPC.seq_major != 0 || uPC.comp >= 0) {
+        if (uPC.combined != 0) {
+            // Head-major [B, H, S, D]: row = (b * H + h) * S + s.
+            s = row % seq;
+            b = row / (num_heads * seq);
+        } else if (uPC.seq_major != 0 || uPC.comp >= 0) {
             b = row / (num_heads * seq);
             s = (row / num_heads) % seq;
         } else {

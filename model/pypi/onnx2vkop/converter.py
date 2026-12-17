@@ -203,11 +203,13 @@ def _fusions_the_target_cannot_run(args) -> dict:
         why = ("--act fp32 keeps fp32 activations and the SwiGLU fold kernels "
                "only run on fp16/bf16 activations")
         skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
-                "fuse_swiglu_interleaved": why}
+                "fuse_swiglu_interleaved": why,
+                "fuse_gelu_into_matmul": why.replace("SwiGLU", "GELU / SwiGLU")}
     elif _declared_widths_backend(args) == "image":
         why = "the image backend has no SwiGLU fold kernels"
         skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
-                "fuse_swiglu_interleaved": why}
+                "fuse_swiglu_interleaved": why,
+                "fuse_gelu_into_matmul": "the image backend has no GELU pack pass"}
     else:
         # fp16 / bf16 on the buffer backend: every SwiGLU fold has a kernel.
         skip = {}
@@ -1722,6 +1724,36 @@ class ModelConverter:
             # （_prune_materialize_done 守卫会把 save_to_binary 里的再调用
             # 变成空操作）——重置守卫，让孤儿化的形状链在写盘前被剪掉。
             dag_model._prune_materialize_done = False
+
+        # Post-domain cleanups: GraphFp16 / weight passes can leave a Cast
+        # whose input now already has its target dtype (the export's fp16 Cast
+        # after the domain pass flipped the producer), plus duplicate pure
+        # nodes that only became identical once host_shape turned the shape
+        # input into an attribute (the LLM's repeated deepstack Expands).
+        # None of these touch a weight's bytes, so they run after the
+        # quantizers and before the final op gate.
+        from ._fuse.fuse_layout import LayoutFusionPasses as _L
+        cleanup_rounds = 0
+        for _round in range(3):
+            changed = False
+            for _matcher, _folder, _label in (
+                    (_L.match_cast_to_own_dtype, _L.fold_cast_to_own_dtype,
+                     "cast-to-own-dtype"),
+                    (_L.match_algebraic_noop, _L.fold_algebraic_noop,
+                     "algebraic-noop"),
+                    (_L.match_common_subexpression, _L.fold_common_subexpression,
+                     "cse")):
+                n = 0
+                for m in _matcher(dag_model):
+                    if _folder(dag_model, m):
+                        n += 1
+                if n:
+                    changed = True
+                    cleanup_rounds += n
+                    print(f"[cleanup] {_label}: {n} node(s) removed")
+                dag_model.build_dependencies()
+            if not changed:
+                break
 
         # Final gate: any op the runtime cannot execute fails the conversion
         # here (see validate_supported_ops) instead of being skipped at load.

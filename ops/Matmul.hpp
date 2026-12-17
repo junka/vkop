@@ -957,6 +957,24 @@ class MatMulBuffer : public BufferFactory {
             bf16_wide_ =
                 !list.empty() ? list[0] != 0 : std::stol(bw->second) != 0;
         }
+        // GELU epilogue fold (fuse_gelu_into_matmul): the pack pass applies
+        // 0.5*x*(1+tanh(c0*(x + c1*x^3))) (gelu=1) or 0.5*x*(1+erf(x/c0))
+        // (gelu=2) after the column bias. Same bare-int spelling as swiglu;
+        // the constants ride in gelu_c0 / gelu_c1 as the exact float strings
+        // the converter took from the FusedElemwise program it replaced.
+        auto ge = attributes.find("gelu");
+        if (ge != attributes.end() && !ge->second.empty()) {
+            auto list = parse_attr_list<int>(ge->second);
+            gelu_ = !list.empty() ? list[0] : std::stoi(ge->second);
+        }
+        auto gc0 = attributes.find("gelu_c0");
+        if (gc0 != attributes.end() && !gc0->second.empty()) {
+            gelu_c0_ = std::stof(gc0->second);
+        }
+        auto gc1 = attributes.find("gelu_c1");
+        if (gc1 != attributes.end() && !gc1->second.empty()) {
+            gelu_c1_ = std::stof(gc1->second);
+        }
     }
 
   private:
@@ -1262,11 +1280,23 @@ class MatMulBuffer : public BufferFactory {
                                    core::ElemKind::kFloat16;
         if (col_bias_dense &&
             (!act_16bit || inputs.size() != 3 || epi_bias_ || down_act_ ||
-             swiglu_ || attn_softmax_)) {
+             swiglu_ || attn_softmax_ ||
+             (gelu_ != 0 && gelu_ != 1 && gelu_ != 2))) {
             throw std::runtime_error(
                 "vkop: MatMul col_bias on a float weight needs a 16-bit "
                 "activation, [A, B, bias] and no other epilogue (got " +
                 std::to_string(inputs.size()) + " inputs)");
+        }
+        if (gelu_ && !col_bias_) {
+            throw std::runtime_error(
+                "vkop: MatMul gelu is a column-bias-pipeline epilogue; it "
+                "needs col_bias=1 (dense 16-bit [A, B, bias])");
+        }
+        if (gelu_ && (swiglu_ || down_act_ || epi_bias_ || attn_softmax_ ||
+                      hadamard_)) {
+            throw std::runtime_error(
+                "vkop: MatMul gelu cannot combine with swiglu / down_act / "
+                "epi_bias / attn_softmax / hadamard");
         }
         if (col_bias_ && !col_bias_dense &&
             (!(weight_byte || weight_int4) || down_act_ || inputs.size() != 4 ||
@@ -2582,6 +2612,7 @@ class MatMulBuffer : public BufferFactory {
         swiglu_coop8_ = false;
         swiglu_in_pack_ = false;
         swiglu_bias_ = nullptr;
+        swiglu_gelu_ = gelu_;
         if (col_bias_) {
             // No Vulkan kernel adds a column bias on the routes reached here:
             // every one of them writes the plain [rows, N] product (scaled, for
@@ -4612,7 +4643,7 @@ class MatMulBuffer : public BufferFactory {
     // word straddles a row boundary. `n` is the OUTPUT width here.
     bool coop_selfpack_ok(int n) const {
         return (n & 1) == 0 && !swiglu_in_pack_ && !down_act_ && fp16_ == 1 &&
-               !swiglu_;
+               !swiglu_ && swiglu_gelu_ == 0;
     }
 
     VulkanPipeline *coop_geo_selfpack_pipeline(CoopGeo &g) {
@@ -5892,6 +5923,9 @@ class MatMulBuffer : public BufferFactory {
         int n_up;
         int pad0;
         int pad1;
+        // GELU constants as float bits (0 = not a GELU node).
+        int gelu_c0_bits;
+        int gelu_c1_bits;
     };
     struct HadamardPC {
         int rows;
@@ -6161,7 +6195,7 @@ class MatMulBuffer : public BufferFactory {
             (weight_4bit && !nvfp4 && !nib_grp) ||
             (transB_ && !tb_ok && !s8x8_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
-            batch < 1 || rows < min_rows || !supported) {
+            gelu_ || batch < 1 || rows < min_rows || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
             // reached (the shape/feature gates above are numerous).
@@ -6475,7 +6509,7 @@ class MatMulBuffer : public BufferFactory {
                            bk == out_kind;
         if (!VulkanCommandBuffer::foreign_queue_hook || !(w4 || w8 || dense) ||
             transB_ || rank_b != 2 || rep != 1 || epi_bias_ || down_act_ ||
-            attn_softmax_ || rows < min_rows ||
+            attn_softmax_ || gelu_ || rows < min_rows ||
             (!dense && (scale_index != want_scale ||
                         inputs.size() != want_inputs ||
                         (nvfp4 && col_bias_))) ||
@@ -6656,6 +6690,7 @@ class MatMulBuffer : public BufferFactory {
 
         swiglu_pack_ = false;
         swiglu_bias_ = nullptr;
+        swiglu_gelu_ = gelu_;
         // SwiGLU alone is applied in the kernel's store; only a column bias
         // (which must be added before the activation) takes the pack pass.
         const bool kernel_swiglu = swiglu_ && !col_bias_;
@@ -7112,7 +7147,7 @@ class MatMulBuffer : public BufferFactory {
         const core::ElemKind ak = outputs[0]->elem_kind();
         const bool half16 = ak == core::ElemKind::kFloat16;
         if (!(half16 || ak == core::ElemKind::kBFloat16) ||
-            inputs[0]->elem_kind() != ak || rows < min_rows ||
+            inputs[0]->elem_kind() != ak || rows < min_rows || gelu_ ||
             !VulkanCommandBuffer::foreign_queue_hook || objs_.size() != 4 ||
             !metal4::gemm_kq_eligible(rows, n, k, group) ||
             !metal4::supported(m_dev_.get())) {
@@ -7185,9 +7220,20 @@ class MatMulBuffer : public BufferFactory {
         m_cmd_->bind(*swiglu_pack_pipe_, ds);
         // pad0 is the shader's bf16 flag: a bf16 activation's product (and
         // so the folded output) is bf16.
-        // pad1: bit 0 = add the column bias, bit 1 = no SwiGLU (bias only).
+        // pad1: bit 0 = add the column bias, bit 1 = no SwiGLU (bias only),
+        //       bit 2 = tanh GELU, bit 3 = erf GELU.
+        uint32_t c0 = 0, c1 = 0;
+        if (swiglu_gelu_ == 1) {
+            c0 = float_bits(gelu_c0_ != 0.0f ? gelu_c0_ : 0.7978515625f);
+            c1 = float_bits(gelu_c1_ != 0.0f ? gelu_c1_ : 0.044708251953125f);
+        } else if (swiglu_gelu_ == 2) {
+            c0 = float_bits(gelu_c0_ != 0.0f ? gelu_c0_ : 1.4140625f);
+        }
         swiglu_pc_ = {swiglu_rows_, swiglu_nup_, fp16_ == 2 ? 1 : 0,
-                      (swiglu_bias_ ? 1 : 0) | (swiglu_ ? 0 : 2)};
+                      (swiglu_bias_ ? 1 : 0) | (swiglu_ ? 0 : 2) |
+                          (swiglu_gelu_ == 1 ? 4 : 0) |
+                          (swiglu_gelu_ == 2 ? 8 : 0),
+                      static_cast<int>(c0), static_cast<int>(c1)};
         m_cmd_->push_constants(*swiglu_pack_pipe_, sizeof(SwigluPackPC),
                                &swiglu_pc_);
         const int groups = swiglu_rows_ * (swiglu_nup_ / 4);
@@ -7345,6 +7391,9 @@ class MatMulBuffer : public BufferFactory {
     // SwiGLU gate/up fold state (see the swiglu attribute and execute()).
     bool swiglu_ = false;
     bool col_bias_ = false;
+    int gelu_ = 0;
+    float gelu_c0_ = 0.0f;
+    float gelu_c1_ = 0.0f;
     bool swiglu_pack_ = false;
     bool swiglu_coop8_ = false;
     // The generic coopmat route applies silu(g)*u inside its own fp32->half2
@@ -7358,6 +7407,12 @@ class MatMulBuffer : public BufferFactory {
     std::shared_ptr<VulkanBuffer> swiglu_bias_;
     VkDeviceSize swiglu_scratch_bytes_ = 0;
     std::shared_ptr<VulkanResource> swiglu_out_;
+    int swiglu_gelu_ = 0;
+    static uint32_t float_bits(float x) {
+        uint32_t u;
+        std::memcpy(&u, &x, sizeof(u));
+        return u;
+    }
     std::unique_ptr<VulkanPipeline> swiglu_pack_pipe_;
     // K-major low-bit route: [bits - 2][rm == 1 ? 0 : 1].
     std::unique_ptr<VulkanPipeline> lowbit_pipe_[3][2];

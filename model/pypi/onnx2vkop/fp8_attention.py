@@ -70,7 +70,8 @@ FP8_ELEM = TensorProto.FLOAT8E4M3FN
 
 # Attributes that mean the op addresses its operands some other way than the
 # [B,H,S,D] layout the fp8 kernel stages.
-NATIVE_LAYOUT_ONLY = ("seq_major", "v_component", "h3_self_attention")
+NATIVE_LAYOUT_ONLY = ("seq_major", "v_component", "v_combined",
+                      "h3_self_attention")
 
 HALF_OUTPUTS = (TensorProto.FLOAT16, TensorProto.BFLOAT16)
 

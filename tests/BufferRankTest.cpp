@@ -1232,6 +1232,142 @@ TEST(BufferRankTest, RotaryEmbeddingFusedRMSNorm) {
     EXPECT_TRUE(brt_rotary_norm_case<uint16_t>({2, 8, 3, 64}, true, false, 1e-5f));
 }
 
+// Combined component read (converter pass fuse_parallel_qkv_components): X is
+// the merged [B, S, C_total] qkv projection and this op reads the window
+// [offset, offset + H*D) out of every row (attribute input_combined =
+// "[offset, heads, head_dim, stride]"), writing head-major [B, H, S, D]. The
+// reference slices that window, optionally applies the fused RMSNorm per head,
+// and rotates the head-major view; the stride/offset check makes this the
+// exact same bytes the Split+Reshape handed over before the fold.
+template <typename T>
+bool brt_rotary_combined_case(int B, int S, int H, int D, int C_total,
+                              int offset, bool fp16, bool norm,
+                              float eps = 1e-6f) {
+    Dev d;
+    int half = D / 2;
+    auto opt = brt_torch_opt<T>();
+    auto torch_x = torch::randn({B, S, C_total}, opt);
+    auto torch_w = torch::randn({D}, opt);
+    auto cos_half = torch::randn({B, 1, S, half}, opt);
+    auto sin_half = torch::randn({B, 1, S, half}, opt);
+    auto torch_cos = torch::cat({cos_half, cos_half}, -1);
+    auto torch_sin = torch::cat({sin_half, sin_half}, -1);
+
+    // Reference: window -> [B,S,H,D] -> optional norm over D -> [B,H,S,D].
+    using torch::indexing::Slice;
+    auto comp = torch_x.index(
+        {Slice(), Slice(), Slice(offset, offset + H * D)});
+    auto bhsd = comp.reshape({B, S, H, D}).transpose(1, 2).contiguous();
+    torch::Tensor normed = bhsd;
+    if (norm) {
+        auto xf = bhsd.to(torch::kFloat32);
+        auto wf = torch_w.to(torch::kFloat32);
+        auto inv = torch::rsqrt(xf.pow(2).mean(-1, /*keepdim=*/true) + eps);
+        normed = (xf * inv * wf).to(opt).to(torch::kFloat32).contiguous();
+    }
+    auto torch_out = brt_ref_rotary(normed, torch_cos.to(torch::kFloat32),
+                                    torch_sin.to(torch::kFloat32));
+
+    auto input = std::make_shared<Tensor<T>>(
+        std::vector<int>{B, S, C_total});
+    brt_fill(input, torch_x);
+    brt_upload(input, d);
+    auto cos_t = std::make_shared<Tensor<T>>(brt_to_int_shape(torch_cos));
+    brt_fill(cos_t, torch_cos);
+    brt_upload(cos_t, d);
+    auto sin_t = std::make_shared<Tensor<T>>(brt_to_int_shape(torch_sin));
+    brt_fill(sin_t, torch_sin);
+    brt_upload(sin_t, d);
+    auto weight_t = std::make_shared<Tensor<T>>(std::vector<int>{D});
+    brt_fill(weight_t, torch_w);
+    brt_upload(weight_t, d);
+
+    // Rank-3 placeholder with the right element count: the op must resize the
+    // output to head-major [B,H,S,D], which is what Attention reads.
+    auto output = brt_make_out<T>(std::vector<int>{1, S, H, D}, d);
+    std::unordered_map<std::string, std::string> attrs = {
+        {"input_combined",
+         "[" + std::to_string(offset) + ", " + std::to_string(H) + ", " +
+             std::to_string(D) + ", " + std::to_string(C_total) + "]"}};
+    if (norm)
+        attrs["norm_eps"] = std::to_string(eps);
+    auto op = brt_make_op(vkop::ops::OpType::ROTARY_EMBEDDING, fp16, attrs, d);
+    if (!op)
+        return false;
+    if (norm)
+        op->onExecute({input, cos_t, sin_t, weight_t}, {output}, 0);
+    else
+        op->onExecute({input, cos_t, sin_t}, {output}, 0);
+    brt_run_op(op.get(), d);
+    output->copyToCPU(d.cmdpool);
+    const auto got = output->getShape();
+    if (got != std::vector<int>{B, H, S, D}) {
+        LOG_ERROR("input_combined: Y shape rank %d, expected [%d,%d,%d,%d]",
+                  static_cast<int>(got.size()), B, H, S, D);
+        return false;
+    }
+    float rtol = fp16 ? 0.03f : 0.002f;
+    return brt_close_to_torch(output, torch_out, rtol, rtol);
+}
+
+TEST(BufferRankTest, RotaryEmbeddingCombined) {
+    // Q at offset 0, K at offset 512 (matching the merged K/Q/V layout).
+    EXPECT_TRUE(brt_rotary_combined_case<uint16_t>(2, 5, 16, 128, 4096, 512,
+                                                   true, true));
+    EXPECT_TRUE(brt_rotary_combined_case<float>(2, 5, 16, 128, 4096, 512,
+                                                false, true));
+    EXPECT_TRUE(brt_rotary_combined_case<uint16_t>(1, 1, 8, 128, 4096, 0, true,
+                                                   true));
+    EXPECT_TRUE(brt_rotary_combined_case<float>(3, 4, 4, 64, 512, 128, false,
+                                                true));
+    // Without the fused norm.
+    EXPECT_TRUE(brt_rotary_combined_case<uint16_t>(2, 5, 16, 128, 4096, 512,
+                                                   true, false));
+    EXPECT_TRUE(brt_rotary_combined_case<float>(2, 5, 8, 64, 512, 0, false,
+                                                false));
+}
+
+TEST(BufferRankTest, RotaryEmbeddingCombinedRejectsShapeMismatch) {
+    Dev d;
+    auto x = torch::randn({2, 4, 32}, brt_torch_opt<float>());
+    auto cos = torch::randn({2, 1, 4, 8}, brt_torch_opt<float>());
+    auto sin = torch::randn({2, 1, 4, 8}, brt_torch_opt<float>());
+    auto xi = std::make_shared<Tensor<float>>(brt_to_int_shape(x));
+    auto ci = std::make_shared<Tensor<float>>(brt_to_int_shape(cos));
+    auto si = std::make_shared<Tensor<float>>(brt_to_int_shape(sin));
+    brt_fill(xi, x);
+    brt_fill(ci, cos);
+    brt_fill(si, sin);
+    brt_upload(xi, d);
+    brt_upload(ci, d);
+    brt_upload(si, d);
+    auto out = brt_make_out<float>({2, 2, 4, 8}, d);
+    // Wrong stride (row width in the attribute disagrees with X's last axis).
+    {
+        auto op = brt_make_op(vkop::ops::OpType::ROTARY_EMBEDDING, false,
+                              {{"input_combined", "[0, 2, 8, 64]"}}, d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({xi, ci, si}, {out}, 0), std::runtime_error);
+    }
+    // Window runs off the row.
+    {
+        auto op = brt_make_op(vkop::ops::OpType::ROTARY_EMBEDDING, false,
+                              {{"input_combined", "[24, 2, 8, 32]"}}, d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({xi, ci, si}, {out}, 0), std::runtime_error);
+    }
+    // Rank-4 X is not the combined form.
+    {
+        auto x4 = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, 4, 8});
+        brt_fill(x4, torch::randn({1, 2, 4, 8}, brt_torch_opt<float>()));
+        brt_upload(x4, d);
+        auto op = brt_make_op(vkop::ops::OpType::ROTARY_EMBEDDING, false,
+                              {{"input_combined", "[0, 2, 8, 32]"}}, d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({x4, ci, si}, {out}, 0), std::runtime_error);
+    }
+}
+
 // =========================================================================
 // RMSNorm — fuses the 9-op Cast->Pow->ReduceMean->Add->Sqrt->Div->Mul->Cast->
 // Mul decomposition into one dispatch. Ref: out = x * rsqrt(mean(x^2)+eps) * w
@@ -4005,6 +4141,318 @@ TEST(BufferRankTest, AttentionVComponent) {
     EXPECT_TRUE(brt_attention_v_component_case<uint16_t>(49, 8, 128, 3, 2, true));
     EXPECT_TRUE(brt_attention_v_component_case<float>(5, 4, 32, 2, 1, false));
     EXPECT_TRUE(brt_attention_v_component_case<uint16_t>(1, 16, 64, 3, 2, true));
+}
+
+// Combined V read (converter pass fuse_parallel_qkv_components): V is the
+// merged [B, S, C_total] qkv projection and V's window is
+// [offset, offset + Hkv*D) of every row (attribute v_combined = "[offset,
+// heads, head_dim, stride]"). Q/K are head-major native; V's seq_major bit is
+// set; Y is the native [B,H,S,D] (or seq-major when bit 8 is set). Covers the
+// cache form (the copy half writes the fresh V rows at their combined offset)
+// and the cache-less form, both the row and the tiled (flash) kernel.
+template <typename T>
+bool brt_attention_v_combined_case(int H, int D, int S0, int S1, int rep,
+                                   int C_total, int offset, bool fp16,
+                                   bool y_seq_major, bool causal) {
+    Dev d;
+    const int Hkv = H / rep;
+    const int kv_total = S0 + S1;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const int mask = 4 | (y_seq_major ? 8 : 0);
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<T>();
+
+    // V lives in `vf` [1,Hkv,kv,D] for the reference; the input tensor is the
+    // merged row [B,S,C_total] holding V's window (other columns are noise
+    // the kernel must not read). Only the first S columns carry the values.
+    auto kf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto vf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto reference = [&](const torch::Tensor &q, int past, int S) {
+        const int kv = past + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+            if (causal) {
+                auto j = torch::arange(kv, torch::kFloat32);
+                auto pos = torch::arange(S, torch::kFloat32) + float(past);
+                auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+                sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+            }
+            auto p = torch::softmax(sc, -1);
+            yf.index_put_(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+                torch::matmul(p, Vg));
+        }
+        auto r = yf.to(opt.dtype());
+        return y_seq_major ? r.transpose(1, 2).contiguous() : r;
+    };
+    auto past = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->as_storage_buffer(d.dev);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->as_storage_buffer(d.dev);
+    pres->toGPU();
+
+    const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+    const int rounds[2] = {S0, S1};
+    for (int r = 0; r < 2; ++r) {
+        const int S = rounds[r];
+        const int past_len = (r == 0) ? 0 : S0;
+        const int kv = past_len + S;
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype());
+        auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype()); // [1,Hkv,S,D]
+        auto Q = std::make_shared<Tensor<T>>(std::vector<int>{1, H, S, D});
+        brt_fill(Q, q);
+        brt_upload(Q, d);
+        auto K = std::make_shared<Tensor<T>>(std::vector<int>{1, Hkv, S, D});
+        brt_fill(K, kn);
+        brt_upload(K, d);
+        // Merged [1, S, C_total] row with V's window filled by [S, Hkv, D].
+        auto qkv = torch::randn({1, S, C_total}, opt);
+        auto v_sdhd = vn.transpose(1, 2).contiguous().reshape(
+            {1, S, Hkv * D});
+        qkv.index_put_({Slice(), Slice(),
+                        Slice(offset, offset + Hkv * D)}, v_sdhd);
+        auto V = std::make_shared<Tensor<T>>(std::vector<int>{1, S, C_total});
+        brt_fill(V, qkv);
+        brt_upload(V, d);
+
+        auto ref = reference(q, past_len, S);
+        auto Y = brt_make_out<T>(brt_to_int_shape(ref), d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION,
+                              std::is_same_v<T, uint16_t>,
+                              {{"scale", std::to_string(scale)},
+                               {"num_heads", std::to_string(H)},
+                               {"num_kv_heads", std::to_string(Hkv)},
+                               {"causal", causal ? "1" : "0"},
+                               {"has_cache", "1"},
+                               {"seq_major", std::to_string(mask)},
+                               {"v_combined",
+                                "[" + std::to_string(offset) + ", " +
+                                    std::to_string(Hkv) + ", " +
+                                    std::to_string(D) + ", " +
+                                    std::to_string(C_total) + "]"}},
+                              d);
+        if (!op)
+            return false;
+        op->onExecute({Q, K, V, past}, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        Y->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(Y, ref, rtol, rtol))
+            return false;
+        // `present` must hold the native [1,2,Hkv,kv,D] history, V at the
+        // window's bytes.
+        auto want =
+            torch::cat({kf.index({Slice(), Slice(), Slice(0, kv), Slice()}),
+                        vf.index({Slice(), Slice(), Slice(0, kv), Slice()})},
+                       /*dim=*/1)
+                .to(opt.dtype());
+        pres->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(pres, want, rtol, rtol))
+            return false;
+        std::swap(past, pres);
+        past->resize(std::vector<int>{1, 2, Hkv, kv, D});
+    }
+    return true;
+}
+
+TEST(BufferRankTest, AttentionVCombined) {
+    // Combined layout of the LLM qkv merge: K@0, Q@1024, V@3072 in 4096.
+    EXPECT_TRUE(brt_attention_v_combined_case<float>(16, 128, 5, 3, 2, 4096,
+                                                     3072, false, true,
+                                                     true));
+    EXPECT_TRUE(brt_attention_v_combined_case<uint16_t>(16, 128, 5, 3, 2, 4096,
+                                                        3072, true, true,
+                                                        true));
+    EXPECT_TRUE(brt_attention_v_combined_case<uint16_t>(8, 64, 5, 3, 1, 1024,
+                                                        512, true, false,
+                                                        false));
+    EXPECT_TRUE(brt_attention_v_combined_case<float>(4, 32, 4, 2, 2, 256, 0,
+                                                     false, true, false));
+    // Tiled (flash) route: S large enough for the row-block kernel, both
+    // with and without a history.
+    EXPECT_TRUE(brt_attention_v_combined_case<uint16_t>(8, 64, 70, 90, 2, 1024,
+                                                        512, true, true,
+                                                        true));
+    EXPECT_TRUE(brt_attention_v_combined_case<uint16_t>(8, 128, 130, 20, 1,
+                                                        4096, 3072, true,
+                                                        false, false));
+}
+
+TEST(BufferRankTest, AttentionVCombinedNoCache) {
+    // Cache-less rank-3 combined form: Q/K [S,H,D] seq-major, V [B,S,C_total]
+    // (mask 15 = legacy all seq-major: Q/K rank-3 with batch 1, V combined,
+    // Y [B,S,H,D]); both the row kernel (small S) and tiled kernel (S=192).
+    Dev d;
+    const float scale = 0.25f;
+    auto run = [&](int S, int H, int Hkv, int D, int C_total, int off,
+                   bool fp16) {
+        using torch::indexing::Slice;
+        auto opt = brt_torch_opt<uint16_t>();
+        auto q = torch::randn({S, H, D}, opt);
+        auto k = torch::randn({S, Hkv, D}, opt);
+        auto qkv = torch::randn({1, S, C_total}, opt);
+        auto v = torch::randn({S, Hkv, D}, opt);
+        qkv.index_put_({Slice(), Slice(),
+                        Slice(off, off + Hkv * D)},
+                       v.reshape({1, S, Hkv * D}));
+        // Reference: seq-major [S,H,D] -> [1,H,S,D], native output.
+        auto qf = q.to(torch::kFloat32).transpose(0, 1).unsqueeze(0);
+        auto kf = k.to(torch::kFloat32).transpose(0, 1).unsqueeze(0);
+        auto vf = v.to(torch::kFloat32).transpose(0, 1).unsqueeze(0);
+        const int rep = H / Hkv;
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+            auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+            yf.index_put_(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+                torch::matmul(torch::softmax(sc, -1), Vg));
+        }
+        auto ref = yf.to(opt.dtype());
+        auto Q = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{S, H, D});
+        brt_fill(Q, q);
+        brt_upload(Q, d);
+        auto K = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{S, Hkv, D});
+        brt_fill(K, k);
+        brt_upload(K, d);
+        auto V = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, S, C_total});
+        brt_fill(V, qkv);
+        brt_upload(V, d);
+        auto Y = brt_make_out<uint16_t>(brt_to_int_shape(ref), d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, fp16,
+                              {{"scale", std::to_string(scale)},
+                               {"num_heads", std::to_string(H)},
+                               {"num_kv_heads", std::to_string(Hkv)},
+                               {"causal", "0"},
+                               {"seq_major", "7"},
+                               {"v_combined",
+                                "[" + std::to_string(off) + ", " +
+                                    std::to_string(Hkv) + ", " +
+                                    std::to_string(D) + ", " +
+                                    std::to_string(C_total) + "]"}},
+                              d);
+        if (!op)
+            return false;
+        op->onExecute({Q, K, V}, {Y}, 0);
+        brt_run_op(op.get(), d);
+        Y->copyToCPU(d.cmdpool);
+        return brt_close_to_torch(Y, ref, 0.03f, 0.03f);
+    };
+    // Small S -> row kernel; S=192 -> tiled kernel.
+    EXPECT_TRUE(run(5, 8, 4, 64, 512, 256, true));
+    EXPECT_TRUE(run(192, 8, 4, 64, 512, 256, true));
+}
+
+TEST(BufferRankTest, AttentionVCombinedRejects) {
+    Dev d;
+    auto q = torch::randn({1, 2, 4, 8}, brt_torch_opt<float>());
+    auto k = torch::randn({1, 2, 4, 8}, brt_torch_opt<float>());
+    auto v = torch::randn({1, 4, 16}, brt_torch_opt<float>());
+    auto qi = std::make_shared<Tensor<float>>(brt_to_int_shape(q));
+    auto ki = std::make_shared<Tensor<float>>(brt_to_int_shape(k));
+    auto vi = std::make_shared<Tensor<float>>(brt_to_int_shape(v));
+    brt_fill(qi, q);
+    brt_fill(ki, k);
+    brt_fill(vi, v);
+    brt_upload(qi, d);
+    brt_upload(ki, d);
+    brt_upload(vi, d);
+    auto out = brt_make_out<float>({1, 2, 4, 8}, d);
+    // Without the V seq_major bit.
+    {
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                              {{"scale", "0.35355339"},
+                               {"num_heads", "2"},
+                               {"num_kv_heads", "2"},
+                               {"v_combined", "[0, 2, 8, 16]"}},
+                              d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({qi, ki, vi}, {out}, 0), std::runtime_error);
+    }
+    // Stride disagrees with V's row width.
+    {
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                              {{"scale", "0.35355339"},
+                               {"num_heads", "2"},
+                               {"num_kv_heads", "2"},
+                               {"seq_major", "4"},
+                               {"v_combined", "[0, 2, 8, 32]"}},
+                              d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({qi, ki, vi}, {out}, 0), std::runtime_error);
+    }
+    // Window runs off the row.
+    {
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                              {{"scale", "0.35355339"},
+                               {"num_heads", "2"},
+                               {"num_kv_heads", "2"},
+                               {"seq_major", "4"},
+                               {"v_combined", "[8, 2, 8, 16]"}},
+                              d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({qi, ki, vi}, {out}, 0), std::runtime_error);
+    }
+    // head_dim/offset not multiples of 16 (the vectorized V addressing).
+    {
+        auto q16t = torch::randn({1, 2, 4, 4}, brt_torch_opt<float>());
+        auto k16t = torch::randn({1, 2, 4, 4}, brt_torch_opt<float>());
+        auto v16 = torch::randn({1, 4, 12}, brt_torch_opt<float>());
+        auto qi16 = std::make_shared<Tensor<float>>(brt_to_int_shape(q16t));
+        auto ki16 = std::make_shared<Tensor<float>>(brt_to_int_shape(k16t));
+        auto vi16 = std::make_shared<Tensor<float>>(brt_to_int_shape(v16));
+        brt_fill(qi16, q16t);
+        brt_fill(ki16, k16t);
+        brt_fill(vi16, v16);
+        brt_upload(qi16, d);
+        brt_upload(ki16, d);
+        brt_upload(vi16, d);
+        auto out16 = brt_make_out<float>({1, 2, 4, 4}, d);
+        for (const char *spec : {"[0, 2, 4, 12]", "[4, 2, 4, 12]"}) {
+            auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                                  {{"scale", "0.5"},
+                                   {"num_heads", "2"},
+                                   {"num_kv_heads", "2"},
+                                   {"seq_major", "4"},
+                                   {"v_combined", spec}},
+                                  d);
+            ASSERT_TRUE(op);
+            EXPECT_THROW(op->onExecute({qi16, ki16, vi16}, {out16}, 0),
+                         std::runtime_error);
+        }
+    }
+    // Rank-4 V is not the combined form.
+    {
+        auto v4 = std::make_shared<Tensor<float>>(std::vector<int>{1, 4, 2, 8});
+        brt_fill(v4, torch::randn({1, 4, 2, 8}, brt_torch_opt<float>()));
+        brt_upload(v4, d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                              {{"scale", "0.35355339"},
+                               {"num_heads", "2"},
+                               {"num_kv_heads", "2"},
+                               {"seq_major", "4"},
+                               {"v_combined", "[0, 2, 8, 16]"}},
+                              d);
+        ASSERT_TRUE(op);
+        EXPECT_THROW(op->onExecute({qi, ki, v4}, {out}, 0), std::runtime_error);
+    }
 }
 
 // The component form is only addressable in the seq_major, no-cache shape the

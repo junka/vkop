@@ -214,18 +214,20 @@ class ConcatBuffer : public BufferFactory {
         auto out_buf = output->as_storage_buffer(m_dev_, m_cmd_);
 
         int n_inputs = static_cast<int>(inputs.size());
-        std::vector<VkDescriptorSet> pass_ds(n_inputs);
-        for (int i = 0; i < n_inputs; ++i) {
-            pass_ds[i] = pipeline_int64_->allocDescriptorSets();
+
+        // Duplicate-input fast path: all inputs are the same tensor object.
+        // One descriptor set, one bind, one dispatch with pc.repeat = n_inputs.
+        bool all_same = n_inputs >= 2;
+        for (int i = 1; i < n_inputs && all_same; ++i) {
+            if (inputs[i].get() != inputs[0].get()) {
+                all_same = false;
+            }
         }
-
-        int offset = 0;
-        for (int i = 0; i < n_inputs; ++i) {
-            auto in_shape = inputs[i]->getShape();
+        if (all_same) {
+            auto in_shape = inputs[0]->getShape();
             int in_total = total_elems(in_shape);
-            auto input = core::as_tensor<int64_t>(inputs[i]);
+            auto input = core::as_tensor<int64_t>(inputs[0]);
             auto in_buf = input->as_storage_buffer(m_dev_, nullptr);
-
             objs_.clear();
             objs_.emplace_back(out_buf);
             objs_.emplace_back(in_buf);
@@ -235,13 +237,15 @@ class ConcatBuffer : public BufferFactory {
             pc.rank = rank;
             fill_dims(pc.inDims, in_shape);
             fill_dims(pc.outDims, out_shape);
-            pc.offset = offset;
+            pc.offset = 0;
+            pc.repeat = n_inputs;
 
+            VkDescriptorSet ds = pipeline_int64_->allocDescriptorSets();
             if (!submit_bda_table_module(bda_i64_, &pc, UP_DIV(in_total, 256),
                                          1, 1)) {
-                fillWriteDescriptorSets(pass_ds[i]);
+                fillWriteDescriptorSets(ds);
                 pipeline_int64_->updateDescriptorSets(writes_);
-                m_cmd_->bind(*pipeline_int64_, pass_ds[i]);
+                m_cmd_->bind(*pipeline_int64_, ds);
                 m_cmd_->push_constants(*pipeline_int64_,
                                        static_cast<uint32_t>(pc_size_), &pc);
                 m_cmd_->dispatch(UP_DIV(in_total, 256), 1, 1);
@@ -249,10 +253,50 @@ class ConcatBuffer : public BufferFactory {
                     record_fingerprint(&pc, UP_DIV(in_total, 256), 1, 1);
                 }
             }
-            offset += in_shape[axis_];
-        }
-        for (int i = 0; i < n_inputs; ++i) {
-            pipeline_int64_->freeDescriptorSets(pass_ds[i]);
+            pipeline_int64_->freeDescriptorSets(ds);
+        } else {
+            std::vector<VkDescriptorSet> pass_ds(n_inputs);
+            for (int i = 0; i < n_inputs; ++i) {
+                pass_ds[i] = pipeline_int64_->allocDescriptorSets();
+            }
+
+            int offset = 0;
+            for (int i = 0; i < n_inputs; ++i) {
+                auto in_shape = inputs[i]->getShape();
+                int in_total = total_elems(in_shape);
+                auto input = core::as_tensor<int64_t>(inputs[i]);
+                auto in_buf = input->as_storage_buffer(m_dev_, nullptr);
+
+                objs_.clear();
+                objs_.emplace_back(out_buf);
+                objs_.emplace_back(in_buf);
+
+                ConcatPC pc{};
+                pc.axis = axis_;
+                pc.rank = rank;
+                fill_dims(pc.inDims, in_shape);
+                fill_dims(pc.outDims, out_shape);
+                pc.offset = offset;
+                pc.repeat = 1;
+
+                if (!submit_bda_table_module(bda_i64_, &pc,
+                                             UP_DIV(in_total, 256), 1, 1)) {
+                    fillWriteDescriptorSets(pass_ds[i]);
+                    pipeline_int64_->updateDescriptorSets(writes_);
+                    m_cmd_->bind(*pipeline_int64_, pass_ds[i]);
+                    m_cmd_->push_constants(*pipeline_int64_,
+                                           static_cast<uint32_t>(pc_size_),
+                                           &pc);
+                    m_cmd_->dispatch(UP_DIV(in_total, 256), 1, 1);
+                    if (replay_enabled_) {
+                        record_fingerprint(&pc, UP_DIV(in_total, 256), 1, 1);
+                    }
+                }
+                offset += in_shape[axis_];
+            }
+            for (int i = 0; i < n_inputs; ++i) {
+                pipeline_int64_->freeDescriptorSets(pass_ds[i]);
+            }
         }
         // Flush the per-input shader writes to the output buffer so the next
         // level's GPU reader (e.g. Where's int64 path) sees them. The output's
@@ -431,6 +475,39 @@ class ConcatBuffer : public BufferFactory {
         auto out_buf = std::dynamic_pointer_cast<VulkanBuffer>(objs_[0]);
 
         int n_inputs = static_cast<int>(inputs.size());
+
+        // Duplicate-input fast path: Concat(x, x, ...) where every input is the
+        // SAME tensor object. One bind + one dispatch writes all `n_inputs`
+        // copies via the shader's `repeat` loop (one shader dispatch instead of
+        // N). out_shape already accumulated shape[axis] per input, so it is
+        // N*in_axis as required.
+        bool all_same = n_inputs >= 2;
+        for (int i = 1; i < n_inputs && all_same; ++i) {
+            if (inputs[i].get() != inputs[0].get()) {
+                all_same = false;
+            }
+        }
+        if (all_same) {
+            int in_total = total_elems(inputs[0]->getShape());
+            dispatch_by_dtype(inputs[0]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                // objs_ is [out_buf]; bind_ssbo appends the single input ->
+                // [out_buf, in_buf].
+                bind_ssbo<T>(inputs[0], /*is_output=*/false);
+            });
+            ConcatPC pc{};
+            pc.axis = axis_;
+            pc.rank = rank;
+            fill_dims(pc.inDims, inputs[0]->getShape());
+            fill_dims(pc.outDims, out_shape);
+            pc.offset = 0;
+            pc.repeat = n_inputs;
+            int nthreads = (fp16_ != 0) ? (in_total + 1) / 2 : in_total;
+            submit_per_ds(passDescriptorSet(0), &pc, UP_DIV(nthreads, 256), 1,
+                          1);
+            return;
+        }
+
         std::vector<VkDescriptorSet> pass_ds(n_inputs);
         for (int i = 0; i < n_inputs; ++i) {
             pass_ds[i] = passDescriptorSet(i);
@@ -462,6 +539,7 @@ class ConcatBuffer : public BufferFactory {
             fill_dims(pc.inDims, inputs[i]->getShape());
             fill_dims(pc.outDims, out_shape);
             pc.offset = offset;
+            pc.repeat = 1;
             // fp16 packs two elements per uint word; dispatch one thread per
             // input word (the fp16 shader writes each output word once).
             int nthreads = (fp16_ != 0) ? (in_total + 1) / 2 : in_total;

@@ -365,6 +365,27 @@ def _qkv_tensors(path):
             scale = None
         out.append((get(w), get(scale) if scale else None,
                     get(bias_name) if bias_name else None))
+    if not out:
+        # The component-read form: fuse_parallel_qkv_components folds the
+        # Split + Reshapes into RotaryEmbedding `input_combined` and
+        # Attention `v_combined` descriptors that read the fused MatMul
+        # output directly. The fused projection is then the col_bias MatMul
+        # whose output feeds a node carrying `v_combined`.
+        by_name = {n["name"]: n for n in view.nodes()}
+        for n in view.nodes():
+            if n["op_type"] != "MatMul":
+                continue
+            consumers = [by_name[d] for d in n.get("dependents", [])]
+            if not any((c.get("attributes") or {}).get("v_combined")
+                       for c in consumers):
+                continue
+            attrs = n.get("attributes") or {}
+            assert as_bool(attrs.get("col_bias")), n["name"]
+            w = n["inputs"][1]["name"]
+            bias_name = n["inputs"][2]["name"]
+            scale = n["inputs"][3]["name"] if len(n["inputs"]) > 3 else None
+            out.append((get(w), get(scale) if scale else None,
+                        get(bias_name) if bias_name else None))
     return out
 
 

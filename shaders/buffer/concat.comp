@@ -39,7 +39,7 @@ layout(push_constant) uniform PC_uConcat {
     IArr8 inDims;
     IArr8 outDims;
     int offset;
-    int _pad0;
+    int repeat;
     int _pad1;
     int _pad2;
 } uConcat;
@@ -76,6 +76,7 @@ void main() {
     int blk_in = id.v[axis] * inner;
     int blk_out = od.v[axis] * inner;
     int base = uConcat.offset * inner;
+    int reps = uConcat.repeat > 1 ? uConcat.repeat : 1;
 #ifdef FP16
     // Word-aligned case: both blocks and the shift are even, so every input
     // word maps whole onto one output word.
@@ -84,8 +85,11 @@ void main() {
         if (gid >= nw) return;
         int hb_in = blk_in >> 1;
         int q = gid / hb_in;
-        uOutput.data[q * (blk_out >> 1) + (base >> 1) + (gid - q * hb_in)] =
-            uInput.data[gid];
+        uint w = uInput.data[gid];
+        for (int r = 0; r < reps; ++r) {
+            uOutput.data[q * (blk_out >> 1) +
+                          ((base + r * blk_in) >> 1) + (gid - q * hb_in)] = w;
+        }
         return;
     }
     // Odd blocks: an output word can straddle two inputs, which are written
@@ -98,14 +102,19 @@ void main() {
     for (int h = 0; h < 2; ++h) {
         int e = 2 * gid + h;
         if (e >= in_total) break;
-        int o = concat_elem(e, blk_in, blk_out, base);
-        uint sh = uint(o & 1) * 16u;
-        uint bits = ((w >> (uint(h) * 16u)) & 0xFFFFu) << sh;
-        atomicAnd(uOutput.data[o >> 1], ~(0xFFFFu << sh));
-        atomicOr(uOutput.data[o >> 1], bits);
+        for (int r = 0; r < reps; ++r) {
+            int o = concat_elem(e, blk_in, blk_out, base + r * blk_in);
+            uint sh = uint(o & 1) * 16u;
+            uint bits = ((w >> (uint(h) * 16u)) & 0xFFFFu) << sh;
+            atomicAnd(uOutput.data[o >> 1], ~(0xFFFFu << sh));
+            atomicOr(uOutput.data[o >> 1], bits);
+        }
     }
 #else
     if (gid >= in_total) return;
-    uOutput.data[concat_elem(gid, blk_in, blk_out, base)] = uInput.data[gid];
+    uint v = uInput.data[gid];
+    for (int r = 0; r < reps; ++r) {
+        uOutput.data[concat_elem(gid, blk_in, blk_out, base + r * blk_in)] = v;
+    }
 #endif
 }

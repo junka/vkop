@@ -1840,6 +1840,40 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 tier=PassTier.CLEANUP,
             )
         )
+
+        # Generic algebraic cleanups: a Cast whose input already carries the
+        # type its `to` names (the dtype a producer declares after an earlier
+        # pass rewrote it), and x*1 / x+0 / x-0 / x/1 with a scalar constant.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "eliminate_cast_to_own_dtype",
+                FusionOptimizer.match_cast_to_own_dtype,
+                FusionOptimizer.fold_cast_to_own_dtype,
+                priority=99,
+                tier=PassTier.CLEANUP,
+            )
+        )
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "eliminate_algebraic_noop",
+                FusionOptimizer.match_algebraic_noop,
+                FusionOptimizer.fold_algebraic_noop,
+                priority=98,
+                tier=PassTier.CLEANUP,
+            )
+        )
+        # DAG-level CSE: identical pure nodes (Expand/Cast/Concat/... over the
+        # same inputs and attributes) collapse onto one producer. Runs last in
+        # PRUNE so it sees the graph every rewrite left behind.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "eliminate_common_subexpression_dag",
+                FusionOptimizer.match_common_subexpression,
+                FusionOptimizer.fold_common_subexpression,
+                priority=50,
+                tier=PassTier.PRUNE,
+            )
+        )
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "fold_cast_cast_chain",
@@ -1966,12 +2000,44 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # NonZero -> Transpose(perm=[1,0]) -> Squeeze(axes=[1]) -> row indices.
+        # Squeeze can read NonZero's [1, count] output directly with axes [0];
+        # the Transpose is pure layout and goes away. LAYOUT, priority 96 so it
+        # sees the Transpose before fold_aliasable_squeeze_unsqueeze (95) could
+        # alias/replace the Squeeze (or its dynamic-shaped input) out from under
+        # the pattern, and before PRUNE drops the now-dead Transpose.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_nonzero_transpose_squeeze",
+                FusionOptimizer.match_nonzero_transpose_squeeze,
+                FusionOptimizer.fold_nonzero_transpose_squeeze,
+                priority=96,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "fold_aliasable_squeeze_unsqueeze",
                 FusionOptimizer.match_aliasable_squeeze_unsqueeze,
                 FusionOptimizer.fold_aliasable_squeeze_unsqueeze,
                 priority=95,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
+        # Deepstack injection: ScatterElements(X, Expand(idx), Gather(X,idx)+emb)
+        # == ScatterElements(X, Expand(idx), emb, reduction="add") when idx is a
+        # unique row index vector (NonZero-derived). Saves the Gather and Add
+        # per deepstack layer. LAYOUT (priority 94), before fuse_elemwise_chain
+        # (ELEMWISE tier): the Add(Gather, emb) must still be a plain Add node
+        # when this matcher inspects it, not a fused FusedElemwise.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_deepstack_scatter",
+                FusionOptimizer.match_deepstack_scatter,
+                FusionOptimizer.fold_deepstack_scatter,
+                priority=94,
                 tier=PassTier.LAYOUT,
             )
         )
@@ -2067,6 +2133,20 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_edge_pad,
                 FusionOptimizer.fold_edge_pad,
                 priority=82,
+                tier=PassTier.CONV,
+            )
+        )
+
+        # ConvTranspose output crop folded from a following Slice
+        # (audio VAE: 127 upsamplers each end in Slice(15:-15) along L).
+        # Runs after fuse_conv_scalar_mul (84) and fold_edge_pad (82) so the
+        # Slice sees the renamed ConvTranspose output and pads are folded.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_convtranspose_slice",
+                FusionOptimizer.match_convtranspose_slice,
+                FusionOptimizer.fold_convtranspose_slice,
+                priority=81,
                 tier=PassTier.CONV,
             )
         )
@@ -2384,6 +2464,24 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # Merged QKV projection: CombineParallelMatMulPass (MATMUL_EPILOGUE,
+        # after this tier in round N) leaves one wide MatMul + Split(axis=-1)
+        # feeding three Reshapes into RE(Q)/RE(K)/Attention(V). Point those
+        # three at the merged [B,S,C_total] tensor with an explicit
+        # [offset, heads, head_dim, stride] window and drop the Split + three
+        # Reshapes in round N+1. Runs after fuse_qkv_components (72) because
+        # the vision-tower component read is a different layout and declines
+        # these shapes; both declare disjoint operands.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_parallel_qkv_components",
+                FusionOptimizer.match_parallel_qkv_components,
+                FusionOptimizer.fold_parallel_qkv_components,
+                priority=71,
+                tier=PassTier.ATTENTION,
+            )
+        )
+
         # SwiGLU down-projection fold. A Qwen3-MLP tail is
         #     gate = MatMul(x, Wg)
         #     up   = MatMul(x, Wu)
@@ -2548,6 +2646,23 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_scale_bias_into_matmul,
                 FusionOptimizer.fold_scale_bias_into_matmul,
                 priority=59,
+                tier=PassTier.POST_ELEMWISE,
+            )
+        )
+
+        # GELU epilogue into a column-biased MatMul: the pointwise tail
+        # fuse_elemwise_chain left as one FusedElemwise over a
+        # MatMul(col_bias) output is folded into the MatMul (gelu=1 tanh /
+        # gelu=2 erf, constants from the program). Runs AFTER the chain fuser
+        # (60) so the program is visible, and reads the col_bias node
+        # fuse_col_bias (63) produced. The pack pass applies bias + GELU in
+        # the same dispatch the bias alone took.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_gelu_into_matmul",
+                FusionOptimizer.match_gelu_into_matmul,
+                FusionOptimizer.fold_gelu_into_matmul,
+                priority=58,
                 tier=PassTier.POST_ELEMWISE,
             )
         )

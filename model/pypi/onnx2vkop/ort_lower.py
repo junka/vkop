@@ -569,16 +569,39 @@ class _Lowerer:
         self._lower_generic(node, "Conv", attrs)
 
     def _lower_ConvTranspose(self, node, attrs):
-        if attrs.pop("pad_mode", 0) and attrs.get("pads"):
-            ins = [dict(i) for i in node.inputs]
-            rank = len(node.inputs[0].get("shape") or [])
+        crop = attrs.pop("out_crop", None)
+        pad_mode = attrs.pop("pad_mode", 0)
+        pads = attrs.get("pads")
+        ins = [dict(i) for i in node.inputs]
+        rank = len(node.inputs[0].get("shape") or [])
+        prepped = node
+        if pad_mode and pads:
             ins[0] = {"name": self._emit_edge_pad(
                 _tname(node.inputs[0]), attrs.pop("pads"), rank, "ct")}
-            self._lower_generic(_shallow(node, inputs=ins), "ConvTranspose",
-                                attrs)
+            prepped = _shallow(node, inputs=ins)
+        if crop:
+            if rank not in (3, 4):
+                raise LoweringError(
+                    "ConvTranspose out_crop needs a rank-3/4 input")
+            spatial = rank - 2
+            if len(crop) != 2 * spatial:
+                raise LoweringError(
+                    f"ConvTranspose out_crop needs {2 * spatial} values, got "
+                    f"{list(crop)}")
+            out = _tname(node.outputs[0])
+            ct_out = self.fresh(out + "_ct")
+            self._lower_generic(
+                _shallow(prepped, outputs=[{"name": ct_out}]),
+                "ConvTranspose", attrs)
+            begin = [0, 0] + [int(v) for v in crop[:spatial]]
+            ends = [np.iinfo(np.int64).max, np.iinfo(np.int64).max]
+            for v in crop[spatial:]:
+                ends.append(-int(v) if int(v) > 0
+                            else int(np.iinfo(np.int64).max))
+            self.emit("Slice", [ct_out, self.i64(begin), self.i64(ends),
+                                self.i64(list(range(rank)))], out)
             return
-        attrs.pop("pad_mode", None)
-        self._lower_generic(node, "ConvTranspose", attrs)
+        self._lower_generic(prepped, "ConvTranspose", attrs)
 
     def _lower_TopK(self, node, attrs):
         k = attrs.pop("K", None)
@@ -690,10 +713,35 @@ class _Lowerer:
                 raise LoweringError(f"FusedElemwise op code {oc} not lowered")
             regs[dst] = r
 
+    def _slice_combined_component(self, x, spec):
+        """[B,S,C_total] + [offset, heads, head_dim, stride] -> [B,S,H,D]."""
+        vals = [int(v) for v in spec]
+        if len(vals) != 4:
+            raise LoweringError(
+                "combined component needs [offset, heads, head_dim, stride]")
+        off, heads, hd, _stride = vals
+        x = self.slice_(x, off, off + heads * hd, axis=-1)
+        shp = self.emit("Shape", [x])
+        b = self.emit("Gather", [shp, self.i64([0])], axis=0)
+        s = self.emit("Gather", [shp, self.i64([1])], axis=0)
+        tgt = self.emit("Concat", [b, s, self.i64([heads, hd])], axis=0)
+        return self.emit("Reshape", [x, tgt]), heads, hd
+
     def _lower_RotaryEmbedding(self, node, attrs):
         x_td, cos_td, sin_td = node.inputs[0], node.inputs[1], node.inputs[2]
         x = _tname(x_td)
         xs = _tshape(x_td)
+        combined = attrs.get("input_combined")
+        comb_dim = None
+        if combined is not None:
+            if xs is None or len(xs) != 3:
+                raise LoweringError(
+                    "input_combined needs a rank-3 [B,S,C_total] input")
+            x, _comb_heads, comb_dim = self._slice_combined_component(
+                x, combined)
+            x_td = {"name": x, "shape": [xs[0], xs[1], _comb_heads, comb_dim],
+                    "dtype": x_td.get("dtype")}
+            xs = x_td["shape"]
         if "norm_eps" in attrs:
             # fuse_rmsnorm_into_rotary: a fused RMSNorm runs on X before the
             # rotation, weight in input[3].
@@ -710,7 +758,12 @@ class _Lowerer:
             x_td = {"name": x, "shape": x_td.get("shape"),
                     "dtype": x_td.get("dtype")}
         comp = int(attrs.get("input_component", -1))
-        if comp >= 0:
+        if combined is not None:
+            # [B,S,H,D] -> head-major [B,H,S,D], matching the kernel's output.
+            x = self.emit("Transpose", [x], perm=[0, 2, 1, 3])
+            rank = 4
+            hd = comb_dim
+        elif comp >= 0:
             x = self.gather_scalar(x, comp, axis=1)        # [S,C,H,D] -> [S,H,D]
             rank = 3
             hd = xs[-1] if xs else -1
@@ -814,14 +867,27 @@ class _Lowerer:
                                       [0])
             return self.emit("Transpose", [t], perm=[0, 2, 1, 3])
 
+        v_combined = attrs.get("v_combined")
         if v_comp >= 0:
             v = self.gather_scalar(v, v_comp, axis=1)     # [S,C,H,D] -> [S,H,D]
             v_rank = 3
+        elif v_combined is not None:
+            if not v_sm:
+                raise LoweringError(
+                    "v_combined requires the V seq_major layout bit")
+            vs = _tshape(ins[2])
+            if vs is None or len(vs) != 3:
+                raise LoweringError(
+                    "v_combined needs a rank-3 [B,S,C_total] V")
+            v, _vh, _vd = self._slice_combined_component(v, v_combined)
+            v = self.emit("Transpose", [v], perm=[0, 2, 1, 3])
+            v_rank = 4
         else:
             v_rank = len(_tshape(ins[2]) or [0] * q_rank)
         q = to_bhsd(q, q_rank, q_sm)
         k = to_bhsd(k, len(_tshape(ins[1]) or [0] * q_rank), k_sm)
-        v = to_bhsd(v, v_rank, v_sm)
+        if v_comp >= 0 or v_combined is None:
+            v = to_bhsd(v, v_rank, v_sm)
 
         if has_cache:
             pk = self.gather_scalar(past, 0, axis=1)       # [1,Hkv,P,D]
@@ -1015,6 +1081,10 @@ class _Lowerer:
         epi_scale = attrs.pop("epi_scale", None)
         epi_bias = attrs.pop("epi_bias", None)
         attn_softmax = attrs.pop("attn_softmax", None)
+        col_bias = attrs.pop("col_bias", None)
+        gelu = attrs.pop("gelu", None)
+        gelu_c0 = attrs.pop("gelu_c0", None)
+        gelu_c1 = attrs.pop("gelu_c1", None)
         for k in list(attrs):
             if k not in _EXEC_ONLY_ATTRS:
                 raise LoweringError(f"MatMul attribute '{k}' is not lowered")
@@ -1037,7 +1107,15 @@ class _Lowerer:
 
         b = _tname(ins[1])
         rest = ins[2:]
-        bias = _tname(rest.pop()) if epi_bias else None
+        # col_bias on a dense float weight: [A, W, bias]; on a quantized one:
+        # [A, W, bias, scale]. The bias is added after the product; the scale
+        # (quantized form) is already folded into b_arr, so only the bias is
+        # popped here. epi_bias's tail bias is the attention-mask form.
+        cb = int((col_bias[0] if isinstance(col_bias, list) and col_bias
+                  else col_bias) or 0)
+        col_bias_name = None
+        gelu_kind = int((gelu[0] if isinstance(gelu, list) and gelu
+                         else gelu) or 0) if gelu else 0
         b_arr = None
         if b in self.dag.initializers and (
                 self.dag.initializers[b].data_type in (TensorProto.INT8,
@@ -1047,6 +1125,12 @@ class _Lowerer:
             q = self.init_array(b).astype(np.float32)
             sc = self.init_array(_tname(rest.pop(0))).astype(np.float32).reshape(-1)
             b_arr = q * (sc[:, None] if trans_b else sc[None, :])
+        if cb and rest:
+            # col_bias: the bias sits after the weight (and, for an int8
+            # weight, after the scale popped above).
+            col_bias_name = _tname(rest.pop(0))
+        bias = _tname(rest.pop()) if epi_bias else None
+        bias = bias or col_bias_name
         if rest:
             raise LoweringError(f"MatMul with {len(ins)} inputs is not lowered")
 
@@ -1081,19 +1165,46 @@ class _Lowerer:
                 perm = list(range(b_rank - 2)) + [b_rank - 1, b_rank - 2]
                 b = self.emit("Transpose", [b], perm=perm)
             b = self._gqa_operand(ins[0], ins[1], b, node.outputs[0])
-            last = not (epi_scale is not None or bias or attn_softmax)
+            last = not (epi_scale is not None or bias or attn_softmax or gelu_kind)
             y = self.emit("MatMul", [a, b], out if last else None,
                           name=node.name if last else None)
-        if epi_scale is not None or bias or attn_softmax:
+        if (epi_scale is not None or bias or attn_softmax or gelu_kind):
             if epi_scale is not None and float(epi_scale) != 1.0:
                 y = self.emit("Mul", [y, self.f32(float(epi_scale))])
             if bias:
                 y = self.emit("Add", [y, bias],
-                              None if attn_softmax else out)
+                              None if (attn_softmax or gelu_kind) else out)
             if attn_softmax:
                 self.emit("Softmax", [y], out, axis=-1)
+            elif gelu_kind:
+                self._emit_gelu(y, gelu_kind, gelu_c0, gelu_c1, out)
             elif not bias:
                 self.emit("Identity", [y], out)
+
+    def _emit_gelu(self, x, kind, c0, c1, out):
+        """The exact GELU forms the vkop pack pass computes:
+        tanh: 0.5*x*(1+tanh(c0*(x + c1*x^3))); erf: 0.5*x*(1+erf(x/c0))."""
+        if kind == 1:
+            c0 = float(c0) if c0 is not None else 0.7978515625
+            c1 = float(c1) if c1 is not None else 0.044708251953125
+            x2 = self.emit("Mul", [x, x])
+            x3 = self.emit("Mul", [x, x2])
+            t = self.emit("Mul", [x3, self.f32(c1)])
+            t = self.emit("Add", [x, t])
+            t = self.emit("Mul", [t, self.f32(c0)])
+            t = self.emit("Tanh", [t])
+            one = self.emit("Add", [self.f32(1.0), t])
+            y = self.emit("Mul", [x, one])
+            self.emit("Mul", [y, self.f32(0.5)], out)
+        elif kind == 2:
+            c0 = float(c0) if c0 is not None else 1.4140625
+            u = self.emit("Mul", [x, self.f32(1.0 / c0)])
+            e = self.emit("Erf", [u])
+            one = self.emit("Add", [self.f32(1.0), e])
+            y = self.emit("Mul", [x, one])
+            self.emit("Mul", [y, self.f32(0.5)], out)
+        else:
+            raise LoweringError(f"unknown gelu kind {kind}")
 
     def _gqa_operand(self, a_td, b_td, b, out_td):
         """MatMul B with fewer heads than A (fold_repeat_kv_expand removed the
