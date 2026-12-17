@@ -380,8 +380,12 @@ void test_profiles() {
     CHECK(ada.byte_min_m == 9);
     CHECK(ada.fp16_min_m == 9);
     CHECK(ada.wide_n == 6144);
-    CHECK(ada.attn_split_target_wgs == 64);
-    CHECK(ada.attn_flash_min_rows == 32);
+    // Re-measured on b3 2026-12-17 (bench_route, H=16 Hkv=8 D=128, two
+    // interleaved rounds): split target 256 beats 64 by 34-53% on decode at
+    // kv 2k-32k and splits the tiled route's S=64/128 grids (-71% at 64@1k),
+    // and flash from S=3 beats the row kernel by 67-85% on S=4..24.
+    CHECK(ada.attn_split_target_wgs == 256);
+    CHECK(ada.attn_flash_min_rows == 3);
     // Ada's coopMatLoad returns a WRONG matrix, silently, unless the int8 coop
     // kernels' shared row stride is a multiple of 16 bytes. The pad-4 builds
     // produce 36-byte rows; b3 measured err 1.6e+00 against an fp32 reference

@@ -134,15 +134,31 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     //     (12.0 vs 39.0) -- the plain w4 splits K over 16 lanes and cannot fill
     //     48 SMs. In-model this is the int4 k/v pair: 1.96 -> 0.51 ms per layer,
     //     decode MatMul 9.74 -> 6.80 ms.
-    //   - attention: split-KV targets 64 workgroups (4 slices for a 1-row x
-    //     16-head decode) instead of 512, which gave 5/9/13/17/32/33 slices at
-    //     kv 1k..32k; 16 slices (wgs 256) wins from kv 4k up (4k 123 -> 114 us,
-    //     8k 180 -> 168, 32k 542 -> 499) and 64 keeps the narrow lengths.
-    //     flash from 32 query rows instead of 48 (its grid floor, 16 row
-    //     blocks, is reached anyway at S=32): the row kernel wins through
-    //     S=24 and flash takes over at S=32 (32@1k 884 -> 686 us, 32@4k
-    //     2933 -> 2315, 32@8k 4725 -> 3795, 32@256 258 -> 205); at S=16 the
-    //     split route is still faster than flash.
+    //   - attention (re-measured on b3 2026-12-17, bench_route on the KV-cache
+    //     form, H=16 Hkv=8 D=128, fp16 cache, two interleaved rounds, the
+    //     earlier 64/32 numbers predate the split-combine and flash-split
+    //     rewrites and no longer hold): split-KV targets 256 workgroups, not
+    //     64. At 64 the 16 decode rows are capped at 4 slices and leave the
+    //     48 SMs mostly idle; 256 gives 5/9/16/16/16/16 slices at kv
+    //     1k/2k/4k/8k/16k/32k and wins 1:2048 123 -> 82 us (-34%), 1:4096
+    //     226 -> 131 (-44%), 1:8192 418 -> 209 (-51%), 1:16384 802 -> 382
+    //     (-52%), 1:32768 1423 -> 672 (-53%), 1:1024 69 -> 64 (-6%). 512 is
+    //     tied at 4k/16k, 5-8% behind 256 at 8k/12k (222 vs 210, 317 vs 293)
+    //     and only ~2% ahead on the tiled route at S=128. The same target
+    //     unblocks the tiled route's KV split for short chunks: flash_cache
+    //     _split_eligible requires base_wgs * 2 < target, so at 64 an S=64 x
+    //     16-head grid (32 blocks) stayed single-pass at 531 us where 256
+    //     splits it to 154 us (-71%); S=128@4k 1466 -> 774 us (-47%).
+    //     flash from 3 query rows instead of 32: with the split rescue below
+    //     flash_min_wgs=16 no longer gates S=3..24, and those chunks were
+    //     taking the row kernel at 261-553 us (1k) / 1071-2124 us (4k) where
+    //     flash runs 82-108 / 245-320 us (-67%..-85%). S=4..24 want flash at
+    //     every kv from 512 up (4@512 flash 75 vs split 81; 4@256 split 63 vs
+    //     flash 71, the only corner where it loses). S=3: flash for kv >= 768
+    //     (3@1k 81 vs split 107, 3@4k 243 vs 323, 3@8k 475 vs 553) and split
+    //     below (3@512 68 vs 76, 3@256 51 vs 71); 3 is the aggregate winner.
+    //     S=1..2 stays on split_kv (2@4k split 213 vs flash 244, 2@8k 394 vs
+    //     471, 2@1k a tie).
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0,
       /*coopmat=*/1, /*coopmat_fp16_8x8x16=*/-1,
       /*coopmat_fp16_16x16x16=*/1},
@@ -150,8 +166,8 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          DeviceProfile p = make_profile(DeviceClass::kNativeMma16,
                                         "native-mma16", 9, 9, 6144, 9, 7, 128,
                                         32, 512);
-         p.attn_split_target_wgs = 64;
-         p.attn_flash_min_rows = 32;
+         p.attn_split_target_wgs = 256;
+         p.attn_flash_min_rows = 3;
          // Ada's coopMatLoad returns a WRONG matrix, silently, when the int8
          // coop kernels' shared row stride is not a multiple of 16 bytes --
          // pad 4 (36 B) computes err 1.6e+00 against an fp32 reference on b3,
