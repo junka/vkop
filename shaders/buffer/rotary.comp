@@ -61,6 +61,11 @@ layout(set = 0, binding = 2) readonly buffer InCos {
 layout(set = 0, binding = 3) readonly buffer InSin {
     uint data[];
 } uInputSin;
+// Fused RMSNorm weight (1-D over head_dim, same dtype as X); read only when
+// uPC.norm != 0. The host binds a stand-in (X) otherwise.
+layout(set = 0, binding = 4) readonly buffer InWeight {
+    uint data[];
+} uInputWeight;
 #endif
 
 layout(push_constant) uniform PC {
@@ -95,12 +100,17 @@ layout(push_constant) uniform PC {
                        // C*num_heads*head_dim）。X 是 [seq, C, H, D] 而 Y 是
                        // [seq, H, D]，所以 xidx = gid + s*(in_seq_stride - H*D)
                        // + comp*(H*D)。comp < 0 时不用。
+    int norm;         // 1 = fused RMSNorm over head_dim is applied to X before
+                      // the rotation (weight in binding 4 / uInputWeight, eps in
+                      // norm_eps). 0 = plain RotaryEmbedding (default).
+    float norm_eps;   // RMSNorm epsilon, meaningful only when norm != 0.
 #ifdef BDA
-    // Matches ops::RotaryBdaPC: 40-byte scalar prefix + out/X/cos/sin.
+    // Matches ops::RotaryBdaPC: 48-byte scalar prefix + out/X/cos/sin/weight.
     DataBuf uOutput;
     DataBuf uInputX;
     DataBuf uInputCos;
     DataBuf uInputSin;
+    DataBuf uInputWeight;
 #endif
 } uPC;
 
@@ -109,6 +119,7 @@ layout(push_constant) uniform PC {
 #define uInputX uPC.uInputX
 #define uInputCos uPC.uInputCos
 #define uInputSin uPC.uInputSin
+#define uInputWeight uPC.uInputWeight
 #endif
 
 // cos/sin 的读取视 cos/sin 自身的 dtype 而定，与 X 无关：fp16 build 里 X 走
@@ -258,7 +269,160 @@ vec2 rotate_pair(int e0, int d0, int half_dim, int head_dim, int seq,
 }
 #endif
 
+// Round a fused-RMSNorm value through the build's 16-bit storage format, so
+// the rotation below sees exactly the half the unfused RMSNorm would have
+// stored (fp16 or bf16 RNE). A no-op in the fp32 build.
+#ifdef FP16
+float store_round(float v) {
+    vec2 p = BUF_UNPACK2(BUF_PACK2(vec2(v, 0.0)));
+    return p.x;
+}
+#else
+float store_round(float v) { return v; }
+#endif
+
+// Fused RMSNorm -> RoPE path (uPC.norm != 0). One 64-lane group per output
+// row (B*H*S, or S*H for the seq-major/comp forms); head_dim is always the
+// fastest axis in both X and Y, so each row is a contiguous run of head_dim
+// raw elements and the reduction is a plain sum of squares over the row:
+//   inv_rms = rsqrt(mean(x^2) + eps)
+//   n[d]    = round(x[d] * inv_rms * weight[d])   (rounded to storage dtype)
+// then the same half-split rotation as rotate_one/rotate_pair on n[].
+#define ROTARY_NORM_LANES 64u
+shared float s_norm_sq[256];
+
+void fused_norm_main() {
+    int head_dim = uPC.head_dim;
+    int seq = uPC.seq;
+    int num_heads = uPC.num_heads;
+    int rd = rotary_width();
+    int half_dim = rd / 2;
+    uint lid = gl_LocalInvocationID.x;
+    uint rsub = lid / ROTARY_NORM_LANES;
+    uint lane = lid & (ROTARY_NORM_LANES - 1u);
+    int rows = uPC.total / head_dim;
+    int row = int(gl_WorkGroupID.x) * int(gl_WorkGroupSize.x / ROTARY_NORM_LANES)
+            + int(rsub);
+    bool live = row < rows;
+    int b = 0;
+    int s = 0;
+    int xrow = 0;
+    if (live) {
+        // Same row -> (b, s) decode as rotate_one/rotate_pair.
+        if (uPC.seq_major != 0 || uPC.comp >= 0) {
+            b = row / (num_heads * seq);
+            s = (row / num_heads) % seq;
+        } else {
+            b = row / (seq * num_heads);
+            s = row % seq;
+        }
+        xrow = in_index(row * head_dim, b, s, 0, head_dim, seq, num_heads);
+    }
+
+    // ---- pass 1: sum(x^2) over the raw row (fp32 accumulation) ----
+    float lsq = 0.0f;
+#ifdef FP16
+    // head_dim is even (host enforces it for the fused path), so the raw row
+    // starts on a packed word boundary and holds head_dim/2 whole words.
+    int nwords = head_dim / 2;
+    int wrow = xrow >> 1;
+    for (int w = int(lane); live && w < nwords; w += int(ROTARY_NORM_LANES)) {
+        vec2 v = BUF_UNPACK2(uInputX.data[wrow + w]);
+        lsq += v.x * v.x + v.y * v.y;
+    }
+#else
+    for (int d = int(lane); live && d < head_dim; d += int(ROTARY_NORM_LANES)) {
+        float xv = BUF_LOAD(uInputX.data, xrow + d);
+        lsq += xv * xv;
+    }
+#endif
+    // Every lane of the workgroup reaches every barrier below (dead rows write
+    // 0 and take part in their own group's tree, then return after the last
+    // barrier).
+    s_norm_sq[lid] = live ? lsq : 0.0f;
+    barrier();
+    uint g0 = rsub * ROTARY_NORM_LANES;
+    for (uint st = ROTARY_NORM_LANES / 2u; st > 0; st >>= 1) {
+        if (lane < st) s_norm_sq[g0 + lane] += s_norm_sq[g0 + lane + st];
+        barrier();
+    }
+    if (!live) return;
+    float inv_rms = inversesqrt(s_norm_sq[g0] / float(head_dim) + uPC.norm_eps);
+
+#ifdef FP16
+    // One lane per output word in the row, same pairing as rotate_pair:
+    // head_dim is even and d0 = e0 % head_dim is even, so the pair shares
+    // (b, s, h) and stays on one side of half_dim / rd.
+    int half_words = half_dim / 2;
+    for (int w = int(lane); w < nwords; w += int(ROTARY_NORM_LANES)) {
+        int d0 = w * 2;
+        vec2 xr = BUF_UNPACK2(uInputX.data[wrow + w]);
+        vec2 wr = BUF_UNPACK2(uInputWeight.data[w]);
+        vec2 n = vec2(store_round(xr.x * inv_rms * wr.x),
+                      store_round(xr.y * inv_rms * wr.y));
+        vec2 r;
+        if (d0 >= rd) {
+            r = n;   // partial rotary pass-through: still normalized
+        } else {
+            int cs_idx = (b * seq + s) * rd + d0;
+            vec2 cos_v;
+            vec2 sin_v;
+            if (uPC.cs_fp32 != 0) {
+                cos_v = vec2(uintBitsToFloat(uInputCos.data[cs_idx]),
+                             uintBitsToFloat(uInputCos.data[cs_idx + 1]));
+                sin_v = vec2(uintBitsToFloat(uInputSin.data[cs_idx]),
+                             uintBitsToFloat(uInputSin.data[cs_idx + 1]));
+            } else {
+                cos_v = BUF_UNPACK2(uInputCos.data[cs_idx >> 1]);
+                sin_v = BUF_UNPACK2(uInputSin.data[cs_idx >> 1]);
+            }
+            int wp = (d0 < half_dim) ? (w + half_words) : (w - half_words);
+            vec2 pr = BUF_UNPACK2(uInputX.data[wrow + wp]);
+            vec2 pw = BUF_UNPACK2(uInputWeight.data[wp]);
+            vec2 pn = vec2(store_round(pr.x * inv_rms * pw.x),
+                           store_round(pr.y * inv_rms * pw.y));
+            if (d0 < half_dim) {
+                r = cos_v * n - sin_v * pn;
+            } else {
+                r = sin_v * pn + cos_v * n;
+            }
+        }
+        uOutput.data[(row * head_dim) / 2 + w] = BUF_PACK2(r);
+    }
+#else
+    // fp32: one lane per element.
+    int orow = row * head_dim;
+    for (int d = int(lane); d < head_dim; d += int(ROTARY_NORM_LANES)) {
+        float xv = BUF_LOAD(uInputX.data, xrow + d);
+        float wt = BUF_LOAD(uInputWeight.data, d);
+        float n = store_round(xv * inv_rms * wt);
+        float r;
+        if (d >= rd) {
+            r = n;
+        } else {
+            int dp = (d < half_dim) ? (d + half_dim) : (d - half_dim);
+            float pv = BUF_LOAD(uInputX.data, xrow + dp);
+            float pwt = BUF_LOAD(uInputWeight.data, dp);
+            float pn = store_round(pv * inv_rms * pwt);
+            int cs_idx = (b * seq + s) * rd + d;
+            float cos_v = BUF_LOAD_CS(uInputCos.data, cs_idx);
+            float sin_v = BUF_LOAD_CS(uInputSin.data, cs_idx);
+            if (d < half_dim) {
+                r = cos_v * n - sin_v * pn;
+            } else {
+                r = sin_v * pn + cos_v * n;
+            }
+        }
+        BUF_STORE(uOutput.data, orow + d, r);
+    }
+#endif
+}
+
 void main() {
+    if (uPC.norm != 0) {
+        fused_norm_main();
+        return;
+    }
     int gid = int(gl_GlobalInvocationID.x);
     int total = uPC.total;
     int head_dim = uPC.head_dim;

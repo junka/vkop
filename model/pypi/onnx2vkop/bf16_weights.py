@@ -451,7 +451,7 @@ def _flip_deferred(entry: dict, init) -> bool:
     if entry.get("src_dtype") != _BF16:
         return False
     for key in ("quant", "lane_major", "interleave", "transpose_payload",
-                "src_dims"):
+                "src_dims", "col_concat"):
         if entry.get(key) is not None:
             return False
     if tuple(int(d) for d in init.dims) != tuple(entry.get("dims", ())):
@@ -614,6 +614,19 @@ def _scan_deferred(entry: dict, stats=None) -> TileScan:
             part = dict(entry)
             part.pop("stack")
             part.update(location=loc, offset=off, length=n)
+            sub = _scan_deferred(part, stats)
+            scan.elements += sub.elements
+            scan.overflow += sub.overflow
+            scan.subnormal += sub.subnormal
+        return scan
+    if entry.get("col_concat") is not None:
+        # Column-concatenated sibling projections (combine_parallel_matmul):
+        # the payload is the union of the sources, so their scans add.
+        scan = TileScan()
+        for src in entry["col_concat"]["w"]:
+            part = dict(entry)
+            part.pop("col_concat")
+            part.update(src)
             sub = _scan_deferred(part, stats)
             scan.elements += sub.elements
             scan.overflow += sub.overflow

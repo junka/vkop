@@ -196,19 +196,27 @@ def _fusions_the_target_cannot_run(args) -> dict:
         # bf16 words), and the fp16 domain pass now keeps that node's fp32
         # bias out of the half rewrite (onnx2vkop/fp16_graph.py's col_bias
         # slot rule), so the pack pass gets the fp32 table it reads.
-        return {"fuse_swiglu_down_proj":
+        skip = {"fuse_swiglu_down_proj":
                 "--act bf16: the down-projection fold kernel reads fp16 "
                 "only (the gate/up fold still runs)"}
-    if act == "fp32":
+    elif act == "fp32":
         why = ("--act fp32 keeps fp32 activations and the SwiGLU fold kernels "
                "only run on fp16/bf16 activations")
+        skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
+                "fuse_swiglu_interleaved": why}
     elif _declared_widths_backend(args) == "image":
         why = "the image backend has no SwiGLU fold kernels"
+        skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
+                "fuse_swiglu_interleaved": why}
     else:
         # fp16 / bf16 on the buffer backend: every SwiGLU fold has a kernel.
-        return {}
-    return {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
-            "fuse_swiglu_interleaved": why}
+        skip = {}
+    # ConvTranspose has no image twin at all, and the image conv2d kernel
+    # only has the 2-D edge mode, so a graph converted for the image backend
+    # keeps its edge Pads (the buffer kernels are what fold them).
+    if _declared_widths_backend(args) == "image":
+        skip["fold_edge_pad"] = "the image backend has no ConvTranspose"
+    return skip
 
 class UnsupportedOpError(RuntimeError):
     """A graph contains an op_type the runtime cannot execute.

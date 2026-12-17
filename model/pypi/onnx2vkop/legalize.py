@@ -90,10 +90,17 @@ def cast_like(dag_model) -> List[Tuple[str, str]]:
     them on the H3 audio VAE, all of them `Constant -> CastLike(Pad(...))`
     feeding an Expand, i.e. a dtype normalization the export wrote because the
     source model had a mixed-precision buffer.
+
+    The rewrite also stops `CastLike(Constant, Pad(...))` treating the Pad
+    output as a VALUE input: the second operand only supplied the target type,
+    and the resulting Cast reads the Constant. That is what lets the audio
+    VAE's 127 Pad->CastLike(bias) edges fold their Pad into the Conv.
     """
     rewrites = []
     for node in list(dag_model.nodes.values()):
         if node.op_type != "CastLike" or len(node.inputs) < 2:
+            continue
+        if node.inputs[0].get("name") == node.inputs[1].get("name"):
             continue
         to = _dtype_of(dag_model, node.inputs[1].get("name"))
         if to is None:

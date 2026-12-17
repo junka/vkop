@@ -407,3 +407,25 @@ def test_mul_by_live_dim_bails():
     stats = extract_host_shape_expressions(m)
     assert stats["converted"] == 0, stats
     assert len(rs.inputs) == 2, rs.inputs
+
+
+def test_shape_start_end_attributes_are_honored():
+    """Opset 15 Shape carries start/end: the host expression must slice."""
+    import numpy as np
+    m = DAGBasedModel()
+    m.inputs = [tdict("x", [1, -1, 4], dtype=1)]
+    init(m, "c1", [1])
+    add_node(m, Node("Shape", "Sx", {"start": 0, "end": 1},
+                     [tdict("x", None)], [tdict("sx", [1])]))
+    add_node(m, Node("Concat", "C", {"axis": 0},
+                     [tdict("sx", None), tdict("c1", None)],
+                     [tdict("t", [2])]))
+    add_node(m, Node("Reshape", "R", {},
+                     [tdict("d", None), tdict("t", None)],
+                     [tdict("out", None, dtype=1)]))
+    m.outputs = [tdict("out")]
+    stats = extract_host_shape_expressions(m)
+    assert stats["converted"] == 1, stats
+    assert m.nodes["R"].attributes[HOST_SHAPE_ATTR] == "i0:x,c1", (
+        m.nodes["R"].attributes)
+    assert m.initializers["c1"].dims == [1]

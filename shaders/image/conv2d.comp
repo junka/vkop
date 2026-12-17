@@ -45,7 +45,21 @@ layout(push_constant) uniform constBuffer {
     int activation;
 
     int accuracy;
+    // 1 = edge-padding folded from Pad(mode=edge): out-of-range taps read the
+    // clamped border texel instead of contributing zero.
+    int pad_mode;
 } uConstant;
+
+// Input coordinate for a tap: clamp in edge mode, or return -1 when the tap is
+// out of range (callers skip those).
+int edge_x(int x, int W) {
+    if (uConstant.pad_mode != 0) return clamp(x, 0, W - 1);
+    return (x < 0 || x >= W) ? -1 : x;
+}
+int edge_y(int y, int H) {
+    if (uConstant.pad_mode != 0) return clamp(y, 0, H - 1);
+    return (y < 0 || y >= H) ? -1 : y;
+}
 
 // support both accuracy and fp32 initializer
 ACC4 add_bias(ACC4 value, int c4, bvec4 valid_oc) {
@@ -82,6 +96,10 @@ void conv1x1() {
     // But typically: stride=(1,1), padding=(0,0) ix=w, iy=h
     int ix = w * uConstant.stride.x - uConstant.padding.x;
     int iy = h * uConstant.stride.y - uConstant.padding.y;
+    if (uConstant.pad_mode != 0) {
+        ix = clamp(ix, 0, W_in - 1);
+        iy = clamp(iy, 0, H_in - 1);
+    }
 
     // Early out if input pos is invalid (should not happen for valid 1x1)
     if (ix < 0 || ix >= W_in || iy < 0 || iy >= H_in) {
@@ -379,8 +397,8 @@ void grouped_conv2d() {
             ACC4 acc_local = ACC4(0.0);
 
             for (int ky = 0; ky < K_H; ++ky) {
-                int iy = s0.y + ky * uConstant.dilation.y;
-                if (iy < 0 || iy >= H_in) continue;
+                int iy = edge_y(s0.y + ky * uConstant.dilation.y, H_in);
+                if (iy < 0) continue;
                 int in_y = n * H_in + iy;
 
                 if (use_vec4) {
@@ -389,8 +407,8 @@ void grouped_conv2d() {
                         int input_layer = global_ic0 / 4;
                         int local_ic = global_ic0 - ic_start;
                         for (int kx = 0; kx < K_W; ++kx) {
-                            int ix = s0.x + kx * uConstant.dilation.x;
-                            if (ix < 0 || ix >= W_in) continue;
+                            int ix = edge_x(s0.x + kx * uConstant.dilation.x, W_in);
+                            if (ix < 0) continue;
 
                             FLOAT4 x_vec = FLOAT4(texelFetch(uInput, ivec3(ix, in_y, input_layer), 0)); // ic4
 
@@ -421,8 +439,8 @@ void grouped_conv2d() {
                         // kx innermost: its K_W texels are the only contiguous part of a
                         // weight row, and a folded row is barely wider than one line.
                         for (int kx = 0; kx < K_W; ++kx) {
-                            int ix = s0.x + kx * uConstant.dilation.x;
-                            if (ix < 0 || ix >= W_in) continue;
+                            int ix = edge_x(s0.x + kx * uConstant.dilation.x, W_in);
+                            if (ix < 0) continue;
 
                             FLOAT x = FLOAT(texelFetch(uInput, ivec3(ix, in_y, input_layer), 0)[input_comp]);
 
@@ -448,8 +466,8 @@ void grouped_conv2d() {
                 ACC sum = ACC(0.0);
 
                 for (int ky = 0; ky < K_H; ++ky) {
-                    int iy = s0.y + ky * uConstant.dilation.y;
-                    if (iy < 0 || iy >= H_in) continue;
+                    int iy = edge_y(s0.y + ky * uConstant.dilation.y, H_in);
+                    if (iy < 0) continue;
                     int in_y = n * H_in + iy;
                     // kx innermost: its K_W texels are the only contiguous part
                     // of a weight row, and a folded row is one cache line wide.
@@ -458,8 +476,8 @@ void grouped_conv2d() {
                         int global_ci_comp = ci % 4;
                         int local_ci = ci - ic_start;
                         for (int kx = 0; kx < K_W; ++kx) {
-                            int ix = s0.x + kx * uConstant.dilation.x;
-                            if (ix < 0 || ix >= W_in) continue;
+                            int ix = edge_x(s0.x + kx * uConstant.dilation.x, W_in);
+                            if (ix < 0) continue;
 
                             FLOAT x = FLOAT(texelFetch(uInput, ivec3(ix, in_y, global_ci4), 0)[global_ci_comp]);
 
@@ -483,12 +501,12 @@ void grouped_conv2d() {
             ACC4 acc_local = ACC4(0.0);
 
             for (int ky = 0; ky < K_H; ++ky) {
-                int iy = s0.y + ky * uConstant.dilation.y;
-                if (iy < 0 || iy >= H_in) continue;
+                int iy = edge_y(s0.y + ky * uConstant.dilation.y, H_in);
+                if (iy < 0) continue;
 
                 for (int kx = 0; kx < K_W; ++kx) {
-                    int ix = s0.x + kx * uConstant.dilation.x;
-                    if (ix < 0 || ix >= W_in) continue;
+                    int ix = edge_x(s0.x + kx * uConstant.dilation.x, W_in);
+                    if (ix < 0) continue;
 
                     if (use_vec4) {
                         // Vec4 over input channels AND output channels
@@ -561,12 +579,12 @@ void grouped_conv2d() {
                 ACC sum = ACC(0.0);
 
                 for (int ky = 0; ky < K_H; ++ky) {
-                    int iy = s0.y + ky * uConstant.dilation.y;
-                    if (iy < 0 || iy >= H_in) continue;
+                    int iy = edge_y(s0.y + ky * uConstant.dilation.y, H_in);
+                    if (iy < 0) continue;
 
                     for (int kx = 0; kx < K_W; ++kx) {
-                        int ix = s0.x + kx * uConstant.dilation.x;
-                        if (ix < 0 || ix >= W_in) continue;
+                        int ix = edge_x(s0.x + kx * uConstant.dilation.x, W_in);
+                        if (ix < 0) continue;
 
                         if (use_vec4) {
                             ACC4 sum4 = ACC4(0.0);

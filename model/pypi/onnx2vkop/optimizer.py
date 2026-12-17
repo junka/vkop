@@ -242,8 +242,16 @@ class ConstantFolder:
                 raise NotImplementedError("Constant without a readable value")
             return [value]
         if op == "Shape":
-            return [np.array(ConstantFolder._shape_of(model, node.input[0]),
-                            dtype=np.int64)]
+            # Opset 15 added the `start` / `end` attributes: Shape returns a
+            # SLICE of the dims, not always all of them. Ignoring them folded
+            # Shape(x, start=0, end=1) to the full shape vector -- a silently
+            # wrong constant feeding every downstream shape computation.
+            dims = ConstantFolder._shape_of(model, node.input[0])
+            if dims is None:
+                raise NotImplementedError("Shape of unknown shape")
+            start = _attr_i("start", 0)
+            end = _attr_i("end", None)
+            return [np.array(dims[start:end], dtype=np.int64)]
         if op == "Gather":
             axis = _attr_i("axis", 0)
             return [np.take(const[node.input[0]], const[node.input[1]], axis=axis)]
@@ -2040,6 +2048,31 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
 
         optimizer.register_pass(
             PatternBasedFusionPass(
+                "fuse_conv_scalar_mul",
+                FusionOptimizer.match_conv_scalar_mul,
+                FusionOptimizer.fold_conv_scalar_mul,
+                priority=84,
+                tier=PassTier.CONV,
+            )
+        )
+
+        # Edge Pad folded into the Conv/ConvTranspose kernel: pad_mode=1 plus
+        # the aggregate spatial pads. Sits below the weight/bias/activation
+        # folds (90-84) so they see the original Conv leaves, and above
+        # annotate_conv_weight_layout (71) so the weight layout is labeled on
+        # the survivors.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_edge_pad",
+                FusionOptimizer.match_edge_pad,
+                FusionOptimizer.fold_edge_pad,
+                priority=82,
+                tier=PassTier.CONV,
+            )
+        )
+
+        optimizer.register_pass(
+            PatternBasedFusionPass(
                 "replace_reducemean_reshape_with_globalaveragepool",
                 FusionOptimizer.match_reducemean_reshape,
                 FusionOptimizer.fold_reducemean_reshape,
@@ -2206,6 +2239,23 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_cast_into_rotary,
                 FusionOptimizer.fold_cast_into_rotary,
                 priority=77,
+                tier=PassTier.NORM_ROPE,
+            )
+        )
+
+        # RMSNorm -> RotaryEmbedding: the per-head q_norm/k_norm sits directly
+        # in front of RoPE on every attention block (Qwen3). Fold the norm into
+        # the RE dispatch (norm_eps + a 4th weight input) so the head row is
+        # normalized and rotated in one pass. Runs after fuse_rotary_embedding
+        # (80) / fuse_transpose_into_rotary (79) / fold_cast_into_rotary (77)
+        # so X is already the RE's direct input, and before the ATTENTION-tier
+        # qkv component fold which rewrites RE's input[0].
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_rmsnorm_into_rotary",
+                FusionOptimizer.match_rmsnorm_into_rotary,
+                FusionOptimizer.fold_rmsnorm_into_rotary,
+                priority=76,
                 tier=PassTier.NORM_ROPE,
             )
         )
@@ -7064,7 +7114,7 @@ class DecodeTransbLayout:
                     continue
                 if any(entry.get(k) for k in
                        ("lane_major", "interleave", "stack", "kq_group",
-                        "transpose_payload")):
+                        "transpose_payload", "col_concat")):
                     skipped["deferred entry already re-laid"] += 1
                     continue
             readers = uses.get(name, [])

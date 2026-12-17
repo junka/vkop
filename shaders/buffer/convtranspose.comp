@@ -73,6 +73,13 @@ layout(push_constant) uniform PC {
     int has_bias;
     int ocg; // OC / groups — output channels per group
     int icg; // IC / groups — input channels per group
+    // 1 = edge-padding folded from Pad(mode=edge): the input is treated as
+    // padded by edge_begin/edge_end replicated samples before the transposed
+    // conv, and out-of-range padded positions read the clamped border.
+    int pad_mode;
+    // Packed (h << 16) | (w & 0xFFFF) edge pads per axis.
+    int edge_begin;
+    int edge_end;
 } uPC;
 
 // The kernel-x window, i.e. the kx values whose tap position can land inside
@@ -100,9 +107,23 @@ void conv_transpose_element(const int gid) {
     const int KHW = uPC.KH * uPC.KW;
     const int dilw = uPC.dil_w;
 
+    const bool edge_mode = uPC.pad_mode != 0;
+    const int eb_h = edge_mode ? (uPC.edge_begin >> 16) : 0;
+    const int eb_w = edge_mode ? (uPC.edge_begin & 0xFFFF) : 0;
+    const int ee_h = edge_mode ? (uPC.edge_end >> 16) : 0;
+    const int ee_w = edge_mode ? (uPC.edge_end & 0xFFFF) : 0;
+    // Padded input length along each axis: original samples plus replicated
+    // edge samples on both sides (D has no edge pads; ConvTranspose is 1-D/2-D).
+    const int ID_eff = uPC.ID;
+    const int IH_eff = uPC.IH + eb_h + ee_h;
+    const int IW_eff = uPC.IW + eb_w + ee_w;
+
     int kx0 = 0;
     int kx1 = -1;
-    {
+    if (edge_mode) {
+        kx0 = 0;
+        kx1 = uPC.KW - 1;
+    } else {
         const int pos0 = ow + uPC.pad_w;
         const int num = pos0 - (uPC.IW - 1) * uPC.stride_w;
         kx0 = (num <= 0) ? 0 : (num + dilw - 1) / dilw;
@@ -117,20 +138,40 @@ void conv_transpose_element(const int gid) {
         const int wch = (ic * uPC.ocg + j) * (uPC.KD * KHW);
         for (int kd = 0; kd < uPC.KD; ++kd) {
             const int posd = od + uPC.pad_d - kd * uPC.dil_d;
-            if (posd < 0 || posd >= uPC.ID * uPC.stride_d) continue;
-            if (posd % uPC.stride_d != 0) continue;
-            const int xdp = xch + (posd / uPC.stride_d) * HW;
+            if (edge_mode) {
+                if (posd < 0 || posd % uPC.stride_d != 0) continue;
+            } else if (posd < 0 || posd >= uPC.ID * uPC.stride_d ||
+                       posd % uPC.stride_d != 0) {
+                continue;
+            }
+            int pdd = posd / uPC.stride_d;
+            if (edge_mode && pdd >= ID_eff) continue;
+            const int xdp = xch + pdd * HW;
             const int wd = wch + kd * KHW;
             for (int kh = 0; kh < uPC.KH; ++kh) {
                 const int posh = oh + uPC.pad_h - kh * uPC.dil_h;
-                if (posh < 0 || posh >= uPC.IH * uPC.stride_h) continue;
-                if (posh % uPC.stride_h != 0) continue;
-                const int xrow = xdp + (posh / uPC.stride_h) * uPC.IW;
+                if (edge_mode) {
+                    if (posh < 0 || posh % uPC.stride_h != 0) continue;
+                } else if (posh < 0 || posh >= uPC.IH * uPC.stride_h ||
+                           posh % uPC.stride_h != 0) {
+                    continue;
+                }
+                int ph = posh / uPC.stride_h;
+                if (edge_mode) {
+                    if (ph >= IH_eff) continue;
+                    ph = clamp(ph - eb_h, 0, uPC.IH - 1);
+                }
+                const int xrow = xdp + ph * uPC.IW;
                 const int wrow = wd + kh * uPC.KW;
                 for (int kx = kx0; kx <= kx1; ++kx) {
                     const int posw = ow + uPC.pad_w - kx * dilw;
-                    if (posw % uPC.stride_w != 0) continue;
-                    sum += LOAD(uInputX.data, xrow + posw / uPC.stride_w) *
+                    if (posw < 0 || posw % uPC.stride_w != 0) continue;
+                    int pw = posw / uPC.stride_w;
+                    if (edge_mode) {
+                        if (pw >= IW_eff) continue;
+                        pw = clamp(pw - eb_w, 0, uPC.IW - 1);
+                    }
+                    sum += LOAD(uInputX.data, xrow + pw) *
                            LOAD(uInputW.data, wrow + kx);
                 }
             }

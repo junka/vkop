@@ -157,12 +157,16 @@ def test_shared_residual_folds_and_carries_the_sum_as_a_second_output():
     assert "sum" in [i["name"] for i in m.nodes["next_add"].inputs]
 
 
-def test_a_shared_residual_read_by_a_non_add_is_left_alone():
-    """Only an Add reading the sum can be served: emitting x+skip replaces the
-    Add's output, and any other reader needs the tensor as a real input, which
-    the one-way op cannot produce."""
+def test_a_shared_residual_read_by_a_non_add_also_folds():
+    """The fused node writes x+skip as its second output under the Add's own
+    tensor name, so a reader of ANY op type (MatMul here) keeps resolving."""
     m = _residual_graph(shared_residual=True, extra_reader="MatMul")
-    assert FusionOptimizer.match_skip_layernorm(m) == []
+    matches = FusionOptimizer.match_skip_layernorm(m)
+    assert len(matches) == 1 and matches[0]["residual"] is True
+    assert FusionOptimizer.fold_skip_layernorm(m, matches[0])
+    fused = [n for n in m.nodes.values() if n.op_type == "LayerNormalization"]
+    assert [o["name"] for o in fused[0].outputs] == ["out", "sum"]
+    assert "sum" in [i["name"] for i in m.nodes["next_add"].inputs]
 
 
 def test_layernorm_without_bias_is_left_alone():

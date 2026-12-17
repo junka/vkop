@@ -849,3 +849,311 @@ class ConvFusionPasses:
         print(f"Fused Conv '{conv_node.name}' + Add bias into Conv with bias")
         return True
 
+    # ---- ConvTranspose (or Conv) * scalar -> scale the weights ----
+    # The diffusion VAE decoders scale every ConvTranspose output by a constant
+    # stabilizer (the audio VAE: 127 `Mul(conv, 2.0)`). The Mul costs a full
+    # output-width dispatch and an extra tensor, while `sum(w*x) * s` is
+    # exactly `sum((w*s)*x)` when s is a power of two (multiplication by a
+    # power of two only adjusts the exponent: bit-exact in fp32/fp16 while it
+    # neither overflows nor flushes to zero). That lets the scalar ride in the
+    # weight (and bias) instead of a node.
+    # ---- Pad(mode=edge) folded into Conv / ConvTranspose ----
+    # The diffusion VAEs (H3 video, H3 audio/BigVGAN: 240 Pads) wrap almost every
+    # Conv/ConvTranspose in an edge Pad. The Pad costs a full copy of the
+    # activation and a dispatch; `Conv(edge_pad(x, p))` is the same kernel with
+    # out-of-range taps replicating the border instead of reading zero, so the
+    # Pad can ride in the Conv as `pad_mode=1` plus the aggregate spatial pads.
+    #
+    # Only the rank 3/4 (1-D/2-D) buffer kernels (and the image 2-D kernel)
+    # implement pad_mode; the pad's N/C axes must be zero because the kernels
+    # only replicate spatial borders. A pad feeding several Conv-transposes
+    # (shared upsampler input) is folded into each consumer. Graph outputs and
+    # non-Conv readers (an Expand/CastLike dtype probe) decline: the pad tensor
+    # name would be torn from the I/O contract or the reader would be deleted.
+    @staticmethod
+    def _edge_pad_spatial_pads(dag_model, node):
+        """(rank, spatial pads [begin..., end...]) for a Pad node, or None.
+
+        `move_input_tensor_to_attr` has normally turned input[1] into the
+        `pads` attribute; a Pad whose pads are still an initializer is read
+        here too so the match does not depend on that pass's ordering.
+        """
+        attrs = node.attributes or {}
+        mode = attrs.get("mode", "constant")
+        if isinstance(mode, bytes):
+            mode = mode.decode("utf-8")
+        if mode != "edge":
+            return None
+        pads = attrs.get("pads")
+        if pads is None and len(node.inputs) >= 2:
+            pname = node.inputs[1]["name"]
+            if pname in dag_model.initializers:
+                pads = numpy_helper.to_array(
+                    dag_model.initializers[pname]).astype(np.int64).tolist()
+        if pads is None:
+            return None
+        pads = [int(p) for p in pads]
+        if len(pads) not in (6, 8):
+            return None  # rank 3 or 4 only
+        rank = len(pads) // 2
+        begin = pads[:rank]
+        end = pads[rank:]
+        spatial = rank - 2
+        if any(begin[:2]) or any(end[:2]):
+            return None  # channel/batch padding has no kernel-side edge mode
+        sp = begin[2:] + end[2:]
+        if not any(sp):
+            return None
+        if attrs.get("constant_value") is not None:
+            return None
+        return rank, sp
+
+    @staticmethod
+    def _consumer_pads_zero(existing, sp_n):
+        """True when the consumer's own `pads` attribute is absent or all-zero.
+
+        The folded form stores the Pad's own spatial pads [begin..., end...]
+        in the consumer's `pads`; a nonzero conv pad could be summed for Conv
+        but not for ConvTranspose (where the input pad scales by `stride`),
+        so the fold only takes consumers that have none.
+        """
+        old = [int(p) for p in (existing or [])]
+        return not old or not any(old)
+
+    @staticmethod
+    def match_edge_pad(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        for node in dag_model.nodes.values():
+            if node.op_type != "Pad" or len(node.outputs) != 1:
+                continue
+            parsed = FusionOptimizer._edge_pad_spatial_pads(dag_model, node)
+            if parsed is None:
+                continue
+            rank, sp = parsed
+            pad_out = node.outputs[0]["name"]
+            if pad_out in graph_outputs:
+                continue
+            cs = consumers.get(pad_out, [])
+            if not cs:
+                continue
+            data_name = node.inputs[0]["name"]
+            ok = True
+            merged = []
+            for cnode, slot in cs:
+                if slot != 0 or cnode.op_type not in ("Conv", "Conv2d",
+                                                      "ConvTranspose"):
+                    ok = False
+                    break
+                attrs = cnode.attributes or {}
+                if attrs.get("auto_pad", "NOTSET") not in ("NOTSET", None):
+                    ok = False
+                    break
+                if attrs.get("pad_mode") not in (None, 0):
+                    ok = False
+                    break  # already carries folded edge pads
+                in_shape = cnode.inputs[0].get("shape") or []
+                if len(in_shape) != rank:
+                    # The Pad's own output shape is the rank source when the
+                    # consumer's copy is missing.
+                    in_shape = node.inputs[0].get("shape") or []
+                    if len(in_shape) != rank:
+                        ok = False
+                        break
+                if not FusionOptimizer._consumer_pads_zero(
+                        attrs.get("pads"), len(sp) // 2):
+                    ok = False
+                    break
+                merged.append((cnode, list(sp)))
+            if not ok:
+                continue
+            matches.append({"pad": node, "consumers": merged,
+                            "data_name": data_name})
+        if matches:
+            print(f"[fold_edge_pad] {len(matches)} edge Pad -> Conv/ConvTranspose")
+        return matches
+
+    @staticmethod
+    def fold_edge_pad(dag_model, match) -> bool:
+        pad = match["pad"]
+        if pad.name not in dag_model.nodes:
+            return False
+        data_name = match["data_name"]
+        # The consumer's input copy still describes the Pad's (padded) tensor;
+        # after the repoint it reads data_name directly, so its shape must be
+        # the unpadded producer's or audit_view_contract rejects the element
+        # count mismatch.
+        data_shape = pad.inputs[0].get("shape") if pad.inputs else None
+        live = []
+        for cnode, merged in match["consumers"]:
+            # A consumer may have been deleted by an earlier match in this
+            # round (shared Pad); its input may already point at data_name.
+            cur = dag_model.nodes.get(cnode.name)
+            if cur is None:
+                continue
+            if len(cur.inputs) == 0:
+                continue
+            cur_in = cur.inputs[0]["name"]
+            if cur_in not in (pad.outputs[0]["name"], data_name):
+                continue
+            attrs = dict(cur.attributes or {})
+            attrs["pads"] = list(merged)
+            attrs["pad_mode"] = 1
+            cur.attributes = attrs
+            in_td = dict(cur.inputs[0], name=data_name)
+            if data_shape is not None:
+                in_td["shape"] = list(data_shape)
+            cur.inputs = [in_td] + list(cur.inputs[1:])
+            live.append(cnode)
+        if not live:
+            return False
+        del dag_model.nodes[pad.name]
+        return True
+
+    @staticmethod
+    def _pow2_scalar(dag_model, producer, name):
+        """The scalar value `name` if it is a non-negative power of two, else
+        None. Reads initializers AND Constant nodes (a pass may not have
+        materialized one yet)."""
+        v = dag_model.initializers.get(name)
+        if v is not None:
+            if v.data_type not in (TensorProto.FLOAT, TensorProto.FLOAT16):
+                return None
+            arr = numpy_helper.to_array(v)
+        else:
+            p = producer.get(name)
+            if p is None or p.op_type != "Constant" or p.attributes is None:
+                return None
+            arr = p.attributes.get("value")
+            if arr is None:
+                if "value_float" in p.attributes:
+                    arr = np.array([float(p.attributes["value_float"])],
+                                   dtype=np.float32)
+                elif "value_floats" in p.attributes:
+                    arr = np.array(list(p.attributes["value_floats"]),
+                                   dtype=np.float32)
+                else:
+                    return None
+        if not isinstance(arr, np.ndarray) or arr.size != 1:
+            return None
+        s = float(arr.reshape(-1)[0])
+        if not np.isfinite(s) or s == 0.0:
+            return None
+        m, e = np.frexp(abs(s))
+        if m != 0.5:
+            return None
+        if s < 0:
+            return None
+        return s
+
+    @staticmethod
+    def match_conv_scalar_mul(dag_model):
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        deferred = getattr(dag_model, "deferred_weights", {}) or {}
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        for node in dag_model.nodes.values():
+            if node.op_type != "Mul" or len(node.inputs) != 2:
+                continue
+            mul_out = node.outputs[0]["name"]
+            # One operand is a scalar constant, the other a Conv-family output.
+            for scalar_idx, data_idx in ((1, 0), (0, 1)):
+                s = FusionOptimizer._pow2_scalar(
+                    dag_model, producer, node.inputs[scalar_idx]["name"])
+                if s is None:
+                    continue
+                data_name = node.inputs[data_idx]["name"]
+                base = producer.get(data_name)
+                if base is None or base.op_type not in ("ConvTranspose", "Conv",
+                                                        "Conv2d"):
+                    continue
+                if data_name in graph_outputs:
+                    continue  # the Conv's tensor name is exported; deletion
+                    # would tear the I/O contract
+                cs = consumers.get(data_name, [])
+                if len(cs) != 1 or cs[0][0] is not node:
+                    continue
+                if len(base.inputs) < 2:
+                    continue
+                wname = base.inputs[1]["name"]
+                if wname in deferred:
+                    continue  # streamed weights: value not in the DAG
+                w = dag_model.initializers.get(wname)
+                if w is None or w.data_type not in (TensorProto.FLOAT,
+                                                    TensorProto.FLOAT16):
+                    continue
+                # A shared weight must not be scaled in place; a scaled copy
+                # would grow the blob. Refuse both.
+                if len(consumers.get(wname, [])) != 1:
+                    continue
+                has_bias = len(base.inputs) > 2
+                if has_bias:
+                    bname = base.inputs[2]["name"]
+                    if bname in deferred:
+                        continue
+                    binit = dag_model.initializers.get(bname)
+                    if binit is None:
+                        continue
+                    if len(consumers.get(bname, [])) != 1:
+                        continue
+                matches.append({"mul": node, "base": base, "scalar": s,
+                                "weight_name": wname})
+                break
+        if matches:
+            print(f"[fuse_conv_scalar_mul] {len(matches)} Conv/ConvTranspose "
+                  f"* scalar")
+        return matches
+
+    @staticmethod
+    def fold_conv_scalar_mul(dag_model, match) -> bool:
+        mul_node = match["mul"]
+        base = match["base"]
+        s = float(match["scalar"])
+        if base.name not in dag_model.nodes or mul_node.name not in dag_model.nodes:
+            return False
+        wname = match["weight_name"]
+        inputs = list(base.inputs)
+
+        def _scaled(arr):
+            """Exponent-only scaling, or None if it would round/flush."""
+            np_dtype = arr.dtype
+            s_cast = np_dtype.type(s)
+            if float(s_cast) != s:
+                return None  # scalar not representable in this dtype
+            with np.errstate(over="ignore", under="ignore"):
+                out = (arr * s_cast).astype(np_dtype)
+            if not np.all(np.isfinite(out)):
+                return None
+            if not np.all((arr == 0) | (out != 0)):
+                return None  # a nonzero value flushed to zero
+            return out
+
+        arr = numpy_helper.to_array(dag_model.initializers[wname])
+        scaled = _scaled(arr)
+        if scaled is None:
+            return False
+        bias_update = None
+        if len(inputs) > 2:
+            bname = inputs[2]["name"]
+            bs = _scaled(numpy_helper.to_array(
+                dag_model.initializers[bname]))
+            if bs is None:
+                return False
+            bias_update = (bname, bs)
+        dag_model.initializers[wname] = numpy_helper.from_array(
+            np.ascontiguousarray(scaled), wname)
+        if bias_update is not None:
+            dag_model.initializers[bias_update[0]] = numpy_helper.from_array(
+                np.ascontiguousarray(bias_update[1]), bias_update[0])
+        fused = Node(
+            op_type=base.op_type,
+            name=base.name,
+            attributes=dict(base.attributes),
+            inputs=inputs,
+            outputs=mul_node.outputs,
+        )
+        del dag_model.nodes[base.name]
+        del dag_model.nodes[mul_node.name]
+        dag_model.nodes[fused.name] = fused
+        return True

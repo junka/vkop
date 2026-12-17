@@ -92,15 +92,19 @@ def test_a_single_consumer_add_still_folds_to_one_output():
     assert [o["name"] for o in ln.outputs] == ["y"]
 
 
-def test_a_reader_the_fold_cannot_serve_declines():
-    """A MatMul (or any non-Add) reading the sum needs the tensor as a real
-    input under its own name; the op does not produce one, so the shape must
-    stay unmatched rather than delete a live edge."""
-    m = build_block(["MatMul"])
+def test_a_non_add_reader_also_folds():
+    """A reader of any op type (a MatMul, a LayerNorm, a Reshape) keeps
+    resolving: the fused node writes the sum under the Add's tensor name as its
+    second output. The vision tower's pre-norm Add is read by LayerNorm, the
+    next SkipLayerNorm and a deepstack Reshape."""
+    m = build_block(["MatMul", "LayerNormalization"])
     with contextlib.redirect_stdout(io.StringIO()):
         hits = run_fold(m)
-    assert hits == []
-    assert "add" in m.nodes
+    assert len(hits) == 1 and hits[0]["residual"] is True
+    assert "add" not in m.nodes
+    ln = next(n for n in m.nodes.values()
+              if n.op_type == "LayerNormalization" and n.name.startswith("Skip"))
+    assert [o["name"] for o in ln.outputs] == ["y", "h"]
 
 
 def test_the_sum_being_a_graph_output_declines():

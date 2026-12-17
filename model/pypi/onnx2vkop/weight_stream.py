@@ -521,6 +521,12 @@ def mark_bf16_payload(deferred: Dict[str, dict], name: str, init,
                not in (TensorProto.FLOAT16, TensorProto.BFLOAT16)
                for k in ("g", "u")):
             return False
+    if entry.get("col_concat") is not None:
+        spec = entry["col_concat"]
+        if any(s.get("src_dtype", s.get("data_type"))
+               not in (TensorProto.FLOAT16, TensorProto.BFLOAT16)
+               for s in spec["w"]):
+            return False
     if target is not None and target != name:
         if initializers is None:
             return False
@@ -579,11 +585,21 @@ def bf16_payload_roundtrip(entry: dict, base_dir: str = ""):
         import numeric_audit
     stats = numeric_audit.RoundTrip("bf16")
     spec = entry.get("interleave")
-    sources = [spec["g"], spec["u"]] if spec is not None else [entry]
+    cspec = entry.get("col_concat")
+    if cspec is not None:
+        sources = cspec["w"]
+    elif spec is not None:
+        sources = [spec["g"], spec["u"]]
+    else:
+        sources = [entry]
     for src in sources:
         dtype = src.get("src_dtype", src.get("data_type"))
-        length = int(src["length"]) if spec is None else (
-            int(spec["k"]) * int(spec["n"]) * 2)
+        if cspec is not None:
+            length = int(src["length"])
+        elif spec is not None:
+            length = int(spec["k"]) * int(spec["n"]) * 2
+        else:
+            length = int(src["length"])
         if dtype == TensorProto.BFLOAT16:
             stats.elements += length // 2
             continue
@@ -1163,7 +1179,13 @@ class InPlaceSourceGuard:
         except OSError:
             return guard
         base = os.path.dirname(out_real)
+        parts = []
         for entry in deferred.values():
+            parts.append(entry)
+            spec = entry.get("col_concat")
+            if spec is not None:
+                parts.extend(spec.get("w", ()))
+        for entry in parts:
             src = entry.get("location")
             if not src:
                 continue
@@ -1268,6 +1290,8 @@ def write_payload(entry: dict, out_f, base_dir: str, dag_model=None) -> int:
         return _write_lane_major(entry, out_f, base_dir)
     if entry.get("interleave") is not None:
         return _write_interleave(entry, out_f, base_dir)
+    if entry.get("col_concat") is not None:
+        return _write_col_concat(entry, out_f, base_dir)
     if entry.get("stack") is not None:
         # Each range is a plain row of the same dtype; the conversion rules
         # (bf16 -> fp16, or verbatim for a bf16 payload) are the entry's.
@@ -1413,6 +1437,31 @@ def _write_interleave(entry: dict, out_f, base_dir: str) -> int:
                              u.reshape(take, n_dim // 4, 4)], axis=2)
         out_f.write(np.ascontiguousarray(gu).tobytes())
         written += take * 2 * n_dim * 2
+        row += take
+    return written
+
+
+def _write_col_concat(entry: dict, out_f, base_dir: str) -> int:
+    """Stream a CombineParallelMatMul fold's weight: sibling [K, N_i] sources
+    concatenated along the output-column axis into one [K, sum N_i] payload,
+    see fuse_parallel_matmul._merge_deferred_group. Read in row bands from
+    every source, so no weight is ever held whole."""
+    spec = entry["col_concat"]
+    k_dim = int(spec["k"])
+    sources = spec["w"]
+    widths = [int(w) for w in spec["widths"]]
+    total_n = sum(widths)
+    out_bf16 = bool(entry.get("out_bf16"))
+    band = max(1, _CHUNK_BYTES // max(1, total_n * 2))
+    written = 0
+    row = 0
+    while row < k_dim:
+        take = min(band, k_dim - row)
+        parts = [_read_rows(src, base_dir, row, take, n_i, out_f, out_bf16)
+                 for src, n_i in zip(sources, widths)]
+        merged = np.concatenate(parts, axis=1)
+        out_f.write(np.ascontiguousarray(merged).tobytes())
+        written += take * total_n * 2
         row += take
     return written
 
@@ -2091,6 +2140,7 @@ def promote_float_to_kq(model, deferred: Dict[str, dict], fmt: str,
     for name, entry in deferred.items():
         init = inits.get(name)
         if (init is None or entry.get("quant") or entry.get("stack")
+                or entry.get("col_concat")
                 or entry.get("location") == STACK_LOCATION
                 or _virtual_source(init)
                 or entry.get("data_type") != TensorProto.FLOAT16

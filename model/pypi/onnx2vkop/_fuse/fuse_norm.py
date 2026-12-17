@@ -1380,11 +1380,13 @@ class NormFusionPasses:
                 continue
             is_residual = False
             if residual_readers:
-                # Every other reader must be an Add (the next residual sum);
-                # anything else (a graph output, a MatMul) needs the tensor
-                # under its own name, which the op no longer writes.
-                if not all(c[0].op_type == "Add" for c in residual_readers):
-                    continue
+                # Any other reader is fine -- the fused node writes the sum as
+                # its second output under the Add's own tensor name, so every
+                # reader keeps resolving regardless of its op type. The vision
+                # tower has a pre-norm Add read by LayerNormalization, the
+                # next SkipLayerNorm AND a deepstack Reshape; requiring an Add
+                # left those three blocks unfolded. A graph output still
+                # declines (the I/O contract pins the producer's output list).
                 if any(o.get("name") == add_out["name"]
                        for o in getattr(dag_model, "outputs", [])):
                     continue
@@ -1716,3 +1718,90 @@ class NormFusionPasses:
         print(f"Folded the fp16<->fp32 Cast pair around '{node.name}'")
         return True
 
+
+    @staticmethod
+    def match_rmsnorm_into_rotary(dag_model):
+        """RMSNorm -> RotaryEmbedding(X) fusion (Qwen3 q_norm/k_norm).
+
+        The 56 per-head norms sit directly in front of the 56 RoPE dispatches
+        with one consumer each. Folding the norm into RE sets `norm_eps` and
+        appends the 1-D [head_dim] weight as input[3]; rotary.comp then
+        normalizes each head row (in fp32, rounding to the storage dtype, then
+        rotates) in the same dispatch. The rotation sees exactly the value a
+        separate RMSNorm would have stored, so the result is bit-identical.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for rn in list(dag_model.nodes.values()):
+            if rn.op_type != "RMSNorm" or len(rn.inputs) != 2 or \
+                    len(rn.outputs) != 1:
+                continue
+            if rn.attributes.get("residual", 0) not in (0, "0", False, None):
+                continue
+            if rn.attributes.get("axis", -1) not in (-1, "-1"):
+                continue
+            out_name = rn.outputs[0]["name"]
+            if out_name in graph_outputs:
+                continue
+            cs = consumers.get(out_name, [])
+            if len(cs) != 1 or cs[0][0].op_type != "RotaryEmbedding":
+                continue
+            re_node, slot = cs[0]
+            if slot != 0:
+                continue
+            if len(re_node.inputs) != 3:
+                continue
+            wname = rn.inputs[1]["name"]
+            init = dag_model.initializers.get(wname)
+            if init is None:
+                continue
+            if wname in getattr(dag_model, "deferred_weights", {}) or {}:
+                continue
+            dims = list(init.dims)
+            if len(dims) != 1:
+                continue
+            xs = list(re_node.inputs[0].get("shape") or [])
+            if not xs or not isinstance(xs[-1], int) or xs[-1] <= 0:
+                continue
+            head_dim = xs[-1]
+            if dims[0] != head_dim:
+                continue
+            if int(init.data_type) != int(re_node.inputs[0].get("dtype") or 0):
+                continue
+            eps = rn.attributes.get("eps", 1e-6)
+            try:
+                eps = float(eps)
+            except (TypeError, ValueError):
+                continue
+            matches.append({"rmsnorm": rn, "rotary": re_node,
+                            "weight": rn.inputs[1], "eps": eps})
+        if matches:
+            print(f"[fuse_rmsnorm_into_rotary] {len(matches)} RMSNorm -> "
+                  f"RotaryEmbedding pair(s)")
+        return matches
+
+    @staticmethod
+    def fold_rmsnorm_into_rotary(dag_model, match) -> bool:
+        rn, re_node = match["rmsnorm"], match["rotary"]
+        if rn.name not in dag_model.nodes or re_node.name not in dag_model.nodes:
+            return False
+        new_attrs = dict(re_node.attributes)
+        new_attrs["norm_eps"] = match["eps"]
+        # Point X at the RMSNorm's data input, not its output: the RMSNorm
+        # node is deleted, so keeping its output name would leave a dangling
+        # reader.
+        new_inputs = [rn.inputs[0]] + list(re_node.inputs[1:3]) + [
+            match["weight"]]
+        fused = Node(
+            op_type="RotaryEmbedding",
+            name=re_node.name,
+            attributes=new_attrs,
+            inputs=new_inputs,
+            outputs=re_node.outputs[:],
+        )
+        del dag_model.nodes[rn.name]
+        del dag_model.nodes[re_node.name]
+        dag_model.nodes[fused.name] = fused
+        return True

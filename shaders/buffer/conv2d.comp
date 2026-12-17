@@ -124,6 +124,10 @@ layout(push_constant) uniform PC {
                  // RW = conv_row3 register-blocked path (host gates the shape)
     int igemm;  // 0 = direct paths above; else the fp16 implicit-GEMM route:
                 // the 3x3 tile width TW, or 128 for 1x1 (see conv_igemm3)
+    // 1 = the pads were folded from a Pad(mode=edge): out-of-range taps
+    // replicate the border instead of reading zero (host gates the fast
+    // paths off when this is set).
+    int pad_mode;
 } uPC;
 
 // fp32/fp16-weight convolution — the hot path. Same math as the int8 nest
@@ -146,11 +150,16 @@ float conv_fp(int x_base_n, int w_base, int ic_base, int icg, int od, int oh,
     const int offw = ow * uPC.stride_w - uPC.pad_w;
     int kx0 = 0;
     int kx1 = 0;
-    const int hi = uPC.IW - 1 - offw;
-    if (hi >= 0) {
-        const int lo = -offw;
-        kx0 = lo > 0 ? (lo + dilw - 1) / dilw : 0;
-        kx1 = min(hi / dilw + 1, uPC.KW);
+    if (uPC.pad_mode != 0) {
+        // Edge mode: every tap contributes, reading the clamped border index.
+        kx1 = uPC.KW;
+    } else {
+        const int hi = uPC.IW - 1 - offw;
+        if (hi >= 0) {
+            const int lo = -offw;
+            kx0 = lo > 0 ? (lo + dilw - 1) / dilw : 0;
+            kx1 = min(hi / dilw + 1, uPC.KW);
+        }
     }
 
     float sum = 0.0;
@@ -158,19 +167,36 @@ float conv_fp(int x_base_n, int w_base, int ic_base, int icg, int od, int oh,
         const int xch = x_base_n + (ic_base + kic) * IDHW;
         int wk = w_base + kic * uPC.KD * KHW;
         for (int kd = 0; kd < uPC.KD; ++kd, wk += KHW) {
-            const int idd = od * uPC.stride_d + kd * uPC.dil_d - uPC.pad_d;
-            if (idd < 0 || idd >= uPC.ID) continue;
+            int idd = od * uPC.stride_d + kd * uPC.dil_d - uPC.pad_d;
+            if (uPC.pad_mode != 0) {
+                idd = clamp(idd, 0, uPC.ID - 1);
+            } else if (idd < 0 || idd >= uPC.ID) {
+                continue;
+            }
             const int xdp = xch + idd * HW;
             for (int ky = 0; ky < uPC.KH; ++ky) {
-                const int iy = oh * uPC.stride_h + ky * uPC.dil_h - uPC.pad_h;
-                if (iy < 0 || iy >= uPC.IH) continue;
-                const int xrow = xdp + iy * uPC.IW + offw;
+                int iy = oh * uPC.stride_h + ky * uPC.dil_h - uPC.pad_h;
+                if (uPC.pad_mode != 0) {
+                    iy = clamp(iy, 0, uPC.IH - 1);
+                } else if (iy < 0 || iy >= uPC.IH) {
+                    continue;
+                }
                 const int wrow = wk + ky * uPC.KW;
-                if (dilw == 1) {
+                if (uPC.pad_mode != 0) {
+                    const int xrow = xdp + iy * uPC.IW;
+                    for (int kx = 0; kx < uPC.KW; ++kx) {
+                        const int ix =
+                            clamp(offw + kx * dilw, 0, uPC.IW - 1);
+                        sum += BUF_LOAD(uInputX.data, xrow + ix) *
+                               BUF_LOAD(uInputW.data, wrow + kx);
+                    }
+                } else if (dilw == 1) {
+                    const int xrow = xdp + iy * uPC.IW + offw;
                     for (int kx = kx0; kx < kx1; ++kx)
                         sum += BUF_LOAD(uInputX.data, xrow + kx) *
                                BUF_LOAD(uInputW.data, wrow + kx);
                 } else {
+                    const int xrow = xdp + iy * uPC.IW + offw;
                     for (int kx = kx0; kx < kx1; ++kx)
                         sum += BUF_LOAD(uInputX.data, xrow + kx * dilw) *
                                BUF_LOAD(uInputW.data, wrow + kx);
@@ -821,13 +847,25 @@ void main() {
         for (int kic = 0; kic < icg; ++kic) {
             for (int kd = 0; kd < uPC.KD; ++kd) {
                 int idd = od * uPC.stride_d + kd * uPC.dil_d - uPC.pad_d;
-                if (idd < 0 || idd >= uPC.ID) continue;
+                if (uPC.pad_mode != 0) {
+                    idd = clamp(idd, 0, uPC.ID - 1);
+                } else if (idd < 0 || idd >= uPC.ID) {
+                    continue;
+                }
                 for (int ky = 0; ky < uPC.KH; ++ky) {
                     int iy = oh * uPC.stride_h + ky * uPC.dil_h - uPC.pad_h;
-                    if (iy < 0 || iy >= uPC.IH) continue;
+                    if (uPC.pad_mode != 0) {
+                        iy = clamp(iy, 0, uPC.IH - 1);
+                    } else if (iy < 0 || iy >= uPC.IH) {
+                        continue;
+                    }
                     for (int kx = 0; kx < uPC.KW; ++kx) {
                         int ix = ow * uPC.stride_w + kx * uPC.dil_w - uPC.pad_w;
-                        if (ix < 0 || ix >= uPC.IW) continue;
+                        if (uPC.pad_mode != 0) {
+                            ix = clamp(ix, 0, uPC.IW - 1);
+                        } else if (ix < 0 || ix >= uPC.IW) {
+                            continue;
+                        }
                         int xidx = x_base_n +
                                    (ic_base + kic) * uPC.ID * uPC.IH * uPC.IW +
                                    idd * uPC.IH * uPC.IW + iy * uPC.IW + ix;

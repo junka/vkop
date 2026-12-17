@@ -352,3 +352,32 @@ def test_a_division_of_integers_keeps_the_declared_dtype():
     apply(m)
     q = numpy_helper.to_array(m.initializers["q"])
     assert q.dtype == np.int64
+
+
+def test_conv_bias_slot_is_a_weight_slot():
+    """The Conv bias (input 2) is a weight slot too: a small constant feeding
+    it must materialize as an initializer even when the fold cannot pay for
+    itself. The audio VAE feeds 127 Conv biases through Cast -> Expand of a
+    scalar zero; those stayed as computed tensors and every Conv then lost its
+    layout annotation and quantization."""
+    m = DAGBasedModel()
+    init(m, "zero", np.array([0.0], dtype=np.float32))
+    init(m, "target", np.array([16], dtype=np.int64))
+    m.nodes["ex"] = Node("Expand", "ex", {},
+                         [t("zero", [1]), t("target", [1], I64)],
+                         [t("bias", [16])])
+    m.nodes["conv"] = Node("Conv", "conv", {"group": 1},
+                           [t("x", [1, 16, 1, 8]), t("W", [16, 1, 3]),
+                            t("bias", [16])],
+                           [t("o", [1, 16, 1, 6])])
+    m.initializers["W"] = numpy_helper.from_array(
+        np.ones((16, 1, 3), dtype=np.float32), "W")
+    m.inputs = [t("x", [1, 16, 1, 8])]
+    m.outputs = [t("o", [1, 16, 1, 6])]
+    m.build_dependencies()
+    folded = ConstWeightFoldPass().apply(m)
+    assert folded == 1
+    assert "ex" not in m.nodes
+    bias = numpy_helper.to_array(m.initializers["bias"])
+    assert bias.shape == (16,)
+    assert np.array_equal(bias, np.zeros(16, dtype=np.float32))

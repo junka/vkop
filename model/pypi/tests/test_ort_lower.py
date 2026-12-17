@@ -155,6 +155,24 @@ def test_rotary_untransposed():
     close(y, rope_ref(x.transpose(0, 2, 1, 3), cos, sin))
 
 
+def test_rotary_fused_rmsnorm():
+    # fuse_rmsnorm_into_rotary: norm_eps + a 4th weight input -> the lowered
+    # graph applies RMSNorm over the last dim before the rotation.
+    B, S, H, D = 1, 5, 2, 8
+    x, w = rnd(B, S, H, D), rnd(D)
+    cos, sin = rnd(B, S, D), rnd(B, S, D)
+    dag = make_dag([Node("RotaryEmbedding", "re",
+                         {"input_untransposed": 1, "norm_eps": 1e-6},
+                         [td("x", x.shape), td("c", cos.shape),
+                          td("s", sin.shape), td("w", w.shape)],
+                         [td("y", [B, H, S, D])])],
+                   [td("x", x.shape), td("c", cos.shape), td("s", sin.shape),
+                    td("w", w.shape)], [td("y", [B, H, S, D])], {"w": w})
+    y = run_lowered(dag, {"x": x, "c": cos, "s": sin})["y"]
+    n = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6) * w
+    close(y, rope_ref(n.transpose(0, 2, 1, 3), cos, sin))
+
+
 def test_rotary_component_seq_major():
     S, C, H, D = 6, 3, 2, 8
     x = rnd(S, C, H, D)
@@ -428,6 +446,81 @@ def test_conv_swish_activation():
         providers=["CPUExecutionProvider"])
     c = sess.run(None, {"x": x})[0]
     close(y, c / (1 + np.exp(-c)), 1e-5)
+
+
+def ort_conv_ref(xp, w, bias=None, op="Conv", **attrs):
+    """Run a plain ORT Conv/ConvTranspose on a pre-padded numpy input."""
+    inits = [numpy_helper.from_array(w, "w")]
+    ins = ["x", "w"]
+    if bias is not None:
+        inits.append(numpy_helper.from_array(bias, "b"))
+        ins.append("b")
+    sess = ort.InferenceSession(helper.make_model(helper.make_graph(
+        [helper.make_node(op, ins, ["y"], **attrs)], "g",
+        [helper.make_tensor_value_info("x", F32, xp.shape)],
+        [helper.make_tensor_value_info("y", F32, None)], inits),
+        opset_imports=[helper.make_opsetid("", 17)], ir_version=10
+    ).SerializeToString(), providers=["CPUExecutionProvider"])
+    return sess.run(None, {"x": xp})[0]
+
+
+def test_conv_edge_pad_mode_emits_edge_pad_before_conv():
+    """pad_mode=1 folds Pad(mode=edge) into Conv; lowering restores the Pad."""
+    # 1-D Conv with the VAE's asymmetric spatial pads [5, 6].
+    x, w, b = rnd(1, 2, 9), rnd(3, 2, 5), rnd(3)
+    xp = np.pad(x, ((0, 0), (0, 0), (5, 6)), mode="edge")
+    ref = ort_conv_ref(xp, w, b, "Conv", strides=[1])
+    dag = make_dag([Node("Conv", "c", {"pads": [5, 6], "pad_mode": 1},
+                         [td("x", x.shape), td("w", w.shape),
+                          td("b", b.shape)],
+                         [td("y", list(ref.shape))])],
+                   [td("x", x.shape)], [td("y", list(ref.shape))],
+                   {"w": w, "b": b})
+    y = run_lowered(dag, {"x": x})["y"]
+    assert y.shape == ref.shape
+    close(y, ref, 1e-5)
+
+    # 2-D Conv with asymmetric begin/end on both axes.
+    x2, w2 = rnd(1, 2, 4, 5), rnd(3, 2, 3, 3)
+    xp2 = np.pad(x2, ((0, 0), (0, 0), (1, 2), (2, 1)), mode="edge")
+    ref2 = ort_conv_ref(xp2, w2, None, "Conv", pads=[0, 0, 0, 0])
+    out_shape = list(ref2.shape)
+    dag2 = make_dag([Node("Conv", "c",
+                          {"pads": [1, 2, 2, 1], "pad_mode": 1},
+                          [td("x", x2.shape), td("w", w2.shape)],
+                          [td("y", out_shape)])],
+                    [td("x", x2.shape)], [td("y", out_shape)], {"w": w2})
+    y2 = run_lowered(dag2, {"x": x2})["y"]
+    assert y2.shape == ref2.shape
+    close(y2, ref2, 1e-5)
+
+
+def test_convtranspose_edge_pad_mode_emits_edge_pad_before_op():
+    x, w, b = rnd(1, 4, 6), rnd(4, 2, 4), rnd(8)
+    xp = np.pad(x, ((0, 0), (0, 0), (2, 1)), mode="edge")
+    dag = make_dag([Node("ConvTranspose", "ct",
+                         {"pads": [2, 1], "pad_mode": 1,
+                          "strides": [2], "group": 4},
+                         [td("x", x.shape), td("w", w.shape),
+                          td("b", b.shape)],
+                         [td("y", [1, 8, 13])])],
+                   [td("x", x.shape)], [td("y", [1, 8, 13])],
+                   {"w": w, "b": b})
+    y = run_lowered(dag, {"x": x})["y"]
+    # Reference: ConvTranspose on the replicate-padded input, pads 0.
+    ref = ort_conv_ref(xp, w, b, "ConvTranspose", strides=[2], group=4)
+    assert y.shape == ref.shape
+    close(y, ref, 1e-5)
+
+
+def test_conv_edge_pad_mode_rejects_wrong_pad_count():
+    dag = make_dag([Node("Conv", "c", {"pads": [1, 2], "pad_mode": 1},
+                         [td("x", [1, 2, 4, 5]), td("w", [3, 2, 3, 3])],
+                         [td("y", [1, 3, 4, 5])])],
+                   [td("x", [1, 2, 4, 5])], [td("y", [1, 3, 4, 5])],
+                   {"w": rnd(3, 2, 3, 3)})
+    with pytest.raises(LoweringError, match="spatial pads"):
+        lower_dag(dag)
 
 
 def test_softmax_nan_and_layernorm_skip():
@@ -710,6 +803,32 @@ def test_e2e_conv_swish_and_softmax_nan(tmp_path):
              [vi("y", [1, 4, 6, 6]), vi("pz", [2, 7])],
              {"w": rnd(4, 2, 3, 3), "b": rnd(4), "zero": np.array(0.0, np.float32)})
     assert_fusion_preserved(p, {"x": rnd(1, 2, 6, 6), "s": rnd(2, 7)})
+
+
+def test_e2e_conv_edge_pad_folds_and_matches(tmp_path):
+    """Pad(mode=edge) -> Conv/ConvTranspose folds in the real converter, and
+    the lowered graph (explicit edge Pad restored) matches the source graph."""
+    # 1-D: Conv(edge Pad +5/+6, k=12, s=2) then ConvTranspose(edge Pad +5/+5,
+    # s=2, k=12) — the audio VAE's upsampler shape in miniature.
+    nodes = [
+        helper.make_node("Pad", ["x", "pads1"], ["xp1"], mode="edge"),
+        helper.make_node("Conv", ["xp1", "w1", "b1"], ["c1"],
+                         strides=[2], kernel_shape=[12], group=1),
+        helper.make_node("Pad", ["c1", "pads2"], ["xp2"], mode="edge"),
+        helper.make_node("ConvTranspose", ["xp2", "w2", "b2"], ["y"],
+                         strides=[2], group=1),
+    ]
+    inits = {
+        "pads1": np.array([0, 0, 5, 0, 0, 6], np.int64),
+        "pads2": np.array([0, 0, 5, 0, 0, 5], np.int64),
+        "w1": rnd(4, 2, 12), "b1": rnd(4),
+        "w2": rnd(4, 4, 12), "b2": rnd(16),
+    }
+    # shapes: x [1,2,13] -> xp1 [1,2,24] -> c1 [1,4,7] -> xp2 [1,4,17] -> y [1,16,44]
+    p = save(tmp_path, nodes, [vi("x", [1, 2, 13])], [vi("y", [1, 16, 44])],
+             inits, opset=18)
+    feeds = {"x": rnd(1, 2, 13)}
+    assert_fusion_preserved(p, feeds, expect_ops=("ConvTranspose",))
 
 
 @pytest.mark.parametrize("rel", [

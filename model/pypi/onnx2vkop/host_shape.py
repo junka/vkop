@@ -207,7 +207,9 @@ class _Resolver:
             return None
         if any(d is None or d <= 0 for d in shape):
             return None
-        return list(shape)
+        start = node.attributes.get("start", 0)
+        end = node.attributes.get("end", None)
+        return list(shape[start:end])
 
     def resolve(self, tname):
         """(terms, chain_nodes) for the 1-D int64 vector `tname`, or None.
@@ -268,7 +270,12 @@ class _Resolver:
             shape = self.tensor_shape.get(src)
             if shape is None or len(shape) == 0:
                 raise _Bail("unknown rank")  # unknown rank or rank-0
-            return [_D(src, i) for i in range(len(shape))], chain
+            # Opset 15 `start` / `end` select a slice of the dims; Python
+            # slice semantics match the ONNX reference (negative values count
+            # from the end, absent / out-of-range clamp).
+            start = node.attributes.get("start", 0)
+            end = node.attributes.get("end", None)
+            return [_D(src, i) for i in range(len(shape))[start:end]], chain
 
         if op == "Gather":
             axis = node.attributes.get("axis", 0)

@@ -50,7 +50,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 import numpy as np
-from onnx import numpy_helper
+from onnx import TensorProto, numpy_helper
 
 try:
     from ..dag import Node  # noqa: F401  (type reference only)
@@ -135,12 +135,6 @@ def combine_parallel_matmul(dag_model) -> int:
     for n in dag_model.nodes.values():
         if not _is_mergeable(n, inits):
             continue
-        # A weight left in its external file (streaming conversion) has no
-        # bytes to concatenate. The pass is deferred-inert on those models;
-        # skip before `numpy_helper.to_array` so it does not raise and get
-        # rolled back (and logged with a traceback) every round.
-        if n.inputs[1].get("name") in deferred:
-            continue
         groups.setdefault(n.inputs[0]["name"], []).append(n)
 
     added = 0
@@ -150,7 +144,19 @@ def combine_parallel_matmul(dag_model) -> int:
         # Deterministic order: the Split's output order has to be stable or the
         # artifact differs between runs for no reason.
         group.sort(key=lambda g: g.name)
-        if _merge_group(dag_model, act_name, group, consumers, graph_outputs):
+        # Streaming conversion: a weight in `deferred_weights` has no bytes in
+        # memory, so it cannot go through `numpy_helper.to_array`. Its group is
+        # merged with a COLUMN-CONCATENTATED payload written band-by-band from
+        # the sources at trailer time instead (weight_stream._write_col_concat).
+        # A group mixing deferred and in-memory weights is split into two
+        # homogeneous subsets: one merged payload has one source kind.
+        defl = [n for n in group if n.inputs[1].get("name") in deferred]
+        mem = [n for n in group if n.inputs[1].get("name") not in deferred]
+        if len(mem) >= 2 and _merge_group(dag_model, act_name, mem,
+                                          consumers, graph_outputs):
+            added += 1
+        if len(defl) >= 2 and _merge_deferred_group(
+                dag_model, act_name, defl, consumers, graph_outputs, deferred):
             added += 1
     if added:
         dag_model.build_dependencies()
@@ -237,4 +243,168 @@ def _merge_group(dag_model, act_name, group, consumers, graph_outputs) -> bool:
     print(f"[combine_parallel_matmul] {len(group)} MatMul(s) over '{act_name}' "
           f"-> one [{int(merged.shape[0])}, {int(merged.shape[1])}] product "
           f"+ Split({widths})")
+    return True
+
+
+_DEFERRED_BLOCKERS = ("quant", "lane_major", "interleave", "stack",
+                      "transpose_payload", "transpose_payload_to_nk",
+                      "col_concat", "src_dims")
+
+
+def _merge_deferred_group(dag_model, act_name, group, consumers, graph_outputs,
+                          deferred) -> bool:
+    """Merge a group whose weights were left in their source files.
+
+    The concatenated payload is produced at write time from the source ranges
+    (weight_stream._write_col_concat): each band is a slice of rows from every
+    source, concatenated along the columns -- exactly `np.concatenate(axis=1)`
+    of the in-memory arrays, without ever holding them. The entry's shape is
+    the merged `[K, sum N]`; its bytes count equals the sum of the source
+    extents, and the graph's split widths stay in the same deterministic order
+    as the sources in the entry.
+    """
+    inits = dag_model.initializers
+    act = group[0].inputs[0]
+    act_k = _last_dim(act)
+    if act_k is None:
+        return False
+
+    widths = []
+    sources = []
+    k_dim = None
+    src_dtype = None
+    data_type = None
+    total = 0
+    for n in group:
+        if _last_dim(n.outputs[0]) is None:
+            return False
+        if n.outputs[0]["name"] in graph_outputs:
+            return False
+        wname = n.inputs[1]["name"]
+        init = inits.get(wname)
+        e = deferred.get(wname)
+        if init is None or e is None:
+            return False
+        # Only plain 16-bit pass-through rows: a quantized or already re-laid
+        # entry has its own payload writer and cannot be column-sliced as raw
+        # elements. A byte format would need a quantizing reader (a different
+        # payload shape), so it is refused here rather than half-done.
+        if any(e.get(key) is not None for key in _DEFERRED_BLOCKERS):
+            return False
+        if e.get("out_bf16") or e.get("keep_bf16"):
+            return False
+        if tuple(int(d) for d in init.dims) != tuple(int(d) for d in e["dims"]):
+            return False
+        if len(init.dims) != 2:
+            return False
+        k, n_i = int(init.dims[0]), int(init.dims[1])
+        if k_dim is None:
+            k_dim = k
+        elif k != k_dim:
+            return False
+        if k != int(act_k):
+            return False
+        if int(_last_dim(n.outputs[0])) != n_i:
+            return False
+        e_data_type = int(e.get("data_type", init.data_type))
+        e_src_dtype = int(e.get("src_dtype", e_data_type))
+        if int(init.data_type) != e_data_type:
+            return False
+        if e_src_dtype not in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            return False
+        if int(e["length"]) != k * n_i * 2:
+            return False
+        if not e.get("location"):
+            return False
+        if data_type is None:
+            data_type = e_data_type
+            src_dtype = e_src_dtype
+        elif e_data_type != data_type or e_src_dtype != src_dtype:
+            return False
+        # A weight read outside the group cannot be dropped from `deferred`:
+        # its other reader needs the original name/range untouched.
+        if any(c.name not in {g.name for g in group}
+               for c in consumers.get(wname, [])):
+            return False
+        widths.append(n_i)
+        sources.append(dict(e))
+        total += int(e["length"])
+
+    if total > _MERGE_BYTES_CAP:
+        return False
+    total_n = sum(widths)
+    if total != k_dim * total_n * 2:
+        return False
+
+    merged_name = f"{group[0].name}_merged"
+    first = sources[0]
+    entry = {
+        "name": merged_name,
+        "location": first["location"],
+        "base_dir": first.get("base_dir"),
+        "offset": int(first["offset"]),
+        "length": total,
+        "data_type": data_type,
+        "src_dtype": src_dtype,
+        "dims": (k_dim, total_n),
+        "consumers": 1,
+        "col_concat": {"k": k_dim, "w": sources, "widths": widths},
+    }
+    # The marker initializer: a deferred placeholder with the merged shape and
+    # an external-data reference whose extent is the sum of the sources. Its
+    # bytes are produced by write_payload, never decoded here.
+    t = TensorProto()
+    t.CopyFrom(inits[group[0].inputs[1]["name"]])
+    t.name = merged_name
+    del t.dims[:]
+    t.dims.extend([k_dim, total_n])
+    t.data_location = TensorProto.EXTERNAL
+    del t.external_data[:]
+    for key, val in (("location", entry["location"]),
+                     ("offset", str(entry["offset"])),
+                     ("length", str(total))):
+        kv = t.external_data.add()
+        kv.key = key
+        kv.value = val
+    t.raw_data = b""
+
+    out_shape = list(act.get("shape") or [])[:-1] + [total_n]
+    split_name = f"{group[0].name}_split"
+    group_names = {n.name for n in group}
+    for n in group:
+        if n.name not in dag_model.nodes:
+            return False
+
+    inits[merged_name] = t
+    deferred[merged_name] = entry
+    mm = Node(
+        op_type="MatMul",
+        name=f"{group[0].name}_combined",
+        attributes={},
+        inputs=[dict(act), {"name": merged_name,
+                            "shape": [k_dim, total_n],
+                            "dtype": group[0].inputs[1].get("dtype",
+                                                            data_type)}],
+        outputs=[{"name": split_name, "shape": out_shape,
+                  "dtype": group[0].outputs[0].get("dtype")}],
+    )
+    sp = Node(
+        op_type="Split",
+        name=f"{group[0].name}_split_node",
+        attributes={"axis": -1, "split": widths},
+        inputs=[{"name": split_name, "shape": out_shape,
+                 "dtype": group[0].outputs[0].get("dtype")}],
+        outputs=[dict(n.outputs[0]) for n in group],
+    )
+    dag_model.nodes[mm.name] = mm
+    dag_model.nodes[sp.name] = sp
+    for n in group:
+        del dag_model.nodes[n.name]
+        wname = n.inputs[1]["name"]
+        if all(c.name in group_names for c in consumers.get(wname, [])):
+            inits.pop(wname, None)
+            deferred.pop(wname, None)
+    print(f"[combine_parallel_matmul] {len(group)} streamed MatMul(s) over "
+          f"'{act_name}' -> one [{k_dim}, {total_n}] product (column-concat "
+          f"payload) + Split({widths})")
     return True

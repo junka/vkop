@@ -99,19 +99,20 @@ _KNOWN = _EVAL_OPS | _LAYOUT_OPS
 _WEIGHT_SLOT_FOLD_CAP = 1 << 20
 
 
-def _weight_slot_index(op_type: str) -> Optional[int]:
-    """The input index that carries an op's constant weight, or None.
+def _weight_slot_indices(op_type: str):
+    """The input indices that carry an op's constant weights.
 
-    Only ops whose weight operand is a separate, purely constant tensor: MatMul
-    (B), the Conv family (kernel at 1, bias at 2 when present), Gemm (B at 1, C
-    at 2). An entry-point for a new op belongs here when a later stage reads its
-    operand's VALUES, which in this pipeline means layout annotation and the
-    quantizer.
+    Only ops whose weight operands are separate, purely constant tensors:
+    MatMul (B at 1), the Conv family (kernel at 1, bias at 2 when present),
+    Gemm (B at 1, C at 2). An entry-point for a new op belongs here when a
+    later stage reads its operand's VALUES, which in this pipeline means layout
+    annotation and the quantizer.
     """
-    if op_type in ("MatMul", "Gemm", "Conv", "Conv2d", "Conv1d",
-                   "ConvTranspose"):
-        return 1
-    return None
+    if op_type == "MatMul":
+        return (1,)
+    if op_type in ("Gemm", "Conv", "Conv2d", "Conv1d", "ConvTranspose"):
+        return (1, 2)
+    return ()
 
 _NP_TYPE = {
     TensorProto.FLOAT: np.float32, TensorProto.UINT8: np.uint8,
@@ -145,10 +146,10 @@ def _is_layout_only_weight_node(node, readers, consumer_map) -> bool:
             if consumer.op_type in ("Transpose", "Reshape", "Squeeze",
                                     "Unsqueeze", "Flatten"):
                 continue  # the chain continues; its tail decides
-            slot = _weight_slot_index(consumer.op_type)
-            if slot is None or slot >= len(consumer.inputs):
-                return False
-            if consumer.inputs[slot].get("name") != nm:
+            slots = _weight_slot_indices(consumer.op_type)
+            if not any(slot < len(consumer.inputs)
+                       and consumer.inputs[slot].get("name") == nm
+                       for slot in slots):
                 return False
     return True
 
@@ -557,11 +558,11 @@ def _fold_one(dag_model, comp, producer, const_value, readers,
             continue
         if len(other.inputs) < 2:
             continue
-        slot = _weight_slot_index(other.op_type)
-        if slot is not None and slot < len(other.inputs):
-            nm = other.inputs[slot].get("name")
-            if nm:
-                weight_slot_names.add(nm)
+        for slot in _weight_slot_indices(other.op_type):
+            if slot < len(other.inputs):
+                nm = other.inputs[slot].get("name")
+                if nm:
+                    weight_slot_names.add(nm)
 
     # KEEP the boundaries that fit, in ascending size, so the budget goes to the
     # small ones first and one oversized result cannot starve them. A dropped

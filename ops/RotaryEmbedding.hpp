@@ -50,12 +50,18 @@ struct alignas(16) RotaryPC {
     int comp;
     // comp >= 0 时 X 相邻 seq 行的距离（元素）= C*num_heads*head_dim。
     int in_seq_stride;
+    // 1 = fused RMSNorm over head_dim applied to X before the rotation (weight
+    // in input[3] / binding 4). 0 = plain RotaryEmbedding. Set by the
+    // converter's fuse_rmsnorm_into_rotary (Qwen3 q_norm/k_norm -> RoPE).
+    int norm;
+    float norm_eps; // RMSNorm epsilon; only read when norm != 0.
 };
 static_assert(sizeof(RotaryPC) <= 128, "RotaryPC PC overflow");
 
-// Device-address variant. The base struct's alignas(16) tail padding (48 vs the
-// last field ending at 40) is NOT part of the std430 layout, so the pointers
-// are listed explicitly at offset 40.
+// Device-address variant. The base struct's alignas(16) tail padding (64 vs the
+// last field ending at 48) is NOT part of the std430 layout, so the pointers
+// are listed explicitly at offset 48 (the GLSL block: 12 scalars = 48 bytes,
+// then 5 addresses = 88 bytes).
 struct alignas(8) RotaryBdaPC {
     int total;
     int head_dim;
@@ -67,13 +73,17 @@ struct alignas(8) RotaryBdaPC {
     int cs_fp32;
     int comp;
     int in_seq_stride;
+    int norm;
+    float norm_eps;
     VkDeviceAddress out_addr;
     VkDeviceAddress x_addr;
     VkDeviceAddress cos_addr;
     VkDeviceAddress sin_addr;
+    VkDeviceAddress weight_addr;
 };
-static_assert(offsetof(RotaryBdaPC, out_addr) == 40, "RotaryBdaPC drift");
-static_assert(sizeof(RotaryBdaPC) == 72, "RotaryBdaPC drift");
+static_assert(offsetof(RotaryBdaPC, out_addr) == 48, "RotaryBdaPC drift");
+static_assert(offsetof(RotaryBdaPC, weight_addr) == 80, "RotaryBdaPC drift");
+static_assert(sizeof(RotaryBdaPC) == 88, "RotaryBdaPC drift");
 
 // Buffer-backend (SSBO) RotaryEmbedding. Half-split (non-interleaved); 整维旋转
 // (rotary_dim == head_dim) 或 partial rotary（cos/sin
@@ -84,14 +94,16 @@ static_assert(sizeof(RotaryBdaPC) == 72, "RotaryBdaPC drift");
 // computes both halves and writes the whole word once. Dispatch is therefore
 // words = ceil(total/2) threads, not total.
 //
-// Bindings: out=0, X=1, cos=2, sin=3.
+// Bindings: out=0, X=1, cos=2, sin=3, norm_weight=4 (fused RMSNorm -> RoPE;
+// absent = plain RoPE, binding 4 mirrors X).
 class RotaryEmbeddingBuffer : public BufferFactory {
   public:
     explicit RotaryEmbeddingBuffer(int fp16)
         : BufferFactory(OpType::ROTARY_EMBEDDING,
                         std::vector<VkDescriptorType>{
                             DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
-                            DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE},
+                            DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
+                            DESCRIPTOR_TYPE_STORAGE},
                         sizeof(RotaryPC), fp16),
           fp16_(fp16) {
         update_after_bind_ = true;
@@ -113,6 +125,9 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         if (attributes.find("input_component") != attributes.end()) {
             input_component_ =
                 static_cast<int>(std::stol(attributes.at("input_component")));
+        }
+        if (attributes.find("norm_eps") != attributes.end()) {
+            norm_eps_ = std::stof(attributes.at("norm_eps"));
         }
     }
 
@@ -266,10 +281,15 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // count alone cannot tell the two apart ([1,S,H,D] and [S,H,D] hold
         // the same number), so the shape has to be compared too — the same
         // guard Attention's seq_major resize uses.
+        // Fused RMSNorm: input[3] is the 1-D [head_dim] weight, same dtype as
+        // X. The fused path reduces one head_dim row per 64-lane group, so it
+        // requires even row geometry (packed half2 words pair two elements).
+        const bool fused_norm = inputs.size() >= 4 && inputs[3];
         std::shared_ptr<VulkanBuffer> out_buf;
         std::shared_ptr<VulkanBuffer> x_buf;
         std::shared_ptr<VulkanBuffer> cos_buf;
         std::shared_ptr<VulkanBuffer> sin_buf;
+        std::shared_ptr<VulkanBuffer> weight_buf;
         dispatch_by_dtype(outputs[0]->dtype(), [&](auto type_tag) {
             using T = decltype(type_tag);
             auto output = core::as_tensor<T>(outputs[0]);
@@ -291,6 +311,32 @@ class RotaryEmbeddingBuffer : public BufferFactory {
             using T = decltype(type_tag);
             sin_buf = bind_ssbo<T>(inputs[2], /*is_output=*/false); // sin
         });
+        if (fused_norm) {
+            if (total_elems(inputs[3]->getShape()) != head_dim) {
+                throw std::runtime_error(
+                    "RotaryEmbedding fused RMSNorm: weight must have "
+                    "head_dim elements");
+            }
+            if (inputs[3]->dtype() != inputs[0]->dtype()) {
+                throw std::runtime_error(
+                    "RotaryEmbedding fused RMSNorm: weight must have X's "
+                    "element type");
+            }
+            if ((head_dim % 2) != 0 || (rotary_dim % 2) != 0) {
+                throw std::runtime_error(
+                    "RotaryEmbedding fused RMSNorm: head_dim and rotary_dim "
+                    "must be even");
+            }
+            dispatch_by_dtype(inputs[3]->dtype(), [&](auto type_tag) {
+                using T = decltype(type_tag);
+                weight_buf = bind_ssbo<T>(inputs[3], /*is_output=*/false);
+            });
+        } else {
+            // The shader never reads binding 4 when norm == 0; mirror X to keep
+            // the binding set complete.
+            weight_buf = x_buf;
+            objs_.emplace_back(weight_buf);
+        }
 
         RotaryPC pc{};
         pc.total = total;
@@ -306,27 +352,35 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         pc.cs_fp32 = (inputs[1]->dtype() == typeid(uint16_t)) ? 0 : 1;
         pc.comp = input_component_;
         pc.in_seq_stride = comp_count * num_heads * head_dim;
+        pc.norm = fused_norm ? 1 : 0;
+        pc.norm_eps = norm_eps_;
 
-        // Dispatch: fp16 packs 2 elements/word and the shader runs one thread
-        // per output word (race-free whole-word write, [[expand-fp16-race]]);
-        // fp32 is 1 element/word so one thread per element.
-        const int nthreads = fp16_ ? (total + 1) / 2 : total;
-        const int groups = UP_DIV(nthreads, 256);
+        // Dispatch: the fused-norm path runs one 64-lane group per output row
+        // (4 rows per 256-thread workgroup), independent of dtype; the plain
+        // path is fp16: one thread per output word (race-free whole-word
+        // write, [[expand-fp16-race]]), fp32: one thread per element.
+        const int rows = total / head_dim;
+        const int groups = fused_norm ? (rows + 3) / 4
+                         : UP_DIV(fp16_ ? (total + 1) / 2 : total, 256);
         if (bda_ready() && out_buf && x_buf && cos_buf && sin_buf &&
-            out_buf->hasDeviceAddress() && x_buf->hasDeviceAddress() &&
-            cos_buf->hasDeviceAddress() && sin_buf->hasDeviceAddress()) {
+            weight_buf && out_buf->hasDeviceAddress() &&
+            x_buf->hasDeviceAddress() && cos_buf->hasDeviceAddress() &&
+            sin_buf->hasDeviceAddress() && weight_buf->hasDeviceAddress()) {
             const VkDeviceAddress out_addr = out_buf->getDeviceAddress();
             const VkDeviceAddress x_addr = x_buf->getDeviceAddress();
             const VkDeviceAddress cos_addr = cos_buf->getDeviceAddress();
             const VkDeviceAddress sin_addr = sin_buf->getDeviceAddress();
+            const VkDeviceAddress weight_addr = weight_buf->getDeviceAddress();
             if ((out_addr % 4) == 0 && (x_addr % 4) == 0 &&
-                (cos_addr % 4) == 0 && (sin_addr % 4) == 0) {
+                (cos_addr % 4) == 0 && (sin_addr % 4) == 0 &&
+                (weight_addr % 4) == 0) {
                 RotaryBdaPC bpc{};
                 std::memcpy(&bpc, &pc, offsetof(RotaryBdaPC, out_addr));
                 bpc.out_addr = out_addr;
                 bpc.x_addr = x_addr;
                 bpc.cos_addr = cos_addr;
                 bpc.sin_addr = sin_addr;
+                bpc.weight_addr = weight_addr;
                 submit_bda(&bpc, sizeof(bpc), groups, 1, 1);
                 return;
             }
@@ -342,6 +396,8 @@ class RotaryEmbeddingBuffer : public BufferFactory {
     // -1 (default) reads the whole [seq, heads, dim] tensor. Set by the
     // converter's fuse_qkv_components.
     int input_component_ = -1;
+    // RMSNorm epsilon for the fused-norm mode (attribute norm_eps).
+    float norm_eps_ = 1e-6f;
 };
 
 // PIMPL façade. Buffer-only (per the runtime-op authorization); the image

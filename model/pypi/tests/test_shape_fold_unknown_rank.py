@@ -101,3 +101,39 @@ def test_shape_of_rank_zero_scalar_still_folds_to_empty():
     arr = _folded_shape_vector(_model(declared_dims=[]))
     assert arr is not None, "Shape() of a declared rank-0 scalar did not fold"
     assert arr.size == 0
+
+
+def _model_with_slice_attrs(**attrs):
+    nodes = [
+        helper.make_node("Shape", ["x"], ["s"], **attrs),
+    ]
+    graph = helper.make_graph(
+        nodes, "shape_slice",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 128])],
+        [helper.make_tensor_value_info("s", TensorProto.INT64, None)],
+        [],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    return model
+
+
+def test_shape_start_end_attributes_are_honored():
+    """Opset 15 Shape carries start/end attributes and returns a dim slice.
+
+    Ignoring them folded Shape(x, start=0, end=1) to the full shape vector --
+    e.g. the audio VAE's Expand target chain reads Shape(pad, 0, 1)."""
+    out = ConstantFolder.fold(_model_with_slice_attrs(start=0, end=1),
+                              verbose=False)
+    inits = {i.name: numpy_helper.to_array(i) for i in out.graph.initializer}
+    assert inits["s"].tolist() == [1]
+
+    out = ConstantFolder.fold(_model_with_slice_attrs(start=1),
+                              verbose=False)
+    inits = {i.name: numpy_helper.to_array(i) for i in out.graph.initializer}
+    assert inits["s"].tolist() == [4, 128]
+
+    out = ConstantFolder.fold(_model_with_slice_attrs(start=-1),
+                              verbose=False)
+    inits = {i.name: numpy_helper.to_array(i) for i in out.graph.initializer}
+    assert inits["s"].tolist() == [128]

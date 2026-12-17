@@ -54,8 +54,8 @@ struct alignas(16) GPUConv2dParam {
 
 // Buffer-backend (SSBO) push constant. Naive direct convolution: one thread
 // per output element [n,oc,od,oh,ow]. Supports both 2-D (4-D input, D=1) and
-// 3-D (5-D input) convolution — a 2-D conv is the D=1 degenerate case. 27 ints
-// = 108 bytes (well under the 128B push-constant limit).
+// 3-D (5-D input) convolution — a 2-D conv is the D=1 degenerate case. 29 ints
+// = 116 bytes (well under the 128B push-constant limit).
 struct alignas(16) Conv2dBufferPC {
     int N, IC, ID, IH, IW;
     int OC, OD, OH, OW;
@@ -343,12 +343,17 @@ class Conv2dImage : public Operator {
         para.outputSize[3] = out_batch;
         para.kernel_shape[0] = weight_shape[3];
         para.kernel_shape[1] = weight_shape[2];
-        para.stride[0] = strides_[0];
-        para.stride[1] = strides_[1];
-        para.padding[0] = pad_h;
-        para.padding[1] = pad_w;
-        para.dilation[0] = dilations_[0];
-        para.dilation[1] = dilations_[1];
+        // ONNX spatial attribute order is H then W; the image conv shader
+        // names the W axis `.x` and the H axis `.y`, so the pairs are swapped
+        // here. They happened to agree on every symmetric (pads, strides,
+        // dilations) model this path ran before; an asymmetric folded edge pad
+        // is the first input that can tell them apart.
+        para.stride[0] = strides_[1];
+        para.stride[1] = strides_[0];
+        para.padding[0] = pad_w;
+        para.padding[1] = pad_h;
+        para.dilation[0] = dilations_[1];
+        para.dilation[1] = dilations_[0];
 
         para.groups = groups_;
         para.bias = ((inputs.size() > 2)) ? 1 : 0;
@@ -901,9 +906,6 @@ class Conv2dBuffer : public BufferFactory {
         pc.ow_blk = ow_blk;
         pc.igemm = igemm;
         pc.pad_mode = pad_mode_;
-        (void)pad_h_end;
-        (void)pad_w_end;
-        (void)pad_d_end;
 
         // Apple: the 3x3 fp16 shape on 8x8x8 cooperative matrices
         // (conv_coop8.comp, MoltenVK only), 64 channels x 64 pixels of one

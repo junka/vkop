@@ -106,6 +106,7 @@ set(TEST_SOURCES
     # cannot share. A new file goes at the end.
     Fp8AttentionTest.cpp
     I8AttentionTest.cpp
+    ConvEdgePadTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

@@ -237,3 +237,98 @@ def test_a_deferred_weight_is_skipped_without_raising():
     if split:
         out_names = [o["name"] for o in split[0].outputs]
         assert "Yq" not in out_names
+
+
+# --------------------------------------------------------------------------
+# streamed (deferred) weights: column-concatenated payload written at save time
+# --------------------------------------------------------------------------
+
+def _deferred_model(tmp_path, monkeypatch):
+    """Three sibling MatMuls whose fp16 weights are external (streamed)."""
+    import onnx
+    from onnx import external_data_helper, helper
+    from onnx2vkop import weight_stream as ws
+    monkeypatch.setenv("VKOP_STREAM_WEIGHTS", "1")
+    monkeypatch.setenv("VKOP_STREAM_MIN_MIB", "0")
+
+    rng = np.random.default_rng(3)
+    ws_ = {"q": (K, 4), "k": (K, 3), "v": (K, 5)}
+    arrays = {nm: rng.standard_normal(shape).astype(np.float16)
+              for nm, shape in ws_.items()}
+    inits = []
+    nodes = []
+    for nm, shape in ws_.items():
+        inits.append(helper.make_tensor(f"W{nm}", TensorProto.FLOAT16,
+                                        list(shape), arrays[nm].tobytes(),
+                                        raw=True))
+        nodes.append(helper.make_node("MatMul", ["X", f"W{nm}"], [f"Y{nm}"],
+                                      name=nm))
+        nodes.append(helper.make_node("Relu", [f"Y{nm}"], [f"A{nm}"],
+                                      name=f"c{nm}"))
+    graph = helper.make_graph(
+        nodes, "g",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT16, [1, K])],
+        [helper.make_tensor_value_info(f"A{nm}", TensorProto.FLOAT16, [1, w])
+         for nm, (_, w) in ws_.items()],
+        inits)
+    model = helper.make_model(graph, producer_name="test")
+    model.opset_import[0].version = 17
+    model.ir_version = 8
+    external_data_helper.convert_model_to_external_data(
+        model, all_tensors_to_one_file=True, location="c.bin",
+        size_threshold=0)
+    onnx.save_model(model, str(tmp_path / "m.onnx"))
+    loaded = onnx.load(str(tmp_path / "m.onnx"), load_external_data=False)
+    deferred = ws.prepare(loaded, str(tmp_path), quant="fp16", verbose=False)
+    return loaded, deferred, arrays, tmp_path
+
+
+def test_deferred_siblings_merge_into_one_column_concat_payload(tmp_path,
+                                                                 monkeypatch):
+    from onnx2vkop.dag import DAGBasedModel
+    from onnx2vkop import weight_stream as ws
+
+    loaded, deferred, arrays, base = _deferred_model(tmp_path, monkeypatch)
+    m = DAGBasedModel()
+    for init in loaded.graph.initializer:
+        m.initializers[init.name] = init
+    m.deferred_weights = deferred
+    m.weight_base_dir = str(base)
+    m.inputs = [t("X", [1, K], F16)]
+    for wname, e in deferred.items():
+        w = e["dims"][1]
+        nm = wname[1:]                      # Wq -> q
+        m.nodes[nm] = Node("MatMul", nm, {},
+                           [t("X", [1, K], F16), t(wname, [K, w], F16)],
+                           [t(f"Y{nm}", [1, w], F16)])
+        m.nodes[f"c{nm}"] = Node("Relu", f"c{nm}", {},
+                                 [t(f"Y{nm}", [1, w], F16)],
+                                 [t(f"A{nm}", [1, w], F16)])
+    m.outputs = [t(f"A{nm}", [1, w], F16) for nm, w in
+                 (("q", 4), ("k", 3), ("v", 5))]
+    m.build_dependencies()
+
+    assert CombineParallelMatMulPass().apply(m) == 1
+    assert len(only(m, "MatMul")) == 1
+    assert len(only(m, "Split")) == 1
+    merged_name = only(m, "MatMul")[0].inputs[1]["name"]
+    assert merged_name in m.deferred_weights
+    for nm in ("Wq", "Wk", "Wv"):
+        assert nm not in m.deferred_weights
+
+    # The payload writer reproduces np.concatenate(axis=1) byte for byte.
+    import io
+    out = io.BytesIO()
+    e = m.deferred_weights[merged_name]
+    written = ws.write_payload(e, out, str(base), m)
+    # Sorted by node name: k(3), q(4), v(5).
+    want = np.ascontiguousarray(np.concatenate(
+        [arrays[nm] for nm in ("k", "q", "v")], axis=1))
+    assert written == want.nbytes
+    assert out.getvalue() == want.tobytes()
+
+    # The Split's widths are in the same deterministic order as the sources.
+    split = only(m, "Split")[0]
+    assert split.attributes["split"] == [3, 4, 5]
+    names = [o["name"] for o in split.outputs]
+    assert names == ["Yk", "Yq", "Yv"]

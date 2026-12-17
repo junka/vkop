@@ -544,6 +544,42 @@ class _Lowerer:
             attrs["pads"] = pads
         self._lower_generic(_shallow(node, inputs=ins), "Pad", attrs)
 
+    def _emit_edge_pad(self, x, spatial_pads, rank, hint):
+        """A Pad(mode=edge) before an op whose pads were folded into it."""
+        if len(spatial_pads) != 2 * (rank - 2):
+            raise LoweringError(
+                f"pad_mode=1 needs {2 * (rank - 2)} spatial pads for a rank-"
+                f"{rank} tensor, got {list(spatial_pads)}")
+        full = [0, 0] + list(spatial_pads[:rank - 2]) + [0, 0] + \
+            list(spatial_pads[rank - 2:])
+        p = self.i64(full, hint=hint + "_pads")
+        if self.opset >= 11:
+            return self.emit("Pad", [x, p], mode="edge")
+        return self.emit("Pad", [x], mode="edge", pads=full)
+
+    def _lower_Conv(self, node, attrs):
+        if attrs.pop("pad_mode", 0) and attrs.get("pads"):
+            ins = [dict(i) for i in node.inputs]
+            rank = len(node.inputs[0].get("shape") or [])
+            ins[0] = {"name": self._emit_edge_pad(
+                _tname(node.inputs[0]), attrs.pop("pads"), rank, "conv")}
+            self._lower_generic(_shallow(node, inputs=ins), "Conv", attrs)
+            return
+        attrs.pop("pad_mode", None)
+        self._lower_generic(node, "Conv", attrs)
+
+    def _lower_ConvTranspose(self, node, attrs):
+        if attrs.pop("pad_mode", 0) and attrs.get("pads"):
+            ins = [dict(i) for i in node.inputs]
+            rank = len(node.inputs[0].get("shape") or [])
+            ins[0] = {"name": self._emit_edge_pad(
+                _tname(node.inputs[0]), attrs.pop("pads"), rank, "ct")}
+            self._lower_generic(_shallow(node, inputs=ins), "ConvTranspose",
+                                attrs)
+            return
+        attrs.pop("pad_mode", None)
+        self._lower_generic(node, "ConvTranspose", attrs)
+
     def _lower_TopK(self, node, attrs):
         k = attrs.pop("K", None)
         ins = [dict(i) for i in node.inputs]
@@ -658,6 +694,21 @@ class _Lowerer:
         x_td, cos_td, sin_td = node.inputs[0], node.inputs[1], node.inputs[2]
         x = _tname(x_td)
         xs = _tshape(x_td)
+        if "norm_eps" in attrs:
+            # fuse_rmsnorm_into_rotary: a fused RMSNorm runs on X before the
+            # rotation, weight in input[3].
+            if len(node.inputs) < 4:
+                raise LoweringError(
+                    "RotaryEmbedding with norm_eps needs a weight input")
+            eps = self.f32(float(attrs["norm_eps"]))
+            sq = self.emit("Mul", [x, x])
+            ms = self.reduce("ReduceMean", sq, [-1], 1)
+            rstd = self.emit("Reciprocal", [self.emit("Sqrt", [
+                self.emit("Add", [ms, eps])])])
+            x = self.emit("Mul", [self.emit("Mul", [x, rstd]),
+                                  _tname(node.inputs[3])])
+            x_td = {"name": x, "shape": x_td.get("shape"),
+                    "dtype": x_td.get("dtype")}
         comp = int(attrs.get("input_component", -1))
         if comp >= 0:
             x = self.gather_scalar(x, comp, axis=1)        # [S,C,H,D] -> [S,H,D]

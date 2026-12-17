@@ -38,15 +38,29 @@ struct alignas(16) ConvTransposePC {
     int has_bias;
     int ocg; // OC / groups — output channels per group
     int icg; // IC / groups — input  channels per group
+    // 1 = edge-padding folded from Pad(mode=edge): the input is treated as
+    // padded by edge_begin/edge_end replicated samples before the transposed
+    // conv, and out-of-range padded positions read the clamped border.
+    int pad_mode;
+    // Edge-mode pad begin/end per spatial axis, packed (h << 16) | (w & 0xFFFF)
+    // so the 2-D pair fits one int each (ConvTranspose is 1-D/2-D only).
+    int edge_begin;
+    int edge_end;
 };
-// 25 ints = 100 B of fields, rounded to 112 by alignas(16) (Conv2dBufferPC
+// 28 ints = 112 B of fields, rounded to 112 by alignas(16) (Conv2dBufferPC
 // carries the same tail padding). The push-constant range covers the fields;
 // the padding bytes are never read by the shader.
 static_assert(sizeof(ConvTransposePC) == 112,
-              "ConvTransposePC is 25 ints + alignas(16) tail padding");
+              "ConvTransposePC is 28 ints + alignas(16) tail padding");
 static_assert(offsetof(ConvTransposePC, ocg) == 92,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, icg) == 96,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, pad_mode) == 100,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, edge_begin) == 104,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, edge_end) == 108,
               "ConvTransposePC field order drifted from the GLSL block");
 
 } // namespace convtranspose
@@ -92,6 +106,9 @@ class ConvTransposeBuffer : public BufferFactory {
         if (has("pads")) {
             pads_ = parseAttrList(attributes.at("pads"));
             pads_set_ = true;
+        }
+        if (has("pad_mode")) {
+            pad_mode_ = std::stol(attributes.at("pad_mode")) != 0 ? 1 : 0;
         }
         if (has("dilations")) {
             dilations_ = parseAttrList(attributes.at("dilations"));
@@ -288,11 +305,29 @@ class ConvTransposeBuffer : public BufferFactory {
             }
         }
 
+        // Edge-padding folded from Pad(mode=edge): the transposed conv sees
+        // an input of length in + edge_begin + edge_end whose outermost
+        // samples replicate the input border, with NO output cropping. The
+        // padded length is what enters the natural output-size formula; the
+        // pads do not subtract from the output (that is padding applied AFTER
+        // a transposed conv, not before it).
+        const bool edge_mode = pad_mode_ != 0;
+        int edge_begin[kMaxSpatial] = {0, 0};
+        int edge_end[kMaxSpatial] = {0, 0};
+        if (edge_mode) {
+            for (int i = 0; i < spatial; ++i) {
+                edge_begin[i] = pad_begin[i];
+                edge_end[i] = pad_end[i];
+                pad_begin[i] = 0;
+                pad_end[i] = 0;
+            }
+        }
         int out_sp[kMaxSpatial];
         // out = stride*(in-1) + output_padding + dilation*(k-1) + 1
         //       - pad_begin - pad_end
         for (int i = 0; i < spatial; ++i) {
-            out_sp[i] = stride[i] * (in_sp[i] - 1) + out_pad[i] +
+            const int in_eff = in_sp[i] + edge_begin[i] + edge_end[i];
+            out_sp[i] = stride[i] * (in_eff - 1) + out_pad[i] +
                         dil[i] * (K[i] - 1) + 1 - pad_begin[i] - pad_end[i];
         }
 
@@ -431,6 +466,14 @@ class ConvTransposeBuffer : public BufferFactory {
         pc.has_bias = has_bias ? 1 : 0;
         pc.ocg = OCG;
         pc.icg = ICG;
+        pc.pad_mode = pad_mode_;
+        if (rank == 4) {
+            pc.edge_begin = (edge_begin[0] << 16) | (edge_begin[1] & 0xFFFF);
+            pc.edge_end = (edge_end[0] << 16) | (edge_end[1] & 0xFFFF);
+        } else {
+            pc.edge_begin = edge_begin[0] & 0xFFFF;
+            pc.edge_end = edge_end[0] & 0xFFFF;
+        }
 
         submit(&pc, UP_DIV(total, 256), 1, 1);
     }
@@ -442,6 +485,7 @@ class ConvTransposeBuffer : public BufferFactory {
     std::vector<int> kernel_shape_;
     std::vector<int> output_shape_;
     bool pads_set_ = false;
+    int pad_mode_ = 0;
     bool output_shape_set_ = false;
     int groups_ = 1;
     AutoPad auto_pad_ = AutoPad::NOTSET;
