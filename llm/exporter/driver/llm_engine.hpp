@@ -202,14 +202,15 @@ class Engine {
         // round's temporaries overlay instead of each allocating its own.
         // Session-wide, so it is set before LoadModel sizes the plan.
         //
-        // It CANNOT be combined with layer paging, and that is a hard runtime
-        // check rather than a preference: Runtime::Run rejects it because
-        // `reuse_compatible` requires an empty level hook, and paging IS the
-        // level hook. Paging also needs the device settled before each page-in,
-        // which a pool that hands out the same bytes across levels would make
-        // meaningless. So when the caller asked for both, paging wins and this
-        // is skipped with a line saying so -- silently dropping it would leave
-        // whoever reads a slow run guessing.
+        // The runtime now accepts the two together (the seam settles the
+        // device before each page-in and reopens a segment behind a full
+        // barrier, and with shared arena slots the activation pool never
+        // observes a page-in mid-flight). This driver still keeps them apart
+        // when the caller asked for both: paging wins and this is skipped with
+        // a line saying so -- for an LLM decode round the saving is negligible
+        // and keeping one moving part per run makes a slow round easier to
+        // attribute. Silently dropping it would leave whoever reads a slow run
+        // guessing.
         //
         // What it buys here is small by construction: an LLM decode round's
         // activations are well under 1 MiB (core/runtime.cpp's note says as

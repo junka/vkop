@@ -2820,6 +2820,39 @@ void Runtime::apply_alap_levels() {
                  moved, n, nl, level_node_indices_.size());
 }
 
+std::unordered_map<std::string, size_t>
+Runtime::initializer_first_read_levels() {
+    const auto enabled = [](const char *name) {
+        const char *value = std::getenv(name);
+        return value && value[0] != '\0' && value[0] != '0';
+    };
+    if ((enabled("VKOP_ACTIVATION_REUSE") || act_reuse_requested_) &&
+        !alap_applied_) {
+        apply_alap_levels();
+    }
+    std::unordered_map<const ITensor *, std::string> name_of;
+    name_of.reserve(initializers_.size() * 2);
+    for (const auto &kv : initializers_) {
+        if (kv.second) name_of.emplace(kv.second.get(), kv.first);
+    }
+    std::unordered_map<std::string, size_t> out;
+    out.reserve(initializers_.size());
+    for (size_t li = 0; li < level_node_indices_.size(); ++li) {
+        for (size_t ni : level_node_indices_[li]) {
+            if (ni >= node_input_tensors_.size()) continue;
+            for (const auto &t : node_input_tensors_[ni]) {
+                if (!t) continue;
+                auto it = name_of.find(t.get());
+                if (it == name_of.end()) continue;
+                auto ins = out.emplace(it->second, li);
+                if (!ins.second && li < ins.first->second)
+                    ins.first->second = li;
+            }
+        }
+    }
+    return out;
+}
+
 int Runtime::compute_live_levels() {
     const size_t n = node_ops_.size();
     live_levels_ = level_node_indices_.size();
@@ -3663,6 +3696,13 @@ double Runtime::Run() {
     // (video/image DiT, VAE); an LLM decode round's activations are well under
     // 1 MiB. A driver that knows its graph needs it sets it in code, so the
     // run does not depend on the caller exporting a variable.
+    //
+    // A level hook (weight paging) is compatible: the seam below settles the
+    // device before the hook when paged weights share a slot, then reopens a
+    // fresh segment whose leading fullMemoryBarrier orders the re-used
+    // activation slots against earlier levels' dispatches. Nothing about the
+    // pool depends on a level having no side effects -- only the hook itself
+    // must not touch activation buffers.
     const bool activation_reuse =
         enabled("VKOP_ACTIVATION_REUSE") || act_reuse_requested_;
     const char *reuse_level_stat = std::getenv("VKOP_LEVEL_STAT");
@@ -3672,12 +3712,12 @@ double Runtime::Run() {
         !enabled("VKOP_LEVEL_STAT") &&
         !(reuse_level_stat && std::strchr(reuse_level_stat, ',')) &&
         dump_matches_.empty() && !enabled("VKOP_DUMP_NODE") &&
-        !std::getenv("VKOP_NODE_DUMP") && !level_hook_;
+        !std::getenv("VKOP_NODE_DUMP");
     if (activation_reuse && !reuse_compatible) {
         throw std::runtime_error(
             "VKOP_ACTIVATION_REUSE requires the buffer backend and "
-            "does not support replay, tensor dumps, level statistics, "
-            "NaN scan, or a level hook");
+            "does not support replay, tensor dumps, level statistics, or "
+            "NaN scan");
     }
     if (activation_reuse) {
         if (!activation_buffer_pool_) {
@@ -5052,7 +5092,8 @@ double Runtime::Run() {
         // the hook, so no earlier level's dispatches can still be pending. A
         // pager with distinct slots pays nothing (its caller's copies were
         // already ordered correctly), and so does a Runtime told nothing.
-        if (level_hook_) {
+        if (level_hook_ &&
+            (!level_hook_runs_at_ || level_hook_runs_at_(level_idx))) {
             // VKOP_PAGED_NO_SETTLE=1 restores the pre-fix behaviour, so the
             // hazard stays reproducible on demand (core/ArenaSeamPagingCheck.cpp
             // fails 2048/2048 with it set and passes without it).
@@ -5085,6 +5126,12 @@ double Runtime::Run() {
                 // earlier levels EXECUTED before the hook overwrites the slot
                 // they read.
                 dev->wait_all_done();
+                // The device is now idle, so any activation buffer the pool
+                // marked reuse_pending (commands recorded earlier this round)
+                // has executed: clear the flag so a later host write into it
+                // does not pay another device settle.
+                if (activation_reuse && activation_buffer_pool_)
+                    activation_buffer_pool_->mark_device_idle();
             }
             level_hook_(level_idx);
         }

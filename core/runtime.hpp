@@ -143,6 +143,12 @@ class Runtime {
     // Optional per-level seam (set_level_hook). Empty for every driver that
     // does not page, in which case the level loop pays one branch.
     std::function<void(size_t)> level_hook_;
+    // Optional predicate: true for levels at which the hook actually pages a
+    // band. When set, a level outside it skips the hook AND the shared-slot
+    // settle, so a graph whose hook owns only a handful of its many levels
+    // (H3: 52 bands across 1295 levels) pays for neither on the other levels.
+    // Empty means "run the hook at every level" (the historical behaviour).
+    std::function<bool(size_t)> level_hook_runs_at_;
     // Waits a level hook asked the CURRENT level's commands to observe (see
     // add_pending_level_wait), and whether this mode can honour them at all.
     // seam_wait_applied_ dedupes the graph path, where the wait may attach
@@ -774,8 +780,10 @@ class Runtime {
     // null check per level. The hook must not call back into Run(), and must
     // leave the GPU idle when it returns (a synchronous submit+wait), which is
     // what WeightPager::page_in_* does.
-    void set_level_hook(std::function<void(size_t)> hook) {
+    void set_level_hook(std::function<void(size_t)> hook,
+                        std::function<bool(size_t)> runs_at = {}) {
         level_hook_ = std::move(hook);
+        level_hook_runs_at_ = std::move(runs_at);
     }
     // Whether a level hook is installed (so a driver can skip the per-level
     // branch entirely by choosing a different path).
@@ -803,6 +811,14 @@ class Runtime {
     // Number of concurrent levels this graph executes. A pager derives its
     // bands from the same level numbers (WeightPager::add_bands_from_graph).
     size_t level_count() const { return level_node_indices_.size(); }
+    // Weight-paging validation: the earliest level in the schedule the next
+    // Run() will execute that reads each initializer, keyed by initializer
+    // name. If activation reuse is requested, applies the same ALAP level
+    // rewrite Run() performs before its first round, so a paging plan derived
+    // from the file's level table can be checked against what will actually
+    // run. Call after LoadModel() and before the first Run().
+    std::unordered_map<std::string, size_t>
+    initializer_first_read_levels();
 };
 
 } // namespace core

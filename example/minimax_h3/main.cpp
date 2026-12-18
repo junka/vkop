@@ -44,20 +44,25 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/Tensor.hpp"
+#include "core/WeightPager.hpp"
 #include "core/runtime.hpp"
 #include "h3_host.hpp"
 #include "include/logger.hpp"
+#include "model/load.hpp"
 
 #if defined(H3_HAVE_TOKENIZER)
 #include "tokenizer.hpp"
@@ -157,6 +162,12 @@ struct Options {
     int audio_latents = 4;
     bool with_audio = true;
     std::string save_dir;
+    // Body weight layer paging (option 2): "none" (default), "all", or
+    // "float:<MiB>". The paged block weights are read into host RAM once at
+    // startup (`WeightPager::preload_all`) and copied host -> device one
+    // transformer block at a time, so the ~10.5 GiB of block weights occupy a
+    // single-block arena (~207 MiB) on the GPU instead of the whole body.
+    std::string page_weights;
 };
 
 void usage(const char *argv0) {
@@ -189,6 +200,15 @@ void usage(const char *argv0) {
         "  --latent-w N       latent width, multiple of 2 (default 4)\n"
         "  --audio-latents N  audio latents; rows = N*2 (default 4)\n"
         "  --no-audio         run the video-only denoiser variant\n"
+        "  --page-weights W   page the transformer body's per-block weights\n"
+        "                     through one shared VRAM arena instead of holding\n"
+        "                     all 52 blocks (~10.5 GiB) resident. The paged\n"
+        "                     weights are kept in host RAM and copied host ->\n"
+        "                     device one block at a time each step.\n"
+        "                       all        page every block band (smallest VRAM)\n"
+        "                       float:MiB  keep the largest bands resident up\n"
+        "                                  to this budget, page the rest\n"
+        "                       none       off (default: every weight resident)\n"
         "  --save DIR         write outputs to DIR\n"
         "\nAt least one of --transformer / --vae / --text-encoder is required.\n",
         argv0);
@@ -236,6 +256,16 @@ bool parse_args(int argc, char **argv, Options &o) {
                    next_int(argc, argv, i, o.audio_latents)) {
         } else if (a == "--no-audio") {
             o.with_audio = false;
+        } else if (a == "--page-weights" && i + 1 < argc) {
+            o.page_weights = argv[++i];
+            if (o.page_weights != "none" && o.page_weights != "all" &&
+                o.page_weights.rfind("float:", 0) != 0) {
+                std::fprintf(stderr,
+                             "--page-weights expects none, all, or "
+                             "float:<MiB>, got '%s'\n",
+                             o.page_weights.c_str());
+                return false;
+            }
         } else if (a == "--save" && i + 1 < argc) {
             o.save_dir = argv[++i];
         } else {
@@ -899,6 +929,287 @@ void euler_step(std::vector<float> &x, const std::vector<float> &v,
     }
 }
 
+// ---------------------------------------------------------------------------
+// body weight layer paging (--page-weights)
+// ---------------------------------------------------------------------------
+//
+// The H3 body holds 50 `model.transformer_blocks.N` and 2
+// `model.token_refiner.refiner_blocks.N`, each 16 initializers / ~206.7 MiB.
+// Every block weight is read by exactly ONE concurrent level, and each block's
+// reading levels form a contiguous window that does not overlap the next
+// block's window (measured on h3_body_ropefix3.vkopbin: the windows are
+// disjoint even after activation reuse's ALAP level rewrite, and the minimum
+// reading level of every block is unchanged by it). So the 52 blocks become 52
+// page bands named after the level that opens them (`level:<N>`), all 52 share
+// ONE arena region sized to the largest block (the weights inside a block get
+// disjoint slots inside it), and the ~32 MiB of non-block weights
+// (context_embedder, proj_in, norm_out, small shared constants) stay resident.
+//
+// With the pager's host preload, the paged bytes are read from the file into
+// host RAM once at startup; each step then copies block bytes RAM -> pinned
+// staging -> the shared VRAM slot at the level seam (a host memcpy plus one
+// device copy per block instead of re-reading the 11 GiB artifact every step).
+
+struct BodyPager {
+    std::unique_ptr<vkop::core::WeightPager> pager;
+    // band name -> level the hook fires at
+    std::unordered_map<std::string, size_t> band_level;
+    std::vector<std::pair<std::string, size_t>> bands_by_level;
+    size_t paged_bytes = 0;
+    size_t host_bytes = 0;
+    size_t resident_bytes = 0;
+    size_t resident_weights = 0;
+    size_t n_weights = 0;
+    double preload_ms = 0.0;
+    double preload_gbps = 0.0;
+};
+
+// "model.transformer_blocks.7.attn.to_q.weight" -> "model.transformer_blocks.7"
+std::string h3_block_key(const std::string &name) {
+    const size_t p = name.find("_blocks.");
+    if (p == std::string::npos) return std::string();
+    size_t e = p + 8; // "_blocks."
+    const size_t digits = e;
+    while (e < name.size() && name[e] >= '0' && name[e] <= '9') ++e;
+    if (e == digits || e >= name.size() || name[e] != '.') return std::string();
+    return name.substr(0, e);
+}
+
+// Build the paging plan from the artifact alone (before LoadModel), preload
+// the paged weights into host RAM, and register the shared arena plan on `rt`.
+// Returns an empty BodyPager when paging is off or nothing is paged.
+BodyPager plan_body_paging(const Options &opt,
+                           const std::shared_ptr<VulkanCommandPool> &pool,
+                           std::shared_ptr<Runtime> &rt) {
+    BodyPager out;
+    if (opt.page_weights.empty() || opt.page_weights == "none") return out;
+
+    vkop::load::VkModel model(opt.transformer_path);
+    std::unordered_map<std::string, size_t> level_of_node;
+    level_of_node.reserve(model.nodes.size() * 2);
+    for (size_t li = 0; li < model.concurrent_execution_levels.size(); ++li) {
+        for (const auto &n : model.concurrent_execution_levels[li]) {
+            level_of_node[n] = li;
+        }
+    }
+    // weight name -> the set of levels that read it
+    std::unordered_map<std::string, std::vector<size_t>> readers;
+    for (const auto &n : model.nodes) {
+        auto it = level_of_node.find(n.name);
+        if (it == level_of_node.end()) continue;
+        for (const auto &in : n.inputs) {
+            if (model.initializers.count(in.name) == 0) continue;
+            auto &v = readers[in.name];
+            if (std::find(v.begin(), v.end(), it->second) == v.end()) {
+                v.push_back(it->second);
+            }
+        }
+    }
+
+    // Group block weights by block. A weight read by more than one level
+    // (or read by none) cannot belong to a single-shot band: keep it resident.
+    std::unordered_map<std::string, std::vector<std::string>> blocks;
+    std::vector<std::string> block_order;
+    for (const auto &kv : model.initializers) {
+        const std::string key = h3_block_key(kv.first);
+        auto rit = readers.find(kv.first);
+        if (key.empty() || rit == readers.end() || rit->second.size() != 1) {
+            out.resident_bytes += static_cast<size_t>(kv.second.size);
+            ++out.resident_weights;
+            continue;
+        }
+        if (blocks.find(key) == blocks.end()) block_order.push_back(key);
+        blocks[key].push_back(kv.first);
+    }
+    if (blocks.empty()) {
+        std::printf("  paging: no single-level block weights found; "
+                    "nothing to page\n");
+        return out;
+    }
+
+    // Block -> band "level:<min reader level>". Two blocks opening at the same
+    // level would share one hook trigger and overwrite each other's slot;
+    // refuse rather than guess.
+    auto pager = std::make_unique<vkop::core::WeightPager>(rt, pool);
+    std::unordered_map<std::string, std::string> group_of_block;
+    std::unordered_map<size_t, std::string> block_of_level;
+    for (const auto &key : block_order) {
+        size_t trig = std::numeric_limits<size_t>::max();
+        for (const auto &w : blocks[key]) {
+            trig = std::min(trig, readers.at(w).front());
+        }
+        const std::string g = "level:" + std::to_string(trig);
+        if (block_of_level.count(trig) != 0) {
+            throw std::runtime_error(
+                "paging: blocks " + block_of_level[trig] + " and " + key +
+                " both open at level " + std::to_string(trig) +
+                "; the level-seam schedule cannot page both");
+        }
+        block_of_level[trig] = key;
+        group_of_block[key] = g;
+    }
+    // Declare in ascending trigger order so declaration order = file/schedule
+    // order and the band list is deterministic.
+    std::vector<std::pair<size_t, std::string>> ordered_blocks;
+    ordered_blocks.reserve(block_order.size());
+    for (const auto &kv : block_of_level) ordered_blocks.emplace_back(kv.first, kv.second);
+    std::sort(ordered_blocks.begin(), ordered_blocks.end());
+    for (const auto &[trig, key] : ordered_blocks) {
+        const std::string &g = group_of_block[key];
+        for (const auto &w : blocks[key]) {
+            const auto &init = model.initializers.at(w);
+            vkop::core::PagedSource s;
+            s.name = w;
+            s.path = opt.transformer_path;
+            s.offset = model.initializer_file_offset +
+                       model.initializer_offsets.at(w);
+            s.size = init.size;
+            s.group = g;
+            pager->add(std::move(s));
+        }
+        out.band_level[g] = trig;
+    }
+
+    // --page-weights float:MiB keeps the largest bands resident up to budget;
+    // "all" keeps none.
+    size_t budget = 0;
+    if (opt.page_weights.rfind("float:", 0) == 0) {
+        const double mb = std::atof(opt.page_weights.c_str() + 6);
+        budget = mb > 0.0 ? static_cast<size_t>(mb * 1048576.0) : 0;
+    }
+    if (budget > 0) {
+        auto bands = pager->group_bytes();
+        std::sort(bands.begin(), bands.end(),
+                  [](const auto &a, const auto &b) {
+                      return a.second > b.second;
+                  });
+        size_t kept = 0, kept_n = 0;
+        for (const auto &b : bands) {
+            if (kept + b.second > budget) break;
+            kept += b.second;
+            ++kept_n;
+            pager->drop_group(b.first);
+            out.band_level.erase(b.first);
+        }
+        if (kept_n > 0) {
+            out.resident_bytes += kept;
+            out.resident_weights += kept_n;
+            std::printf("  paging: %zu largest band(s) (%.1f MiB) kept "
+                        "resident under a %.1f MiB budget\n",
+                        kept_n, kept / 1048576.0, budget / 1048576.0);
+        }
+    }
+    if (pager->size() == 0) {
+        std::printf("  paging: every block band fits the budget; nothing "
+                    "paged\n");
+        return out;
+    }
+
+    out.paged_bytes = 0;
+    for (const auto &b : pager->band_bytes()) out.paged_bytes += b.second;
+    out.n_weights = pager->size();
+    out.bands_by_level.clear();
+    for (const auto &kv : out.band_level) {
+        out.bands_by_level.emplace_back(kv.first, kv.second);
+    }
+    std::sort(out.bands_by_level.begin(), out.bands_by_level.end(),
+              [](const auto &a, const auto &b) { return a.second < b.second; });
+
+    // Keep the paged weights in host RAM so each step's page-in is a copy out
+    // of RAM instead of a pread from the 11 GiB file. The host-visible
+    // VkBuffer form lets the device copy straight from system memory, so a
+    // step pays the bus transfer only (no per-band host memcpy into staging).
+    // VKOP_H3_PAGING_HOST_MEM=1 keeps the plain malloc home instead (memcpy
+    // into pinned staging per band), e.g. when the driver's host-visible
+    // allocation falls in a BAR window instead of a host heap.
+    const bool plain_host =
+        std::getenv("VKOP_H3_PAGING_HOST_MEM") != nullptr &&
+        std::getenv("VKOP_H3_PAGING_HOST_MEM")[0] == '1';
+    const auto t0 = std::chrono::steady_clock::now();
+    out.host_bytes = plain_host ? pager->preload_all()
+                                : pager->preload_host_visible();
+    const auto t1 = std::chrono::steady_clock::now();
+    out.preload_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    out.preload_gbps =
+        out.preload_ms > 0.0
+            ? (static_cast<double>(out.host_bytes) / 1e9) /
+                  (out.preload_ms / 1e3)
+            : 0.0;
+
+    vkop::core::PagedArenaPlan plan;
+    plan.names = pager->names();
+    // All bands reuse ONE region; the weights INSIDE a band get disjoint
+    // offsets (they are live together).
+    plan.share_slots = true;
+    plan.slot_of = pager->slot_groups();
+    rt->set_paged_initializers(std::move(plan));
+    out.pager = std::move(pager);
+    return out;
+}
+
+// After LoadModel: bind the pager to the runtime's level seam and check the
+// plan against the schedule the runtime will actually run (with activation
+// reuse's ALAP rewrite already applied). Fail-closed: a band whose weights
+// are read outside [trigger, next trigger) would read stale bytes silently.
+void attach_body_paging(BodyPager &bp, std::shared_ptr<Runtime> &rt,
+                        size_t &calls, size_t &bytes, double &host_ms,
+                        double &dev_ms) {
+    if (!bp.pager) return;
+    bp.pager->attach_to(rt, [&](const vkop::core::PageStats &s) {
+        ++calls;
+        bytes += s.bytes;
+        host_ms += s.host_ms;
+        dev_ms += s.device_ms;
+        static const bool verbose =
+            std::getenv("VKOP_H3_PAGING_VERBOSE") != nullptr;
+        if (verbose) {
+            std::printf("    page-in %zu B (%.1f MiB, host %.1f + dev %.1f "
+                        "ms)\n",
+                        s.bytes, s.bytes / 1048576.0, s.host_ms, s.device_ms);
+        }
+    });
+    const auto paged = rt->unloaded_initializers();
+    if (paged.size() != bp.n_weights) {
+        throw std::runtime_error(
+            "paging: LoadModel routed " + std::to_string(paged.size()) +
+            " of " + std::to_string(bp.n_weights) +
+            " paged weight(s) into the arena");
+    }
+    // Validate band windows against the runtime's (post-ALAP) schedule.
+    const auto first_read = rt->initializer_first_read_levels();
+    const auto &bands = bp.bands_by_level; // ascending level
+    const auto slot_of = bp.pager->slot_groups();
+    for (const auto &kv : slot_of) {
+        auto bit = bp.band_level.find(kv.second);
+        if (bit == bp.band_level.end()) {
+            throw std::runtime_error("paging: weight '" + kv.first +
+                                     "' has unknown band '" + kv.second + "'");
+        }
+        auto fit = first_read.find(kv.first);
+        if (fit == first_read.end()) {
+            throw std::runtime_error(
+                "paging: weight '" + kv.first + "' is not read by any level");
+        }
+        size_t hi = std::numeric_limits<size_t>::max();
+        for (const auto &b : bands) {
+            if (b.second > bit->second) {
+                hi = b.second;
+                break;
+            }
+        }
+        if (fit->second < bit->second || fit->second >= hi) {
+            throw std::runtime_error(
+                "paging: weight '" + kv.first + "' first read at level " +
+                std::to_string(fit->second) + " is outside its band's window [" +
+                std::to_string(bit->second) + ", " +
+                std::to_string(hi) +
+                "); activation-reuse ALAP moved a reader across a band "
+                "boundary -- the paging plan does not match this schedule");
+        }
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1291,7 +1602,28 @@ int main(int argc, char **argv) {
             // Conv3d/MatMul/all the vector ops below live on the buffer
             // backend; the image backend has no 5-D conv.
             rt->set_backend_buffer(true);
+            // Layer paging: plan before LoadModel (the arena is allocated
+            // there), attach the per-level hook after. Off by default.
+            BodyPager bp =
+                plan_body_paging(opt, pool, rt);
             rt->LoadModel();
+            size_t page_calls = 0, page_bytes = 0;
+            double page_host_ms = 0.0, page_dev_ms = 0.0;
+            if (bp.pager) {
+                attach_body_paging(bp, rt, page_calls, page_bytes, page_host_ms,
+                                   page_dev_ms);
+                std::printf(
+                    "  paging: %zu band(s), %zu weight(s), %.1f MiB paged, "
+                    "arena %.1f MiB, host preload %.1f MiB in %.0f ms "
+                    "(%.1f GB/s); %zu weight(s) %.1f MiB resident\n",
+                    bp.band_level.size(), bp.n_weights,
+                    bp.paged_bytes / 1048576.0,
+                    rt->paged_arena() ? rt->paged_arena()->getSize() / 1048576.0
+                                      : 0.0,
+                    bp.host_bytes / 1048576.0, bp.preload_ms,
+                    bp.preload_gbps,
+                    bp.resident_weights, bp.resident_bytes / 1048576.0);
+            }
 
             const size_t n_vid =
                 static_cast<size_t>(l.n_video) * kVideoFeatureDim;
@@ -1309,24 +1641,21 @@ int main(int argc, char **argv) {
                 prompt_embeds.empty()
                     ? random_f32(n_txt, -1.0F, 1.0F, 0x9abcu)
                     : prompt_embeds;
-            // A real checkpoint supplies EVERY timestep's row here; the sampler
-            // selects one per step by uploading global `timestep_indices` (the
-            // same indices that address the prelude-built adaln tables, so
-            // `timestep_indices * 3 + token_tags` lands on the right table
-            // rows). The synthetic path uploads its single row.
-            const std::vector<float> temb =
-                real_temb.empty() ? make_temb(1, 0xdef0u) : real_temb;
-
             upload_float(rt, pool, "hidden_states", video,
                          {1, static_cast<uint32_t>(l.n_video), kVideoFeatureDim});
             upload_float(rt, pool, "encoder_hidden_states", text,
                          {1, static_cast<uint32_t>(l.n_text),
                           static_cast<uint32_t>(kTextFeatureDim)});
-            upload_float(rt, pool, "temb", temb,
-                         {static_cast<uint32_t>(temb.size() / kTembDim),
-                          static_cast<uint32_t>(kTembDim)});
-            upload_i64(rt, pool, "timestep_indices", l.timestep_indices,
-                       {static_cast<uint32_t>(l.seq)});
+            // With a real checkpoint, `temb` and the adaln tables are sliced
+            // and uploaded per step (see the step loop): each step only reads
+            // the 1-2 distinct timesteps it visits. The synthetic path has a
+            // single row and uploads it once here.
+            if (real_temb.empty()) {
+                const std::vector<float> temb = make_temb(1, 0xdef0u);
+                upload_float(rt, pool, "temb", temb, {1, kTembDim});
+                upload_i64(rt, pool, "timestep_indices", l.timestep_indices,
+                           {static_cast<uint32_t>(l.seq)});
+            }
             upload_i64(rt, pool, "token_tags", l.token_tags,
                        {static_cast<uint32_t>(l.seq)});
             upload_float(rt, pool, "position_ids", l.position_ids,
@@ -1336,15 +1665,21 @@ int main(int argc, char **argv) {
             upload_i64(rt, pool, "text_indices", l.text_indices,
                        {static_cast<uint32_t>(l.n_text)});
 
-            // The sliced denoiser's adaln tables. Uploaded ONCE: the tables
-            // span every timestep the sampler visits, and `timestep_indices`
-            // (uploaded per step below) is what selects rows out of them.
+            // The sliced denoiser's adaln tables. Uploaded PER STEP: each
+            // step reads only its 1-2 distinct timesteps (3-6 rows), so the
+            // device buffers stay at that size instead of holding all 99
+            // timesteps x 3 modalities x 50 blocks (~0.9 GB of bf16). The
+            // host tables shrink to bf16 too (~1.8 GiB -> ~0.9 GiB).
             //
             // A body that expects a table the prelude did not build reads
             // whatever the runtime left in the buffer -- measured all zeros,
             // which zeroes AdaLN's shift/scale/gate and silently removes both
             // the timestep and the conditioning from every block. That is not
             // a crash, so it has to be checked here.
+            bool adaln_bf16 = false;
+            std::vector<std::vector<uint16_t>> adaln_tables_bf16; // [block]
+            std::vector<std::vector<uint32_t>> adaln_dims;        // [block]
+            int adaln_step_rows_max = 0;
             if (!adaln_tables.empty()) {
                 // The sampler's row count is the number of DISTINCT timesteps it
                 // visits. The tables hold one timestep per modality block, so
@@ -1362,6 +1697,17 @@ int main(int argc, char **argv) {
                             step_row_offset[static_cast<size_t>(steps)]) +
                         "; the two disagree on the timestep grid");
                 }
+                auto probe0 = rt->GetInput("adaln_table_0");
+                if (!probe0) {
+                    throw std::runtime_error(
+                        "prelude built " + std::to_string(adaln_tables.size()) +
+                        " table(s) but this denoiser has no graph input "
+                        "`adaln_table_0`; the prelude and the body come from "
+                        "different splits");
+                }
+                adaln_bf16 =
+                    probe0->elem_kind() == vkop::core::ElemKind::kBFloat16;
+                const size_t per_row = static_cast<size_t>(6 * kHidden);
                 for (size_t b = 0; b < adaln_tables.size(); ++b) {
                     const std::string name = "adaln_table_" + std::to_string(b);
                     auto probe = rt->GetInput(name);
@@ -1373,20 +1719,42 @@ int main(int argc, char **argv) {
                             "`; the prelude and the body come from different "
                             "splits");
                     }
-                    // Shape the upload like the body declares it ([T, 6, h]),
-                    // not like the prelude emits it ([T, 6*h]): the element
-                    // count is identical and the body's own dims are what its
-                    // `Shape(adaln_table_b)` slice arithmetic reads.
+                    // Shape each step's upload like the body declares it
+                    // ([rows, 6, h]), not like the prelude emits it
+                    // ([rows, 6*h]): the element count is identical and the
+                    // body's own dims are what its `Shape(adaln_table_b)`
+                    // slice arithmetic reads.
                     std::vector<uint32_t> dims;
-                    dims.push_back(static_cast<uint32_t>(adaln_rows));
                     const auto in_shape = probe->getShape();
+                    dims.push_back(0); // rows, filled in per step
                     for (size_t d = 1; d < in_shape.size(); ++d) {
                         dims.push_back(static_cast<uint32_t>(in_shape[d]));
                     }
-                    upload_float(rt, pool, name, adaln_tables[b], dims);
+                    adaln_dims.push_back(dims);
+                    // Preallocate to the widest step so ResizeInput never
+                    // churns a VkBuffer between 3-row and 6-row steps.
+                    adaln_step_rows_max =
+                        std::max(adaln_step_rows_max,
+                                 *std::max_element(step_row_count.begin(),
+                                                   step_row_count.end()) *
+                                     adaln_modalities);
+                    // Convert to bf16 once here and free the fp32 copy so the
+                    // host tables take half the memory (~1.8 GiB -> ~0.9 GiB).
+                    if (adaln_bf16) {
+                        std::vector<uint16_t> bits(adaln_tables[b].size());
+                        for (size_t i = 0; i < bits.size(); ++i) {
+                            bits[i] = static_cast<uint16_t>(
+                                vkop::core::float_to_bf16(adaln_tables[b][i]));
+                        }
+                        adaln_tables_bf16.push_back(std::move(bits));
+                        std::vector<float>().swap(adaln_tables[b]);
+                    }
                 }
-                std::printf("  adaln: %zu table(s) x %d row(s) uploaded\n",
-                            adaln_tables.size(), adaln_rows);
+                std::printf(
+                    "  adaln: %zu table(s) per step, max %d row(s) x %d "
+                    "wide (%s)\n",
+                    adaln_tables.size(), adaln_step_rows_max,
+                    static_cast<int>(per_row), adaln_bf16 ? "bf16" : "fp32");
             } else if (rt->GetInput("adaln_table_0")) {
                 // The body was sliced but no prelude was given. Every block's
                 // modulation would be whatever the buffer happened to hold.
@@ -1420,33 +1788,97 @@ int main(int argc, char **argv) {
 
             for (int step = 0; step < steps; ++step) {
                 if (real_mlp) {
-                    // `temb` holds every distinct timestep and the adaln tables
-                    // hold three rows (one per modality) per timestep, so the
-                    // per-step `timestep_indices` MUST be global: local 0/1
-                    // would re-select timestep 0's rows from both the adaln
-                    // tables and `temb` on every step, freezing AdaLN
-                    // modulation at t=0 while the scheduler walks to t=1 (the
-                    // observed symptom: a 1-step run is right because its
-                    // offset is 0, a 50-step run never denoises).
+                    // Slice this step's rows out of the prelude tables and
+                    // `temb`: the distinct timesteps of step `step` are
+                    // `step_row_offset[step] .. +step_row_count[step]`, and
+                    // each timestep owns `adaln_modalities` table rows. Index
+                    // `timestep_indices` is local to this step's slice: video/
+                    // text select row 0, audio selects `audio_row_index[step]`
+                    // (0 or 1). The per-step `temb` slice feeds the norm_out
+                    // head the same way.
                     const int off = step_row_offset[static_cast<size_t>(step)];
-                    // `build_row_timesteps`: text inherits the video row (0);
-                    // the audio rows take their own when the two differ.
+                    const int cnt = step_row_count[static_cast<size_t>(step)];
                     std::vector<int64_t> idx = l.timestep_indices;
-                    for (size_t k = 0; k < idx.size(); ++k) {
-                        idx[k] += off;
-                    }
                     for (int r : l.audio_indices) {
                         idx[static_cast<size_t>(r)] =
-                            off + audio_row_index[static_cast<size_t>(step)];
+                            audio_row_index[static_cast<size_t>(step)];
                     }
                     upload_i64(rt, pool, "timestep_indices", idx,
                                {static_cast<uint32_t>(l.seq)});
+
+                    const size_t n_rows =
+                        static_cast<size_t>(cnt) * kTembDim;
+                    const size_t temb_off = static_cast<size_t>(off) * kTembDim;
+                    std::vector<float> temb_step(
+                        real_temb.begin() + static_cast<std::ptrdiff_t>(temb_off),
+                        real_temb.begin() +
+                            static_cast<std::ptrdiff_t>(temb_off + n_rows));
+                    upload_float(rt, pool, "temb", temb_step,
+                                 {static_cast<uint32_t>(cnt),
+                                  static_cast<uint32_t>(kTembDim)});
+
+                    if (!adaln_tables.empty()) {
+                        // Tables are stored row-major at the prelude's row
+                        // width `6 * kHidden` (one row per modality): a
+                        // timestep owns `adaln_modalities` consecutive rows.
+                        const size_t per_row = static_cast<size_t>(6 * kHidden);
+                        const size_t elem_off =
+                            static_cast<size_t>(off) * adaln_modalities * per_row;
+                        const size_t elem_cnt =
+                            static_cast<size_t>(cnt) * adaln_modalities * per_row;
+                        const uint32_t rows_here =
+                            static_cast<uint32_t>(cnt * adaln_modalities);
+                        if (adaln_bf16) {
+                            for (size_t b = 0; b < adaln_tables_bf16.size();
+                                 ++b) {
+                                const std::string name =
+                                    "adaln_table_" + std::to_string(b);
+                                std::vector<uint32_t> dims = adaln_dims[b];
+                                dims[0] = rows_here;
+                                upload<uint16_t>(
+                                    rt, pool, name,
+                                    std::vector<uint16_t>(
+                                        adaln_tables_bf16[b].begin() +
+                                            static_cast<std::ptrdiff_t>(elem_off),
+                                        adaln_tables_bf16[b].begin() +
+                                            static_cast<std::ptrdiff_t>(
+                                                elem_off + elem_cnt)),
+                                    dims);
+                            }
+                        } else {
+                            for (size_t b = 0; b < adaln_tables.size(); ++b) {
+                                const std::string name =
+                                    "adaln_table_" + std::to_string(b);
+                                std::vector<uint32_t> dims = adaln_dims[b];
+                                dims[0] = rows_here;
+                                upload<float>(
+                                    rt, pool, name,
+                                    std::vector<float>(
+                                        adaln_tables[b].begin() +
+                                            static_cast<std::ptrdiff_t>(elem_off),
+                                        adaln_tables[b].begin() +
+                                            static_cast<std::ptrdiff_t>(
+                                                elem_off + elem_cnt)),
+                                    dims);
+                            }
+                        }
+                    }
                 }
+                const size_t pc0 = page_calls, pb0 = page_bytes;
+                const double ph0 = page_host_ms, pd0 = page_dev_ms;
                 auto ms = rt->Run();
                 std::printf("  step %d/%d  t=%.4f sigma=%.4f->%.4f  run %.1f ms\n",
                             step + 1, steps, 1.0F - sigmas[static_cast<size_t>(step)],
                             sigmas[static_cast<size_t>(step)],
                             sigmas[static_cast<size_t>(step) + 1], ms);
+                if (page_calls != pc0) {
+                    std::printf("    paged %zu band(s), %.1f MiB in %.1f ms "
+                                "(host %.1f + dev %.1f)\n",
+                                page_calls - pc0,
+                                (page_bytes - pb0) / 1048576.0,
+                                (page_host_ms - ph0) + (page_dev_ms - pd0),
+                                page_host_ms - ph0, page_dev_ms - pd0);
+                }
 
                 auto s = rt->GetOutput("sample");
                 if (!s) {
