@@ -6088,7 +6088,7 @@ class MatMulBuffer : public BufferFactory {
         const core::ElemKind ck = outputs[0]->elem_kind();
         cuda::GemmDType dt = cuda::GemmDType::kF16;
         bool dense16 = false, byte = false, nvfp4 = false, nib_grp = false;
-        bool s8x8 = false;
+        bool s8x8 = false, f8x8 = false;
         if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
@@ -6107,6 +6107,21 @@ class MatMulBuffer : public BufferFactory {
             // a_scale and the per-column weight scale both ride the epilogue.
             dt = cuda::GemmDType::kS8xS8;
             s8x8 = true;
+        } else if (ak == core::ElemKind::kFloat8E4M3FN &&
+                   bk == core::ElemKind::kFloat8E4M3FN &&
+                   ck == core::ElemKind::kFloat16) {
+            // fp8 x fp8 (fp8a8): the converter's Fp8A8ActivationFold leaves
+            // both operands one-byte E4M3 and the per-tensor activation scale
+            // in the node's `a_scale` attribute. The mma is the 8-bit
+            // m16n8k32 fp32 form; both B layouts are staged ([K][N] is the
+            // exported weight, [N][K] the raw checkpoint one).
+            dt = cuda::GemmDType::kE4M3xE4M3;
+            f8x8 = true;
+        } else if (ak == core::ElemKind::kFloat8E5M2 &&
+                   bk == core::ElemKind::kFloat8E5M2 &&
+                   ck == core::ElemKind::kFloat16) {
+            dt = cuda::GemmDType::kE5M2xE5M2;
+            f8x8 = true;
         } else if ((ak == core::ElemKind::kFloat16 ||
                     ak == core::ElemKind::kBFloat16) &&
                    (ck == core::ElemKind::kFloat16 ||
@@ -6191,11 +6206,29 @@ class MatMulBuffer : public BufferFactory {
             s8x8_blocks < 96 && w8a8_enabled &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
-        if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok) ||
+        // fp8 x fp8: the same [A, B, scale] operand set as the byte arm, with
+        // the activation scale from the converter's `a_scale` attribute
+        // (absent means no fold ran, which would leave A un-dequantized --
+        // decline). Both B layouts are served; there is no block-count cap and
+        // no W8A8 opt-in because an fp8 A has no other CUDA consumer, and the
+        // Vulkan kCoopmatFp8 route remains the fallback when this declines.
+        // VKOP_CUDA_FP8X8=0 keeps the Vulkan kCoopmatFp8 route for A/B runs
+        // (default on; the arm is the same mma class as the Vulkan sea of
+        // 16x16x32 tiles with a 128x128 cp.async pipeline and split-K).
+        static const bool f8x8_enabled = [] {
+            const char *e = std::getenv("VKOP_CUDA_FP8X8");
+            return !(e && std::atoi(e) == 0);
+        }();
+        const bool f8x8_ok =
+            f8x8 && f8x8_enabled && !col_bias_ && n_ops == 3 && has_a_scale_ &&
+            scale_index < inputs.size() && inputs[scale_index] != nullptr &&
+            inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok &&
+             !f8x8_ok) ||
             (weight_4bit && !nvfp4 && !nib_grp) ||
-            (transB_ && !tb_ok && !s8x8_ok) || rank_b != 2 ||
+            (transB_ && !tb_ok && !s8x8_ok && !f8x8_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
-            gelu_ || batch < 1 || rows < min_rows || !supported) {
+            gelu_ || batch < 1 || (rows < min_rows && !f8x8_ok) || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
             // reached (the shape/feature gates above are numerous).
@@ -6247,15 +6280,17 @@ class MatMulBuffer : public BufferFactory {
         // build (its A and output are bf16, the weight a code). The dense
         // 16-bit pair already carries the type in `dtype` (kBF16), so the flag
         // is meaningless there and stays false.
-        g.act_bf16 = act_bf16 && !dense16 && !s8x8;
+        g.act_bf16 = act_bf16 && !dense16 && !s8x8 && !f8x8;
         // B is the checkpoint's [N, K]. The dense 16-bit pair reads it through
         // the kernel's [N][K] staging walk (trans_b); int8 x int8 needs the
         // same layout and always takes it, so its handle is picked by the dtype
-        // and trans_b stays false (gemm_handle diverts kS8xS8 first).
-        g.trans_b = tb_ok;
-        // int8 x int8's per-tensor activation scale (the fold's a_scale). It
-        // rides the launch by value; the other dtypes leave it at 1.0.
-        if (s8x8) g.a_scale = a_scale_;
+        // and trans_b stays false (gemm_handle diverts kS8xS8 first). fp8 x
+        // fp8 has both walks and passes transB_ through.
+        g.trans_b = tb_ok || (f8x8_ok && transB_);
+        // int8 x int8's and fp8 x fp8's per-tensor activation scale (the
+        // fold's a_scale). It rides the launch by value; the other dtypes
+        // leave it at 1.0.
+        if (s8x8 || f8x8) g.a_scale = a_scale_;
         // The scale table's K group: 16 for NVFP4's e4m3 blocks, the weight's
         // group for int4/uint4/nf4 (the kernel walks [K/group][N]).
         if (nvfp4) g.group = 16;
@@ -6318,7 +6353,7 @@ class MatMulBuffer : public BufferFactory {
         g.c = c->getDeviceAddress();
         if (!g.a || !g.b || !g.c) return false;
 
-        if (byte || s8x8) {
+        if (byte || s8x8 || f8x8) {
             // The per-output-column dequant scale (fp32[N]), which int8 x int8
             // also takes (it multiplies the rest in the epilogue). objs_ holds
             // [output, A, B] at this point and the scale is not yet bound, so
@@ -6460,6 +6495,8 @@ class MatMulBuffer : public BufferFactory {
             : dt == cuda::GemmDType::kUint4 ? "cuda_uint4"
             : dt == cuda::GemmDType::kNf4   ? "cuda_nf4"
             : dt == cuda::GemmDType::kS8xS8 ? "cuda_s8x8"
+            : dt == cuda::GemmDType::kE4M3xE4M3 ? "cuda_e4m3x8"
+            : dt == cuda::GemmDType::kE5M2xE5M2 ? "cuda_e5m2x8"
                                             : "cuda_f16";
         // The [N][K] arm is named, not folded into cuda_f16: it is the same
         // arithmetic down a different staging walk, so a benchmark or a diag
@@ -6471,7 +6508,7 @@ class MatMulBuffer : public BufferFactory {
             snprintf(tag, sizeof(tag), "%s_tc", base);
         else if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
-        else if (tb_ok)
+        else if (tb_ok || (f8x8 && transB_))
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_tb_sk" : "%s_tb", base);
         else
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);

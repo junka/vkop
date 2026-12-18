@@ -78,6 +78,11 @@ constexpr int kSmemBytesNvfp4 = 36864;
 // int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
 // = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
 constexpr int kSmemBytesS8x8 = 24576;
+// fp8 x fp8: the s8x8 plane staging (A 4K + B 4K per stage, 3 stages = 24 KiB)
+// plus, for the [K][N] (transB=0) walk, a raw [BK][BN] staging tile per stage
+// (4K) = 36 KiB. Both fit a 48 KiB-class device's default dynamic limit.
+constexpr int kSmemBytesF8x8 = 24576;
+constexpr int kSmemBytesF8x8Tb = 36864;
 
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() {
@@ -322,11 +327,14 @@ struct Module {
     VkCudaFunctionNV qbf_nv[kNQ] = {};
     VkCudaFunctionNV tb_nv[2] = {};
     VkCudaFunctionNV s8x8_nv = VK_NULL_HANDLE;
+    // fp8 x fp8: [K][N] / [N][K] x e4m3 / e5m2, optional like s8x8.
+    VkCudaFunctionNV f8x8_nv[2][2] = {};
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
     VkCuFunctionNVX qbf_nvx[kNQ] = {};
     VkCuFunctionNVX tb_nvx[2] = {};
     VkCuFunctionNVX s8x8_nvx = VK_NULL_HANDLE;
+    VkCuFunctionNVX f8x8_nvx[2][2] = {};
     VkCuFunctionNVX red_nvx[2] = {};
 
     // TMA entries (fp16, bf16), loaded from the second module only when the
@@ -348,7 +356,21 @@ struct Module {
     VkCuFunctionNVX attn_nvx = VK_NULL_HANDLE;
     VkCudaFunctionNV attn_comb_nv = VK_NULL_HANDLE;
     VkCuFunctionNVX attn_comb_nvx = VK_NULL_HANDLE;
+    // fp8 variants: E4M3 KV cache and E4M3 Q/K/V operands. Optional (older
+    // blobs lack them), leaving the Vulkan route in place.
+    VkCudaFunctionNV attn_f8cache_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_f8cache_nvx = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_f8ops_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_f8ops_nvx = VK_NULL_HANDLE;
     bool attn_ok = false;
+    const void *attn_f8cache_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_f8cache_nvx)
+                   : reinterpret_cast<const void *>(attn_f8cache_nv);
+    }
+    const void *attn_f8ops_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_f8ops_nvx)
+                   : reinterpret_cast<const void *>(attn_f8ops_nv);
+    }
     const void *attn_handle() const {
         return nvx ? reinterpret_cast<const void *>(attn_nvx)
                    : reinterpret_cast<const void *>(attn_nv);
@@ -419,6 +441,12 @@ struct Module {
         if (dt == GemmDType::kS8xS8)
             return nvx ? reinterpret_cast<const void *>(s8x8_nvx)
                        : reinterpret_cast<const void *>(s8x8_nv);
+        if (dt == GemmDType::kE4M3xE4M3 || dt == GemmDType::kE5M2xE5M2) {
+            const int fi = dt == GemmDType::kE5M2xE5M2 ? 1 : 0;
+            const int ti = trans_b ? 1 : 0;
+            return nvx ? reinterpret_cast<const void *>(f8x8_nvx[ti][fi])
+                       : reinterpret_cast<const void *>(f8x8_nv[ti][fi]);
+        }
         if (act_bf16) {
             const int q = qbf_idx(dt);
             if (q < 0) return nullptr;
@@ -495,8 +523,14 @@ bool load_attn_module_nv(VkDevice vk, Module &m, PFN_vkCreateCudaModuleNV CM,
         }
         return true;
     };
-    return mk("vkop_attn_decode_f16", &m.attn_nv) &&
-           mk("vkop_attn_combine_f16", &m.attn_comb_nv);
+    if (!mk("vkop_attn_decode_f16", &m.attn_nv) ||
+        !mk("vkop_attn_combine_f16", &m.attn_comb_nv))
+        return false;
+    if (!mk("vkop_attn_decode_f16_f8cache", &m.attn_f8cache_nv))
+        m.attn_f8cache_nv = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_decode_f8", &m.attn_f8ops_nv))
+        m.attn_f8ops_nv = VK_NULL_HANDLE;
+    return true;
 }
 
 bool load_attn_module_nvx(VkDevice vk, Module &m, PFN_vkCreateCuModuleNVX CM,
@@ -525,8 +559,14 @@ bool load_attn_module_nvx(VkDevice vk, Module &m, PFN_vkCreateCuModuleNVX CM,
         }
         return true;
     };
-    return mk("vkop_attn_decode_f16", &m.attn_nvx) &&
-           mk("vkop_attn_combine_f16", &m.attn_comb_nvx);
+    if (!mk("vkop_attn_decode_f16", &m.attn_nvx) ||
+        !mk("vkop_attn_combine_f16", &m.attn_comb_nvx))
+        return false;
+    if (!mk("vkop_attn_decode_f16_f8cache", &m.attn_f8cache_nvx))
+        m.attn_f8cache_nvx = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_decode_f8", &m.attn_f8ops_nvx))
+        m.attn_f8ops_nvx = VK_NULL_HANDLE;
+    return true;
 }
 
 Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice();
@@ -611,6 +651,16 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
             m.tb_nvx[1] = VK_NULL_HANDLE;
         if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nvx, true))
             m.s8x8_nvx = VK_NULL_HANDLE;
+        {
+            // Indexed [trans_b][format]: 0 = [K][N], 1 = [N][K]; 0 = e4m3, 1 = e5m2.
+            static const char *kF8[2][2] = {
+                {"vkop_gemm_e4m3x8_swz", "vkop_gemm_e5m2x8_swz"},
+                {"vkop_gemm_e4m3x8_tb_swz", "vkop_gemm_e5m2x8_tb_swz"}};
+            for (int ti = 0; ti < 2; ++ti)
+                for (int fi = 0; fi < 2; ++fi)
+                    if (!make_fn(kF8[ti][fi], &m.f8x8_nvx[ti][fi], true))
+                        m.f8x8_nvx[ti][fi] = VK_NULL_HANDLE;
+        }
         // Decode attention, from its own module. Optional like the siblings.
         m.attn_ok = load_attn_module_nvx(vk, m, CM, CF, diag);
         // bf16 quantized arms -- optional, like the transB siblings: a blob
@@ -721,6 +771,16 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
         m.tb_nv[1] = VK_NULL_HANDLE;
     if (!make_fn("vkop_gemm_s8x8_swz", &m.s8x8_nv, true))
         m.s8x8_nv = VK_NULL_HANDLE;
+    {
+        // Indexed [trans_b][format]: 0 = [K][N], 1 = [N][K]; 0 = e4m3, 1 = e5m2.
+        static const char *kF8[2][2] = {
+            {"vkop_gemm_e4m3x8_swz", "vkop_gemm_e5m2x8_swz"},
+            {"vkop_gemm_e4m3x8_tb_swz", "vkop_gemm_e5m2x8_tb_swz"}};
+        for (int ti = 0; ti < 2; ++ti)
+            for (int fi = 0; fi < 2; ++fi)
+                if (!make_fn(kF8[ti][fi], &m.f8x8_nv[ti][fi], true))
+                    m.f8x8_nv[ti][fi] = VK_NULL_HANDLE;
+    }
     // Decode attention, from its own module. Optional like the siblings.
     m.attn_ok = load_attn_module_nv(vk, m, CM, CF, diag);
     {
@@ -959,6 +1019,19 @@ bool supported(VulkanDevice *dev) {
     return module_for(dev)->ok;
 }
 
+bool gemm_fp8x8_available(VulkanDevice *dev) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    Module *m = module_for(dev);
+    if (!m->ok) return false;
+    for (int ti = 0; ti < 2; ++ti)
+        for (int fi = 0; fi < 2; ++fi)
+            if (!m->gemm_handle(fi == 0 ? GemmDType::kE4M3xE4M3
+                                        : GemmDType::kE5M2xE5M2,
+                                ti == 1))
+                return false;
+    return true;
+}
+
 bool gemm_f16_eligible(int M, int N, int K, int ks) {
     if (M <= 0 || N <= 0 || K <= 0)
         return false;
@@ -1163,6 +1236,8 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     const void *params_s8x8[] = {&pa,  &pb,  &pws,  &pc,  &psc,  &pAsc,
                                  &pM,  &pN,  &pK,   &pKTP, &pKS, &pL2};
     const bool s8x8 = g.dtype == GemmDType::kS8xS8;
+    const bool f8x8 = g.dtype == GemmDType::kE4M3xE4M3 ||
+                      g.dtype == GemmDType::kE5M2xE5M2;
 
     // Main kernel: grid (N/128, ceil(M/128), ks). When ks > 1 the splits of
     // one output tile serialize inside the epilogue through the per-tile
@@ -1174,12 +1249,16 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
     li.gz = (uint32_t)g.ks;
     li.bx = kThreads;
-    li.smem = s8x8   ? kSmemBytesS8x8
-              : nib  ? kSmemBytesNvfp4
-              : byte ? kSmemBytesByte
-                     : kSmemBytes;
-    li.param_count = s8x8 ? 12 : nib ? 13 : byte ? 11 : 10;
-    li.params = s8x8 ? params_s8x8 : nib ? params_nib : byte ? params_byte
+    // The [K][N] (trans_b == false) walk stages a raw B tile per stage, so it
+    // needs the larger 36 KiB; the [N][K] sibling is the plane-only 24 KiB.
+    li.smem = f8x8 ? (g.trans_b ? kSmemBytesF8x8 : kSmemBytesF8x8Tb)
+              : s8x8   ? kSmemBytesS8x8
+              : nib    ? kSmemBytesNvfp4
+              : byte   ? kSmemBytesByte
+                       : kSmemBytes;
+    const bool p12 = s8x8 || f8x8;
+    li.param_count = p12 ? 12 : nib ? 13 : byte ? 11 : 10;
+    li.params = p12 ? params_s8x8 : nib ? params_nib : byte ? params_byte
                                          : params16;
     m->launch(cmd, fn, li);
 }
@@ -1206,6 +1285,13 @@ bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D) {
         return false;
     }
     return true;
+}
+
+bool attn_decode_fp8_available(VulkanDevice *dev) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    Module *m = module_for(dev);
+    return m->ok && m->attn_ok && m->attn_f8cache_handle() &&
+           m->attn_f8ops_handle();
 }
 
 int attn_decode_splits(int Hkv, int L, int sms) {
@@ -1236,7 +1322,11 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
                      VkCommandBuffer cmd) {
     Module *m = module_for(dev);
     if (!m->ok || !m->attn_ok) return;
-    const void *fn = m->attn_handle();
+    const bool cache_fp8 = a.cache_fp8 != 0;
+    const bool f8_ops = !cache_fp8 && a.fp8_operands != 0;
+    const void *fn = cache_fp8 ? m->attn_f8cache_handle()
+                    : f8_ops  ? m->attn_f8ops_handle()
+                              : m->attn_handle();
     if (!fn) return;
     int splits = a.splits > 0 ? a.splits : 1;
 
@@ -1257,13 +1347,17 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
     int32_t psp = splits, pHasMask = a.has_mask;
     int32_t pvns = a.vnew_stride, pvno = a.vnew_off;
     float psc = a.scale, pvs = a.vscale;
-    // Must match the flattened parameter list of vkop_attn_decode_f16:
-    // q,k,v,mask,out,part,Hq,Hkv,L,D,hpitch,knew,vnew,S,kv_past,splits,
-    // has_mask,scale,vscale,vnew_stride,vnew_off.
+    float pcache = a.cache_scale;
+    // Must match the flattened parameter list of the selected entry:
+    //   vkop_attn_decode_f16 / vkop_attn_decode_f8 (21):
+    //     q,k,v,mask,out,part,Hq,Hkv,L,D,hpitch,knew,vnew,S,kv_past,splits,
+    //     has_mask,scale,vscale,vnew_stride,vnew_off.
+    //   vkop_attn_decode_f16_f8cache (22): the same plus cache_scale.
     const void *params[] = {&pq,   &pk,   &pv,    &pmask, &pout,  &ppart,
                             &pHq,  &pHkv, &pL,    &pD,    &pHp,   &pknew,
                             &pvnew, &pS,  &ppast, &psp,   &pHasMask, &psc,
-                            &pvs,  &pvns, &pvno};
+                            &pvs,  &pvns, &pvno,  &pcache};
+    const int nparams = cache_fp8 ? 22 : 21;
     Launch li;
     li.gx = (uint32_t)a.Hkv;
     li.gy = (uint32_t)splits;
@@ -1272,7 +1366,7 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
     // are sized by ATTN_WARPS, not by the launch), so any dynamic bytes here
     // would be added on top and could push the block past the limit.
     li.smem = 0;
-    li.param_count = sizeof(params) / sizeof(params[0]);
+    li.param_count = nparams;
     li.params = params;
     m->launch(cmd, fn, li);
 

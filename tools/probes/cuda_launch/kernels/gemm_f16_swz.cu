@@ -3758,3 +3758,367 @@ vkop_gemm_s8x8_swz(const signed char *__restrict__ A,
                    int l2swiz) {
     gemm_s8x8_body(A, B, Ws, C, Sc, ascale, M, N, K, KTP, KS, l2swiz);
 }
+// ===========================================================================
+// fp8 x fp8 (fp8a8) GEMM: mma.m16n8k32.f32.e4m3.e4m3.f32 (and e5m2.e5m2).
+//
+// The activation AND the weight are one-byte fp8 values (the converter's
+// Fp8A8ActivationFold), so the tensor core runs the 8-bit MMA. The fragment
+// layout is the int8 x int8 arm's EXACTLY (ldsm_x4 on the A plane, ldsm_x2 on
+// the B plane -- both verified in the probe), so the tile geometry, the plane
+// staging and the epilogue carry over unchanged. Two things differ:
+//
+//   * The accumulator. b3's fp8 MMA accumulates in a narrower-than-fp32
+//     datapath (measured: 1 + 2^-13 exact, 1 + 2^-14 absorbs to 1; a K=4096
+//     run without a flush drifts 2-5%), so every FP8_SEG K tiles the MMA
+//     accumulator is flushed into a plain fp32 register sum and restarted from
+//     zero (the same prescription as matmul_coop_fp8.comp's ACC_SEG). The
+//     flush is a register add -- no shared round trip, no barrier -- so it costs
+//     a few ALU ops per FP8_SEG*32 products and nothing else.
+//   * B's layout. [N][K] (transB=1) stages identically to the s8x8 plane. The
+//     converted graphs' weights are [K][N] (transB=0, the KnWeightLayout
+//     rewrite), so that walk cp.asyncs the raw [BK][BN] tile into a staging
+//     area and each thread then scatters the 16-byte words into the B plane as
+//     bytes. That is a shared->shared byte transpose, which the s8x8 comment
+//     calls out at 2x cost -- but it is the ONLY staging that serves the
+//     exported graph, and it is still one load/one store per byte rather than
+//     per-element global gathers.
+//
+// smem per stage: A plane 4 KiB + B plane 4 KiB (+ B raw 4 KiB for transB=0).
+// Default 3 stages: 24 KiB ([N][K]) / 36 KiB ([K][N]) -- both fit a 48 KiB
+// class device.
+enum { kF8BM = 128, kF8BN = 128, kF8BK = 32 };
+#define F8_WARPS (WM * WN)
+#define F8_MT (WTM / 16)
+#define F8_NT (WTN / 8)
+#define F8_SA_BYTES (kF8BM * kF8BK)   // 4096
+#define F8_SB_BYTES (kF8BN * kF8BK)   // 4096
+#define F8_SR_BYTES (kF8BK * kF8BN)   // 4096 (only the [K][N] walk)
+#ifndef F8STAGES
+#define F8STAGES 3
+#endif
+#ifndef FP8_SEG
+#define FP8_SEG 8
+#endif
+#define F8_SMEM_BASE(S) ((S) * (F8_SA_BYTES + F8_SB_BYTES))
+#define F8_SMEM_TRANS(S) ((S) * (F8_SA_BYTES + F8_SB_BYTES + F8_SR_BYTES))
+
+// mma.m16n8k32 with fp8 operands, fp32 accumulator. e4m3/e5m2 is a template
+// parameter over two asm strings: the mnemonic is the only difference and the
+// compiler cannot fold a non-type template arg into a string literal.
+template <int Fmt>
+__device__ __forceinline__ void mma_f8(float (&d)[4], const unsigned (&a)[4],
+                                       const unsigned (&b)[2]) {
+    if constexpr (Fmt == kFmtE4M3) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]),
+              "r"(b[1]));
+    } else {
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e5m2.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]),
+              "r"(b[1]));
+    }
+}
+
+// One fp8 x fp8 tile body. TB == 0: B is [K][N] (row-major, the exported
+// layout); TB == 1: B is [N][K] (the checkpoint layout the s8x8 arm reads).
+template <int Fmt, int TB>
+__device__ __forceinline__ void gemm_f8x8_body(
+    const unsigned char *__restrict__ A, const unsigned char *__restrict__ B,
+    float *__restrict__ Ws, __half *__restrict__ C,
+    const float *__restrict__ Sc, float ascale, int M, int N, int K,
+    int KTP_arg, int KS, int l2swiz) {
+    extern __shared__ char smem8[];
+    unsigned char *sA = reinterpret_cast<unsigned char *>(smem8);
+    unsigned char *sB = sA + (size_t)F8STAGES * F8_SA_BYTES;
+    unsigned char *sR = sB + (size_t)F8STAGES * F8_SB_BYTES; // TB==0 only
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp % WM;
+    const int wn = warp / WM;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    int bm = blockIdx.y * kF8BM;
+    int bn = blockIdx.x * kF8BN;
+    if (l2swiz > 0) {
+        const uint gN_ = gridDim.x, gM_ = gridDim.y;
+        if (gN_ > (uint)l2swiz) {
+            const uint lin_ = blockIdx.y * gN_ + blockIdx.x;
+            const uint bandSz_ = (uint)l2swiz * gM_;
+            const uint band_ = lin_ / bandSz_;
+            const uint bandN0_ = band_ * (uint)l2swiz;
+            const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
+            const uint idx_ = lin_ - band_ * bandSz_;
+            const uint tm_ = idx_ / bandW_;
+            bm = tm_ * kF8BM;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * kF8BN;
+        }
+    }
+    int KTP, kt0;
+    splitk_range(K, kF8BK, KTP_arg, KS, KTP, kt0);
+    const bool f8_tail = bm + kF8BM > M;
+    const int f8_rows_left = f8_tail ? (M - bm) : kF8BM;
+
+    float acc[F8_MT][F8_NT][4];
+    float seg[F8_MT][F8_NT][4];
+#pragma unroll
+    for (int i = 0; i < F8_MT; i++)
+#pragma unroll
+        for (int j = 0; j < F8_NT; j++)
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                acc[i][j][r] = 0.f;
+                seg[i][j][r] = 0.f;
+            }
+
+    constexpr int A_CHUNKS = kF8BM * kF8BK / 16;   // 256
+    constexpr int R_CHUNKS = kF8BK * kF8BN / 16;   // 256 ([K][N] raw)
+    constexpr int A_ITERS = A_CHUNKS / (F8_WARPS * 32);
+    constexpr int R_ITERS = R_CHUNKS / (F8_WARPS * 32);
+    const int a_m0 = tid / 2;
+    const int a_kh = tid & 1;
+    const int b_n0 = tid / 2;
+    const int b_kh = tid & 1;
+
+    auto issue = [&](int n, int buf) {
+        const int kt = kt0 + n;
+        unsigned char *dA = sA + (size_t)buf * F8_SA_BYTES;
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++) {
+            const int m = a_m0 + i * 64;
+            const unsigned char *g = A + (size_t)(bm + m) * K +
+                                     (size_t)kt * kF8BK + a_kh * 16;
+            unsigned char *s =
+                dA + (size_t)a_kh * (kF8BM * 16) + (size_t)m * 16;
+            if (f8_tail)
+                cpa16_or_zero(s, g, m < f8_rows_left);
+            else
+                cpa16(s, g);
+        }
+        if constexpr (TB == 1) {
+            unsigned char *dB = sB + (size_t)buf * F8_SB_BYTES;
+#pragma unroll
+            for (int i = 0; i < R_ITERS; i++) {
+                const int n_ = b_n0 + i * 64;
+                const unsigned char *g = B + (size_t)(bn + n_) * K +
+                                         (size_t)kt * kF8BK + b_kh * 16;
+                unsigned char *s =
+                    dB + (size_t)b_kh * (kF8BN * 16) + (size_t)n_ * 16;
+                cpa16(s, g);
+            }
+        } else {
+            // [K][N]: one 16-byte source chunk per (k row, n word): 32 rows x
+            // 8 words = 256 chunks, same count as the [N][K] walk. Staged raw
+            // into sR[buf][k][n] and transposed into the plane by compute().
+            unsigned char *dR = sR + (size_t)buf * F8_SR_BYTES;
+#pragma unroll
+            for (int i = 0; i < R_ITERS; i++) {
+                const int idx = tid + i * (F8_WARPS * 32);
+                const int kr = idx >> 3;       // k row 0..31
+                const int nw = idx & 7;        // 16-byte word 0..7
+                const unsigned char *g =
+                    B + (size_t)(kt * kF8BK + kr) * N +
+                    (size_t)bn + (size_t)nw * 16;
+                cpa16(dR + (size_t)idx * 16, g);
+            }
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < F8STAGES - 1; s++) {
+        if (s < KTP) issue(s, s);
+        cpa_commit();
+    }
+
+    const int a_lane_row = lane & 15;
+    const int a_lane_kh = lane >> 4;
+    const int b_lane_n = lane & 7;
+    const int b_lane_kh = (lane >> 3) & 1;
+
+    // TB == 0: transpose the raw [BK][BN] stage into the plane
+    // sB[khalf][n][16B]. Each thread writes 16 bytes: one k row contributes one
+    // byte to each of 16 n columns, so a 4x4 byte transpose over a 4-k x 4-n
+    // block with __byte_perm is the least-instruction form. The 256 raw chunks
+    // are 4096 bytes = 1024 4-byte words; 128 threads -> 8 words each. Rather
+    // than scatter bytes one at a time, each thread owns a (n4, k4) 4x4 block:
+    // it reads four words (one per k in the block, at the same n-word) and
+    // emits four words (one per n, at the same k-word). There are 32*8 such
+    // 4x4 blocks (BK/4 x BN/4) and 128 threads -> 2 blocks per thread.
+    auto transpose_b = [&](int buf) {
+        if constexpr (TB == 0) {
+            const unsigned char *dR = sR + (size_t)buf * F8_SR_BYTES;
+            unsigned char *dB = sB + (size_t)buf * F8_SB_BYTES;
+            // block index: kb in [0,8), nb in [0,32)
+            for (int blk = tid; blk < 256; blk += F8_WARPS * 32) {
+                const int kb = blk >> 5;   // k/4
+                const int nb = blk & 31;   // n/4
+                const int k0 = kb * 4, n0 = nb * 4;
+                // four raw words: row k0+i, bytes n0..n0+3
+                unsigned r0 = *reinterpret_cast<const unsigned *>(
+                    dR + (size_t)(k0 + 0) * kF8BN + n0);
+                unsigned r1 = *reinterpret_cast<const unsigned *>(
+                    dR + (size_t)(k0 + 1) * kF8BN + n0);
+                unsigned r2 = *reinterpret_cast<const unsigned *>(
+                    dR + (size_t)(k0 + 2) * kF8BN + n0);
+                unsigned r3 = *reinterpret_cast<const unsigned *>(
+                    dR + (size_t)(k0 + 3) * kF8BN + n0);
+                // transpose 4x4: out row j (n0+j) holds [k0..k0+3] in bytes
+                // byte i of out[j] = byte j of r_i.
+                // t0 = [b0k0 b0k1 b1k0 b1k1], t1 = [b0k2 b0k3 b1k2 b1k3];
+                // t2 = [b2k0 b2k1 b3k0 b3k1], t3 = [b2k2 b2k3 b3k2 b3k3].
+                const unsigned t0 = __byte_perm(r0, r1, 0x5140);
+                const unsigned t1 = __byte_perm(r2, r3, 0x5140);
+                const unsigned o0 = __byte_perm(t0, t1, 0x5410); // n0, k0..3
+                const unsigned o1 = __byte_perm(t0, t1, 0x7632); // n1, k0..3
+                const unsigned t2 = __byte_perm(r0, r1, 0x7362);
+                const unsigned t3 = __byte_perm(r2, r3, 0x7362);
+                const unsigned o2 = __byte_perm(t2, t3, 0x5410); // n2, k0..3
+                const unsigned o3 = __byte_perm(t2, t3, 0x7632); // n3, k0..3
+                // Destination: plane [khalf][n][16B]; k0..k0+3 lie in one
+                // khalf (k0 is a multiple of 4, and half boundaries are 16),
+                // at byte offset (k0 & 15) inside the n row.
+                const int kh = k0 >> 4;
+                const int ko = k0 & 15;
+                const size_t base = (size_t)kh * (kF8BN * 16) +
+                                    (size_t)n0 * 16 + ko;
+                *reinterpret_cast<unsigned *>(dB + base) = o0;
+                *reinterpret_cast<unsigned *>(dB + base + 16) = o1;
+                *reinterpret_cast<unsigned *>(dB + base + 32) = o2;
+                *reinterpret_cast<unsigned *>(dB + base + 48) = o3;
+            }
+        }
+    };
+
+    auto compute = [&](int buf) {
+        const unsigned oA = (unsigned)(buf * F8_SA_BYTES);
+        const unsigned oB = (unsigned)(buf * F8_SB_BYTES);
+        unsigned a[F8_MT][4], b[F8_NT][2];
+#pragma unroll
+        for (int mt = 0; mt < F8_MT; mt++) {
+            const unsigned addr =
+                oA + (unsigned)a_lane_kh * (kF8BM * 16) +
+                (unsigned)(wm * WTM + mt * 16 + a_lane_row) * 16u;
+            ldsm_x4(a[mt], smem_u32(sA) + addr);
+        }
+#pragma unroll
+        for (int nt = 0; nt < F8_NT; nt++) {
+            const unsigned addr =
+                oB + (unsigned)b_lane_kh * (kF8BN * 16) +
+                (unsigned)(wn * WTN + nt * 8 + b_lane_n) * 16u;
+            ldsm_x2(b[nt], smem_u32(sB) + addr);
+        }
+#pragma unroll
+        for (int mt = 0; mt < F8_MT; mt++)
+#pragma unroll
+            for (int nt = 0; nt < F8_NT; nt++)
+                mma_f8<Fmt>(acc[mt][nt], a[mt], b[nt]);
+    };
+
+    int buf = 0;
+    int tiles_in_seg = 0;
+    for (int n = 0; n < KTP; n++) {
+        cpa_wait<F8STAGES - 2>();
+        __syncthreads();
+        if constexpr (TB == 0) {
+            transpose_b(buf);
+            __syncthreads();
+        }
+        compute(buf);
+        // Segmented fp32 flush: the MMA accumulator loses precision once its
+        // magnitude passes ~2^13, so it is moved into the plain fp32 sum every
+        // FP8_SEG K tiles and restarted from zero. BAR.SYNC is NOT needed: the
+        // flush only touches this thread's own registers.
+        if (++tiles_in_seg == FP8_SEG) {
+#pragma unroll
+            for (int i = 0; i < F8_MT; i++)
+#pragma unroll
+                for (int j = 0; j < F8_NT; j++)
+#pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        seg[i][j][r] += acc[i][j][r];
+                        acc[i][j][r] = 0.f;
+                    }
+            tiles_in_seg = 0;
+        }
+        int nxt = n + F8STAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % F8STAGES);
+        cpa_commit();
+        buf = (buf + 1) % F8STAGES;
+    }
+    // Final flush: the tail of the last segment (and the whole sum when
+    // FP8_SEG == 0, where the loop never flushed).
+#pragma unroll
+    for (int i = 0; i < F8_MT; i++)
+#pragma unroll
+        for (int j = 0; j < F8_NT; j++)
+#pragma unroll
+            for (int r = 0; r < 4; r++) seg[i][j][r] += acc[i][j][r];
+
+    if (KS > 1) {
+        const int z = (int)blockIdx.z;
+        float *W = Ws + (size_t)gridDim.x * gridDim.y;
+        unsigned *cnt = reinterpret_cast<unsigned *>(Ws) +
+                        blockIdx.y * gridDim.x + blockIdx.x;
+        splitk_wait(cnt, z, tid);
+        if (z == KS - 1) {
+            splitk_plane_read_add<F8_MT, F8_NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                                f8_rows_left, seg);
+        } else {
+            splitk_plane_accumulate<F8_MT, F8_NT>(
+                W, N, bm, bn, wm, wn, gid, tig, f8_rows_left, z, seg);
+            splitk_release(cnt, z, KS, tid);
+            return;
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < F8_MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < F8_NT; nt++) {
+            const int row0 = bm + wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            const float s0 = Sc[col0] * ascale, s1 = Sc[col0 + 1] * ascale;
+            const bool r0_ok =
+                !f8_tail || (wm * WTM + mt * 16 + gid) < f8_rows_left;
+            const bool r1_ok =
+                !f8_tail || (wm * WTM + mt * 16 + gid + 8) < f8_rows_left;
+            if (r0_ok) {
+                C[(size_t)row0 * N + col0] = __float2half(seg[mt][nt][0] * s0);
+                C[(size_t)row0 * N + col0 + 1] =
+                    __float2half(seg[mt][nt][1] * s1);
+            }
+            if (r1_ok) {
+                C[(size_t)(row0 + 8) * N + col0] =
+                    __float2half(seg[mt][nt][2] * s0);
+                C[(size_t)(row0 + 8) * N + col0 + 1] =
+                    __float2half(seg[mt][nt][3] * s1);
+            }
+        }
+    if (KS > 1)
+        splitk_release(reinterpret_cast<unsigned *>(Ws) +
+                           blockIdx.y * gridDim.x + blockIdx.x,
+                       (int)blockIdx.z, KS, tid);
+}
+
+// fp8 x fp8 entries. A is fp8 [M][K], B fp8 [K][N] (transB=0) or [N][K]
+// (transB=1), Sc the per-column weight scale, ascale the per-tensor activation
+// scale by value. 12 params -- the same list as vkop_gemm_s8x8_swz.
+#define F8_ENTRY(NAME, FMT, TB)                                                \
+    extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)           \
+        NAME(const unsigned char *__restrict__ A,                              \
+             const unsigned char *__restrict__ B, float *__restrict__ Ws,      \
+             __half *__restrict__ C, const float *__restrict__ Sc,             \
+             float ascale, int M, int N, int K, int KTP, int KS, int l2swiz) { \
+        gemm_f8x8_body<FMT, TB>(A, B, Ws, C, Sc, ascale, M, N, K, KTP, KS,    \
+                                l2swiz);                                       \
+    }
+F8_ENTRY(vkop_gemm_e4m3x8_swz, kFmtE4M3, 0)
+F8_ENTRY(vkop_gemm_e4m3x8_tb_swz, kFmtE4M3, 1)
+F8_ENTRY(vkop_gemm_e5m2x8_swz, kFmtE5M2, 0)
+F8_ENTRY(vkop_gemm_e5m2x8_tb_swz, kFmtE5M2, 1)

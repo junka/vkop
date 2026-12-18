@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/CudaBridge.hpp"
 #include "core/DType.hpp"
 #include "ops/OperatorFactory.hpp"
 #include "setup.hpp"
@@ -432,4 +433,57 @@ TEST(Fp8Attention, ACacheBesideByteOperandsIsRefused) {
         EXPECT_NE(msg.find("fp8"), std::string::npos)
             << "message was: " << msg;
     }
+}
+
+// Decode (S == 1) over E4M3 Q/K/V operands: when the device has
+// VK_NV_cuda_kernel_launch and this build embedded the fp8 decode-attention
+// entry, the CUDA kernel serves the one-row decode shape (D == 128, GQA group
+// matching the compiled ATTN_REP) and the route tag names it. Every other
+// shape keeps the fp8 cooperative-matrix module.
+TEST(Fp8Attention, DecodeTakesCudaWhenAvailable) {
+    using namespace fp8_attn_ns;
+    Fp8Env e;
+    const int H = 16, Hkv = 8, D = 128;
+    const bool cuda_ok = vkop::cuda::attn_decode_fp8_available(e.dev.get()) &&
+                         vkop::cuda::attn_decode_eligible(e.dev.get(), H, Hkv,
+                                                          1, D);
+    if (!cuda_ok && !fp8attn_supported(e)) {
+        GTEST_SKIP() << "neither the fp8 CUDA decode entry nor the fp8 "
+                        "cooperative matrix is available on this device";
+    }
+    const float q_scale = 0.02F, k_scale = 0.02F, v_scale = 0.05F;
+    const float scale = 1.0F / std::sqrt(float(D));
+    F8Tensor q = fp8_in(e, {1, H, 1, D}, f8values(f8numel({1, H, 1, D}), 51),
+                        q_scale);
+    F8Tensor k = fp8_in(e, {1, Hkv, 1, D}, f8values(f8numel({1, Hkv, 1, D}), 52),
+                        k_scale);
+    F8Tensor v = fp8_in(e, {1, Hkv, 1, D}, f8values(f8numel({1, Hkv, 1, D}), 53),
+                        v_scale);
+    auto y = f8_fp16_out(e, {1, H, 1, D});
+    char ss[32], qs[32], ks[32], vs[32];
+    std::snprintf(ss, sizeof(ss), "%.9g", scale);
+    std::snprintf(qs, sizeof(qs), "%.9g", q_scale);
+    std::snprintf(ks, sizeof(ks), "%.9g", k_scale);
+    std::snprintf(vs, sizeof(vs), "%.9g", v_scale);
+    Attrs attrs{{"scale", ss},
+                {"num_heads", std::to_string(H)},
+                {"num_kv_heads", std::to_string(Hkv)},
+                {"q_scale", qs},
+                {"k_scale", ks},
+                {"v_scale", vs}};
+    auto op = f8_make_op(e, 1, attrs);
+    op->onExecute({q.t, k.t, v.t}, {y}, 0);
+    f8_submit(e, op.get());
+    EXPECT_EQ(op->route_tag(), cuda_ok ? "cuda_decode_fp8" : "flash_fp8_coop");
+
+    y->copyToCPU(e.cmdpool);
+    const auto ref = f8_attn_ref(q, k, v, nullptr, H, Hkv, 1, 1, D, scale, false);
+    double worst = 0.0;
+    for (int i = 0; i < y->num_elements(); ++i) {
+        const float got = ITensor::fp16_to_fp32((*y)[i]);
+        worst = std::max(worst, std::fabs(double(got) - ref[i]));
+    }
+    // One KV row: softmax is 1, so the reference is the decoded V element * v_scale
+    // and the only error left is fp16 output rounding.
+    EXPECT_LT(worst, cuda_ok ? 2e-3 : 0.05) << "worst=" << worst;
 }

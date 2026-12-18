@@ -2512,8 +2512,13 @@ if(VKOP_CUDA_BRIDGE)
         OUTPUT ${VKOP_CUDA_GEMM_PTX}
         COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH}
                 ${VKOP_CUDA_INCLUDE_FLAGS}
-                -o ${VKOP_CUDA_GEMM_PTX} ${VKOP_CUDA_GEMM_SRC}
+                -o ${VKOP_CUDA_GEMM_PTX}.raw ${VKOP_CUDA_GEMM_SRC}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_floor_version.py
+                --input ${VKOP_CUDA_GEMM_PTX}.raw
+                --output ${VKOP_CUDA_GEMM_PTX}
         DEPENDS ${VKOP_CUDA_GEMM_SRC}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_floor_version.py
         COMMENT "Compiling the CUDA GEMM kernel to PTX (${VKOP_CUDA_ARCH})"
     )
     add_custom_command(

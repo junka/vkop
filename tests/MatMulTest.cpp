@@ -2279,6 +2279,191 @@ TEST(MatMulTest, MatMulFp8ContractThrows) {
 }
 
 namespace {
+// fp8 x fp8 (fp8a8) MatMul: BOTH operands are one-byte E4M3/E5M2 and the
+// output is fp16. The converter's Fp8A8ActivationFold leaves the node as
+// [A_fp8, W_fp8, scale(N)] with the per-tensor activation scale in `a_scale`.
+// On a device with VK_NV_cuda_kernel_launch (and the embedded fp8 arm) the
+// CUDA bridge serves it as `cuda_e4m3x8[_tb][_sk]` / `cuda_e5m2x8[...]`; on
+// every other device the Vulkan kCoopmatFp8 route serves it (`coopmat_fp8`).
+// Either way the bytes are decoded from the same grid as the reference, so the
+// comparison measures the kernel, not the quantization its inputs carry.
+template <typename T>
+class MatMulFp8A8Test : public TestCase<T> {
+  public:
+    std::unordered_map<std::string, std::string> attr;
+    std::shared_ptr<Tensor<int8_t>> inputa;
+    std::shared_ptr<Tensor<int8_t>> weight;
+    std::shared_ptr<Tensor<float>> scale_data;
+    std::shared_ptr<Tensor<T>> output;
+    std::string route;
+    float worst = 0.0F;
+
+    MatMulFp8A8Test(int m, int k, int n, bool e5m2, bool transB, float a_scale)
+        : TestCase<T>("MatMul"), m_(m), k_(k), n_(n), e5m2_(e5m2),
+          transB_(transB), a_scale_(a_scale) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.9g", a_scale_);
+        attr = {{"transB", transB_ ? "1" : "0"}, {"a_scale", buf}};
+        initTestData();
+    }
+
+    bool verify_output(const std::unique_ptr<vkop::ops::Operator> &op, int,
+                       const std::shared_ptr<vkop::core::ITensor> &output,
+                       const std::shared_ptr<vkop::core::ITensor> &expect)
+        override {
+        route = op->route_tag();
+        auto out = vkop::core::as_tensor<T>(output);
+        auto exp = vkop::core::as_tensor<T>(expect);
+        int bad = 0;
+        worst = 0.0F;
+        for (int i = 0; i < out->num_elements(); i++) {
+            const float ov = to_float((*out)[i]);
+            const float ev = to_float((*exp)[i]);
+            if (!std::isfinite(ov)) {
+                LOG_ERROR("fp8a8 MatMul non-finite at %d, expected %f", i, ev);
+                return false;
+            }
+            const float d = std::abs(ov - ev);
+            worst = std::max(worst, d);
+            // fp16 output rounding plus the quantized-input product; the
+            // kernel computes the same decoded grid, so a layout/scaling defect
+            // is orders of magnitude larger than this band.
+            if (!(d <= std::max(0.05F, std::abs(ev) * 0.02F))) {
+                ++bad;
+                if (bad <= 4)
+                    LOG_ERROR("fp8a8 MatMul Fail (%d): %f vs %f", i, ov, ev);
+            }
+        }
+        return bad == 0;
+    }
+
+  private:
+    int m_, k_, n_;
+    bool e5m2_, transB_;
+    float a_scale_;
+
+    static float to_float(T v) {
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            return vkop::core::ITensor::fp16_to_fp32(v);
+        } else {
+            return v;
+        }
+    }
+
+    static torch::Tensor store(const torch::Tensor &t) {
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            return t.to(torch::kFloat16);
+        } else {
+            return t;
+        }
+    }
+
+    void initTestData() {
+        auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
+        torch::manual_seed(42);
+        const auto fp8 = e5m2_ ? c10::ScalarType::Float8_e5m2
+                               : c10::ScalarType::Float8_e4m3fn;
+        const float max_finite = e5m2_ ? 57344.0F : 448.0F;
+        // Small fractions in [-1, 1]: the realistic per-tensor fp8 operand set
+        // (the fp8 MMA accumulates in fp32, so K sums stay well inside the
+        // exact band).
+        auto af = torch::randn({m_, k_}, f32).clamp(-1.0F, 1.0F);
+        auto wf = torch::randn(
+            transB_ ? std::vector<int64_t>{n_, k_}
+                    : std::vector<int64_t>{k_, n_},
+            f32)
+                      .clamp(-1.0F, 1.0F);
+        auto amax = std::get<0>(wf.abs().max(transB_ ? 1 : 0, false));
+        auto scale = torch::where(amax == 0, torch::ones_like(amax),
+                                  amax / max_finite);
+        auto bcast = scale.reshape(transB_ ? std::vector<int64_t>{n_, 1}
+                                           : std::vector<int64_t>{1, n_});
+        auto wq = (wf / bcast).clamp(-max_finite, max_finite).to(fp8);
+        // The activation is quantized with the single per-tensor `a_scale`.
+        auto aq = (af / a_scale_).clamp(-max_finite, max_finite).to(fp8);
+        auto a_deq = aq.to(torch::kFloat32) * a_scale_;
+        auto w_deq = wq.to(torch::kFloat32) * bcast;
+        auto b_deq = transB_ ? w_deq.t() : w_deq;
+        auto y = torch::matmul(a_deq, b_deq);
+
+        auto bytes_of = [](const torch::Tensor &q) {
+            auto c = q.view(c10::ScalarType::Char).cpu().contiguous().flatten();
+            const auto *p = c.data_ptr<int8_t>();
+            return std::vector<int8_t>(p, p + c.numel());
+        };
+        const auto ek = e5m2_ ? vkop::core::ElemKind::kFloat8E5M2
+                              : vkop::core::ElemKind::kFloat8E4M3FN;
+        inputa = std::make_shared<Tensor<int8_t>>(std::vector<int>{m_, k_});
+        inputa->set_elem_kind(ek);
+        inputa->fillToCPU(bytes_of(aq));
+        weight = std::make_shared<Tensor<int8_t>>(
+            transB_ ? std::vector<int>{n_, k_}
+                    : std::vector<int>{k_, n_});
+        weight->set_elem_kind(ek);
+        weight->fillToCPU(bytes_of(wq));
+        scale_data = std::make_shared<Tensor<float>>(std::vector<int>{n_});
+        auto sc = scale.cpu().contiguous().flatten();
+        auto sacc = sc.accessor<float, 1>();
+        std::vector<float> sv(static_cast<size_t>(sc.numel()));
+        for (int64_t i = 0; i < sc.numel(); i++) sv[i] = sacc[i];
+        scale_data->fillToCPU(sv);
+        output = std::make_shared<Tensor<T>>(std::vector<int>{m_, n_});
+        this->fillTensorFromTorch(output, store(y));
+        torch::manual_seed(0);
+    }
+};
+
+void run_matmul_fp8a8(int m, int k, int n, bool transB, float a_scale) {
+    for (const bool e5m2 : {false, true}) {
+        MatMulFp8A8Test<uint16_t> t(m, k, n, e5m2, transB, a_scale);
+        const bool ok = t.run_test(
+            {t.inputa, t.weight, t.scale_data}, {t.output},
+            [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                op->setAttribute(t.attr);
+            });
+        EXPECT_TRUE(ok) << (e5m2 ? "e5m2" : "e4m3") << " m=" << m << " k=" << k
+                        << " n=" << n << " transB=" << transB
+                        << " route=" << t.route << " worst=" << t.worst;
+    }
+}
+} // namespace
+
+// fp8 x fp8 MatMul engine test: the full tiled shapes (N % 128, K % 32) the
+// CUDA bridge takes, plus smaller shapes that land on the Vulkan fp8
+// cooperative-matrix route (N % 8). Both B layouts and both fp8 formats run.
+TEST(MatMulTest, MatMulFp8A8Buffer) {
+    vkop::tests::ScopedBufferBackend buffer;
+    // An fp8 A has no fallback route: the node throws unless either the CUDA
+    // bridge's fp8x8 entry or the Vulkan fp8 cooperative matrix can serve it.
+    // Skip where neither exists (Intel ARL/llvmpipe), rather than asserting the
+    // refusal the op already documents.
+    auto dev = vkop::tests::TestEnv::get_device();
+    const bool cuda_fp8 = vkop::cuda::gemm_fp8x8_available(dev.get());
+    const bool vulkan_fp8 =
+        dev->is_support_cooperate_matrix() &&
+        dev->device_traits().shader_float8_coopmat &&
+        dev->supports_coopmat_fp8_e4m3_tile(16, 16, 32) &&
+        dev->supports_coopmat_fp8_e5m2_tile(16, 16, 32);
+    if (!cuda_fp8 && !vulkan_fp8) {
+        GTEST_SKIP() << "no fp8 x fp8 route on this device (no CUDA bridge "
+                        "and no fp8 cooperative matrix)";
+    }
+    // Vulkan kCoopmatFp8 shapes: N % 8 == 0, K small, no CUDA tile gate.
+    run_matmul_fp8a8(4, 32, 16, false, 0.05F);
+    run_matmul_fp8a8(16, 64, 24, true, 0.05F);
+    run_matmul_fp8a8(3, 40, 32, false, 0.125F);
+    // CUDA-bridge fp8x8 shapes on a device that has VK_NV_cuda_kernel_launch
+    // (else Vulkan kCoopmatFp8 for the same shapes): tile edges, M tail,
+    // split-K (M=1 decode and small grids), both layouts.
+    run_matmul_fp8a8(128, 128, 128, false, 0.05F);
+    run_matmul_fp8a8(129, 128, 256, false, 0.05F);
+    run_matmul_fp8a8(128, 256, 128, true, 0.05F);
+    run_matmul_fp8a8(1, 256, 256, false, 0.05F);
+    run_matmul_fp8a8(256, 512, 256, true, 0.05F);
+    run_matmul_fp8a8(257, 512, 512, false, 0.125F);
+}
+
+namespace {
 // Grouped leading batch axis (the runtime half of repeat_kv elimination): the
 // converter rewires the attention MatMul's B side to the KV cache itself, so
 // the op now sees A (b0, a_heads, [s,] M, K) against B (b0, b_heads, [s,] K, N)
@@ -2918,6 +3103,10 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // table index, so a value of 9 is legal but inserting it anywhere earlier
     // would shift a table slot.
     EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kS8xS8), 9);
+    // fp8 x fp8 appended after it for the same reason (own entries, diverted
+    // before the gemm_nv table index in gemm_handle()).
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE4M3xE4M3), 10);
+    EXPECT_EQ(static_cast<int>(vkop::cuda::GemmDType::kE5M2xE5M2), 11);
     // A default-constructed GemmF16 carries no scale pointers and no group.
     EXPECT_EQ(g.scale, 0u);
     EXPECT_EQ(g.gscale, 0u);

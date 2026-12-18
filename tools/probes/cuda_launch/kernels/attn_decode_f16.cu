@@ -45,6 +45,7 @@
 // which softmax weights cannot tell apart from the exact one. Measured abs
 // error vs an fp64 reference on b3: 1.2e-7 at peak |out| 0.46.
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #ifndef ATTN_D
@@ -100,6 +101,52 @@ __device__ __forceinline__ float warp_sum(float v) {
 // is what the callers rely on for empty splits and dead lanes.
 __device__ __forceinline__ float exp2_approx(float x) { return exp2f(x); }
 
+// ---- E4M3 codec: bitwise, matching shaders/common/kv_cache_quant.comp ----
+// The fp8 cache's on-disk bytes must match the Vulkan encoder byte for byte
+// (the non-in-place cache-bytes test compares them), and the operands' bytes
+// were produced by the same e4m3_encode convention, so the decode/encode here
+// mirror that shader rather than using <cuda_fp8.h>'s converters (whose
+// overflow maps to NaN 0x7f where this format saturates at 0x7e).
+__device__ __forceinline__ float e4m3_decode_bits(unsigned b) {
+    const unsigned m = b & 0x7Fu;
+    const float v = m > 7u ? __uint_as_float((m + 960u) << 20u)
+                           : (float)m * 0.001953125f;
+    return (b & 0x80u) != 0u ? -v : v;
+}
+
+// Hardware decode of two E4M3 bytes into two floats (cvt.rn.f16x2.e4m3x2 on
+// sm_89+, bit-exact with e4m3_decode_bits for every finite code). E4M3
+// 0x7f is NaN; a cache never holds NaN, and the F16 round-trip matches the
+// bitwise decoder for all values up to 448.
+__device__ __forceinline__ float2 e4m3x2_decode(unsigned short w) {
+    __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(w, __NV_E4M3);
+    const __half2 h = __halves2half2(__ushort_as_half(hr.x),
+                                     __ushort_as_half(hr.y));
+    return __half22float2(h);
+}
+
+__device__ __forceinline__ unsigned e4m3_encode_bits(float x) {
+    const unsigned sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float a = fabsf(x);
+    unsigned code;
+    if (a >= 0.015625f) {
+        const unsigned bits = __float_as_uint(a);
+        int e32 = int((bits >> 23u) & 0xFFu) - 127;
+        const float frac =
+            a / __uint_as_float((unsigned)(e32 + 127) << 23u) - 1.0f;
+        int m_i = int(rintf(frac * 8.0f));
+        if (m_i >= 8) {
+            m_i = 0;
+            e32 += 1;
+        }
+        const int e_code = e32 + 7;
+        code = (e_code > 15) ? 0x7Eu : ((unsigned(e_code) << 3u) | unsigned(m_i));
+    } else {
+        code = unsigned(rintf(a / 0.001953125f));
+    }
+    return sign | min(code, 0x7Eu);
+}
+
 } // namespace
 
 struct AttnDecodeArgs {
@@ -139,17 +186,29 @@ struct AttnDecodeArgs {
     int vnew_off;
 };
 
-extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
-    vkop_attn_decode_f16(const __half *q, __half *k, __half *v,
-                         const __half *mask, float *out, float *part, int Hq,
-                         int Hkv, int L, int D, int hpitch, const __half *knew,
-                         const __half *vnew, int S, int kv_past, int splits,
-                         int has_mask, float scale, float vscale,
-                         int vnew_stride, int vnew_off) {
-    AttnDecodeArgs a{q,       k,      v,        mask,   out,   part, Hq,
-                     Hkv,     L,      D,        hpitch, knew,  vnew, S,
-                     kv_past, splits, has_mask, scale,  vscale,
-                     vnew_stride, vnew_off};
+// MODE:
+//   0 = plain fp16 (the shipped kernel): q/k/v/knew/vnew are fp16 and the
+//       cache is fp16; cache_scale is unused.
+//   1 = fp8 (E4M3) KV cache: k/v point at the byte cache, knew/vnew stay fp16,
+//       q/mask stay fp16. Each cache row is D bytes, a head is hpitch bytes;
+//       fresh rows are divided by cache_scale and encoded, history is decoded
+//       on read (raw E4M3 values; the host folds cache_scale into scale and
+//       vscale, so the decoded value here is the unscaled byte).
+//   2 = fp8 (E4M3) Q/K/V operands, no cache: q/k/v are bytes, knew/vnew are
+//       unused (S == 0). Raw E4M3 values are read; the host folds
+//       q_scale*k_scale into scale and v_scale into vscale.
+template <int MODE>
+__device__ __forceinline__ void attn_decode_body(
+    const void *q_, void *k_, void *v_, const __half *mask, float *out,
+    float *part, int Hq, int Hkv, int L, int D, int hpitch,
+    const __half *knew, const __half *vnew, int S, int kv_past, int splits,
+    int has_mask, float scale, float vscale, int vnew_stride, int vnew_off,
+    float cache_scale) {
+    const AttnDecodeArgs a{
+        reinterpret_cast<const __half *>(q_), reinterpret_cast<__half *>(k_),
+        reinterpret_cast<__half *>(v_), mask, out, part, Hq, Hkv, L, D,
+        hpitch, knew, vnew, S, kv_past, splits, has_mask, scale, vscale,
+        vnew_stride, vnew_off};
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -165,34 +224,69 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
     // Both the block's copy and its read cover only `hkv`'s rows, so a single
     // __syncthreads() orders them. Blocks that share a KV head (the splits)
     // write the same bytes, which is redundant but never racy in effect.
-    if (a.knew && a.vnew && a.S > 0) {
-        const int e2n = a.D / 2;
-        for (int i = tid; i < a.S * e2n; i += ATTN_THREADS) {
-            const int e2 = i % e2n, r = i / e2n;
-            const size_t src = ((size_t)hkv * a.S + r) * a.D + e2 * 2;
-            const size_t dst =
-                (size_t)hkv * a.hpitch + (size_t)(a.kv_past + r) * a.D + e2 * 2;
-            *reinterpret_cast<__half2 *>(a.k + dst) =
-                *reinterpret_cast<const __half2 *>(a.knew + src);
-            const size_t vsrc =
-                a.vnew_stride > 0
-                    ? (size_t)r * (size_t)a.vnew_stride + (size_t)a.vnew_off +
-                          (size_t)hkv * a.D + (size_t)e2 * 2
-                    : src;
-            *reinterpret_cast<__half2 *>(a.v + dst) =
-                *reinterpret_cast<const __half2 *>(a.vnew + vsrc);
+    if constexpr (MODE == 0) {
+        if (a.knew && a.vnew && a.S > 0) {
+            const int e2n = a.D / 2;
+            for (int i = tid; i < a.S * e2n; i += ATTN_THREADS) {
+                const int e2 = i % e2n, r = i / e2n;
+                const size_t src = ((size_t)hkv * a.S + r) * a.D + e2 * 2;
+                const size_t dst = (size_t)hkv * a.hpitch +
+                                   (size_t)(a.kv_past + r) * a.D + e2 * 2;
+                *reinterpret_cast<__half2 *>(a.k + dst) =
+                    *reinterpret_cast<const __half2 *>(a.knew + src);
+                const size_t vsrc =
+                    a.vnew_stride > 0
+                        ? (size_t)r * (size_t)a.vnew_stride +
+                              (size_t)a.vnew_off + (size_t)hkv * a.D +
+                              (size_t)e2 * 2
+                        : src;
+                *reinterpret_cast<__half2 *>(a.v + dst) =
+                    *reinterpret_cast<const __half2 *>(a.vnew + vsrc);
+            }
+            __syncthreads();
         }
-        __syncthreads();
+    } else if constexpr (MODE == 1) {
+        if (a.knew && a.vnew && a.S > 0) {
+            const float inv = 1.0f / cache_scale;
+            const size_t total = (size_t)a.S * a.D;
+            for (size_t i = tid; i < total; i += ATTN_THREADS) {
+                const int d = (int)(i % a.D), r = (int)(i / a.D);
+                const size_t src = ((size_t)hkv * a.S + r) * a.D + d;
+                const size_t dst = (size_t)hkv * a.hpitch +
+                                   (size_t)(a.kv_past + r) * a.D + d;
+                const unsigned char kb =
+                    e4m3_encode_bits(__half2float(a.knew[src]) * inv);
+                const size_t vsrc =
+                    a.vnew_stride > 0
+                        ? (size_t)r * (size_t)a.vnew_stride +
+                              (size_t)a.vnew_off + (size_t)hkv * a.D + d
+                        : src;
+                const unsigned char vb =
+                    e4m3_encode_bits(__half2float(a.vnew[vsrc]) * inv);
+                reinterpret_cast<unsigned char *>(a.k)[dst] = kb;
+                reinterpret_cast<unsigned char *>(a.v)[dst] = vb;
+            }
+            __syncthreads();
+        }
     }
 
     // Q for every query head in this KV head's group: read once, held in regs.
     float qr[ATTN_REP][ATTN_PER];
 #pragma unroll
     for (int h = 0; h < ATTN_REP; ++h) {
-        const __half *qp = a.q + (size_t)(hkv * ATTN_REP + h) * a.D + d0;
+        const size_t qbase = (size_t)(hkv * ATTN_REP + h) * a.D + d0;
+        if constexpr (MODE == 2) {
+            const unsigned char *qp =
+                reinterpret_cast<const unsigned char *>(q_) + qbase;
 #pragma unroll
-        for (int e = 0; e < ATTN_PER; ++e)
-            qr[h][e] = __half2float(__ldg(qp + e));
+            for (int e = 0; e < ATTN_PER; ++e)
+                qr[h][e] = e4m3_decode_bits(__ldg(qp + e));
+        } else {
+            const __half *qp = a.q + qbase;
+#pragma unroll
+            for (int e = 0; e < ATTN_PER; ++e)
+                qr[h][e] = __half2float(__ldg(qp + e));
+        }
     }
 
     float acc[ATTN_REP][ATTN_PER];
@@ -211,6 +305,10 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
     // This warp's rows: j0+warp, stride ATTN_WARPS, ATTN_CHUNK at a time.
     const __half *kp = a.k + (size_t)hkv * a.hpitch + (size_t)j0 * a.D;
     const __half *vp = a.v + (size_t)hkv * a.hpitch + (size_t)j0 * a.D;
+    const unsigned char *kpb = reinterpret_cast<const unsigned char *>(k_) +
+                               (size_t)hkv * a.hpitch + (size_t)j0 * a.D;
+    const unsigned char *vpb = reinterpret_cast<const unsigned char *>(v_) +
+                               (size_t)hkv * a.hpitch + (size_t)j0 * a.D;
     for (int r0 = warp; r0 < (j1 - j0); r0 += ATTN_WARPS * ATTN_CHUNK) {
         // ---- score the chunk: ATTN_CHUNK rows, fully independent ----
         float d[ATTN_CHUNK][ATTN_REP];
@@ -230,13 +328,41 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
             // out-of-range address would be a fault, not just a wrong number.
             const int rr = live[c] ? r : (j1 - j0) - 1;
             const size_t off = (size_t)rr * a.D + d0;
-#pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                vrow[c][e] = __half2float(__ldg(vp + off + e));
             float kv_row[ATTN_PER];
+            if constexpr (MODE != 0) {
+                // Collect the four dims this lane owns with ONE 32-bit load:
+                // d0 is a multiple of 4 (ATTN_PER == 4 at D=128) and every
+                // row/head pitch is a multiple of 4 bytes, so the four bytes
+                // are one aligned word. Four independent byte loads cost 4x
+                // the instructions for the same cache line and were part of
+                // why the first fp8 version measured slower than fp16.
+                unsigned vw = 0, kw = 0;
+                if constexpr (ATTN_PER == 4) {
+                    vw = __ldg(reinterpret_cast<const unsigned *>(vpb + off));
+                    kw = __ldg(reinterpret_cast<const unsigned *>(kpb + off));
+                    const float2 v0 = e4m3x2_decode((unsigned short)(vw & 0xFFFFu));
+                    const float2 v1 = e4m3x2_decode((unsigned short)(vw >> 16));
+                    const float2 k0 = e4m3x2_decode((unsigned short)(kw & 0xFFFFu));
+                    const float2 k1 = e4m3x2_decode((unsigned short)(kw >> 16));
+                    vrow[c][0] = v0.x; vrow[c][1] = v0.y;
+                    vrow[c][2] = v1.x; vrow[c][3] = v1.y;
+                    kv_row[0] = k0.x; kv_row[1] = k0.y;
+                    kv_row[2] = k1.x; kv_row[3] = k1.y;
+                } else {
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                kv_row[e] = __half2float(__ldg(kp + off + e));
+                    for (int e = 0; e < ATTN_PER; ++e) {
+                        vrow[c][e] = e4m3_decode_bits(__ldg(vpb + off + e));
+                        kv_row[e] = e4m3_decode_bits(__ldg(kpb + off + e));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < ATTN_PER; ++e)
+                    vrow[c][e] = __half2float(__ldg(vp + off + e));
+#pragma unroll
+                for (int e = 0; e < ATTN_PER; ++e)
+                    kv_row[e] = __half2float(__ldg(kp + off + e));
+            }
             // The additive mask is indexed by the ABSOLUTE history position
             // j0+rr, not by rr: each split walks its own slice of the same
             // [1,1,1,kv] row, so a slice-relative index would read a
@@ -377,6 +503,54 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
             }
         }
     }
+}
+
+// Plain fp16 decode kernel (the shipped 21-parameter entry). Kept as its own
+// symbol and parameter list so existing callers and probes are unchanged.
+// MINBLK=2 keeps the register budget at the fp16 kernel's 64 regs/thread for
+// 2 CTAs/SM occupancy; the fp8 cache build otherwise lands on 72 regs and
+// loses a wave at every L (measured 0.91-0.95x of the fp16 kernel).
+extern "C" __global__ void __launch_bounds__(ATTN_THREADS, 2)
+    vkop_attn_decode_f16(const __half *q, __half *k, __half *v,
+                         const __half *mask, float *out, float *part, int Hq,
+                         int Hkv, int L, int D, int hpitch, const __half *knew,
+                         const __half *vnew, int S, int kv_past, int splits,
+                         int has_mask, float scale, float vscale,
+                         int vnew_stride, int vnew_off) {
+    attn_decode_body<0>(q, k, v, mask, out, part, Hq, Hkv, L, D, hpitch, knew,
+                        vnew, S, kv_past, splits, has_mask, scale, vscale,
+                        vnew_stride, vnew_off, 1.0f);
+}
+
+// fp8 (E4M3) KV cache: 22 parameters (the 21 above plus cache_scale). The
+// cache pointers are bytes ([Hkv, L, D] rows, head pitch hpitch bytes); Q,
+// the fresh K/V rows and the mask stay fp16.
+extern "C" __global__ void __launch_bounds__(ATTN_THREADS, 2)
+    vkop_attn_decode_f16_f8cache(const __half *q, unsigned char *k,
+                                 unsigned char *v, const __half *mask,
+                                 float *out, float *part, int Hq, int Hkv,
+                                 int L, int D, int hpitch, const __half *knew,
+                                 const __half *vnew, int S, int kv_past,
+                                 int splits, int has_mask, float scale,
+                                 float vscale, int vnew_stride, int vnew_off,
+                                 float cache_scale) {
+    attn_decode_body<1>(q, k, v, mask, out, part, Hq, Hkv, L, D, hpitch, knew,
+                        vnew, S, kv_past, splits, has_mask, scale, vscale,
+                        vnew_stride, vnew_off, cache_scale);
+}
+
+// fp8 (E4M3) Q/K/V operands, no cache: 21 parameters, same order as the plain
+// entry; q/k/v are bytes and knew/vnew/S/kv_past are ignored.
+extern "C" __global__ void __launch_bounds__(ATTN_THREADS, 2)
+    vkop_attn_decode_f8(const unsigned char *q, unsigned char *k,
+                        unsigned char *v, const __half *mask, float *out,
+                        float *part, int Hq, int Hkv, int L, int D, int hpitch,
+                        const __half *knew, const __half *vnew, int S,
+                        int kv_past, int splits, int has_mask, float scale,
+                        float vscale, int vnew_stride, int vnew_off) {
+    attn_decode_body<2>(q, k, v, mask, out, part, Hq, Hkv, L, D, hpitch, knew,
+                        vnew, S, kv_past, splits, has_mask, scale, vscale,
+                        vnew_stride, vnew_off, 1.0f);
 }
 
 // Merge [splits, Hq, D+2] partials into [Hq, D]. One lane per ATTN_PER dims,

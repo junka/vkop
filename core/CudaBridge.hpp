@@ -82,7 +82,7 @@ namespace cuda {
 // addressable whenever the device enabled BDA, which is the same condition the
 // Vulkan BDA kernels already require.
 enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kNf4,
-                       kS8xS8 };
+                       kS8xS8, kE4M3xE4M3, kE5M2xE5M2 };
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
@@ -107,10 +107,11 @@ struct GemmF16 {
     // K group of the scale table: 16 for NVFP4's e4m3 blocks, the weight's
     // group (e.g. 64) for int4/uint4/nf4. Unused by the 16-bit and byte dtypes.
     int group = 0;
-    // The per-tensor ACTIVATION scale of an int8 x int8 node (the converter's
-    // `a_scale` attribute). Read only by kS8xS8, where the epilogue multiplies
-    // acc * scale[n] * a_scale; every other dtype ignores it. One fp32 by
-    // value, so the launcher needs no device buffer for it.
+    // The per-tensor ACTIVATION scale of an int8 x int8 (kS8xS8) or
+    // fp8 x fp8 (kE4M3xE4M3 / kE5M2xE5M2) node (the converter's `a_scale`
+    // attribute). The epilogue multiplies acc * scale[n] * a_scale; every
+    // other dtype ignores it. One fp32 by value, so the launcher needs no
+    // device buffer for it.
     float a_scale = 1.0f;
     // L2 band width in N tiles for the workgroup schedule, 0 = plain
     // row-major. Set it only when the WEIGHT (B, K*N*2 bytes) does not fit the
@@ -128,11 +129,13 @@ struct GemmF16 {
     // kBF16) and must leave this false. The weight is unaffected -- a quantized
     // weight has no element type; this only picks the mma mnemonic and the
     // rounding used when the dequantized weight is packed into the shared tile
-    // (see the kernel's mma_e<E> / f2e16<E>). Meaningless for kS8xS8, whose
-    // operands are both int8 and which writes fp16.
+    // (see the kernel's mma_e<E> / f2e16<E>). Meaningless for kS8xS8 and the
+    // fp8 x fp8 pair, whose operands are both bytes and which write fp16.
     bool act_bf16 = false;
     // B is [N][K] (a MatMul with transB=1, which is how a checkpoint stores a
-    // Linear weight). Only the dense 16-bit dtypes have this sibling: the
+    // Linear weight). The dense 16-bit dtypes and the fp8 x fp8 pair have
+    // this sibling ([K][N] is the converted fp8a8 layout, [N][K] the raw
+    // checkpoint one): the
     // shared tile becomes [BN][BK] -- already column-major for mma.m16n8k16 --
     // so the B fragment drops its ldmatrix .trans. Measured on b3 at the
     // shipped band 16 against the [K][N] arm of the same kernel: 0.96-1.02x on
@@ -296,6 +299,18 @@ struct AttnDecodeF16 {
     int has_mask = 0;
     float scale = 0.f;   // 1/sqrt(D) * q_scale * k_scale
     float vscale = 1.f;  // V dequant scale (1.0 for a plain fp16 cache)
+    // fp8 (E4M3) KV cache: k/v point at the byte cache rows (head pitch
+    // `hpitch` BYTES, not elements) while q/knew/vnew stay fp16. Fresh rows are
+    // encoded as value / cache_scale; history bytes are decoded raw and the
+    // caller folds cache_scale into `scale` and `vscale` (so the products get
+    // cache_scale once each, exactly like the Vulkan kernels). 0 keeps the
+    // plain fp16 kernel.
+    int cache_fp8 = 0;
+    float cache_scale = 1.f;
+    // fp8 (E4M3) Q/K/V operands, no cache: q/k/v are bytes and the caller
+    // folds q_scale*k_scale into `scale` and v_scale into `vscale`. 0 keeps
+    // the fp16-operand kernel.
+    int fp8_operands = 0;
 };
 
 // Split-K choice for the cp.async GEMM (pure arithmetic: no device state, so
@@ -459,6 +474,9 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
 // same z=3 cuBLAS picks there. The M tail is allowed with any ks: the epilogue
 // read-add and store both mask rows against rows_left.
 bool gemm_f16_eligible(int M, int N, int K, int ks);
+// Whether the fp8 x fp8 GEMM entries ([K][N] and [N][K], E4M3 and E5M2) are
+// present in this build's embedded PTX on this device. Older blobs lack them.
+bool gemm_fp8x8_available(VulkanDevice *dev);
 
 // Records the launch(es) on `cmd`. `cmd` must already be recording (the op's
 // current command buffer); the caller orders it against the surrounding
@@ -477,6 +495,9 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd);
 // the device exposes one of the CUDA-launch extensions, D == 128, the GQA group
 // size matches the compiled ATTN_REP, and the heads/lengths are positive.
 bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
+// Whether the fp8 (E4M3 cache or fp8 Q/K/V operands) entries are present in
+// this build's embedded PTX (older blobs lack them, so the caller declines).
+bool attn_decode_fp8_available(VulkanDevice *dev);
 
 // How many KV splits to cut `L` into so Hkv*splits workgroups actually fill the
 // device. Pure arithmetic (no device state) so the plan can be tested, and the
@@ -519,12 +540,14 @@ bool fallback_available(VulkanDevice *dev);
 #else
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_f16_eligible(int, int, int, int) { return false; }
+inline bool gemm_fp8x8_available(VulkanDevice *) { return false; }
 inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
 // The decode-attention kernel is likewise absent without the bridge. Its gates
 // still answer, so a caller's plan code needs no #ifdef; they just decline.
 inline bool attn_decode_eligible(VulkanDevice *, int, int, int, int) {
     return false;
 }
+inline bool attn_decode_fp8_available(VulkanDevice *) { return false; }
 inline int attn_decode_splits(int, int, int) { return 1; }
 inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
                             VkCommandBuffer) {}

@@ -3652,9 +3652,25 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
         brt_fill(Vi, vn.to(opt.dtype()));
         brt_upload(Vi, d);
 
-        // Reference over [quantized history | fresh fp16 rows].
-        auto Ke = torch::cat({kq.index({Slice(), Slice(), Slice(0, past_len)}), kn}, 2);
-        auto Ve = torch::cat({vq.index({Slice(), Slice(), Slice(0, past_len)}), vn}, 2);
+        // Reference over [quantized history | fresh fp16 rows]. A round the
+        // CUDA decode kernel serves appends the fresh rows to the cache before
+        // reading them and therefore reads its own quantization, so it is
+        // compared against the quantized fresh rows as well.
+        const bool cuda_round =
+            r == 1 && route1 != nullptr &&
+            std::string(route1).rfind("cuda_", 0) == 0;
+        auto Ke = cuda_round
+                      ? kq.index({Slice(), Slice(), Slice(0, kv)})
+                      : torch::cat(
+                            {kq.index({Slice(), Slice(), Slice(0, past_len)}),
+                             kn},
+                            2);
+        auto Ve = cuda_round
+                      ? vq.index({Slice(), Slice(), Slice(0, kv)})
+                      : torch::cat(
+                            {vq.index({Slice(), Slice(), Slice(0, past_len)}),
+                             vn},
+                            2);
         auto qf = q.to(torch::kFloat32);
         auto ref = torch::zeros({1, H, S, D});
         for (int gk = 0; gk < Hkv; ++gk) {
@@ -3770,12 +3786,39 @@ TEST(BufferRankTest, AttentionFlashHeadDim256) {
                                          false, "flash"));
 }
 
-// The fp8 cache form on the row / split-KV kernels (decode rounds).
+// The fp8 cache form on the row / split-KV kernels (decode rounds), and the
+// CUDA decode kernel's fp8 entry when the device has VK_NV_cuda_kernel_launch:
+// a decode round over an in-place E4M3 cache takes `cuda_decode_fp8`.
 TEST(BufferRankTest, AttentionFp8Cache) {
     EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 6, 1, 2, true, false, 0.004f,
                                          true));
+    Dev d;
+    const char *cuda_route = nullptr;
+    if (vkop::cuda::attn_decode_fp8_available(d.dev.get()) &&
+        vkop::cuda::attn_decode_eligible(d.dev.get(), 4, 2, 301, 128)) {
+        cuda_route = "cuda_decode_fp8";
+    }
     EXPECT_TRUE(brt_attention_nvfp4_case(4, 128, 300, 1, 2, true, true, 0.004f,
-                                         true));
+                                         true, cuda_route));
+    // The same decode shape for a wider GQA group (Hq = 16, Hkv = 8): the
+    // kernel's ATTN_REP=2 build serves it, and its split-KV combine path runs
+    // because L = 301 fills fewer than two workgroups per SM.
+    const char *cuda_route16 = nullptr;
+    if (vkop::cuda::attn_decode_fp8_available(d.dev.get()) &&
+        vkop::cuda::attn_decode_eligible(d.dev.get(), 16, 8, 301, 128)) {
+        cuda_route16 = "cuda_decode_fp8";
+    }
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 300, 1, 2, true, true,
+                                         0.004f, true, cuda_route16));
+    // A causal multi-round prefill+decode at Hq = 8, Hkv = 4 with a larger
+    // history so the decode round's tile walk crosses the split boundary.
+    const char *cuda_route8 = nullptr;
+    if (vkop::cuda::attn_decode_fp8_available(d.dev.get()) &&
+        vkop::cuda::attn_decode_eligible(d.dev.get(), 8, 4, 1025, 128)) {
+        cuda_route8 = "cuda_decode_fp8";
+    }
+    EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 1024, 1, 2, true, true,
+                                         0.004f, true, cuda_route8));
 }
 
 // The NVFP4 cache's format contract: head_dim a multiple of 64 and a positive

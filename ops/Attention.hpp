@@ -1197,6 +1197,23 @@ class AttentionBuffer : public BufferFactory {
             } else {
                 objs_.emplace_back(dummy_buffer_); // 4
             }
+            // The three dequant factors. The kernel reads the score factor from
+            // `scale` and V's from `cache_scale` (a cache-less byte dispatch
+            // never reads that field for anything else), so no PC growth.
+            pc.scale = scale_ * q_scale_ * k_scale_;
+            pc.cache_scale = v_scale_;
+            // Decode (q_len == 1) over fp8 (E4M3) Q/K/V operands: the CUDA
+            // kernel's fp8 entry reads the bytes directly and applies the same
+            // folded scale factors, so it serves the decode shape before the
+            // cooperative-matrix flash route (whose tile amortises nothing over
+            // one row). A cache beside byte operands was already refused above.
+            if (fp8_ops && !has_cache && seq == 1 &&
+                try_cuda_decode(outputs, pc, rank3, seq_major, has_cache,
+                                has_mask, v_comp_count, batch, heads, kv_heads,
+                                seq, kv_len, head_dim, kv_past,
+                                /*fp8_ops=*/true)) {
+                return;
+            }
             objs_.emplace_back(dummy_buffer_); // 5 cache_in
             objs_.emplace_back(dummy_buffer_); // 6 cache_out
             dyn_this_round_ = publish_state(kv_len, kv_past, ring_head, grid,
@@ -1211,11 +1228,6 @@ class AttentionBuffer : public BufferFactory {
             objs_.emplace_back(dummy_buffer_); // 8 split partials (unused here)
             objs_.emplace_back(
                 std::static_pointer_cast<VulkanResource>(page_view_)); // 9
-            // The three dequant factors. The kernel reads the score factor from
-            // `scale` and V's from `cache_scale` (a cache-less byte dispatch
-            // never reads that field for anything else), so no PC growth.
-            pc.scale = scale_ * q_scale_ * k_scale_;
-            pc.cache_scale = v_scale_;
             if (use_flash) {
                 // Dispatch on the BYTE module, never through submit(). submit()
                 // binds pipeline_, which the base class built from this op's
@@ -2462,23 +2474,44 @@ class AttentionBuffer : public BufferFactory {
                          const AttentionPC &pc, bool rank3, bool seq_major,
                          bool has_cache, bool has_mask, int v_comp_count,
                          int batch, int heads, int kv_heads, int seq,
-                         int kv_len, int head_dim, int kv_past) {
+                         int kv_len, int head_dim, int kv_past,
+                         bool fp8_ops = false) {
         if (cuda_attn_unavailable_) return false;
         // This is the DECODE decode path: one query row, no causal mask (with a
         // single row every history position is visible), no component V, and a
-        // plain fp16 cache that present aliases (the driver's shared buffer).
-        // A ring rotates the addressing and an fp8/NVFP4 cache changes the row
-        // width, so both keep the Vulkan kernel.
+        // cache that present aliases (the driver's shared buffer): plain fp16,
+        // or (CUDA) an E4M3 byte cache via the fp8 entry. A ring rotates the
+        // addressing and an NVFP4 cache changes the row width, so both keep the
+        // Vulkan kernel.
         const auto ek = outputs[0]->elem_kind();
+        const bool cache_f8 = has_cache && pc.cache_fp8 == kCacheF8;
         // S == 1 makes [B,S,H,D] and [B,H,S,D] byte-identical for Q, the
         // fresh K/V rows and Y, so the decode kernel's linear reads are right
         // under either layout (including a per-operand mask). A rank-3 operand
         // needs seq_major: it is [1,H,D] there, which is the same linear block.
-        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 ||
-            !has_cache || seq != 1 || batch != 1 || (rank3 && !seq_major) ||
-            v_comp_count != 0 || ring_ != 0 || pc.paged != 0 ||
-            pc.inplace == 0 || pc.cache_fp8 != 0 || pc.ring != 0 ||
+        // fp8_ops: cache-less E4M3 Q/K/V (kv_len == seq == 1, so K/V are the
+        // single fresh row and L is 1).
+        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 || seq != 1 ||
+            batch != 1 || (rank3 && !seq_major) || v_comp_count != 0 ||
+            ring_ != 0 || pc.paged != 0 || pc.ring != 0 ||
             kv_heads <= 0 || heads % kv_heads != 0 || head_dim != 128) {
+            return false;
+        }
+        if (fp8_ops) {
+            if (has_cache || kv_len != 1) return false;
+        } else if (!has_cache) {
+            return false;
+        }
+        // The fp16 and fp8 cache arms both append fresh rows into the cache
+        // buffer the kernel reads; when present is a different buffer the
+        // history would have to be copied first, which this kernel does not do.
+        // NVFP4 is a different row layout, also Vulkan's.
+        if (!fp8_ops &&
+            (pc.inplace == 0 || (pc.cache_fp8 != 0 && !cache_f8))) {
+            return false;
+        }
+        if ((fp8_ops || cache_f8) &&
+            !cuda::attn_decode_fp8_available(m_dev_.get())) {
             return false;
         }
         // Causal is fine (a single row sees everything) and so is an additive
@@ -2499,37 +2532,76 @@ class AttentionBuffer : public BufferFactory {
         cuda::AttnDecodeF16 a;
         a.q = buf(1) ? buf(1)->getDeviceAddress() : 0;
         auto cache = buf(6);
-        a.k = cache ? cache->getDeviceAddress() : 0;
-        if (!a.q || !a.k) return false;
-        // `src_stride` is the cache's row CAPACITY in ROWS; the kernel indexes
-        // K/V in ELEMENTS, so the head pitch it needs is capacity*D halves.
-        // Passing the row count would make every head past the first read at a
-        // 128x-too-small offset -- silently wrong, not a crash.
-        const long cap_rows = pc.src_stride;
-        const long hpitch_elems = cap_rows * head_dim;
-        a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *
-                                      (long)sizeof(uint16_t));
         a.out = buf(0) ? buf(0)->getDeviceAddress() : 0;
-        if (!a.out) return false;
+        if (!a.q || !a.out) return false;
         a.Hq = heads;
         a.Hkv = kv_heads;
         a.L = kv_len;
         a.D = head_dim;
-        a.hpitch = (int)hpitch_elems;
-        // The fresh rows this round must land in the cache before attention
-        // reads it: the Vulkan dispatch carried that write in its grid tail
-        // (attention.comp's copy_cache), and skipping it here would leave the
-        // cache at the prefill's values.
-        a.knew = buf(2) ? buf(2)->getDeviceAddress() : 0;
-        a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
-        a.S = seq;
-        a.kv_past = kv_past;
-        // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh rows
-        // per head; a head's row sits at v_combined_offset + hkv*D inside a
-        // row of v_combined_stride elements rather than in a [Hkv,S,D] block.
-        a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
-        a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
-        if (!a.knew || !a.vnew) return false;
+        if (fp8_ops) {
+            // No cache: K and V are the byte operands themselves, [Hkv,1,D]
+            // with head pitch D bytes.
+            auto kb = buf(2), vb = buf(3);
+            a.k = kb ? kb->getDeviceAddress() : 0;
+            a.v = vb ? vb->getDeviceAddress() : 0;
+            if (!a.k || !a.v) return false;
+            a.hpitch = head_dim;
+            a.knew = a.vnew = 0;
+            a.S = 0;
+            a.kv_past = 0;
+            a.vnew_stride = 0;
+            a.vnew_off = 0;
+            a.scale = pc.scale;
+            a.vscale = pc.cache_scale;
+            a.fp8_operands = 1;
+            a.cache_fp8 = 0;
+            a.cache_scale = 1.0f;
+        } else {
+            a.k = cache ? cache->getDeviceAddress() : 0;
+            if (!a.k) return false;
+            // `src_stride` is the cache's row CAPACITY in ROWS; the kernel
+            // indexes an fp16 cache in ELEMENTS (capacity*D halves) and an fp8
+            // cache in BYTES (capacity*D bytes). Passing the row count would
+            // make every head past the first read at a wrong offset -- silently
+            // wrong, not a crash.
+            const long cap_rows = pc.src_stride;
+            if (cache_f8) {
+                const long hpitch_bytes = cap_rows * head_dim;
+                a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_bytes);
+                a.hpitch = (int)hpitch_bytes;
+                a.cache_fp8 = 1;
+                a.cache_scale = pc.cache_scale;
+                // the decoded raw bytes need cache_scale on both the score and
+                // the V product; fold it into the two factors the kernel
+                // already multiplies by.
+                a.scale = scale_ * pc.cache_scale;
+                a.vscale = pc.cache_scale;
+            } else {
+                const long hpitch_elems = cap_rows * head_dim;
+                a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *
+                                              (long)sizeof(uint16_t));
+                a.hpitch = (int)hpitch_elems;
+                a.cache_fp8 = 0;
+                a.cache_scale = 1.0f;
+                a.scale = scale_;
+                a.vscale = 1.0f;
+            }
+            // The fresh rows this round must land in the cache before attention
+            // reads it: the Vulkan dispatch carried that write in its grid tail
+            // (attention.comp's copy_cache), and skipping it here would leave
+            // the cache at the prefill's values.
+            a.knew = buf(2) ? buf(2)->getDeviceAddress() : 0;
+            a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
+            a.S = seq;
+            a.kv_past = kv_past;
+            // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh
+            // rows per head; a head's row sits at v_combined_offset + hkv*D
+            // inside a row of v_combined_stride elements rather than in a
+            // [Hkv,S,D] block.
+            a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
+            a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
+            if (!a.knew || !a.vnew) return false;
+        }
         // The additive mask, when the graph supplies one. On a single query row
         // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
         // is exactly the [1,1,1,kv] shape the kernel indexes linearly.
@@ -2541,8 +2613,6 @@ class AttentionBuffer : public BufferFactory {
             a.mask = mb->getDeviceAddress();
             a.has_mask = 1;
         }
-        a.scale = scale_;
-        a.vscale = 1.0f;
         // The split count fills the device; its partials are device-local.
         a.splits = cuda::attn_decode_splits(kv_heads, kv_len,
                                             device_sm_estimate());
@@ -2562,7 +2632,7 @@ class AttentionBuffer : public BufferFactory {
         cuda::attn_decode_f16(m_dev_.get(), a, m_cmd_->get());
         m_cmd_->fullMemoryBarrier();
         cuda_attn_last_ = true;
-        route_tag_ = "cuda_decode";
+        route_tag_ = (fp8_ops || cache_f8) ? "cuda_decode_fp8" : "cuda_decode";
         splits_last_ = a.splits > 1 ? a.splits : 0;
         return true;
     }
