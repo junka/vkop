@@ -94,15 +94,11 @@ __device__ __forceinline__ float warp_sum(float v) {
 // against a 3e-5 Vulkan baseline, which looks exactly like a race).
 #define ATTN_LOG2E 1.4426950408889634f
 
-// 2^x through the hardware instruction directly. The accurate exp2f() lowers
-// to a longer sequence unless -use_fast_math is on, and softmax weights cannot
-// tell 2 ulp apart. -inf maps to 0, which is what the callers rely on for
-// empty splits and dead lanes.
-__device__ __forceinline__ float exp2_approx(float x) {
-    float r;
-    asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-}
+// 2^x through the hardware instruction directly. CUDA has no __exp2f, and
+// exp2f() lowers to exactly ex2.approx.f32 on sm_80+ (verified in the PTX and
+// SASS), which is what the previous inline asm emitted. -inf maps to 0, which
+// is what the callers rely on for empty splits and dead lanes.
+__device__ __forceinline__ float exp2_approx(float x) { return exp2f(x); }
 
 } // namespace
 

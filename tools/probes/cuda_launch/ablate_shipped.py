@@ -46,7 +46,7 @@ import pathlib
 HERE = pathlib.Path(__file__).resolve().parent
 SRC = HERE / "kernels" / "gemm_f16_swz.cu"
 
-STAGE = 'asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\\n" ::"r"(sa), "l"(g));'
+STAGE = '__pipeline_memcpy_async(__cvta_shared_to_generic(sa), g, (size_t)16);'
 STAGE_OFF = "(void)sa; (void)g;"
 
 LDSM = {

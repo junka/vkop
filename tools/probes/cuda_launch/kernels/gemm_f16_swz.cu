@@ -17,9 +17,11 @@
 //     or a pre-transposed weight before it is worth shipping; see the README.
 //
 // Swizzle: chunk' = (chunk & ~3) | ((chunk ^ row) & 3)  (64-byte groups).
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cuda_pipeline_primitives.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -763,9 +765,23 @@ static_assert(EPI_BYTES <= BSTAGES * (SA_STAGE * 2 + SB_STAGE + SB_STAGE * 2),
 #else
 #error "L2HINT must be 0, 128 or 256"
 #endif
+#if L2HINT != 0
+// The optional L2 prefetch-size qualifier has no argument in the CUDA C++
+// pipeline intrinsic, so only the non-default L2HINT arms keep the inline
+// form. L2HINT stays 0 in production (the hint measured null on Ada).
 __device__ __forceinline__ void cpa16(void *s, const void *g) {
     unsigned sa = (unsigned)__cvta_generic_to_shared(s);
     asm volatile("cp.async.cg.shared.global" CPA_L2 " [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+}
+__device__ __forceinline__ void cpa16_s(unsigned sa, const void *g) {
+    asm volatile("cp.async.cg.shared.global" CPA_L2 " [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+}
+#else
+// Production path: the CUDA C++ pipeline primitives. __pipeline_memcpy_async
+// with a 16-byte size lowers to cp.async.cg.shared.global, the same instruction
+// the inline asm emitted (verified: identical PTX and LDGSTS.E.BYPASS.128 SASS).
+__device__ __forceinline__ void cpa16(void *s, const void *g) {
+    __pipeline_memcpy_async(s, g, (size_t)16);
 }
 // Same copy, destination already in shared-address space. cpa16 above redoes
 // the generic->shared conversion on EVERY call, and the K loop calls it 12 times
@@ -774,10 +790,12 @@ __device__ __forceinline__ void cpa16(void *s, const void *g) {
 // i.e. ~14 integer ops per 16-byte copy, and that per-iteration constant is
 // exactly what BK=64 amortises over twice the mma (2.69 -> 2.15 per HMMA).
 // Taking `unsigned` mirrors the ldmatrix helpers, which already pass
-// `smem_u32(...)` results for the same reason.
+// `smem_u32(...)` results for the same reason; __cvta_shared_to_generic turns
+// it back into the pointer the pipeline intrinsic expects.
 __device__ __forceinline__ void cpa16_s(unsigned sa, const void *g) {
-    asm volatile("cp.async.cg.shared.global" CPA_L2 " [%0], [%1], 16;\n" ::"r"(sa), "l"(g));
+    __pipeline_memcpy_async(__cvta_shared_to_generic(sa), g, (size_t)16);
 }
+#endif
 // Tail-block staging for the M-remainder path: rows at or past `rows_left`
 // (this tile's valid row count) get zeros into the shared tile instead of a
 // cp.async, so the K walk never reads past A's [M][K] end. Used only by the
@@ -796,12 +814,18 @@ __device__ __forceinline__ void cpa16_or_zero(void *s, const void *g,
         *reinterpret_cast<uint4 *>(s) = make_uint4(0, 0, 0, 0);
     }
 }
-__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cpa_commit() { __pipeline_commit(); }
 template <int N> __device__ __forceinline__ void cpa_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+    __pipeline_wait_prior((size_t)N);
 }
 __device__ __forceinline__ unsigned smem_u32(const void *p) {
     return (unsigned)__cvta_generic_to_shared(p);
+}
+// 16-byte shared store from a shared-address-space byte address (the form the
+// STS_BYTE / ADDR_BYTE diagnostic arms compute). Rebuilding the pointer with
+// __cvta_shared_to_generic keeps ptxas on st.shared.v4.u32 / STS.128.
+__device__ __forceinline__ void sts128(unsigned sa, uint4 v) {
+    *reinterpret_cast<uint4 *>(__cvta_shared_to_generic(sa)) = v;
 }
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -1210,12 +1234,8 @@ __device__ __forceinline__ void splitk_wait(unsigned *cnt, int z, int tid) {
     if (z > 0) {
         if (tid == 0) {
             unsigned v = 0;
-            while (v != (unsigned)z) {
-                asm volatile("ld.global.acquire.gpu.u32 %0, [%1];"
-                             : "=r"(v)
-                             : "l"(cnt)
-                             : "memory");
-            }
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> ref(*cnt);
+            while (v != (unsigned)z) v = ref.load(cuda::memory_order_acquire);
         }
         __syncthreads();
     }
@@ -1227,10 +1247,8 @@ __device__ __forceinline__ void splitk_release(unsigned *cnt, int z, int KS,
     __syncthreads();
     if (tid == 0) {
         const unsigned nv = (z == KS - 1) ? 0u : (unsigned)(z + 1);
-        asm volatile("st.release.gpu.u32 [%0], %1;"
-                     :
-                     : "l"(cnt), "r"(nv)
-                     : "memory");
+        cuda::atomic_ref<unsigned, cuda::thread_scope_device>(*cnt).store(
+            nv, cuda::memory_order_release);
     }
 }
 
@@ -1702,14 +1720,12 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
         for (int i = 0; i < A_ITERS; i++) {
             const unsigned a = stA + (unsigned)(i * a_sstride) * 2u;
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
-                         "r"(rA[i].x), "r"(rA[i].y), "r"(rA[i].z), "r"(rA[i].w));
+            sts128(a, rA[i]);
         }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++) {
             const unsigned a = stB + (unsigned)(i * b_sstride) * 2u;
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
-                         "r"(rB[i].x), "r"(rB[i].y), "r"(rB[i].z), "r"(rB[i].w));
+            sts128(a, rB[i]);
         }
         stA ^= (unsigned)(SA_STAGE * 2u);
         stB ^= (unsigned)(SB_STAGE * 2u);
@@ -1725,14 +1741,12 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
         for (int i = 0; i < A_ITERS; i++) {
             const unsigned a = sA0 + oAb + (unsigned)(i * a_sstride) * 2u;
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
-                         "r"(rA[i].x), "r"(rA[i].y), "r"(rA[i].z), "r"(rA[i].w));
+            sts128(a, rA[i]);
         }
 #pragma unroll
         for (int i = 0; i < B_ITERS; i++) {
             const unsigned a = sB0 + oBb + (unsigned)(i * b_sstride) * 2u;
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" ::"r"(a),
-                         "r"(rB[i].x), "r"(rB[i].y), "r"(rB[i].z), "r"(rB[i].w));
+            sts128(a, rB[i]);
         }
 #else
         E *dA = sA + (n & 1) * SA_STAGE;
