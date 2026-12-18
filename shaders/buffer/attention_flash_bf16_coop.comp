@@ -30,7 +30,8 @@
 // flash_row_tiles tile. Per KV tile of BC = 32 positions:
 //
 //   S  = Q . K^T   16 x 32 per subgroup: two 16x16 accumulators, inner D in
-//                  16-element blocks (nd = D/16 <= 8).
+//                  16-element blocks (nd = D/16 <= 8 -- the host gates this
+//                  module on head_dim <= 128; FOR8 below is the ceiling).
 //   softmax        S is spilled to the subgroup's own fp32 scratch; lane
 //                  (row = lane/2, half = lane%2) reads 16 contiguous columns
 //                  of one row, so the row reduction is one shuffle.
@@ -130,9 +131,16 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 #define FRB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-// The 16 possible D/16 blocks, unrolled; block i exists when i < nd (uniform).
-#define FOR16(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) \
-                 M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
+// The 8 D/16 blocks of the <= 128 envelope, unrolled (D <= 128 is the host
+// gate: ops/Attention.hpp takes this build only when !wide, i.e. head_dim
+// <= 128). The guard `i < nd` stays because nd is still a runtime push
+// constant, but the block count is capped at 8: the 8 dead blocks FOR16
+// listed (i = 8..15, q8..q15 / o8..o15) are never entered at runtime yet
+// the compiler still allocated their fragments, costing registers and
+// occupancy. Measured on b3 (RTX 4000 Ada): 1.45-1.97x across DiT/LLM/ViT
+// shapes, h3_2687 23.4 -> 15.6 ms, h3_34919 2544 -> 1626 ms, same error vs
+// fp32; in-fragment softmax build 1.49-1.90x (h3_34919 2417 -> 1459 ms).
+#define FOR8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
 // Pool layout, uvec4 units (see the header comment).
 #define K_O 0
@@ -245,17 +253,14 @@ void main() {
     }
     barrier();
     FRA q0; FRA q1; FRA q2; FRA q3; FRA q4; FRA q5; FRA q6; FRA q7;
-    FRA q8; FRA q9; FRA q10; FRA q11; FRA q12; FRA q13; FRA q14; FRA q15;
 #define LOADQ(i) if (i < nd) { \
         coopMatLoad(q##i, sPool, uint((sg * 16) * STR + i * 2), uint(STR), \
                     gl_CooperativeMatrixLayoutRowMajor); }
-    FOR16(LOADQ)
+    FOR8(LOADQ)
     barrier();  // Q shared reads retired; K/V may overwrite [0, 1024)
 
     ACC o0 = ACC(0.0); ACC o1 = ACC(0.0); ACC o2 = ACC(0.0); ACC o3 = ACC(0.0);
     ACC o4 = ACC(0.0); ACC o5 = ACC(0.0); ACC o6 = ACC(0.0); ACC o7 = ACC(0.0);
-    ACC o8 = ACC(0.0); ACC o9 = ACC(0.0); ACC o10 = ACC(0.0); ACC o11 = ACC(0.0);
-    ACC o12 = ACC(0.0); ACC o13 = ACC(0.0); ACC o14 = ACC(0.0); ACC o15 = ACC(0.0);
 
     // Lane's softmax row / half within the subgroup's 16 x 32 tile.
     const int lr = lane >> 1;   // 0..15
@@ -321,7 +326,7 @@ void main() {
                     gl_CooperativeMatrixLayoutColumnMajor); \
         s0 = coopMatMulAdd(q##i, ka, s0); \
         s1 = coopMatMulAdd(q##i, kb, s1); }
-        FOR16(QK)
+        FOR8(QK)
 
         // Both softmax paths end here holding this tile's P as two bf16 UseA
         // fragments (p0 = columns t0..t0+15, p1 = t0+16..t0+31), so the P.V
@@ -374,7 +379,7 @@ void main() {
 #define RESCF(i) if (i < nd) { \
             ACC t; coopMatPerElementEXT(t, o##i, attn_frag_mul, alpha); \
             o##i = t; }
-            FOR16(RESCF)
+            FOR8(RESCF)
             // P = exp2(masked - m_ref), then the register bf16 conversion.
             ACC p_acc0; ACC p_acc1;
             coopMatPerElementEXT(p_acc0, m_in0, attn_frag_exp2sub, m_ref_f);
@@ -488,7 +493,7 @@ void main() {
             subgroupMemoryBarrierShared(); subgroupBarrier(); \
             coopMatLoad(o##i, sPool, uint(scr), 4u, \
                         gl_CooperativeMatrixLayoutRowMajor); }
-            FOR16(RESC)
+            FOR8(RESC)
         }
         subgroupMemoryBarrierShared();
         subgroupBarrier();
@@ -510,7 +515,7 @@ void main() {
                     gl_CooperativeMatrixLayoutRowMajor); \
         o##i = coopMatMulAdd(p0, v0, o##i); \
         o##i = coopMatMulAdd(p1, v1, o##i); }
-        FOR16(PV)
+        FOR8(PV)
     }
 
     // ---- row sums and the Y store ----
@@ -539,7 +544,7 @@ void main() {
             uOutput.data[w + 2] = packBF16x2(y1.xy); \
             uOutput.data[w + 3] = packBF16x2(y1.zw); } \
         subgroupMemoryBarrierShared(); subgroupBarrier(); }
-    FOR16(OUT)
+    FOR8(OUT)
 #else
     l += subgroupShuffleXor(l, 1u);
     const float inv = 1.0 / (l + 1e-30);
@@ -558,6 +563,6 @@ void main() {
             uOutput.data[w + 2] = packBF16x2(y1.xy); \
             uOutput.data[w + 3] = packBF16x2(y1.zw); } \
         subgroupMemoryBarrierShared(); subgroupBarrier(); }
-    FOR16(OUT)
+    FOR8(OUT)
 #endif
 }
