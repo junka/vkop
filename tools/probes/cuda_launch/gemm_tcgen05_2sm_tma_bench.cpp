@@ -3,10 +3,10 @@
 // libcuda with the CUtensorMaps as __grid_constant__ params, checks against a
 // CPU fp32 reference, then times interleaved with cuBLAS.
 //
-// It dispatches on the ENTRY NAME (argv[7]): v25 (the shipped kernel,
-// kernels/gemm_tcgen05_2sm_v25_nocute.cu) gets 256 threads, the persistent grid
-// and a 9-parameter list; the older v5/v8 shapes get 7 or 8 params. The defaults
-// point at v25, the only kernel still in the tree.
+// It dispatches on the ENTRY NAME (argv[7]): the shipped 2SM kernel
+// (kernels/gemm_tcgen05_2sm.cu, vkop_tcgen05_gemm_f16_2sm) gets 256 threads, the
+// persistent grid and a 9-parameter list; the older v5/v8 shapes get 7 or 8
+// params. The defaults point at the shipped kernel, the only one still in the tree.
 //
 //   gemm_tcgen05_2sm_tma_bench <cubin> <M> <N> <K> [reps] [l2swiz] [entry] [smem]
 #include <cuda.h>
@@ -29,9 +29,13 @@ int main(int argc, char **argv) {
     int K = argc > 4 ? atoi(argv[4]) : 4096;
     int reps = argc > 5 ? atoi(argv[5]) : 20;
     int l2swiz = argc > 6 ? atoi(argv[6]) : 0;
-    const char *entry = argc > 7 ? argv[7] : "vkop_tcgen05_gemm_f16_2sm_v25";
+    const char *entry = argc > 7 ? argv[7] : "vkop_tcgen05_gemm_f16_2sm";
     const int kM = 256, kN = 256, kBK = 64, kMhalf = 128, kNhalf = 128;
-    const bool isV25 = strstr(entry, "v25") != nullptr;
+    // The persistent 2SM kernels: the shipped `_2sm` entry and the retired `v25`
+    // name (same cubin shape). Older v5/v8/v23 entries are non-persistent.
+    const bool isV25 = strstr(entry, "v25") != nullptr ||
+                       (strstr(entry, "_2sm") != nullptr &&
+                        strstr(entry, "v23") == nullptr);
     // Default dynamic smem: old kernels (v5..) want a 3-stage ring + slack; v25
     // needs ring + a 64 KiB epilogue buffer. The v25 cubin is built with
     // NSTAGES=4 by default, i.e. 4*32768 + 65536 + 2048 = 198656 B. Under-sizing
@@ -100,7 +104,7 @@ int main(int argc, char **argv) {
     // {fast=N:64, slow=M:128}, SWIZZLE_NONE linear map -- the kernel's epilogue
     // chunk is a contiguous row-major 128x64 block, so elt offset == box offset.
     // Non-v23 entries keep the 7-param signature.
-    const bool useTd = strstr(entry, "v23") != nullptr || strstr(entry, "v25") != nullptr;
+    const bool useTd = strstr(entry, "v23") != nullptr || isV25;
     CUtensorMap td;
     if (useTd) {
         cuuint64_t gd[2] = {(cuuint64_t)N, (cuuint64_t)M};

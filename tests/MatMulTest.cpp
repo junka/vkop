@@ -2953,32 +2953,61 @@ TEST(MatMulTest, CudaBridgeTcgen05Gates) {
     EXPECT_FALSE(gemm_tcgen05_eligible(256, 256, 0));
 
     using vkop::cuda::tcgen05_l2_swizzle;
-    // Measured on Thor (16 MiB L2, 7 clusters): the row-major wavefront's
-    // working set already fits at K<=2048, exactly misses at K=4096, and is
-    // 3x over at K>=8192.
-    EXPECT_EQ(tcgen05_l2_swizzle(1024, 1024, 1024), 0);
-    EXPECT_EQ(tcgen05_l2_swizzle(2048, 2048, 2048), 0);
-    EXPECT_EQ(tcgen05_l2_swizzle(4096, 4096, 4096), 4);
-    EXPECT_EQ(tcgen05_l2_swizzle(8192, 8192, 8192), 2);
-    // A group that does not divide BOTH tile extents makes the KERNEL fall back
-    // to row-major, so the host must hand it the largest divisor that fits
-    // instead (that fallback is silent -- throughput only).
-    EXPECT_EQ(tcgen05_l2_swizzle(512, 512, 4096), 2);   // gM=gN=2, G=4 refused
-    EXPECT_EQ(tcgen05_l2_swizzle(256, 256, 4096), 0);   // one tile: no G>=2
-    EXPECT_EQ(tcgen05_l2_swizzle(1024, 1024, 4096), 4); // 4 divides both
-    // Whatever it returns must satisfy the kernel's own guard, which is the
-    // property that actually matters (every G returns either 0 or a divisor).
+    // Band raster encoding: <0 N-band width, >=1000 M-band height, 0 row-major.
+    // Measured on Thor 2026-12-18 (16 MiB L2, 6 clusters).
+    EXPECT_EQ(tcgen05_l2_swizzle(1024, 1024, 1024), 0);       // small square: row-major
+    EXPECT_EQ(tcgen05_l2_swizzle(2048, 2048, 2048), 0);       // T=64, slab 1 MiB
+    EXPECT_EQ(tcgen05_l2_swizzle(4096, 4096, 4096), -4);      // square N-band W=4
+    EXPECT_EQ(tcgen05_l2_swizzle(8192, 8192, 8192), 1003);    // deep K M-band W=3
+    EXPECT_EQ(tcgen05_l2_swizzle(6144, 6144, 6144), 1003);
+    EXPECT_EQ(tcgen05_l2_swizzle(512, 512, 4096), 0);         // gM=gN=2, T=4
+    EXPECT_EQ(tcgen05_l2_swizzle(256, 256, 4096), 0);         // one tile
+    EXPECT_EQ(tcgen05_l2_swizzle(1024, 4096, 4096), 1004);    // wide, gM=4
+    EXPECT_EQ(tcgen05_l2_swizzle(2560, 3072, 4096), -4);      // wide 10x12: N-band
+    EXPECT_EQ(tcgen05_l2_swizzle(4096, 1024, 4096), -4);      // tall: N-band
+    EXPECT_EQ(tcgen05_l2_swizzle(4096, 12288, 2048), 1004);   // very wide, K=2048
+    EXPECT_EQ(tcgen05_l2_swizzle(512, 4096, 4096), 1002);     // wide, W>gM clamps
+    EXPECT_EQ(tcgen05_l2_swizzle(256, 256, 4096), 0);
+    // Whatever it returns must be in the kernel's encoding: 0, a negative width
+    // that fits the N tile count, or 1000 + a height that fits the M tile count.
     const int shapes[][3] = {{1024, 1024, 1024}, {2048, 2048, 2048},
                              {4096, 4096, 4096}, {8192, 8192, 8192},
                              {512, 512, 4096},   {256, 256, 4096},
-                             {768, 768, 4096},   {1280, 1280, 8192}};
+                             {768, 768, 4096},   {1280, 1280, 8192},
+                             {1024, 4096, 4096}, {4096, 1024, 4096},
+                             {2560, 3072, 4096}, {4096, 12288, 2048}};
     for (const auto &s : shapes) {
         const int G = tcgen05_l2_swizzle(s[0], s[1], s[2]);
         if (G == 0)
-            continue; // row-major: the kernel's guard is not consulted
-        ASSERT_GE(G, 2) << "G must be 0 or >= 2";
-        EXPECT_EQ((s[0] / 256) % G, 0) << "G would be ignored: M tiles";
-        EXPECT_EQ((s[1] / 256) % G, 0) << "G would be ignored: N tiles";
+            continue;
+        if (G < 0) {
+            const int w = -G;
+            ASSERT_GE(w, 1) << "N-band width must be >= 1";
+            EXPECT_LE(w, s[1] / 256) << "N-band wider than the N tile grid";
+        } else {
+            ASSERT_GE(G, 1000) << "only 0, N-band (<0), or M-band (>=1000)";
+            const int h = G - 1000;
+            ASSERT_GE(h, 1) << "M-band height must be >= 1";
+            EXPECT_LE(h, s[0] / 256) << "M-band taller than the M tile grid";
+        }
+    }
+
+    using vkop::cuda::tcgen05_clusters_for;
+    // 6 clusters beats 7 on most Thor shapes; 7 stays for gN <= 2 or a very
+    // wide grid (gN >= 8*gM).
+    EXPECT_EQ(tcgen05_clusters_for(4096, 4096, 4096, 7), 6);   // T=256
+    EXPECT_EQ(tcgen05_clusters_for(2048, 2048, 2048, 7), 6);   // T=64
+    EXPECT_EQ(tcgen05_clusters_for(8192, 8192, 8192, 7), 6);   // T=1024
+    EXPECT_EQ(tcgen05_clusters_for(1792, 512, 2048, 7), 7);    // g=(7,2): narrow N
+    EXPECT_EQ(tcgen05_clusters_for(1024, 8192, 2048, 7), 7);   // g=(4,32) gN=8*gM
+    EXPECT_EQ(tcgen05_clusters_for(2048, 8192, 2048, 7), 6);   // g=(8,32) 4x
+    EXPECT_EQ(tcgen05_clusters_for(512, 512, 512, 7), 4);      // T=4 < 7
+    EXPECT_EQ(tcgen05_clusters_for(256, 256, 4096, 7), 1);     // T=1
+    EXPECT_EQ(tcgen05_clusters_for(4096, 4096, 4096, 4), 4);   // smaller device
+    for (int maxc = 1; maxc <= 7; ++maxc) {
+        const int c = tcgen05_clusters_for(4096, 4096, 4096, maxc);
+        ASSERT_GE(c, 1);
+        EXPECT_LE(c, maxc);
     }
 }
 

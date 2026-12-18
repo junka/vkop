@@ -292,16 +292,16 @@ if $NVCC -arch=sm_101a -cubin -x cu /dev/null -o /dev/null >/dev/null 2>&1; then
     run "gemm_tcgen05_2sm_tma_bench" $NVCC $NEED_THOR_ARGS -std=c++17 -I"$HERE" \
         "$HERE/gemm_tcgen05_2sm_tma_bench.cpp" $CUBLAS_ARGS \
         -o "$OUT/gemm_tcgen05_2sm_tma_bench"
-    # The v25 kernel the driver above loads. CUBIN, not PTX: the driver's PTX
-    # JIT rejects tcgen05. NSTAGES=5 is the depth the 227 KiB smem opt-in allows
-    # (the shipped shape). The driver's entry default is v25, but its SMEM
-    # default is the NSTAGES=4 size (198656 B) -- run the S=5 cubin with the
-    # matching smem, or the epilogue writes past the buffer and wedges the board:
+    # The 2SM tcgen05 kernel the driver above loads. CUBIN, not PTX: the driver's
+    # PTX JIT rejects tcgen05. NSTAGES=5 is the depth the 227 KiB smem opt-in
+    # allows (the shipped shape). The driver's SMEM default is the NSTAGES=4 size
+    # (198656 B) -- run the S=5 cubin with the matching smem, or the epilogue
+    # writes past the buffer and wedges the board:
     #   ./gemm_tcgen05_2sm_tma_bench v25s5.cubin 4096 4096 4096 10 4 \
-    #       vkop_tcgen05_gemm_f16_2sm_v25 231424
+    #       vkop_tcgen05_gemm_f16_2sm 231424
     run "v25s5.cubin" $NVCC -ccbin aarch64-linux-gnu-g++ -arch=sm_101a \
         -std=c++17 -cubin -DNSTAGES=5 -I"$HERE" \
-        -o "$OUT/v25s5.cubin" "$HERE/kernels/gemm_tcgen05_2sm_v25_nocute.cu"
+        -o "$OUT/v25s5.cubin" "$HERE/kernels/gemm_tcgen05_2sm.cu"
     run "gemm_tma.ptx" $NVCC -ptx -std=c++17 -arch=sm_90 -I"$HERE" \
         -o "$OUT/gemm_tma.ptx" "$HERE/kernels/gemm_tma.cu"
     # tcgen05_route_probe drives the PRODUCTION route through libvkop, so it needs

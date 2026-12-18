@@ -2613,7 +2613,7 @@ if(VKOP_CUDA_BRIDGE)
         set(VKOP_CUDA_TCGEN05_CUBIN_H
             ${CMAKE_CURRENT_BINARY_DIR}/gemm_tcgen05_cubin.h)
         set(VKOP_CUDA_TCGEN05_SRC
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tcgen05_2sm_v25_nocute.cu)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_tcgen05_2sm.cu)
         # -cubin (SASS), not -ptx. NSTAGES=5 is the depth the 227 KiB smem
         # opt-in allows (5*32 KiB ring + 64 KiB epilogue + slack = 231424 B)
         # and is what the measured numbers in the cuda_launch README use.

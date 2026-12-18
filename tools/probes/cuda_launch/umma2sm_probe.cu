@@ -21,7 +21,7 @@
 // This is the ONE probe that still needs CUTLASS: its A tile is K-major and its
 // B tile is MN-major (UMMA::Major::MN), and the MN-major smem descriptor's
 // leading/stride-byte offsets are not documented outside make_umma_desc. The
-// production kernel (kernels/gemm_tcgen05_2sm_v25_nocute.cu) is K-major for both
+// production kernel (kernels/gemm_tcgen05_2sm.cu) is K-major for both
 // operands, which is why it could be de-CuTe'd and this cannot. Building it:
 //   tools/probes/cuda_launch/build.sh --with-cutlass <cutlass_unpack_dir>
 #include <cstdint>

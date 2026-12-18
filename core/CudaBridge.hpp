@@ -166,33 +166,93 @@ inline bool gemm_tcgen05_eligible(int M, int N, int K) {
     return M % 256 == 0 && N % 256 == 0 && K % 64 == 0;
 }
 
-// The kernel's `l2swiz` argument (a GxG grouping of the tile grid). It must
-// agree with the kernel's own `gN % G == 0 && gM % G == 0` guard: the kernel
-// silently falls back to row-major on a G it cannot divide by, which costs
-// throughput and never changes the answer. So G is tuning, not correctness --
-// but a mismatch here is a silent performance bug, which is why it is pinned by
-// a test.
+// The kernel's `l2swiz` argument selects the persistent tile raster (see
+// tile_xy in the kernel):
+//   < 0        N-band of width -l2swiz (adjacent N columns swept over all M,
+//              serpentine between bands; the last band may be narrow).
+//   >= 1000    M-band of height l2swiz - 1000 (adjacent M rows swept over all
+//              N; last band may be narrow).
+//   0          plain row-major.
+//   0 < G < 1000  legacy GxG square group (kept for compatibility; the kernel
+//              ignores it unless it divides both tile extents).
+// Bands never fall back -- they accept any tile grid -- which is why a
+// rectangular or non-divisible shape gets real L2 reuse instead of row-major.
 //
-// The model: in row-major tile order one wavefront of NCL clusters spans one M
-// tile row and NCL N tile columns, touching 1+NCL slabs of 256*K*2 bytes (NCL=7
-// on Thor). A GxG group touches about G + ceil(NCL/G). So G stays 0 while the
-// whole working set fits in L2 and tightens after that. Measured on Thor (16 MiB
-// L2): K<=2048 -> 0, K=4096 -> 4, K>=8192 -> 2.
+// Model: a row-major wavefront of NCL clusters touches 1+NCL A/B slabs of
+// 256*K*2 bytes; a band of W holds the working set to ~(1+W) slabs. Thor has
+// 16 MiB of L2, so the width comes from the slab budget:
+//   K <= 4096 (slab <= 2 MiB): W = 4 (5 slabs = 10 MiB)
+//   K >  4096 (slab >= 4 MiB): W = 3 (4 slabs = 16 MiB)
+// Orientation and special cases, measured on Thor 2026-12-18 (v27 band raster,
+// in-process interleaved with cuBLAS, 6 clusters):
+//   - small square grids (gM==gN, T<=64, K<=4096): row-major already fits
+//     (2048^3 G=0 127.5 vs -4 125.4; 2048^2x4096 G=0 117.2 vs -4 112); 0.
+//   - square, K<=4096: N-band (4096^3 -4 134.7; 4096^2x2048 -4 131.6 vs 0 124).
+//   - square, K>4096: M-band (8192^3 1003 100.1 vs -3 63.3; 6144^3 1003 123.6
+//     vs -3 106.6; 4096^2x8192 1003 104.8 vs -3 95.6). The two [M][K] and
+//     [N][K] operand maps are symmetric, so this is an empirical preference.
+//   - wide grid (gN>gM): M-band when the M extent is small (gM<=8) or the grid
+//     is very wide (gN>=2*gM) -- sweeping whole M rows keeps the small A side
+//     resident (1024x4096x4096 1004 127.6; 2048x4096 1004 127.6; 4096x12288x2048
+//     1004 132.2; 1024x8192x2048 1004 128.6; 512x2048 1004 109.6). Else N-band
+//     (2560x3072x4096 -4 130.4 vs 1003 121.2).
+//   - tall grid (gM>gN): N-band (4096x1024x4096 -4 132.2; 4096x2048x4096 -4
+//     125.4 vs 0 118.7; 4096x512x4096 -2 105.2).
+// A band is selected only for grids with at least 2 tiles; a 1x1 grid returns 0.
 inline int tcgen05_l2_swizzle(int M, int N, int K) {
-    const long slab = 256L * (long)K * 2;
-    const long budget = 10L * 1024 * 1024; // conservative L2 working set
-    int target;
-    if (slab * 8L <= budget)
-        target = 0; // the row-major wavefront already fits
-    else if (slab <= 2L * 1024 * 1024)
-        target = 4;
-    else
-        target = 2;
+    if (M <= 0 || N <= 0 || K <= 0)
+        return 0;
     const int gM = M / 256, gN = N / 256;
-    for (int g = target; g >= 2; --g)
-        if (gM % g == 0 && gN % g == 0)
-            return g;
-    return 0;
+    const int ntiles = gM * gN;
+    if (ntiles <= 1)
+        return 0;
+    const long slab = 256L * (long)K * 2;
+    const int W = slab <= 2097152L ? 4 : 3;
+    if (gM == gN) {
+        if (ntiles <= 64 && slab <= 2097152L)
+            return 0; // small square grid: row-major already fits L2
+        if (slab > 2097152L)
+            return 1000 + (W < gM ? W : gM); // deep K: M-band
+        return -(W < gN ? W : gN);           // N-band
+    }
+    if (gN > gM) {
+        if (gM <= 8 || gN >= 2 * gM)
+            return 1000 + (W < gM ? W : gM); // M-band
+        return -(W < gN ? W : gN);           // N-band
+    }
+    return -(W < gN ? W : gN); // tall grid: N-band
+}
+
+// Cluster count for the tcgen05 launch. One cluster is a 2-SM pair, so
+// nsm/2 is the ceiling (7 on Thor's 14 SMs). The persistent kernel walks its
+// tiles round-robin over `nclusters`, so the count is both an occupancy and an
+// L2/power knob. Measured on Thor 2026-12-18 with the band raster, in-process
+// interleaved 6 vs 7 clusters (median TF/s):
+//   6 wins: 4096^3 133.1 vs 124.8; 2048^3 126.6 vs 115.5; 8192^3 120.1 vs 91.8;
+//     4096^2x2048 128.7 vs 123.5; 1024x1024x4096 107.8 vs 91.5; 512x2048x4096
+//     107.1 vs 92.0; 768x1024x2048 91.8 vs 82.2; 1024^3 71.2 vs 62.7;
+//     4096x12288x2048 131.9 vs 126.6; 1024x4096x4096 126.4 vs 120.7.
+//   7 wins: a very narrow N (gN <= 2: 1792x512x4096 104.3 vs 94.6;
+//     1792x512x2048 87.1 vs 80.9) or a very wide grid gN >= 8*gM where the
+//     kernel is B-streaming bound (1024x8192x2048: 120.5 vs 108.8;
+//     512x4096x4096: 105.3 vs 100.7). (3584x1024x4096 is the one measured shape
+//     that still prefers 7 -- 116 vs 110 -- by a narrower margin.)
+// Why 6 generally: 12 active SMs keep a higher clock and a smaller L2 working
+// set than 14. 8192^3 also rules out the old K>=8192 "hold two clusters back"
+// heuristic (5 clusters: 99.6 TF/s vs 6: 120.1).
+inline int tcgen05_clusters_for(int M, int N, int K, int max_clusters) {
+    (void)K;
+    if (max_clusters <= 1)
+        return max_clusters;
+    const int gM = M / 256, gN = N / 256;
+    if (gM <= 0 || gN <= 0)
+        return max_clusters;
+    const int T = gM * gN;
+    // Don't launch more clusters than there are tiles.
+    int ncl = T < max_clusters ? T : max_clusters;
+    if (max_clusters == 7 && ncl == 7 && gN > 2 && gN < 8 * gM)
+        ncl = 6;
+    return ncl;
 }
 
 // ---- decode attention (q_len == 1 over a KV cache) ----

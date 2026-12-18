@@ -1,7 +1,7 @@
 # VK_NV_cuda_kernel_launch — feasibility and a cp.async GEMM
 
 > **Kernel files have been pruned (2026-12-15).** Only three `.cu` files remain in
-> `kernels/`: `gemm_tcgen05_2sm_v25_nocute.cu` (the delivered tcgen05 kernel and
+> `kernels/`: `gemm_tcgen05_2sm.cu` (the delivered tcgen05 kernel and
 > the production `cuda_f16_tc` route), plus `gemm_f16_swz.cu` and `gemm_tma.cu`,
 > which CMake compiles **into `vkop` itself** for the cp.async and TMA fallback
 > routes. Every other `kernels/*.cu` named below was an iteration step or a
@@ -2298,7 +2298,7 @@ with its own dedicated warp roles, which is a bigger redesign than warranted her
 #### Step 17: Dedicated warp roles + `AccumulatorPipeline` (v25) — the 9 % is recovered (2026-12-15)
 
 Step 16's verdict was "the last 9 % needs a from-scratch accumulator pipeline with
-dedicated warp roles". `kernels/gemm_tcgen05_2sm_v25_nocute.cu` is that, and it
+dedicated warp roles". `kernels/gemm_tcgen05_2sm.cu` is that, and it
 works. **4096³ 114-117 TF/s (87-92 % of cuBLAS), 2048³ 118 (94 %), 1024³ 67-70
 (110-115 %), 8192³ 84 (84 %) — all `bad=0`.** vs v20's 100/85/—/79 that is
 **+16 % at 4096³ and +38 % at 2048³**.
@@ -2372,10 +2372,10 @@ CL=/tmp/cutlass_pkg/unpack/cutlass_library/source/include
 UTIL=/tmp/cutlass_pkg/unpack/cutlass_library/source/tools/util/include
 $SDK/bin/nvcc -ccbin aarch64-linux-gnu-g++ -arch=sm_101a -std=c++17 \
   --expt-relaxed-constexpr --expt-extended-lambda -cubin -DNSTAGES=5 \
-  -o v25s5.cubin kernels/gemm_tcgen05_2sm_v25_nocute.cu \
+  -o v25s5.cubin kernels/gemm_tcgen05_2sm.cu \
   -I$CL -I$UTIL -I$SDK/targets/aarch64-linux/include
 # run on the board:
-./bench v25s5.cubin 4096 4096 4096 10 4 vkop_tcgen05_gemm_f16_2sm_v25 231424 7
+./bench v25s5.cubin 4096 4096 4096 10 4 vkop_tcgen05_gemm_f16_2sm 231424 7
 ```
 (`NSTAGES=4` → 198656 B is the default cubin; `NSTAGES=5` → 231424 B is the max
 the 227 KiB opt-in allows, and is what the numbers above use.)
@@ -2994,7 +2994,7 @@ atoms), which are not vendored here, so CMake required `VKOP_CUDA_CUTLASS_INCLUD
 pointing at an unpacked CUTLASS 4.2 wheel. A clean checkout could not build the
 `cuda_f16_tc` route at all.
 
-`kernels/gemm_tcgen05_2sm_v25_nocute.cu` removes that dependency entirely: it
+`kernels/gemm_tcgen05_2sm.cu` removes that dependency entirely: it
 needs only `<cuda_fp16.h>` and inline asm. Nothing about the schedule changed —
 same warp roles, same `AccumulatorPipeline`, same release-before-store, same
 bounded waits — only the five things CuTe used to generate. Each was derived from
@@ -3032,4 +3032,7 @@ Two bugs found and fixed during the port (both would be silent wrong answers):
 any CUTLASS succeeds, and `tools/cubin_to_header.py` embeds the 48552-byte CUBIN;
 CMake's `cuda_tcgen05` target no longer passes `-I${VKOP_CUDA_CUTLASS_INCLUDE}`.
 The CuTe version has been removed from the tree (`gemm_tcgen05_2sm_v25_warpspec.cu`,
-recoverable from git history) so only one v25 exists.
+recoverable from git history). The remaining pure-CUDA kernel was renamed
+`gemm_tcgen05_2sm.cu` / `vkop_tcgen05_gemm_f16_2sm` (was `..._v25_nocute.cu` /
+`vkop_tcgen05_gemm_f16_2sm_v25`; "v25" is retired), and its tile raster was
+replaced by the serpentine band raster described in the kernel header.

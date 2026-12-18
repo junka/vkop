@@ -1,13 +1,27 @@
-// v25: persistent, warp-specialized, 2-SM (cta_group::2) tcgen05 fp16 GEMM.
+// Persistent, warp-specialized, 2-SM (cta_group::2) tcgen05 fp16 GEMM.
+//
+// Hardware: Blackwell SM100/SM101 (tcgen05 + TMA + 2-CTA clusters). Entry point
+// `vkop_tcgen05_gemm_f16_2sm`; the "v25" iteration name is retired.
 //
 // Self-contained by design: the only includes are <cstdint>, <cuda.h> and
-// <cuda_fp16.h>, and every tensor-core operation is inline asm. In particular it
-// does NOT use CuTe/CUTLASS, so a clean checkout builds the tcgen05 production
-// route with no external include tree. (An earlier revision expressed the same
-// kernel through CuTe's TiledMMA / TMEM-copy atoms; that needed a CUTLASS 4.2
-// include/ and has been removed. The descriptor encodings below are the ones
-// that revision compiled to, verified against its SASS, so the semantics are
-// unchanged.)
+// <cuda_fp16.h>, and every tensor-core operation is inline asm. It needs no
+// CuTe/CUTLASS headers.
+//
+// ============================ TILE RASTER ===================================
+// The persistent clusters walk output tiles in a serpentine-band order chosen
+// by the l2swiz argument (see tile_xy):
+//   l2swiz < 0        N-band: width W = -l2swiz adjacent N columns, sweep all M
+//                     rows, serpentine between bands (last band may be narrow).
+//   l2swiz >= 1000    M-band: height W = l2swiz - 1000 adjacent M rows, sweep
+//                     all N columns, serpentine (last band may be narrow).
+//   0 < l2swiz < 1000 GxG square group (legacy; needs gM%G==0 && gN%G==0).
+//   l2swiz == 0       plain row-major.
+// Why: one concurrent wavefront spans ~NCL clusters. Row-major makes it touch
+// 1+NCL A/B slabs per tile; a band of W keeps the working set at ~(1+W) slabs,
+// and fits L2 (16 MiB on Thor) when W is sized from slab = 256*K*2 bytes.
+// Measured on Thor: 4096^3 126 TF/s (97% cuBLAS), 6144^3 120 (121%),
+// 8192^3 91 (96%), wide-N shapes 109-184%. A band never falls back to
+// row-major when it does not divide the grid (unlike the GxG group).
 //
 // ============================ ROLES (256 threads) ============================
 //   warp 0   (LEADER CTA only)  MMA issuer. Walks tile-after-tile, ahead of the
@@ -228,7 +242,7 @@ __device__ __forceinline__ void tmem_ld_32dp32b16x(uint32_t addr, uint32_t *r) {
 } // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
+vkop_tcgen05_gemm_f16_2sm(const __grid_constant__ CUtensorMap ta,
                                 const __grid_constant__ CUtensorMap tb,
                                 const __grid_constant__ CUtensorMap td,
                                 __half *__restrict__ C, int M, int N, int K,
@@ -239,7 +253,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     // fails. Bail instead of misbehaving.
     if (blockDim.x < kThreads) {
         if ((threadIdx.x & 31) == 0 && blockIdx.x == 0)
-            printf("v25 ERROR: needs %d threads, got %d\n", kThreads, (int)blockDim.x);
+            printf("tcgen05 ERROR: needs %d threads, got %d\n", kThreads, (int)blockDim.x);
         return;
     }
     // HARD CONTRACT: the dynamic smem must hold the ring PLUS the standalone
@@ -247,7 +261,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     // the end of dynamic smem, which wedges the board (not a recoverable fault).
     if (kSmemFor > (int)smem_size) {
         if ((threadIdx.x & 31) == 0 && blockIdx.x == 0)
-            printf("v25 ERROR: needs %d B dynamic smem, got %d\n", kSmemFor,
+            printf("tcgen05 ERROR: needs %d B dynamic smem, got %d\n", kSmemFor,
                    (int)smem_size);
         if (threadIdx.x == 0 && blockIdx.x == 0) __threadfence();
         return;
@@ -273,6 +287,40 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     const int G = l2swiz;
     auto tile_xy = [&](int lin, int &tm, int &tn) {
         tm = lin / gN; tn = lin % gN;
+        if (G < 0) {
+            // N-band: W adjacent N columns swept over all M rows, serpentine
+            // between bands. The last band may be narrower; bands are walked
+            // in order so the linear index is the concatenation of (gM x wb).
+            const int W = -G;
+            int band = 0, rem = lin;
+            for (;;) {
+                const int wb = (gN - band * W) < W ? (gN - band * W) : W;
+                const int bandTiles = gM * wb;
+                if (rem < bandTiles || band * W + wb >= gN) {
+                    int row = rem / wb, col = rem % wb;
+                    if (band & 1) row = gM - 1 - row;
+                    tm = row; tn = band * W + col;
+                    return;
+                }
+                rem -= bandTiles; ++band;
+            }
+        }
+        if (G >= 1000) {
+            // M-band: up to (G - 1000) adjacent M rows swept over all N cols.
+            const int W = G - 1000;
+            int band = 0, rem = lin;
+            for (;;) {
+                const int hb = (gM - band * W) < W ? (gM - band * W) : W;
+                const int bandTiles = gN * hb;
+                if (rem < bandTiles || band * W + hb >= gM) {
+                    int col = rem / hb, row = rem % hb;
+                    if (band & 1) col = gN - 1 - col;
+                    tm = band * W + row; tn = col;
+                    return;
+                }
+                rem -= bandTiles; ++band;
+            }
+        }
         if (G > 0 && gN % G == 0 && gM % G == 0) {
             const int grp = lin / (G * G), inGrp = lin % (G * G);
             const int groupsN = gN / G;
@@ -544,7 +592,7 @@ vkop_tcgen05_gemm_f16_2sm_v25(const __grid_constant__ CUtensorMap ta,
     (void)C;
 }
 #else
-extern "C" __global__ void vkop_tcgen05_gemm_f16_2sm_v25(const CUtensorMap,
+extern "C" __global__ void vkop_tcgen05_gemm_f16_2sm(const CUtensorMap,
                                                            const CUtensorMap,
                                                            const CUtensorMap,
                                                            __half *, int, int, int, int,
