@@ -94,11 +94,12 @@ layout(set = 0, binding = 5) readonly buffer CacheIn {
 layout(set = 0, binding = 6) buffer CacheOut {
     uint data[];
 } uCacheOut;
-layout(set = 0, binding = 7) readonly buffer DynParamsBuf {
-    ivec4 p;
-    uvec3 dispatch;
-    uint _pad;
-} uDyn;
+layout(set = 0, binding = 7) readonly buffer RoundState {
+    uint data[];
+} uRound;
+layout(set = 0, binding = 9) readonly buffer PageTable {
+    uint data[];
+} uPage;
 
 // 128-bit views for the staging loads (8 bf16 per uvec4). Every staged row
 // starts on a multiple of head_dim (% 16 == 0) elements, so it is aligned.
@@ -115,49 +116,12 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 // Identical to attention.comp's PC_ATTN plus the flash tail (one AttentionPC on
 // the host). The fields past wg_base are declared so every earlier field's
 // offset matches attention_flash.comp; this build never sets them.
-layout(push_constant) uniform PC_ATTN {
-    float scale;
-    int batch;
-    int heads;
-    int kv_heads;
-    int seq;
-    int kv_len;
-    int head_dim;
-    int rep;
-    int causal;
-    int has_mask;
-    int mask_causal;
-    int kv_past;
-    int has_cache;
-    int src_stride;
-    int dst_stride;
-    int inplace;
-    int ring;
-    int ring_head;
-    float cache_scale;
-    int cache_fp8;
-    int seq_major;
-    int v_base_extra;
-    int v_step_extra;
-    int dyn_ssbo;
-    int split_phase;
-    int kv_splits;
-    int wg_base;  // first workgroup of this (chunked) dispatch
-    int kv16;
-    int kv16_k_off;
-    int kv16_v_off;
-    int kv16_flag;
-} uA;
-
+// Static push constants and per-round device-local state (shared with every
+// Attention kernel).
+#include "../common/attention_pc.comp"
+#include "../common/attention_state.comp"
 #include "../common/bf16.comp"
-// The score transform / lazy reference / final 1/l, shared with
-// attention_flash_coop8.comp. The macro spellings it exports are used below;
-// ATTN_LOG2E and ATTN_RESCALE_LOG2 are the two constants this kernel used to
-// spell locally as LOG2E / RESCALE_LOG2.
 #include "../common/attn_softmax.comp"
-
-int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
-
 #define BR 64        // query rows per workgroup (4 subgroups x 16)
 #define BC 32        // KV positions per tile
 #define STR 16       // uvec4 per staged row: 128 bf16, the D ceiling

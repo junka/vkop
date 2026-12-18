@@ -857,7 +857,7 @@ class Operator {
         return bda_address_table_slots() > 0 && bda_table_buf_ != nullptr &&
                bda_ds_ != VK_NULL_HANDLE;
     }
-    bool fill_bda_table();
+    virtual bool fill_bda_table();
     // Dispatch through the BDA pipeline + address table when everything is
     // available. Returns false (and the caller stays on descriptors) when the
     // archive lacks the key, a buffer is host-imported (no device address), or
@@ -931,6 +931,34 @@ class Operator {
         dispatch_and_record(width, height, layers, ptr, pc_size);
     }
 
+    // Descriptor-free indirect dispatch: same bindings as submit_bda, but the
+    // dispatch dimensions are read from `dispatch_buf` at `dispatch_off`.
+    void submit_bda_indirect(const void *ptr, size_t pc_size,
+                             VkBuffer dispatch_buf, VkDeviceSize dispatch_off) {
+        if (!bda_pipeline_) {
+            throw std::runtime_error(
+                "vkop: submit_bda_indirect called without a BDA pipeline");
+        }
+        if (pc_size != bda_pc_size_) {
+            throw std::runtime_error(
+                "vkop: BDA push-constant size does not match the pipeline");
+        }
+        if (bda_ds_ != VK_NULL_HANDLE) {
+            m_cmd_->bind(*bda_pipeline_, bda_ds_);
+        } else {
+            m_cmd_->bind_pipeline(*bda_pipeline_);
+        }
+        bda_dispatched_ = true;
+        if (ptr) {
+            m_cmd_->push_constants(*bda_pipeline_,
+                                   static_cast<uint32_t>(pc_size), ptr);
+        }
+        m_cmd_->dispatch_indirect(dispatch_buf, dispatch_off);
+        if (replay_enabled_) {
+            record_fingerprint(ptr, 0, 0, 0, pc_size);
+        }
+    }
+
     // Accumulate the fingerprint of ONE DISPATCH -- not of one submit() call.
     // Called from every dispatch site (submit / submit_per_ds / dispatch_on /
     // the branches that bind a secondary pipeline and dispatch directly) when
@@ -953,7 +981,7 @@ class Operator {
     // pc_size_ still holds the descriptor kernel's size; without the override
     // the addresses would be missing from the fingerprint and a buffer change
     // could replay a stale recording.
-    void record_fingerprint(void *ptr, int width, int height, int layers,
+    void record_fingerprint(const void *ptr, int width, int height, int layers,
                             size_t pc_bytes = 0) {
         PassFingerprint p;
         p.w = width;
@@ -961,8 +989,8 @@ class Operator {
         p.layers = layers;
         const size_t n = pc_bytes != 0 ? pc_bytes : pc_size_;
         if (ptr && n > 0) {
-            p.pc.assign(static_cast<uint8_t *>(ptr),
-                        static_cast<uint8_t *>(ptr) + n);
+            p.pc.assign(static_cast<const uint8_t *>(ptr),
+                        static_cast<const uint8_t *>(ptr) + n);
         }
         p.handles.reserve(objs_.size());
         for (const auto &r : objs_) {

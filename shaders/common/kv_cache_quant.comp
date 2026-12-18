@@ -3,7 +3,7 @@
 // row layout and the two cache writers (copy_cache_f8, copy_cache_nv).
 // The includer declares, before this file: the PC block `uA`, the K/V
 // bindings `uK` / `uV`, `uCacheIn` / `uCacheOut`, dyn_kv_len(),
-// dyn_kv_past(), kv_slot() and fresh_rows_only().
+// dyn_kv_past(), attn_kv_row() and fresh_rows_only().
 
 // ---- fp8 (E4M3) cache ------------------------------------------------------
 // The cache may hold one byte per element instead of the compute dtype: the
@@ -138,8 +138,7 @@ void copy_cache_f8(int cwg) {
         if (uA.inplace != 0) {
             return; // cache_out IS cache_in: the history is already in place
         }
-        word = uCacheIn
-                   .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
+        word = uCacheIn.data[attn_kv_row(c, h, j, false) * R + w];
     } else {
         // Fresh rows, batch 0 (the host requires B == 1 with a cache). They are
         // fp16 rows of D/2 words; this lane owns elements [4w, 4w+4), i.e. half2
@@ -187,7 +186,7 @@ void copy_cache_f8(int cwg) {
                (e4m3_encode(b0 * inv) << 16u) |
                (e4m3_encode(b1 * inv) << 24u);
     }
-    uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
+    uCacheOut.data[attn_kv_row(c, h, j, true) * R + w] = word;
 }
 
 // One fp16 (or bf16) source word of fresh K (c == 0) or V row data. A plain
@@ -224,13 +223,13 @@ void copy_cache_nv(int cwg) {
     int j = j0 + row % nrows;
     int h = (row / nrows) % nkv;
     int c = row / (nrows * nkv); // 0 = K, 1 = V
-    int dst = ((c * nkv + h) * uA.dst_stride + kv_slot(j)) * RW;
+    int dst = attn_kv_row(c, h, j, true) * RW;
 
     if (j < dyn_kv_past()) {
         if (uA.inplace != 0) {
             return; // cache_out IS cache_in: the history is already in place
         }
-        int src = ((c * nkv + h) * uA.src_stride + kv_slot(j)) * RW;
+        int src = attn_kv_row(c, h, j, false) * RW;
         for (int k = 0; k < 8; ++k) {
             uCacheOut.data[dst + qd * 8 + k] = uCacheIn.data[src + qd * 8 + k];
         }

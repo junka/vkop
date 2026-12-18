@@ -8,6 +8,7 @@
 #extension GL_EXT_float_e4m3 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #include "../common/seq_layout.comp"
+#include "../common/attn_softmax.comp"
 
 // attention_flash.comp on 16x16x32 fp8 (E4M3) cooperative matrices -- the
 // attention half of the fp8a8 route, sibling of shaders/buffer/
@@ -125,11 +126,12 @@ layout(set = 0, binding = 5) readonly buffer CacheIn {
 layout(set = 0, binding = 6) buffer CacheOut {
     uint data[];
 } uCacheOut;
-layout(set = 0, binding = 7) buffer DynParamsBuf {
-    ivec4 p;
-    uvec3 dispatch;
-    uint _pad;
-} uDyn;
+layout(set = 0, binding = 7) readonly buffer RoundState {
+    uint data[];
+} uRound;
+layout(set = 0, binding = 9) readonly buffer PageTable {
+    uint data[];
+} uPage;
 
 // 128-bit views for staging. One uvec4 is 16 fp8 elements, and every staged row
 // starts on a multiple of head_dim (% 32 == 0), so it is 16-byte aligned.
@@ -147,45 +149,10 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 // fp8 dequant factors ride existing fields: `scale` already carries the score
 // scale, so the host folds q_scale * k_scale into it, and `cache_scale` (unread
 // on a cache-less dispatch) carries v_scale.
-layout(push_constant) uniform PC_ATTN {
-    float scale;       // score scale * q_scale * k_scale
-    int batch;
-    int heads;
-    int kv_heads;
-    int seq;
-    int kv_len;
-    int head_dim;
-    int rep;
-    int causal;
-    int has_mask;
-    int mask_causal;
-    int kv_past;
-    int has_cache;
-    int src_stride;
-    int dst_stride;
-    int inplace;
-    int ring;
-    int ring_head;
-    float cache_scale; // v_scale on this route
-    int cache_fp8;
-    int seq_major;
-    int v_base_extra;
-    int v_step_extra;
-    int dyn_ssbo;
-    int split_phase;
-    int kv_splits;
-    int wg_base;
-    int kv16;
-    int kv16_k_off;
-    int kv16_v_off;
-    int kv16_flag;
-    int gqa_merge;
-} uA;
-
-#include "../common/attn_softmax.comp"
-
-int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
-
+// Static push constants and per-round device-local state (shared with every
+// Attention kernel).
+#include "../common/attention_pc.comp"
+#include "../common/attention_state.comp"
 #define BR 64   // query rows per workgroup (4 subgroups x 16)
 #define BC 32   // KV positions per tile -- also the fp8 MMA's K
 #define STR 128 // bytes per staged row: the D ceiling

@@ -160,11 +160,12 @@ layout(set = 0, binding = 5) readonly buffer CacheIn {
 layout(set = 0, binding = 6) buffer CacheOut {
     uint data[];
 } uCacheOut;
-layout(set = 0, binding = 7) readonly buffer DynParamsBuf {
-    ivec4 p;
-    uvec3 dispatch;
-    uint _pad;
-} uDyn;
+layout(set = 0, binding = 7) readonly buffer RoundState {
+    uint data[];
+} uRound;
+layout(set = 0, binding = 9) readonly buffer PageTable {
+    uint data[];
+} uPage;
 #ifdef FLASH_SPLIT
 // Phase 1 writes (m, l, o[D]) per query row and KV slice; attention.comp's
 // combine_partials (phase 2) folds them. Same layout as the row split route.
@@ -173,53 +174,16 @@ layout(set = 0, binding = 8) buffer Partials {
 } uPart;
 #endif
 
-// Identical to attention.comp's PC_ATTN (one AttentionPC on the host).
-layout(push_constant) uniform PC_ATTN {
-    float scale;
-    int batch;
-    int heads;
-    int kv_heads;
-    int seq;
-    int kv_len;
-    int head_dim;
-    int rep;
-    int causal;
-    int has_mask;
-    int mask_causal;
-    int kv_past;
-    int has_cache;
-    int src_stride;
-    int dst_stride;
-    int inplace;
-    int ring;
-    int ring_head;
-    float cache_scale;
-    int cache_fp8;
-    int seq_major;    // per-operand layout mask (seq_layout.comp)
-    int v_base_extra;
-    int v_step_extra;
-    int dyn_ssbo;
-    int split_phase;
-    int kv_splits;
-    int wg_base;  // first workgroup of this (chunked) dispatch
-} uA;
+// Static push constants and per-round device-local state (shared with every
+// Attention kernel).
+#include "../common/attention_pc.comp"
+#include "../common/attention_state.comp"
 
 #ifdef FP16
 
-int dyn_kv_len() { return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len; }
-int dyn_kv_past() { return (uA.dyn_ssbo != 0) ? uDyn.p.y : uA.kv_past; }
-int dyn_ring_head() { return (uA.dyn_ssbo != 0) ? uDyn.p.z : uA.ring_head; }
-
-int kv_slot(int j) {
-    if (uA.ring == 0) {
-        return j;
-    }
-    return (dyn_ring_head() + j) % uA.src_stride;
-}
-
-// The copy half writes only the fresh rows under the ring (no split build
-// here), the same rule as copy_cache below and the host's grid.
-bool fresh_rows_only() { return uA.ring != 0; }
+// The copy half writes only the fresh rows under the ring (or an in-place
+// paged pool), the same rule as copy_cache below and the host's grid.
+bool fresh_rows_only() { return (uA.paged != 0 && uA.inplace != 0) || uA.ring != 0; }
 
 #include "../common/kv_cache_quant.comp"
 
@@ -314,8 +278,8 @@ void copy_cache(int cwg) {
     int D = uA.head_dim;
     int nkv = uA.kv_heads;
     int R = D >> 1;
-    int nrows = (uA.ring != 0) ? (dyn_kv_len() - dyn_kv_past()) : dyn_kv_len();
-    int j0 = (uA.ring != 0) ? dyn_kv_past() : 0;
+    int nrows = fresh_rows_only() ? (dyn_kv_len() - dyn_kv_past()) : dyn_kv_len();
+    int j0 = fresh_rows_only() ? dyn_kv_past() : 0;
     int total_words = 2 * nkv * nrows * R;
     int gid = cwg * 256 + int(gl_LocalInvocationID.x);
     if (gid >= total_words) {
@@ -331,8 +295,7 @@ void copy_cache(int cwg) {
         if (uA.inplace != 0) {
             return;
         }
-        word = uCacheIn
-                   .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
+        word = uCacheIn.data[attn_kv_row(c, h, j, false) * R + w];
     } else {
         int jr = j - dyn_kv_past();
         bool major = (c == 0) ? seq_k_major(uA.seq_major)
@@ -348,7 +311,7 @@ void copy_cache(int cwg) {
         }
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
-    uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
+    uCacheOut.data[attn_kv_row(c, h, j, true) * R + w] = word;
 }
 
 void main() {
@@ -365,7 +328,7 @@ void main() {
 
     const int ntr = (S + BR - 1) / BR;
 #ifdef FLASH_SPLIT
-    const int ks = max(uA.kv_splits, 1);
+    const int ks = dyn_kv_splits();
 #else
     const int ks = 1;
 #endif
@@ -424,9 +387,6 @@ void main() {
     const int v_step = v_comb
                            ? v_row
                            : (v_sm ? uA.kv_heads * D : D) + uA.v_step_extra;
-    // Cache head-rows (kvq_word's CROW) of this kv head's K and V.
-    const int c_row = h_kv * uA.src_stride;
-    const int c_v_row = c_row + uA.kv_heads * uA.src_stride;
     const int past = kv - S;
 
 #ifdef ATTN_FAST
@@ -501,12 +461,12 @@ void main() {
         bool kc1 = false;
         if (kj0 < kv) {
             kc0 = kj0 < kv_past;
-            kw0 = kc0 ? (c_row + kv_slot(kj0))
+            kw0 = kc0 ? attn_kv_row(0, h_kv, kj0, false)
                       : ((k_base + (kj0 - kv_past) * kv_step) >> 1);
         }
         if (kj1 < kv) {
             kc1 = kj1 < kv_past;
-            kw1 = kc1 ? (c_row + kv_slot(kj1))
+            kw1 = kc1 ? attn_kv_row(0, h_kv, kj1, false)
                       : ((k_base + (kj1 - kv_past) * kv_step) >> 1);
         }
 
@@ -826,7 +786,7 @@ void main() {
                 bool vcache = false;
                 if (j < kv) {
                     vcache = j < kv_past;
-                    vw = vcache ? (c_v_row + kv_slot(j))
+                    vw = vcache ? attn_kv_row(1, h_kv, j, false)
                                 : ((v_base + (j - kv_past) * v_step) >> 1);
                 }
                 [[unroll]] for (int c2 = 0; c2 < NC2; ++c2) {

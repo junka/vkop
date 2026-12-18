@@ -4010,6 +4010,676 @@ TEST(BufferRankTest, AttentionTiledRingMatchesRowKernel) {
     }
 }
 
+// =========================================================================
+// Paged KV pool (shaders/common/attention_state.comp attn_kv_row)
+//
+// The cache is a pool laid out [N_pages, 2, Hkv, 64, D] (a 64-row page, K and
+// V stacked on the 2 axis); positions map through a page table of physical
+// page numbers, and present visits the SAME tensor as past (in-place). This
+// pins the physical layout and the lookup against the contiguous reference:
+// the identity table must agree with the ordinary cache path, a permuted /
+// reversed table must land fresh rows in the named physical page and still
+// produce the logical result, multiple rounds must append in place, and the
+// adjacent row/ring paths must be unaffected.
+// =========================================================================
+template <typename T>
+bool brt_attention_paged_case(int H, int D, int S0, int S1, int rep,
+                              bool use_flash, bool permute,
+                              bool use_mask = false, bool causal = false) {
+    Dev d;
+    const int Hkv = H / rep;
+    const int kv_total = S0 + S1;
+    const int P = 64;
+    const int n_pages = (kv_total + P - 1) / P + (permute ? 2 : 0);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+
+    auto opt = brt_torch_opt<T>();
+    auto kf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto vf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    const int rounds[2] = {S0, S1};
+
+    // Physical page -> logical page. The identity case uses page i for slot i;
+    // the permuted case reverses the first pages and shifts the rest so a
+    // linear-address shader could not accidentally pass.
+    std::vector<int> page_of(n_pages);
+    for (int i = 0; i < n_pages; ++i) {
+        if (!permute) {
+            page_of[i] = i;
+        } else {
+            page_of[i] = (n_pages - 1 - i);
+        }
+    }
+
+    // Reference over the LOGICAL history; the page mapping is invisible here.
+    auto reference = [&](const torch::Tensor &q, int past, int S) {
+        const int kv = past + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+            if (causal) {
+                auto j = torch::arange(kv, torch::kFloat32);
+                auto pos = torch::arange(S, torch::kFloat32) + float(past);
+                auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+                sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+            }
+            auto p = torch::softmax(sc, -1);
+            yf.index_put_(
+                {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+                torch::matmul(p, Vg));
+        }
+        return yf.to(opt.dtype());
+    };
+
+    // One pool allocation, present aliased to it, logical length moves.
+    auto past = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<T>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    // Page-table tensor: int32, host data kept (the op reads it on the host
+    // each round to publish the staging copy).
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    std::vector<int> ptv(n_pages, 0);
+    for (int i = 0; i < n_pages; ++i) ptv[i] = page_of[i % n_pages];
+    // Only the logical pages actually used matter; leave the rest identity-ish.
+    pt->fillToCPU(ptv);
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    // The initial history (if any) is copied into the pool before round 0.
+    // Round 0 has past_len 0, so the pool starts zeroed; round 1's history is
+    // whatever round 0 wrote. We still check physical placement after write.
+    const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+    for (int r = 0; r < 2; ++r) {
+        const int S = rounds[r];
+        const int past_len = (r == 0) ? 0 : S0;
+        const int kv = past_len + S;
+
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype());
+        auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous()
+                      .to(opt.dtype());
+
+        auto Qi = std::make_shared<Tensor<T>>(std::vector<int>{1, H, S, D});
+        brt_fill(Qi, q);
+        brt_upload(Qi, d);
+        auto Ki = std::make_shared<Tensor<T>>(std::vector<int>{1, Hkv, S, D});
+        brt_fill(Ki, kn);
+        brt_upload(Ki, d);
+        auto Vi = std::make_shared<Tensor<T>>(std::vector<int>{1, Hkv, S, D});
+        brt_fill(Vi, vn);
+        brt_upload(Vi, d);
+
+        // present is the aliased handle; its logical shape is what the op
+        // reads as kv_past (resize to the current history length).
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past};
+        if (use_mask) {
+            auto m = torch::full({1, 1, S, kv}, -65504.0f, opt);
+            if (causal) {
+                for (int i = 0; i < S; ++i) {
+                    m.index_put_({Slice(), Slice(), i, Slice(0, past_len + i + 1)},
+                                 0.0f);
+                }
+            } else {
+                m = torch::randn({1, 1, S, kv}, opt);
+            }
+            auto Mi = std::make_shared<Tensor<T>>(std::vector<int>{1, 1, S, kv});
+            brt_fill(Mi, m);
+            brt_upload(Mi, d);
+            ins.push_back(Mi);
+        }
+        ins.push_back(pt);
+
+        auto ref = reference(q, past_len, S);
+        auto Y = brt_make_out<T>(brt_to_int_shape(ref), d);
+        auto op = brt_make_op(vkop::ops::OpType::ATTENTION,
+                              std::is_same_v<T, uint16_t>,
+                              {{"scale", std::to_string(scale)},
+                               {"num_heads", std::to_string(H)},
+                               {"num_kv_heads", std::to_string(Hkv)},
+                               {"causal", causal ? "1" : "0"},
+                               {"has_cache", "1"},
+                               {"paged", "1"},
+                               {"flash", use_flash ? "1" : "0"}},
+                              d);
+        if (!op)
+            return false;
+        op->onExecute(ins, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        Y->copyToCPU(d.cmdpool);
+        if (!brt_close_to_torch(Y, ref, rtol, rtol))
+            return false;
+
+        // Check the fresh rows landed at their physical pages (K then V):
+        // logical row j -> physical page page_of[j / P], slot j % P.
+        auto view = std::make_shared<Tensor<T>>(
+            std::vector<int>{n_pages, 2, Hkv, P, D});
+        view->alias_gpu_buffer(*past);
+        view->resize(std::vector<int>{n_pages, 2, Hkv, P, D});
+        view->copyToCPU(d.cmdpool);
+        auto kn_cpu = kn.to(torch::kFloat32).contiguous();
+        const torch::Tensor kn_flat = kn_cpu.flatten();
+        const float *kn_f = kn_flat.template data_ptr<float>();
+        for (int jn = 0; jn < S; ++jn) {
+            const int j = past_len + jn;
+            const int qp = page_of[j / P];
+            const int slot = j % P;
+            for (int h = 0; h < Hkv; ++h) {
+                for (int dd = 0; dd < D; ++dd) {
+                    const std::size_t idx =
+                        ((((std::size_t)qp * 2 + 0) * Hkv + h) * P + slot) * D +
+                        dd;
+                    float got_k = 0.0f;
+                    if constexpr (std::is_same_v<T, uint16_t>) {
+                        got_k = vkop::core::ITensor::fp16_to_fp32(
+                            view->data()[idx]);
+                    } else {
+                        got_k = float(view->data()[idx]);
+                    }
+                    const float exp_k = kn_f[(h * S + jn) * D + dd];
+                    if (std::abs(got_k - exp_k) > 1e-2f) {
+                        LOG_ERROR("paged fresh K row %d (page %d slot %d) mismatch",
+                                  j, qp, slot);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Paged pool: row and tiled kernels, identity and permuted page tables, fp16
+// and fp32, one and two rounds, with and without a mask. The permuted arm is
+// the one that proves the shader reads the table rather than the logical
+// linear layout.
+TEST(BufferRankTest, AttentionPagedRowAndFlash) {
+    EXPECT_TRUE(brt_attention_paged_case<float>(4, 64, 5, 3, 1, false, false));
+    EXPECT_TRUE(brt_attention_paged_case<uint16_t>(4, 64, 5, 3, 1, false, false));
+    EXPECT_TRUE(brt_attention_paged_case<float>(4, 64, 5, 3, 1, false, true));
+    EXPECT_TRUE(brt_attention_paged_case<uint16_t>(4, 64, 5, 3, 1, false, true));
+    // A tiled "flash" round over a paged pool (same addressing helper).
+    EXPECT_TRUE(brt_attention_paged_case<uint16_t>(8, 128, 130, 100, 2, true, false));
+    EXPECT_TRUE(brt_attention_paged_case<uint16_t>(8, 128, 130, 100, 2, true, true));
+    // Causal + mask on the row route, permuted table.
+    EXPECT_TRUE(brt_attention_paged_case<float>(4, 64, 5, 3, 1, false, true, true, true));
+}
+
+// Paged pool over the live refresh path: execute() records once with the
+// state size the pool needs; later rounds call refresh_dynamic_params (what
+// the segment-replay hit path does) and re-submit the SAME recording. The
+// recorded staging->device copy must carry each round's RoundState and page
+// table, so a growing kv_len takes effect without re-recording. The input
+// buffers are identical between rounds (decode reuses one set of buffers and
+// only the history length moves), and the page table is non-identity.
+TEST(BufferRankTest, AttentionPagedRefreshResubmit) {
+    Dev d;
+    const int H = 4, Hkv = 2, D = 64, S = 5, S0 = 5;
+    const int P = 64;
+    const int n_pages = 3;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<float>();
+    // One 5-row block of K/V, used as history rows [0,5) as well as the fresh
+    // rows of both rounds, so the same buffers serve round 0 and round 1.
+    auto k5 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto v5 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto q = torch::randn({1, H, S, D}, opt);
+    auto kf = torch::cat({k5, k5}, 2);
+    auto vf = torch::cat({v5, v5}, 2);
+
+    auto past = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    // Non-identity mapping: logical page 0 lives at physical page 2.
+    pt->fillToCPU(std::vector<int>{2, 1, 0});
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    auto Qi = std::make_shared<Tensor<float>>(std::vector<int>{1, H, S, D});
+    brt_fill(Qi, q);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Ki, k5);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Vi, v5);
+    brt_upload(Vi, d);
+
+    auto reference = [&](int past_len) {
+        const int kv = past_len + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto p = torch::softmax(torch::matmul(Qg, Kg.transpose(-1, -2)) * scale,
+                                    -1);
+            yf.index_put_({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()},
+                          torch::matmul(p, Vg));
+        }
+        return yf;
+    };
+
+    std::unique_ptr<vkop::ops::Operator> op;
+    std::shared_ptr<Tensor<float>> Y;
+    for (int r = 0; r < 2; ++r) {
+        const int past_len = r == 0 ? 0 : S0;
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past,
+                                                             pt};
+        auto ref = reference(past_len);
+        if (r == 0) {
+            Y = brt_make_out<float>(brt_to_int_shape(ref), d);
+            op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                             {{"scale", std::to_string(scale)},
+                              {"num_heads", std::to_string(H)},
+                              {"num_kv_heads", std::to_string(Hkv)},
+                              {"has_cache", "1"},
+                              {"paged", "1"}},
+                             d);
+            ASSERT_TRUE(op != nullptr);
+            // Replay-enabled recording: SIMULTANEOUS_USE so the round-1
+            // re-submission of the same command buffer is legal.
+            op->enable_replay(true);
+            op->onExecute(ins, {Y, pres}, 0);
+            brt_run_op(op.get(), d);
+        } else {
+            // Refresh path: no new recording, the kept cmd is re-submitted.
+            ASSERT_TRUE(op->refresh_dynamic_params(ins, {Y, pres}));
+            brt_run_op(op.get(), d);
+        }
+        Y->copyToCPU(d.cmdpool);
+        ASSERT_TRUE(brt_close_to_torch(Y, ref, 0.002f, 0.002f)) << "round " << r;
+    }
+}
+
+// Paged pool on the split-KV decode route (row kernel -DKV_SPLIT): the
+// attention workgroups read through the page table on their slice tiles and
+// the phase-2 combine folds the partials. fp16, 16 query rows, a 284-row
+// history plus 16 fresh rows.
+TEST(BufferRankTest, AttentionPagedSplitRoute) {
+    Dev d;
+    const int H = 8, Hkv = 4, D = 128, S = 8;
+    const int kv_past = 284;
+    const int kv_total = kv_past + S;
+    const int P = 64;
+    const int n_pages = (kv_total + P - 1) / P + 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<uint16_t>();
+    auto kf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto vf = torch::randn({1, Hkv, kv_total, D}, torch::kFloat32);
+    auto q = torch::randn({1, H, S, D}, opt);
+    auto kn = kf.index({Slice(), Slice(), Slice(kv_past, kv_total), Slice()})
+                  .contiguous()
+                  .to(opt.dtype());
+    auto vn = vf.index({Slice(), Slice(), Slice(kv_past, kv_total), Slice()})
+                  .contiguous()
+                  .to(opt.dtype());
+    auto qf = q.to(torch::kFloat32);
+    auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+    for (int g = 0; g < Hkv; ++g) {
+        auto Qg = qf.index({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()});
+        auto Kg = kf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto Vg = vf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto p = torch::softmax(torch::matmul(Qg, Kg.transpose(-1, -2)) * scale,
+                                -1);
+        yf.index_put_({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()},
+                      torch::matmul(p, Vg));
+    }
+    auto ref = yf.to(opt.dtype());
+
+    // Reversed page table.
+    std::vector<int> ptv(n_pages);
+    for (int i = 0; i < n_pages; ++i) ptv[i] = n_pages - 1 - i;
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    pt->fillToCPU(ptv);
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    // The pool pre-filled with history rows [0,kv_past) at their physical
+    // pages: build the physical [n_pages,2,Hkv,P,D] image and upload it, then
+    // shrink the tensor's logical shape to kv_past.
+    auto hist = torch::zeros({n_pages, 2, Hkv, P, D}, opt);
+    auto kh = kf.index({Slice(), Slice(), Slice(0, kv_past), Slice()})
+                  .contiguous()
+                  .to(opt.dtype());
+    auto vh = vf.index({Slice(), Slice(), Slice(0, kv_past), Slice()})
+                  .contiguous()
+                  .to(opt.dtype());
+    for (int j = 0; j < kv_past; ++j) {
+        const int qp = ptv[j / P];
+        const int slot = j % P;
+        hist.index_put_({qp, 0, Slice(), slot, Slice()},
+                        kh.index({0, Slice(), j, Slice()}));
+        hist.index_put_({qp, 1, Slice(), slot, Slice()},
+                        vh.index({0, Slice(), j, Slice()}));
+    }
+    auto past = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->resize(std::vector<int>{n_pages, 2, Hkv, P, D});
+    brt_fill(past, hist);
+    past->copyToGPU(d.cmdpool);
+    past->resize(std::vector<int>{1, 2, Hkv, kv_past, D});
+    auto pres = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto Qi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, H, S, D});
+    brt_fill(Qi, q);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Ki, kn);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Vi, vn);
+    brt_upload(Vi, d);
+
+    auto Y = brt_make_out<uint16_t>({1, H, S, D}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, true,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"has_cache", "1"},
+                           {"paged", "1"},
+                           {"flash", "0"}},
+                          d);
+    ASSERT_TRUE(op != nullptr);
+    op->onExecute({Qi, Ki, Vi, past, pt}, {Y, pres}, 0);
+    brt_run_op(op.get(), d);
+    Y->copyToCPU(d.cmdpool);
+    EXPECT_TRUE(brt_close_to_torch(Y, ref, 0.03f, 0.03f));
+    EXPECT_EQ(op->route_tag(), "split_kv");
+}
+
+// Same refresh/resubmit contract on the tiled "flash" route with a paged
+// cache: the tiled cache form is dispatched indirectly from RoundState as
+// well, so a replayed segment must pick up the next round's kv_len and grid
+// from the refreshed staging mirror. fp16, 8 heads / 4 kv heads, D=128,
+// 65 query rows -> 2 row blocks per head (base grid 16, at the flash floor).
+TEST(BufferRankTest, AttentionPagedFlashRefreshResubmit) {
+    Dev d;
+    const int H = 8, Hkv = 4, D = 128, S = 65;
+    const int S0 = S;
+    const int P = 64;
+    const int n_pages = 4;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<uint16_t>();
+    auto k65 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto v65 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto q = torch::randn({1, H, S, D}, opt);
+    auto kf = torch::cat({k65, k65}, 2);
+    auto vf = torch::cat({v65, v65}, 2);
+    auto k65h = k65.to(opt.dtype());
+    auto v65h = v65.to(opt.dtype());
+
+    auto past = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    pt->fillToCPU(std::vector<int>{3, 2, 1, 0});
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    auto Qi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, H, S, D});
+    brt_fill(Qi, q);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Ki, k65h);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Vi, v65h);
+    brt_upload(Vi, d);
+
+    auto reference = [&](int past_len) {
+        const int kv = past_len + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto p = torch::softmax(torch::matmul(Qg, Kg.transpose(-1, -2)) * scale,
+                                    -1);
+            yf.index_put_({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()},
+                          torch::matmul(p, Vg));
+        }
+        return yf.to(opt.dtype());
+    };
+
+    std::unique_ptr<vkop::ops::Operator> op;
+    std::shared_ptr<Tensor<uint16_t>> Y;
+    for (int r = 0; r < 2; ++r) {
+        const int past_len = r == 0 ? 0 : S0;
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past,
+                                                             pt};
+        auto ref = reference(past_len);
+        if (r == 0) {
+            Y = brt_make_out<uint16_t>(brt_to_int_shape(ref), d);
+            op = brt_make_op(vkop::ops::OpType::ATTENTION, true,
+                             {{"scale", std::to_string(scale)},
+                              {"num_heads", std::to_string(H)},
+                              {"num_kv_heads", std::to_string(Hkv)},
+                              {"has_cache", "1"},
+                              {"paged", "1"}},
+                             d);
+            ASSERT_TRUE(op != nullptr);
+            op->enable_replay(true);
+            op->onExecute(ins, {Y, pres}, 0);
+            brt_run_op(op.get(), d);
+            EXPECT_EQ(op->route_tag(), "flash");
+        } else {
+            ASSERT_TRUE(op->refresh_dynamic_params(ins, {Y, pres}));
+            brt_run_op(op.get(), d);
+        }
+        Y->copyToCPU(d.cmdpool);
+        ASSERT_TRUE(brt_close_to_torch(Y, ref, 0.03f, 0.03f)) << "round " << r;
+    }
+}
+
+// Per-op replay (VKOP_GRAPH_SUBMIT=0 style): Operator::onExecute marks a
+// dynamic round CACHED once the fingerprint matches, then returns early on
+// later rounds. The CACHED early-return must still call refresh_dynamic_params
+// so the staging mirror carries THIS round's kv_len into the kept recording's
+// staged copy. Three rounds of the same buffers with a growing past.
+TEST(BufferRankTest, AttentionPagedReplayCachedRefresh) {
+    Dev d;
+    const int H = 4, Hkv = 2, D = 64, S = 5;
+    const int P = 64;
+    const int n_pages = 3;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<float>();
+    auto k5 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto v5 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto q = torch::randn({1, H, S, D}, opt);
+    auto kf = torch::cat({k5, k5, k5}, 2);
+    auto vf = torch::cat({v5, v5, v5}, 2);
+
+    auto past = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    pt->fillToCPU(std::vector<int>{2, 0, 1});
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    auto Qi = std::make_shared<Tensor<float>>(std::vector<int>{1, H, S, D});
+    brt_fill(Qi, q);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Ki, k5);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    brt_fill(Vi, v5);
+    brt_upload(Vi, d);
+
+    auto reference = [&](int past_len) {
+        const int kv = past_len + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto p = torch::softmax(torch::matmul(Qg, Kg.transpose(-1, -2)) * scale,
+                                    -1);
+            yf.index_put_({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()},
+                          torch::matmul(p, Vg));
+        }
+        return yf;
+    };
+
+    auto Y = brt_make_out<float>({1, H, S, D}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"has_cache", "1"},
+                           {"paged", "1"}},
+                          d);
+    ASSERT_TRUE(op != nullptr);
+    op->enable_replay(true);
+    for (int r = 0; r < 3; ++r) {
+        const int past_len = r * S;
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past,
+                                                             pt};
+        op->onExecute(ins, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        if (r == 2) {
+            ASSERT_TRUE(op->replay_cached());
+        }
+        Y->copyToCPU(d.cmdpool);
+        ASSERT_TRUE(brt_close_to_torch(Y, reference(past_len), 0.002f, 0.002f))
+            << "round " << r;
+    }
+}
+
+// Invalid page tables must be refused, never silently read as a wrong page.
+TEST(BufferRankTest, AttentionPagedPageTableValidation) {
+    Dev d;
+    const int H = 4, Hkv = 2, D = 64, S = 5, P = 64;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto Qi = std::make_shared<Tensor<float>>(std::vector<int>{1, H, S, D});
+    auto Ki = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    auto Vi = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, S, D});
+    for (int ti = 0; ti < 3; ++ti) {
+        auto &t = ti == 0 ? Qi : (ti == 1 ? Ki : Vi);
+        std::vector<float> v(static_cast<size_t>(t->num_elements()), 0.1f);
+        t->fillToCPU(v);
+        brt_upload(t, d);
+    }
+    auto past = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev, static_cast<std::size_t>(2) * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto out = brt_make_out<float>({1, H, S, D}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"has_cache", "1"},
+                           {"paged", "1"}},
+                          d);
+    ASSERT_TRUE(op != nullptr);
+
+    // Out-of-range page number.
+    auto bad_range = std::make_shared<Tensor<int>>(std::vector<int>{1});
+    bad_range->fillToCPU(std::vector<int>{99});
+    {
+        auto keep = bad_range->data();
+        bad_range->as_storage_buffer(d.dev);
+        bad_range->copyToGPU(d.cmdpool, keep.data());
+    }
+    std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past,
+                                                         bad_range};
+    EXPECT_THROW(op->onExecute(ins, {out, pres}, 0), std::runtime_error);
+
+    // Too few pages in the pool: capacity 64 rows = 1 page, kv_len 130 needs 3.
+    auto big = std::make_shared<Tensor<int>>(std::vector<int>{3});
+    big->fillToCPU(std::vector<int>{0, 1, 2});
+    {
+        auto keep = big->data();
+        big->as_storage_buffer(d.dev);
+        big->copyToGPU(d.cmdpool, keep.data());
+    }
+    auto Sbig = 130;
+    auto Qb = std::make_shared<Tensor<float>>(std::vector<int>{1, H, Sbig, D});
+    auto Kb = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, Sbig, D});
+    auto Vb = std::make_shared<Tensor<float>>(std::vector<int>{1, Hkv, Sbig, D});
+    for (int ti = 0; ti < 3; ++ti) {
+        auto &t = ti == 0 ? Qb : (ti == 1 ? Kb : Vb);
+        std::vector<float> v(static_cast<size_t>(t->num_elements()), 0.1f);
+        t->fillToCPU(v);
+        brt_upload(t, d);
+    }
+    auto outb = brt_make_out<float>({1, H, Sbig, D}, d);
+    auto opb = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                           {{"scale", std::to_string(scale)},
+                            {"num_heads", std::to_string(H)},
+                            {"num_kv_heads", std::to_string(Hkv)},
+                            {"has_cache", "1"},
+                            {"paged", "1"}},
+                           d);
+    ASSERT_TRUE(opb != nullptr);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> insb{Qb, Kb, Vb, past, big};
+    EXPECT_THROW(opb->onExecute(insb, {outb, pres}, 0), std::runtime_error);
+}
+
 // Per-operand seq-major layouts (shaders/common/seq_layout.comp): each of
 // Q/K/V/Y carries its own bit in the seq_major attribute, and the kernels
 // address each operand with its own base and step. mask 12 is the transformer

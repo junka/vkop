@@ -62,6 +62,9 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer AttnBuf {
     uint data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer AttnFloatBuf {
+    float data[];
+};
 layout(set = 0, binding = 0) readonly buffer AttnTable {
     AttnBuf b0;
     AttnBuf b1;
@@ -70,6 +73,9 @@ layout(set = 0, binding = 0) readonly buffer AttnTable {
     AttnBuf b4;
     AttnBuf b5;
     AttnBuf b6;
+    AttnBuf b7;
+    AttnFloatBuf b8;
+    AttnBuf b9;
 } uBdaTable;
 #define uOutput (uBdaTable.b0)
 #define uQ (uBdaTable.b1)
@@ -77,7 +83,10 @@ layout(set = 0, binding = 0) readonly buffer AttnTable {
 #define uV (uBdaTable.b3)
 #define uMask (uBdaTable.b4)
 #define uCacheIn (uBdaTable.b5)
-#define uCacheOut (uBdaTable.b6)
+#define uPage (uBdaTable.b6)
+#define uRound (uBdaTable.b7)
+#define uPart (uBdaTable.b8)
+#define uCacheOut (uBdaTable.b9)
 #else
 layout(set = 0, binding = 0) buffer Output {
     uint data[];
@@ -102,87 +111,17 @@ layout(set = 0, binding = 6) buffer CacheOut {
 } uCacheOut;
 #endif
 
-// The per-round parameters that used to make this dispatch unreplayable.
-//
-// kv_len and kv_past grow by one every decode step, and they feed BOTH the
-// push constant and the dispatch width. A recorded command buffer therefore
-// went stale the moment it was recorded, which is why segment replay had to
-// re-record all 28 attention segments every round.
-//
-// When `dyn_ssbo != 0` those three values come from this SSBO instead, which
-// the host rewrites each round (a plain write through its HOST_COHERENT
-// mapping, so no command is needed and the recorded dispatch still names the
-// same address), and the dispatch becomes a vkCmdDispatchIndirect over a
-// command in that buffer whose grid is rewritten the same way.
-// The push-constant copies stay as the fallback for the no-cache form and for
-// graphs converted before this existed.
-struct DynParams {
-    // [0] kv_len, [1] kv_past, [2] ring_head, [3] kv_splits (KV_SPLIT build;
-    // unused otherwise)
-    ivec4 p;
-    // VkDispatchIndirectCommand { x, y, z } — written by the host, read by
-    // vkCmdDispatchIndirect. Kept in the same buffer so one update carries
-    // both and the barrier covers both.
-    uvec3 dispatch;
-    uint _pad;
-};
+// Per-round state + page table and the static push-constant block.
 #ifndef BDA
-layout(set = 0, binding = 7) readonly buffer DynParamsBuf {
-    ivec4 p;
-    uvec3 dispatch;
-    uint _pad;
-} uDyn;
+layout(set = 0, binding = 7) readonly buffer RoundState {
+    uint data[];
+} uRound;
+layout(set = 0, binding = 9) readonly buffer PageTable {
+    uint data[];
+} uPage;
 #endif
-
-layout(push_constant) uniform PC_ATTN {
-    float scale;      // 1/sqrt(head_dim), folded by the converter
-    int batch;        // B
-    int heads;        // H (query heads)
-    int kv_heads;     // Hkv
-    int seq;          // S (query rows per batch)
-    int kv_len;       // kv (total key/value positions: kv_past + S)
-    int head_dim;     // D (even)
-    int rep;          // H / Hkv (GQA group size)
-    int causal;       // 0/1: mask j > (kv_len - seq) + s
-    int has_mask;     // 0/1: bind mask at binding 4
-    int mask_causal;  // 0/1: that mask IS the standard causal one (declared)
-    int kv_past;      // positions already in the cache (0 without a cache)
-    int has_cache;    // 0/1: positions < kv_past come from binding 5
-    int src_stride;   // cache_in row stride (logical kv dim of that tensor)
-    int dst_stride;   // cache_out row stride
-    int inplace;      // 0/1: cache_out aliases cache_in (skip the history copy)
-    int ring;         // 0/1: sliding-window ring over the cache rows
-    int ring_head;    // physical slot of logical row 0 (0 when ring == 0)
-    float cache_scale; // fp8 cache scale (dequant multiplies, quant divides)
-    int cache_fp8;    // 0 compute-dtype cache, 1 E4M3 bytes, 2 NVFP4 rows
-    int seq_major;    // per-operand layout mask (seq_layout.comp): 0 = all
-                      // [B,H,S,D], 1 = all [B,S,H,D], else bit0 Q / bit1 K /
-                      // bit2 V / bit3 Y are [B,S,H,D]
-    int v_base_extra; // elements added to V's row base: comp*Hkv*D for a
-                      // component read of the vision tower's [S,C,Hkv,D] qkv
-                      // tensor, 0 otherwise
-    int v_step_extra; // elements added to the step between two consecutive V
-                      // positions: (C-1)*Hkv*D for that component read, 0
-                      // otherwise. K keeps the plain kv_step — only V is read
-                      // as a component (see fuse_qkv_components).
-    int dyn_ssbo;     // 1 = kv_len/kv_past/ring_head come from binding 7
-    // KV_SPLIT build only (other builds never read these two):
-    int split_phase;  // 1 = partial pass over one KV slice, 2 = combine
-    int kv_splits;    // slices per query row (dyn_ssbo: uDyn.p.w instead)
-    // The tail attention_flash*.comp declares after kv_splits (chunk base and
-    // the bf16 K/V staging offsets). This build reads none of them; they are
-    // spelled out so `gqa_merge` lands on AttentionPC's offset, which is where
-    // the host writes it.
-    int wg_base;
-    int kv16;
-    int kv16_k_off;
-    int kv16_v_off;
-    int kv16_flag;
-    // KV_SPLIT build only: 1 = the GQA head-pair form (attend2) below, where
-    // one workgroup scores/accumulates both q heads of a kv head's group from
-    // ONE K/V read.
-    int gqa_merge;
-} uA;
+#include "../common/attention_pc.comp"
+#include "../common/attention_state.comp"
 
 #ifdef KV_SPLIT
 // Split-KV ("flash-decoding") form. The row kernel gives a decode step one
@@ -198,45 +137,12 @@ layout(push_constant) uniform PC_ATTN {
 // The host records the two dispatches back to back with a shader-write barrier
 // on binding 8 between them. A slice with no tiles (never planned by the host,
 // but harmless) writes m = -FLT_MAX, l = 0 and drops out of the merge.
+#ifndef BDA
 layout(set = 0, binding = 8) buffer Partials {
     float data[];
 } uPart;
-
-#ifdef BDA
-#error "KV_SPLIT reads its slice count from the binding-7 parameter SSBO"
 #endif
-
-int dyn_kv_splits() {
-    int k = (uA.dyn_ssbo != 0) ? uDyn.p.w : uA.kv_splits;
-    return max(k, 1);
-}
 #endif
-
-// The three per-round numbers. With dyn_ssbo == 0 they come from the push
-// constant (the form every pre-existing .vkopbin was converted with); with it
-// set they come from the parameter SSBO the host rewrites each round, which is
-// what lets a recorded dispatch outlive the round that recorded it.
-int dyn_kv_len() {
-#ifdef BDA
-    return uA.kv_len;
-#else
-    return (uA.dyn_ssbo != 0) ? uDyn.p.x : uA.kv_len;
-#endif
-}
-int dyn_kv_past() {
-#ifdef BDA
-    return uA.kv_past;
-#else
-    return (uA.dyn_ssbo != 0) ? uDyn.p.y : uA.kv_past;
-#endif
-}
-int dyn_ring_head() {
-#ifdef BDA
-    return uA.ring_head;
-#else
-    return (uA.dyn_ssbo != 0) ? uDyn.p.z : uA.ring_head;
-#endif
-}
 #define TILE_KV 256
 #define MAX_HD 256
 
@@ -253,19 +159,6 @@ int dyn_ring_head() {
 #define ATTN_M_INIT (-3.402823466e38)
 #define ATTN_NEG_INF uintBitsToFloat(0xFF800000u)
 
-// Physical slot of logical key position j. Without the ring this is the
-// identity: the cache rows are written in order and j < kv_len <= capacity, so
-// no modulo is needed (and none is done, keeping the off path bit-identical).
-// With the ring the resident rows are the newest W and logical row 0 sits at
-// slot `ring_head`, so slot(j) = (ring_head + j) mod W with W = the row
-// capacity (src_stride). Row j and row j+W collide on one slot, which is what
-// makes the oldest S rows fall out when the driver appends S more.
-int kv_slot(int j) {
-    if (uA.ring == 0) {
-        return j;
-    }
-    return (dyn_ring_head() + j) % uA.src_stride;
-}
 
 // Cache row stride in uint words (a fp16 row is D/2 packed words, fp32 D).
 #ifdef FP16
@@ -280,10 +173,11 @@ int kv_slot(int j) {
 // 14k-token decode that was ~116k idle workgroups per layer. The host sizes
 // the copy grid by the same rule (AttentionBuffer::copy_fresh_only).
 bool fresh_rows_only() {
+    return (uA.paged != 0 && uA.inplace != 0) || uA.ring != 0 ||
 #ifdef KV_SPLIT
-    return uA.ring != 0 || uA.inplace != 0;
+           uA.inplace != 0;
 #else
-    return uA.ring != 0;
+           false;
 #endif
 }
 
@@ -648,8 +542,7 @@ void copy_cache(int cwg) {
         if (uA.inplace != 0) {
             return; // cache_out IS cache_in: the history is already in place
         }
-        word = uCacheIn
-                   .data[((c * nkv + h) * uA.src_stride + kv_slot(j)) * R + w];
+        word = uCacheIn.data[attn_kv_row(c, h, j, false) * R + w];
     } else {
         // Fresh rows, batch 0 (the host requires B == 1 with a cache). The
         // cursor is this operand's own [H,S,D]/[S,H,D] layout (seq_layout.comp).
@@ -670,7 +563,7 @@ void copy_cache(int cwg) {
         }
         word = (c == 0) ? uK.data[off] : uV.data[off];
     }
-    uCacheOut.data[((c * nkv + h) * uA.dst_stride + kv_slot(j)) * R + w] = word;
+    uCacheOut.data[attn_kv_row(c, h, j, true) * R + w] = word;
 }
 
 #ifdef KV_SPLIT
@@ -817,8 +710,6 @@ void attend() {
     int v_step = v_comb ? v_row
                         : (seq_v_major(uA.seq_major) ? uA.kv_heads * D : D) +
                               uA.v_step_extra;
-    int c_base = (h_kv * uA.src_stride) * D; // c = 0 (K); V adds nkv rows
-    int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S; // absolute position of query row s is past + s
 
     // Lane t owns output dims (2t, 2t+1) — one whole fp16 word per writer.
@@ -877,9 +768,10 @@ void attend() {
             bool from_cache = (uA.has_cache != 0) && (j < kv_past);
             float dot;
             if (from_cache) {
-                off = c_base + kv_slot(j) * D;
+                int krow = attn_kv_row(0, h_kv, j, false);
+                off = krow * D;
                 if (uA.cache_fp8 == CACHE_NVFP4) {
-                    SCORE_DOT_NV(h_kv * uA.src_stride + kv_slot(j), dot);
+                    SCORE_DOT_NV(krow, dot);
                 } else if (uA.cache_fp8 == CACHE_FP8) {
                     SCORE_DOT_F8(off, dot);
                 } else {
@@ -943,14 +835,13 @@ void attend() {
             float p1 = 0.0;
             int hi = min(jhi, kv_past);
             for (int j = jlo; j < hi; ++j) {
+                int vrow = attn_kv_row(1, h_kv, j, false);
                 if (uA.cache_fp8 == CACHE_NVFP4) {
-                    ACC_PAIR_NV((uA.kv_heads + h_kv) * uA.src_stride + kv_slot(j),
-                                d0, sS[j - t0], p0, p1);
+                    ACC_PAIR_NV(vrow, d0, sS[j - t0], p0, p1);
                 } else if (uA.cache_fp8 == CACHE_FP8) {
-                    ACC_PAIR_F8(c_v_base + kv_slot(j) * D, d0, sS[j - t0], p0, p1);
+                    ACC_PAIR_F8(vrow * D, d0, sS[j - t0], p0, p1);
                 } else {
-                    ACC_PAIR(uCacheIn, c_v_base + kv_slot(j) * D, d0, sS[j - t0],
-                             p0, p1);
+                    ACC_PAIR(uCacheIn, vrow * D, d0, sS[j - t0], p0, p1);
                 }
             }
             int lo = max(jlo, kv_past);
@@ -1070,8 +961,6 @@ void attend2() {
     int v_step = v_comb ? v_row
                         : (seq_v_major(uA.seq_major) ? uA.kv_heads * D : D) +
                               uA.v_step_extra;
-    int c_base = (h_kv * uA.src_stride) * D;
-    int c_v_base = c_base + (uA.kv_heads * uA.src_stride) * D;
     int past = kv - S;
 
     int n_pair = D >> 1;
@@ -1109,7 +998,7 @@ void attend2() {
             float dot0, dot1;
             int off;
             if (from_cache) {
-                off = c_base + kv_slot(j) * D;
+                off = attn_kv_row(0, h_kv, j, false) * D;
                 SCORE_DOT2(uCacheIn, off, dot0, dot1);
             } else {
                 off = k_base + (j - kv_past) * kv_step;
@@ -1161,7 +1050,7 @@ void attend2() {
             float p00 = 0.0, p01 = 0.0, p10 = 0.0, p11 = 0.0;
             int hi = min(jhi, kv_past);
             for (int j = jlo; j < hi; ++j) {
-                ACC_PAIR2(uCacheIn, c_v_base + kv_slot(j) * D, d0,
+                ACC_PAIR2(uCacheIn, attn_kv_row(1, h_kv, j, false) * D, d0,
                           sS[j - t0], sS2[j - t0], p00, p01, p10, p11);
             }
             int lo = max(jlo, kv_past);

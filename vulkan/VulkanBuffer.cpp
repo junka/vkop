@@ -613,6 +613,67 @@ void VulkanBuffer::copyStageBufferToBuffer(VkCommandBuffer commandBuffer,
     transferBarrier(commandBuffer, old_access, size, offset);
 }
 
+void VulkanBuffer::copyStageToDeviceWithBarrier(VkCommandBuffer commandBuffer,
+                                                VkBuffer srcbuffer,
+                                                VkDeviceSize srcoffset,
+                                                VkDeviceSize size,
+                                                VkDeviceSize offset) {
+    if (parent_) {
+        parent_->copyStageToDeviceWithBarrier(commandBuffer, srcbuffer,
+                                              srcoffset, size,
+                                              offset + range_offset_);
+        return;
+    }
+    VkBuffer buffer = getBuffer();
+    if (barrier_track_skip(commandBuffer, buffer,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT)) {
+        // Graph mode's per-level global barrier already covers the prior
+        // access; still record the copy, then publish the transfer write.
+    } else {
+        VkBufferMemoryBarrier to_write;
+        to_write.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_write.pNext = nullptr;
+        to_write.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        to_write.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_write.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_write.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_write.buffer = buffer;
+        to_write.offset = offset;
+        to_write.size = size;
+        vkCmdPipelineBarrier(commandBuffer,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1,
+                             &to_write, 0, nullptr);
+    }
+    VkBufferCopy copy_region = {};
+    copy_region.srcOffset = srcoffset;
+    copy_region.dstOffset = offset;
+    copy_region.size = size;
+    barrier_track_work(commandBuffer);
+    vkCmdCopyBuffer(commandBuffer, srcbuffer, buffer, 1, &copy_region);
+    // Publish the transfer write to both the compute shader that reads the
+    // round state / page table and vkCmdDispatchIndirect that reads the grid
+    // (they are separate access types, so a single barrier carries both).
+    VkBufferMemoryBarrier to_read;
+    to_read.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    to_read.pNext = nullptr;
+    to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_read.dstAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_read.buffer = buffer;
+    to_read.offset = offset;
+    to_read.size = size;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                         0, 0, nullptr, 1, &to_read, 0, nullptr);
+    m_access_ = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+}
+
 void VulkanBuffer::fillBuffer(VkCommandBuffer commandBuffer, uint32_t value,
                               VkDeviceSize size, VkDeviceSize offset) {
     if (parent_) {

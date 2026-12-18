@@ -212,6 +212,19 @@ class VulkanBuffer : public VulkanResource {
                                  VkBuffer srcbuffer, VkDeviceSize srcoffset,
                                  VkDeviceSize size, VkDeviceSize offset = 0);
 
+    // Copy a host-filled staging range into this DEVICE_LOCAL buffer and leave
+    // it visible to BOTH compute shaders and vkCmdDispatchIndirect in one
+    // explicit pair of barriers: ALL_COMMANDS -> TRANSFER_WRITE, copy,
+    // TRANSFER_WRITE -> COMPUTE_SHADER|DRAW_INDIRECT. Unlike
+    // copyStageBufferToBuffer this does not depend on m_access_ tracking (the
+    // source is a transfer write, not a tracked shader access), so it is the
+    // safe way to feed a device-local round-state / page-table buffer that a
+    // recorded segment re-reads every replay.
+    void copyStageToDeviceWithBarrier(VkCommandBuffer commandBuffer,
+                                      VkBuffer srcbuffer,
+                                      VkDeviceSize srcoffset, VkDeviceSize size,
+                                      VkDeviceSize offset = 0);
+
     // Copy up to 65536 bytes of host data directly into this buffer during
     // command recording via vkCmdUpdateBuffer — NO staging buffer, NO staging
     // pool, NO submit+wait. The driver copies the data inline into the command

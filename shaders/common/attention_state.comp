@@ -1,0 +1,50 @@
+// Per-round device-local state for every Attention kernel.
+//
+// The single DEVICE_LOCAL buffer at binding 7 holds RoundState words at
+// uint offsets 0..7:
+//   [0] kv_len       [1] kv_past      [2] ring_head   [3] kv_splits
+//   [4] dispatch.x   [5] dispatch.y   [6] dispatch.z  [7] pad
+// The host publishes these into a HOST_VISIBLE staging buffer; a recorded
+// vkCmdCopyBuffer copies the staging contents into this device-local buffer
+// before the dispatch, and vkCmdDispatchIndirect reads dispatch.* at byte
+// offset 16. The page table lives in the same allocation at a 16-byte
+// aligned offset past the header (host default 64 bytes, uint offset 16) and
+// is bound separately at binding 9 (descriptor path) or exposed as the b6
+// address-table slot (BDA path).
+// The includer must declare `uA` (common/attention_pc.comp), `uRound`
+// (binding 7 / BDA b7) and `uPage` (binding 9 / BDA b6).
+//
+// Paged KV pool (uA.paged != 0): pool layout [N_pages, 2, nkv, P, D] with
+// P = 64. PageTable[j / 64] holds the physical page (a page number, not an
+// address); the shader computes the row from the static pool base. The same
+// logical page table is shared by every layer (each layer scales the pool
+// layout by its own nkv/D).
+#define ATTN_P 64
+
+int dyn_kv_len() { return int(uRound.data[0]); }
+int dyn_kv_past() { return int(uRound.data[1]); }
+int dyn_ring_head() { return int(uRound.data[2]); }
+int dyn_kv_splits() { return max(int(uRound.data[3]), 1); }
+
+int kv_slot(int j) {
+    if (uA.ring == 0) {
+        return j;
+    }
+    return (dyn_ring_head() + j) % uA.src_stride;
+}
+
+// Physical row index of logical KV position j for K (c = 0) or V (c = 1) and
+// kv head h. In the contiguous layout this is the existing
+// (c*nkv + h)*stride + ring_slot(j) row; stride is src_stride for reads and
+// dst_stride for the present write. In the paged layout the row is
+//   ((phys_page(j / P) * 2 + c) * nkv + h) * P + (j % P)
+// independent of src_stride/dst_stride (the pool is shared and in-place).
+int attn_kv_row(int c, int h, int j, bool dst) {
+    int nkv = uA.kv_heads;
+    if (uA.paged != 0) {
+        int p = int(uPage.data[j >> 6]);
+        return ((p * 2 * nkv + c * nkv + h) * ATTN_P) + (j & (ATTN_P - 1));
+    }
+    int stride = dst ? uA.dst_stride : uA.src_stride;
+    return (c * nkv + h) * stride + kv_slot(j);
+}

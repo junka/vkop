@@ -1,0 +1,38 @@
+// Static push constants shared by every Attention kernel
+// (attention.comp, attention_flash*.comp). Mirrors struct AttentionPC in
+// ops/Attention.hpp field for field. Per-round values (kv_len, kv_past,
+// ring_head, kv_splits) live in the device-local RoundState buffer bound at
+// binding 7, never here.
+layout(push_constant) uniform PC_ATTN {
+    float scale;       // 1/sqrt(head_dim), folded by the converter
+    int batch;         // B
+    int heads;         // H (query heads)
+    int kv_heads;      // Hkv
+    int seq;           // S (query rows per batch)
+    int head_dim;      // D (even)
+    int rep;           // H / Hkv (GQA group size)
+    int causal;        // 0/1: mask j > (kv_len - seq) + s
+    int has_mask;      // 0/1: bind mask at binding 4
+    int mask_causal;   // 0/1: that mask IS the standard causal one (declared)
+    int has_cache;     // 0/1: positions < kv_past come from the KV pool
+    int src_stride;    // cache_in row stride (logical kv dim of that tensor)
+    int dst_stride;    // cache_out row stride
+    int inplace;       // 0/1: cache_out aliases cache_in (skip the history copy)
+    int ring;          // 0/1: sliding-window ring over the cache rows
+    float cache_scale; // fp8 cache scale (dequant multiplies, quant divides)
+    int cache_fp8;     // 0 compute-dtype cache, 1 E4M3 bytes, 2 NVFP4 rows
+    int seq_major;     // per-operand layout mask (seq_layout.comp): 0 = all
+                       // [B,H,S,D], 1 = all [B,S,H,D], else bit0 Q / bit1 K /
+                       // bit2 V / bit3 Y are [B,S,H,D]
+    int v_base_extra;  // elements added to V's row base
+    int v_step_extra;  // elements added to the step between consecutive V rows
+    int split_phase;   // KV_SPLIT build only: 1 = partial pass, 2 = combine
+    int wg_base;       // tiled kernels: first workgroup of this (chunked) dispatch
+    int kv16;          // bf16 coop8 flash only: K/V staged from fp16 copies
+    int kv16_k_off;
+    int kv16_v_off;
+    int kv16_flag;
+    int gqa_merge;     // KV_SPLIT build only: 1 = the GQA head-pair form
+    int paged;         // 1 = paged KV pool: binding 9 is the page table and
+                       // binding 5 both address the [N_pages,2,nkv,P,D] pool
+} uA;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -17,65 +18,42 @@
 namespace vkop {
 namespace ops {
 
-// Push constant for shaders/buffer/attention.comp. `kv_len` is deliberately in
-// the PC: the record-once replay fingerprint hashes the PC bytes, and on the
-// decode path kv_len is the ONLY thing that changes round to round (handles and
-// the attention part of the dispatch grid are constant) — without it the
-// runtime would replay a stale recording. Same reason `kv_past` and the two
-// strides live here: they all move with kv_len. See
-// Operator::fingerprint_matches.
+// Push constant shared by every Attention kernel (common/attention_pc.comp).
+// ALL fields are static for the life of a recording: the per-round numbers
+// (kv_len, kv_past, ring_head, kv_splits) and the dispatch grid live in the
+// device-local RoundState buffer (binding 7 / BDA slot 7), refreshed through a
+// HOST_VISIBLE staging buffer copied by the recorded dispatch's vkCmdCopyBuffer.
+// `paged` selects the [N_pages, 2, nkv, P, D] (P = 64) pool addressed through
+// the PageTable (binding 9 / BDA slot 6).
 struct alignas(16) AttentionPC {
     float scale;       // 1/sqrt(head_dim), folded by the converter
     int batch;         // B
     int heads;         // H (query heads)
     int kv_heads;      // Hkv
     int seq;           // S (query rows per batch)
-    int kv_len;        // kv (total positions: kv_past + S with a cache)
     int head_dim;      // D
     int rep;           // H / Hkv (GQA group size)
     int causal;        // 0/1
     int has_mask;      // 0/1
     int mask_causal;   // 0/1: that mask is the standard causal one
-    int kv_past;       // positions already in the cache (0 without one)
     int has_cache;     // 0/1
-    int src_stride;    // cache_in row stride (kv pitch of that SSBO)
-    int dst_stride;    // cache_out row stride
-    int inplace;       // 0/1: cache_out aliases cache_in (detected, not asked)
+    int src_stride;    // cache_in row stride (contiguous layout only)
+    int dst_stride;    // cache_out row stride (contiguous layout only)
+    int inplace;       // 0/1: cache_out aliases cache_in
     int ring;          // 0/1: sliding-window ring over the cache rows
-    int ring_head;     // physical slot of logical row 0 (0 when ring == 0)
-    float cache_scale; // fp8 cache dequant/quant scale (1.0 for an fp16 cache)
-    int cache_fp8;     // 0/1: the cache holds E4M3 bytes, not Q-dtype elements
-    int seq_major;     // per-operand layout mask (shaders/common/seq_layout.comp):
-                       // 0 = all native [B,H,S,D], 1 = all [B,S,H,D] (legacy),
-                       // 2..15 = bitmask bit0 Q, bit1 K, bit2 V, bit3 Y
+    float cache_scale; // fp8/nvfp4 cache dequant/quant scale (1.0 otherwise)
+    int cache_fp8;     // 0 compute-dtype cache, 1 E4M3 bytes, 2 NVFP4 rows
+    int seq_major;     // per-operand layout mask (shaders/common/seq_layout.comp)
     int v_base_extra;  // elements added to V's row base (see ops/Attention.hpp)
     int v_step_extra;  // elements added to V's kv step (see ops/Attention.hpp)
-    // 1 = kv_len / kv_past / ring_head come from the per-round parameter SSBO
-    // (binding 7) instead of this push constant. That is what makes the
-    // recorded dispatch survive into the next round: those three grow every
-    // decode step, so baking them here invalidated the recording immediately.
-    // 0 keeps the old behaviour for graphs converted before the field existed
-    // (the shader reads this slot as 0 when the PC is shorter, which is why it
-    // is LAST).
-    int dyn_ssbo;
-    // Split-KV decode build only (attention.comp -DKV_SPLIT): 1 = the partial
-    // pass over one KV slice, 2 = the combine pass; and the slice count (read
-    // from the parameter SSBO instead when dyn_ssbo is set).
-    int split_phase;
-    int kv_splits;
-    // Tiled kernels: first workgroup of this dispatch (a long attention is
-    // dispatched in chunks of workgroups, see submit_flash).
-    int wg_base;
-    // bf16 coop8 flash only: K/V staged from fp16 copies (see prepare_kv16).
-    int kv16;
+    int split_phase;   // KV_SPLIT build only: 1 = partial pass, 2 = combine
+    int wg_base;       // tiled kernels: first workgroup of this (chunked) dispatch
+    int kv16;          // bf16 coop8 flash only: K/V staged from fp16 copies
     int kv16_k_off;
     int kv16_v_off;
     int kv16_flag;
-    // Split-KV decode only: 1 = the GQA head-pair form (attention.comp's
-    // attend2), where one workgroup scores/accumulates BOTH q heads of one kv
-    // head's group from a single K/V read. LAST so every pre-existing shader
-    // binary ignores it (its declared block ends earlier).
-    int gqa_merge;
+    int gqa_merge;     // Split-KV decode only: 1 = GQA head-pair form
+    int paged;         // 1 = paged KV pool addressed through the page table
 };
 static_assert(sizeof(AttentionPC) <= 128, "AttentionPC PC overflow");
 
@@ -125,33 +103,26 @@ class AttentionBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
                             DESCRIPTOR_TYPE_STORAGE, DESCRIPTOR_TYPE_STORAGE,
                             DESCRIPTOR_TYPE_STORAGE,
-                            // binding 7: this round's kv_len / kv_past / grid.
-                            // Declared unconditionally because the descriptor
-                            // set layout is built from this list — the kernel
-                            // reads it only when pc.dyn_ssbo != 0, and the
-                            // no-cache form binds a dummy there.
+                            // binding 7: device-local RoundState (per-round
+                            // numbers + indirect dispatch command).
                             DESCRIPTOR_TYPE_STORAGE,
                             // binding 8: split-KV partials (m, l, o[D]) per
-                            // (row, slice). Only the -DKV_SPLIT build declares
-                            // it; every other route binds a dummy.
+                            // (row, slice).
+                            DESCRIPTOR_TYPE_STORAGE,
+                            // binding 9: device-local page table view (at
+                            // page_off_ inside the state allocation).
                             DESCRIPTOR_TYPE_STORAGE},
                         sizeof(AttentionPC), fp16) {
         update_after_bind_ = true;
     }
 
-    // Y, Q, K, V, mask, cache_in, cache_out.
-    size_t bda_address_table_slots() const override { return 7; }
-
-    // Declines the BDA variant entirely.
-    //
-    // The dynamic form keeps this round's kv_len / kv_past / grid in a
-    // binding-7 SSBO, which the BDA build has no slot for (its table carries
-    // buffer addresses only), and the decision to take the dynamic form is
-    // made on the first execute() — after the BDA pipeline would already have
-    // been built with a different push-constant size. Rather than carry two
-    // incompatible paths, this op stays on descriptors: VKOP_BDA is opt-in and
-    // was never measured to pay off here.
-    bool supports_bda_variant() const override { return false; }
+    // BDA address table slots:
+    //   0=Y, 1=Q, 2=K_new, 3=V_new, 4=mask, 5=KV_pool/cache_in,
+    //   6=PageTable, 7=RoundState, 8=Partials, 9=cache_out.
+    // The table is DEVICE_LOCAL and filled once per recording/binding change
+    // (fill_bda_table compares against the last written addresses).
+    size_t bda_address_table_slots() const override { return 10; }
+    bool supports_bda_variant() const override { return true; }
 
     void setAttribute(const std::unordered_map<std::string, std::string>
                           &attributes) override {
@@ -204,6 +175,9 @@ class AttentionBuffer : public BufferFactory {
         }
         if (attributes.find("has_ring") != attributes.end()) {
             ring_ = static_cast<int>(std::stol(attributes.at("has_ring")));
+        }
+        if (attributes.find("paged") != attributes.end()) {
+            paged_ = static_cast<int>(std::stol(attributes.at("paged")));
         }
         // seq_major: per-operand layout mask. 0 leaves every operand in the
         // kernel's native [B,H,S,D]; 1 is the legacy "all operands and Y are
@@ -393,11 +367,11 @@ class AttentionBuffer : public BufferFactory {
     // is what proves this op's shader has the binding-7 code path; an older
     // .vkopbin's kernel ignores the field and must keep re-recording).
     //
-    // A cache-form round on the tiled prefill kernel (flash_route) is a direct
-    // dispatch whose PC bakes kv_len/kv_past, so it reports "changes" for as
-    // long as the last execute() took that route.
+    // The tiled route's cache form is also indirect now: the recorded flags
+    // (flash_last_ / flash_split_last_) let refresh_dynamic_params publish the
+    // same route's grid as kv_len moves, so it replays like the row kernel.
     bool recording_changes_per_round() const override {
-        return !dyn_live_ || flash_cache_last_ || metal_last_ || cuda_attn_last_;
+        return !dyn_live_ || metal_last_ || cuda_attn_last_;
     }
 
     // The per-round half of the above: refresh the parameter SSBO and the
@@ -450,53 +424,73 @@ class AttentionBuffer : public BufferFactory {
         const int kv_heads =
             rank3 ? dim(k_shape, 1)
                   : (k_sm ? dim(k_shape, 2) : dim(k_shape, 1));
-        if (heads <= 0 || seq <= 0 || kv_heads <= 0 || head_dim <= 0) {
+        const int batch = rank3 ? 1 : dim(inputs[0]->getShape(), 0);
+        if (batch <= 0 || heads <= 0 || seq <= 0 || kv_heads <= 0 ||
+            head_dim <= 0) {
             return false;
         }
+        // The tiled route's tile size depends on this round's operand set (a
+        // byte operand set has no fallback), so resolve it before planning the
+        // grid, exactly as execute() does.
+        flash_this_round_set_ = operand_set(inputs);
         int ring_head = 0;
         if (ring_ != 0) {
-            for (size_t k = 4; k < inputs.size(); ++k) {
-                if (inputs[k] && inputs[k]->dtype() == typeid(int)) {
-                    auto ht = core::as_tensor<int>(inputs[k]);
-                    if (!ht || ht->num_elements() < 1) return false;
-                    if (ht->has_cpu_data()) {
-                        ring_head = ht->data()[0];
-                    } else {
-                        ht->copyToCPU(m_cmdpool_);
-                        ring_head = ht->at(0);
-                    }
-                    break;
-                }
+            const int ridx = find_ring_idx(inputs);
+            if (ridx < 0) return false;
+            auto ht = core::as_tensor<int>(inputs[ridx]);
+            if (!ht || ht->num_elements() < 1) return false;
+            if (ht->has_cpu_data()) {
+                ring_head = ht->data()[0];
+            } else {
+                ht->copyToCPU(m_cmdpool_);
+                ring_head = ht->at(0);
             }
         }
-        // The dispatch width: one workgroup per query row, plus the cache-copy
-        // workgroups. Must mirror execute()'s arithmetic exactly.
-        // Split route: (rows or rows/2 with the GQA pair form) * slices
-        // attention workgroups. Whether this op is on it was settled by
-        // execute() (a function of shapes that do not move during decode);
-        // the slice count follows kv_len.
+        // The dispatch width: attention workgroups plus the cache-copy half.
+        // Must mirror the route execute() recorded: a replayed segment cannot
+        // change kernel, so a tiled round keeps the tiled grid (and its tile
+        // size) even when a later kv_len would make execute() pick another
+        // route; the kernel reads the round's numbers from RoundState. The
+        // same is true of the slice count, which follows kv_len.
         const int cmode = cache_mode(inputs[3]);
-        // The partials carry the split count the shader slices tiles with.
-        // Same eligibility as execute(): the module gate, rep == 2 and an
-        // unquantized cache. The head-pair form halves the rows (one workgroup
-        // serves both q heads), so its grid is (heads/2)*seq*splits, not
-        // heads*seq*splits.
-        const bool gqa_pair = split_last_ && gqa_pair_ok() &&
-                              (heads / kv_heads) == 2 && cmode == 0;
-        const int base_splits =
-            split_last_ ? kv_splits_for(heads * seq, kv_len, gqa_pair) : 0;
-        const int splits = split_slices(base_splits, gqa_pair);
-        const int attn_wgs = (gqa_pair ? heads / 2 : heads) * seq *
-                             (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
+        int attn_wgs = 0;
+        int state_splits = 0;
+        if (flash_last_) {
+            const int flash_base_wgs =
+                batch * heads * flash_row_tiles(seq, head_dim);
+            int ks = 1;
+            if (flash_split_last_) {
+                ks = flash_splits_for(flash_base_wgs, kv_len);
+                if (ks < 1) ks = 1;
+                state_splits = ks;
+            }
+            attn_wgs = flash_base_wgs * ks;
+        } else {
+            // The partials carry the split count the shader slices tiles
+            // with. Same eligibility as execute(): the module gate, rep == 2
+            // and an unquantized cache. The head-pair form halves the rows
+            // (one workgroup serves both q heads), so its grid is
+            // (heads/2)*seq*slices, not heads*seq*slices.
+            const bool gqa_pair = split_last_ && gqa_pair_ok() &&
+                                  (heads / kv_heads) == 2 && cmode == 0;
+            const int base_splits =
+                split_last_ ? kv_splits_for(heads * seq, kv_len, gqa_pair) : 0;
+            const int splits = split_slices(base_splits, gqa_pair);
+            attn_wgs = (gqa_pair ? heads / 2 : heads) * seq *
+                       (base_splits > 0 ? base_splits : 1); // batch is 1 with a cache
+            state_splits = splits;
+            if (split_last_) splits_last_ = splits;
+        }
         const auto &cache_dtype = inputs[3]->dtype();
         const int elem_bytes =
             cache_dtype == typeid(int8_t)
                 ? 1
                 : (cache_dtype == typeid(uint16_t) ? 2 : 4);
-        // Mirrors execute(): fresh rows only under the ring, or on the split
-        // route when present aliases the cache.
+        // Mirrors execute(): fresh rows only under the ring, or when present
+        // aliases the cache on the split or paged forms.
         const bool fresh_only =
-            ring_ != 0 || (split_last_ && inplace_last_);
+            ring_ != 0 || (split_last_ && inplace_last_) ||
+            (paged_ != 0 && inplace_last_);
         const int64_t copy_rows = fresh_only ? kv_new : kv_len;
         const int64_t words = cache_copy_lanes(cmode, kv_heads, head_dim,
                                                elem_bytes, copy_rows);
@@ -520,7 +514,21 @@ class AttentionBuffer : public BufferFactory {
                 }
             });
         }
-        return publish_dyn(kv_len, kv_past, ring_head, grid, splits);
+        if (paged_ != 0) {
+            const int max_pages =
+                paged_cap_pages_ > 0 ? paged_cap_pages_ : state_max_pages_;
+            if (max_pages < 1 || (kv_len + 63) / 64 > max_pages) return false;
+            if (!load_page_table(inputs, kv_len, max_pages)) return false;
+            // A replayed segment's recorded state copy and descriptor/BDA
+            // bindings name the CURRENT state allocation; growing it here
+            // would leave those stale. execute() sized the state for the pool,
+            // so capacity changes must re-record (the binding check does).
+            if (!state_buf_ || state_max_pages_ < max_pages) return false;
+            return publish_state(kv_len, kv_past, ring_head, grid, state_splits,
+                                 max_pages);
+        }
+        if (!state_buf_ || state_max_pages_ < 1) return false;
+        return publish_state(kv_len, kv_past, ring_head, grid, state_splits, 1);
     }
 
   private:
@@ -571,9 +579,10 @@ class AttentionBuffer : public BufferFactory {
             /*cache_quant=*/false,
             /*base_wgs=*/batch * heads * flash_row_tiles(seq, head_dim),
             /*split_ok=*/false, kv_len);
-        return publish_dyn(kv_len, /*kv_past=*/0, /*ring_head=*/0,
-                           flash ? batch * heads * flash_row_tiles(seq, head_dim)
-                                 : batch * heads * seq);
+        return publish_state(kv_len, /*kv_past=*/0, /*ring_head=*/0,
+                             flash ? batch * heads * flash_row_tiles(seq, head_dim)
+                                   : batch * heads * seq,
+                             0, 1);
     }
 
     // Rows a KV SSBO can hold at the packed layout: the buffer is preallocated
@@ -653,6 +662,7 @@ class AttentionBuffer : public BufferFactory {
         // Inputs: 0=Q, 1=K, 2=V, then [cache,] [mask].
         metal_last_ = false;
         cuda_attn_last_ = false;
+        paged_cap_pages_ = 0;
         auto q_shape = inputs[0]->getShape();
         auto k_shape = inputs[1]->getShape();
         const bool has_cache = has_cache_ != 0;
@@ -1003,14 +1013,8 @@ class AttentionBuffer : public BufferFactory {
         // int32) so it works whether or not the graph carries a mask.
         int ring = 0;
         int ring_head = 0;
-        int ring_idx = -1;
         if (has_cache && ring_ != 0) {
-            for (size_t k = 4; k < inputs.size(); ++k) {
-                if (inputs[k] && inputs[k]->dtype() == typeid(int)) {
-                    ring_idx = static_cast<int>(k);
-                    break;
-                }
-            }
+            const int ring_idx = find_ring_idx(inputs);
             if (ring_idx < 0) {
                 throw std::runtime_error("Attention: has_ring is set but no "
                                          "int32 kv_ring_head input "
@@ -1030,23 +1034,33 @@ class AttentionBuffer : public BufferFactory {
             ring = 1;
         }
 
+        if (paged_ != 0) {
+            if (!has_cache) {
+                throw std::runtime_error(
+                    "Attention: paged=1 requires the KV cache form");
+            }
+            if (ring_ != 0) {
+                throw std::runtime_error(
+                    "Attention: paged=1 and has_ring=1 are separate cache "
+                    "layouts; use one");
+            }
+        }
+
         AttentionPC pc{};
         pc.scale = scale_;
         pc.batch = batch;
         pc.heads = heads;
         pc.kv_heads = kv_heads;
         pc.seq = seq;
-        pc.kv_len = kv_len;
         pc.head_dim = head_dim;
         const int rep = heads / kv_heads;
         pc.rep = rep;
         pc.causal = causal_;
         pc.has_mask = has_mask ? 1 : 0;
         pc.mask_causal = mask_causal_;
-        pc.kv_past = kv_past;
         pc.has_cache = has_cache ? 1 : 0;
         pc.ring = ring;
-        pc.ring_head = ring_head;
+        pc.paged = paged_ ? 1 : 0;
         pc.cache_scale = (cache_fp8 || cache_nv) ? cache_scale_ : 1.0f;
         pc.cache_fp8 = cmode; // 0, kCacheF8 or kCacheNv (attention.comp)
         // Encode "all four seq-major" as the legacy 1 so a module built
@@ -1100,7 +1114,10 @@ class AttentionBuffer : public BufferFactory {
         int grid = use_flash
                        ? flash_base_wgs * (use_flash_split ? flash_splits : 1)
                        : rows;
-        flash_cache_last_ = use_flash && has_cache;
+        // Recorded route flags: refresh_dynamic_params keeps publishing the
+        // grid of the route this recording was built for.
+        flash_last_ = use_flash;
+        flash_split_last_ = use_flash_split;
         // Split-KV decode: rows * slices workgroups + a combine pass.
         const bool use_split =
             !use_flash && split_route(rows, head_dim, has_cache,
@@ -1132,12 +1149,10 @@ class AttentionBuffer : public BufferFactory {
         splits_last_ = splits;
         if (use_split) {
             grid = (gqa_pair ? rows / 2 : rows) * base_splits;
-            pc.kv_splits = splits;
             pc.gqa_merge = gqa_pair ? 1 : 0;
             ensure_split_buf(rows, head_dim, split_buf_max_splits(gqa_pair));
         }
         if (use_flash_split) {
-            pc.kv_splits = flash_splits;
             ensure_split_buf(rows, head_dim);
         }
         // Y is written in the [B,S,H,D] order under its own seq_major bit
@@ -1184,16 +1199,18 @@ class AttentionBuffer : public BufferFactory {
             }
             objs_.emplace_back(dummy_buffer_); // 5 cache_in
             objs_.emplace_back(dummy_buffer_); // 6 cache_out
-            dyn_this_round_ = publish_dyn(kv_len, kv_past, ring_head, grid);
-            if (dyn_this_round_) {
-                dyn_buf_->readBarrier(m_cmd_->get(), kDynBytes);
-                objs_.emplace_back(
-                    std::static_pointer_cast<VulkanResource>(dyn_buf_));
-                pc.dyn_ssbo = 1;
-            } else {
-                objs_.emplace_back(dummy_buffer_);
+            dyn_this_round_ = publish_state(kv_len, kv_past, ring_head, grid,
+                                            0, 1);
+            if (!dyn_this_round_) {
+                throw std::runtime_error(
+                    "Attention: failed to publish RoundState");
             }
+            record_state_copy();
+            objs_.emplace_back(
+                std::static_pointer_cast<VulkanResource>(state_buf_)); // 7
             objs_.emplace_back(dummy_buffer_); // 8 split partials (unused here)
+            objs_.emplace_back(
+                std::static_pointer_cast<VulkanResource>(page_view_)); // 9
             // The three dequant factors. The kernel reads the score factor from
             // `scale` and V's from `cache_scale` (a cache-less byte dispatch
             // never reads that field for anything else), so no PC growth.
@@ -1209,7 +1226,9 @@ class AttentionBuffer : public BufferFactory {
                 // flash_pipe_ is the module flash_pipeline() resolved for THIS
                 // operand set, and submit_flash is the only path that binds it
                 // (and the only one that chunks a long dispatch by wg_base).
-                submit_flash(&pc, dyn_this_round_, grid, flash_tile_rows);
+                const bool chunked = submit_flash(
+                    &pc, dyn_this_round_, grid, flash_tile_rows, kv_len);
+                dyn_live_ = dyn_this_round_ && !chunked;
             } else {
                 // flash_route() admitted the byte shape, so use_flash is true
                 // unless flash_pipeline() failed to resolve a module. There is
@@ -1248,21 +1267,15 @@ class AttentionBuffer : public BufferFactory {
             if (!has_cache) {
                 objs_.emplace_back(dummy_buffer_); // binding 5
                 objs_.emplace_back(dummy_buffer_); // binding 6
-                // binding 7: the per-round parameter SSBO. The cache-less form
-                // has no cache-driven numbers, but it does have a grid and a
-                // kv_len, and routing them through the same buffer is what lets
-                // its recording be replayed (see recording_changes_per_round).
-                // publish_dyn() must run BEFORE the dispatch is recorded — its
-                // buffer is the indirect source.
-                dyn_this_round_ = publish_dyn(kv_len, kv_past, ring_head, grid);
-                if (dyn_this_round_) {
-                    dyn_buf_->readBarrier(m_cmd_->get(), kDynBytes);
-                    objs_.emplace_back(
-                        std::static_pointer_cast<VulkanResource>(dyn_buf_));
-                    pc.dyn_ssbo = 1;
-                } else {
-                    objs_.emplace_back(dummy_buffer_);
+                dyn_this_round_ = publish_state(kv_len, kv_past, ring_head,
+                                                grid, 0, 1);
+                if (!dyn_this_round_) {
+                    throw std::runtime_error(
+                        "Attention: failed to publish RoundState");
                 }
+                record_state_copy();
+                objs_.emplace_back(
+                    std::static_pointer_cast<VulkanResource>(state_buf_));
                 return;
             }
             // The cache is bound as its OWN element type, not the compute
@@ -1302,7 +1315,9 @@ class AttentionBuffer : public BufferFactory {
                     cache_nv ? static_cast<int>(cache_row_bytes(
                                    cmode, kv_heads, head_dim, elem_bytes))
                              : row_elems;
-                pc.src_stride = row_capacity(cbuf, cap_eb, cap_row, kv_past);
+                const int src_cap_rows =
+                    row_capacity(cbuf, cap_eb, cap_row, kv_past);
+                pc.src_stride = src_cap_rows;
                 // cache_out: present, logical shape [1,2,Hkv,kv_len,W] with W
                 // the format's slot width (D, or 9*D/8 for NVFP4).
                 auto pres = core::as_tensor<C>(outputs[1]);
@@ -1312,7 +1327,36 @@ class AttentionBuffer : public BufferFactory {
                     pres->resize(p_shape);
                 }
                 auto pbuf = bind_ssbo<C>(outputs[1], /*is_output=*/true);
-                pc.dst_stride = row_capacity(pbuf, cap_eb, cap_row, kv_len);
+                const int dst_cap_rows =
+                    row_capacity(pbuf, cap_eb, cap_row, kv_len);
+                pc.dst_stride = dst_cap_rows;
+                int paged_max_pages = 1;
+                if (paged_ != 0) {
+                    const int cap_rows = std::min(src_cap_rows, dst_cap_rows);
+                    if ((cap_rows % 64) != 0) {
+                        throw std::runtime_error(
+                            "Attention: paged KV pool capacity (" +
+                            std::to_string(cap_rows) +
+                            " rows) must be a whole number of 64-row pages");
+                    }
+                    paged_max_pages = cap_rows / 64;
+                    paged_cap_pages_ = paged_max_pages;
+                    const int need_pages = (kv_len + 63) / 64;
+                    if (paged_max_pages < need_pages) {
+                        throw std::runtime_error(
+                            "Attention: paged KV pool capacity (" +
+                            std::to_string(cap_rows) +
+                            " rows = " + std::to_string(paged_max_pages) +
+                            " pages) is smaller than kv_len " +
+                            std::to_string(kv_len) + " needs (" +
+                            std::to_string(need_pages) + " pages)");
+                    }
+                    if (!load_page_table(inputs, kv_len, paged_max_pages)) {
+                        throw std::runtime_error(
+                            "Attention: paged KV page table is missing, too "
+                            "short, or names an out-of-range page");
+                    }
+                }
                 // `present` may BE the cache: the driver hands past and present
                 // one preallocated buffer (Tensor::alias_gpu_buffer), so the
                 // history is already where the next round will read it and the
@@ -1322,6 +1366,11 @@ class AttentionBuffer : public BufferFactory {
                 // different buffers runs it. Never an assumption that could
                 // yield a silently stale cache.
                 pc.inplace = (cbuf && pbuf && cbuf.get() == pbuf.get()) ? 1 : 0;
+                if (paged_ != 0 && pc.inplace == 0) {
+                    throw std::runtime_error(
+                        "Attention: paged KV pool requires present to alias "
+                        "past (in-place); the driver must hand both one buffer");
+                }
                 // Ring invariants: the history must stay put (a ring only
                 // rotates the addressing, so past and present have to be one
                 // buffer), and the logical window must fit the physical one —
@@ -1361,36 +1410,30 @@ class AttentionBuffer : public BufferFactory {
                 // The split build also skips the history when present aliases
                 // the cache (see fresh_rows_only in the shader).
                 const bool fresh_only =
-                    ring || (use_split && pc.inplace != 0);
+                    ring || (use_split && pc.inplace != 0) ||
+                    (paged_ != 0 && pc.inplace != 0);
                 inplace_last_ = pc.inplace != 0;
                 const int64_t copy_rows = fresh_only ? kv_new : kv_len;
                 const int64_t words = cache_copy_lanes(
                     cmode, kv_heads, head_dim, elem_bytes, copy_rows);
                 grid += static_cast<int>((words + 255) / 256);
 
-                // Dynamic form: publish this round's numbers and dispatch
-                // indirectly, so the recorded command survives the next round.
-                // publish_dyn() has to run BEFORE the dispatch is recorded --
-                // its buffer is the dispatch's indirect source and the kernel's
-                // parameter source.
-                // The tiled prefill route dispatches directly with the
-                // round's numbers in the PC (recording_changes_per_round
-                // reports it), so it leaves the parameter SSBO alone.
-                dyn_this_round_ =
-                    has_cache && !use_flash &&
-                    publish_dyn(kv_len, kv_past, ring_head, grid, splits);
-                if (dyn_this_round_) {
-                    // binding 7: the parameter SSBO. The write above went
-                    // through a HOST_COHERENT mapping; readBarrier sets the
-                    // access state the dispatch reads under.
-                    dyn_buf_->readBarrier(m_cmd_->get(), kDynBytes);
-                    objs_.emplace_back(
-                        std::static_pointer_cast<VulkanResource>(dyn_buf_));
-                    pc.dyn_ssbo = 1;
-                } else {
-                    // The layout always declares binding 7; keep it bound.
-                    objs_.emplace_back(dummy_buffer_);
+                // Publish this round's RoundState + page table into the
+                // staging mirror and record the staging -> device copy. The
+                // shader and vkCmdDispatchIndirect read the device-local state.
+                const int state_splits =
+                    use_split ? splits
+                              : (use_flash_split ? flash_splits : 0);
+                dyn_this_round_ = publish_state(
+                    kv_len, kv_past, ring_head, grid, state_splits,
+                    paged_ != 0 ? paged_max_pages : 1);
+                if (!dyn_this_round_) {
+                    throw std::runtime_error(
+                        "Attention: failed to publish RoundState");
                 }
+                record_state_copy();
+                objs_.emplace_back(
+                    std::static_pointer_cast<VulkanResource>(state_buf_));
             });
         });
         // binding 8: the split partials, or a dummy for every other route.
@@ -1400,13 +1443,16 @@ class AttentionBuffer : public BufferFactory {
         } else {
             objs_.emplace_back(dummy_buffer_);
         }
+        // binding 9: page table view (offset into the state allocation).
+        objs_.emplace_back(
+            std::static_pointer_cast<VulkanResource>(page_view_));
 
         // Metal 4 tensor-op flash attention (core/MetalBridge.mm), encoded
         // on the bridge's Metal queue between two Vulkan submits: self- or
         // KV-cache attention, causal and/or an additive mask, GQA.
         if (try_metal4(outputs, pc, rank3, seq_major, has_cache, has_mask,
                        v_comp_count, batch, heads, kv_heads, seq, kv_len,
-                       head_dim)) {
+                       head_dim, kv_past)) {
             return;
         }
         // Decode (q_len == 1) through the CUDA kernel, when this build embeds
@@ -1415,39 +1461,42 @@ class AttentionBuffer : public BufferFactory {
         // the Vulkan kernel is bandwidth-starved.
         if (try_cuda_decode(outputs, pc, rank3, seq_major, has_cache, has_mask,
                             v_comp_count, batch, heads, kv_heads, seq, kv_len,
-                            head_dim)) {
+                            head_dim, kv_past)) {
             return;
         }
         if (use_flash && use_flash_split) {
             submit_flash_split(&pc, grid, rows, flash_splits);
+            dyn_live_ = false;
         } else if (use_flash) {
             const bool kv16 =
-                !has_cache && prepare_kv16(&pc, inputs[1], inputs[2], seq);
+                !has_cache &&
+                prepare_kv16(&pc, inputs[1], inputs[2], seq, kv_past);
+            // Both forms take the parsed-indirect path when the state is
+            // published: the recorded grid stays valid round to round and
+            // refresh_dynamic_params republishes this round's numbers. The
+            // cache-less chunking path stays direct (and latches dyn_live off).
+            const bool indirect = dyn_this_round_;
             const bool chunked =
-                submit_flash(&pc, dyn_this_round_, grid, flash_tile_rows);
-            // A chunked dispatch bakes this round's grid (direct dispatches),
-            // so its recording is not round-invariant; nor are the kv16
-            // conversions, sized by this round's K/V.
+                submit_flash(&pc, indirect, grid, flash_tile_rows, kv_len);
             if (dyn_this_round_) {
-                dyn_live_ = !chunked && !kv16;
+                dyn_live_ = indirect && !chunked && !kv16;
             }
         } else if (use_split) {
-            if (dyn_this_round_) {
-                pc.kv_len = kv_len;
-                pc.kv_past = kv_past;
-                pc.ring_head = ring_head;
-            }
             submit_split(&pc, dyn_this_round_, grid, rows);
             if (dyn_this_round_) {
                 dyn_live_ = true;
             }
         } else if (dyn_this_round_) {
-            pc.kv_len = kv_len;
-            pc.kv_past = kv_past;
-            pc.ring_head = ring_head;
-            // The grid lives in the buffer, so the CPU-side widths are moot;
-            // submit_indirect only records the vkCmdDispatchIndirect.
-            submit_indirect(&pc, dyn_buf_->getBuffer(), 16);
+            // The grid lives in the device-local state, so the CPU-side widths
+            // are moot; dispatch indirectly through the state buffer (BDA when
+            // the device supports it and all buffers have addresses, otherwise
+            // descriptors).
+            if (bda_ready() && bda_table_ready() && fill_bda_table()) {
+                submit_bda_indirect(&pc, sizeof(pc), state_buf_->getBuffer(),
+                                    16);
+            } else {
+                submit_indirect(&pc, state_buf_->getBuffer(), 16);
+            }
             // From here on the recording is round-invariant, so replay may hit
             // this op's segment. Set AFTER the dispatch: the first recording
             // must not be considered replayable before it exists.
@@ -2191,6 +2240,7 @@ class AttentionBuffer : public BufferFactory {
     }
 
     void submit_flash_split(AttentionPC *pc, int grid, int rows, int ks) {
+        (void)ks; // slice count travels in RoundState (dyn_kv_splits)
         VulkanPipeline *fp =
             flash_split_pipeline(flash_rows(pc->seq, pc->head_dim));
         VulkanPipeline *sp = split_pipeline();
@@ -2202,7 +2252,6 @@ class AttentionBuffer : public BufferFactory {
         fp->updateDescriptorSets(writes_);
         m_cmd_->bind(*fp, flash_split_ds_[m_id_]);
         pc->split_phase = 1;
-        pc->kv_splits = ks;
         pc->wg_base = 0;
         m_cmd_->push_constants(*fp, static_cast<uint32_t>(sizeof(*pc)), pc);
         dispatch_and_record(grid, 1, 1, pc);
@@ -2214,7 +2263,6 @@ class AttentionBuffer : public BufferFactory {
         sp->updateDescriptorSets(writes_);
         m_cmd_->bind(*sp, split_ds_[m_id_]);
         pc->split_phase = 2;
-        pc->kv_splits = ks;
         m_cmd_->push_constants(*sp, static_cast<uint32_t>(sizeof(*pc)), pc);
         const int crpw = combine_rows_per_wg(pc->head_dim);
         dispatch_and_record((rows + crpw - 1) / crpw, 1, 1, pc);
@@ -2225,7 +2273,8 @@ class AttentionBuffer : public BufferFactory {
     // pipeline and its descriptor set differ. Indirect (grid from the
     // parameter SSBO) when the round is on the dynamic form, direct otherwise.
     // Returns whether the dispatch was chunked (direct, this round's grid).
-    bool submit_flash(AttentionPC *pc, bool indirect, int grid, int rows) {
+    bool submit_flash(AttentionPC *pc, bool indirect, int grid, int rows,
+                      int kv_len = 0) {
         VulkanPipeline *pipe = flash_pipeline(pc->head_dim, rows);
         if (pipe == nullptr) return false;
         if (!flash_ds_[m_id_]) {
@@ -2248,8 +2297,9 @@ class AttentionBuffer : public BufferFactory {
                 const char *e = std::getenv("VKOP_ATTN_CHUNK_MS");
                 return e ? std::atof(e) : 250.0;
             }();
+            const int est_kv = kv_len > 0 ? kv_len : last_kv_len_;
             const double est_ms = 4.0 * pc->batch * pc->heads *
-                                  static_cast<double>(pc->seq) * pc->kv_len *
+                                  static_cast<double>(pc->seq) * est_kv *
                                   pc->head_dim / 8.0e9;
             int chunks =
                 target_ms > 0 ? static_cast<int>(std::ceil(est_ms / target_ms)) : 1;
@@ -2290,7 +2340,7 @@ class AttentionBuffer : public BufferFactory {
         m_cmd_->bind(*pipe, flash_ds_[m_id_]);
         m_cmd_->push_constants(*pipe, static_cast<uint32_t>(sizeof(*pc)), pc);
         if (indirect) {
-            m_cmd_->dispatch_indirect(dyn_buf_->getBuffer(), 16);
+            m_cmd_->dispatch_indirect(state_buf_->getBuffer(), 16);
             if (replay_enabled_) {
                 record_fingerprint(pc, 0, 0, 0);
             }
@@ -2303,7 +2353,8 @@ class AttentionBuffer : public BufferFactory {
     bool try_metal4(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                     const AttentionPC &pc, bool rank3, bool seq_major,
                     bool has_cache, bool has_mask, int v_comp_count, int batch,
-                    int heads, int kv_heads, int seq, int kv_len, int head_dim) {
+                    int heads, int kv_heads, int seq, int kv_len, int head_dim,
+                    int kv_past) {
         static const int min_rows = [] {
             const char *e = std::getenv("VKOP_METAL4_ATTN_MIN_ROWS");
             return e ? std::atoi(e) : 256;
@@ -2318,12 +2369,12 @@ class AttentionBuffer : public BufferFactory {
             !(half16 || ek == core::ElemKind::kBFloat16) ||
             mixed_seq_major() || (has_cache && seq_major) ||
             (rank3 && !seq_major) || (rank3 && batch != 1) ||
-            v_comp_count != 0 || v_combined_ != 0 ||
+            v_comp_count != 0 || v_combined_ != 0 || pc.paged != 0 ||
             kv_heads <= 0 || heads % kv_heads != 0 ||
             (!has_cache && kv_len != seq) ||
             (has_cache && (pc.cache_fp8 != 0 || pc.ring != 0 || batch != 1 ||
                            pc.dst_stride < kv_len ||
-                           (pc.inplace == 0 && pc.src_stride < pc.kv_past))) ||
+                           (pc.inplace == 0 && pc.src_stride < kv_past))) ||
             seq < min_rows ||
             !metal4::attention_eligible(m_dev_.get(), batch * heads, seq, head_dim)) {
             return false;
@@ -2366,7 +2417,7 @@ class AttentionBuffer : public BufferFactory {
             }
             a.append = true;
             a.Hkv = kv_heads;
-            a.past = pc.kv_past;
+            a.past = kv_past;
             a.dcap = pc.dst_stride;
             a.scap = pc.src_stride;
             a.s_rs = (seq_major ? kv_heads * D : D) / 2;
@@ -2411,7 +2462,7 @@ class AttentionBuffer : public BufferFactory {
                          const AttentionPC &pc, bool rank3, bool seq_major,
                          bool has_cache, bool has_mask, int v_comp_count,
                          int batch, int heads, int kv_heads, int seq,
-                         int kv_len, int head_dim) {
+                         int kv_len, int head_dim, int kv_past) {
         if (cuda_attn_unavailable_) return false;
         // This is the DECODE decode path: one query row, no causal mask (with a
         // single row every history position is visible), no component V, and a
@@ -2425,7 +2476,7 @@ class AttentionBuffer : public BufferFactory {
         // needs seq_major: it is [1,H,D] there, which is the same linear block.
         if (fp16_ != 1 || ek != core::ElemKind::kFloat16 ||
             !has_cache || seq != 1 || batch != 1 || (rank3 && !seq_major) ||
-            v_comp_count != 0 || v_combined_ != 0 || ring_ != 0 ||
+            v_comp_count != 0 || ring_ != 0 || pc.paged != 0 ||
             pc.inplace == 0 || pc.cache_fp8 != 0 || pc.ring != 0 ||
             kv_heads <= 0 || heads % kv_heads != 0 || head_dim != 128) {
             return false;
@@ -2472,7 +2523,12 @@ class AttentionBuffer : public BufferFactory {
         a.knew = buf(2) ? buf(2)->getDeviceAddress() : 0;
         a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
         a.S = seq;
-        a.kv_past = pc.kv_past;
+        a.kv_past = kv_past;
+        // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh rows
+        // per head; a head's row sits at v_combined_offset + hkv*D inside a
+        // row of v_combined_stride elements rather than in a [Hkv,S,D] block.
+        a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
+        a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
         if (!a.knew || !a.vnew) return false;
         // The additive mask, when the graph supplies one. On a single query row
         // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
@@ -2550,7 +2606,8 @@ class AttentionBuffer : public BufferFactory {
 
     bool prepare_kv16(AttentionPC *pc,
                       const std::shared_ptr<core::ITensor> &K,
-                      const std::shared_ptr<core::ITensor> &V, int seq) {
+                      const std::shared_ptr<core::ITensor> &V, int seq,
+                      int kv_past) {
         static const bool enabled = [] {
             const char *e = std::getenv("VKOP_ATTN_KV16");
             return !(e && e[0] == '0');
@@ -2560,9 +2617,9 @@ class AttentionBuffer : public BufferFactory {
             return e ? std::atoi(e) : 256;
         }();
         if (!enabled || !flash_is_coop8_ || !flash_kv16_ || kv16_unavailable_ ||
-            seq < min_rows || pc->kv_past != 0 || v_combined_ != 0 ||
-            pc->v_base_extra != 0 || pc->v_step_extra != 0 ||
-            objs_.size() < 6) {
+            seq < min_rows || kv_past != 0 || pc->paged != 0 ||
+            v_combined_ != 0 || pc->v_base_extra != 0 ||
+            pc->v_step_extra != 0 || objs_.size() < 6) {
             return false;
         }
         const int64_t ke = total_elems(K->getShape());
@@ -2798,7 +2855,7 @@ class AttentionBuffer : public BufferFactory {
         pc->split_phase = 1;
         m_cmd_->push_constants(*pipe, static_cast<uint32_t>(sizeof(*pc)), pc);
         if (indirect) {
-            m_cmd_->dispatch_indirect(dyn_buf_->getBuffer(), 16);
+            m_cmd_->dispatch_indirect(state_buf_->getBuffer(), 16);
             if (replay_enabled_) {
                 record_fingerprint(pc, 0, 0, 0);
             }
@@ -2812,53 +2869,214 @@ class AttentionBuffer : public BufferFactory {
         dispatch_and_record((rows + crpw - 1) / crpw, 1, 1, pc);
     }
 
-    // Publish this round's kv_len / kv_past / ring_head and the dispatch grid
-    // into the parameter SSBO, and (on the recording round) issue the first
-    // write. Called from execute() while recording and from the runtime on
-    // EVERY level of EVERY round, hit or not — a replayed segment skips
-    // execute() entirely, so this is the only thing that keeps the recorded
-    // vkCmdDispatchIndirect pointing at this round's problem.
+    // ---- device-local RoundState + PageTable with a host staging mirror ----
     //
-    // The buffer is HOST_VISIBLE | HOST_COHERENT and mapped for the op's
-    // lifetime, so the write is a host memcpy + flush: it needs no command
-    // buffer, which is exactly what makes it usable on a hit path that cannot
-    // append to an already-recorded segment. Run() waits for the last segment
-    // at the end of every round, so the previous round's indirect read has
-    // completed before this round's write.
-    bool publish_dyn(int kv_len, int kv_past, int ring_head, int grid,
-                     int splits = 0) {
-        if (!dyn_buf_) {
-            dyn_buf_ = std::make_shared<VulkanBuffer>(
-                m_dev_, kDynBytes,
-                STORAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (!dyn_buf_ || !dyn_buf_->getMappedMemory()) {
-                dyn_buf_.reset();
-                return false;
-            }
-            dyn_ready_ = true;
+    // The state buffer is DEVICE_LOCAL and holds RoundState words at byte 0
+    // (8 uints, see shaders/common/attention_state.comp) and the page table
+    // at byte `page_off_` (aligned for a descriptor view). The host writes a
+    // HOST_VISIBLE|HOST_COHERENT staging buffer; the recorded dispatch carries
+    // a vkCmdCopyBuffer staging -> device state before the shader/indirect
+    // dispatch. A replay hit only rewrites staging (refresh_dynamic_params),
+    // so no command is appended and the recording stays valid round to round.
+    static constexpr int kStateWords = 8; // 32 bytes: 8 uints
+    static constexpr size_t kStateHeaderBytes = kStateWords * 4;
+    bool ensure_state(int max_pages) {
+        if (max_pages < 1) max_pages = 1;
+        if (state_buf_ && state_max_pages_ >= max_pages) return true;
+        if (!m_dev_) return false;
+        state_buf_.reset();
+        staging_.reset();
+        page_view_.reset();
+        state_max_pages_ = 0;
+        uint32_t align = 64;
+        if (auto *dev = m_dev_.get()) {
+            const uint32_t a = dev->minStorageBufferOffsetAlignment();
+            if (a > align) align = a;
         }
-        auto *mem = static_cast<uint32_t *>(dyn_buf_->getMappedMemory());
+        page_off_ = (static_cast<size_t>((align + 15) / 16) * 16);
+        // Keep the offset a multiple of the descriptor alignment too (the
+        // alignment above is already a power of two on every Vulkan device).
+        page_bytes_ = (static_cast<size_t>(max_pages) * 4 + 15) & ~size_t(15);
+        if (page_bytes_ < 16) page_bytes_ = 16;
+        state_bytes_ = page_off_ + page_bytes_;
+        state_buf_ = std::make_shared<VulkanBuffer>(
+            m_dev_, state_bytes_,
+            STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        staging_ = std::make_shared<VulkanBuffer>(
+            m_dev_, state_bytes_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!state_buf_ || !staging_ || !staging_->getMappedMemory()) {
+            state_buf_.reset();
+            staging_.reset();
+            page_view_.reset();
+            return false;
+        }
+        page_view_ = std::make_shared<VulkanBuffer>(state_buf_, page_off_,
+                                                    page_bytes_);
+        // Keep the page table valid for the identity default, preserving any
+        // mapping already loaded (execute() loads it before publishing the
+        // state, so reallocating the state must not wipe it back to identity).
+        const size_t old_pages = page_table_.size();
+        page_table_.resize(static_cast<size_t>(max_pages));
+        for (size_t i = old_pages; i < page_table_.size(); ++i)
+            page_table_[i] = static_cast<uint32_t>(i);
+        state_max_pages_ = max_pages;
+        bda_addrs_valid_ = false;
+        return true;
+    }
+
+    // Write this round's numbers and page table into the staging mirror.
+    // Called from execute() while recording and from the runtime on every
+    // level of every round, hit or not (the recorded copy reads staging each
+    // time the segment is re-submitted). Host-side only: no command is
+    // recorded here.
+    bool publish_state(int kv_len, int kv_past, int ring_head, int grid,
+                       int splits = 0, int max_pages_hint = 0) {
+        const int want_pages =
+            max_pages_hint > 0 ? max_pages_hint : (state_max_pages_ > 0
+                                                      ? state_max_pages_
+                                                      : 1);
+        if (!ensure_state(want_pages)) return false;
+        auto *mem = static_cast<uint8_t *>(staging_->getMappedMemory());
         if (!mem) return false;
-        // [0] kv_len, [1] kv_past, [2] ring_head, [3] pad, then
-        // VkDispatchIndirectCommand { x, y, z } + pad.
-        mem[0] = static_cast<uint32_t>(kv_len);
-        mem[1] = static_cast<uint32_t>(kv_past);
-        mem[2] = static_cast<uint32_t>(ring_head);
-        mem[3] = static_cast<uint32_t>(splits); // KV_SPLIT slice count
-        mem[4] = static_cast<uint32_t>(grid);
-        mem[5] = 1;
-        mem[6] = 1;
-        mem[7] = 0;
-        dyn_buf_->flushMappedRange(0, kDynBytes);
-        // Remember them: a replayed round skips execute() and re-publishes
-        // these from here.
+        auto *w = reinterpret_cast<uint32_t *>(mem);
+        w[0] = static_cast<uint32_t>(kv_len);
+        w[1] = static_cast<uint32_t>(kv_past);
+        w[2] = static_cast<uint32_t>(ring_head);
+        w[3] = static_cast<uint32_t>(splits);
+        w[4] = static_cast<uint32_t>(grid);
+        w[5] = 1;
+        w[6] = 1;
+        w[7] = 0;
+        if (page_off_ > kStateHeaderBytes) {
+            std::memset(mem + kStateHeaderBytes, 0,
+                        page_off_ - kStateHeaderBytes);
+        }
+        auto *pw = reinterpret_cast<uint32_t *>(mem + page_off_);
+        const int np = state_max_pages_;
+        for (int i = 0; i < np; ++i) {
+            pw[i] = static_cast<uint32_t>(i) < page_table_.size()
+                        ? page_table_[static_cast<size_t>(i)]
+                        : static_cast<uint32_t>(i);
+        }
+        staging_->flushMappedRange(0, state_bytes_);
         last_kv_len_ = kv_len;
         last_kv_past_ = kv_past;
         last_ring_head_ = ring_head;
         last_grid_ = grid;
+        return true;
+    }
+
+    // Record the staging -> device copy (and its transfer->shader/indirect
+    // barrier) into the open command buffer. Called once per execute() before
+    // the first dispatch of the round.
+    void record_state_copy() {
+        if (!state_buf_ || !staging_ || !m_cmd_) return;
+        state_buf_->copyStageToDeviceWithBarrier(
+            m_cmd_->get(), staging_->getBuffer(), 0, state_bytes_);
+    }
+
+    // int32 input helpers: ring head is the 1-element int32 input; a paged
+    // page table is an int32 input with >= 1 element (preferring a
+    // multi-element one when both exist).
+    int find_ring_idx(
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs) const {
+        for (size_t k = 4; k < inputs.size(); ++k) {
+            if (inputs[k] && inputs[k]->dtype() == typeid(int)) {
+                auto ht = core::as_tensor<int>(inputs[k]);
+                if (ht && ht->num_elements() == 1) return static_cast<int>(k);
+            }
+        }
+        for (size_t k = 4; k < inputs.size(); ++k) {
+            if (inputs[k] && inputs[k]->dtype() == typeid(int)) {
+                return static_cast<int>(k);
+            }
+        }
+        return -1;
+    }
+    int find_page_idx(
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+        int skip_idx) const {
+        for (size_t k = 4; k < inputs.size(); ++k) {
+            if (static_cast<int>(k) == skip_idx) continue;
+            if (inputs[k] && inputs[k]->dtype() == typeid(int)) {
+                return static_cast<int>(k);
+            }
+        }
+        return -1;
+    }
+    static int read_host_int(const std::shared_ptr<core::ITensor> &t,
+                             const std::shared_ptr<VulkanCommandPool> &pool,
+                             int idx) {
+        auto ht = core::as_tensor<int>(t);
+        if (!ht || ht->num_elements() <= idx) return 0;
+        if (ht->has_cpu_data()) return ht->data()[static_cast<size_t>(idx)];
+        ht->copyToCPU(pool);
+        return ht->data()[static_cast<size_t>(idx)];
+    }
+    // Fill page_table_ with the identity mapping and overlay the page table
+    // input when one is bound. Returns false when the table is too short for
+    // the logical pages this round touches or names a page outside the pool.
+    bool load_page_table(
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+        int kv_len, int max_pages) {
+        if (max_pages < 1) max_pages = 1;
+        if (static_cast<int>(page_table_.size()) < max_pages) {
+            page_table_.resize(static_cast<size_t>(max_pages));
+        }
+        for (int i = 0; i < max_pages; ++i) {
+            page_table_[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+        }
+        if (!paged_) return true;
+        const int ring_idx = ring_ != 0 ? find_ring_idx(inputs) : -1;
+        const int page_idx = find_page_idx(inputs, ring_idx);
+        if (page_idx < 0) return true; // identity table
+        auto pt = core::as_tensor<int>(inputs[page_idx]);
+        if (!pt) return false;
+        const int n = pt->num_elements();
+        const int need = (kv_len + 63) / 64;
+        if (n < need) return false;
+        if (!pt->has_cpu_data()) pt->copyToCPU(m_cmdpool_);
+        if (!pt->has_cpu_data()) return false;
+        const int take = std::min(n, max_pages);
+        for (int i = 0; i < take; ++i) {
+            const int v = pt->data()[static_cast<size_t>(i)];
+            if (v < 0 || v >= max_pages) return false;
+            page_table_[static_cast<size_t>(i)] = static_cast<uint32_t>(v);
+        }
+        return true;
+    }
+
+    // BDA address table: slot 0..5 = Y, Q, K, V, mask, cache_in/KV pool;
+    // 6 = page table view; 7 = RoundState; 8 = partials; 9 = cache_out.
+    bool fill_bda_table() override {
+        if (bda_address_table_slots() == 0 || !bda_table_buf_ || !m_cmd_) {
+            return false;
+        }
+        auto buf_at = [&](size_t i) -> std::shared_ptr<VulkanBuffer> {
+            if (i >= objs_.size() || !objs_[i]) return nullptr;
+            return as_vk_buffer(objs_[i]);
+        };
+        const size_t map[10] = {0, 1, 2, 3, 4, 5, 9, 7, 8, 6};
+        std::vector<VkDeviceAddress> addrs(bda_address_table_slots(), 0);
+        for (size_t i = 0; i < addrs.size(); ++i) {
+            auto buf = buf_at(map[i]);
+            if (!buf || !buf->hasDeviceAddress()) return false;
+            addrs[i] = buf->getDeviceAddress();
+        }
+        // Record the update into THIS command buffer. Recorded segments are
+        // only replayed (never re-entered through execute), so a replay round
+        // does not rewrite the table; a freshly recorded command buffer must
+        // carry the update even when the addresses happen to be unchanged.
+        const VkDeviceSize bytes =
+            addrs.size() * sizeof(VkDeviceAddress);
+        bda_table_buf_->readBarrier(m_cmd_->get(), bytes, 0);
+        bda_table_buf_->updateBuffer(m_cmd_->get(), addrs.data(), bytes);
+        bda_addrs_ = addrs;
+        bda_addrs_valid_ = true;
         return true;
     }
 
@@ -2942,30 +3160,29 @@ class AttentionBuffer : public BufferFactory {
     // party that knows, so it has to say so. Set from the op attribute, with
     // an env override for A/B without a reconversion.
     int mask_causal_ = 0;
-    // Per-round parameter SSBO (binding 7) + the indirect dispatch command in
-    // it. Created lazily the first time this op executes with a cache, because
-    // only the cached form has per-round numbers. `dyn_live_` — set once the
-    // dynamic path has really dispatched — is what
-    // recording_changes_per_round() reports.
-    std::shared_ptr<VulkanBuffer> dyn_buf_;
-    bool dyn_ready_ = false;
-    // True once the dynamic path has actually dispatched once. Reporting the
-    // predicate off this (rather than off dyn_ready_) keeps a graph whose
-    // embedded shader predates binding 7 on the old conservative answer: its
-    // kernel would ignore the parameter SSBO, so its recording really does
-    // change per round.
+    // Device-local RoundState + page table, and the host-visible staging
+    // mirror the recorded vkCmdCopyBuffer reads. `state_buf_` is bound at
+    // binding 7 (BDA slot 7), `page_view_` at binding 9 (BDA slot 6).
+    std::shared_ptr<VulkanBuffer> state_buf_;
+    std::shared_ptr<VulkanBuffer> staging_;
+    std::shared_ptr<VulkanBuffer> page_view_;
+    size_t page_off_ = 64;
+    size_t page_bytes_ = 16;
+    size_t state_bytes_ = 80;
+    int state_max_pages_ = 0;
+    std::vector<uint32_t> page_table_;
+    std::vector<VkDeviceAddress> bda_addrs_;
+    bool bda_addrs_valid_ = false;
+    // True once the static-state path has actually dispatched once.
     bool dyn_live_ = false;
-    // Whether THIS execute() took the dynamic path.
+    // Whether THIS execute() published state this round.
     bool dyn_this_round_ = false;
-    // Last published values, so refresh_dynamic_params() can re-publish them
-    // on a replayed round (execute() is skipped there and cannot recompute).
+    int paged_ = 0;
+    // Last published values (diagnostics / refresh fallback).
     int last_kv_len_ = 0;
     int last_kv_past_ = 0;
     int last_ring_head_ = 0;
     int last_grid_ = 0;
-    // The buffer is 32 bytes: ivec4 p (kv_len, kv_past, ring_head, pad) then
-    // the VkDispatchIndirectCommand {x,y,z} + pad.
-    static constexpr size_t kDynBytes = 32;
     // Tiled route state (flash_route / flash_pipeline / submit_flash).
     bool flash_enabled_ = true;
     bool flash_coop8_ = true;
@@ -3082,8 +3299,13 @@ class AttentionBuffer : public BufferFactory {
     std::shared_ptr<VulkanBuffer> kv16_buf_;
     // Which kernel the last execute() recorded (route_tag()).
     const char *route_tag_ = "";
-    // The last execute() was a cache-form round on the tiled route.
-    bool flash_cache_last_ = false;
+    // The route the last execute() recorded, so refresh_dynamic_params keeps
+    // publishing that route's grid for a replayed segment.
+    bool flash_last_ = false;
+    bool flash_split_last_ = false;
+    // Pool capacity in 64-row pages the last execute() bound; refresh checks
+    // the page table against it.
+    int paged_cap_pages_ = 0;
     // The last execute() ran on the Metal 4 bridge (try_metal4).
     bool metal_last_ = false;
     std::unique_ptr<VulkanPipeline> flash_pipe_;

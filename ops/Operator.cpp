@@ -540,7 +540,11 @@ void Operator::onExecute(
         // Reuse the kept cmd buffer. No begin/execute/end, no descriptor
         // rewrites, no dispatch reissue. m_cmd_ holds the recording from
         // the round that earned CACHED; Run() re-submits it
-        // (SIMULTANEOUS_USE).
+        // (SIMULTANEOUS_USE). Ops that publish per-round scalars through
+        // host-visible staging (Attention's RoundState / page table) still
+        // refresh that mirror: the kept recording carries the device-side
+        // copy, so the new numbers ride along on replay.
+        (void)refresh_dynamic_params(inputs, outputs);
         replay_hits_++;
         replay_total_hits_.fetch_add(1);
         return;
