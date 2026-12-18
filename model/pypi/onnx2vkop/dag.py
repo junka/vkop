@@ -172,11 +172,24 @@ def _init_bytes(arr) -> bytes:
     """The initializer's payload exactly as the blob records it. A packed
     sub-byte tensor's raw_data IS the packed nibbles, and re-serializing it
     through numpy would write one byte per value instead; fp8 lands here too
-    because numpy can only decode it through an optional dependency. Everything
-    else goes through the ndarray so a tensor stored in int64_data/int32_data
-    lands correctly."""
+    because numpy can only decode it through an optional dependency. One of them
+    may spell its payload in int32_data rather than raw_data instead -- see
+    below. Everything else goes through the ndarray so a tensor stored in
+    int64_data/int32_data lands correctly."""
     if arr.data_type in _RAW_ONLY_DATA_TYPES:
         data = arr.raw_data
+        if not data and arr.int32_data:
+            # ONNX allows a raw-only type to be spelled with int32_data instead:
+            # "For data types with a bit-width of 8 or greater, each int32_data
+            # stores one element" (onnx.proto, TensorProto.int32_data), and a
+            # 4-bit entry holds two nibbles (still one byte). onnxruntime writes
+            # its QDQ zero points this way -- an fp8 zero point of [0] arrives as
+            # int32_data=[0] with raw_data empty -- so rejecting the encoding
+            # rejects every ORT fp8 QDQ export. bf16 never reaches here with a
+            # bare int32_data: converter._bf16_storage_to_raw moves that payload
+            # into raw_data before any pass reads it (and it is 2-byte, so this
+            # one-byte packing would be wrong for it).
+            data = bytes(int(v & 0xFF) for v in arr.int32_data)
         expected = _init_byte_len(arr)
         if len(data) != expected:
             raise ValueError(

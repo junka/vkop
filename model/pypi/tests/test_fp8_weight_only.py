@@ -493,6 +493,45 @@ def test_writer_records_the_fp8_size_and_name():
     print("  PASS (writer: fp8 size, dtype name, raw bytes, mismatch raises)")
 
 
+def test_fp8_int32_data_payload_is_read():
+    """An initializer may spell its bytes in int32_data instead of raw_data:
+    "For data types with a bit-width of 8 or greater, each int32_data stores one
+    element" (onnx.proto, TensorProto.int32_data). onnxruntime's QDQ exporter
+    writes every zero point that way, so an fp8 Q/DQ export from ORT gives the
+    QuantizeLinear a zero_point of FLOAT8E4M3FN with empty raw_data and
+    int32_data=[0] — and refusing that encoding refused the whole export.
+
+    A 4-bit entry packs two nibbles into one byte ("For 4-bit data types, each
+    int32_data stores two elements"), so it still contributes one byte per entry;
+    bf16 is the only raw-only type whose element is 16-bit, and it is pinned next
+    door in test_bf16_fp16_parity.py."""
+    for onnx_type, elem_count, codes, want in [
+            (TensorProto.FLOAT8E4M3FN, 3, [0x00, 0x38, 0xB8], b"\x00\x38\xb8"),
+            (TensorProto.FLOAT8E5M2, 3, [0x00, 0x3C, 0xBC], b"\x00\x3C\xBC"),
+            (TensorProto.INT4, 2, [0x12], b"\x12"),
+            (TensorProto.UINT4, 2, [0xA5], b"\xa5")]:
+        t = TensorProto()
+        t.name = "q"
+        t.data_type = onnx_type
+        t.dims.extend([elem_count])
+        t.int32_data.extend(codes)
+        assert _init_bytes(t) == want, onnx_type
+
+    # The length check still holds against the int32_data spelling, so a
+    # truncated table is an error rather than a silently short payload.
+    t = TensorProto()
+    t.name = "q"
+    t.data_type = TensorProto.FLOAT8E4M3FN
+    t.dims.extend([4])
+    t.int32_data.extend([0, 0, 0])
+    try:
+        _init_bytes(t)
+        raise AssertionError("a short int32_data fp8 payload was accepted")
+    except ValueError as e:
+        assert "bytes" in str(e)
+    print("  PASS (fp8/4-bit int32_data payloads decode to their bytes)")
+
+
 def test_folded_weights_stay_float():
     """The two folded MatMul shapes have weight ABIs the fp8 kernels do not
     implement, so their weights must keep their float type and input count.
