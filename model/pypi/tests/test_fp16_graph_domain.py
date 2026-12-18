@@ -655,6 +655,53 @@ def test_a_fused_snake_chain_is_declared_fp32():
     assert "out" in plan["forced"], plan["forced"]
     assert "h" in plan["domain"], plan["domain"]
     assert not plan["conflicts"]
+    # The export's Cast(to=fp16) IS the boundary: no second one is inserted.
+    assert [c.name for c in m.nodes.values() if c.op_type == "Cast"] == ["down"]
+
+
+def test_a_fused_snake_feeding_a_conv_keeps_the_consumer_in_the_domain():
+    """A sinusoid FusedElemwise is an FP32 island; the pass supplies the Cast
+    the export left out, so the propagation stops there.
+
+    Without that boundary every node touching the island's output was forced
+    wide too -- on the audio VAE decoder, 127 Snake nodes feeding Conv chains
+    collapsed the domain from 1352 tensors to 259 and left 389 Conv /
+    ConvTranspose weights at FP32."""
+    fe = node("FusedElemwise", "snake", ["a", "x"], ["out"],
+              ops=[3, 1, 0, 1, 24, 2, 1, 0, 3, 1, 2, 2])
+    conv = node("Conv", "conv", ["out", "W"], ["c"])
+    add = node("Add", "add", ["c", "b"], ["y"])
+    m = build([fe, conv, add], inputs=["x"], outputs=["y"],
+              initializers={"W": numpy.ones((4, 4, 1, 1), numpy.float32),
+                            "b": numpy.ones((4,), numpy.float32),
+                            "a": numpy.ones((1,), numpy.float32)})
+    summary = apply(m)
+
+    assert not summary["refused"], summary["conflicts"]
+    assert "out" in summary["forced"]
+    # The boundary Cast reads the wide island output and writes half.
+    casts = [n for n in m.nodes.values() if n.op_type == "Cast"]
+    assert len(casts) == 1, [c.name for c in casts]
+    cast = casts[0]
+    assert cast.attributes["to"] == F16
+    assert cast.inputs[0]["name"] == "out" and cast.inputs[0]["dtype"] == F
+    assert cast.outputs[0]["dtype"] == F16
+    # The consumers read the half side of it.
+    assert m.nodes["conv"].inputs[0]["name"] == cast.outputs[0]["name"]
+    assert m.nodes["conv"].inputs[0]["dtype"] == F16
+    assert dtype_of(m, "out") == F
+    assert dtype_of(m, "c") == F16 and dtype_of(m, "y") == F16
+    assert m.initializers["W"].data_type == F16
+    assert m.initializers["b"].data_type == F16
+    # The new Cast is placed right after its producer, so the file stays
+    # topological.
+    order = list(m.nodes)
+    assert order.index(cast.name) == order.index("snake") + 1
+    have = {"x"} | set(m.initializers)
+    for n in m.nodes.values():
+        for e in n.inputs:
+            assert e["name"] in have, f"{n.name} reads {e['name']} too early"
+        have |= {e["name"] for e in n.outputs}
 
 
 def test_a_fused_chain_without_sin_or_cos_stays_half():
@@ -722,3 +769,20 @@ def test_bf16_is_not_the_default():
               initializers={"w": numpy.ones(4, dtype=numpy.float32)})
     apply(m)
     assert dtype_of(m, "y") == F16, dtype_of(m, "y")
+
+
+def test_a_sinusoid_reader_that_must_stay_wide_gets_no_boundary():
+    """A blocked reader cannot follow the dtype, so a half boundary in front
+    of it would only make the audit refuse a graph that was fine: Gemm keeps
+    reading the wide output and the propagation holds its group wide."""
+    fe = node("FusedElemwise", "snake", ["a", "x"], ["out"],
+              ops=[3, 1, 0, 1, 24, 2, 1, 0])
+    gemm = node("Gemm", "head", ["out", "H"], ["y"])
+    m = build([fe, gemm], inputs=["x"], outputs=["y"],
+              initializers={"H": numpy.ones((4, 4), numpy.float32),
+                            "a": numpy.ones((1,), numpy.float32)})
+    summary = apply(m)
+    assert not [n for n in m.nodes.values() if n.op_type == "Cast"]
+    assert not summary["refused"]
+    assert {"out", "H", "y"} <= summary["forced"]
+    assert "head" in summary["blockers"]

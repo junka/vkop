@@ -25,6 +25,9 @@ DOMAIN of the graph:
     directions, to a fixed point -- the node beside a forced node would run
     FP32 storage under an FP16 build, which is the same garbage in the other
     direction;
+  * a sinusoid FusedElemwise is forced FP32 as an island, and when the
+    export left no Cast on its output the pass inserts one (Cast to half)
+    before propagating, so the island does not drag its consumers wide;
   * Cast is the only node allowed to sit between the two domains, because its
     output dtype is the `to` attribute and `buffer_cast` is dtype-generic. An
     FP32 island with no Cast around it is therefore not a boundary, it is a
@@ -543,9 +546,13 @@ class GraphFp16:
     def plan(dag_model, half: str = "fp16", quantized=None) -> dict:
         """{domain, forced, reasons, blockers, conflicts} for this DAG.
 
-        Computes, writes nothing. `blockers` maps a node name to why it cannot
-        enter the domain, which is what makes a partially-rewritten graph
-        explainable: the FP32 island is always reachable from a named op.
+        Computes the plan; the only thing it can write is a boundary Cast
+        inserted around an FP32 sinusoid FusedElemwise whose export left the
+        Cast out (see _bound_sinusoid_islands), plus the RMSNorm variance
+        Casts (_widen_variance_chains). `blockers` maps a node name to why it
+        cannot enter the domain, which is what makes a partially-rewritten
+        graph explainable: the FP32 island is always reachable from a named
+        op.
 
         half="bf16" is not a propagation: an op with no bf16 kernel is an
         island behind boundary Casts (cast.comp converts fp32/fp16/bf16), so
@@ -557,6 +564,15 @@ class GraphFp16:
                     "forced": part["forced"], "reasons": {},
                     "blockers": part["blockers"], "conflicts": [],
                     "partition": part}
+        # A sinusoid FusedElemwise is an FP32 island (see
+        # _hold_fused_narrow_phase). Give its output a Cast-to-half boundary
+        # first, when the export did not spell one out: without it the
+        # propagation below drags the island's consumers -- and through them
+        # the whole graph -- back to FP32 (the audio VAE decoder collapsed to
+        # 259 of 1861 tensors). Runs before _decls so the new tensor is read
+        # at its half width by every pass below.
+        decls0 = GraphFp16._decls(dag_model)
+        boundary_casts = GraphFp16._bound_sinusoid_islands(dag_model, decls0)
         decls = GraphFp16._decls(dag_model)
         candidates = GraphFp16._candidates(dag_model, decls, half)
 
@@ -750,6 +766,7 @@ class GraphFp16:
         domain = candidates - forced
         return {"decls": decls, "domain": domain, "forced": forced,
                 "reasons": reasons, "blockers": blockers,
+                "casts": boundary_casts,
                 "conflicts": GraphFp16._audit(dag_model, decls, domain, half)}
 
     @staticmethod
@@ -814,6 +831,112 @@ class GraphFp16:
         return held
 
     @staticmethod
+    def _bound_sinusoid_islands(dag_model, decls: Dict[str, dict]) -> int:
+        """Give every FP32 sinusoid FusedElemwise a Cast-to-half boundary.
+
+        `_hold_fused_narrow_phase` forces a FusedElemwise whose program
+        contains Sin/Cos to write FP32. The propagation rule in `plan` then
+        holds every other node touching that output FP32 too -- and in Snake
+        (`x + sin^2(ax)/a`) that output feeds the next Conv, whose weights and
+        output get forced as well, so the whole decoder collapses back to
+        FP32: measured on the audio VAE decoder, 259 of 1861 tensors stayed
+        half and only the one FusedElemwise without a sinusoid ran in the
+        domain.
+
+        A FusedElemwise reads each leaf at its own width, so the island is ONE
+        node; what it lacks is a Cast(to=half) on its output. Some exports
+        spell that Cast out (test_a_fused_snake_chain_is_declared_fp32), most
+        do not. Where it is missing the pass inserts one, right after the
+        producer, so the propagation stops at a real boundary instead of
+        collapsing the graph. Consumers that are already a Cast are left
+        alone: a Cast(to=half) the export emitted is a boundary of its own,
+        and a Cast(to=float) is already reading the wide output.
+
+        Runs before `_decls`/`_candidates` so the new tensor and the rewired
+        inputs are read as FLOAT16 by the rest of `plan` (and by `apply`).
+        Returns the number of Casts inserted.
+        """
+        half_elem = _FLOAT16
+        used_nodes = set(dag_model.nodes)
+        used_names = set(dag_model.initializers)
+        used_names.update(e.get("name") for e in dag_model.inputs)
+        used_names.update(e.get("name") for e in dag_model.outputs)
+        for node in dag_model.nodes.values():
+            for e in list(node.inputs) + list(node.outputs):
+                used_names.add(e.get("name"))
+
+        after: Dict[str, list] = {}
+        inserted = 0
+        for node in list(dag_model.nodes.values()):
+            if node.op_type != "FusedElemwise" or not node.outputs:
+                continue
+            ops = node.attributes.get("ops") or []
+            # 4 ints per program word: (op_code, dst, a, b).
+            codes = {int(ops[i]) for i in range(0, len(ops) - 3, 4)}
+            if not (codes & {_FUSED_SIN, _FUSED_COS}):
+                continue
+            out_entry = node.outputs[0]
+            out = out_entry.get("name")
+            # Only a FLOAT output is forced by _hold_fused_narrow_phase; an
+            # export that already declared it half needs no boundary.
+            if not out or (decls.get(out) or {}).get("elem") != _FLOAT:
+                continue
+            readers = []
+            for other in dag_model.nodes.values():
+                if other.name == node.name or other.op_type == "Cast":
+                    continue
+                # Only a reader that CAN follow the dtype gets the half side
+                # of the boundary. A blocked op (no dual FP16 build) still
+                # needs the wide operand; rewiring it to half would turn the
+                # collapse this helper avoids into an audit refusal. Such a
+                # reader keeps reading the wide output and the propagation
+                # holds its own group wide, as it did before.
+                if other.op_type not in shader_map.HOST_ONLY_OPS and not (
+                        other.op_type in shader_map._PRIMARY and
+                        shader_map.fp16_dtype_driven(other.op_type)):
+                    continue
+                for entry in other.inputs:
+                    if entry.get("name") == out:
+                        readers.append(entry)
+            if not readers:
+                continue
+            dst = f"{out}__fp16"
+            k = 1
+            while dst in used_names:
+                dst = f"{out}__fp16_{k}"
+                k += 1
+            used_names.add(dst)
+            base = f"vkop_cast_{out}_to_fp16"
+            cast_name, k = base, 1
+            while cast_name in used_nodes:
+                cast_name, k = f"{base}_{k}", k + 1
+            used_nodes.add(cast_name)
+            shape = out_entry.get("shape", [])
+            dyn = bool(out_entry.get("value_dynamic", False))
+            cast = type(node)(
+                "Cast", cast_name, {"to": half_elem},
+                [{"name": out, "shape": shape, "dtype": _FLOAT,
+                  "value_dynamic": dyn}],
+                [{"name": dst, "shape": shape, "dtype": half_elem,
+                  "value_dynamic": dyn}])
+            after.setdefault(node.name, []).append(cast)
+            for entry in readers:
+                entry["name"] = dst
+                entry["dtype"] = half_elem
+                entry["value_dynamic"] = dyn
+            inserted += 1
+        if after:
+            ordered = {}
+            for nm, node in dag_model.nodes.items():
+                ordered[nm] = node
+                for c in after.get(nm, ()):
+                    ordered[c.name] = c
+            dag_model.nodes.clear()
+            dag_model.nodes.update(ordered)
+            dag_model.build_dependencies()
+        return inserted
+
+    @staticmethod
     def _hold_fused_narrow_phase(dag_model, candidates, force, blockers) -> int:
         """Keep a FusedElemwise whose program contains a Sin/Cos in FP32.
 
@@ -840,7 +963,8 @@ class GraphFp16:
         every leaf at its own width (per-input dtype codes) and computes in
         fp32 registers, so the phase chain itself stays half as it was, the
         program runs wide, and the graph's own Cast back to the graph width
-        follows a node later. Before the fold, the same protection came from
+        follows a node later (or _bound_sinusoid_islands inserts one when the
+        export left it out). Before the fold, the same protection came from
         _hold_phase_chains seeing the standalone Sin/Cos.
 
         Deliberately wider than "only when squared": telling `sin(x)` from
@@ -1744,7 +1868,7 @@ class GraphFp16:
         summary = {"converted": 0, "declared": 0, "skipped_backend": False,
                    "refused": False, "out_of_range": [], "bytes_before": 0,
                    "bytes_after": 0, "domain": set(), "forced": set(),
-                   "blockers": {}, "conflicts": []}
+                   "blockers": {}, "conflicts": [], "casts": 0}
         if target_backend != "buffer":
             summary["skipped_backend"] = True
             if verbose:
@@ -1764,6 +1888,7 @@ class GraphFp16:
         (summary["domain"], summary["forced"], summary["blockers"],
          summary["conflicts"]) = (plan["domain"], plan["forced"],
                                   plan["blockers"], plan["conflicts"])
+        summary["casts"] = plan.get("casts", 0)
         if plan["conflicts"]:
             summary["refused"] = True
             if verbose:
@@ -1876,6 +2001,7 @@ class GraphFp16:
             # exactly that in a debugging session). Report the actual target.
             print(f"[half-domain:{half}] {len(plan['domain'])} tensor(s) half, "
                   f"{len(plan['forced'])} stay FP32, "
+                  f"{summary['casts']} boundary Cast(s), "
                   f"{summary['converted']} weight(s) downcast "
                   f"({summary['bytes_before']} -> {summary['bytes_after']} bytes)")
             if summary["out_of_range"]:
