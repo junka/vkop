@@ -2851,6 +2851,24 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(gemm_f16_split_k(128, 4096, 2048), 3);
     EXPECT_EQ(gemm_f16_split_k(128, 4096, 512), 1); // short K loop
     EXPECT_EQ(gemm_f16_split_k(128, 1024, 4096), 5); // tiny grid
+    // Mid-grid T=256/T=512/T=640 shapes whose K loop is too short to amortize
+    // split-K's fixed cost (~5 K tiles, fitted over the 80-shape sweep): the
+    // old a=2 model split these and measured 5-9% slower than ks=1.
+    EXPECT_EQ(gemm_f16_split_k(2048, 2048, 2048), 1);   // T=256, kt=64
+    EXPECT_EQ(gemm_f16_split_k(4096, 1024, 2048), 1);   // T=256, kt=64
+    EXPECT_EQ(gemm_f16_split_k(2050, 4096, 4096), 1);   // T=544
+    EXPECT_EQ(gemm_f16_split_k(2048, 5120, 5120), 1);   // T=640
+    EXPECT_EQ(gemm_f16_split_k(512, 5120, 2048), 1);    // T=160, kt=64
+    EXPECT_EQ(gemm_f16_split_k(512, 16384, 4096), 2);   // T=512
+    EXPECT_EQ(gemm_f16_split_k(2048, 4096, 4096), 2);   // T=512
+    EXPECT_EQ(gemm_f16_split_k(512, 13824, 5120), 2);   // T=432
+    EXPECT_EQ(gemm_f16_split_k(384, 5120, 4096), 4);    // T=120
+    EXPECT_EQ(gemm_f16_split_k(1024, 5120, 2048), 2);   // T=320, kt=64
+    EXPECT_EQ(gemm_f16_split_k(128, 151936, 4096), 1);  // T=1187, tall N
+    // T=256 with B larger than L2 (128x32768x2048) prefers a large split but
+    // is left at ks=1 here: the model has no L2-residency term, and ks=1 is
+    // 6.6% off the ks=8 best while still beating cuBLAS (0.99x).
+    EXPECT_EQ(gemm_f16_split_k(128, 32768, 2048), 1);
     // The selector always returns an eligible ks for any tiling shape.
     for (int M : {128, 256, 384, 512, 640, 768, 1024, 2050})
         for (int N : {128, 1024, 4096})

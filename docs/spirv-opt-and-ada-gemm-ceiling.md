@@ -1907,28 +1907,33 @@ launches (the driver does not order those -- the old two-launch form was also
 racy).
 
 `gemm_f16_split_k` (`core/CudaBridge.hpp`) picks ks per shape with a wave-cost
-model on 96 CTA slots (48 SM x 2 CTA): `(full + F(rem)) * (kt/ks + 2) + 4*(ks-1)`,
-where F(rem) is 0 / 0.7 / 0.95 for an empty / half-filled / nearly-full partial
+model on 96 CTA slots (48 SM x 2 CTA): `(full + F(rem)) * (kt/ks + 5) + 4*(ks-1)`,
+where F(rem) is 0 / 0.85 / 1.0 for an empty / half-filled / nearly-full partial
 wave, `kt = K/32`, and splits need at least 16 K tiles (`kt >= 16*ks`). The
-model predicts the measured best ks on 24/33 swept shapes; the rest are ties
-except 128x1024x2048 (ks 3 vs 4, +10.6%).
+5 is the measured per-CTA fixed cost (epilogue + split-K wait/release); the
+earlier a=2 model split the T=256 K=2048 shapes (2048^3, 4096x1024x2048) and
+measured 6-9% slower than ks=1. Over the 72-shape b3 sweep the model averages
+1.232x cuBLAS against ks=1's 1.743x (80-shape held-out set: 1.212x); regret
+>5% remains on 4 tiny/high-N edge shapes (<=6.8%).
 
 Measured on b3 (idle GPU, random operands, interleaved with cuBLAS in one
 process, l2swiz=16), fused single-launch kernel / cuBLAS:
 
 | M x N x K | picked ks | fused/cuBLAS | ks=1/cuBLAS |
 |---|---|---|---|
-| 128x4096x4096 | 3 | **1.08** | 1.83 |
-| 256x4096x4096 | 3 | **1.08** | 1.38 |
-| 384x4096x4096 | 1 | **1.01** | 1.01 |
-| 512x4096x4096 | 3 | **1.09** | 1.52 |
-| 640x4096x4096 | 3 | **1.09** | 1.18 |
-| 768x4096x4096 | 1 | **0.96** | 0.96 |
-| 1024x4096x4096 | 3 | **1.11** | 1.12 |
-| 2048x4096x4096 | 3 | **1.12** | 1.15 |
+| 128x4096x4096 | 3 | **1.10** | 1.80 |
+| 256x4096x4096 | 3 | **1.05** | 1.33 |
+| 384x4096x4096 | 1 | **1.08** | 1.08 |
+| 512x4096x4096 | 3 | **1.04** | 1.43 |
+| 640x4096x4096 | 3 | **1.11** | 1.20 |
+| 768x4096x4096 | 1 | **1.00** | 1.00 |
+| 1024x4096x4096 | 3 | **1.10** | 1.11 |
+| 2048x4096x4096 | 2 | **1.06** | 1.09 |
 | 4096x4096x4096 | 1 | **1.02** | 1.02 |
+| 2048x2048x2048 | 1 | **1.09** | 1.09 |
+| 512x16384x4096 | 2 | **1.08** | 1.11 |
 | 128x4096x512 | 1 | 1.22 | 1.22 (short K) |
-| 128x1024x4096 | 5 | ~1.7 | 4.08 |
+| 128x1024x4096 | 5 | ~1.65 | 4.10 |
 
 So the thin-M rows that needed 256x128 (128-256 rows) and the 512-row z=3 case
 are now within 8-9% of cuBLAS with the same 128x128 kernel; the remaining

@@ -250,12 +250,19 @@ struct AttnDecodeF16 {
 //
 //   blocks = T * ks, full = blocks / slots, rem = blocks % slots
 //   F(rem) = 0            if rem == 0   (exact full wave)
-//            0.7          if rem <= slots/2  (half wave: one CTA per SM)
-//            0.95         otherwise          (two CTAs on most SMs)
-//   cost(ks) = (full + F(rem)) * (kt / ks + 2) + 4 * (ks - 1)
+//            0.85         if rem <= slots/2  (half wave: one CTA per SM)
+//            1.0          otherwise          (two CTAs on most SMs)
+//   cost(ks) = (full + F(rem)) * (kt / ks + 5) + 4 * (ks - 1)
 //
-//   * kt/ks + 2 is the per-CTA time: the K loop plus 2 K-tiles of fixed
-//     prologue/epilogue (weight staging setup, the store epilogue).
+//   * kt/ks + 5 is the per-CTA time: the K loop plus 5 K-tiles of fixed
+//     prologue/epilogue (weight staging setup, the store epilogue, and the
+//     split-K wait/release overhead). The earlier model used 2 there, which
+//     made exact-full-wave shapes think ks=3 was free: on T=256 K=2048
+//     (2048^3, 4096x1024x2048) cost(3) beat cost(1) by 0.02% and split-K
+//     measured 5.7-8.8% SLOWER than ks=1, so the fixed cost is ~5-6 K tiles
+//     (fit over the 80-shape sweep: a=5; waves of half or more also cost a
+//     full wave -- F=1.0 -- the 0.95 undervalued partial waves such as
+//     512x16384x4096).
 //   * 4*(ks-1) is the serialized chain: each split past z=0 waits for the
 //     previous split's release, reads its fp16 tile back, adds and stores
 //     (roughly 4 K-tiles of work each). This is why very small grids stop at
@@ -265,26 +272,27 @@ struct AttnDecodeF16 {
 //     only grows the chain (measured: 128x4096x512, kt=16, ks=1 wins).
 //
 // Fitted on b3 (random operands, interleaved with cuBLAS in one process,
-// l2swiz=16, ks sweep 1..8 in one process) over 33 shapes x 4-8 ks values.
-// The predicted ks is the measured best on 24 of 33 shapes; the remaining
-// misses are ties or near-ties (<2.3%), 128x1024x2048 (picks 3 vs best 4,
-// +10.6%), and tiny grids that pick ks=5 where ks=4 was measured (ks=5 was
-// not swept there, the 4/6 curve is flat: e.g. 128x1024x4096 ks=4 1.66x,
-// ks=6 1.68x). Fused kernel / cuBLAS at the picked ks
+// l2swiz=16, ks sweep 1..8 in one process) over 80 shapes (sweep_shapes /
+// sweep_shapes2 / sweep_bf16, fp16) x 8 ks values. The predicted ks averages
+// 1.212x cuBLAS against ks=1's 1.743x on the 72-shape set; regret >5% only
+// on 4 shapes (128x16384x4096, 128x32768x2048, 128x13824x5120 tiny high-N
+// rows, 512x512x512 tiny grid). Fused kernel / cuBLAS at the picked ks
 // (4096-deep K unless noted):
-//   M=128  T=32  ks=3 1.08x   (ks=1 1.83x, ks=2 1.36x, ks=4 1.47x)
-//   M=256  T=64  ks=3 1.08x   (ks=1 1.38x)
-//   M=384  T=96  ks=1 1.01x   (ks=3 1.14x)
-//   M=512  T=128 ks=3 1.09x   (ks=1 1.52x, ks=2 1.20x, ks=4 1.31x)
-//   M=640  T=160 ks=3 1.09x   (ks=1 1.18x)
-//   M=768  T=192 ks=1 0.96x
-//   M=1024 T=256 ks=3 1.11x   (ks=1 1.12x -- tie)
-//   M=2048 T=512 ks=3 1.12x   (ks=1 1.15x -- tie)
+//   M=128  T=32  ks=3 1.10x   (ks=1 1.80x, ks=2 1.34x, ks=4 1.44x)
+//   M=256  T=64  ks=3 1.05x   (ks=1 1.33x)
+//   M=384  T=96  ks=1 1.08x   (ks=3 1.18x)
+//   M=512  T=128 ks=3 1.04x   (ks=1 1.43x, ks=2 1.12x, ks=4 1.22x)
+//   M=640  T=160 ks=3 1.11x   (ks=1 1.20x)
+//   M=768  T=192 ks=1 1.00x
+//   M=1024 T=256 ks=3 1.10x   (ks=1 1.11x -- tie)
+//   M=2048 T=512 ks=2 1.06x   (ks=1 1.09x)
 //   M=4096 T=1024 ks=1 1.02x  (ks=3 1.13x)
-//   M=128  N=4096 K=512 ks=1 1.22x (ks=3 1.57x; kt=16)
-//   M=128  N=1024 K=4096 ks=5      (ks=4 best, 1.66 vs ks=1 4.08x)
-// Model check: 384 rows (T=96) and 768 rows (T=192) land on exact full waves
-// at ks=1 and stay there; the T=96/T=192/T=1024 shapes are the ks=1 anchors.
+//   M=128  N=4096 K=512 ks=1 1.22x (ks=3 1.56x; kt=16)
+//   M=128  N=1024 K=4096 ks=5      (best 1.65 vs ks=1 4.10x)
+//   M=2048 N=2048 K=2048 ks=1 1.09x (ks=3 1.16x)
+//   M=512  N=16384 K=4096 ks=2 1.08x (ks=1 1.11x, ks=3 1.11x)
+// Model check: 384 rows (T=96), 768 rows (T=192) and the square shapes land
+// on exact full waves at ks=1 and stay there.
 inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
     if (M <= 0 || N <= 0 || K <= 0) return 1;
     if (N % 128 || K % 32) return 1;
@@ -297,8 +305,8 @@ inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
         const long blocks = tiles * (long)ks;
         const long full = blocks / slots;
         const long rem = blocks % slots;
-        const double f = rem == 0 ? 0.0 : (rem <= half ? 0.7 : 0.95);
-        return ((double)full + f) * ((double)ktiles / (double)ks + 2.0) +
+        const double f = rem == 0 ? 0.0 : (rem <= half ? 0.85 : 1.0);
+        return ((double)full + f) * ((double)ktiles / (double)ks + 5.0) +
                4.0 * (double)(ks - 1);
     };
     const double c1 = cost(1);
