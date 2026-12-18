@@ -640,6 +640,59 @@ def test_convtranspose_out_crop_lowered_to_slice():
     close(y, ref, 1e-5)
 
 
+def test_convtranspose_snake_activation_lowered():
+    """activation=Snake (folded FusedElemwise) lowers to ConvTranspose followed
+    by x + sin(alpha*x)^2 * ib with per-channel alpha/ib rows."""
+    for is2d in (False, True):
+        if is2d:
+            # OC = w.shape[1] * group = 2 * 2 = 4
+            x, w, b = rnd(1, 4, 4, 3), rnd(4, 2, 3, 3), rnd(4)
+            alpha, ib = rnd(1, 4, 1, 1), rnd(1, 4, 1, 1)
+            attrs = {"strides": [2, 2], "pads": [1, 1, 1, 1],
+                     "output_padding": [1, 1], "group": 2}
+            ref_ct = ort_conv_ref(x, w, b, "ConvTranspose", **attrs)
+            y_shape = list(ref_ct.shape)
+        else:
+            x, w, b = rnd(1, 4, 6), rnd(4, 2, 4), rnd(8)
+            alpha, ib = rnd(1, 8, 1), rnd(1, 8, 1)
+            attrs = {"strides": [2], "pads": [2, 1], "pad_mode": 1,
+                     "group": 4}
+            xp = np.pad(x, ((0, 0), (0, 0), (2, 1)), mode="edge")
+            ref_ct = ort_conv_ref(xp, w, b, "ConvTranspose", strides=[2],
+                                  group=4)
+            y_shape = list(ref_ct.shape)
+        params = np.stack([alpha.reshape(-1), ib.reshape(-1)], 0).astype(
+            np.float32)
+        dag = make_dag([
+            Node("ConvTranspose", "ct",
+                 dict(attrs, activation="Snake"),
+                 [td("x", x.shape), td("w", w.shape), td("b", b.shape),
+                  td("params", params.shape)],
+                 [td("y", y_shape)])],
+            [td("x", x.shape)], [td("y", y_shape)],
+            {"w": w, "b": b, "params": params})
+        y = run_lowered(dag, {"x": x})["y"]
+        ref = ref_ct + np.sin(alpha * ref_ct) ** 2 * ib
+        assert y.shape == ref.shape
+        close(y, ref, 1e-5)
+    # No-bias form: placeholder at slot 2.
+    x, w = rnd(1, 4, 6), rnd(4, 2, 4)
+    alpha, ib = rnd(1, 8, 1), rnd(1, 8, 1)
+    params = np.stack([alpha.reshape(-1), ib.reshape(-1)], 0).astype(
+        np.float32)
+    ref_ct = ort_conv_ref(x, w, None, "ConvTranspose", strides=[2], group=4)
+    y_shape = list(ref_ct.shape)
+    dag = make_dag([
+        Node("ConvTranspose", "ct",
+             {"strides": [2], "group": 4, "activation": "Snake"},
+             [td("x", x.shape), td("w", w.shape),
+              {"name": "", "shape": []}, td("params", params.shape)],
+             [td("y", y_shape)])],
+        [td("x", x.shape)], [td("y", y_shape)], {"w": w, "params": params})
+    y = run_lowered(dag, {"x": x})["y"]
+    close(y, ref_ct + np.sin(alpha * ref_ct) ** 2 * ib, 1e-5)
+
+
 def test_conv_edge_pad_mode_rejects_wrong_pad_count():
     dag = make_dag([Node("Conv", "c", {"pads": [1, 2], "pad_mode": 1},
                          [td("x", [1, 2, 4, 5]), td("w", [3, 2, 3, 3])],
@@ -984,6 +1037,37 @@ def test_e2e_convtranspose_slice_crop_folds_and_matches(tmp_path):
     assert not sl, "Slice should have folded into out_crop"
     cts = [n for n in dag.nodes.values() if n.op_type == "ConvTranspose"]
     assert cts and cts[0].attributes.get("out_crop") == [15, 15]
+
+
+def test_e2e_convtranspose_snake_folds_and_matches(tmp_path):
+    """ConvTranspose -> Mul/alpha -> Sin -> Pow(2) -> Mul(ib) -> Add(x) folds
+    into the ConvTranspose Snake epilogue; lowered graph equals the source."""
+    nodes = [
+        helper.make_node("ConvTranspose", ["x", "w", "b"], ["ct"],
+                         strides=[2], pads=[1, 1], group=4),
+        helper.make_node("Mul", ["ct", "alpha"], ["m1"]),
+        helper.make_node("Sin", ["m1"], ["s1"]),
+        helper.make_node("Pow", ["s1", "two"], ["p2"]),
+        helper.make_node("Mul", ["p2", "ib"], ["m2"]),
+        helper.make_node("Add", ["ct", "m2"], ["y"]),
+    ]
+    inits = {
+        "w": rnd(4, 2, 4), "b": rnd(8),
+        "alpha": rnd(1, 8, 1), "ib": rnd(1, 8, 1),
+        "two": np.array(2.0, np.float32),
+    }
+    # output length: (6-1)*2 - 2 + 4 = 12
+    p = save(tmp_path, nodes, [vi("x", [1, 4, 6])], [vi("y", [1, 8, 12])],
+             inits, opset=18)
+    feeds = {"x": rnd(1, 4, 6)}
+    assert_fusion_preserved(p, feeds, expect_ops=("ConvTranspose",))
+    dag = fused_dag(p)
+    fe = [n for n in dag.nodes.values() if n.op_type == "FusedElemwise"]
+    assert not fe, "Snake chain should have folded into ConvTranspose"
+    cts = [n for n in dag.nodes.values() if n.op_type == "ConvTranspose"]
+    assert len(cts) == 1
+    assert cts[0].attributes.get("activation") == "Snake"
+    assert len(cts[0].inputs) == 4
 
 
 @pytest.mark.parametrize("rel", [

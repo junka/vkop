@@ -21,7 +21,7 @@ namespace convtranspose {
 // Push constant block for shaders/buffer/convtranspose.comp. Field order and
 // types must match the GLSL block exactly (it is declared field-for-field).
 //
-// 24 ints = 96 bytes, well inside the 128-byte push-constant limit.
+// 31 ints = 124 bytes, still inside the 128-byte push-constant limit.
 //
 // The D fields carry a 1-D or 2-D convolution the same way Conv2dBuffer does:
 // a 1-D ConvTranspose ([N,C,L] / [C,Cout/g,K]) is ID = IH = KD = KH = 1 with
@@ -52,12 +52,15 @@ struct alignas(16) ConvTransposePC {
     // natural - begin - end.
     int crop_begin;
     int crop_end;
+    // 0 = none, 1 = Snake (`x + sin(alpha*x)^2 * ib`, per output channel,
+    // table in binding 4 laid out [2, OC]: alpha row then ib row).
+    int activation;
 };
-// 30 ints = 120 B of fields, rounded to 128 by alignas(16) (Conv2dBufferPC
+// 31 ints = 124 B of fields, rounded to 128 by alignas(16) (Conv2dBufferPC
 // carries the same tail padding). The push-constant range covers the fields;
 // the padding bytes are never read by the shader.
 static_assert(sizeof(ConvTransposePC) == 128,
-              "ConvTransposePC is 30 ints + alignas(16) tail padding");
+              "ConvTransposePC is 31 ints + alignas(16) tail padding");
 static_assert(offsetof(ConvTransposePC, ocg) == 92,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, icg) == 96,
@@ -71,6 +74,8 @@ static_assert(offsetof(ConvTransposePC, edge_end) == 108,
 static_assert(offsetof(ConvTransposePC, crop_begin) == 112,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, crop_end) == 116,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, activation) == 120,
               "ConvTransposePC field order drifted from the GLSL block");
 
 } // namespace convtranspose
@@ -102,6 +107,7 @@ class ConvTransposeBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // input x
                             DESCRIPTOR_TYPE_STORAGE, // weight
                             DESCRIPTOR_TYPE_STORAGE, // bias (or placeholder)
+                            DESCRIPTOR_TYPE_STORAGE, // Snake [2, OC] (or placeholder)
                         },
                         sizeof(convtranspose::ConvTransposePC), fp16) {}
 
@@ -122,6 +128,17 @@ class ConvTransposeBuffer : public BufferFactory {
         }
         if (has("out_crop")) {
             out_crop_ = parseAttrList(attributes.at("out_crop"));
+        }
+        if (has("activation")) {
+            const std::string act = attributes.at("activation");
+            if (act.empty() || act == "None") {
+                activation_ = 0;
+            } else if (act == "Snake") {
+                activation_ = 1;
+            } else {
+                throw std::invalid_argument(
+                    "ConvTranspose: unsupported activation '" + act + "'");
+            }
         }
         if (has("dilations")) {
             dilations_ = parseAttrList(attributes.at("dilations"));
@@ -441,6 +458,37 @@ class ConvTransposeBuffer : public BufferFactory {
                                      "input 2 (bias)");
         }
 
+        // Snake activation: input 3 is the per-channel [2, OC] table (alpha
+        // row then ib row). It must be stored in the same element format as
+        // the data/weight tensors -- the shader build is chosen from input 0,
+        // so an fp32 table beside fp16 data would be read at half density.
+        const bool has_snake = activation_ != 0;
+        if (has_snake) {
+            if (inputs.size() <= 3 || inputs[3] == nullptr) {
+                throw std::runtime_error(
+                    "ConvTranspose: activation=Snake needs the [2, OC] "
+                    "parameter table at input 3");
+            }
+            core::require_float_elem(inputs[3]->elem_kind(), "ConvTranspose",
+                                     "input 3 (Snake params)");
+            if (inputs[3]->elem_kind() != inputs[0]->elem_kind()) {
+                throw std::runtime_error(
+                    "ConvTranspose: Snake parameter table has a different "
+                    "element kind from the input tensor");
+            }
+            const std::vector<int> s_shape = inputs[3]->getShape();
+            long long s_numel = 1;
+            for (int d : s_shape) {
+                s_numel *= d;
+            }
+            if (s_numel != 2LL * OC) {
+                throw std::runtime_error(
+                    "ConvTranspose: Snake parameter table must have 2*OC=" +
+                    std::to_string(2 * OC) + " entries (shape [2, OC]), got " +
+                    std::to_string(s_numel));
+            }
+        }
+
         // Output [N, OC, (H), (W)] — kept as an explicit list per rank so a
         // refactor cannot silently swap the two spatial axes.
         std::vector<int> out_shape =
@@ -473,6 +521,16 @@ class ConvTransposeBuffer : public BufferFactory {
             // Binding 3 is declared in the shader whether or not a bias is
             // bound, so a placeholder keeps the descriptor set complete; the
             // shader never dereferences it when has_bias == 0.
+            objs_.emplace_back(dummy_buffer_);
+        }
+        if (has_snake) {
+            dispatch_by_dtype(inputs[3]->dtype(), [&](auto tag) {
+                using T = decltype(tag);
+                bind_ssbo<T>(inputs[3], /*is_output=*/false);
+            });
+        } else {
+            // Binding 4 is declared in the shader whether or not Snake is
+            // active; same placeholder rule as the bias binding.
             objs_.emplace_back(dummy_buffer_);
         }
 
@@ -516,6 +574,7 @@ class ConvTransposeBuffer : public BufferFactory {
             pc.crop_begin = crop_begin[0] & 0xFFFF;
             pc.crop_end = crop_end[0] & 0xFFFF;
         }
+        pc.activation = activation_;
 
         submit(&pc, UP_DIV(total, 256), 1, 1);
     }
@@ -531,6 +590,7 @@ class ConvTransposeBuffer : public BufferFactory {
     std::vector<int> out_crop_;
     bool output_shape_set_ = false;
     int groups_ = 1;
+    int activation_ = 0; // 0 = none, 1 = Snake
     AutoPad auto_pad_ = AutoPad::NOTSET;
 };
 

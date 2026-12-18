@@ -1076,6 +1076,13 @@ class ConvFusionPasses:
                     continue
                 if len(base.inputs) < 2:
                     continue
+                # A nonlinear activation epilogue (Snake) does not commute with
+                # an outer scalar scale: scaling the weight would change the
+                # pre-activation only for the residual x term, not for sin^2.
+                if base.attributes.get("activation") not in (None, "", "None"):
+                    continue
+                if len(base.inputs) > 3:
+                    continue  # extra epilogue parameter inputs
                 wname = base.inputs[1]["name"]
                 if wname in deferred:
                     continue  # streamed weights: value not in the DAG
@@ -1087,7 +1094,7 @@ class ConvFusionPasses:
                 # would grow the blob. Refuse both.
                 if len(consumers.get(wname, [])) != 1:
                     continue
-                has_bias = len(base.inputs) > 2
+                has_bias = len(base.inputs) > 2 and bool(base.inputs[2].get("name"))
                 if has_bias:
                     bname = base.inputs[2]["name"]
                     if bname in deferred:
@@ -1134,7 +1141,7 @@ class ConvFusionPasses:
         if scaled is None:
             return False
         bias_update = None
-        if len(inputs) > 2:
+        if len(inputs) > 2 and inputs[2].get("name"):
             bname = inputs[2]["name"]
             bs = _scaled(numpy_helper.to_array(
                 dag_model.initializers[bname]))
@@ -1350,4 +1357,309 @@ class ConvFusionPasses:
         base.attributes = attrs
         base.outputs = slice_node.outputs
         del dag_model.nodes[slice_node.name]
+        return True
+
+    # ---- ConvTranspose -> FusedElemwise(Snake) fold ----------------------
+    # Bow-shaped Snake periodics (`x + sin^2(alpha*x) * ib`) follow 127 of
+    # BigVGAN's transposed-conv upsamplers. Once the elementwise chain fuser
+    # has collapsed the chain, the program is a fixed 5-word pattern and the
+    # kernel already has the epilogue slot (shader `activation`, binding 4).
+    _SNAKE_MUL = 3   # OP_MUL
+    _SNAKE_ADD = 1   # OP_ADD
+    _SNAKE_SIN = 24  # OP_SIN
+    _SNAKE_POW = 5   # OP_POW
+
+    @staticmethod
+    def _snake_const(dag_model, producer, name):
+        """A float constant tensor (initializer or Constant node), else None."""
+        if not name:
+            return None
+        arr = ConvFusionPasses._const_float_array(dag_model, producer, name)
+        return arr
+
+    @staticmethod
+    def _const_float_array(dag_model, producer, name):
+        if name in dag_model.initializers:
+            init = dag_model.initializers[name]
+            if init.data_type not in (TensorProto.FLOAT,
+                                      TensorProto.FLOAT16):
+                return None
+            return numpy_helper.to_array(init)
+        pnode = producer.get(name)
+        if pnode is not None and pnode.op_type == "Constant":
+            v = pnode.attributes.get("value")
+            if isinstance(v, np.ndarray) and v.dtype in (
+                    np.float32, np.float16):
+                return v
+        return None
+
+    @staticmethod
+    def _snake_operand(code, src_x, src_a, src_ib, x_name):
+        """Map a program operand code to which leaf role it names.
+
+        Codes < 100 are leaf registers (index into fe.inputs); >= 100 are
+        entries in the scalars block. Returns ("x"|"alpha"|"ib"|"k"|"?", val)
+        where `k` carries the scalar value.
+        """
+        if code >= 100:
+            return ("scalar", code - 100)
+        for role, idx in (("alpha", src_a), ("x", src_x), ("ib", src_ib)):
+            if code == idx:
+                return (role, code)
+        return ("other", code)
+
+    @staticmethod
+    def match_convtranspose_snake(dag_model):
+        """ConvTranspose -> FusedElemwise(Snake) -> Conv, folded into the
+        ConvTranspose as activation=Snake with a [2, OC] parameter table.
+
+        Matches any FusedElemwise program structurally equivalent to
+        `x + sin(alpha*x)^2 * ib` (alpha and ib per-channel constants of
+        length OC, scalar exponent exactly 2.0); operand order of Mul/Add is
+        free, register numbering is free. Rejected: the base output is a graph
+        output or shared, FE has more than one output or more than one reader
+        of its output? (the FE output CAN be a graph output: its name moves
+        to the CT), alpha/ib non-constant or wrong length, non-2 mantissa.
+        """
+        matches = []
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
+        graph_outputs = {o["name"] for o in getattr(dag_model, "outputs", [])}
+        for node in dag_model.nodes.values():
+            if node.op_type != "FusedElemwise":
+                continue
+            if len(node.outputs) != 1 or len(node.inputs) < 4:
+                continue
+            # Find the CT reading this FE via its base-output operand.
+            base = None
+            base_idx = None
+            for i, inp in enumerate(node.inputs):
+                p = producer.get(inp["name"])
+                if p is not None and p.op_type == "ConvTranspose":
+                    base = p
+                    base_idx = i
+                    break
+            if base is None or len(base.outputs) != 1:
+                continue
+            base_out = base.outputs[0]["name"]
+            if base_out in graph_outputs:
+                continue  # the CT tensor name is exported; renaming would tear it
+            # The base_out slot must be the only reader of that tensor, and
+            # the FE must be the only consumer.
+            cs = consumers.get(base_out, [])
+            if len(cs) != 1 or cs[0][0] is not node:
+                continue
+            if node.inputs[base_idx]["name"] != base_out:
+                continue
+            attrs = dict(base.attributes or {})
+            act = attrs.get("activation")
+            if act not in (None, "", "None"):
+                continue
+            if len(base.inputs) < 2:
+                continue
+            wname = base.inputs[1]["name"]
+            w = dag_model.initializers.get(wname)
+            w_shape = None
+            if w is not None and len(w.dims) >= 2:
+                w_shape = list(w.dims)
+            else:
+                td_w = base.inputs[1].get("shape")
+                if isinstance(td_w, (list, tuple)) and len(td_w) >= 2:
+                    w_shape = [int(d) for d in td_w]
+            if w_shape is None:
+                continue
+            group = int(attrs.get("group", 1) or 1)
+            oc = int(w_shape[1]) * group
+            if oc <= 0:
+                continue
+            # FE program must be exactly the Snake form.
+            words, scalars = FusionOptimizer._fe_program(node)
+            if len(words) != 5:
+                continue
+            # Register map: word 3 is MUL(ib, sin^2); word 4 is ADD(x, that).
+            # Find which leaf register is x (base_idx). The remaining leaves
+            # should be alpha (MUL with x), ib (MUL with sin^2), and one scalar
+            # leaf (the exponent) referenced as >=100.
+            if base_idx >= len(node.inputs):
+                continue
+            try:
+                w0 = words[0]
+                w1 = words[1]
+                w2 = words[2]
+                w3 = words[3]
+                w4 = words[4]
+                if w0[0] != ConvFusionPasses._SNAKE_MUL or \
+                        w1[0] != ConvFusionPasses._SNAKE_SIN or \
+                        w2[0] != ConvFusionPasses._SNAKE_POW or \
+                        w3[0] != ConvFusionPasses._SNAKE_MUL or \
+                        w4[0] != ConvFusionPasses._SNAKE_ADD:
+                    continue
+            except Exception:
+                continue
+            # w0: dst0 = a0 op b0; one operand is x (base_idx), the other alpha
+            if w0[2] == base_idx:
+                alpha_code = w0[3]
+            elif w0[3] == base_idx:
+                alpha_code = w0[2]
+            else:
+                continue
+            if alpha_code >= 100 or alpha_code == base_idx:
+                continue
+            # w1: sin of dst0
+            if w1[2] != w0[1] or w1[3] not in (0,):
+                continue
+            # w2: pow(sin, scalar 2.0)
+            if w2[2] != w1[1]:
+                continue
+            if w2[3] < 100:
+                continue
+            sidx = w2[3] - 100
+            if sidx >= len(scalars) or abs(float(scalars[sidx]) - 2.0) > 1e-6:
+                continue
+            # w3: mul(ib, pow_result), either order
+            if w3[2] == w2[1]:
+                ib_code = w3[3]
+            elif w3[3] == w2[1]:
+                ib_code = w3[2]
+            else:
+                continue
+            if ib_code >= 100 or ib_code == base_idx or ib_code == alpha_code:
+                continue
+            # w4: add(x, mul_result), either order, dst is output reg 0
+            if w4[1] != 0:
+                continue
+            xor = {w4[2], w4[3]}
+            if xor != {base_idx, w3[1]}:
+                continue
+            # The remaining leaves must be alpha / ib constants; the scalar
+            # leaf (exponent) may be present in inputs as a scalar register.
+            if alpha_code >= len(node.inputs) or ib_code >= len(node.inputs):
+                continue
+            alpha_td = node.inputs[alpha_code]
+            ib_td = node.inputs[ib_code]
+            alpha = ConvFusionPasses._snake_const(
+                dag_model, producer, alpha_td.get("name"))
+            ib = ConvFusionPasses._snake_const(
+                dag_model, producer, ib_td.get("name"))
+            if alpha is None or ib is None:
+                continue
+            if alpha.size != oc or ib.size != oc:
+                continue
+            # Only these constant leaves + x + optional scalar leaf allowed.
+            allowed_idx = {base_idx, alpha_code, ib_code}
+            bad = False
+            for i, inp in enumerate(node.inputs):
+                nm = inp.get("name")
+                if i in allowed_idx:
+                    continue
+                # A scalar leaf constant (exponent register).
+                arr = ConvFusionPasses._snake_const(dag_model, producer, nm)
+                if arr is None or arr.size != 1:
+                    bad = True
+                    break
+            if bad:
+                continue
+            # Existing bias: only at index 2 of CT. It must be an initializer
+            # whose sole consumer is this CT, so passing it through at slot 2
+            # cannot alias another reader without its own copy.
+            if len(base.inputs) > 2:
+                bname = base.inputs[2].get("name")
+                if bname:
+                    if bname not in dag_model.initializers:
+                        continue
+                    if len(consumers.get(bname, [])) != 1:
+                        continue
+            if len(base.inputs) > 3:
+                # already has extra inputs; not a plain ConvTranspose
+                continue
+            matches.append({
+                "fe": node, "base": base, "alpha": alpha, "ib": ib,
+                "alpha_name": alpha_td.get("name"),
+                "ib_name": ib_td.get("name"),
+                "alpha_dtype": alpha.dtype, "ib_dtype": ib.dtype,
+                "alpha_td": alpha_td, "ib_td": ib_td,
+                "oc": oc, "base_idx": base_idx,
+            })
+        if matches:
+            print(f"[fuse_convtranspose_snake] {len(matches)} ConvTranspose -> "
+                  f"FusedElemwise(Snake) folds")
+        return matches
+
+    @staticmethod
+    def fold_convtranspose_snake(dag_model, match) -> bool:
+        fe = match["fe"]
+        base = match["base"]
+        if fe.name not in dag_model.nodes or base.name not in dag_model.nodes:
+            return False
+        if len(base.outputs) != 1 or len(fe.outputs) != 1:
+            return False
+        base_out = base.outputs[0]["name"]
+        if any(o.get("name") == base_out
+               for o in getattr(dag_model, "outputs", [])):
+            return False
+        alpha = np.asarray(match["alpha"], dtype=np.float32).reshape(-1)
+        ib = np.asarray(match["ib"], dtype=np.float32).reshape(-1)
+        oc = int(match["oc"])
+        if alpha.size != oc or ib.size != oc:
+            return False
+        # Preserve an fp16 export's parameter width; fp32 otherwise.
+        if match["alpha_dtype"] == np.float16 and \
+                match["ib_dtype"] == np.float16:
+            out_dtype = np.float16
+            onnx_dt = TensorProto.FLOAT16
+        else:
+            out_dtype = np.float32
+            onnx_dt = TensorProto.FLOAT
+        params = np.stack([alpha.astype(out_dtype), ib.astype(out_dtype)],
+                          axis=0).astype(out_dtype)
+        # Unique initializer name.
+        pname = f"{base.name}_snake_params"
+        suffix = 0
+        while pname in dag_model.initializers or pname in dag_model.nodes:
+            suffix += 1
+            pname = f"{base.name}_snake_params_{suffix}"
+        dag_model.initializers[pname] = numpy_helper.from_array(
+            np.ascontiguousarray(params), pname)
+        attrs = dict(base.attributes or {})
+        attrs["activation"] = "Snake"
+        # Keep the bias input at index 2 (placeholder when absent), append
+        # params at index 3.
+        new_inputs = [dict(base.inputs[0]), dict(base.inputs[1])]
+        if len(base.inputs) > 2 and base.inputs[2].get("name"):
+            new_inputs.append(dict(base.inputs[2]))
+        else:
+            new_inputs.append({"name": "", "shape": []})
+        new_inputs.append({"name": pname, "shape": [2, oc],
+                           "dtype": onnx_dt, "value_dynamic": False})
+        base.inputs = new_inputs
+        base.attributes = attrs
+        base.outputs = fe.outputs
+        # Drop the FE; also drop its Constant producers if they have no other
+        # readers and delete orphaned old alpha/ib initializers.
+        old_names = [inp.get("name") for inp in fe.inputs]
+        del dag_model.nodes[fe.name]
+        still_read = set()
+        for n in dag_model.nodes.values():
+            for inp in n.inputs:
+                nm = inp.get("name")
+                if nm:
+                    still_read.add(nm)
+        for nm in old_names:
+            if not nm or nm == base_out or nm == pname:
+                continue
+            if nm in still_read:
+                continue
+            if nm in dag_model.initializers:
+                del dag_model.initializers[nm]
+            pn = None
+            for n in dag_model.nodes.values():
+                if n.name == nm:
+                    pn = n
+                    break
+            # Constant producers: delete if no output name is read anymore.
+            prod = [n for n in dag_model.nodes.values()
+                    if n.op_type == "Constant" and
+                    any(o.get("name") == nm for o in n.outputs)]
+            for p in prod:
+                if not any(o.get("name") in still_read for o in p.outputs):
+                    del dag_model.nodes[p.name]
         return True

@@ -55,6 +55,9 @@ layout(set = 0, binding = 1) readonly buffer InX { DTYPE data[]; } uInputX;
 layout(set = 0, binding = 2) readonly buffer InW { DTYPE data[]; } uInputW;
 // Bias [OC] in the graph dtype; inert when has_bias is 0.
 layout(set = 0, binding = 3) readonly buffer Bias { DTYPE data[]; } uBias;
+// Per-channel Snake activation table, row-major [2, OC] (row 0 = alpha,
+// row 1 = inner scale ib) in the graph dtype; inert when activation == 0.
+layout(set = 0, binding = 4) readonly buffer Snake { DTYPE data[]; } uSnake;
 
 // Loads through the element type and widens to fp32, so fp16 inputs are
 // accumulated in fp32 (never in half). Identity in the fp32 build.
@@ -83,6 +86,8 @@ layout(push_constant) uniform PC {
     // Packed output crop per axis (folded from a following Slice).
     int crop_begin;
     int crop_end;
+    // 0 = none, 1 = Snake (`x + sin(alpha*x)^2 * ib`, per output channel).
+    int activation;
 } uPC;
 
 // The kernel-x window, i.e. the kx values whose tap position can land inside
@@ -189,6 +194,15 @@ void conv_transpose_element(const int gid) {
 
     if (uPC.has_bias != 0) {
         sum += LOAD(uBias.data, oc);
+    }
+    // Fused Snake epilogue (BigVGAN / AMP block): `x + sin^2(alpha*x) * ib`,
+    // evaluated in fp32 like the accumulation and the old FusedElemwise
+    // island, with the per-channel alpha/ib widened from the graph dtype.
+    if (uPC.activation != 0) {
+        const float a = LOAD(uSnake.data, oc);
+        const float ib = LOAD(uSnake.data, uPC.OC + oc);
+        const float s = sin(a * sum);
+        sum += s * s * ib;
     }
     uOutput.data[gid] = DTYPE(sum);
 }

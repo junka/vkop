@@ -63,6 +63,9 @@ DEPENDENCIES = [
      "folds the (MatMul * scalar + bias) FusedElemwise into the MatMul"),
     ("fuse_elemwise_chain", "fuse_gelu_into_matmul",
      "reads the GELU FusedElemwise the chain fuser produced"),
+    ("fuse_elemwise_chain", "fuse_convtranspose_snake",
+     "folds the Snake FusedElemwise the chain fuser produced into the "
+     "ConvTranspose epilogue"),
     ("fuse_col_bias", "fuse_gelu_into_matmul",
      "the GELU fold lands on the col_bias MatMul form"),
     # Attention reads what the norm/rope tier produced.

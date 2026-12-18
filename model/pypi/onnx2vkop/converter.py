@@ -218,6 +218,8 @@ def _fusions_the_target_cannot_run(args) -> dict:
     # keeps its edge Pads (the buffer kernels are what fold them).
     if _declared_widths_backend(args) == "image":
         skip["fold_edge_pad"] = "the image backend has no ConvTranspose"
+        skip["fuse_convtranspose_snake"] = (
+            "the image backend has no ConvTranspose")
     return skip
 
 class UnsupportedOpError(RuntimeError):

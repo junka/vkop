@@ -2667,6 +2667,22 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # Snake epilogue into ConvTranspose: the elementwise chain fuser has
+        # collapsed the BigVGAN `x + sin^2(alpha*x) * ib` chain into one
+        # FusedElemwise over a ConvTranspose; fold it into the ConvTranspose
+        # kernel (activation=Snake, [2, OC] parameter table). Runs after the
+        # chain fuser (60) so the 5-word program is visible, and after all and
+        # the Conv-family folds (CONV tier) that own the ConvTranspose inputs.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_convtranspose_snake",
+                FusionOptimizer.match_convtranspose_snake,
+                FusionOptimizer.fold_convtranspose_snake,
+                priority=57,
+                tier=PassTier.POST_ELEMWISE,
+            )
+        )
+
         # Post-norm residual folding. Needs a single-consumer Add (see the
         # matcher); it is a no-op on pre-norm graphs, which is most of them.
         optimizer.register_pass(
@@ -5125,6 +5141,29 @@ class Quantizer:
                     skipped_count += 1
                     continue
 
+            # A ConvTranspose with an activation epilogue reads extra
+            # per-channel parameters after the weight/bias slots; those are
+            # not weights and must stay float (appending a quantized scale
+            # would also shift the epilogue table input).
+            snake_param = False
+            for node in consumers:
+                if node.op_type != "ConvTranspose":
+                    continue
+                act = node.attributes.get("activation")
+                if act in (None, "", "None"):
+                    continue
+                for idx, inp in enumerate(node.inputs):
+                    if inp.get("name") == name and idx != 1:
+                        snake_param = True
+                        break
+                if snake_param:
+                    break
+            if snake_param:
+                print(f"Preserving '{name}' as FP32: "
+                      f"non-weight input of an activation-fused ConvTranspose")
+                skipped_count += 1
+                continue
+
             # Determine if this initializer should be quantized
             should_quantize = False
             reason = ""
@@ -5382,6 +5421,21 @@ class Quantizer:
             return out
 
         op_types = {node.op_type for node in consumers}
+        # A ConvTranspose carrying an activation epilogue (Snake) reads extra
+        # per-channel parameters after the weight/bias slots; those are not
+        # weights and a quantized payload + appended scale would shift them.
+        for node in consumers:
+            if node.op_type != "ConvTranspose":
+                continue
+            act = node.attributes.get("activation")
+            if act in (None, "", "None"):
+                continue
+            idxs = [i for i, inp in enumerate(node.inputs)
+                    if inp.get("name") == name]
+            if any(i != 1 for i in idxs):
+                reasons.append(
+                    "non-weight input of an activation-fused ConvTranspose")
+                return out
         allowed = Quantizer._WEIGHT_OPS[family]
         if not op_types <= set(allowed):
             reasons.append(
@@ -9513,7 +9567,18 @@ class Unifier:
         for consumer, idx in consumers_by_name:
             # idx 0 is the data operand for every consumer in _WEIGHT_CONSUMERS;
             # an initializer in the weight slot of Conv/BatchNormalization is
-            # no longer a weight.
+            # no longer a weight. A Snake-fused ConvTranspose's [2, OC]
+            # epilogue table at idx 3 is read as an ordinary SSBO by the
+            # buffer shader, and the unified region would turn it into a
+            # uniform BufferView the shader cannot bind.
+            if consumer.op_type == "ConvTranspose":
+                act = consumer.attributes.get("activation")
+                if act not in (None, "", "None"):
+                    if idx == 1:
+                        return True
+                    continue
+                if idx > 2:
+                    continue
             if consumer.op_type in Unifier._WEIGHT_CONSUMERS and idx > 0:
                 return True
         return False

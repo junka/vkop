@@ -571,14 +571,44 @@ class _Lowerer:
     def _lower_ConvTranspose(self, node, attrs):
         crop = attrs.pop("out_crop", None)
         pad_mode = attrs.pop("pad_mode", 0)
+        activation = attrs.pop("activation", None)
         pads = attrs.get("pads")
-        ins = [dict(i) for i in node.inputs]
+        out = _tname(node.outputs[0])
         rank = len(node.inputs[0].get("shape") or [])
-        prepped = node
+        # A Snake-fused node carries a placeholder bias slot (when bias is
+        # absent) and a trailing [2, OC] epilogue table that ONNX does not
+        # know about: ONNX ConvTranspose only reads x, W and optional B.
+        raw = [dict(i) for i in node.inputs]
+        onnx_inputs = [i for i in raw[:3] if _tname(i)]
+        if len(raw) < 2:
+            raise LoweringError("ConvTranspose needs input and weight")
+        snake = activation == "Snake"
+        if activation not in (None, "", "None", "Snake"):
+            raise LoweringError(f"unknown fused activation '{activation}'")
+        if snake:
+            if len(raw) < 4 or not _tname(raw[3]):
+                raise LoweringError(
+                    "ConvTranspose activation=Snake needs the [2, OC] "
+                    "parameter table at input 3")
+            params_name = _tname(raw[3])
+            pt = self.dag.initializers.get(params_name)
+            if pt is None:
+                raise LoweringError(
+                    f"ConvTranspose Snake table '{params_name}' is not an "
+                    f"initializer")
+            pdims = [int(d) for d in pt.dims]
+            if len(pdims) < 2:
+                raise LoweringError(
+                    f"ConvTranspose Snake table must be [2, OC], got {pdims}")
+            oc = pdims[-1]
+            if rank not in (3, 4):
+                raise LoweringError(
+                    "ConvTranspose activation=Snake needs a rank-3/4 input")
+        prepped = _shallow(node, inputs=onnx_inputs)
         if pad_mode and pads:
-            ins[0] = {"name": self._emit_edge_pad(
-                _tname(node.inputs[0]), attrs.pop("pads"), rank, "ct")}
-            prepped = _shallow(node, inputs=ins)
+            onnx_inputs[0] = {"name": self._emit_edge_pad(
+                _tname(onnx_inputs[0]), attrs.pop("pads"), rank, "ct")}
+            prepped = _shallow(node, inputs=onnx_inputs)
         if crop:
             if rank not in (3, 4):
                 raise LoweringError(
@@ -588,8 +618,8 @@ class _Lowerer:
                 raise LoweringError(
                     f"ConvTranspose out_crop needs {2 * spatial} values, got "
                     f"{list(crop)}")
-            out = _tname(node.outputs[0])
             ct_out = self.fresh(out + "_ct")
+            mid = self.fresh(out + "_ct") if snake else None
             self._lower_generic(
                 _shallow(prepped, outputs=[{"name": ct_out}]),
                 "ConvTranspose", attrs)
@@ -598,10 +628,42 @@ class _Lowerer:
             for v in crop[spatial:]:
                 ends.append(-int(v) if int(v) > 0
                             else int(np.iinfo(np.int64).max))
-            self.emit("Slice", [ct_out, self.i64(begin), self.i64(ends),
-                                self.i64(list(range(rank)))], out)
-            return
-        self._lower_generic(prepped, "ConvTranspose", attrs)
+            if snake:
+                self.emit("Slice", [ct_out, self.i64(begin), self.i64(ends),
+                                    self.i64(list(range(rank)))], mid)
+            else:
+                self.emit("Slice", [ct_out, self.i64(begin), self.i64(ends),
+                                    self.i64(list(range(rank)))], out)
+                return
+        else:
+            if snake:
+                mid = self.fresh(out + "_ct")
+                self._lower_generic(
+                    _shallow(prepped, outputs=[{"name": mid}]),
+                    "ConvTranspose", attrs)
+            else:
+                self._lower_generic(prepped, "ConvTranspose", attrs)
+                return
+        if snake:
+            self._emit_snake(mid, params_name, oc, rank, out)
+
+    def _emit_snake(self, x, params_name, oc, rank, out):
+        """x + sin(alpha*x)^2 * ib with per-channel alpha/ib rows of params."""
+        self.use_init(params_name)
+        bc = [1, oc] + [1] * (rank - 2)
+        bc_name = self.i64(bc)
+        rows = []
+        for r in (0, 1):
+            row = self.emit("Slice", [params_name, self.i64([r]),
+                                      self.i64([r + 1]),
+                                      self.i64([0])])
+            rows.append(self.emit("Reshape", [row, bc_name]))
+        alpha, ib = rows
+        ax = self.emit("Mul", [x, alpha])
+        s = self.emit("Sin", [ax])
+        s2 = self.emit("Mul", [s, s])
+        term = self.emit("Mul", [s2, ib])
+        self.emit("Add", [x, term], out)
 
     def _lower_TopK(self, node, attrs):
         k = attrs.pop("K", None)

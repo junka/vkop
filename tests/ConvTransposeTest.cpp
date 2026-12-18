@@ -223,6 +223,100 @@ bool ct_case_typed(const torch::Tensor &x, const torch::Tensor &w,
     return ct_close(out, want, rtol, atol);
 }
 
+// Snake epilogue row: ConvTranspose + `x + sin(alpha*x)^2 * ib` folded into
+// the op as activation="Snake" with a [2, OC] table input at index 3.
+template <typename T>
+bool ct_snake_case_typed(const torch::Tensor &x, const torch::Tensor &w,
+                         const torch::Tensor &bias, bool with_bias,
+                         const torch::Tensor &alpha,
+                         const torch::Tensor &ib,
+                         const std::vector<std::string> &attr_keys,
+                         const std::vector<std::string> &attr_vals,
+                         const torch::Tensor &want, bool fp16) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                          fp16 ? 1 : 0, 0,
+                                          /*backend_buffer=*/true);
+    if (!op) return false;
+    op->set_runtime_device(d.dev, d.cmdpool);
+    std::unordered_map<std::string, std::string> attrs;
+    for (size_t i = 0; i < attr_keys.size(); ++i) {
+        attrs[attr_keys[i]] = attr_vals[i];
+    }
+    attrs["activation"] = "Snake";
+    op->setAttribute(attrs);
+
+    auto xin = ct_make<T>(x);
+    auto wt = ct_make<T>(w);
+    ct_upload(xin, d);
+    ct_upload(wt, d);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> inputs{xin, wt};
+    std::shared_ptr<Tensor<T>> bi;
+    if (with_bias) {
+        bi = ct_make<T>(bias);
+        ct_upload(bi, d);
+        inputs.push_back(bi);
+    } else {
+        // Placeholder bias slot keeps binding 2 filled; the kernel never
+        // dereferences it when has_bias == 0.
+        inputs.push_back(nullptr);
+    }
+    auto params_t = torch::stack(
+        {alpha.contiguous().flatten(), ib.contiguous().flatten()}, 0);
+    auto params = ct_make<T>(params_t);
+    ct_upload(params, d);
+    inputs.push_back(params);
+
+    auto out = ct_make_out<T>(ct_shape_of(want), d);
+    op->onExecute(inputs, {out}, 0);
+    ct_run_op(op.get(), d);
+    out->copyToCPU(d.cmdpool);
+
+    const float rtol = fp16 ? 0.02F : 0.01F;
+    const float atol = fp16 ? 0.02F : 0.002F;
+    return ct_close(out, want, rtol, atol);
+}
+
+bool ct_snake_case(const std::vector<int> &in_shape,
+                   const std::vector<int> &w_shape, bool with_bias, int groups,
+                   const std::vector<std::pair<std::string, std::string>> &attrs,
+                   const CtRef &ref, bool fp16) {
+    torch::manual_seed(20260102);
+    auto i64 = [](const std::vector<int> &v) {
+        return std::vector<int64_t>(v.begin(), v.end());
+    };
+    const auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto x = torch::randn(i64(in_shape), opts);
+    auto w = torch::randn(i64(w_shape), opts);
+    const int oc = w_shape[1] * groups;
+    auto bias = torch::randn(std::vector<int64_t>{oc}, opts);
+    const bool is2d = in_shape.size() == 4;
+    auto alpha = torch::randn(is2d ? std::vector<int64_t>{1, oc, 1, 1}
+                                   : std::vector<int64_t>{1, oc, 1}, opts);
+    auto ib = torch::randn(is2d ? std::vector<int64_t>{1, oc, 1, 1}
+                                : std::vector<int64_t>{1, oc, 1}, opts);
+    if (fp16) {
+        x = ct_half_rounded(x);
+        w = ct_half_rounded(w);
+        bias = ct_half_rounded(bias);
+        alpha = ct_half_rounded(alpha);
+        ib = ct_half_rounded(ib);
+    }
+    auto base = ref(x, w, with_bias ? bias : torch::Tensor());
+    if (!base.defined()) return false;
+    auto want = base + torch::pow(torch::sin(alpha * base), 2) * ib;
+    std::vector<std::string> keys, vals;
+    for (const auto &kv : attrs) {
+        keys.push_back(kv.first);
+        vals.push_back(kv.second);
+    }
+    return fp16 ? ct_snake_case_typed<uint16_t>(x, w, bias, with_bias,
+                                                alpha, ib, keys, vals, want,
+                                                true)
+                : ct_snake_case_typed<float>(x, w, bias, with_bias, alpha, ib,
+                                             keys, vals, want, false);
+}
+
 // One numeric row.
 bool ct_case(const std::vector<int> &in_shape,
              const std::vector<int> &w_shape, bool with_bias, int groups,
@@ -451,6 +545,32 @@ void ct_row_2d(bool fp16) {
                         ct_ref_2d(2, 1, 1, 2, 1), fp16));
 }
 
+// Snake epilogue, 1-D depthwise VAE-shaped upsampler (groups == channels,
+// stride 2, pads [5,5], crop [15,15] folded, no bias) plus with bias and 2-D.
+void ct_row_snake_1d(bool fp16) {
+    const int C = 6;
+    // No bias: the placeholder at input 2 + Snake table at input 3.
+    EXPECT_TRUE(ct_snake_case({1, C, 40}, {C, 1, 12}, /*with_bias=*/false, C,
+                              {{"strides", ct_list({2})},
+                               {"pads", ct_list({5, 5})},
+                               {"group", std::to_string(C)}},
+                              ct_ref_1d(2, 5, 0, C), fp16));
+    // With bias, symmetric pads, stride 2.
+    EXPECT_TRUE(ct_snake_case({1, C, 12}, {C, 1, 5}, /*with_bias=*/true, C,
+                              {{"strides", ct_list({2})},
+                               {"pads", ct_list({1, 1})},
+                               {"group", std::to_string(C)}},
+                              ct_ref_1d(2, 1, 0, C), fp16));
+    // 2-D grouped, bias, stride 2.
+    EXPECT_TRUE(ct_snake_case({1, 4, 4, 3}, {4, 2, 3, 3}, /*with_bias=*/true,
+                              2,
+                              {{"strides", ct_list({2, 2})},
+                               {"pads", ct_list({1, 1, 1, 1})},
+                               {"output_padding", ct_list({1, 1})},
+                               {"group", "2"}},
+                              ct_ref_2d(2, 1, 1, 2, 1), fp16));
+}
+
 // The kernel must actually run, not silently fall back: the op resolves
 // buffer_convtranspose from the build archive and builds a pipeline from it.
 void ct_row_shader_resolves(bool fp16) {
@@ -510,6 +630,42 @@ TEST(ConvTransposeTest, TwoDimensionalFp16) { ct_row_2d(true); }
 // buffer/convtranspose and its -DFP16 twin).
 TEST(ConvTransposeTest, ShaderKeyResolvesFp32) { ct_row_shader_resolves(false); }
 TEST(ConvTransposeTest, ShaderKeyResolvesFp16) { ct_row_shader_resolves(true); }
+
+TEST(ConvTransposeTest, SnakeFp32) { ct_row_snake_1d(false); }
+TEST(ConvTransposeTest, SnakeFp16) { ct_row_snake_1d(true); }
+
+// Snake without its parameter table must throw, not run with a dummy binding.
+TEST(ConvTransposeTest, SnakeMissingParamsThrows) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                          0, 0, true);
+    ASSERT_NE(op, nullptr);
+    op->set_runtime_device(d.dev, d.cmdpool);
+    std::unordered_map<std::string, std::string> attrs{{"strides", "[1]"},
+                                                       {"activation", "Snake"}};
+    op->setAttribute(attrs);
+    auto x = ct_make<float>(torch::randn({1, 2, 4}));
+    auto w = ct_make<float>(torch::randn({2, 3, 3}));
+    auto out = ct_make_out<float>({1, 3, 6}, d);
+    EXPECT_THROW(op->onExecute({x, w}, {out}, 0), std::runtime_error);
+}
+
+TEST(ConvTransposeTest, SnakeWrongParamCountThrows) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                          0, 0, true);
+    ASSERT_NE(op, nullptr);
+    op->set_runtime_device(d.dev, d.cmdpool);
+    std::unordered_map<std::string, std::string> attrs{{"strides", "[1]"},
+                                                       {"activation", "Snake"}};
+    op->setAttribute(attrs);
+    auto x = ct_make<float>(torch::randn({1, 2, 4}));
+    auto w = ct_make<float>(torch::randn({2, 3, 3}));
+    auto bad = ct_make<float>(torch::randn({2, 2})); // OC is 3, want 6
+    auto out = ct_make_out<float>({1, 3, 6}, d);
+    EXPECT_THROW(op->onExecute({x, w, nullptr, bad}, {out}, 0),
+                 std::runtime_error);
+}
 
 // The image backend must be refused by name instead of silently building the
 // buffer op, exactly like every other buffer-only façade.
