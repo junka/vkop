@@ -228,6 +228,10 @@ struct AttnDecodeF16 {
     // append; leaving it out would let the cache keep the prefill's values.
     VkDeviceAddress knew = 0, vnew = 0;
     int S = 0, kv_past = 0;
+    // Combined V (rank-3 [B, S, C_total]): > 0 means vnew is that row-major
+    // buffer and this head's V starts at vnew_off + hkv*D inside each row.
+    int vnew_stride = 0;
+    int vnew_off = 0;
     int splits = 1;
     int has_mask = 0;
     float scale = 0.f;   // 1/sqrt(D) * q_scale * k_scale

@@ -137,6 +137,10 @@ struct AttnDecodeArgs {
     int has_mask;
     float scale;  // 1/sqrt(D) * q_scale * k_scale
     float vscale; // v dequant scale (1.0 for a plain fp16 cache)
+    // Combined V: > 0 when vnew is a rank-3 [S, C_total] buffer and this KV
+    // head's V row starts at vnew_off + hkv*D inside each row.
+    int vnew_stride;
+    int vnew_off;
 };
 
 extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
@@ -144,10 +148,12 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
                          const __half *mask, float *out, float *part, int Hq,
                          int Hkv, int L, int D, int hpitch, const __half *knew,
                          const __half *vnew, int S, int kv_past, int splits,
-                         int has_mask, float scale, float vscale) {
+                         int has_mask, float scale, float vscale,
+                         int vnew_stride, int vnew_off) {
     AttnDecodeArgs a{q,       k,      v,        mask,   out,   part, Hq,
                      Hkv,     L,      D,        hpitch, knew,  vnew, S,
-                     kv_past, splits, has_mask, scale,  vscale};
+                     kv_past, splits, has_mask, scale,  vscale,
+                     vnew_stride, vnew_off};
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -172,8 +178,13 @@ extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
                 (size_t)hkv * a.hpitch + (size_t)(a.kv_past + r) * a.D + e2 * 2;
             *reinterpret_cast<__half2 *>(a.k + dst) =
                 *reinterpret_cast<const __half2 *>(a.knew + src);
+            const size_t vsrc =
+                a.vnew_stride > 0
+                    ? (size_t)r * (size_t)a.vnew_stride + (size_t)a.vnew_off +
+                          (size_t)hkv * a.D + (size_t)e2 * 2
+                    : src;
             *reinterpret_cast<__half2 *>(a.v + dst) =
-                *reinterpret_cast<const __half2 *>(a.vnew + src);
+                *reinterpret_cast<const __half2 *>(a.vnew + vsrc);
         }
         __syncthreads();
     }

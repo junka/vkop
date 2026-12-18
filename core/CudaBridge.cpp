@@ -1255,14 +1255,15 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
     int32_t pHq = a.Hq, pHkv = a.Hkv, pL = a.L, pD = a.D, pHp = a.hpitch;
     int32_t pS = a.S, ppast = a.kv_past;
     int32_t psp = splits, pHasMask = a.has_mask;
+    int32_t pvns = a.vnew_stride, pvno = a.vnew_off;
     float psc = a.scale, pvs = a.vscale;
     // Must match the flattened parameter list of vkop_attn_decode_f16:
     // q,k,v,mask,out,part,Hq,Hkv,L,D,hpitch,knew,vnew,S,kv_past,splits,
-    // has_mask,scale,vscale.
-    const void *params[] = {&pq,   &pk,   &pv,   &pmask, &pout,  &ppart,
-                            &pHq,  &pHkv, &pL,   &pD,    &pHp,   &pknew,
-                            &pvnew, &pS,  &ppast, &psp,  &pHasMask, &psc,
-                            &pvs};
+    // has_mask,scale,vscale,vnew_stride,vnew_off.
+    const void *params[] = {&pq,   &pk,   &pv,    &pmask, &pout,  &ppart,
+                            &pHq,  &pHkv, &pL,    &pD,    &pHp,   &pknew,
+                            &pvnew, &pS,  &ppast, &psp,   &pHasMask, &psc,
+                            &pvs,  &pvns, &pvno};
     Launch li;
     li.gx = (uint32_t)a.Hkv;
     li.gy = (uint32_t)splits;
