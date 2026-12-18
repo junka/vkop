@@ -33,8 +33,8 @@ int run_byte(int argc, char **argv) {
     const int l2swiz = argc > 7 ? atoi(argv[7]) : 0;
     std::vector<char> ptx = slurp(ptx_path);
 
-    if (M % 128 || N % 128 || K % 32 || (K / 32) % KS) {
-        printf("bad shape for the kernel tile (M%%128 N%%128 K%%32 (K/32)%%ks)\n");
+    if (N % 128 || K % 32 || KS < 1 || KS > 8 || (K / 32) < KS) {
+        printf("bad shape for the kernel tile (N%%128 K%%32 1<=ks<=8 ks<=K/32)\n");
         return 1;
     }
 
@@ -49,11 +49,10 @@ int run_byte(int argc, char **argv) {
                        : FMT == 2 ? "vkop_gemm_e5m2_swz"
                                   : "vkop_gemm_s8_swz";
     VkCudaFunctionNV fn_gemm = m.fn(d, gname);
-    VkCudaFunctionNV fn_red = KS > 1 ? m.fn(d, "vkop_gemm_f16_red") : VK_NULL_HANDLE;
 
     const VkDeviceSize bytesA = (VkDeviceSize)M * K * 2, bytesB = (VkDeviceSize)K * N,
                        bytesC = (VkDeviceSize)M * N * 2, bytesS = (VkDeviceSize)N * 4,
-                       bytesW = (VkDeviceSize)KS * M * N * 4;
+                       bytesW = plane_ws_bytes(M, N);
     VkDeviceMemory mA, mB, mC, mS, mW = VK_NULL_HANDLE;
     VkBuffer bA = mk_device(d, bytesA, &mA), bB = mk_device(d, bytesB, &mB),
              bC = mk_device(d, bytesC, &mC), bS = mk_device(d, bytesS, &mS);
@@ -100,6 +99,11 @@ int run_byte(int argc, char **argv) {
     upload(bA, hA.data(), bytesA);
     upload(bB, hB.data(), bytesB);
     upload(bS, hS.data(), bytesS);
+    if (KS > 1) {
+        cmd.begin();
+        zero_counters(&cmd, bW, bytesW);
+        cmd.submit_and_wait(d);
+    }
 
     const int KTP = (K / 32) / KS;
     uint64_t pa = aA, pb = aB, pws = aW, pc = aC, psc = aS;
@@ -107,16 +111,10 @@ int run_byte(int argc, char **argv) {
     const void *params[] = {&pa, &pb, &pws, &pc, &psc,
                             &pM, &pN, &pK, &pKTP, &pKS, &pL2};
 
-    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)(M / 128), (uint32_t)KS, 128,
-                    40960, 11, params};
+    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
+                    (uint32_t)KS, 128, 40960, 11, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
-
-    // Split-K: KS fp32 partial tiles, folded by the shipped reduce.
-    uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;
-    int32_t rks = KS;
-    const void *rparams[] = {&rws, &rc, &rmn, &rks};
-    VkCudaLaunchInfoNV ri = reduce_launch(fn_red, rparams, 4, rmn);
-    SplitK sk{&cmd, li, ri, KS > 1};
+    SplitK sk{&cmd, li, KS > 1};
 
     auto CK = (PFN_vkCmdCudaLaunchKernelNV)vkGetDeviceProcAddr(d.dev,
                                                              "vkCmdCudaLaunchKernelNV");

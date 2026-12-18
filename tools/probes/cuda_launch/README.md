@@ -382,7 +382,8 @@ The probe kernel is now a shipped MatMul route. Anatomy:
 
 - `tools/probes/cuda_launch/kernels/gemm_f16_swz.cu` — the device-only source
   (the probe harness stripped; entries renamed `vkop_gemm_f16_swz` /
-  `vkop_gemm_f16_red`). CMake compiles it to PTX at build time (nvcc, arch
+  `vkop_gemm_bf16_swz` / the quantized arms; the legacy `vkop_gemm_*_red`
+  entries are kept in the PTX but nothing dispatches them any more). CMake compiles it to PTX at build time (nvcc, arch
   `VKOP_CUDA_ARCH`, default sm_89) and `tools/ptx_to_header.py` embeds it as a
   C header, so no CUDA runtime is linked — the PTX is the artifact, the driver
   JITs it. Gated by `-DVKOP_CUDA_BRIDGE=ON` (needs nvcc at configure time);
@@ -409,25 +410,36 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   contract). The dense pair additionally takes `transB == 1`, i.e. B as the
   checkpoint's `[N, K]`; the byte/4-bit arms still require `transB == 0` (no
   `[N][K]` staging in those bodies). Gated at `VKOP_CUDA_MIN_ROWS` (default 128)
-  so decode keeps its GEMV. Split-K is enabled only when the `(N/128)*(M/128)` grid underfills
-  `VKOP_CUDA_FULL_GRID` (default 96 blocks ≈ 48 SM x 2 CTA), i.e. the skinny-M
-  lm_head shape — where the probe measured +51%. `VKOP_CUDA=0` turns the whole
-  route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` / `cuda_s8[_sk]` /
-  `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype. A separate **TMA arm** (dense
-  16-bit, `ks == 1`, `VKOP_CUDA_TMA=1`, sm_90+ builds only) can serve the same
-  shape; see "TMA staging" below. It keeps the same route tags because it is
-  still the fp16/bf16 dtype, not a new path.
+  so decode keeps its GEMV. Split-K is chosen per shape by
+  `cuda::gemm_f16_split_k` (`core/CudaBridge.hpp`), a pure wave-cost model
+  fitted on b3 against a full ks sweep (see its comment): it picks ks=3 for
+  128-256 and 512-640-row shapes, ks=1 where the tile grid already fills an
+  exact wave (384/768 rows) or the K loop is short (`K/32 < 16*ks`), and
+  ks=4/5 on very small grids. `VKOP_CUDA_FULL_GRID` overrides the model's
+  slot count (default 96 = 48 SM x 2 CTA) for A/B runs. `VKOP_CUDA=0` turns
+  the whole route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` /
+  `cuda_s8[_sk]` / `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype. A separate
+  **TMA arm** (dense 16-bit, `ks == 1`, `VKOP_CUDA_TMA=1`, sm_90+ builds only)
+  can serve the same shape; see "TMA staging" below. It keeps the same route
+  tags because it is still the fp16/bf16 dtype, not a new path.
 
 Two things the wiring had to get right, both invisible in the probe:
 
-1. **Split-K partials must be device-local.** The activation pool's scratch is
-   host-visible (PCIe); at a skinny-M shape the `ks*M*N*4` partial round trip
-   would dominate the GEMM (the probe measured host-visible at 11 TF/s against
-   58 device-local). The route keeps its own device-local `cuda_ws_` buffer.
-2. **The main and reduce launches need a barrier between them** — the reduce
-   reads the main kernel's fp32 partials. CudaBridge records it directly, since
-   it holds the raw handle; the op brackets the pair with its own barrier for
-   the graph.
+1. **Split-K is a single fused launch (no reduce kernel).** Each split of an
+   output tile serializes in its epilogue on a per-tile uint32 counter in
+   `ws` (`splitk_wait` / `splitk_read_add` / `splitk_release` in the kernel):
+   split z spins on an acquire load until z-1 released, reads the fp16/bf16
+   tile already in C, adds its fp32 sum, stores back and bumps the counter;
+   the last split resets it to 0. The old fp32-partials + `vkop_gemm_f16_red`
+   two-launch form was slower (its partial write + reduce cost more than the
+   tail wave) AND racy: two CUDA launches inside one command buffer are not
+   ordered by vkCmdPipelineBarrier. The `_red` entries remain in the PTX but
+   nothing dispatches them.
+2. **The counter workspace is device-local and zeroed once.** `cuda_ws_` is
+   `ceil(M/128)*(N/128)` uint32 words (not `ks*M*N*4` fp32), allocated
+   DEVICE-LOCAL and zeroed at allocation with vkCmdFillBuffer on a one-shot
+   command buffer. Because the kernel's last split resets every counter, a
+   buffer zeroed once stays valid across every later launch and replay round.
 
 **b3-validated (2026-12-10).** `bench_matmul` with `VKOP_MATMUL_ROUTE=1` picks
 `cuda_f16` / `cuda_f16_sk`, and the exact-equality probe (A all-ones, B[k][j] =
@@ -544,8 +556,11 @@ of `shaders/buffer/matmul_coop_i8.comp`). So after dequantization the mma is
   chunk.
 - the per-column scale folds into the **epilogue** (one multiply per output
   element, out of the K loop), which is the whole point of separating it. Split-K
-  is linear in the scale, so the fp16 reduce kernel sums the already-scaled fp32
-  partials unchanged — the byte dtypes reuse `vkop_gemm_f16_red`.
+  is linear in the scale, but the scale is applied only once, by the last
+  split: the quantized arms accumulate on the fp32 plane described above
+  (fp16 read-add lost 2-10% on cancelled partials), and the last split runs
+  `store_epi` with the scale on the summed plane. The nibble/NVFP4 and
+  int8xint8 arms use the same fp32 plane.
 
 The 8-bit mma (`m16n8k32`) is **not** used and would be the wrong tool: it needs
 *both* operands 8-bit, and the activation here is fp16. (Its fragment layout is
@@ -893,9 +908,9 @@ The fp16 instantiation is the shipped one and compiles to the same instructions
 (it is `gemm_byte_body<FMT, __half>` / `gemm_nib_body<FMT, __half>`, the old
 default-argument form). Seven new entries carry the bf16 form:
 `vkop_gemm_{s8,e4m3,e5m2,nvfp4,int4,uint4,nf4}_bf16_swz`. The host routes them
-via `GemmF16::act_bf16` -> `Module::qbf_idx`; **split-K selects the bf16 reduce**
-(`vkop_gemm_bf16_red`) too, because an fp16 reduce would store fp16 bytes into
-a bf16 buffer -- a silent wrong answer, not a crash.
+via `GemmF16::act_bf16` -> `Module::qbf_idx`. Split-K is fused in each body's
+epilogue (read-add of the previous split's tile in the SAME output element type),
+so no separate reduce entry is involved.
 
 **The engine gate had to open as well (nf4 / uint4).** A bridge arm is only
 reachable if the node survives `core/Bf16Gate.cpp::bf16_int8_weight_slot`, which

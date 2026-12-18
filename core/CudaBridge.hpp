@@ -38,9 +38,17 @@ class VulkanBuffer;
 namespace cuda {
 
 // C[M, N] = A[M, K] * B[K, N], 16-bit in, fp32 accumulate, 16-bit out,
-// row-major (transB == false). Split-K: the K axis is cut into `ks` slices,
-// each slice's block writes an fp32 partial into `ws` ([ks, M, N]), and a
-// second kernel sums the slices into C. ks == 1 skips the partials entirely
+// row-major (transB == false). Split-K is a SINGLE launch: the K axis is cut
+// into `ks` slices (uneven allowed -- the first (K/32)%ks slices take one extra
+// K tile); the slices of one output tile serialize in the epilogue on a per-tile
+// uint32 counter in `ws`. The dense 16-bit arm has split z wait for z-1, add
+// its fp32 sum onto the fp16/bf16 tile already in C, store it back and bump
+// the counter; the last split resets it to 0 (this matches cuBLAS's 128x128
+// split-K SASS). The quantized arms accumulate on a fp32 [M][N] plane after
+// the counter prefix instead (their partials are large and cancel, so fp16
+// read-add loses 2-10% relative error; see gemm_f16_ws_bytes). Both remove the
+// old second reduce launch (which also relied on vkCmdPipelineBarrier ordering
+// two CUDA launches, something the driver does not do). ks == 1 skips all of it
 // (the main kernel writes C directly).
 //
 // Two operand families:
@@ -78,7 +86,15 @@ enum class GemmDType { kF16, kBF16, kS8, kE4M3, kE5M2, kNvfp4, kInt4, kUint4, kN
 
 struct GemmF16 {
     VkDeviceAddress a = 0, b = 0, c = 0;
-    VkDeviceAddress ws = 0;  // [ks, M, N] fp32 partials; unused when ks == 1
+    // In-kernel split-K workspace: one uint32 counter per output tile
+    // (layout = blockIdx.y * gridDim.x + blockIdx.x, i.e.
+    // ceil(M/128) * (N/128) words), optionally followed by a fp32 [M][N]
+    // accumulation plane for the quantized arms (see gemm_f16_ws_bytes). It
+    // must be ZERO before the first launch and is only read/written when
+    // ks > 1; the last split of each tile resets its counter to 0, so a buffer
+    // zeroed once at allocation stays valid across replays and further
+    // launches. Unused (may be 0) when ks == 1.
+    VkDeviceAddress ws = 0;
     // Per-output-column dequant scale (fp32[N]) for the byte dtypes, the
     // [K/16][N] e4m3 block-scale table for NVFP4, or the [K/group][N] fp32
     // table for int4/uint4/nf4. The 16-bit dtypes ignore it (may be 0).
@@ -131,11 +147,11 @@ struct GemmF16 {
     VulkanBuffer *a_buf = nullptr, *b_buf = nullptr, *c_buf = nullptr;
 };
 
-// ---- tcgen05 pure-logic gates ---------------------------------------------
-// These two live OUTSIDE the VKOP_CUDA_BRIDGE switch below because they are
-// plain arithmetic: no device, no libcuda, no cubin. Keeping one definition
-// means the tests can pin them in either build, and the host gate can never
-// drift from a stub copy.
+// ---- pure-logic gates ------------------------------------------------------
+// These live OUTSIDE the VKOP_CUDA_BRIDGE switch below because they are plain
+// arithmetic: no device, no libcuda, no cubin. Keeping one definition means the
+// tests can pin them in either build, and the host gate can never drift from a
+// stub copy.
 
 // Shapes the tcgen05 kernel takes: a 256x256 output tile with a 64-deep K
 // stage, so M and N must be multiples of 256 and K of 64. ks is always 1 (the
@@ -218,6 +234,104 @@ struct AttnDecodeF16 {
     float vscale = 1.f;  // V dequant scale (1.0 for a plain fp16 cache)
 };
 
+// Split-K choice for the cp.async GEMM (pure arithmetic: no device state, so
+// the tests pin it and the gate in Matmul cannot drift from it). Returns ks in
+// [1, 8].
+//
+// This replaces the old "fill the grid to 96 blocks" loop, which over-split
+// (it picked ks=8 for 256x4096x4096 and ks=2/3 where the K loop was cut too
+// short). The model is wave-based on `slots` concurrent CTAs (96 on b3:
+// 48 SMs x 2 CTA/SM). With T = (N/128) * ceil(M/128) output tiles and
+// kt = K/32 K tiles per column:
+//
+//   blocks = T * ks, full = blocks / slots, rem = blocks % slots
+//   F(rem) = 0            if rem == 0   (exact full wave)
+//            0.7          if rem <= slots/2  (half wave: one CTA per SM)
+//            0.95         otherwise          (two CTAs on most SMs)
+//   cost(ks) = (full + F(rem)) * (kt / ks + 2) + 4 * (ks - 1)
+//
+//   * kt/ks + 2 is the per-CTA time: the K loop plus 2 K-tiles of fixed
+//     prologue/epilogue (weight staging setup, the store epilogue).
+//   * 4*(ks-1) is the serialized chain: each split past z=0 waits for the
+//     previous split's release, reads its fp16 tile back, adds and stores
+//     (roughly 4 K-tiles of work each). This is why very small grids stop at
+//     ks=4/5 instead of 8.
+//   * Split-K is refused when a split gets fewer than 16 K tiles
+//     (kt < 16*ks): a short K loop is memory-bound, and cutting it further
+//     only grows the chain (measured: 128x4096x512, kt=16, ks=1 wins).
+//
+// Fitted on b3 (random operands, interleaved with cuBLAS in one process,
+// l2swiz=16, ks sweep 1..8 in one process) over 33 shapes x 4-8 ks values.
+// The predicted ks is the measured best on 24 of 33 shapes; the remaining
+// misses are ties or near-ties (<2.3%), 128x1024x2048 (picks 3 vs best 4,
+// +10.6%), and tiny grids that pick ks=5 where ks=4 was measured (ks=5 was
+// not swept there, the 4/6 curve is flat: e.g. 128x1024x4096 ks=4 1.66x,
+// ks=6 1.68x). Fused kernel / cuBLAS at the picked ks
+// (4096-deep K unless noted):
+//   M=128  T=32  ks=3 1.08x   (ks=1 1.83x, ks=2 1.36x, ks=4 1.47x)
+//   M=256  T=64  ks=3 1.08x   (ks=1 1.38x)
+//   M=384  T=96  ks=1 1.01x   (ks=3 1.14x)
+//   M=512  T=128 ks=3 1.09x   (ks=1 1.52x, ks=2 1.20x, ks=4 1.31x)
+//   M=640  T=160 ks=3 1.09x   (ks=1 1.18x)
+//   M=768  T=192 ks=1 0.96x
+//   M=1024 T=256 ks=3 1.11x   (ks=1 1.12x -- tie)
+//   M=2048 T=512 ks=3 1.12x   (ks=1 1.15x -- tie)
+//   M=4096 T=1024 ks=1 1.02x  (ks=3 1.13x)
+//   M=128  N=4096 K=512 ks=1 1.22x (ks=3 1.57x; kt=16)
+//   M=128  N=1024 K=4096 ks=5      (ks=4 best, 1.66 vs ks=1 4.08x)
+// Model check: 384 rows (T=96) and 768 rows (T=192) land on exact full waves
+// at ks=1 and stay there; the T=96/T=192/T=1024 shapes are the ks=1 anchors.
+inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
+    if (M <= 0 || N <= 0 || K <= 0) return 1;
+    if (N % 128 || K % 32) return 1;
+    if (slots <= 0) slots = 96;
+    const long tiles = (long)(N / 128) * (long)((M + 127) / 128);
+    const int ktiles = K / 32;
+    if (tiles <= 0 || ktiles <= 0) return 1;
+    const long half = slots / 2;
+    auto cost = [&](int ks) -> double {
+        const long blocks = tiles * (long)ks;
+        const long full = blocks / slots;
+        const long rem = blocks % slots;
+        const double f = rem == 0 ? 0.0 : (rem <= half ? 0.7 : 0.95);
+        return ((double)full + f) * ((double)ktiles / (double)ks + 2.0) +
+               4.0 * (double)(ks - 1);
+    };
+    const double c1 = cost(1);
+    int best = 1;
+    double best_cost = c1;
+    const int maxks = ktiles < 8 ? ktiles : 8;
+    for (int ks = 2; ks <= maxks; ks++) {
+        if (ktiles < 16 * ks) break; // too few K tiles per split
+        const double c = cost(ks);
+        if (c < best_cost) {
+            best_cost = c;
+            best = ks;
+        }
+    }
+    return best;
+}
+
+// Bytes of split-K workspace `ws` for an M x N output at `ks` splits.
+// Layout is always the per-tile counters first (ceil(M/128)*(N/128) uint32),
+// which is all the dense 16-bit arm needs. The QUANTIZED arms (byte weight,
+// nibble / NVFP4, int8xint8) additionally keep one fp32 [M][N] accumulation
+// plane right after the counters: their split partials can be O(100..1000)
+// while the output is O(1), so accumulating in fp16 (the dense arm's
+// cuBLAS-matching read-add) costs 2-10% relative error on the cancelled
+// output; see splitk_plane_accumulate in gemm_f16_swz.cu. The plane needs no
+// zeroing (split 0 initializes it).
+inline size_t gemm_f16_ws_bytes(int M, int N, int ks, bool quantized) {
+    if (ks <= 1 || M <= 0 || N <= 0) return 0;
+    const size_t tiles = (size_t)(N / 128) * (size_t)((M + 127) / 128);
+    // The kernel indexes Ws as float*: counters occupy the first `tiles`
+    // floats, the plane starts at float index `tiles` (see Ws + gridDim.x*
+    // gridDim.y in gemm_f16_swz.cu).
+    size_t bytes = tiles * sizeof(uint32_t);
+    if (quantized) bytes += (size_t)M * (size_t)N * sizeof(float);
+    return bytes;
+}
+
 #if defined(VKOP_CUDA_BRIDGE)
 // The bridge is usable: this build embedded the PTX and this device exposes
 // one of the two extensions that load a CUDA module -- VK_NV_cuda_kernel_launch
@@ -266,9 +380,12 @@ bool tcgen05_available(VulkanDevice *dev);
 bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
 
 // Shapes the fp16 swizzled GEMM takes. Both tiles are 128x128 and the K stage
-// is 32, so M % 128, N % 128, K % 32, and the split-K cut (K/32) % ks == 0.
-// ks in [1, 8]. The kernel is a prefill shape: it wants enough rows that the
-// (N/128)*(M/128)*ks grid fills the machine (see the split-K rule below).
+// is 32, so N % 128 == 0 and K % 32 == 0; M may leave a remainder (the kernel
+// masks the tail). Split-K takes ks in [1, 8] and needs at least one K tile per
+// split (K/32 >= ks); the cut need not divide K -- the first (K/32) % ks splits
+// take one extra K tile, so ks=3 works at K=4096 (128 tiles -> 43/43/42), the
+// same z=3 cuBLAS picks there. The M tail is allowed with any ks: the epilogue
+// read-add and store both mask rows against rows_left.
 bool gemm_f16_eligible(int M, int N, int K, int ks);
 
 // Records the launch(es) on `cmd`. `cmd` must already be recording (the op's

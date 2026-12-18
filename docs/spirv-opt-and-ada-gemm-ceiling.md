@@ -1892,6 +1892,51 @@ Two distinct causes:
 Everything above is shape-dependent routing, not a schedule problem: the
 4096^3 / 768-row numbers are already 0.99-1.03x.
 
+### Update (2026-12-17): fused single-launch split-K closes the thin-M gap
+
+The two-bullet diagnosis above was right about the cause and wrong about the
+fix: split-K did NOT need a new tile geometry, it needed the reduction folded
+into the epilogue of the SAME 128x128 kernel. That is now shipped: the K axis
+is cut into `ks` uneven slices (the first `(K/32)%ks` slices take one extra K
+tile, so ks=3 divides 128 K tiles 43/43/42 like cuBLAS), splits of one output
+tile serialize in the epilogue on a per-tile uint32 counter in `ws` (spin on
+acquire load until z-1 released, read-add the previous split's fp16/bf16 tile
+already in C, store back, release; last split resets the counter to 0), and
+there is no reduce launch and no vkCmdPipelineBarrier between two CUDA
+launches (the driver does not order those -- the old two-launch form was also
+racy).
+
+`gemm_f16_split_k` (`core/CudaBridge.hpp`) picks ks per shape with a wave-cost
+model on 96 CTA slots (48 SM x 2 CTA): `(full + F(rem)) * (kt/ks + 2) + 4*(ks-1)`,
+where F(rem) is 0 / 0.7 / 0.95 for an empty / half-filled / nearly-full partial
+wave, `kt = K/32`, and splits need at least 16 K tiles (`kt >= 16*ks`). The
+model predicts the measured best ks on 24/33 swept shapes; the rest are ties
+except 128x1024x2048 (ks 3 vs 4, +10.6%).
+
+Measured on b3 (idle GPU, random operands, interleaved with cuBLAS in one
+process, l2swiz=16), fused single-launch kernel / cuBLAS:
+
+| M x N x K | picked ks | fused/cuBLAS | ks=1/cuBLAS |
+|---|---|---|---|
+| 128x4096x4096 | 3 | **1.08** | 1.83 |
+| 256x4096x4096 | 3 | **1.08** | 1.38 |
+| 384x4096x4096 | 1 | **1.01** | 1.01 |
+| 512x4096x4096 | 3 | **1.09** | 1.52 |
+| 640x4096x4096 | 3 | **1.09** | 1.18 |
+| 768x4096x4096 | 1 | **0.96** | 0.96 |
+| 1024x4096x4096 | 3 | **1.11** | 1.12 |
+| 2048x4096x4096 | 3 | **1.12** | 1.15 |
+| 4096x4096x4096 | 1 | **1.02** | 1.02 |
+| 128x4096x512 | 1 | 1.22 | 1.22 (short K) |
+| 128x1024x4096 | 5 | ~1.7 | 4.08 |
+
+So the thin-M rows that needed 256x128 (128-256 rows) and the 512-row z=3 case
+are now within 8-9% of cuBLAS with the same 128x128 kernel; the remaining
+>1.1x rows are small-K shapes (memory-bound, where split-K does not help) and
+very tiny grids (T=1-4, where cuBLAS's launch overhead floor is ~0.011 ms vs
+our ~0.039 ms). Correctness: 0 bad on 128..2048 rows and on M tails
+(2050/129/672/1151 rows at ks 2/3/4/8).
+
 ## Reproducing the cuBLAS table
 
 `lt2.cu` and `mma_peak.cu` are in the session scratch dir, not the tree;

@@ -6,9 +6,9 @@
 //   dtype_probe <gemm.ptx> [M] [N] [K] [ks] [f16|bf16] [l2swiz]
 //
 // It exercises both dtypes and both the ks==1 (direct fp16/bf16 write) and
-// ks>1 (fp32 partials + reduce) paths, and reports bit-level error against a
-// host reference computed from the SAME rounded operands, so the comparison is
-// exact modulo accumulation order.
+// ks>1 (single-launch fused split-K on per-tile counters) paths, and reports
+// bit-level error against a host reference computed from the SAME rounded
+// operands, so the comparison is exact modulo accumulation order.
 #include "nvx_probe_common.hpp"
 #include "nvx_probe_registry.hpp"
 
@@ -27,8 +27,8 @@ int run_dtype(int argc, char **argv) {
     const int l2swiz = argc > 7 ? atoi(argv[7]) : 0;
     std::vector<char> ptx = slurp(ptx_path);
 
-    if (M % 128 || N % 128 || K % 32 || (K / 32) % KS) {
-        printf("bad shape for the kernel tile (M%%128 N%%128 K%%32 (K/32)%%ks)\n");
+    if (N % 128 || K % 32 || KS < 1 || KS > 8 || (K / 32) < KS) {
+        printf("bad shape for the kernel tile (N%%128 K%%32 1<=ks<=8 ks<=K/32)\n");
         return 1;
     }
 
@@ -41,13 +41,10 @@ int run_dtype(int argc, char **argv) {
     if (!m.create(d, ptx)) return 1;
 
     VkCudaFunctionNV fn_gemm = m.fn(d, bf16 ? "vkop_gemm_bf16_swz" : "vkop_gemm_f16_swz");
-    VkCudaFunctionNV fn_red =
-        KS > 1 ? m.fn(d, bf16 ? "vkop_gemm_bf16_red" : "vkop_gemm_f16_red")
-               : VK_NULL_HANDLE;
 
     const VkDeviceSize bytesA = (VkDeviceSize)M * K * 2, bytesB = (VkDeviceSize)K * N * 2,
                        bytesC = (VkDeviceSize)M * N * 2,
-                       bytesW = (VkDeviceSize)KS * M * N * 4;
+                       bytesW = counter_bytes(M, N);
     VkDeviceMemory mA, mB, mC, mW = VK_NULL_HANDLE;
     VkBuffer bA = mk_device(d, bytesA, &mA), bB = mk_device(d, bytesB, &mB),
              bC = mk_device(d, bytesC, &mC);
@@ -81,21 +78,23 @@ int run_dtype(int argc, char **argv) {
     };
     upload(bA, hA.data(), bytesA);
     upload(bB, hB.data(), bytesB);
+    if (KS > 1) {
+        // Zero the per-tile counters once (last split resets them after each
+        // launch, so one fill covers this probe's single launch).
+        cmd.begin();
+        zero_counters(&cmd, bW, bytesW);
+        cmd.submit_and_wait(d);
+    }
 
     const int KTP = (K / 32) / KS;
     uint64_t pa = aA, pb = aB, pws = aW, pc = aC;
     int32_t pM = M, pN = N, pK = K, pKTP = KTP, pKS = KS, pL2 = l2swiz;
     const void *params[] = {&pa, &pb, &pws, &pc, &pM, &pN, &pK, &pKTP, &pKS, &pL2};
 
-    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)(M / 128), (uint32_t)KS, 128,
-                    32768, 10, params};
+    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
+                    (uint32_t)KS, 128, 32768, 10, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
-
-    uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;
-    int32_t rks = KS;
-    const void *rparams[] = {&rws, &rc, &rmn, &rks};
-    VkCudaLaunchInfoNV ri = reduce_launch(fn_red, rparams, 4, rmn);
-    SplitK sk{&cmd, li, ri, KS > 1};
+    SplitK sk{&cmd, li, KS > 1};
 
     auto CK = (PFN_vkCmdCudaLaunchKernelNV)vkGetDeviceProcAddr(d.dev,
                                                              "vkCmdCudaLaunchKernelNV");

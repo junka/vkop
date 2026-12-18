@@ -69,19 +69,22 @@ int main() {
         int ks = 1;
         if (blk1 < 96) {
             for (int c = 8; c >= 2; c--)
-                if (blk1 * c >= 96 && (s.K / BK) % c == 0) { ks = c; break; }
+                if (blk1 * c >= 96 && (s.K / BK) >= c) { ks = c; break; }
         }
+        // Fused split-K counters (zeroed once) + quantized fp32 plane.
+        const size_t tiles = (size_t)(s.N / 128) * (size_t)(s.M / 128);
+        const size_t ws_bytes =
+            tiles * sizeof(unsigned) + (size_t)s.M * s.N * sizeof(float);
         float *dWs = nullptr;
-        if (ks > 1) cudaMalloc((void **)&dWs, (size_t)ks * s.M * s.N * 4);
+        if (ks > 1) {
+            cudaMalloc((void **)&dWs, ws_bytes);
+            cudaMemset(dWs, 0, tiles * sizeof(unsigned));
+            cudaDeviceSynchronize();
+        }
         auto shipped = [&](int kk) {
             vkop_gemm_s8_swz<<<dim3(s.N / 128, s.M / 128, kk), WARPS * 32,
                                40960>>>(dAf, dBb, dWs, dC, dS, s.M, s.N, s.K,
                                         s.K / BK / kk, kk, 16);
-            if (kk > 1) {
-                const size_t mn = (size_t)s.M * s.N;
-                vkop_gemm_f16_red<<<(unsigned)((mn + 255) / 256), 256>>>(
-                    dWs, dC, (unsigned long long)mn, kk);
-            }
         };
         const float t_shipped = timeit([&] { shipped(ks); }, s, reps);
         const float t_shipped1 = timeit([&] { shipped(1); }, s, reps);

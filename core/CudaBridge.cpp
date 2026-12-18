@@ -962,22 +962,23 @@ bool supported(VulkanDevice *dev) {
 bool gemm_f16_eligible(int M, int N, int K, int ks) {
     if (M <= 0 || N <= 0 || K <= 0)
         return false;
-    // M may leave a remainder: the kernel pads it to whole 128-row tiles, zeros
-    // the staging of the invalid rows and writes only the valid ones back, so
-    // grid.y is ceil(M/128) and each arm's epilogue masks its tail. N and K
-    // still have to tile exactly -- N has no remainder path (a partial column
-    // block would need B and every epilogue masked), and K is a stage count.
+    // Both tiles are 128x128 and the K stage is 32. N and K still have to tile
+    // exactly (N has no remainder path, K is a stage count); M may leave a
+    // remainder: the kernel pads it to whole 128-row tiles, zeros the staging
+    // of the invalid rows and masks both the epilogue store and the split-K
+    // read-add against rows_left.
     //
-    // The tail path carries a per-issue branch and predicate, so split-K is
-    // refused with it: the partials table is [ks, M, N] and masking it per
-    // split is a cost no measured shape needed. A tail therefore runs ks=1.
+    // Split-K is a single launch (see CudaBridge.hpp): each split past z=0
+    // waits on the per-tile counter in `ws`, reads the previous split's
+    // fp16/bf16 tile from C, adds and stores back; the last split resets the
+    // counter. The cut need not divide K -- the first (K/32) % ks splits take
+    // one extra K tile -- so the only K requirement is at least one K tile per
+    // split (K/32 >= ks).
     if (N % kTileN || K % kTileK)
         return false;
     if (ks < 1 || ks > 8)
         return false;
-    if ((M % kTileM) && ks != 1)
-        return false;
-    if ((K / kTileK) % ks)
+    if (K / kTileK < ks)
         return false;
     return true;
 }
@@ -1163,7 +1164,11 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
                                  &pM,  &pN,  &pK,   &pKTP, &pKS, &pL2};
     const bool s8x8 = g.dtype == GemmDType::kS8xS8;
 
-    // Main kernel: grid (N/128, M/128, ks).
+    // Main kernel: grid (N/128, ceil(M/128), ks). When ks > 1 the splits of
+    // one output tile serialize inside the epilogue through the per-tile
+    // counters in `ws` (the last split resets its counter), so split-K is a
+    // single launch -- no reduce kernel and no pipeline barrier between two
+    // CUDA launches (the driver does not order those).
     Launch li;
     li.gx = (uint32_t)(g.N / kTileN);
     li.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
@@ -1177,39 +1182,6 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.params = s8x8 ? params_s8x8 : nib ? params_nib : byte ? params_byte
                                          : params16;
     m->launch(cmd, fn, li);
-
-    if (g.ks > 1) {
-        // The reduce reads the main kernel's fp32 partials: order them. The
-        // launch inside a Vulkan command buffer is just another dispatch to the
-        // barrier system, but CudaBridge has only the raw handle, so this is a
-        // plain full barrier (the op brackets the pair with its own barrier for
-        // the graph, this one is the intra-pair dependency).
-        VkMemoryBarrier mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-        // Reduction: sum the ks fp32 partials into fp16 C. One element per
-        // thread. The reduce is a flat elementwise sum -- the swizzle lives in
-        // the main kernel's tile mapping and does not reach here.
-        const size_t mn = (size_t)g.M * (size_t)g.N;
-        uint64_t pws2 = g.ws, pc2 = g.c;
-        uint64_t pmn = mn;
-        int32_t pKS2 = g.ks;
-        // 4 args for every dtype: the bf16 reduce entry carries the same
-        // signature as the fp16 one, so one rparams array serves both.
-        const void *rparams[] = {&pws2, &pc2, &pmn, &pKS2};
-        constexpr int kRedThreads = 256;
-        Launch ri;
-        ri.gx = (uint32_t)((mn + kRedThreads - 1) / kRedThreads);
-        ri.bx = kRedThreads;
-        ri.smem = 0;
-        ri.param_count = sizeof(rparams) / sizeof(rparams[0]);
-        ri.params = rparams;
-        m->launch(cmd, m->red_handle(g.dtype, g.act_bf16), ri);
-    }
 }
 
 // ---- decode attention (q_len == 1) ----------------------------------------

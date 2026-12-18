@@ -436,46 +436,46 @@ struct GemmLaunch {
 // absent, which is a capability fact, not a failure.
 constexpr int kSkip = 3;
 
-// Assemble the gmem side of a 128x128-tiled GEMM over an optional split-K.
-// `split_k_reduce` is the shipped vkop_gemm_f16_red / bf16_red: when KS > 1 the
-// GEMM writes KS fp32 partial tiles and the reduce folds them, guarded by a
-// full memory barrier because they are separate dispatches.
+// Single-launch split-K: when KS > 1 the kernel serializes the splits of one
+// output tile on a per-tile uint32 counter in Ws (wait for z-1, read-add the
+// fp16 tile, store, release; the last split resets it to 0). `ws_tiles` is the
+// tile count (N/128 * ceil(M/128)); the counter buffer must be zeroed ONCE
+// before the first launch (zero_counters), not per launch.
 struct SplitK {
     Cmd *cmd;
-    VkCudaLaunchInfoNV li, ri;
+    VkCudaLaunchInfoNV li;
     bool on;
 
     void record(PFN_vkCmdCudaLaunchKernelNV CK) {
         CK(cmd->cb, &li);
-        if (!on) return;
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-        vkCmdPipelineBarrier(cmd->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-        CK(cmd->cb, &ri);
     }
 };
 
-// The reduce launch is identical across the probes (grid sized from the element
-// count, 256 threads, no smem); only the parameter count varies, because the
-// nibble probes pass l2swiz as a fifth argument. `params` must outlive the
-// launch record, so callers keep it in main's frame.
-inline VkCudaLaunchInfoNV reduce_launch(VkCudaFunctionNV f, const void **params,
-                                       uint32_t nparams, uint64_t mn) {
-    VkCudaLaunchInfoNV ri{VK_STRUCTURE_TYPE_CUDA_LAUNCH_INFO_NV};
-    ri.function = f;
-    ri.gridDimX = (uint32_t)((mn + 255) / 256);
-    ri.gridDimY = 1;
-    ri.gridDimZ = 1;
-    ri.blockDimX = 256;
-    ri.blockDimY = 1;
-    ri.blockDimZ = 1;
-    ri.sharedMemBytes = 0;
-    ri.paramCount = nparams;
-    ri.pParams = params;
-    return ri;
+// Zero a counter buffer with vkCmdFillBuffer on the probe's command buffer
+// (call between begin() and submit_and_wait, before the GEMM launch).
+inline void zero_counters(Cmd *cmd, VkBuffer ws, VkDeviceSize bytes) {
+    vkCmdFillBuffer(cmd->cb, ws, 0, bytes, 0u);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+}
+
+// Bytes a split-K counter workspace needs for an M x N output: one uint32 per
+// 128x128 tile. This is the DENSE 16-bit arm's layout (fp16 read-add).
+inline VkDeviceSize counter_bytes(int M, int N) {
+    return (VkDeviceSize)((N / 128) * ((M + 127) / 128)) * sizeof(uint32_t);
+}
+
+// Workspace for the QUANTIZED arms (byte weight, nibble / NVFP4, int8xint8):
+// the same counter prefix followed by one fp32 [M][N] accumulation plane (see
+// splitk_plane_accumulate in gemm_f16_swz.cu). Zero the whole workspace once
+// (zero_counters(cmd, bW, bytesW)): any later launch that reuses the buffer has
+// its counters inside the zeroed prefix; split 0 overwrites the plane anyway.
+inline VkDeviceSize plane_ws_bytes(int M, int N) {
+    return counter_bytes(M, N) + (VkDeviceSize)M * N * sizeof(float);
 }
 
 } // namespace nvx

@@ -43,9 +43,9 @@ int run_nib(int argc, char **argv) {
 
     // A scale row must cover a whole BK=32 stage: group 16 (NVFP4) and 32/64/...
     // (the group formats, group_size % 32 == 0) both divide 32.
-    if (M % 128 || N % 128 || K % 32 || (K / 32) % KS ||
+    if (N % 128 || K % 32 || KS < 1 || KS > 8 || (K / 32) < KS ||
         (K % group) || (32 % group)) {
-        printf("bad shape (M%%128 N%%128 K%%32 (K/32)%%ks K%%group 32%%group)\n");
+        printf("bad shape (N%%128 K%%32 1<=ks<=8 ks<=K/32 K%%group 32%%group)\n");
         return 1;
     }
 
@@ -62,7 +62,6 @@ int run_nib(int argc, char **argv) {
                         : FMT == kFmtInt4  ? "vkop_gemm_int4_swz"
                                            : "vkop_gemm_nvfp4_swz";
     VkCudaFunctionNV fn_gemm = m.fn(d, gname);
-    VkCudaFunctionNV fn_red = KS > 1 ? m.fn(d, "vkop_gemm_f16_red") : VK_NULL_HANDLE;
 
     const int ngrp = K / group;                                  // scale table rows
     const bool is_nv = FMT == kFmtNvfp4;
@@ -73,7 +72,7 @@ int run_nib(int argc, char **argv) {
     const VkDeviceSize bytesB = (VkDeviceSize)K * (N / 2);      // packed nibbles
     const VkDeviceSize bytesG = 4;                              // one fp32
     const VkDeviceSize bytesC = (VkDeviceSize)M * N * 2;
-    const VkDeviceSize bytesW = (VkDeviceSize)KS * M * N * 4;
+    const VkDeviceSize bytesW = plane_ws_bytes(M, N);
     VkDeviceMemory mA, mB, mC, mS, mG, mW = VK_NULL_HANDLE;
     VkBuffer bA = mk_device(d, bytesA, &mA), bB = mk_device(d, bytesB, &mB),
              bC = mk_device(d, bytesC, &mC), bS = mk_device(d, bytesS, &mS),
@@ -140,6 +139,11 @@ int run_nib(int argc, char **argv) {
     upload(bB, hB.data(), bytesB);
     upload(bS, hS.data(), bytesS);
     upload(bG, hG.data(), bytesG);
+    if (KS > 1) {
+        cmd.begin();
+        zero_counters(&cmd, bW, bytesW);
+        cmd.submit_and_wait(d);
+    }
 
     const int KTP = (K / 32) / KS;
     uint64_t pa = aA, pb = aB, pws = aW, pc = aC, psc = aS, pgs = aG;
@@ -148,15 +152,10 @@ int run_nib(int argc, char **argv) {
     const void *params[] = {&pa, &pb, &pws, &pc,  &psc, &pgs, &pM,
                             &pN, &pK, &pKTP, &pKS, &pL2, &pGrp};
 
-    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)(M / 128), (uint32_t)KS, 128,
-                    36864, 13, params};
+    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
+                    (uint32_t)KS, 128, 36864, 13, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
-
-    uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;
-    int32_t rks = KS, rl2 = l2swiz;
-    const void *rparams[] = {&rws, &rc, &rmn, &rks, &rl2};
-    VkCudaLaunchInfoNV ri = reduce_launch(fn_red, rparams, 5, rmn);
-    SplitK sk{&cmd, li, ri, KS > 1};
+    SplitK sk{&cmd, li, KS > 1};
 
     auto CK = (PFN_vkCmdCudaLaunchKernelNV)vkGetDeviceProcAddr(d.dev,
                                                              "vkCmdCudaLaunchKernelNV");

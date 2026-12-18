@@ -6212,12 +6212,15 @@ class MatMulBuffer : public BufferFactory {
                         a_index);
             return false;
         }
-        // Split-K only when the (N/128)*(M/128) grid underfills the machine:
-        // at a full grid the partial + reduce round trip costs ~15-20%, and it
-        // only pays where the K loop is long but there are too few blocks
-        // (tall-N skinny-M, the lm_head shape). 2*(SMs) is the fill point for
-        // 2 CTAs/SM; 96 is a conservative default (48-SM Ada), overridable.
-        static const int blocks_floor = [] {
+        // Split-K choice: the wave-cost model in CudaBridge.hpp
+        // (gemm_f16_split_k), fitted on b3 against a full ks sweep (see its
+        // comment for the model and the measured table). It replaces the old
+        // "fill the grid to 96 blocks" loop, which picked ks=8 for
+        // 256x4096x4096 and left 512/640-row shapes (blocks1=128/160, just
+        // over the floor) on ks=1 at ~1.2-1.5x cuBLAS. `slots` is 96 (48 SMs
+        // x 2 CTA/SM on b3); VKOP_CUDA_FULL_GRID overrides it for A/B runs
+        // (kept under the old name).
+        static const int sk_slots = [] {
             const char *e = std::getenv("VKOP_CUDA_FULL_GRID");
             return e ? std::atoi(e) : 96;
         }();
@@ -6226,25 +6229,12 @@ class MatMulBuffer : public BufferFactory {
         int ks = 1;
         // int8 x int8 almost never splits K: measured on b3, ks=2/4/8 lose to
         // ks=1 at every shape but 128x2048 (0.030 vs 0.034), and its whole win
-        // is the small-grid band -- adding a reduce pass there is what the byte
-        // arm already does and is why it needs split-K. Keep the one shape that
-        // gained, and only when the K-depth leaves >= 2 K-tiles per split.
-        // An M tail runs ks=1: the eligibility gate refuses a split there (its
-        // partials table would need per-split row masking).
+        // is the small-grid band -- the byte arm already uses split-K there.
+        // Keep the one shape that gained (an M tail stays ks=1 for this arm:
+        // unmeasured, and the one-shape rule was fitted without one).
         const bool m_tail = (rows % 128) != 0;
         if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
-        else if (!s8x8_ok && !m_tail && blocks1 < blocks_floor) {
-            // Fill the grid without cutting a split below one K tile stage
-            // (K/32 % ks == 0) or past the kernel's 8-split ceiling.
-            for (int cand = 8; cand >= 2; cand--) {
-                if (cuda::gemm_f16_eligible(rows, n, k, cand) &&
-                    (long)(n / 128) * (long)((rows + 127) / 128) * cand >=
-                        blocks_floor) {
-                    ks = cand;
-                    break;
-                }
-            }
-        }
+        else if (!s8x8_ok) ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots);
         if (!cuda::gemm_f16_eligible(rows, n, k, ks)) return false;
 
         cuda::GemmF16 g;
@@ -6376,18 +6366,39 @@ class MatMulBuffer : public BufferFactory {
         }
 
         if (ks > 1) {
-            // The fp32 partials are written by the GEMM and read by the reduce
-            // kernel inside the same recording, so they must be DEVICE-LOCAL:
-            // the activation pool's scratch is host-visible (PCIe), and at a
-            // skinny-M shape the ks*M*N*4 partial round trip would dwarf the
-            // GEMM itself (the probe measured host-visible buffers at 11 TF/s
-            // against 58 device-local). A dedicated buffer, not the pool.
-            const size_t ws_bytes = (size_t)ks * rows * (size_t)n * sizeof(float);
+            // Fused split-K (single launch): `ws` starts with one uint32
+            // counter per output tile, ceil(M/128)*(N/128) words, which each
+            // split's epilogue bumps and its last split resets to 0, so a
+            // buffer zeroed once at allocation stays valid across every later
+            // launch and replay. The quantized arms (byte weight, nibble /
+            // NVFP4, int8xint8) append a fp32 [M][N] accumulation plane after
+            // the counters, because their split partials are large and cancel
+            // (fp16 read-add lost 2-10% relative error there); the dense
+            // 16-bit arm accumulates in fp16 like cuBLAS's own split-K SASS.
+            // See gemm_f16_ws_bytes in CudaBridge.hpp. Must be DEVICE-LOCAL
+            // (the kernel spins on acquire loads of the counters). Grow-only
+            // across rounds; only a new allocation needs a synchronous zero.
+            const bool quantized = !dense16;
+            const size_t ws_bytes =
+                cuda::gemm_f16_ws_bytes(rows, n, ks, quantized);
             if (!cuda_ws_ || cuda_ws_bytes_ < ws_bytes) {
                 cuda_ws_ = std::make_shared<VulkanBuffer>(
                     m_dev_, ws_bytes, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (!cuda_ws_) return false;
+                // Zero the whole workspace once: every counter of any later
+                // shape that fits this buffer is inside the filled prefix, and
+                // the plane is overwritten by split 0 anyway. `m_cmd_` is still
+                // being recorded and cannot be submitted here, so borrow the
+                // pool and wait.
+                VulkanCommandBuffer zero_cmd(m_cmd_->getCommandPool());
+                zero_cmd.begin();
+                cuda_ws_->fillBuffer(zero_cmd.get(), 0, ws_bytes);
+                zero_cmd.end();
+                zero_cmd.submit(m_dev_->getComputeQueue());
+                zero_cmd.wait();
                 cuda_ws_bytes_ = ws_bytes;
+                set_did_host_work_last_round(true);
             }
             if (!cuda_ws_) return false;
             g.ws = cuda_ws_->getDeviceAddress();
@@ -7352,9 +7363,10 @@ class MatMulBuffer : public BufferFactory {
     int da_ks_n_ = 0;
     std::vector<uint32_t> da_words_hdr_;
     size_t scratch_bytes_ = 0;
-    // CUDA bridge split-K partials (fp32 [ks, M, N]). A dedicated DEVICE-LOCAL
-    // buffer, not the activation pool's scratch, which is host-visible -- see
-    // try_cuda. Grow-only across rounds.
+    // CUDA bridge split-K counters: one uint32 per 128x128 output tile
+    // (ceil(M/128)*(N/128) words), zeroed once at allocation and reset by the
+    // kernel's last split after each launch. A dedicated DEVICE-LOCAL buffer
+    // (the kernel spins on acquire loads). Grow-only across rounds.
     std::shared_ptr<VulkanBuffer> cuda_ws_;
     size_t cuda_ws_bytes_ = 0;
     // Tile-split-K's own K range for THIS dispatch, staged into the scratch

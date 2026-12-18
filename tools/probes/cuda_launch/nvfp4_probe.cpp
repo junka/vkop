@@ -32,8 +32,9 @@ int run_nvfp4(int argc, char **argv) {
     std::vector<char> ptx = slurp(ptx_path);
 
     // NVFP4's scale row covers a whole BK=32 stage.
-    if (M % 128 || N % 128 || K % 32 || (K / 32) % KS || (K % 16) || (32 % 16)) {
-        printf("bad shape (M%%128 N%%128 K%%32 (K/32)%%ks K%%16)\n");
+    if (N % 128 || K % 32 || KS < 1 || KS > 8 || (K / 32) < KS ||
+        (K % 16) || (32 % 16)) {
+        printf("bad shape (N%%128 K%%32 1<=ks<=8 ks<=K/32 K%%16)\n");
         return 1;
     }
 
@@ -45,14 +46,13 @@ int run_nvfp4(int argc, char **argv) {
     if (!m.create(d, ptx)) return 1;
 
     VkCudaFunctionNV fn_gemm = m.fn(d, "vkop_gemm_nvfp4_swz");
-    VkCudaFunctionNV fn_red = KS > 1 ? m.fn(d, "vkop_gemm_f16_red") : VK_NULL_HANDLE;
 
     const VkDeviceSize bytesA = (VkDeviceSize)M * K * 2;
     const VkDeviceSize bytesB = (VkDeviceSize)K * (N / 2);      // packed nibbles
     const VkDeviceSize bytesS = (VkDeviceSize)(K / 16) * N;     // e4m3 block bytes
     const VkDeviceSize bytesG = 4;                              // one fp32
     const VkDeviceSize bytesC = (VkDeviceSize)M * N * 2;
-    const VkDeviceSize bytesW = (VkDeviceSize)KS * M * N * 4;
+    const VkDeviceSize bytesW = plane_ws_bytes(M, N);
     VkDeviceMemory mA, mB, mC, mS, mG, mW = VK_NULL_HANDLE;
     VkBuffer bA = mk_device(d, bytesA, &mA), bB = mk_device(d, bytesB, &mB),
              bC = mk_device(d, bytesC, &mC), bS = mk_device(d, bytesS, &mS),
@@ -112,6 +112,11 @@ int run_nvfp4(int argc, char **argv) {
     upload(bB, hB.data(), bytesB);
     upload(bS, hS.data(), bytesS);
     upload(bG, hG.data(), bytesG);
+    if (KS > 1) {
+        cmd.begin();
+        zero_counters(&cmd, bW, bytesW);
+        cmd.submit_and_wait(d);
+    }
 
     const int KTP = (K / 32) / KS;
     uint64_t pa = aA, pb = aB, pws = aW, pc = aC, psc = aS, pgs = aG;
@@ -119,15 +124,10 @@ int run_nvfp4(int argc, char **argv) {
     const void *params[] = {&pa, &pb, &pws, &pc,  &psc, &pgs, &pM,
                             &pN, &pK, &pKTP, &pKS, &pL2, &pGrp};
 
-    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)(M / 128), (uint32_t)KS, 128,
-                    36864, 13, params};
+    GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
+                    (uint32_t)KS, 128, 36864, 13, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
-
-    uint64_t rws = aW, rc = aC, rmn = (uint64_t)M * N;
-    int32_t rks = KS;
-    const void *rparams[] = {&rws, &rc, &rmn, &rks};
-    VkCudaLaunchInfoNV ri = reduce_launch(fn_red, rparams, 4, rmn);
-    SplitK sk{&cmd, li, ri, KS > 1};
+    SplitK sk{&cmd, li, KS > 1};
 
     auto CK = (PFN_vkCmdCudaLaunchKernelNV)vkGetDeviceProcAddr(d.dev,
                                                              "vkCmdCudaLaunchKernelNV");

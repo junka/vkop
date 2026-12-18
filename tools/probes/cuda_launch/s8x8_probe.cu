@@ -35,21 +35,24 @@ static int check(const Shape &s) {
     cudaMalloc(&dA, neA); cudaMalloc(&dB, neB);
     cudaMalloc(&dS, s.N * sizeof(float));
     cudaMalloc(&dC, (size_t)s.M * s.N * 2);
-    if (s.ks > 1) cudaMalloc(&dW, (size_t)s.ks * s.M * s.N * 4);
+    // Fused split-K on the quantized fp32 plane: per-tile uint32 counters
+    // (zeroed once; the last split resets them) followed by a fp32 [M][N]
+    // accumulation plane. See splitk_plane_accumulate in gemm_f16_swz.cu.
+    const size_t tiles =
+        (size_t)(s.N / kS8BN) * (size_t)((s.M + kS8BM - 1) / kS8BM);
+    const size_t ws_bytes =
+        tiles * sizeof(unsigned) + (size_t)s.M * s.N * sizeof(float);
+    if (s.ks > 1) cudaMalloc(&dW, ws_bytes);
     cudaMemcpy(dA, hA, neA, cudaMemcpyHostToDevice);
     cudaMemcpy(dB, hB, neB, cudaMemcpyHostToDevice);
     cudaMemcpy(dS, hS, s.N * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(dC, 0, (size_t)s.M * s.N * 2);
+    if (s.ks > 1) cudaMemset(dW, 0, tiles * sizeof(unsigned));
 
     const int KTP = (s.K / kS8BK) / s.ks;
-    dim3 grid(s.N / kS8BN, s.M / kS8BM, s.ks);
+    dim3 grid(s.N / kS8BN, (s.M + kS8BM - 1) / kS8BM, s.ks);
     vkop_gemm_s8x8_swz<<<grid, WARPS * 32, S8_SMEM_BYTES>>>(
         dA, dB, dW, dC, dS, kAScale, s.M, s.N, s.K, KTP, s.ks, 0);
-    if (s.ks > 1) {
-        const size_t mn = (size_t)s.M * s.N;
-        vkop_gemm_f16_red<<<(unsigned)((mn + 255) / 256), 256>>>(
-            dW, dC, (unsigned long long)mn, s.ks);
-    }
     cudaError_t e = cudaDeviceSynchronize();
     if (e) { printf("  launch: %s\n", cudaGetErrorString(e)); return 1; }
 
@@ -91,7 +94,8 @@ int main() {
                       {512, 512, 512, 1},  {128, 1024, 2048, 1},
                       {2048, 1024, 2048, 1}, {512, 2048, 6144, 1},
                       {256, 256, 512, 2},  {256, 256, 512, 4},
-                      {512, 1024, 2048, 8}};
+                      {512, 1024, 2048, 8},
+                      {129, 256, 512, 3}};
     int rc = 0;
     for (const Shape &s : shapes) rc |= check(s);
     printf("%s\n", rc ? "SOME FAILED" : "ALL OK");

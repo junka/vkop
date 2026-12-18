@@ -1183,6 +1183,188 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
 #endif
 }
 
+// ---- in-kernel split-K (fused, single launch) -----------------------------
+//
+// KS > 1 no longer writes fp32 partials for a second reduce launch. Instead
+// the splits of one output tile (grid.x * grid.y tiles) are serialized by a
+// per-tile uint32 counter at Ws[blockIdx.y * gridDim.x + blockIdx.x]:
+//
+//   split z (z > 0) spins until its counter equals z, adds its fp32 sum onto
+//   the fp16/bf16 tile C that split z-1 stored, stores the sum back through
+//   store_epi and bumps the counter to z+1; the LAST split resets it to 0 so a
+//   buffer that was zeroed once at allocation stays usable across replays.
+//
+// Why: cuBLAS's 128x128 split-K SASS does the same (STRONG.GPU load of C, FFMA
+// add, counter STG with MEMBAR.GPU -- see cbref/cublas_k.nn.sass). Measured on
+// b3 (random operands, interleaved in one process): at 512x4096x4096 the old
+// two-launch form cost 1.37x cuBLAS and this form measures 1.05x; at 128 rows
+// with ks=3 it is 1.28x against cuBLAS's 256x128. It also removes the old
+// form's reliance on vkCmdPipelineBarrier ordering two CUDA launches, which
+// the driver does not do (attn_decode_f16's append note).
+//
+// A split length need not divide K: the first (K/BK) % KS splits take one
+// extra K tile, so ks=3 works at K=4096 (128 K tiles -> 43/43/42), matching
+// cuBLAS's own z=3 choice there.
+
+__device__ __forceinline__ void splitk_wait(unsigned *cnt, int z, int tid) {
+    if (z > 0) {
+        if (tid == 0) {
+            unsigned v = 0;
+            while (v != (unsigned)z) {
+                asm volatile("ld.global.acquire.gpu.u32 %0, [%1];"
+                             : "=r"(v)
+                             : "l"(cnt)
+                             : "memory");
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void splitk_release(unsigned *cnt, int z, int KS,
+                                               int tid) {
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned nv = (z == KS - 1) ? 0u : (unsigned)(z + 1);
+        asm volatile("st.release.gpu.u32 [%0], %1;"
+                     :
+                     : "l"(cnt), "r"(nv)
+                     : "memory");
+    }
+}
+
+// The uneven split cut shared by every body's K loop: `KTP_arg` is the floor
+// (K/BK)/KS the host passes, and the first (K/BK)%KS splits take one extra
+// tile. For KS == 1 this is exactly the old kt0 = 0, KTP = KTP_arg.
+__device__ __forceinline__ void splitk_range(int K_, int bk, int KTP_arg,
+                                             int KS_, int &KTP, int &kt0) {
+    const int rem = (KS_ > 1) ? ((K_ / bk) % KS_) : 0;
+    KTP = KTP_arg + (blockIdx.z < rem ? 1 : 0);
+    kt0 = blockIdx.z * KTP_arg + (blockIdx.z < rem ? blockIdx.z : rem);
+}
+
+// ---- fp32-plane split-K for the QUANTIZED arms -----------------------------
+//
+// The dense 16-bit arm may accumulate split partials in fp16 (read C back and
+// add), because it matches cuBLAS's own split-K SASS and its inputs/outputs
+// share the same 16-bit dynamic range. The quantized arms may NOT: an int8
+// weight makes each split's partial sum O(100..1000) with cancellations down
+// to O(1), so rounding the partial to fp16 before adding injects 2-10%
+// relative error into the small final value (measured on b3: byte s8
+// 256x256x512 ks=2 had 148/65536 elements 2-10% off). So for the quantized
+// arms Ws holds the per-tile counters first (gridDim.x * gridDim.y words,
+// same position as the dense arm) followed by a single fp32 plane [M][N] at
+// Ws + gridDim.x * gridDim.y:
+//
+//   split z waits until its tile counter == z, then adds its fp32 acc into
+//   the plane (z=0 initializes it); the LAST split reads the plane back into
+//   acc, stores the scaled result to C (the only rounding), and resets the
+//   counter to 0. The M-tail is masked by rows_left.
+//
+// One plane is enough because the splits of a tile are serialized through the
+// counter. Every thread owns the same output elements it wrote, so the last
+// split reads exactly the bytes the earlier splits stored.
+template <int MT_, int NT_>
+__device__ __forceinline__ void splitk_plane_accumulate(
+    float *__restrict__ W, int N, int bm, int bn, int wm, int wn, int gid,
+    int tig, int rows_left, int z, float (&acc)[MT_][NT_][4]) {
+#pragma unroll
+    for (int mt = 0; mt < MT_; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT_; nt++) {
+            const int lr = wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            if (lr < rows_left) {
+                float *p = W + (size_t)(bm + lr) * N + col0;
+                if (z == 0) {
+                    p[0] = acc[mt][nt][0];
+                    p[1] = acc[mt][nt][1];
+                } else {
+                    p[0] += acc[mt][nt][0];
+                    p[1] += acc[mt][nt][1];
+                }
+            }
+            if (lr + 8 < rows_left) {
+                float *p = W + (size_t)(bm + lr + 8) * N + col0;
+                if (z == 0) {
+                    p[0] = acc[mt][nt][2];
+                    p[1] = acc[mt][nt][3];
+                } else {
+                    p[0] += acc[mt][nt][2];
+                    p[1] += acc[mt][nt][3];
+                }
+            }
+        }
+}
+
+// Last split: acc += summed plane, so the caller can then reuse its KS==1
+// scaling + store path on the full sum.
+template <int MT_, int NT_>
+__device__ __forceinline__ void splitk_plane_read_add(
+    const float *__restrict__ W, int N, int bm, int bn, int wm, int wn, int gid,
+    int tig, int rows_left, float (&acc)[MT_][NT_][4]) {
+#pragma unroll
+    for (int mt = 0; mt < MT_; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT_; nt++) {
+            const int lr = wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            if (lr < rows_left) {
+                const float *p = W + (size_t)(bm + lr) * N + col0;
+                acc[mt][nt][0] += p[0];
+                acc[mt][nt][1] += p[1];
+            }
+            if (lr + 8 < rows_left) {
+                const float *p = W + (size_t)(bm + lr + 8) * N + col0;
+                acc[mt][nt][2] += p[0];
+                acc[mt][nt][3] += p[1];
+            }
+        }
+}
+
+// Read the previous split's fp16/bf16 tile back and add it into acc. Row
+// masking uses `rows_left` so an M-remainder tile is safe here too. Kept
+// cold (`if (z == 0)` returns early) so ptxas does not drag this loop's
+// register pressure into the K loop -- the fp32-plane prototype that ran the
+// read on every thread cost +6 registers on the dense kernel.
+template <typename T, int MT_, int NT_>
+__device__ __forceinline__ void splitk_read_add(const T *__restrict__ C, int N,
+                                                int bm, int bn, int wm, int wn,
+                                                int gid, int tig, int rows_left,
+                                                int z,
+                                                float (&acc)[MT_][NT_][4]) {
+    if (z <= 0)
+        return;
+#pragma unroll
+    for (int mt = 0; mt < MT_; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT_; nt++) {
+            const int lr = wm * WTM + mt * 16 + gid;
+            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
+            if (lr < rows_left) {
+                const size_t i = (size_t)(bm + lr) * N + col0;
+                if constexpr (std::is_same<T, __half>::value) {
+                    acc[mt][nt][0] += __half2float(C[i]);
+                    acc[mt][nt][1] += __half2float(C[i + 1]);
+                } else {
+                    acc[mt][nt][0] += __bfloat162float(C[i]);
+                    acc[mt][nt][1] += __bfloat162float(C[i + 1]);
+                }
+            }
+            if (lr + 8 < rows_left) {
+                const size_t i = (size_t)(bm + lr + 8) * N + col0;
+                if constexpr (std::is_same<T, __half>::value) {
+                    acc[mt][nt][2] += __half2float(C[i]);
+                    acc[mt][nt][3] += __half2float(C[i + 1]);
+                } else {
+                    acc[mt][nt][2] += __bfloat162float(C[i]);
+                    acc[mt][nt][3] += __bfloat162float(C[i + 1]);
+                }
+            }
+        }
+}
+
 // One 128x128 CTA tile, per-warp 64x64, XOR-swizzled smem, cp.async pipeline.
 // E and OUT are the operand / output element types (__half or __nv_bfloat16);
 // they have the same 2-byte layout, so the geometry below is shared.
@@ -1199,7 +1381,8 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
 template <typename E, typename OUT, bool TRANSP_B>
 __device__ __forceinline__ void gemm16_body(
     const E *__restrict__ A, const E *__restrict__ B, float *__restrict__ Ws,
-    OUT *__restrict__ C, int M, int N, int K, int KTP, int KS, int l2swiz) {
+    OUT *__restrict__ C, int M, int N, int K, int KTP_arg, int KS,
+    int l2swiz) {
     extern __shared__ __half smem_raw[];
     E *sA = reinterpret_cast<E *>(smem_raw);
     E *sB = sA + SA_STAGE * STAGES;
@@ -1256,7 +1439,9 @@ __device__ __forceinline__ void gemm16_body(
             bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
         }
     }
-    const int kt0 = blockIdx.z * KTP;   // this block's first K tile
+    const int ksplit_rem = (K / BK) % KS;
+    const int KTP = KTP_arg + (blockIdx.z < ksplit_rem ? 1 : 0);
+    const int kt0 = blockIdx.z * KTP_arg + (blockIdx.z < ksplit_rem ? blockIdx.z : ksplit_rem);   // this block's first K tile
     // M-remainder: grid.y is ceil(M/BM), so the LAST M tile may start fewer
     // than BM valid rows. The aligned case (M % BM == 0) leaves `tail` false
     // and every walk below compiles to exactly the pre-tail code.
@@ -2431,8 +2616,9 @@ __device__ __forceinline__ void gemm16_body(
     }
 #endif
 
-    // KS==1: land C through smem (coalesced; see store_epi). KS>1: fp32 partial
-    // for this split index, summed by the reduce pass.
+    // KS==1: land C through smem (coalesced; see store_epi).
+    // KS>1: in-kernel split-K (see splitk_wait above): read-add the previous
+    // split's fp16 tile into acc, store the sum, release the next split.
     if (KS == 1) {
 #if EPI_SKIP
         if (acc[0][0][0] == 12345.f) C[0] = (OUT)0;
@@ -2442,20 +2628,17 @@ __device__ __forceinline__ void gemm16_body(
 #endif
         return;
     }
-    // Split-K is host-gated to aligned M (ks is forced to 1 when a tail
-    // exists), so this path never sees a partial tile: rows_left == BM here.
-    float *W = Ws + (size_t)blockIdx.z * M * N;
-#pragma unroll
-    for (int mt = 0; mt < MT; mt++)
-#pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            const int row0 = bm + wm * WTM + mt * 16 + gid;
-            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
-            W[(size_t)row0 * N + col0] = acc[mt][nt][0];
-            W[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1];
-            W[(size_t)(row0 + 8) * N + col0] = acc[mt][nt][2];
-            W[(size_t)(row0 + 8) * N + col0 + 1] = acc[mt][nt][3];
-        }
+    {
+        const int z = blockIdx.z;
+        unsigned *cnt = reinterpret_cast<unsigned *>(Ws) +
+                        blockIdx.y * gridDim.x + blockIdx.x;
+        splitk_wait(cnt, z, tid);
+        splitk_read_add<OUT, MT, NT>(C, N, bm, bn, wm, wn, gid, tig, rows_left,
+                                     z, acc);
+        store_epi<OUT>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr, rows_left,
+                       WS_PRODUCERS > 0);
+        splitk_release(cnt, z, KS, tid);
+    }
 }
 
 // fp16 entry points (unchanged names -- the shipped route binds these).
@@ -2565,7 +2748,7 @@ template <int FMT, typename E = __half>
 __device__ __forceinline__ void gemm_byte_body(
     const E *__restrict__ A, const unsigned char *__restrict__ Bb,
     float *__restrict__ Ws, E *__restrict__ C, const float *__restrict__ Sc,
-    int M, int N, int K, int KTP, int KS, int l2swiz) {
+    int M, int N, int K, int KTP_arg, int KS, int l2swiz) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
     E *sA = reinterpret_cast<E *>(base);
@@ -2611,7 +2794,8 @@ __device__ __forceinline__ void gemm_byte_body(
             bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
         }
     }
-    const int kt0 = blockIdx.z * KTP;
+    int KTP, kt0;
+    splitk_range(K, BK, KTP_arg, KS, KTP, kt0);
     // M-remainder (see gemm16_body): only the last M tile can have fewer than
     // BM valid rows; `tail` folds away on an aligned launch.
     const bool tail = bm + BM > M;
@@ -2762,22 +2946,25 @@ __device__ __forceinline__ void gemm_byte_body(
         store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, Sc, rows_left);
         return;
     }
-    float *W = Ws + (size_t)blockIdx.z * M * N;
-#pragma unroll
-    for (int mt = 0; mt < MT; mt++)
-#pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            const int row0 = bm + wm * WTM + mt * 16 + gid;
-            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
-            // Per-column dequant scale, once per output element (out of the K
-            // loop). Split-K partials carry it; the reduce then just sums
-            // already-scaled partials (linear in scale).
-            const float s0 = Sc[col0], s1 = Sc[col0 + 1];
-            W[(size_t)row0 * N + col0] = acc[mt][nt][0] * s0;
-            W[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1] * s1;
-            W[(size_t)(row0 + 8) * N + col0] = acc[mt][nt][2] * s0;
-            W[(size_t)(row0 + 8) * N + col0 + 1] = acc[mt][nt][3] * s1;
+    {
+        // Quantized arm: fp32 plane, see splitk_plane_accumulate above. The
+        // per-column scale is applied once by store_epi on the LAST split, so
+        // no partial is ever rounded to fp16.
+        const int z = blockIdx.z;
+        float *W = Ws + (size_t)gridDim.x * gridDim.y;
+        unsigned *cnt = reinterpret_cast<unsigned *>(Ws) +
+                        blockIdx.y * gridDim.x + blockIdx.x;
+        splitk_wait(cnt, z, tid);
+        if (z == KS - 1) {
+            splitk_plane_read_add<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                          rows_left, acc);
+            store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, Sc, rows_left);
+        } else {
+            splitk_plane_accumulate<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                            rows_left, z, acc);
         }
+        splitk_release(cnt, z, KS, tid);
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
@@ -2980,7 +3167,7 @@ __device__ __forceinline__ void gemm_nib_body(
     const E *__restrict__ A, const unsigned char *__restrict__ Bn,
     float *__restrict__ Ws, E *__restrict__ C,
     const unsigned char *__restrict__ Sc, const float *__restrict__ Gs, int M,
-    int N, int K, int KTP, int KS, int l2swiz, int group) {
+    int N, int K, int KTP_arg, int KS, int l2swiz, int group) {
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
     E *sA = reinterpret_cast<E *>(base);
@@ -3026,7 +3213,8 @@ __device__ __forceinline__ void gemm_nib_body(
             bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
         }
     }
-    const int kt0 = blockIdx.z * KTP;
+    int KTP, kt0;
+    splitk_range(K, BK, KTP_arg, KS, KTP, kt0);
     // NVFP4's per-tensor factor; the group-scale formats pass Gs == nullptr, so
     // never dereference it for them (FmtNvfp4 is the only policy that reads g).
     const float gscale = Gs ? Gs[0] : 1.0f;
@@ -3195,18 +3383,26 @@ __device__ __forceinline__ void gemm_nib_body(
         store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr, rows_left);
         return;
     }
-    float *W = Ws + (size_t)blockIdx.z * M * N;
-#pragma unroll
-    for (int mt = 0; mt < MT; mt++)
-#pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            const int row0 = bm + wm * WTM + mt * 16 + gid;
-            const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
-            W[(size_t)row0 * N + col0] = acc[mt][nt][0];
-            W[(size_t)row0 * N + col0 + 1] = acc[mt][nt][1];
-            W[(size_t)(row0 + 8) * N + col0] = acc[mt][nt][2];
-            W[(size_t)(row0 + 8) * N + col0 + 1] = acc[mt][nt][3];
+    {
+        // Quantized arm: fp32 plane (see splitk_plane_accumulate above). The
+        // block scales already multiplied the weight in the dequant, so the
+        // last split just stores the summed plane (the only rounding).
+        const int z = blockIdx.z;
+        float *W = Ws + (size_t)gridDim.x * gridDim.y;
+        unsigned *cnt = reinterpret_cast<unsigned *>(Ws) +
+                        blockIdx.y * gridDim.x + blockIdx.x;
+        splitk_wait(cnt, z, tid);
+        if (z == KS - 1) {
+            splitk_plane_read_add<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                          rows_left, acc);
+            store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
+                         rows_left);
+        } else {
+            splitk_plane_accumulate<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                            rows_left, z, acc);
         }
+        splitk_release(cnt, z, KS, tid);
+    }
 }
 
 // Packed-nibble entries. NVFP4 and the group formats share the arg list: Sc is
@@ -3341,8 +3537,8 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const unsigned (&a)[4],
 __device__ __forceinline__ void gemm_s8x8_body(
     const signed char *__restrict__ A, const signed char *__restrict__ B,
     float *__restrict__ Ws, __half *__restrict__ C,
-    const float *__restrict__ Sc, float ascale, int M, int N, int K, int KTP,
-    int KS, int l2swiz) {
+    const float *__restrict__ Sc, float ascale, int M, int N, int K,
+    int KTP_arg, int KS, int l2swiz) {
     extern __shared__ char smem8[];
     signed char *sA = reinterpret_cast<signed char *>(smem8);
     signed char *sB = sA + (size_t)S8STAGES * S8_SA_BYTES;
@@ -3371,7 +3567,8 @@ __device__ __forceinline__ void gemm_s8x8_body(
             bn = (bandN0_ + idx_ - tm_ * bandW_) * kS8BN;
         }
     }
-    const int kt0 = blockIdx.z * KTP;
+    int KTP, kt0;
+    splitk_range(K, kS8BK, KTP_arg, KS, KTP, kt0);
     // M-remainder (see gemm16_body). A's 16-byte chunk IS one row here, so the
     // predicate is just `m < rows_left`.
     const bool s8_tail = bm + kS8BM > M;
@@ -3478,7 +3675,34 @@ __device__ __forceinline__ void gemm_s8x8_body(
     // Epilogue: int32 accumulate is exact (K * 127 * 127 < 2^31 for any K this
     // route admits), so the only rounding is the final fp16 store. sc = the
     // weight's per-column scale times the activation's per-tensor scale.
-    float *W = Ws ? Ws + (size_t)blockIdx.z * M * N : nullptr;
+    // KS > 1 is the fused in-kernel split-K on the fp32 plane (see
+    // splitk_plane_accumulate above): the plane carries the summed raw int32
+    // accumulations, the LAST split scales and stores -- so no partial is
+    // rounded to fp16 before the scales are applied.
+    float facc[S8_MT][S8_NT][4];
+#pragma unroll
+    for (int mt = 0; mt < S8_MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < S8_NT; nt++)
+#pragma unroll
+            for (int r = 0; r < 4; r++) facc[mt][nt][r] = (float)acc[mt][nt][r];
+
+    if (KS > 1) {
+        const int z = (int)blockIdx.z;
+        float *W = Ws + (size_t)gridDim.x * gridDim.y;
+        unsigned *cnt = reinterpret_cast<unsigned *>(Ws) +
+                        blockIdx.y * gridDim.x + blockIdx.x;
+        splitk_wait(cnt, z, tid);
+        if (z == KS - 1) {
+            splitk_plane_read_add<S8_MT, S8_NT>(W, N, bm, bn, wm, wn, gid, tig,
+                                                s8_rows_left, facc);
+        } else {
+            splitk_plane_accumulate<S8_MT, S8_NT>(W, N, bm, bn, wm, wn, gid,
+                                                  tig, s8_rows_left, z, facc);
+            splitk_release(cnt, z, KS, tid);
+            return;
+        }
+    }
 #pragma unroll
     for (int mt = 0; mt < S8_MT; mt++)
 #pragma unroll
@@ -3486,31 +3710,26 @@ __device__ __forceinline__ void gemm_s8x8_body(
             const int row0 = bm + wm * WTM + mt * 16 + gid;
             const int col0 = bn + wn * WTN + nt * 8 + tig * 2;
             const float s0 = Sc[col0] * ascale, s1 = Sc[col0 + 1] * ascale;
-            if (KS == 1) {
-                // M-remainder: only the valid rows exist in C (split-K is
-                // host-gated to aligned M, so the else branch never has one).
-                const bool r0_ok = !s8_tail || (wm * WTM + mt * 16 + gid) < s8_rows_left;
-                const bool r1_ok =
-                    !s8_tail || (wm * WTM + mt * 16 + gid + 8) < s8_rows_left;
-                if (r0_ok) {
-                    C[(size_t)row0 * N + col0] =
-                        __float2half((float)acc[mt][nt][0] * s0);
-                    C[(size_t)row0 * N + col0 + 1] =
-                        __float2half((float)acc[mt][nt][1] * s1);
-                }
-                if (r1_ok) {
-                    C[(size_t)(row0 + 8) * N + col0] =
-                        __float2half((float)acc[mt][nt][2] * s0);
-                    C[(size_t)(row0 + 8) * N + col0 + 1] =
-                        __float2half((float)acc[mt][nt][3] * s1);
-                }
-            } else {
-                W[(size_t)row0 * N + col0] = (float)acc[mt][nt][0] * s0;
-                W[(size_t)row0 * N + col0 + 1] = (float)acc[mt][nt][1] * s1;
-                W[(size_t)(row0 + 8) * N + col0] = (float)acc[mt][nt][2] * s0;
-                W[(size_t)(row0 + 8) * N + col0 + 1] = (float)acc[mt][nt][3] * s1;
+            const bool r0_ok =
+                !s8_tail || (wm * WTM + mt * 16 + gid) < s8_rows_left;
+            const bool r1_ok =
+                !s8_tail || (wm * WTM + mt * 16 + gid + 8) < s8_rows_left;
+            if (r0_ok) {
+                C[(size_t)row0 * N + col0] = __float2half(facc[mt][nt][0] * s0);
+                C[(size_t)row0 * N + col0 + 1] =
+                    __float2half(facc[mt][nt][1] * s1);
+            }
+            if (r1_ok) {
+                C[(size_t)(row0 + 8) * N + col0] =
+                    __float2half(facc[mt][nt][2] * s0);
+                C[(size_t)(row0 + 8) * N + col0 + 1] =
+                    __float2half(facc[mt][nt][3] * s1);
             }
         }
+    if (KS > 1)
+        splitk_release(reinterpret_cast<unsigned *>(Ws) +
+                           blockIdx.y * gridDim.x + blockIdx.x,
+                       (int)blockIdx.z, KS, tid);
 }
 
 // int8 x int8 entry. A is int8 [M][K], B int8 [N][K], Sc the per-column weight

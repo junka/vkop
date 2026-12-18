@@ -2803,13 +2803,16 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_TRUE(gemm_f16_eligible(128, 128, 32, 1));
     EXPECT_TRUE(gemm_f16_eligible(256, 256, 64, 1));
     EXPECT_TRUE(gemm_f16_eligible(512, 2048, 4096, 1));
-    // Split-K must divide the K-tile count and stay in [1, 8].
+    // Split-K stays in [1, 8] and needs at least one K tile (K/32) per split.
+    // The cut need not divide K: the first (K/32) % ks splits take one extra
+    // K tile (ks=3 at K=4096 is 43/43/42, the same z=3 cuBLAS picks).
     EXPECT_TRUE(gemm_f16_eligible(256, 256, 256, 2));
     EXPECT_TRUE(gemm_f16_eligible(256, 256, 256, 8));
+    EXPECT_TRUE(gemm_f16_eligible(256, 256, 96, 3));
     EXPECT_FALSE(gemm_f16_eligible(256, 256, 256, 0));
     EXPECT_FALSE(gemm_f16_eligible(256, 256, 256, 9));
-    // (K/32) % ks != 0 is refused (a K slice would not end on a stage).
-    EXPECT_FALSE(gemm_f16_eligible(128, 128, 64, 4));  // 2 % 4
+    // 2 K tiles cannot take 4 splits.
+    EXPECT_FALSE(gemm_f16_eligible(128, 128, 64, 4)); // 2 < 4
     // M may leave a remainder: the kernel pads it to whole 128-row tiles, zeros
     // the invalid rows' staging, and writes only the valid ones back, so the
     // launch is ceil(M/128) rows. H3's DiT runs 2050 and 672 rows, which is why
@@ -2817,10 +2820,11 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_TRUE(gemm_f16_eligible(2050, 128, 32, 1));
     EXPECT_TRUE(gemm_f16_eligible(672, 128, 32, 1));
     EXPECT_TRUE(gemm_f16_eligible(129, 256, 64, 1));
-    // A tail forces ks == 1: the split's fp32 partials are [ks, M, N] and the
-    // row mask would have to apply per split, a cost no measured shape needed.
-    EXPECT_FALSE(gemm_f16_eligible(2050, 256, 256, 2));
-    EXPECT_FALSE(gemm_f16_eligible(672, 256, 256, 4));
+    // The M tail is allowed with split-K too: the epilogue read-add and store
+    // both mask rows against rows_left (validated 0 bad on 2050/129/672/1151
+    // rows at ks 2/3/4/8).
+    EXPECT_TRUE(gemm_f16_eligible(2050, 256, 256, 2));
+    EXPECT_TRUE(gemm_f16_eligible(672, 256, 256, 4));
     // N still has no remainder path -- a partial column block would need B and
     // every epilogue masked -- and K is a stage count.
     EXPECT_FALSE(gemm_f16_eligible(100, 100, 32, 1));
@@ -2830,6 +2834,46 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     // Declines on this device unless it exposes the extension (ARL/llvmpipe do
     // not); the point is that asking is safe and never throws.
     EXPECT_FALSE(vkop::cuda::supported(nullptr));
+
+    // gemm_f16_split_k is pure arithmetic (defined in every build): it picks
+    // the split from the wave-cost model in CudaBridge.hpp. The values below
+    // are the measured best ks on b3 (ks sweep 1..8, interleaved with cuBLAS);
+    // 384/768 rows are exact full waves at ks=1, and kt=16 keeps ks=1.
+    using vkop::cuda::gemm_f16_split_k;
+    EXPECT_EQ(gemm_f16_split_k(128, 4096, 4096), 3);
+    EXPECT_EQ(gemm_f16_split_k(256, 4096, 4096), 3);
+    EXPECT_EQ(gemm_f16_split_k(384, 4096, 4096), 1);
+    EXPECT_EQ(gemm_f16_split_k(512, 4096, 4096), 3);
+    EXPECT_EQ(gemm_f16_split_k(640, 4096, 4096), 3);
+    EXPECT_EQ(gemm_f16_split_k(768, 4096, 4096), 1);
+    EXPECT_EQ(gemm_f16_split_k(1024, 4096, 4096), 3);
+    EXPECT_EQ(gemm_f16_split_k(4096, 4096, 4096), 1);
+    EXPECT_EQ(gemm_f16_split_k(128, 4096, 2048), 3);
+    EXPECT_EQ(gemm_f16_split_k(128, 4096, 512), 1); // short K loop
+    EXPECT_EQ(gemm_f16_split_k(128, 1024, 4096), 5); // tiny grid
+    // The selector always returns an eligible ks for any tiling shape.
+    for (int M : {128, 256, 384, 512, 640, 768, 1024, 2050})
+        for (int N : {128, 1024, 4096})
+            for (int K : {512, 1024, 4096}) {
+                EXPECT_TRUE(
+                    gemm_f16_eligible(M, N, K, gemm_f16_split_k(M, N, K)));
+            }
+
+    // Split-K workspace layout: counter prefix for every arm, plus the fp32
+    // accumulation plane for the quantized arms (byte / nibble / int8xint8).
+    // The kernel computes the plane base as Ws + gridDim.x * gridDim.y floats,
+    // i.e. right after ceil(M/128)*(N/128) counters, so the byte formula must
+    // equal tiles*4 + M*N*4 and the dense one must stay counters-only.
+    using vkop::cuda::gemm_f16_ws_bytes;
+    EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 1, true), 0u);
+    EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 1, false), 0u);
+    EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 2, false), 2u * 2u * 4u);
+    EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 2, true),
+              2u * 2u * 4u + (size_t)256 * 256 * 4u);
+    // An M tail rounds the counter rows up; the plane stays M*N.
+    EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, false), 2u * 2u * 4u);
+    EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, true),
+              2u * 2u * 4u + (size_t)129 * 256 * 4u);
 
     // The dtype selector is a matched-triple choice, not a geometry: the
     // eligibility contract above is identical for fp16 and bf16 (same tile).
