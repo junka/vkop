@@ -2420,22 +2420,82 @@ add_custom_target(shader_archive ALL DEPENDS ${VKOP_SHADER_ARCHIVE_FILE})
 add_dependencies(shader_archive compile_shaders)
 
 
-# Metal 4 tensor-op kernels between Vulkan submits (core/MetalBridge.mm,
-# Objective-C++): Apple only; elsewhere the header's inline stubs report
-# unsupported. Clang only: GCC (the Intel-Mac g++-14 toolchain) has no
-# -fobjc-arc, and builds the header's stubs instead.
+# Metal bridges between Vulkan submits (Apple only; elsewhere the headers'
+# inline stubs report unsupported). Two capability tiers, compiled
+# independently:
+#
+#   Metal 3 (core/Metal3Bridge.mm): plain MSL 3 compute GEMV for decode-sized
+#     MatMul. Runs on any Metal GPU (Intel/AMD Macs included) and needs only
+#     the default Metal SDK, so it is built whenever an Objective-C++
+#     compiler works. On the Intel-Mac g++-14 toolchain OBJCXX is pinned to
+#     clang++ -- the C++ compiler stays g++, only the .mm files use clang.
+#   Metal 4 (core/MetalBridge.mm): tensor-op kernels for Apple Silicon matrix
+#     units (prefill-sized M). Needs a macOS 26+ SDK whose Metal headers
+#     declare MTLLanguageVersion4_0 / MetalPerformancePrimitives; on older
+#     SDKs the file does not compile at all and the header's stubs are used.
+#     The runtime gate (@available(macOS 26.0), device tensor support) still
+#     decides per device, so an Apple Silicon Mac on an older OS keeps Vulkan.
 set(VKOP_METAL_BRIDGE OFF)
-if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(VKOP_METAL_BRIDGE ON)
-    list(APPEND SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm
-        PROPERTIES COMPILE_FLAGS "-fobjc-arc -fno-objc-msgsend-selector-stubs -fno-objc-msgsend-class-selector-stubs")
+set(VKOP_METAL3_BRIDGE OFF)
+if(APPLE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set(_metal_objcxx "${CMAKE_CXX_COMPILER}")
+    else()
+        find_program(VKOP_METAL_OBJCXX_COMPILER NAMES clang++
+            PATHS /usr/bin /Library/Developer/CommandLineTools/usr/bin NO_DEFAULT_PATH)
+        if(NOT VKOP_METAL_OBJCXX_COMPILER)
+            find_program(VKOP_METAL_OBJCXX_COMPILER NAMES clang++)
+        endif()
+        if(VKOP_METAL_OBJCXX_COMPILER)
+            set(_metal_objcxx "${VKOP_METAL_OBJCXX_COMPILER}")
+        endif()
+    endif()
+    if(_metal_objcxx)
+        set(_metal_probe "${CMAKE_CURRENT_BINARY_DIR}/metal_objcxx_probe.mm")
+        file(WRITE "${_metal_probe}"
+            "#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\nint main(){return MTLCreateSystemDefaultDevice()?0:1;}\n")
+        execute_process(COMMAND "${_metal_objcxx}" -fobjc-arc -fsyntax-only "${_metal_probe}"
+            RESULT_VARIABLE _metal_probe_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_metal_probe_rc EQUAL 0)
+            set(VKOP_METAL_OBJCXX_OK ON)
+        endif()
+    endif()
+    if(VKOP_METAL_OBJCXX_OK)
+        # The Objective-C++ compiler is the probed clang (same as C++ when
+        # that is clang, /usr/bin/clang++ beside g++-14). An explicit
+        # -DCMAKE_OBJCXX_COMPILER=... still wins.
+        if(NOT CMAKE_OBJCXX_COMPILER)
+            set(CMAKE_OBJCXX_COMPILER "${_metal_objcxx}" CACHE FILEPATH
+                "Objective-C++ compiler for the Metal bridges")
+        endif()
+        enable_language(OBJCXX)
+        set(VKOP_METAL3_BRIDGE ON)
+        list(APPEND SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/core/Metal3Bridge.mm)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/Metal3Bridge.mm
+            PROPERTIES LANGUAGE OBJCXX
+                       COMPILE_FLAGS "-fobjc-arc")
+        set(_metal4_probe "${CMAKE_CURRENT_BINARY_DIR}/metal4_sdk_probe.mm")
+        file(WRITE "${_metal4_probe}"
+            "#import <Metal/Metal.h>\nint main(){return (int)MTLLanguageVersion4_0;}\n")
+        execute_process(COMMAND "${_metal_objcxx}" -fobjc-arc -fsyntax-only "${_metal4_probe}"
+            RESULT_VARIABLE _metal4_probe_rc OUTPUT_QUIET ERROR_QUIET)
+        if(_metal4_probe_rc EQUAL 0)
+            set(VKOP_METAL_BRIDGE ON)
+            list(APPEND SRC_FILES ${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm)
+            set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/core/MetalBridge.mm
+                PROPERTIES LANGUAGE OBJCXX
+                           COMPILE_FLAGS "-fobjc-arc -fno-objc-msgsend-selector-stubs -fno-objc-msgsend-class-selector-stubs")
+        endif()
+        message(STATUS "Metal bridges: Metal3=${VKOP_METAL3_BRIDGE} Metal4=${VKOP_METAL_BRIDGE} (ObjC++: ${_metal_objcxx})")
+    endif()
 endif()
 # Add executable
 add_library(vkop ${SRC_FILES})
+if(VKOP_METAL3_BRIDGE OR VKOP_METAL_BRIDGE)
+    target_link_libraries(vkop PUBLIC "-framework Metal" "-framework Foundation" "-lobjc")
+endif()
 if(VKOP_METAL_BRIDGE)
     target_compile_definitions(vkop PUBLIC VKOP_METAL_BRIDGE=1)
-    target_link_libraries(vkop PUBLIC "-framework Metal" "-framework Foundation")
 endif()
 
 # CUDA bridge (core/CudaBridge.cpp): compile the cp.async GEMM kernel to PTX

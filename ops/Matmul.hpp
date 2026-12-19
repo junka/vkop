@@ -6,6 +6,7 @@
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
 #include "core/CudaBridge.hpp"
+#include "core/Metal3Bridge.hpp"
 #include "core/MetalBridge.hpp"
 
 #include <cstdio>
@@ -1724,6 +1725,16 @@ class MatMulBuffer : public BufferFactory {
             using T = decltype(dummy);
             bind_ssbo<T>(inputs[1], /*is_output=*/false);
         });
+
+        // Metal 3 SIMT GEMV (core/Metal3Bridge): decode-sized M (<= 8) on any
+        // Metal 3 device, including Intel/AMD Macs where Metal 4 tensor ops do
+        // not exist. Bandwidth-bound shapes only; prefill keeps its Vulkan /
+        // Metal 4 route. Placed before Metal 4 because the two row ranges are
+        // disjoint (Metal 3 <= 8, Metal 4 >= 256).
+        if (try_metal3(inputs, outputs, weight_int8, weight_fp8, scale_index,
+                       rank_b, rep, batch, m, n, k, a_index)) {
+            return;
+        }
 
         // Metal 4 tensor-op route (core/MetalBridge): a bf16 or fp16
         // activation times a 4-bit (int4/uint4/nf4/nvfp4), byte (int8/fp8) or
@@ -6513,6 +6524,106 @@ class MatMulBuffer : public BufferFactory {
         else
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_sk" : "%s", base);
         set_route(tag, batch, m, n, k, 1);
+        return true;
+    }
+
+    // ---- Metal 3 SIMT GEMV (core/Metal3Bridge) ----------------------------
+    // Decode-sized MatMul on any Metal 3 Mac. Capability tiers:
+    //   * Metal 4 bridge supported (Apple Silicon + macOS 26 SDK/runtime):
+    //     prefill (rows >= 256) takes try_metal4; decode stays on Vulkan
+    //     unless VKOP_METAL3=1 opts in (not yet measured on that class).
+    //   * Metal 3 only (Intel Macs with AMD / Intel GPUs, older macOS):
+    //     decode (rows <= 8) takes this route; prefill keeps Vulkan (same
+    //     SIMT ALU ceiling, measured ahead of Metal's GEMM there).
+    //   * No Metal support: Vulkan everywhere.
+    bool try_metal3(const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+                    const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                    bool weight_int8, bool weight_fp8, size_t scale_index,
+                    int rank_b, int rep, int batch, int m, int n, int k,
+                    int a_index) {
+        static const int mode = [] {
+            const char *e = std::getenv("VKOP_METAL3");
+            return e ? std::atoi(e) : -1;
+        }();
+        if (mode == 0 || !VulkanCommandBuffer::foreign_queue_hook) return false;
+        const int rows = batch * m;
+        if (!metal3::gemv_shape_ok(rows, n, k, swiglu_)) return false;
+        if (transB_ || rank_b != 2 || rep != 1 || col_bias_ || epi_bias_ ||
+            attn_softmax_ || down_act_ || gelu_ || hadamard_) {
+            return false;
+        }
+        const core::ElemKind ak = inputs[a_index]->elem_kind();
+        const core::ElemKind bk = inputs[1]->elem_kind();
+        const core::ElemKind ck = outputs[0]->elem_kind();
+        const bool a_half = ak == core::ElemKind::kFloat16 &&
+                            ck == core::ElemKind::kFloat16 && fp16_ == 1;
+        const bool a_bf16 = ak == core::ElemKind::kBFloat16 &&
+                            ck == core::ElemKind::kBFloat16 && fp16_ == 2;
+        if (!(a_half || a_bf16)) return false;
+        int fmt = -1; // 0 dense 16-bit, 1 int8, 2 fp8 e4m3fn, 3 fp8 e5m2
+        if ((a_half && bk == core::ElemKind::kFloat16) ||
+            (a_bf16 && bk == core::ElemKind::kBFloat16)) {
+            fmt = 0;
+        } else if (weight_int8) {
+            fmt = 1;
+        } else if (weight_fp8) {
+            fmt = bk == core::ElemKind::kFloat8E4M3FN ? 2
+                  : bk == core::ElemKind::kFloat8E5M2   ? 3
+                                                        : -1;
+        }
+        if (fmt < 0) return false;
+        if (fmt == 0) {
+            if (inputs.size() != 2) return false;
+        } else if (inputs.size() != 3 || scale_index != 2 ||
+                   inputs[scale_index]->elem_kind() !=
+                       core::ElemKind::kFloat32) {
+            return false;
+        }
+        // Auto policy: on Metal 4-capable devices keep decode on Vulkan unless
+        // explicitly opted in.
+        if (mode < 0 && metal4::supported(m_dev_.get())) return false;
+        if (!metal3::supported(m_dev_.get())) return false;
+        // The kernels do 8-byte (dense) / 4-byte (byte) vector loads on B and
+        // 2-byte scalar A/C access: refuse a view whose base offsets break
+        // those alignments rather than faulting in the kernel.
+        // objs_[0..2] = output, A, B (bound above, same order try_metal4 uses).
+        auto vc_buf = as_vk_buffer(objs_[0]);
+        auto va_buf = as_vk_buffer(objs_[1]);
+        auto vb_buf = as_vk_buffer(objs_[2]);
+        if (!va_buf || !vb_buf || !vc_buf) return false;
+        if ((va_buf->abs_offset() % 8) != 0 ||
+            (vb_buf->abs_offset() % 8) != 0 ||
+            (vc_buf->abs_offset() % 8) != 0) {
+            return false;
+        }
+        metal3::Gemv g;
+        g.a = va_buf;
+        g.b = vb_buf;
+        g.c = vc_buf;
+        g.M = rows;
+        g.N = n;
+        g.K = k;
+        g.fmt = fmt;
+        g.bf16 = a_bf16;
+        g.swiglu = swiglu_;
+        if (fmt != 0) {
+            dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto dummy) {
+                using T = decltype(dummy);
+                bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
+            });
+            g.s = as_vk_buffer(objs_.back());
+            if (!g.s || (g.s->abs_offset() % 4) != 0) return false;
+        }
+        VulkanDevice *dev = m_dev_.get();
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                uint64_t *done_val) {
+                metal3::gemv(dev, g, after, after_val, done, done_val);
+            });
+        // Encoded on the host every round: never replay a segment that assumes
+        // it is in the Vulkan recording (same contract as try_metal4).
+        set_did_host_work_last_round(true);
+        set_route("metal3", batch, m, n, k, 1);
         return true;
     }
 
