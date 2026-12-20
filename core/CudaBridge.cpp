@@ -66,6 +66,10 @@ constexpr int kTileM = 128;
 constexpr int kTileN = 128;
 constexpr int kTileK = 32;
 constexpr int kThreads = 4 * 32;  // WM(2) * WN(2) warps, 64x64 each
+// fp8 x fp8 runs 8 warps (F8_WM=4 x F8_WN=2, 32x64 each) at 1 CTA/SM: the
+// same 8 warps/SM as the 4-warp x 2 CTA dense arm, but acc+seg (two
+// accumulator sets) then need half the registers per thread.
+constexpr int kThreadsF8x8 = 8 * 32;
 // 16-bit (k8 + TAIL_OUT arm, the kernel's default build): STAGES=2 with the
 // register-buffered LDG_STAGE ring, so (128*32 + 32*128) * 2 * 2 = 32 KiB.
 constexpr int kSmemBytes = 32768; // 16-bit: (128*32 + 32*128) * 2 * 2
@@ -78,11 +82,12 @@ constexpr int kSmemBytesNvfp4 = 36864;
 // int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
 // = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
 constexpr int kSmemBytesS8x8 = 24576;
-// fp8 x fp8: the s8x8 plane staging (A 4K + B 4K per stage, 3 stages = 24 KiB)
-// plus, for the [K][N] (transB=0) walk, a raw [BK][BN] staging tile per stage
-// (4K) = 36 KiB. Both fit a 48 KiB-class device's default dynamic limit.
-constexpr int kSmemBytesF8x8 = 24576;
-constexpr int kSmemBytesF8x8Tb = 36864;
+// fp8 x fp8: 4 stages (F8STAGES=4) of the s8x8 plane staging (A 4K + B 4K per
+// stage = 32 KiB for the [N][K] walk on its own); the pipelined [K][N]
+// (transB=0) walk additionally stages a raw [BK][BN] tile per stage (4K) into
+// sR, so 4 * 12 KiB = 48 KiB -- exactly the default dynamic limit.
+constexpr int kSmemBytesF8x8 = 32768;
+constexpr int kSmemBytesF8x8Tb = 49152;
 
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() {
@@ -1248,9 +1253,12 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     li.gx = (uint32_t)(g.N / kTileN);
     li.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
     li.gz = (uint32_t)g.ks;
-    li.bx = kThreads;
+    // fp8 x fp8 runs an 8-warp (256-thread) CTA: same 128x128 tile, 64
+    // outputs per thread, so acc+seg fit the register file (see F8_MINBLK).
+    li.bx = f8x8 ? kThreadsF8x8 : kThreads;
     // The [K][N] (trans_b == false) walk stages a raw B tile per stage, so it
-    // needs the larger 36 KiB; the [N][K] sibling is the plane-only 24 KiB.
+    // needs the larger 48 KiB; the [N][K] sibling is the plane-only 32 KiB.
+    // (Deliberately 1 CTA/SM for fp8: see kThreadsF8x8.)
     li.smem = f8x8 ? (g.trans_b ? kSmemBytesF8x8 : kSmemBytesF8x8Tb)
               : s8x8   ? kSmemBytesS8x8
               : nib    ? kSmemBytesNvfp4

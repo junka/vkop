@@ -6279,6 +6279,10 @@ class MatMulBuffer : public BufferFactory {
         // unmeasured, and the one-shape rule was fitted without one).
         const bool m_tail = (rows % 128) != 0;
         if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
+        // fp8 x fp8 runs the 8-warp / 1-CTA/SM kernel (48 concurrent blocks on
+        // b3, not 96), so it takes its own wave-cost fit; the 96-slot f16
+        // model over-split it (5-9% slower on full-grid shapes).
+        else if (f8x8_ok) ks = cuda::gemm_f8x8_split_k(rows, n, k);
         else if (!s8x8_ok) ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots);
         if (!cuda::gemm_f16_eligible(rows, n, k, ks)) return false;
 

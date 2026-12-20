@@ -3062,6 +3062,26 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
                     gemm_f16_eligible(M, N, K, gemm_f16_split_k(M, N, K)));
             }
 
+    // gemm_f8x8_split_k: the fp8 kernel runs 8 warps at 1 CTA/SM (48
+    // concurrent blocks on b3), so its wave-cost fit keeps full-wave shapes
+    // at ks=1 and only splits small grids. These are the measured best picks
+    // from the b3 37-shape ks sweep (interleaved old/new).
+    using vkop::cuda::gemm_f8x8_split_k;
+    EXPECT_EQ(gemm_f8x8_split_k(4096, 4096, 4096), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(2048, 4096, 4096), 1); // old 96-slot bit ks=2
+    EXPECT_EQ(gemm_f8x8_split_k(512, 4096, 4096), 1);  // old 96-slot bit ks=3
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 2048), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 1024, 512), 1);   // T=16, kt=16
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 4096), 3);  // T=32
+    EXPECT_EQ(gemm_f8x8_split_k(1, 896, 4864), 3);     // decode row, T=7
+    EXPECT_EQ(gemm_f8x8_split_k(1, 4864, 896), 1);     // shallow K, T=38
+    for (int M : {1, 128, 512, 2048})
+        for (int N : {128, 896, 4096})
+            for (int K : {512, 896, 4096}) {
+                EXPECT_TRUE(
+                    gemm_f16_eligible(M, N, K, gemm_f8x8_split_k(M, N, K)));
+            }
+
     // Split-K workspace layout: counter prefix for every arm, plus the fp32
     // accumulation plane for the quantized arms (byte / nibble / int8xint8).
     // The kernel computes the plane base as Ws + gridDim.x * gridDim.y floats,

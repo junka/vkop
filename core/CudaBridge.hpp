@@ -368,10 +368,11 @@ struct AttnDecodeF16 {
 //   M=512  N=16384 K=4096 ks=2 1.08x (ks=1 1.11x, ks=3 1.11x)
 // Model check: 384 rows (T=96), 768 rows (T=192) and the square shapes land
 // on exact full waves at ks=1 and stay there.
-inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
+inline int gemm_split_k_model(int M, int N, int K, int slots, double fixed,
+                              double chain, double half_wave) {
     if (M <= 0 || N <= 0 || K <= 0) return 1;
     if (N % 128 || K % 32) return 1;
-    if (slots <= 0) slots = 96;
+    if (slots <= 0) return 1;
     const long tiles = (long)(N / 128) * (long)((M + 127) / 128);
     const int ktiles = K / 32;
     if (tiles <= 0 || ktiles <= 0) return 1;
@@ -380,9 +381,9 @@ inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
         const long blocks = tiles * (long)ks;
         const long full = blocks / slots;
         const long rem = blocks % slots;
-        const double f = rem == 0 ? 0.0 : (rem <= half ? 0.85 : 1.0);
-        return ((double)full + f) * ((double)ktiles / (double)ks + 5.0) +
-               4.0 * (double)(ks - 1);
+        const double f = rem == 0 ? 0.0 : (rem <= half ? half_wave : 1.0);
+        return ((double)full + f) * ((double)ktiles / (double)ks + fixed) +
+               chain * (double)(ks - 1);
     };
     const double c1 = cost(1);
     int best = 1;
@@ -397,6 +398,28 @@ inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
         }
     }
     return best;
+}
+
+inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
+    if (slots <= 0) slots = 96;
+    return gemm_split_k_model(M, N, K, slots, 5.0, 4.0, 0.85);
+}
+
+// Split-K choice for the fp8 x fp8 GEMM arm (gemm_f8x8_swz / _tb_swz).
+// Same wave-cost form as gemm_f16_split_k, refitted for the fp8 kernel's
+// geometry: 8 warps / 256 threads at 1 CTA/SM (48 concurrent CTAs on b3,
+// not 96). With 2 CTAs/SM a split filled half-full waves; the 1-CTA kernel
+// already saturates an SM from one block and pays a larger fixed wait/release
+// per extra split, so the old 96-slot picks (ks=2 on 2048x4096x4096, ks=3 on
+// 512x4096x4096) measured 5-9% slower than ks=1 on the new kernel. Fitted on
+// b3 over a 37-shape x ks in {1,2,3,4,5,6,8} sweep with old/new interleaved:
+// slots=48, fixed 8 K-tiles per CTA, chain 10 K-tiles per split, half-wave
+// 0.85. Leaves every full-wave shape (T >= 48) at ks=1 and splits only small
+// grids (T < 48); mean regret vs the best measured ks 0.2%, max 1.06x on
+// transB=1 128x4096x4096 (new at picked ks still 0.99x old at its pick).
+// Every shape's new@pick is <= 1.004x old@same-pick across the sweep.
+inline int gemm_f8x8_split_k(int M, int N, int K) {
+    return gemm_split_k_model(M, N, K, 48, 8.0, 10.0, 0.85);
 }
 
 // Bytes of split-K workspace `ws` for an M x N output at `ks` splits.
