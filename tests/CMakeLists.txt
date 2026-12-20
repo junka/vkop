@@ -107,6 +107,7 @@ set(TEST_SOURCES
     Fp8AttentionTest.cpp
     I8AttentionTest.cpp
     ConvEdgePadTest.cpp
+    CudaAttnRowFlashTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

@@ -1503,10 +1503,14 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
         std::vector<float> mask = attn_mask(c.S, c.kv, c.S > 2);
         char scale_s[32];
         std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+        // cuda_attn=0 pins the fp16 run to the Vulkan route so the bf16
+        // route comparison below ("bf16 takes the same route as fp16") is not
+        // confounded by the CUDA row/flash path that only fp16 can take.
         const Attrs attrs{{"scale", scale_s},
                           {"num_heads", std::to_string(c.H)},
                           {"num_kv_heads", std::to_string(c.Hkv)},
-                          {"causal", c.causal ? "1" : "0"}};
+                          {"causal", c.causal ? "1" : "0"},
+                          {"cuda_attn", "0"}};
         auto run = [&](bool bf16) {
             std::vector<float> qv = q, kvv = k, vv = v, mv = mask;
             if (!bf16) { // in-range data: only the route matters here

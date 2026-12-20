@@ -129,8 +129,12 @@ bool attn_ptx_present() { return false; }
 #ifndef VKOP_CUDA_ATTN_WARPS_VAL
 #define VKOP_CUDA_ATTN_WARPS_VAL 8
 #endif
+#ifndef VKOP_CUDA_ATTN_FLASH_R_VAL
+#define VKOP_CUDA_ATTN_FLASH_R_VAL 4
+#endif
 constexpr int kAttnRep = VKOP_CUDA_ATTN_REP_VAL;
 constexpr int kAttnWarps = VKOP_CUDA_ATTN_WARPS_VAL;
+constexpr int kAttnFlashR = VKOP_CUDA_ATTN_FLASH_R_VAL;
 constexpr int kAttnD = 128;     // the kernel's one supported head_dim
 // Halves one lane owns; 32 lanes * 4 == a whole 128-wide row.
 constexpr int kAttnPer = kAttnD / 32;
@@ -367,7 +371,26 @@ struct Module {
     VkCuFunctionNVX attn_f8cache_nvx = VK_NULL_HANDLE;
     VkCudaFunctionNV attn_f8ops_nv = VK_NULL_HANDLE;
     VkCuFunctionNVX attn_f8ops_nvx = VK_NULL_HANDLE;
+    // Tiled flash form: fp16 (cache or operands), fp8 cache, fp8 operands.
+    VkCudaFunctionNV attn_flash_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_flash_nvx = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_flash_f8c_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_flash_f8c_nvx = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_flash_f8_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_flash_f8_nvx = VK_NULL_HANDLE;
     bool attn_ok = false;
+    const void *attn_flash_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_flash_nvx)
+                   : reinterpret_cast<const void *>(attn_flash_nv);
+    }
+    const void *attn_flash_f8c_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_flash_f8c_nvx)
+                   : reinterpret_cast<const void *>(attn_flash_f8c_nv);
+    }
+    const void *attn_flash_f8_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_flash_f8_nvx)
+                   : reinterpret_cast<const void *>(attn_flash_f8_nv);
+    }
     const void *attn_f8cache_handle() const {
         return nvx ? reinterpret_cast<const void *>(attn_f8cache_nvx)
                    : reinterpret_cast<const void *>(attn_f8cache_nv);
@@ -535,6 +558,12 @@ bool load_attn_module_nv(VkDevice vk, Module &m, PFN_vkCreateCudaModuleNV CM,
         m.attn_f8cache_nv = VK_NULL_HANDLE;
     if (!mk("vkop_attn_decode_f8", &m.attn_f8ops_nv))
         m.attn_f8ops_nv = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f16", &m.attn_flash_nv))
+        m.attn_flash_nv = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f16_f8cache", &m.attn_flash_f8c_nv))
+        m.attn_flash_f8c_nv = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f8", &m.attn_flash_f8_nv))
+        m.attn_flash_f8_nv = VK_NULL_HANDLE;
     return true;
 }
 
@@ -571,6 +600,12 @@ bool load_attn_module_nvx(VkDevice vk, Module &m, PFN_vkCreateCuModuleNVX CM,
         m.attn_f8cache_nvx = VK_NULL_HANDLE;
     if (!mk("vkop_attn_decode_f8", &m.attn_f8ops_nvx))
         m.attn_f8ops_nvx = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f16", &m.attn_flash_nvx))
+        m.attn_flash_nvx = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f16_f8cache", &m.attn_flash_f8c_nvx))
+        m.attn_flash_f8c_nvx = VK_NULL_HANDLE;
+    if (!mk("vkop_attn_flash_f8", &m.attn_flash_f8_nvx))
+        m.attn_flash_f8_nvx = VK_NULL_HANDLE;
     return true;
 }
 
@@ -1302,6 +1337,16 @@ bool attn_decode_fp8_available(VulkanDevice *dev) {
            m->attn_f8ops_handle();
 }
 
+bool attn_flash_available(VulkanDevice *dev) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    Module *m = module_for(dev);
+    return m->ok && m->attn_ok && m->attn_combine_handle() &&
+           m->attn_flash_handle() && m->attn_flash_f8c_handle() &&
+           m->attn_flash_f8_handle();
+}
+
+int attn_flash_br() { return kAttnWarps * kAttnFlashR / kAttnRep; }
+
 int attn_decode_splits(int Hkv, int L, int sms) {
     if (Hkv <= 0 || L <= 0 || sms <= 0) return 1;
     // Aim for TWO workgroups per SM, and never cut a slice below a couple of
@@ -1332,74 +1377,87 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
     if (!m->ok || !m->attn_ok) return;
     const bool cache_fp8 = a.cache_fp8 != 0;
     const bool f8_ops = !cache_fp8 && a.fp8_operands != 0;
-    const void *fn = cache_fp8 ? m->attn_f8cache_handle()
-                    : f8_ops  ? m->attn_f8ops_handle()
-                              : m->attn_handle();
+    const void *fn =
+        a.flash
+            ? (cache_fp8 ? m->attn_flash_f8c_handle()
+                         : f8_ops ? m->attn_flash_f8_handle()
+                                  : m->attn_flash_handle())
+            : (cache_fp8 ? m->attn_f8cache_handle()
+                         : f8_ops ? m->attn_f8ops_handle()
+                                  : m->attn_handle());
     if (!fn) return;
     int splits = a.splits > 0 ? a.splits : 1;
+    const int qrows = a.qrows > 0 ? a.qrows : a.S;
 
-    // One launch does the whole decode attention: each block appends its own KV
-    // head's fresh rows into the cache and __syncthreads()es before reading
-    // them. Splitting append and attention into two launches looks cleaner but
-    // is wrong -- two CUDA launches recorded into one Vulkan command buffer are
-    // NOT ordered by vkCmdPipelineBarrier, and the read raced the append
-    // (measured: 3.5e-3 error against a 2e-5 Vulkan baseline).
+    // ONE launch does the whole attention, including the split-K fold when
+    // splits > 1 (per-row counters in a.cnt serialize the splits; a second
+    // combine launch would not be ordered after this one by the driver).
+    // Each workgroup reads the history
+    // from the cache/pool and fresh rows (positions >= kv_past) straight from
+    // knew/vnew, so nothing waits on an append. One designated workgroup per
+    // KV head appends the fresh rows for the next round before the launch
+    // completes. Splitting append and attention into two launches is wrong --
+    // two CUDA launches recorded into one Vulkan command buffer are NOT ordered
+    // by vkCmdPipelineBarrier, and the read raced the append (measured:
+    // 3.5e-3 error against a 2e-5 Vulkan baseline).
     //
     // Parameters are scalars, one per kernel parameter, like the GEMM kernels.
     // Passing a by-value struct here hung the GPU.
     uint64_t pq = a.q, pk = a.k, pv = a.v, pout = a.out, ppart = a.part;
+    uint64_t pcnt = a.cnt;
     uint64_t pmask = a.mask;
-    uint64_t pknew = a.knew, pvnew = a.vnew;
+    uint64_t pknew = a.knew, pvnew = a.vnew, ppage = a.page;
     int32_t pHq = a.Hq, pHkv = a.Hkv, pL = a.L, pD = a.D, pHp = a.hpitch;
     int32_t pS = a.S, ppast = a.kv_past;
     int32_t psp = splits, pHasMask = a.has_mask;
     int32_t pvns = a.vnew_stride, pvno = a.vnew_off;
+    int32_t pQrows = qrows, pHasCache = a.has_cache, pPaged = a.paged;
+    int32_t pQro = a.q_row_off, pQho = a.q_head_off;
+    int32_t pKro = a.k_row_off, pKho = a.k_head_off;
+    int32_t pVro = a.v_row_off, pVho = a.v_head_off;
+    int32_t pYro = a.y_row_off, pYho = a.y_head_off;
+    int32_t pCausal = a.causal;
     float psc = a.scale, pvs = a.vscale;
     float pcache = a.cache_scale;
     // Must match the flattened parameter list of the selected entry:
-    //   vkop_attn_decode_f16 / vkop_attn_decode_f8 (21):
+    //   vkop_attn_decode_f16 / _f8 / flash_f16 / flash_f8 (35):
     //     q,k,v,mask,out,part,Hq,Hkv,L,D,hpitch,knew,vnew,S,kv_past,splits,
-    //     has_mask,scale,vscale,vnew_stride,vnew_off.
-    //   vkop_attn_decode_f16_f8cache (22): the same plus cache_scale.
-    const void *params[] = {&pq,   &pk,   &pv,    &pmask, &pout,  &ppart,
-                            &pHq,  &pHkv, &pL,    &pD,    &pHp,   &pknew,
-                            &pvnew, &pS,  &ppast, &psp,   &pHasMask, &psc,
-                            &pvs,  &pvns, &pvno,  &pcache};
-    const int nparams = cache_fp8 ? 22 : 21;
+    //     has_mask,scale,vscale,vnew_stride,vnew_off,page,qrows,has_cache,
+    //     q_row_off,q_head_off,k_row_off,k_head_off,v_row_off,v_head_off,
+    //     y_row_off,y_head_off,causal,paged,cnt.
+    //   ..._f8cache / flash_f16_f8cache (36): the same with cache_scale
+    //     inserted after vnew_off.
+    const void *params[] = {
+        &pq,    &pk,     &pv,     &pmask,  &pout,   &ppart,  &pHq,
+        &pHkv,  &pL,     &pD,     &pHp,    &pknew,  &pvnew,  &pS,
+        &ppast, &psp,    &pHasMask, &psc,  &pvs,    &pvns,   &pvno,
+        &pcache, &ppage, &pQrows, &pHasCache, &pQro, &pQho,  &pKro,
+        &pKho,  &pVro,   &pVho,   &pYro,   &pYho,   &pCausal, &pPaged,
+        &pcnt};
+    // For the 34-parameter entries cache_scale is absent: the parameter list is
+    // 1..21 followed by 23..35. Build it as a pointer array skipping index 21.
+    const void *params35[35];
+    for (int i = 0, j = 0; i < 36; ++i) {
+        if (i != 21) params35[j++] = params[i];
+    }
+    const int nparams = cache_fp8 ? 36 : 35;
     Launch li;
-    li.gx = (uint32_t)a.Hkv;
+    if (a.flash) {
+        const int br = attn_flash_br();
+        int tiles = (qrows + br - 1) / br;
+        if (tiles < 1) tiles = 1;
+        li.gx = (uint32_t)(a.Hkv * tiles);
+    } else {
+        li.gx = (uint32_t)(a.Hkv * qrows);
+    }
     li.gy = (uint32_t)splits;
     li.bx = (uint32_t)(kAttnWarps * 32);
-    // Zero: the kernel's cross-warp merge tables are STATIC __shared__ (they
-    // are sized by ATTN_WARPS, not by the launch), so any dynamic bytes here
-    // would be added on top and could push the block past the limit.
+    // Zero: the kernel's shared tables are STATIC __shared__, so any dynamic
+    // bytes here would be added on top.
     li.smem = 0;
     li.param_count = nparams;
-    li.params = params;
+    li.params = cache_fp8 ? params : params35;
     m->launch(cmd, fn, li);
-
-    if (splits > 1) {
-        // Same intra-pair ordering as the GEMM's reduce: the combine reads the
-        // partials the launch above just wrote.
-        VkMemoryBarrier mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-        uint64_t ppart2 = a.part, pout2 = a.out;
-        int32_t pHq2 = a.Hq, pD2 = a.D, psp2 = splits;
-        float pvs2 = a.vscale;
-        const void *cparams[] = {&ppart2, &pout2, &pHq2, &pD2, &psp2, &pvs2};
-        Launch ci;
-        ci.gx = (uint32_t)a.Hq;
-        ci.bx = 32;
-        ci.smem = 0;
-        ci.param_count = sizeof(cparams) / sizeof(cparams[0]);
-        ci.params = cparams;
-        m->launch(cmd, m->attn_combine_handle(), ci);
-    }
 }
 
 // ---- libcuda fallback: public entry ---------------------------------------

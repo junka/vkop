@@ -273,8 +273,12 @@ struct AttnDecodeF16 {
     VkDeviceAddress q = 0;     // [Hq, 1, D] fp16
     VkDeviceAddress k = 0;     // [Hkv, L, D] fp16, head pitch hpitch
     VkDeviceAddress v = 0;     // [Hkv, L, D] fp16, head pitch hpitch
-    VkDeviceAddress out = 0;   // [Hq, D] fp16 (splits == 1) or fp32
-    VkDeviceAddress part = 0;  // [splits, Hq, D+2] fp32 otherwise
+    VkDeviceAddress out = 0;   // [Hq*qrows, D] fp16 (splits == 1) or fp32
+    VkDeviceAddress part = 0;  // [splits, Hq*qrows, D+2] fp32 when splits > 1
+    // Split-K is a SINGLE launch: each split writes its partial and bumps the
+    // per-(hq, qrow) uint32 counter in `cnt` (zeroed once at allocation; the
+    // last split resets it to 0 and folds the partials into `out`). `cnt` is
+    // required when splits > 1 (Hq*qrows words).
     // Additive mask [1,1,1,L] fp16 with one query row (0 = none). The exporter
     // always supplies one, and on a single row it is a per-history-position
     // addend -- the kernel applies it after the QK scale, like the Vulkan one.
@@ -296,6 +300,7 @@ struct AttnDecodeF16 {
     int vnew_stride = 0;
     int vnew_off = 0;
     int splits = 1;
+    VkDeviceAddress cnt = 0; // [Hq*qrows] uint32 split counters (splits > 1)
     int has_mask = 0;
     float scale = 0.f;   // 1/sqrt(D) * q_scale * k_scale
     float vscale = 1.f;  // V dequant scale (1.0 for a plain fp16 cache)
@@ -311,6 +316,34 @@ struct AttnDecodeF16 {
     // folds q_scale*k_scale into `scale` and v_scale into `vscale`. 0 keeps
     // the fp16-operand kernel.
     int fp8_operands = 0;
+    // ---- general form (row / flash / paged / cache-less) ----
+    // Paged KV pool: binding 5/6 address a [N_pages, 2, Hkv, 64, D] pool and
+    // logical row j comes from page = page[j>>6]. `page` is the device-local
+    // page-table allocation (0 when contiguous). `paged` also requires
+    // has_cache and present == past (the caller gates that).
+    int paged = 0;
+    VkDeviceAddress page = 0;
+    // 0 = no cache: all KV rows come from knew/vnew (K/V operands), kv_past 0,
+    // no append. 1 = cache form (append into k/v, history from cache).
+    int has_cache = 1;
+    // Query rows (seq). `S` above is the number of fresh KV rows = query rows
+    // with a cache, or kv_len without one; qrows is always seq.
+    int qrows = 0;
+    // Element strides between consecutive query rows / query heads for Q, K_new,
+    // V_new and Y. Derived on the host from the per-operand seq_major layout
+    // bits (shaders/common/seq_layout.comp), so a row can be [H,S,D] or
+    // [S,H,D] independently. Strides are in ELEMENTS for 16-bit operands.
+    int q_row_off = 0, q_head_off = 0;
+    int k_row_off = 0, k_head_off = 0;
+    int v_row_off = 0, v_head_off = 0;
+    int y_row_off = 0, y_head_off = 0;
+    // 1: per-row causal mask j > kv_past + s. (mask_causal only enables the
+    // same tile skipping in Vulkan; the additive mask carries the diagonal.)
+    int causal = 0;
+    // 0 = row kernel, 1 = tiled flash kernel. Also selects the grid: rows
+    // gx = Hkv*qrows, gy = splits; flash gx = Hkv*ceil(qrows/BR), gy = splits
+    // with BR = (warps*ATTN_FLASH_R)/REP (computed in the bridge).
+    int flash = 0;
 };
 
 // Split-K choice for the cp.async GEMM (pure arithmetic: no device state, so
@@ -521,15 +554,25 @@ bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
 // Whether the fp8 (E4M3 cache or fp8 Q/K/V operands) entries are present in
 // this build's embedded PTX (older blobs lack them, so the caller declines).
 bool attn_decode_fp8_available(VulkanDevice *dev);
+// Whether the tiled flash entry is present in this build's embedded PTX.
+bool attn_flash_available(VulkanDevice *dev);
+// Query rows per flash workgroup: ATTN_WARPS * ATTN_FLASH_R / ATTN_REP (32 at
+// the shipped constants: 16 at REP=2, 32 at REP=1). Pure arithmetic so the
+// caller's grid and the kernel agree.
+int attn_flash_br();
 
 // How many KV splits to cut `L` into so Hkv*splits workgroups actually fill the
 // device. Pure arithmetic (no device state) so the plan can be tested, and the
 // caller must use the same answer for the grid and the partials.
 int attn_decode_splits(int Hkv, int L, int sms);
 
-// Records the launch (and the combine, when splits > 1) on `cmd`. `part` must
-// be a device-local buffer of at least splits*Hq*(D+2) fp32. The caller brackets
-// it with its own barrier, as for gemm_f16.
+// Records the single launch on `cmd` (splits > 1 folds the partials inside
+// the same kernel, serialized by the per-row counters in `cnt`; there is no
+// second combine launch because the driver does not order two CUDA launches in
+// one command buffer). `part` must be a device-local buffer of at least
+// splits*Hq*qrows*(D+2) fp32 and `cnt` splits*0+Hq*qrows uint32 zeroed at
+// allocation (the kernel's last split resets each counter to 0 again). The
+// caller brackets the launch with its own barrier, as for gemm_f16.
 void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
                      VkCommandBuffer cmd);
 
@@ -571,6 +614,8 @@ inline bool attn_decode_eligible(VulkanDevice *, int, int, int, int) {
     return false;
 }
 inline bool attn_decode_fp8_available(VulkanDevice *) { return false; }
+inline bool attn_flash_available(VulkanDevice *) { return false; }
+inline int attn_flash_br() { return 1; }
 inline int attn_decode_splits(int, int, int) { return 1; }
 inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
                             VkCommandBuffer) {}

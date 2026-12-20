@@ -2515,6 +2515,7 @@ endif()
 set(VKOP_CUDA_ATTN_REP 2 CACHE STRING "GQA group size the decode-attention PTX serves")
 set(VKOP_CUDA_ATTN_WARPS 8 CACHE STRING "warps per decode-attention workgroup")
 set(VKOP_CUDA_ATTN_CHUNK 4 CACHE STRING "KV rows per softmax rescale")
+set(VKOP_CUDA_ATTN_FLASH_R 4 CACHE STRING "Query rows per warp in the CUDA flash attention kernel")
 if(VKOP_CUDA_BRIDGE)
     # VKOP_NVCC_EXECUTABLE may be given explicitly: the tcgen05 arm needs an
     # nvcc that knows sm_101a, which the system CUDA (12.0 here) does not --
@@ -2649,6 +2650,7 @@ if(VKOP_CUDA_BRIDGE)
                 -DATTN_REP=${VKOP_CUDA_ATTN_REP}
                 -DATTN_WARPS=${VKOP_CUDA_ATTN_WARPS}
                 -DATTN_CHUNK=${VKOP_CUDA_ATTN_CHUNK}
+                -DATTN_FLASH_R=${VKOP_CUDA_ATTN_FLASH_R}
                 -o ${VKOP_CUDA_ATTN_PTX} ${VKOP_CUDA_ATTN_SRC}
         DEPENDS ${VKOP_CUDA_ATTN_SRC}
         COMMENT "Compiling the CUDA decode-attention kernel to PTX (${VKOP_CUDA_ARCH})"
@@ -2767,7 +2769,8 @@ if(VKOP_CUDA_BRIDGE)
     # query head, silently).
     target_compile_definitions(vkop PRIVATE
         VKOP_CUDA_ATTN_REP_VAL=${VKOP_CUDA_ATTN_REP}
-        VKOP_CUDA_ATTN_WARPS_VAL=${VKOP_CUDA_ATTN_WARPS})
+        VKOP_CUDA_ATTN_WARPS_VAL=${VKOP_CUDA_ATTN_WARPS}
+        VKOP_CUDA_ATTN_FLASH_R_VAL=${VKOP_CUDA_ATTN_FLASH_R})
     add_dependencies(vkop cuda_gemm_ptx)
     if(VKOP_CUDA_ATTN_PTX_H)
         add_dependencies(vkop cuda_attn_ptx)

@@ -333,6 +333,16 @@ class AttentionBuffer : public BufferFactory {
             const int v = std::atoi(e);
             if (v > 0) flash_min_wgs_ = v;
         }
+        // CUDA row/flash/paged decode (`cuda_attn=0` or VKOP_ATTN_CUDA=0)
+        // keeps the Vulkan row / split / flash route instead. Per-op form is
+        // for route-pinned A/B and tests; the env still wins.
+        if (attributes.find("cuda_attn") != attributes.end()) {
+            cuda_attn_enabled_ =
+                static_cast<int>(std::stol(attributes.at("cuda_attn"))) != 0;
+        }
+        if (const char *e = getenv("VKOP_ATTN_CUDA")) {
+            cuda_attn_enabled_ = e[0] != '0';
+        }
     }
     bool has_host_side_effects() const override { return true; }
     // The kernel the last execute() recorded: "row" (attention.comp),
@@ -1203,12 +1213,13 @@ class AttentionBuffer : public BufferFactory {
             // never reads that field for anything else), so no PC growth.
             pc.scale = scale_ * q_scale_ * k_scale_;
             pc.cache_scale = v_scale_;
-            // Decode (q_len == 1) over fp8 (E4M3) Q/K/V operands: the CUDA
-            // kernel's fp8 entry reads the bytes directly and applies the same
-            // folded scale factors, so it serves the decode shape before the
-            // cooperative-matrix flash route (whose tile amortises nothing over
-            // one row). A cache beside byte operands was already refused above.
-            if (fp8_ops && !has_cache && seq == 1 &&
+            // Decode (q_len == 1) and multi-row row/flash over fp8 (E4M3)
+            // Q/K/V operands: the CUDA kernel's fp8 entry reads the bytes
+            // directly and applies the same folded scale factors, so it serves
+            // the byte operand shape before the cooperative-matrix flash route
+            // (whose tile amortises nothing over one row). A cache beside byte
+            // operands was already refused above.
+            if (fp8_ops && !has_cache &&
                 try_cuda_decode(outputs, pc, rank3, seq_major, has_cache,
                                 has_mask, v_comp_count, batch, heads, kv_heads,
                                 seq, kv_len, head_dim, kv_past,
@@ -1278,6 +1289,16 @@ class AttentionBuffer : public BufferFactory {
             }
 
             if (!has_cache) {
+                // Cache-less CUDA row/flash (-fp16 operands; the fp8 operand
+                // set was already offered the CUDA path in the byte branch).
+                // Only bindings 0..4 exist here, which is all try_cuda_decode
+                // reads for the cache-less form; when it declines, the Vulkan
+                // path publishes the RoundState below as before.
+                if (try_cuda_decode(outputs, pc, rank3, seq_major, has_cache,
+                                    has_mask, v_comp_count, batch, heads,
+                                    kv_heads, seq, kv_len, head_dim, kv_past)) {
+                    return;
+                }
                 objs_.emplace_back(dummy_buffer_); // binding 5
                 objs_.emplace_back(dummy_buffer_); // binding 6
                 dyn_this_round_ = publish_state(kv_len, kv_past, ring_head,
@@ -2603,85 +2624,150 @@ class AttentionBuffer : public BufferFactory {
     // The eligibility is a pure function of the shapes plus the device, so the
     // plan (refresh_dynamic_params) and the recording agree; what moves between
     // rounds is only kv_len, which this kernel takes from the LIVE cache shape.
+    //
+    // The generalised semantics (see tools/probes/cuda_launch/kernels/
+    // attn_decode_f16.cu): row form for q_len == 1 and when `flash=0`; tiled
+    // flash form for q_len > 1 (one workgroup per BR-row tile); paged KV pool
+    // addressing through the device-local page table; cache-less K/V; E4M3
+    // operand (MODE 2) and E4M3 cache (MODE 1) entry points. Fresh K/V rows are
+    // ALWAYS read directly from the K_new/V_new inputs (positions >= kv_past),
+    // so attention never waits on the cache append; one designated workgroup
+    // per kv head writes the fresh rows into the cache/pool for next round.
+    // The cache arm therefore requires present == past (pc.inplace): when the
+    // two differ the history would have to be copied first, which this kernel
+    // does not do (Vulkan keeps that form).
+    //
+    // The per-round numbers (kv_len, kv_past, splits, qrows, strides, pointers)
+    // are baked into the CUDA launch, so a CACHED replay hit with stale
+    // arguments would be silently wrong. Every successful launch records a
+    // fingerprint of all of them when replay is enabled, so per-op replay only
+    // hits when the arguments are byte-identical.
     bool try_cuda_decode(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
                          const AttentionPC &pc, bool rank3, bool seq_major,
                          bool has_cache, bool has_mask, int v_comp_count,
                          int batch, int heads, int kv_heads, int seq,
                          int kv_len, int head_dim, int kv_past,
                          bool fp8_ops = false) {
-        if (cuda_attn_unavailable_) return false;
-        // This is the DECODE decode path: one query row, no causal mask (with a
-        // single row every history position is visible), no component V, and a
-        // cache that present aliases (the driver's shared buffer): plain fp16,
-        // or (CUDA) an E4M3 byte cache via the fp8 entry. A ring rotates the
-        // addressing and an NVFP4 cache changes the row width, so both keep the
-        // Vulkan kernel.
+        if (!cuda_attn_enabled_ || cuda_attn_unavailable_) return false;
         const auto ek = outputs[0]->elem_kind();
         const bool cache_f8 = has_cache && pc.cache_fp8 == kCacheF8;
-        // S == 1 makes [B,S,H,D] and [B,H,S,D] byte-identical for Q, the
-        // fresh K/V rows and Y, so the decode kernel's linear reads are right
-        // under either layout (including a per-operand mask). A rank-3 operand
-        // needs seq_major: it is [1,H,D] there, which is the same linear block.
-        // fp8_ops: cache-less E4M3 Q/K/V (kv_len == seq == 1, so K/V are the
-        // single fresh row and L is 1).
-        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 || seq != 1 ||
-            batch != 1 || (rank3 && !seq_major) || v_comp_count != 0 ||
-            ring_ != 0 || pc.paged != 0 || pc.ring != 0 ||
-            kv_heads <= 0 || heads % kv_heads != 0 || head_dim != 128) {
+        // This route serves batch-1 fp16-operand attention (or E4M3 Q/K/V
+        // operands via the fp8 entry points). A rank-3 operand needs seq_major:
+        // it is [S,H,D] there, whose addressing is the [1,S,H,D] form. A ring
+        // rotates the addressing and an NVFP4 cache changes the row width, so
+        // both keep the Vulkan kernel.
+        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 || batch != 1 ||
+            (rank3 && !seq_major) || v_comp_count != 0 || ring_ != 0 ||
+            pc.ring != 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
+            head_dim != 128 || seq <= 0 || kv_len <= 0 || kv_past < 0) {
             return false;
         }
         if (fp8_ops) {
-            if (has_cache || kv_len != 1) return false;
-        } else if (!has_cache) {
-            return false;
-        }
-        // The fp16 and fp8 cache arms both append fresh rows into the cache
-        // buffer the kernel reads; when present is a different buffer the
-        // history would have to be copied first, which this kernel does not do.
-        // NVFP4 is a different row layout, also Vulkan's.
-        if (!fp8_ops &&
-            (pc.inplace == 0 || (pc.cache_fp8 != 0 && !cache_f8))) {
-            return false;
+            // Cache-less E4M3 Q/K/V: K/V hold kv_len rows (kv_new == seq).
+            // Combined V is addressed only in MODE 0/1; MODE 2 ignores it.
+            if (has_cache || kv_len != seq || v_combined_) {
+                return false;
+            }
+        } else if (has_cache) {
+            // The cache arms append fresh rows in place and read history from
+            // the same buffer. NVFP4 is a different row layout (Vulkan's).
+            if (pc.cache_fp8 != 0 && !cache_f8) return false;
+            if (pc.inplace == 0 || pc.src_stride <= 0) return false;
+            if (kv_past > pc.src_stride) return false;
+            if (v_combined_ && v_combined_stride_ <= 0) return false;
+            if (cache_f8) {
+                // The CUDA MODE 1 entry round-trips fresh rows through the E4M3
+                // codec for this round's attention too, while Vulkan reads
+                // fresh rows as raw fp16. That difference is only accepted for
+                // S == 1 decode (the prefill rounds must stay Vulkan).
+                if (seq != 1) return false;
+            }
+            if (pc.paged != 0) {
+                if (paged_ == 0) return false;
+                if (!page_view_ || !page_view_->hasDeviceAddress()) return false;
+                if (!page_view_->getDeviceAddress()) return false;
+            } else if (paged_ != 0) {
+                return false;
+            }
+        } else {
+            // Cache-less plain fp16 operands (K/V hold kv_len rows).
+            if (pc.cache_fp8 != 0 || paged_ != 0 || pc.paged != 0) return false;
+            if (kv_past != 0) return false;
+            if (v_combined_ && v_combined_stride_ <= 0) return false;
         }
         if ((fp8_ops || cache_f8) &&
             !cuda::attn_decode_fp8_available(m_dev_.get())) {
             return false;
         }
-        // Causal is fine (a single row sees everything) and so is an additive
-        // mask: on one query row it is a per-history-position addend the
-        // kernel applies after the scale. mask_causal_ on one row is a no-op.
+        // The capability/shape gate. Only a missing extension / module is
+        // latched off for good: a shape or GQA mismatch (heads/kv_heads vs the
+        // compiled ATTN_REP) is a property of this call, not of the device.
         if (!cuda::attn_decode_eligible(m_dev_.get(), heads, kv_heads, kv_len,
                                         head_dim)) {
-            cuda_attn_unavailable_ = true;
+            if (!m_dev_ || !m_dev_->is_support_cuda_kernel_launch()) {
+                cuda_attn_unavailable_ = true;
+            }
             return false;
         }
-        // objs_ = Y, Q, K, V, mask|dummy, cache_in, cache_out (bound above).
-        // With `present` aliasing the past, cache_out IS cache_in, and it is
-        // the buffer the fresh rows were just written into: K/V live at slot 0
-        // and 1 of the last axis, at the CAPACITY pitch, not at kv_len.
-        auto buf = [&](int i) {
+        const bool use_flash =
+            seq > 1 && flash_enabled_ && cuda::attn_flash_available(m_dev_.get());
+        // objs_ = Y, Q, K, V, mask|dummy, [cache_in, cache_out, ..., page view]
+        // (bound above; the cache-less call site has only 0..4 bound).
+        auto buf = [&](int i) -> std::shared_ptr<VulkanBuffer> {
+            if (i < 0 || static_cast<size_t>(i) >= objs_.size() || !objs_[i])
+                return nullptr;
             return std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
         };
-        cuda::AttnDecodeF16 a;
-        a.q = buf(1) ? buf(1)->getDeviceAddress() : 0;
-        auto cache = buf(6);
-        a.out = buf(0) ? buf(0)->getDeviceAddress() : 0;
+        auto addr = [&](int i) -> VkDeviceAddress {
+            auto b = buf(i);
+            if (!b || !b->hasDeviceAddress()) return 0;
+            return b->getDeviceAddress();
+        };
+        cuda::AttnDecodeF16 a{};
+        a.q = addr(1);
+        a.out = addr(0);
         if (!a.q || !a.out) return false;
         a.Hq = heads;
         a.Hkv = kv_heads;
         a.L = kv_len;
         a.D = head_dim;
+        a.qrows = seq;
+        a.S = seq;
+        a.causal = causal_ != 0 ? 1 : 0;
+        a.flash = use_flash ? 1 : 0;
+        // Per-operand layout strides (shaders/common/seq_layout.comp): a row is
+        // D contiguous elements in either [B,H,S,D] or [B,S,H,D]. Fresh K/V
+        // row count is `seq` with a cache (kv_past history + fresh rows) and
+        // `kv_len` without one.
+        const bool q_sm = q_seq_major();
+        const bool k_sm = k_seq_major();
+        const bool v_sm = v_seq_major();
+        const bool y_sm = y_seq_major();
+        const int kv_new = has_cache ? seq : kv_len;
+        a.q_row_off = q_sm ? heads * head_dim : head_dim;
+        a.q_head_off = q_sm ? head_dim : seq * head_dim;
+        a.k_row_off = k_sm ? kv_heads * head_dim : head_dim;
+        a.k_head_off = k_sm ? head_dim : kv_new * head_dim;
+        a.v_row_off = v_sm ? kv_heads * head_dim : head_dim;
+        a.v_head_off = v_sm ? head_dim : kv_new * head_dim;
+        a.y_row_off = y_sm ? heads * head_dim : head_dim;
+        a.y_head_off = y_sm ? head_dim : seq * head_dim;
+        a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
+        a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
         if (fp8_ops) {
-            // No cache: K and V are the byte operands themselves, [Hkv,1,D]
-            // with head pitch D bytes.
-            auto kb = buf(2), vb = buf(3);
-            a.k = kb ? kb->getDeviceAddress() : 0;
-            a.v = vb ? vb->getDeviceAddress() : 0;
+            // No cache: K and V are the byte operands themselves; k/v are
+            // byte pointers with k_row_off/k_head_off strides. MODE 2 has no
+            // cache append and no history.
+            a.k = addr(2);
+            a.v = addr(3);
             if (!a.k || !a.v) return false;
             a.hpitch = head_dim;
             a.knew = a.vnew = 0;
             a.S = 0;
             a.kv_past = 0;
+            a.has_cache = 0;
+            a.paged = 0;
+            a.page = 0;
             a.vnew_stride = 0;
             a.vnew_off = 0;
             a.scale = pc.scale;
@@ -2689,68 +2775,109 @@ class AttentionBuffer : public BufferFactory {
             a.fp8_operands = 1;
             a.cache_fp8 = 0;
             a.cache_scale = 1.0f;
-        } else {
-            a.k = cache ? cache->getDeviceAddress() : 0;
-            if (!a.k) return false;
-            // `src_stride` is the cache's row CAPACITY in ROWS; the kernel
-            // indexes an fp16 cache in ELEMENTS (capacity*D halves) and an fp8
-            // cache in BYTES (capacity*D bytes). Passing the row count would
-            // make every head past the first read at a wrong offset -- silently
-            // wrong, not a crash.
-            const long cap_rows = pc.src_stride;
-            if (cache_f8) {
-                const long hpitch_bytes = cap_rows * head_dim;
-                a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_bytes);
-                a.hpitch = (int)hpitch_bytes;
-                a.cache_fp8 = 1;
-                a.cache_scale = pc.cache_scale;
-                // the decoded raw bytes need cache_scale on both the score and
-                // the V product; fold it into the two factors the kernel
-                // already multiplies by.
-                a.scale = scale_ * pc.cache_scale;
-                a.vscale = pc.cache_scale;
-            } else {
-                const long hpitch_elems = cap_rows * head_dim;
-                a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *
-                                              (long)sizeof(uint16_t));
-                a.hpitch = (int)hpitch_elems;
-                a.cache_fp8 = 0;
-                a.cache_scale = 1.0f;
-                a.scale = scale_;
-                a.vscale = 1.0f;
-            }
-            // The fresh rows this round must land in the cache before attention
-            // reads it: the Vulkan dispatch carried that write in its grid tail
-            // (attention.comp's copy_cache), and skipping it here would leave
-            // the cache at the prefill's values.
-            a.knew = buf(2) ? buf(2)->getDeviceAddress() : 0;
-            a.vnew = buf(3) ? buf(3)->getDeviceAddress() : 0;
-            a.S = seq;
-            a.kv_past = kv_past;
-            // Combined V (rank-3 [B,S,C_total]): the kernel appends `S` fresh
-            // rows per head; a head's row sits at v_combined_offset + hkv*D
-            // inside a row of v_combined_stride elements rather than in a
-            // [Hkv,S,D] block.
-            a.vnew_stride = v_combined_ ? v_combined_stride_ : 0;
-            a.vnew_off = v_combined_ ? v_combined_offset_ : 0;
+        } else if (!has_cache) {
+            // Cache-less plain fp16: all KV rows come from K/V (knew/vnew),
+            // kv_past is 0 and nothing is appended.
+            a.k = a.v = 0;
+            a.knew = addr(2);
+            a.vnew = addr(3);
             if (!a.knew || !a.vnew) return false;
+            a.hpitch = 0;
+            a.S = kv_len;
+            a.kv_past = 0;
+            a.has_cache = 0;
+            a.paged = 0;
+            a.page = 0;
+            a.cache_fp8 = 0;
+            a.cache_scale = 1.0f;
+            a.scale = scale_;
+            a.vscale = 1.0f;
+        } else {
+            // Cache form: present IS the past buffer (pc.inplace), so the cache
+            // the fresh rows are appended into is the one attention reads. K
+            // and V live in the two halves of the cache's dim-1 axis; paged
+            // pools use one base for both halves.
+            auto cache = buf(6);
+            if (!cache) return false;
+            a.k = addr(6);
+            if (!a.k) return false;
+            if (pc.paged != 0) {
+                a.v = a.k; // pool layout: channel selects the half in-kernel
+                a.hpitch = 0;
+                a.page = page_view_->getDeviceAddress();
+                if (!a.page) return false;
+                a.paged = 1;
+                // The scale/vscale/cache_scale defaults the contiguous arm
+                // below applies unconditionally: the paged arm used to leave
+                // them zeroed (uniform softmax times vscale 0).
+                if (cache_f8) {
+                    a.cache_fp8 = 1;
+                    a.cache_scale = pc.cache_scale;
+                    a.scale = scale_ * pc.cache_scale;
+                    a.vscale = pc.cache_scale;
+                } else {
+                    a.cache_fp8 = 0;
+                    a.cache_scale = 1.0f;
+                    a.scale = scale_;
+                    a.vscale = 1.0f;
+                }
+            } else {
+                // `src_stride` is the cache's row CAPACITY in ROWS; the kernel
+                // indexes an fp16 cache in ELEMENTS (capacity*D halves) and an
+                // fp8 cache in BYTES (capacity*D bytes). Passing the row count
+                // would make every head past the first read at a wrong offset.
+                const long cap_rows = pc.src_stride;
+                a.paged = 0;
+                a.page = 0;
+                if (cache_f8) {
+                    const long hpitch_bytes = cap_rows * head_dim;
+                    a.v = a.k +
+                          (VkDeviceAddress)((long)kv_heads * hpitch_bytes);
+                    a.hpitch = (int)hpitch_bytes;
+                    a.cache_fp8 = 1;
+                    a.cache_scale = pc.cache_scale;
+                    // the decoded raw bytes need cache_scale on both the score
+                    // and the V product; fold it into the two factors.
+                    a.scale = scale_ * pc.cache_scale;
+                    a.vscale = pc.cache_scale;
+                } else {
+                    const long hpitch_elems = cap_rows * head_dim;
+                    a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *
+                                                  (long)sizeof(uint16_t));
+                    a.hpitch = (int)hpitch_elems;
+                    a.cache_fp8 = 0;
+                    a.cache_scale = 1.0f;
+                    a.scale = scale_;
+                    a.vscale = 1.0f;
+                }
+            }
+            a.knew = addr(2);
+            a.vnew = addr(3);
+            if (!a.knew || !a.vnew) return false;
+            a.kv_past = kv_past;
+            a.has_cache = 1;
         }
-        // The additive mask, when the graph supplies one. On a single query row
-        // its [B,1,S,kv] layout collapses to a kv-length row of addends, which
-        // is exactly the [1,1,1,kv] shape the kernel indexes linearly.
+        // The additive mask [B,S,kv] flat (B == 1), one row of addends per
+        // query row, indexed s*L + j by the kernel.
         a.mask = 0;
         a.has_mask = 0;
         if (has_mask) {
             auto mb = buf(4);
-            if (!mb || !mb->getDeviceAddress()) return false;
+            if (!mb || !mb->hasDeviceAddress()) return false;
             a.mask = mb->getDeviceAddress();
+            if (!a.mask) return false;
             a.has_mask = 1;
         }
-        // The split count fills the device; its partials are device-local.
-        a.splits = cuda::attn_decode_splits(kv_heads, kv_len,
+        // The split count fills the device; its partials are device-local and
+        // sized per (split, hq, qrow).
+        const int br = use_flash ? cuda::attn_flash_br() : 1;
+        const int tiles = use_flash ? (seq + br - 1) / br : seq;
+        const int units = kv_heads * (tiles > 0 ? tiles : 1);
+        a.splits = cuda::attn_decode_splits(units, kv_len,
                                             device_sm_estimate());
         if (a.splits > 1) {
-            const size_t need = (size_t)a.splits * heads * (head_dim + 2) *
+            const size_t need = (size_t)a.splits * (size_t)heads *
+                                (size_t)seq * (size_t)(head_dim + 2) *
                                 sizeof(float);
             if (!cuda_attn_part_ || cuda_attn_part_bytes_ < need) {
                 cuda_attn_part_ = std::make_shared<VulkanBuffer>(
@@ -2758,14 +2885,113 @@ class AttentionBuffer : public BufferFactory {
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 cuda_attn_part_bytes_ = need;
             }
-            if (!cuda_attn_part_) return false;
+            if (!cuda_attn_part_ || !cuda_attn_part_->hasDeviceAddress())
+                return false;
             a.part = cuda_attn_part_->getDeviceAddress();
             if (!a.part) return false;
+            // Per-(hq, qrow) split counters for the fused combine. The kernel's
+            // last split resets every counter to 0, so a buffer zeroed once at
+            // allocation stays valid across every later launch and replay.
+            const size_t cnt_elems = (size_t)heads * (size_t)seq;
+            const size_t cnt_bytes = cnt_elems * sizeof(uint32_t);
+            if (!cuda_attn_cnt_ || cuda_attn_cnt_bytes_ < cnt_bytes) {
+                cuda_attn_cnt_ = std::make_shared<VulkanBuffer>(
+                    m_dev_, cnt_bytes,
+                    STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (!cuda_attn_cnt_) return false;
+                // Zero the whole counter array once: a fresh device-local
+                // buffer holds undefined bytes and a split that bumps a stale
+                // large value would never see old == splits-1 (no combine).
+                // Borrow a command pool (m_cmd_ is still recording and cannot
+                // be submitted here) and wait, as the CUDA GEMM workspace does.
+                // Under graph-submit mode the op is recording into the
+                // Runtime's shared command buffer, so that buffer is NOT
+                // touched: a one-shot command of its own is submitted and
+                // waited on, which the driver orders ahead of any later
+                // submission.
+                auto vkcmdbuf = m_cmd_ && m_cmd_->get()
+                                   ? m_cmd_->getCommandPool()
+                                   : m_cmdpool_;
+                if (!vkcmdbuf) return false;
+                VulkanCommandBuffer zero_cmd(vkcmdbuf);
+                zero_cmd.begin();
+                cuda_attn_cnt_->fillBuffer(zero_cmd.get(), 0, cnt_bytes);
+                zero_cmd.end();
+                zero_cmd.submit(m_dev_->getComputeQueue());
+                zero_cmd.wait();
+                cuda_attn_cnt_bytes_ = cnt_bytes;
+                // A pool wait inside the round is real host work; report it so
+                // any replay/caching layer dirties this round.
+                set_did_host_work_last_round(true);
+            }
+            if (!cuda_attn_cnt_ || !cuda_attn_cnt_->hasDeviceAddress())
+                return false;
+            a.cnt = cuda_attn_cnt_->getDeviceAddress();
+            if (!a.cnt) return false;
+        }
+        // The paged page table was written by this round's recorded staging
+        // copy; a vkCmdPipelineBarrier does not order a CUDA launch after a
+        // transfer (same reason the split combine barrier below exists), so
+        // put an all-command barrier ahead of the launch.
+        if (pc.paged != 0) {
+            m_cmd_->fullMemoryBarrier();
+        }
+        if (replay_enabled_ && pc.paged == 0) {
+            // The CUDA launch bakes every per-round value into its kernel
+            // arguments. Fingerprint them exactly so per-op replay only hits
+            // when a re-recording would produce the identical launch. A paged
+            // launch is deliberately left out: its page table lives in the
+            // caller's host-side input data, which a CACHED hit (execute()
+            // skipped) would never re-read, so a table change between rounds
+            // could replay the old mapping. Recording no fingerprint there
+            // makes the op re-record every round instead.
+            struct CudaAttnArgs {
+                VkDeviceAddress q, k, v, mask, out, part, cnt, knew, vnew,
+                    page;
+                int Hq, Hkv, L, D, hpitch, S, kv_past, splits, has_mask;
+                int has_cache, qrows, q_row_off, q_head_off, k_row_off,
+                    k_head_off, v_row_off, v_head_off, y_row_off, y_head_off;
+                int causal, paged, flash, fp8_operands, cache_fp8;
+                int vnew_stride, vnew_off;
+                float scale, vscale, cache_scale;
+            } fp{};
+            std::memset(&fp, 0, sizeof(fp));
+            fp.q = a.q; fp.k = a.k; fp.v = a.v; fp.mask = a.mask;
+            fp.out = a.out; fp.part = a.part; fp.knew = a.knew;
+            fp.vnew = a.vnew; fp.page = a.page; fp.cnt = a.cnt;
+            fp.Hq = a.Hq; fp.Hkv = a.Hkv; fp.L = a.L; fp.D = a.D;
+            fp.hpitch = a.hpitch; fp.S = a.S; fp.kv_past = a.kv_past;
+            fp.splits = a.splits; fp.has_mask = a.has_mask;
+            fp.has_cache = a.has_cache; fp.qrows = a.qrows;
+            fp.q_row_off = a.q_row_off; fp.q_head_off = a.q_head_off;
+            fp.k_row_off = a.k_row_off; fp.k_head_off = a.k_head_off;
+            fp.v_row_off = a.v_row_off; fp.v_head_off = a.v_head_off;
+            fp.y_row_off = a.y_row_off; fp.y_head_off = a.y_head_off;
+            fp.causal = a.causal; fp.paged = a.paged; fp.flash = a.flash;
+            fp.fp8_operands = a.fp8_operands; fp.cache_fp8 = a.cache_fp8;
+            fp.vnew_stride = a.vnew_stride; fp.vnew_off = a.vnew_off;
+            fp.scale = a.scale; fp.vscale = a.vscale;
+            fp.cache_scale = a.cache_scale;
+            record_fingerprint(&fp, 1, 1, 1, sizeof(fp));
         }
         cuda::attn_decode_f16(m_dev_.get(), a, m_cmd_->get());
         m_cmd_->fullMemoryBarrier();
         cuda_attn_last_ = true;
-        route_tag_ = (fp8_ops || cache_f8) ? "cuda_decode_fp8" : "cuda_decode";
+        // The CUDA launch bakes this round's numbers; there is no RoundState
+        // refresh for a CACHED replay to carry, so latch the dynamic form off
+        // and let did_host_work_last_round / recording_changes_per_round mark
+        // the op per-round (segment replay re-records it).
+        dyn_live_ = false;
+        dyn_this_round_ = false;
+        const bool fp8_entry = fp8_ops || cache_f8;
+        if (seq == 1) {
+            route_tag_ = fp8_entry ? "cuda_decode_fp8" : "cuda_decode";
+        } else if (use_flash) {
+            route_tag_ = fp8_entry ? "cuda_flash_fp8" : "cuda_flash";
+        } else {
+            route_tag_ = fp8_entry ? "cuda_row_fp8" : "cuda_row";
+        }
         splits_last_ = a.splits > 1 ? a.splits : 0;
         return true;
     }
@@ -3389,6 +3615,9 @@ class AttentionBuffer : public BufferFactory {
     // Tiled route state (flash_route / flash_pipeline / submit_flash).
     bool flash_enabled_ = true;
     bool flash_coop8_ = true;
+    // CUDA row/flash/paged decode opt-out (try_cuda_decode): `cuda_attn=0`
+    // or VKOP_ATTN_CUDA=0.
+    bool cuda_attn_enabled_ = true;
     // The resolved flash module declares the wg_base PC field (chunkable).
     bool flash_wg_base_ = false;
     // The resolved SIMT flash module decodes fp8 / NVFP4 cache rows
@@ -3570,6 +3799,8 @@ class AttentionBuffer : public BufferFactory {
     // more than the kernel saves.
     std::shared_ptr<VulkanBuffer> cuda_attn_part_;
     size_t cuda_attn_part_bytes_ = 0;
+    std::shared_ptr<VulkanBuffer> cuda_attn_cnt_;
+    size_t cuda_attn_cnt_bytes_ = 0;
     bool cuda_attn_unavailable_ = false;
     // Set when the CUDA decode kernel recorded this round. Like metal_last_ it
     // means the segment is not round-invariant: the launch bakes kv_len into

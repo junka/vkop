@@ -4456,7 +4456,8 @@ TEST(BufferRankTest, AttentionPagedSplitRoute) {
                            {"num_kv_heads", std::to_string(Hkv)},
                            {"has_cache", "1"},
                            {"paged", "1"},
-                           {"flash", "0"}},
+                           {"flash", "0"},
+                           {"cuda_attn", "0"}},
                           d);
     ASSERT_TRUE(op != nullptr);
     op->onExecute({Qi, Ki, Vi, past, pt}, {Y, pres}, 0);
@@ -4547,7 +4548,8 @@ TEST(BufferRankTest, AttentionPagedFlashRefreshResubmit) {
                               {"num_heads", std::to_string(H)},
                               {"num_kv_heads", std::to_string(Hkv)},
                               {"has_cache", "1"},
-                              {"paged", "1"}},
+                              {"paged", "1"},
+                              {"cuda_attn", "0"}},
                              d);
             ASSERT_TRUE(op != nullptr);
             op->enable_replay(true);
