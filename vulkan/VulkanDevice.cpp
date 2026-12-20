@@ -132,11 +132,15 @@ bool descriptor_buffer_disabled() {
     return disabled;
 }
 
-// VKOP_DGC opts the device into VK_EXT_device_generated_commands. DGC is a
-// PoC: the extension reaches vkCreateDevice only when this is set, so a
-// default run keeps the exact feature chain it had. Read once.
+// VKOP_DGC opts the device into VK_EXT_device_generated_commands. It is
+// opt-in: without it the feature never reaches vkCreateDevice, so a default
+// run keeps the exact feature chain it had. A set-but-zero value disables it
+// too (same convention as the other VKOP_* switches). Read once.
 bool device_generated_commands_requested() {
-    static const bool requested = std::getenv("VKOP_DGC") != nullptr;
+    static const bool requested = [] {
+        const char *env = std::getenv("VKOP_DGC");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
     return requested;
 }
 
@@ -560,12 +564,27 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
 #endif
 #ifdef VK_EXT_device_generated_commands
     m_dgc_info_.maxPipelineCount = dgc_properties.maxIndirectPipelineCount;
+    m_dgc_info_.maxShaderObjectCount =
+        dgc_properties.maxIndirectShaderObjectCount;
     m_dgc_info_.maxSequenceCount = dgc_properties.maxIndirectSequenceCount;
     m_dgc_info_.maxTokenCount = dgc_properties.maxIndirectCommandsTokenCount;
+    m_dgc_info_.maxTokenOffset =
+        dgc_properties.maxIndirectCommandsTokenOffset;
     m_dgc_info_.maxIndirectStride =
         dgc_properties.maxIndirectCommandsIndirectStride;
     m_dgc_info_.supportedStages =
         dgc_properties.supportedIndirectCommandsShaderStages;
+    m_dgc_info_.supportedPipelineBindingStages =
+        dgc_properties.supportedIndirectCommandsShaderStagesPipelineBinding;
+    m_dgc_info_.supportedShaderBindingStages =
+        dgc_properties.supportedIndirectCommandsShaderStagesShaderBinding;
+    m_dgc_info_.supportedInputModes =
+        static_cast<uint32_t>(dgc_properties.supportedIndirectCommandsInputModes);
+    m_dgc_info_.transformFeedback =
+        dgc_properties.deviceGeneratedCommandsTransformFeedback != VK_FALSE;
+    m_dgc_info_.multiDrawIndirectCount =
+        dgc_properties.deviceGeneratedCommandsMultiDrawIndirectCount !=
+        VK_FALSE;
 #endif
 #ifdef VK_EXT_external_memory_host
     // Only meaningful when the extension enumerates; createLogicalDevice()
@@ -1470,14 +1489,14 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
 #endif
 #ifdef VK_EXT_device_generated_commands
     // VK_EXT_device_generated_commands (device-side command generation).
-    // Opt-in through VKOP_DGC because it is a PoC and nothing in the runtime
-    // consumes it yet -- without the switch the feature never reaches
-    // vkCreateDevice, so a default device is byte-for-byte unchanged. It also
-    // needs BDA (both addresses in VkGeneratedCommandsInfoEXT are device
-    // addresses) and maintenance5 (VkPipelineCreateFlags2CreateInfoKHR for
-    // INDIRECT_BINDABLE, VkBufferUsageFlags2CreateInfoKHR for the preprocess
-    // buffer), whose picks run above. `supported` still records what the
-    // driver offered so [devcaps] can tell absent from not-asked-for.
+    // Opt-in through VKOP_DGC=1: without it the feature never reaches
+    // vkCreateDevice, so a default device is byte-for-byte unchanged. DGC
+    // also needs BDA (the indirect/preprocess addresses in
+    // VkGeneratedCommandsInfoEXT are device addresses) and maintenance5
+    // (VkPipelineCreateFlags2CreateInfoKHR for INDIRECT_BINDABLE,
+    // VkBufferUsageFlags2CreateInfoKHR for the preprocess buffer), whose picks
+    // run above. `supported` still records what the driver offered so
+    // [devcaps] can tell absent from not-asked-for.
     if (has(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME)) {
         sc.device_generated_commands.available = true;
         fc.add<VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT>(
@@ -1486,11 +1505,20 @@ void VulkanDevice::addFeatureProbes(FeatureChain &fc, uint32_t api_version,
             [this](const auto &q, auto &e) {
                 shader_caps_.device_generated_commands.supported =
                     q.deviceGeneratedCommands != VK_FALSE;
+                m_dgc_info_.dynamicGeneratedPipelineLayout =
+                    q.dynamicGeneratedPipelineLayout != VK_FALSE;
                 const bool use = q.deviceGeneratedCommands &&
                                  device_generated_commands_requested() &&
                                  m_support_buffer_device_address_ &&
                                  m_support_maintenance5_;
                 e.deviceGeneratedCommands = use ? VK_TRUE : VK_FALSE;
+                // Ask for dynamicGeneratedPipelineLayout only when the driver
+                // reports it; the engine records layouts against their pipeline
+                // layout today, but a caller may want the dynamic path later.
+                e.dynamicGeneratedPipelineLayout =
+                    (use && q.dynamicGeneratedPipelineLayout != VK_FALSE)
+                        ? VK_TRUE
+                        : VK_FALSE;
                 shader_caps_.device_generated_commands.enabled = use;
                 m_support_device_generated_commands_ = use;
                 return use;
@@ -1917,13 +1945,22 @@ void VulkanDevice::dumpShaderCapabilities() const {
     pr("device_generated_commands", c.device_generated_commands);
     if (c.device_generated_commands.available) {
         std::fprintf(stderr,
-                     "[devcaps] %-30s max_seq=%u tokens=%u stride=%u "
-                     "pipelines=%u stages=0x%x\n",
+                     "[devcaps] %-30s max_seq=%u tokens=%u token_off=%u "
+                     "stride=%u pipelines=%u shader_obj=%u stages=0x%x "
+                     "pipe_stages=0x%x shader_stages=0x%x modes=0x%x "
+                     "dyn_layout=%d tf=%d mdi=%d\n",
                      "dgc_facts", m_dgc_info_.maxSequenceCount,
-                     m_dgc_info_.maxTokenCount,
+                     m_dgc_info_.maxTokenCount, m_dgc_info_.maxTokenOffset,
                      m_dgc_info_.maxIndirectStride,
                      m_dgc_info_.maxPipelineCount,
-                     m_dgc_info_.supportedStages);
+                     m_dgc_info_.maxShaderObjectCount,
+                     m_dgc_info_.supportedStages,
+                     m_dgc_info_.supportedPipelineBindingStages,
+                     m_dgc_info_.supportedShaderBindingStages,
+                     m_dgc_info_.supportedInputModes,
+                     m_dgc_info_.dynamicGeneratedPipelineLayout ? 1 : 0,
+                     m_dgc_info_.transformFeedback ? 1 : 0,
+                     m_dgc_info_.multiDrawIndirectCount ? 1 : 0);
     }
     pr("shader_float8", c.shader_float8);
     pr("shader_float8_coopmat", c.shader_float8_coopmat);
@@ -2575,19 +2612,29 @@ void VulkanDevice::initDeviceGeneratedCommands() {
         disable("compute is not an indirect-commands shader stage");
         return;
     }
-    // The canonical layout is three tokens and a 144-byte stride. A device
-    // that cannot describe it has no useful compute DGC path, so the gate
-    // stays false instead of failing inside DgcBatch construction.
+    if ((info.supportedPipelineBindingStages &
+         VK_SHADER_STAGE_COMPUTE_BIT) == 0) {
+        disable("compute is not a pipeline-binding shader stage");
+        return;
+    }
+    // The canonical layout is three tokens and a 144-byte stride, with the
+    // dispatch token at byte offset 132. A device that cannot describe it has
+    // no useful compute DGC path, so the gate stays false instead of failing
+    // inside DgcBatch construction.
     if (info.maxSequenceCount == 0 || info.maxTokenCount < 3 ||
+        info.maxTokenOffset < kDgcSequenceStride - 12 ||
         info.maxIndirectStride < kDgcSequenceStride ||
         info.maxPipelineCount < 1) {
         disable("limits cannot hold the 3-token/144-byte layout");
         return;
     }
-    LOG_INFO("device generated commands: maxSequences %u tokens %u stride %u "
-             "pipelines %u stages 0x%x",
-             info.maxSequenceCount, info.maxTokenCount, info.maxIndirectStride,
-             info.maxPipelineCount, info.supportedStages);
+    LOG_INFO("device generated commands: maxSequences %u tokens %u "
+             "tokenOffset %u stride %u pipelines %u stages 0x%x "
+             "pipelineBindingStages 0x%x dynamicLayout %s",
+             info.maxSequenceCount, info.maxTokenCount, info.maxTokenOffset,
+             info.maxIndirectStride, info.maxPipelineCount,
+             info.supportedStages, info.supportedPipelineBindingStages,
+             info.dynamicGeneratedPipelineLayout ? "yes" : "no");
 #else
     m_support_device_generated_commands_ = false;
 #endif

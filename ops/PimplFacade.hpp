@@ -62,6 +62,7 @@ class PimplFacade : public Operator {
         return impl_->bda_pipeline_ready();
     }
     bool bda_dispatched() const override { return impl_->bda_dispatched(); }
+    void retire_dgc() override { impl_->retire_dgc(); }
     bool uses_buffer_backend() const override {
         return impl_->uses_buffer_backend();
     }

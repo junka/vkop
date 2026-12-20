@@ -17,6 +17,9 @@ class VulkanPipeline : public VulkanBasePipeline {
                    const VkSpecializationInfo *spec = nullptr,
                    bool indirect_bindable = false);
 
+    size_t push_constant_size() const { return m_pushconstant_size_; }
+    bool is_indirect_bindable() const { return m_indirect_bindable_; }
+
   private:
     size_t m_pushconstant_size_;
     uint32_t required_subgroup_size_;

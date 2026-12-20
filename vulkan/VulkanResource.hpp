@@ -91,20 +91,24 @@ class VulkanResource {
                 best = static_cast<int32_t>(index);
             }
         }
-        assert(best >= 0 && "Did not find a suitable memory type");
         return best;
     }
     bool allocMemory(VkMemoryRequirements memoryRequirements,
                      VkMemoryPropertyFlags requiredProperties, int ext_fd = -1,
                      bool allow_buffer_device_address = false,
-                     bool export_dmabuf = false) {
+                     bool export_dmabuf = false,
+                     uint32_t memory_type_mask = ~0u) {
         VkPhysicalDeviceMemoryProperties memory_properties;
         vkGetPhysicalDeviceMemoryProperties(m_vdev_->getPhysicalDevice(),
                                             &memory_properties);
 
-        auto memory_type_index =
-            findMemoryTypeFromProperties(memoryRequirements.memoryTypeBits,
-                                         memory_properties, requiredProperties);
+        const uint32_t allowed_types =
+            memoryRequirements.memoryTypeBits & memory_type_mask;
+        if (allowed_types == 0) {
+            return false;
+        }
+        auto memory_type_index = findMemoryTypeFromProperties(
+            allowed_types, memory_properties, requiredProperties);
         if (memory_type_index < 0) {
             return false;
         }

@@ -794,7 +794,8 @@ class MatMulBuffer : public BufferFactory {
                     dev->getLogicalDevice(), std::vector<VkDescriptorType>{},
                     sizeof(MatMulPackBdaPC), spv.first,
                     static_cast<int>(spv.second), /*update_after_bind=*/false,
-                    0, cache);
+                    0, cache, nullptr,
+                    dev->is_support_device_generated_commands());
             } catch (const std::exception &) {
                 pack_bda_pipeline_.reset();
             }
@@ -7735,6 +7736,10 @@ class MatMulBuffer : public BufferFactory {
     int coopvec_w8a8_state_[3][2] = {{0, 0}, {0, 0}, {0, 0}};
     std::unique_ptr<VulkanPipeline> pack_pipeline_;
     std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
+#ifdef VK_EXT_device_generated_commands
+    // Destroyed before pack_bda_pipeline_ (declared after it).
+    std::unique_ptr<DgcSubmitter> pack_dgc_submitter_;
+#endif
     VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};
     // The int8/fp8 weight-only WIDE GEMV module (buffer_matmul_w8_wide_fp16,
     // a second build of buffer/matmul.comp whose entry reaches only that
@@ -8072,12 +8077,38 @@ class MatMulBuffer : public BufferFactory {
         pc.base.total = total;
         pc.out_addr = out;
         pc.scratch_addr = scratch;
+#ifdef VK_EXT_device_generated_commands
+        if (m_cmd_ && m_dev_) {
+            if (!pack_dgc_submitter_) {
+                pack_dgc_submitter_ = std::make_unique<DgcSubmitter>();
+            }
+            if (pack_dgc_submitter_->submit(
+                    *m_cmd_, m_dev_, pack_bda_pipeline_.get(), sizeof(pc), &pc,
+                    UP_DIV((total + 1) / 2, 256), 1, 1)) {
+                bda_dispatched_ = true;
+                if (replay_enabled_) {
+                    record_fingerprint(&pc, UP_DIV((total + 1) / 2, 256), 1, 1,
+                                       sizeof(pc));
+                }
+                return true;
+            }
+        }
+#endif
         m_cmd_->bind_pipeline(*pack_bda_pipeline_);
         m_cmd_->push_constants(*pack_bda_pipeline_, sizeof(pc), &pc);
         dispatch_and_record(UP_DIV((total + 1) / 2, 256), 1, 1, &pc,
                             sizeof(pc));
         bda_dispatched_ = true;
         return true;
+    }
+
+    void retire_dgc() override {
+        Operator::retire_dgc();
+#ifdef VK_EXT_device_generated_commands
+        if (pack_dgc_submitter_) {
+            pack_dgc_submitter_->retire();
+        }
+#endif
     }
 
     bool fill_coop_table() {

@@ -13,7 +13,8 @@ class VulkanBuffer : public VulkanResource {
   public:
     VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev, VkDeviceSize size,
                  VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
-                 int ext_fd = -1, const void *pnext = nullptr);
+                 int ext_fd = -1, const void *pnext = nullptr,
+                 uint32_t memory_type_mask = ~0u);
 
     // Host-import ctor (VK_EXT_external_memory_host): bind this buffer to
     // host memory the CALLER owns — `host_ptr` must be aligned to

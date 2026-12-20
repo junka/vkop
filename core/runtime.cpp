@@ -187,6 +187,15 @@ Runtime::Runtime(const std::shared_ptr<VulkanCommandPool> &cmdpool,
       cache_dir_(std::move(cache_dir)) {}
 
 Runtime::~Runtime() {
+    // Every command buffer / DGC execution set the Runtime owns must be idle
+    // before members (graph_cmds_, node_ops_ with their DGC batches) are
+    // destroyed. Without this the last round's commands could still be pending.
+    if (m_cmdpool_) {
+        auto dev = m_cmdpool_->getVulkanDevice();
+        if (dev) {
+            dev->wait_all_done();
+        }
+    }
     // The per-round weight-residency report is emitted here, on destruction,
     // rather than inside Run(): a real driver (llm_chat) re-enters Run() once
     // per token, and printing 2800 rows after every round would drown the
@@ -3686,6 +3695,9 @@ void Runtime::report_submit_prof(size_t n_levels) {
 
 double Runtime::Run() {
     auto dev = m_cmdpool_->getVulkanDevice();
+    // DGC execute requires a non-SIMULTANEOUS_USE primary recording, so the
+    // replay/secondary-command paths below are disabled while it is active.
+    const bool dgc_on = dev && dev->is_support_device_generated_commands();
     auto start = std::chrono::steady_clock::now();
     const auto enabled = [](const char *name) {
         const char *value = std::getenv(name);
@@ -3887,7 +3899,7 @@ double Runtime::Run() {
     // Correctness guard: before Run, compare each op's LIVE input shapes to
     // the snapshot from the cached round; any change (e.g. KV Concat whose
     // kv_len grew) forces a re-record for that op only.
-    if (!replay_mode_) {
+    if (!replay_mode_ && !dgc_on) {
         const char *rp = std::getenv("VKOP_REPLAY");
         if (rp && (rp[0] == '1' || rp[0] == '2')) {
             replay_mode_ = true;
@@ -4276,7 +4288,7 @@ double Runtime::Run() {
     // ONE vkQueueSubmit, which is what graph mode's coarse segments were only
     // achieving by packing levels.
     bool sec_cmd = false;
-    if (graph_mode && !activation_reuse) {
+    if (graph_mode && !activation_reuse && !dgc_on) {
         if (const char *sc = std::getenv("VKOP_SEC_CMD"))
             sec_cmd = sc[0] == '1';
     }
@@ -4290,7 +4302,7 @@ double Runtime::Run() {
     const bool shape_trace = std::getenv("VKOP_SHAPE_TRACE") != nullptr;
     const bool node_dump = std::getenv("VKOP_NODE_DUMP") != nullptr;
     const bool node_dump_in = std::getenv("VKOP_NODE_DUMP_IN") != nullptr;
-    if (graph_mode) {
+    if (graph_mode && !dgc_on) {
         if (const char *sr = std::getenv("VKOP_SEGMENT_REPLAY")) {
             seg_replay = sr[0] == '1';
             if (const char *sw = std::getenv("VKOP_SEGMENT_REPLAY_WARMUP")) {
@@ -4372,7 +4384,9 @@ double Runtime::Run() {
                 m_cmdpool_, 0, sec_cmd));
         }
         graph_seg = graph_cmds_[graph_next_seg++];
-        graph_seg->set_replayable(true);  // SIMULTANEOUS_USE, 允许跨轮持久化
+        // DGC execute forbids SIMULTANEOUS_USE (VUID 11143), so under DGC the
+        // segment is a plain ONE_TIME_SUBMIT primary and is reset at round tail.
+        graph_seg->set_replayable(!dgc_on);
         graph_seg->clearWaits();
         graph_seg->begin();
         if (activation_reuse) graph_seg->fullMemoryBarrier();
@@ -5821,6 +5835,11 @@ double Runtime::Run() {
             for (size_t si = 0; si < graph_next_seg; ++si) {
                 graph_cmds_[si]->wait();
                 graph_cmds_[si]->clearWaits();
+                if (dgc_on) {
+                    // ONE_TIME_SUBMIT recordings are invalid after completion
+                    // and must be reset before the next round's begin().
+                    graph_cmds_[si]->reset();
+                }
             }
         }
     }
@@ -5850,6 +5869,12 @@ double Runtime::Run() {
                 cmd->reset();
             }
         }
+    }
+    // Every command recorded this round has completed; release DGC preprocess
+    // regions / token slots so the next round can reuse them.
+    if (dgc_on) {
+        for (auto &op : node_ops_)
+            op->retire_dgc();
     }
 
     if (run_profile) {

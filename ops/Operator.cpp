@@ -228,10 +228,13 @@ void Operator::try_build_bda_pipeline(VkPipelineCache cache) {
             bda_types.push_back(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         }
         const bool bind_table = !bda_types.empty();
+        const bool dgc_indirect_bindable =
+            !bind_table && m_dev_->is_support_device_generated_commands();
         bda_pipeline_ = std::make_unique<VulkanPipeline>(
             m_dev_->getLogicalDevice(), std::move(bda_types), bpc,
             reinterpret_cast<const uint32_t *>(spv), static_cast<int>(len),
-            /*update_after_bind=*/false, required_subgroup_size_, cache);
+            /*update_after_bind=*/false, required_subgroup_size_, cache,
+            /*spec=*/nullptr, dgc_indirect_bindable);
         bda_pc_size_ = bpc;
         if (bind_table) {
             bda_ds_ = bda_pipeline_->allocDescriptorSets();

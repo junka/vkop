@@ -16,6 +16,9 @@ namespace vkop {
 namespace core {
 class ITensor;
 }
+#ifdef VK_EXT_device_generated_commands
+class DgcBatch;
+#endif
 class VulkanCommandBuffer {
 
   public:
@@ -171,6 +174,21 @@ class VulkanCommandBuffer {
     // been written (e.g. by a shape->dispatch shader) and barriered to
     // INDIRECT_READ before this call.
     void dispatch_indirect(VkBuffer buffer, VkDeviceSize offset = 0);
+
+#ifdef VK_EXT_device_generated_commands
+    // True when this command buffer is a primary recording created without
+    // SIMULTANEOUS_USE (DGC execute forbids SIMULTANEOUS_USE by VUID 11143 and
+    // secondary command buffers by VUID 11147).
+    bool can_record_generated_commands() const;
+    // Record one DgcBatch execution range: rejects secondary / SIMULTANEOUS_USE
+    // recordings, emits the debug label, marks the command buffer as
+    // memory-touching for the barrier tracker, and invalidates the cached
+    // bound-pipeline/descriptor-buffer state because the DGC execution
+    // invalidates shader/push-constant state.
+    void execute_generated_commands(DgcBatch &batch, uint32_t first_sequence,
+                                    uint32_t sequence_count,
+                                    bool preprocessed = false);
+#endif
 
     void exec(const std::shared_ptr<VulkanQueue> &queue);
 

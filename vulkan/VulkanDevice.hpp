@@ -113,7 +113,8 @@ struct ShaderCapabilities {
     // means every entry point resolved and the device reports compute in
     // supportedIndirectCommandsShaderStages (see initDeviceGeneratedCommands).
     // Off unless VKOP_DGC is set; DGC and the existing replay path are
-    // independent, so this never changes a run that does not opt in.
+    // independent, so this never changes a run that does not opt in. When
+    // enabled, Runtime and Operator select DGC for descriptor-free BDA work.
     DeviceCap device_generated_commands;
     // VK_EXT_shader_float8 (NOT core in 1.4 -- it stays an extension, so a 1.4
     // core feature struct never carries it and the header guard has to stay).
@@ -242,10 +243,19 @@ struct DeviceGeneratedCommandsInfo {
 #endif
     // Device facts copied out of VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT.
     uint32_t maxPipelineCount = 0;
+    uint32_t maxShaderObjectCount = 0;
     uint32_t maxSequenceCount = 0;
     uint32_t maxTokenCount = 0;
+    uint32_t maxTokenOffset = 0;
     uint32_t maxIndirectStride = 0;
     VkShaderStageFlags supportedStages = 0;
+    VkShaderStageFlags supportedPipelineBindingStages = 0;
+    VkShaderStageFlags supportedShaderBindingStages = 0;
+    uint32_t supportedInputModes = 0;
+    bool transformFeedback = false;
+    bool multiDrawIndirectCount = false;
+    // VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::dynamicGeneratedPipelineLayout.
+    bool dynamicGeneratedPipelineLayout = false;
 
     bool valid() const {
 #ifdef VK_EXT_device_generated_commands

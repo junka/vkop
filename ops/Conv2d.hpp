@@ -433,7 +433,9 @@ class Conv2dBuffer : public BufferFactory {
                         dev->getLogicalDevice(),
                         std::vector<VkDescriptorType>{},
                         sizeof(MatMulPackBdaPC), spv.first,
-                        static_cast<int>(spv.second), /*uab=*/false, 0, cache);
+                        static_cast<int>(spv.second), /*uab=*/false, 0, cache,
+                        nullptr,
+                        dev->is_support_device_generated_commands());
                 } catch (const std::exception &) {
                     pack_bda_pipeline_.reset();
                 }
@@ -989,6 +991,24 @@ class Conv2dBuffer : public BufferFactory {
                                          "[bda] conv pack key="
                                          "buffer_matmul_pack_bda\n");
                         }
+#ifdef VK_EXT_device_generated_commands
+                        if (m_cmd_ && m_dev_) {
+                            if (!pack_dgc_submitter_) {
+                                pack_dgc_submitter_ =
+                                    std::make_unique<DgcSubmitter>();
+                            }
+                            if (pack_dgc_submitter_->submit(
+                                    *m_cmd_, m_dev_,
+                                    pack_bda_pipeline_.get(), sizeof(bpc), &bpc,
+                                    UP_DIV(nwords, 256), 1, 1)) {
+                                if (replay_enabled_) {
+                                    record_fingerprint(&bpc, UP_DIV(nwords, 256),
+                                                       1, 1, sizeof(bpc));
+                                }
+                                return;
+                            }
+                        }
+#endif
                         m_cmd_->bind_pipeline(*pack_bda_pipeline_);
                         m_cmd_->push_constants(*pack_bda_pipeline_, sizeof(bpc),
                                                &bpc);
@@ -1170,9 +1190,22 @@ class Conv2dBuffer : public BufferFactory {
         dispatch_and_record(width, height, layers, ptr);
     }
 
+    void retire_dgc() override {
+        Operator::retire_dgc();
+#ifdef VK_EXT_device_generated_commands
+        if (pack_dgc_submitter_) {
+            pack_dgc_submitter_->retire();
+        }
+#endif
+    }
+
     std::shared_ptr<VulkanBuffer> scratch_;
     std::unique_ptr<VulkanPipeline> pack_pipeline_;
     std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
+#ifdef VK_EXT_device_generated_commands
+    // Destroyed before pack_bda_pipeline_ (declared after it).
+    std::unique_ptr<DgcSubmitter> pack_dgc_submitter_;
+#endif
     VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};
     std::vector<VkWriteDescriptorSet> pack_writes_;
     // The fp8 hardware-decode build (-DFP8_HW), resolved lazily on the first

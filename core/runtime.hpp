@@ -539,6 +539,17 @@ class Runtime {
         // cleared but the command buffers it refers to were not, so the first
         // round of the new prompt replayed the old prompt's graph (measured:
         // single-turn decode fine, second prompt SIGSEGV).
+        // graph_cmds_ 可能已经提交在 GPU 上; 销毁 command buffer 前先等设备
+        // 空闲, 同时释放 DGC 的 preprocess/token 区域.
+        if (m_cmdpool_) {
+            auto dev = m_cmdpool_->getVulkanDevice();
+            if (dev) {
+                dev->wait_all_done();
+            }
+        }
+        for (auto &op : node_ops_)
+            op->retire_dgc();
+        graph_prims_.clear();
         graph_cmds_.clear();
         // ...and the warm-up has to restart with them, or the very next round
         // computes `warm` from the previous phase's round counter and treats

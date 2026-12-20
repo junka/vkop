@@ -15,6 +15,7 @@
 
 #include "core/Tensor.hpp"
 #include "ops/Ops.hpp"
+#include "vulkan/DgcBatch.hpp"
 
 namespace vkop {
 namespace core {
@@ -278,6 +279,17 @@ class Operator {
     }
     // True once a dispatch actually went through submit_bda (diagnostics).
     virtual bool bda_dispatched() const { return bda_dispatched_; }
+
+    // Release DGC preprocess regions / token slots after the commands recorded
+    // through this op have completed on the device. Runtime calls this once
+    // per round (after its tail waits) and at phase-boundary invalidation.
+    virtual void retire_dgc() {
+#ifdef VK_EXT_device_generated_commands
+        if (dgc_submitter_) {
+            dgc_submitter_->retire();
+        }
+#endif
+    }
 
     // Which backend this instance actually implements. The PIMPL façades pick
     // image/buffer at construction and a request for a missing backend falls
@@ -848,6 +860,11 @@ class Operator {
     size_t bda_pc_size_ = 0;
     // Non-null only when bda_descriptor_types() is non-empty (the table slot).
     VkDescriptorSet bda_ds_ = VK_NULL_HANDLE;
+#ifdef VK_EXT_device_generated_commands
+    // Descriptor-free direct-BDA dispatches go through DGC when enabled.
+    // Declared after bda_pipeline_ so it is destroyed first.
+    std::unique_ptr<DgcSubmitter> dgc_submitter_;
+#endif
     bool bda_dispatched_ = false;
     // Generic per-op address table (see bda_address_table_slots()). Created
     // and bound by try_build_bda_pipeline; rewritten with vkCmdUpdateBuffer at
@@ -943,6 +960,26 @@ class Operator {
             throw std::runtime_error(
                 "vkop: BDA push-constant size does not match the pipeline");
         }
+#ifdef VK_EXT_device_generated_commands
+        // Descriptor-free direct BDA only: table BDA needs its descriptor set
+        // bound at the execution-set bind point and stays on the raw path.
+        if (bda_ds_ == VK_NULL_HANDLE && m_cmd_ && m_dev_ && ptr) {
+            if (!dgc_submitter_) {
+                dgc_submitter_ = std::make_unique<DgcSubmitter>();
+            }
+            if (dgc_submitter_->submit(
+                    *m_cmd_, m_dev_, bda_pipeline_.get(), pc_size, ptr,
+                    static_cast<uint32_t>(width),
+                    static_cast<uint32_t>(height),
+                    static_cast<uint32_t>(layers))) {
+                bda_dispatched_ = true;
+                if (replay_enabled_) {
+                    record_fingerprint(ptr, width, height, layers, pc_size);
+                }
+                return;
+            }
+        }
+#endif
         if (bda_ds_ != VK_NULL_HANDLE) {
             m_cmd_->bind(*bda_pipeline_, bda_ds_);
         } else {

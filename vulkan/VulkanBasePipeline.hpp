@@ -51,6 +51,9 @@ class VulkanBasePipeline {
     // Public interface
     VkPipeline getPipeline() const { return m_pipeline_; }
     VkPipelineLayout getPipelineLayout() const { return m_pipelineLayout_; }
+    const std::vector<VkDescriptorType> &descriptor_types() const {
+        return m_types_;
+    }
 
     VkDescriptorSet allocDescriptorSets();
     void freeDescriptorSets(VkDescriptorSet ds);

@@ -10,7 +10,7 @@ namespace vkop {
 VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
                            VkDeviceSize size, VkBufferUsageFlags usage,
                            VkMemoryPropertyFlags requireProperties, int ext_fd,
-                           const void *pnext)
+                           const void *pnext, uint32_t memory_type_mask)
     : VulkanResource(vdev), m_size_(size) {
     constexpr VkMemoryPropertyFlags kHostRW =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -40,7 +40,8 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
     // an error. Fail loudly instead, with the size that did not fit.
     if (!allocMemory(mem_requirements, requireProperties, ext_fd,
                      /*allow_buffer_device_address=*/true,
-                     /*export_dmabuf=*/m_vdev_->allocate_exportable())) {
+                     /*export_dmabuf=*/m_vdev_->allocate_exportable(),
+                     memory_type_mask)) {
         throw std::runtime_error(
             "vkop: vkAllocateMemory failed for a " +
             std::to_string(mem_requirements.size) + "-byte buffer (usage=" +
@@ -57,6 +58,7 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
     }
 #else
     (void)ext_fd;
+    (void)memory_type_mask;
 #endif
 }
 

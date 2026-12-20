@@ -8,10 +8,11 @@
 //
 // Two tiny compute pipelines with identical interfaces but different bodies
 // are put in one execution set. Eight sequences select a pipeline, push a
-// 16-byte constant block and dispatch once. The probe first runs four
-// sequences with implicit preprocessing, then preprocesses all eight and
-// executes them with isPreprocessed=VK_TRUE, checking the resulting SSBO
-// against a host reference both times.
+// 16-byte constant block and dispatch once. The probe runs four sequences on
+// an implicit-preprocess batch, then builds a separate EXPLICIT_PREPROCESS
+// batch and runs preprocess() + execute(preprocessed=true) twice (each call
+// consuming a fresh preprocess region, per VUID 11142), checking the
+// resulting SSBO against a host reference every time.
 //
 // This is a manual diagnostic (like the other tools/probes entries), not a
 // ctest case: a device without the extension exits 0 with SKIP.
@@ -181,7 +182,10 @@ int run_dgc(int argc, char **argv) {
     pipe_a->updateDescriptorSets({write});
 
     std::vector<VulkanPipeline *> pipes{pipe_a.get(), pipe_b.get()};
-    DgcBatch batch(dev, pipes, kSequenceCount, kPushConstantBytes);
+    DgcBatch batch(dev, pipes, kSequenceCount, kPushConstantBytes,
+                   /*explicit_preprocess=*/false);
+    DgcBatch explicit_batch(dev, pipes, kSequenceCount, kPushConstantBytes,
+                            /*explicit_preprocess=*/true);
 
     const SequenceCase cases[kSequenceCount] = {
         {0, 0, 1, 2, 3},      // A: 1+2
@@ -196,6 +200,8 @@ int run_dgc(int argc, char **argv) {
     for (uint32_t i = 0; i < kSequenceCount; ++i) {
         const uint32_t pc[4] = {cases[i].index, cases[i].y, cases[i].z, 0};
         batch.write_sequence(i, cases[i].pipeline, pc, sizeof(pc), 1, 1, 1);
+        explicit_batch.write_sequence(i, cases[i].pipeline, pc, sizeof(pc), 1,
+                                      1, 1);
     }
 
     auto pool = std::make_shared<VulkanCommandPool>(dev);
@@ -230,37 +236,42 @@ int run_dgc(int argc, char **argv) {
     }
 
     // ---- explicit preprocess + execute ------------------------------------
-    {
-        VulkanCommandBuffer preprocess_cmd(pool);
-        VulkanCommandBuffer state_cmd(pool);
-        preprocess_cmd.begin();
-        state_cmd.begin();
-        batch.preprocess(preprocess_cmd.get(), state_cmd.get(), kSequenceCount);
-        // The snapshot is taken when preprocess is recorded; the state command
-        // buffer may be ended (and later destroyed) immediately after.
-        state_cmd.end();
-        preprocess_cmd.end();
-        preprocess_cmd.submit(dev->getComputeQueue());
-        preprocess_cmd.wait();
-    }
-    {
-        VulkanCommandBuffer cb(pool);
-        cb.begin();
-        cb.bind(*pipe_a, ds);
-        batch.execute(cb.get(), kSequenceCount, /*preprocessed=*/true);
-        cb.end();
-        cb.submit(dev->getComputeQueue());
-        cb.wait();
-        out_buf->invalidateMappedRange(0, out_bytes);
+    for (int round = 0; round < 2; ++round) {
+        {
+            VulkanCommandBuffer preprocess_cmd(pool);
+            VulkanCommandBuffer state_cmd(pool);
+            preprocess_cmd.begin();
+            state_cmd.begin();
+            explicit_batch.preprocess(preprocess_cmd.get(), state_cmd.get(),
+                                      kSequenceCount);
+            // The snapshot is taken when preprocess is recorded; the state
+            // command buffer may be ended (and later destroyed) immediately.
+            state_cmd.end();
+            preprocess_cmd.end();
+            preprocess_cmd.submit(dev->getComputeQueue());
+            preprocess_cmd.wait();
+        }
+        {
+            VulkanCommandBuffer cb(pool);
+            cb.begin();
+            cb.bind(*pipe_a, ds);
+            explicit_batch.execute(cb.get(), kSequenceCount,
+                                   /*preprocessed=*/true);
+            cb.end();
+            cb.submit(dev->getComputeQueue());
+            cb.wait();
+            out_buf->invalidateMappedRange(0, out_bytes);
 
-        for (uint32_t i = 0; i < kSequenceCount; ++i) {
-            if (out[i] != cases[i].expected) {
-                std::printf("FAIL: preprocessed sequence %u expected %u got "
-                            "%u\n",
-                            i, cases[i].expected, out[i]);
-                ++failures;
+            for (uint32_t i = 0; i < kSequenceCount; ++i) {
+                if (out[i] != cases[i].expected) {
+                    std::printf("FAIL: preprocessed sequence %u expected %u "
+                                "got %u (round %d)\n",
+                                i, cases[i].expected, out[i], round);
+                    ++failures;
+                }
             }
         }
+        explicit_batch.retire(1);
     }
 
     if (failures == 0) {

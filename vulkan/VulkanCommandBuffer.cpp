@@ -2,6 +2,9 @@
 #include "vulkan/VulkanCommandBuffer.hpp"
 #include "vulkan/VulkanSemaphore.hpp"
 #include "vulkan/BarrierTracker.hpp"
+#ifdef VK_EXT_device_generated_commands
+#include "vulkan/DgcBatch.hpp"
+#endif
 
 #include "vulkan/DescriptorWriteProf.hpp"
 #include "vulkan/VulkanLib.hpp"
@@ -404,6 +407,35 @@ void VulkanCommandBuffer::dispatch_indirect(VkBuffer buffer,
     barrier_track_work(m_commandBuffer_);
     vkCmdDispatchIndirect(m_commandBuffer_, buffer, offset);
 }
+
+#ifdef VK_EXT_device_generated_commands
+bool VulkanCommandBuffer::can_record_generated_commands() const {
+    return !secondary_ && !replayable_ && m_commandBuffer_ != VK_NULL_HANDLE;
+}
+
+void VulkanCommandBuffer::execute_generated_commands(DgcBatch &batch,
+                                                     uint32_t first_sequence,
+                                                     uint32_t sequence_count,
+                                                     bool preprocessed) {
+    // VUID-vkCmdExecuteGeneratedCommandsEXT-bufferlevel: primary only.
+    // VUID-vkCmdExecuteGeneratedCommandsEXT-commandBuffer-11143: a
+    // SIMULTANEOUS_USE recording (replayable_) must not record DGC execute.
+    if (!can_record_generated_commands()) {
+        throw std::runtime_error(
+            "vkop: DGC execute requires a non-replayable primary command "
+            "buffer");
+    }
+    VulkanDebug::insert_label(m_commandBuffer_, debug_label_.c_str());
+    batch.execute_range(m_commandBuffer_, first_sequence, sequence_count,
+                        preprocessed);
+    barrier_track_work(m_commandBuffer_);
+    // The EXECUTION_SET / PUSH_CONSTANT tokens invalidate the shader and
+    // push-constant state of the bind point, so the cached recording state
+    // must not claim the previous pipeline or descriptor buffer is bound.
+    m_bound_pipeline_ = VK_NULL_HANDLE;
+    m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
+}
+#endif
 
 void VulkanCommandBuffer::exec(const std::shared_ptr<VulkanQueue> &queue) {
     VkCommandBufferBeginInfo begin_info{};
