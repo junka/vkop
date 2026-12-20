@@ -1,0 +1,130 @@
+#version 450 core
+
+// ScatterRowsAdd SSBO op: ScatterElements(axis=0, reduction="add") over a
+// flattened row view, with a 1-D index vector instead of an expanded
+// [count, inner] int64 index tensor.
+//
+// Semantics: data / output are one flat [rows, inner] matrix (their logical
+// rank is preserved by the host; the shader only addresses rows), updates is
+// [count, inner] and indices is [count] int64. For index row r and column c:
+//   dst = indices[r] * inner + c
+// data[dst] = combine(data[dst], updates[r * inner + c])
+// with combine chosen by `reduction` (0=none 1=add 2=mul 3=max 4=min).
+//
+// Dispatch: count * inner threads (one thread per updated element). The
+// intent is the LLM's deepstack injection, where the 1-D row indices come from
+// NonZero -> Squeeze and the expanded [count, 2048] int64 index tensor (and its
+// Expand dispatch) is pure overhead.
+//
+// FP16 packing: data/updates are packed two 16-bit floats (fp16, or bf16 in
+// the _bf16 build) per uint word. Adjacent columns share a word, so a thread
+// updating one half uses a word CAS to avoid clobbering the other half.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef BF16
+#include "../common/bf16.comp"
+#define SRA_UNPACK2(w) unpackBF16x2(w)
+#define SRA_PACK2(v) packBF16x2(v)
+#else
+#define SRA_UNPACK2(w) unpackHalf2x16(w)
+#define SRA_PACK2(v) packHalf2x16(v)
+#endif
+
+#ifdef BDA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BdaUintBuf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer BdaIndexBuf {
+    ivec2 data[];
+};
+layout(set = 0, binding = 0) readonly buffer BdaTable {
+    BdaUintBuf b0;
+    BdaIndexBuf b1;
+    BdaUintBuf b2;
+} uBdaTable;
+#define uData (uBdaTable.b0)
+#define uIndices (uBdaTable.b1)
+#define uUpdates (uBdaTable.b2)
+#else
+layout(set = 0, binding = 0) buffer Data {
+    uint data[];
+} uData;
+layout(set = 0, binding = 1) readonly buffer Indices {
+    ivec2 data[];
+} uIndices;
+layout(set = 0, binding = 2) readonly buffer Updates {
+    uint data[];
+} uUpdates;
+#endif
+
+layout(push_constant) uniform PC {
+    int n_threads;  // count * inner
+    int inner;      // row width (last dim of data/output, second of updates)
+    int rows;       // data_total / inner
+    int reduction;  // 0=none 1=add 2=mul 3=max 4=min
+    int data_total; // elements in data/output, for the target bounds check
+    int _pad0;
+    int _pad1;
+    int _pad2;
+} uPC;
+
+// Merge an existing destination value `a` with the incoming `u`.
+float combine(float a, float u) {
+    if (uPC.reduction == 0) return u;         // none: overwrite
+    if (uPC.reduction == 2) return a * u;     // mul
+    if (uPC.reduction == 3) return max(a, u); // max
+    if (uPC.reduction == 4) return min(a, u); // min
+    return a + u;                             // add (1, the default)
+}
+
+void main() {
+    int gid = int(gl_GlobalInvocationID.x);
+    if (gid >= uPC.n_threads) return;
+
+    int inner_i = gid % uPC.inner;
+    int idx_row = gid / uPC.inner;
+    // int64 indices (bound as ivec2[], low 32 bits = value).
+    int row = uIndices.data[idx_row].x;
+    int target = row * uPC.inner + inner_i;
+    // Out-of-range writes would hit a neighbouring allocation, so drop them.
+    if (row < 0 || row >= uPC.rows) return;
+    if (uPC.data_total > 0 && (target < 0 || target >= uPC.data_total))
+        return;
+
+#ifdef FP16
+    uint target_word = uint(target) >> 1;
+    int target_slot = target & 1;
+    uint upd_word = uUpdates.data[uint(gid) >> 1];
+    float update = SRA_UNPACK2(upd_word)[gid & 1];
+
+    const uint shift = uint(target_slot) << 4;
+    uint old_w = uData.data[target_word];
+    for (;;) {
+        float cur = SRA_UNPACK2(old_w)[target_slot];
+        uint enc = SRA_PACK2(vec2(combine(cur, update), 0.0)) & 0xFFFFu;
+        uint new_w = (old_w & ~(0xFFFFu << shift)) | (enc << shift);
+        uint result = atomicCompSwap(uData.data[target_word], old_w, new_w);
+        if (result == old_w) break;
+        old_w = result;
+    }
+#else
+    float update = uintBitsToFloat(uUpdates.data[gid]);
+
+    if (uPC.reduction == 0) {
+        uData.data[target] = floatBitsToUint(update);
+    } else {
+        uint old = uData.data[target];
+        for (;;) {
+            uint expected = old;
+            float new_val = combine(uintBitsToFloat(expected), update);
+            uint new_bits = floatBitsToUint(new_val);
+            uint result = atomicCompSwap(uData.data[target], expected, new_bits);
+            if (result == expected) break;
+            old = result;
+        }
+    }
+#endif
+}

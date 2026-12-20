@@ -1136,3 +1136,95 @@ def test_fused_elemwise_leaky_reads_alpha_from_the_scalars_block():
                    [td("x", x.shape)], [td("y", x.shape)])
     close(run_lowered(dag, {"x": x})["y"],
           np.where(x >= 0, x, x * 0.2).astype(np.float32))
+
+
+# ----------------------------------------------------------------- ScatterRowsAdd
+
+def test_scatter_rows_add_lowers_like_onnx_row_scatter():
+    data = rnd(4, 3)
+    idx = np.array([0, 2, 0], dtype=np.int64)
+    upd = rnd(3, 3)
+    for red, ref_fn in (
+        ("add", lambda d, i, u: np.add.at(d, i, u)),
+        ("none", lambda d, i, u: d.__setitem__(i, u)),
+        ("max", lambda d, i, u: [d.__setitem__(int(r), np.maximum(d[int(r)], v)) for r, v in zip(i, u)]),
+    ):
+        attrs = {"inner": 3, "reduction": red}
+        if red == "add":
+            attrs["in_place"] = True
+        dag = make_dag(
+            [Node("ScatterRowsAdd", "sra", attrs,
+                  [td("data", data.shape), td("idx", idx.shape, TensorProto.INT64),
+                   td("upd", upd.shape)], [td("y", data.shape)])],
+            [td("data", data.shape), td("idx", idx.shape, TensorProto.INT64),
+             td("upd", upd.shape)],
+            [td("y", data.shape)])
+        ref = data.copy()
+        ref_fn(ref, idx, upd)
+        close(run_lowered(dag, {"data": data, "idx": idx, "upd": upd})["y"], ref)
+
+
+def test_scatter_rows_add_rank3_shape_preserved():
+    data = rnd(2, 2, 3)
+    idx = np.array([0, 3], dtype=np.int64)
+    upd = rnd(2, 3)
+    dag = make_dag(
+        [Node("ScatterRowsAdd", "sra", {"inner": 3, "reduction": "add"},
+              [td("data", data.shape), td("idx", idx.shape, TensorProto.INT64),
+               td("upd", upd.shape)], [td("y", data.shape)])],
+        [td("data", data.shape), td("idx", idx.shape, TensorProto.INT64),
+         td("upd", upd.shape)],
+        [td("y", data.shape)])
+    ref = data.reshape(4, 3).copy()
+    np.add.at(ref, idx, upd)
+    close(run_lowered(dag, {"data": data, "idx": idx, "upd": upd})["y"],
+          ref.reshape(2, 2, 3))
+
+
+def test_scatter_rows_add_unknown_attr_raises():
+    x = rnd(2, 2)
+    dag = make_dag(
+        [Node("ScatterRowsAdd", "sra", {"inner": 2, "bogus": 1},
+              [td("data", x.shape), td("idx", [1], TensorProto.INT64),
+               td("upd", [1, 2])], [td("y", x.shape)])],
+        [td("data", x.shape)], [td("y", x.shape)])
+    with pytest.raises(LoweringError):
+        lower_dag(dag)
+
+
+def test_e2e_scatter_rows_add_chain_folds_and_matches(tmp_path):
+    """Add -> Reshape -> ScatterElements(axis=0, add) -> Reshape, the LLM
+    deepstack chain, folds to ScatterRowsAdd and lowers to the same math."""
+    # Rank-3 data [2,2,5] so the pre Reshape (flatten to [-1,5]) and the post
+    # Reshape (restore [2,2,5]) are real rank changes, as in the LLM.
+    nodes = [
+        helper.make_node("Add", ["X", "Y"], ["A"]),
+        helper.make_node("Reshape", ["A", "pre_shape"], ["A2"]),
+        helper.make_node("Unsqueeze", ["idx", "u_axes"], ["idx_col"]),
+        helper.make_node("Expand", ["idx_col", "exp_shape"], ["E"]),
+        helper.make_node("ScatterElements", ["A2", "E", "emb"], ["S"],
+                         axis=0, reduction="add"),
+        helper.make_node("Reshape", ["S", "post_shape"], ["Out"]),
+    ]
+    inits = {
+        "pre_shape": np.array([-1, 5], dtype=np.int64),
+        "u_axes": np.array([1], dtype=np.int64),
+        "exp_shape": np.array([2, 5], dtype=np.int64),
+        "post_shape": np.array([2, 2, 5], dtype=np.int64),
+    }
+    path = save(tmp_path, nodes,
+                [vi("X", [2, 2, 5]), vi("Y", [2, 2, 5]),
+                 vi("idx", [2], TensorProto.INT64), vi("emb", [2, 5])],
+                [vi("Out", [2, 2, 5])], inits)
+    rng = np.random.default_rng(7)
+    feeds = {"X": rng.standard_normal((2, 2, 5)).astype(np.float32),
+             "Y": rng.standard_normal((2, 2, 5)).astype(np.float32),
+             "idx": np.array([3, 0], dtype=np.int64),
+             "emb": rng.standard_normal((2, 5)).astype(np.float32)}
+    assert_fusion_preserved(path, feeds, expect_ops=("ScatterRowsAdd",))
+    dag = fused_dag(path)
+    sra = [n for n in dag.nodes.values() if n.op_type == "ScatterRowsAdd"]
+    assert len(sra) == 1
+    assert int(sra[0].attributes["inner"]) == 5
+    assert sra[0].attributes["reduction"] == "add"
+    assert sra[0].attributes.get("in_place") in (True, "1", 1)

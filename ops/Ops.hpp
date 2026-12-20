@@ -80,6 +80,7 @@ enum class OpType {
     MOE_DOWN,
     ARGMAX_EMBED,
     KV_COMPACT,
+    SCATTER_ROWS_ADD,
     TOTAL_NUM
 };
 
@@ -158,6 +159,7 @@ inline const std::string &optype_name(const OpType &type) {
         "MoeDown",           // MOE_DOWN = 68
         "ArgmaxEmbed",       // ARGMAX_EMBED = 69
         "KVCompact",         // KV_COMPACT = 70
+        "ScatterRowsAdd",    // SCATTER_ROWS_ADD = 71
         ""};                 // TOTAL_NUM (should not be accessed)
     if (type >= OpType::TOTAL_NUM)
         return names[0];
@@ -277,6 +279,8 @@ inline OpType convert_opstring_to_enum(const std::string &name) {    // Alphabet
         return vkop::ops::OpType::ROTARY_EMBEDDING;
     if (name == "ScatterElements")
         return vkop::ops::OpType::SCATTER_ELEMENTS;
+    if (name == "ScatterRowsAdd")
+        return vkop::ops::OpType::SCATTER_ROWS_ADD;
     if (name == "ScatterND")
         return vkop::ops::OpType::SCATTER_ND;
     if (name == "Shape")

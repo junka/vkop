@@ -391,4 +391,286 @@ TEST(ScatterElementsTest, AxisOutOfRangeThrows) {
                  std::runtime_error);
 }
 
+
+// ---- ScatterRowsAdd: the 1-D-index row-scatter op ----
+static void run_scatter_rows(
+    const std::string &reduction,
+    const std::vector<std::shared_ptr<vkop::core::ITensor>> &inputs,
+    const std::vector<std::shared_ptr<vkop::core::ITensor>> &outputs,
+    int inner,
+    bool in_place = false,
+    int fp16 = 0) {
+    auto dev = vkop::tests::TestEnv::get_device();
+    auto cmdpool = vkop::tests::TestEnv::get_command_pool();
+    auto op = ops::create_from_type(ops::OpType::SCATTER_ROWS_ADD, fp16, 0, true);
+    op->set_runtime_device(dev, cmdpool);
+    std::unordered_map<std::string, std::string> attrs{
+        {"inner", std::to_string(inner)}, {"reduction", reduction}};
+    if (in_place) attrs["in_place"] = "1";
+    op->setAttribute(attrs);
+
+    for (auto &t : inputs) {
+        if (!t) continue;
+        if (t->dtype() == typeid(int64_t)) {
+            vkop::core::as_tensor<int64_t>(t)->as_storage_buffer(dev);
+            vkop::core::as_tensor<int64_t>(t)->copyToGPU(cmdpool);
+        } else if (t->dtype() == typeid(float)) {
+            vkop::core::as_tensor<float>(t)->as_storage_buffer(dev);
+            vkop::core::as_tensor<float>(t)->copyToGPU(cmdpool);
+        } else if (t->dtype() == typeid(uint16_t)) {
+            vkop::core::as_tensor<uint16_t>(t)->as_storage_buffer(dev);
+            vkop::core::as_tensor<uint16_t>(t)->copyToGPU(cmdpool);
+        }
+    }
+    for (auto &t : outputs) {
+        if (!t) continue;
+        if (t->dtype() == typeid(float)) {
+            auto ot = vkop::core::as_tensor<float>(t);
+            ot->as_storage_buffer(dev);
+            if (ot->has_cpu_data()) ot->copyToGPU(cmdpool);
+        } else if (t->dtype() == typeid(uint16_t)) {
+            auto ot = vkop::core::as_tensor<uint16_t>(t);
+            ot->as_storage_buffer(dev);
+            if (ot->has_cpu_data()) ot->copyToGPU(cmdpool);
+        }
+    }
+    op->onExecute(inputs, outputs, 0);
+    auto cmd = op->get_record();
+    std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+    vkop::VulkanCommandBuffer::submit(dev->getComputeQueue(), info);
+    cmd->wait();
+    dev->wait_all_done();
+    for (auto &t : outputs) {
+        if (!t) continue;
+        if (t->dtype() == typeid(float))
+            vkop::core::as_tensor<float>(t)->copyToCPU(cmdpool);
+        else if (t->dtype() == typeid(uint16_t))
+            vkop::core::as_tensor<uint16_t>(t)->copyToCPU(cmdpool);
+    }
+}
+
+TEST(ScatterRowsAddTest, AddInPlaceAndDistinct) {
+    auto data = torch::tensor({{1.0f, 2.0f, 3.0f},
+                                {4.0f, 5.0f, 6.0f},
+                                {7.0f, 8.0f, 9.0f},
+                                {10.0f, 11.0f, 12.0f}});
+    auto indices = torch::tensor({0, 2, 0}).to(torch::kInt64);
+    auto updates = torch::tensor({{10.0f, 20.0f, 30.0f},
+                                   {40.0f, 50.0f, 60.0f},
+                                   {100.0f, 200.0f, 300.0f}});
+    auto ref = data.clone();
+    ref.scatter_(0, indices.unsqueeze(1).expand({3, 3}), updates, "add");
+
+    // In-place alias: output is a fresh tensor object, in_place attr aliases
+    // it onto the data buffer (no copy).
+    {
+        auto tdata = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+        auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{3});
+        auto tupd = std::make_shared<Tensor<float>>(std::vector<int>{3, 3});
+        auto tout = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+        fill_float(tdata, data);
+        tidx->fillToCPU({0, 2, 0});
+        fill_float(tupd, updates);
+        run_scatter_rows("add", {tdata, tidx, tupd}, {tout}, 3, true);
+        for (int i = 0; i < 12; ++i) {
+            EXPECT_NEAR((*tout)[i], ref.flatten()[i].item<float>(), 0.01f)
+                << "in-place row mismatch at " << i;
+        }
+        EXPECT_EQ(tout->getShape(), tdata->getShape());
+        tdata->copyToCPU(vkop::tests::TestEnv::get_command_pool());
+        for (int i = 0; i < 12; ++i) {
+            EXPECT_NEAR((*tdata)[i], ref.flatten()[i].item<float>(), 0.01f)
+                << "aliased data mismatch at " << i;
+        }
+    }
+    // Distinct output: data stays intact and is seeded by a GPU copy.
+    {
+        auto tdata = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+        auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{3});
+        auto tupd = std::make_shared<Tensor<float>>(std::vector<int>{3, 3});
+        auto tout = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+        fill_float(tdata, data);
+        tidx->fillToCPU({0, 2, 0});
+        fill_float(tupd, updates);
+        run_scatter_rows("add", {tdata, tidx, tupd}, {tout}, 3, false);
+        tdata->copyToCPU(vkop::tests::TestEnv::get_command_pool());
+        for (int i = 0; i < 12; ++i) {
+            EXPECT_NEAR((*tout)[i], ref.flatten()[i].item<float>(), 0.01f)
+                << "distinct mismatch at " << i;
+            EXPECT_NEAR((*tdata)[i], data.flatten()[i].item<float>(), 0.01f)
+                << "distinct data clobbered at " << i;
+        }
+    }
+}
+
+TEST(ScatterRowsAddTest, Rank3Fp16OddInner) {
+    // [2,2,3] data (inner=3, ODD, so the fp16 word CAS must swap halves),
+    // rank-3 shape preserved (the folded post-Reshape used to restore it).
+    auto data = torch::arange(1, 13, torch::kFloat32).reshape({2, 2, 3});
+    auto indices = torch::tensor({0, 3}).to(torch::kInt64);
+    auto updates = torch::tensor({{10.0f, 20.0f, 30.0f},
+                                   {40.0f, 50.0f, 60.0f}});
+    auto ref = data.clone().reshape({4, 3});
+    ref.scatter_(0, indices.unsqueeze(1).expand({2, 3}), updates, "add");
+    ref = ref.reshape({2, 2, 3});
+
+    auto tdata = std::make_shared<Tensor<uint16_t>>(std::vector<int>{2, 2, 3});
+    auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{2});
+    auto tupd = std::make_shared<Tensor<uint16_t>>(std::vector<int>{2, 3});
+    auto tout = std::make_shared<Tensor<uint16_t>>(std::vector<int>{2, 2, 3});
+    std::vector<float> dv(data.data_ptr<float>(),
+                          data.data_ptr<float>() + data.numel());
+    std::vector<float> uv(updates.data_ptr<float>(),
+                          updates.data_ptr<float>() + updates.numel());
+    tdata->fillFP32ToCPU(dv);
+    tidx->fillToCPU({0, 3});
+    tupd->fillFP32ToCPU(uv);
+    run_scatter_rows("add", {tdata, tidx, tupd}, {tout}, 3, true, 1);
+    EXPECT_EQ(tout->getShape(), std::vector<int>({2, 2, 3}));
+    for (int i = 0; i < 12; ++i) {
+        float got = vkop::core::ITensor::fp16_to_fp32((*tout)[i]);
+        EXPECT_NEAR(got, ref.flatten()[i].item<float>(), 1.0f)
+            << "fp16 rank3 mismatch at " << i << " got=" << got;
+    }
+}
+
+TEST(ScatterRowsAddTest, MultiRowCountAndZeroCount) {
+    // Two scatters share the index vector; zero-count still seeds/copies.
+    auto data = torch::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}, {5.0f, 6.0f}});
+    auto indices = torch::tensor({2, 0}).to(torch::kInt64);
+    auto updates = torch::tensor({{7.0f, 8.0f}, {9.0f, 10.0f}});
+    auto ref = data.clone();
+    ref.scatter_(0, indices.unsqueeze(1).expand({2, 2}), updates, "add");
+
+    auto tdata = std::make_shared<Tensor<float>>(std::vector<int>{3, 2});
+    auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{2});
+    auto tupd = std::make_shared<Tensor<float>>(std::vector<int>{2, 2});
+    auto tout = std::make_shared<Tensor<float>>(std::vector<int>{3, 2});
+    fill_float(tdata, data);
+    tidx->fillToCPU({2, 0});
+    fill_float(tupd, updates);
+    run_scatter_rows("add", {tdata, tidx, tupd}, {tout}, 2, false);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_NEAR((*tout)[i], ref.flatten()[i].item<float>(), 0.01f);
+    }
+
+    // count == 0: distinct output must still equal data. The real LLM driver
+    // hands a [1, inner] zero-row deepstack update with a zero-length index
+    // vector, so a non-empty updates shape must be accepted when count is 0.
+    for (int upd_rows : {0, 1}) {
+        auto tdata0 = std::make_shared<Tensor<float>>(std::vector<int>{3, 2});
+        auto tidx0 = std::make_shared<Tensor<int64_t>>(std::vector<int>{0});
+        auto tupd0 = std::make_shared<Tensor<float>>(
+            std::vector<int>{upd_rows, 2});
+        auto tout0 = std::make_shared<Tensor<float>>(std::vector<int>{3, 2});
+        fill_float(tdata0, data);
+        vkop::core::as_tensor<int64_t>(tidx0)->fillToCPU(
+            std::vector<int64_t>{});
+        vkop::core::as_tensor<float>(tupd0)->fillToCPU(
+            std::vector<float>(upd_rows * 2, 0.0f));
+        run_scatter_rows("add", {tdata0, tidx0, tupd0}, {tout0}, 2, false);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_NEAR((*tout0)[i], data.flatten()[i].item<float>(), 0.01f)
+                << "zero-count updates rows=" << upd_rows << " at " << i;
+        }
+    }
+}
+
+TEST(ScatterRowsAddTest, Reductions) {
+    auto data = torch::tensor({{1.0f, 1.0f, 1.0f},
+                                {2.0f, 2.0f, 2.0f},
+                                {3.0f, 3.0f, 3.0f},
+                                {4.0f, 4.0f, 4.0f}});
+    auto updates = torch::tensor({{10.0f, 20.0f, 30.0f},
+                                   {40.0f, 50.0f, 60.0f},
+                                   {70.0f, 80.0f, 90.0f}});
+    struct Case {
+        const char *red;
+        std::vector<float> expected;
+    };
+    std::vector<Case> cases = {
+        {"none", {10, 20, 30, 70, 80, 90, 40, 50, 60, 4, 4, 4}},
+        {"mul", {10, 20, 30, 140, 160, 180, 120, 150, 180, 4, 4, 4}},
+        {"max", {10, 20, 30, 70, 80, 90, 40, 50, 60, 4, 4, 4}},
+        {"min", {1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4}},
+    };
+    for (auto &c : cases) {
+        auto tout = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+        auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{3});
+        auto tupd = std::make_shared<Tensor<float>>(std::vector<int>{3, 3});
+        fill_float(tout, data);
+        tidx->fillToCPU({0, 2, 1});
+        fill_float(tupd, updates);
+        run_scatter_rows(c.red, {tout, tidx, tupd}, {tout}, 3, true);
+        for (int i = 0; i < 12; ++i) {
+            EXPECT_NEAR((*tout)[i], c.expected[i], 0.01f)
+                << c.red << " mismatch at " << i;
+        }
+    }
+}
+
+TEST(ScatterRowsAddTest, InvalidInputsThrow) {
+    auto dev = vkop::tests::TestEnv::get_device();
+    auto cmdpool = vkop::tests::TestEnv::get_command_pool();
+    auto make = [&](int fp16) {
+        auto op = ops::create_from_type(ops::OpType::SCATTER_ROWS_ADD, fp16,
+                                        0, true);
+        op->set_runtime_device(dev, cmdpool);
+        return op;
+    };
+    auto op = make(0);
+    EXPECT_THROW(op->setAttribute({{"inner", "3"}, {"reduction", "sum"}}),
+                 std::runtime_error);
+
+    auto data = torch::zeros({4, 3});
+    auto upd = torch::zeros({2, 3});
+    auto tdata = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+    auto tupd = std::make_shared<Tensor<float>>(std::vector<int>{2, 3});
+    auto tout = std::make_shared<Tensor<float>>(std::vector<int>{4, 3});
+    fill_float(tdata, data);
+    fill_float(tupd, upd);
+    // rank-2 indices rejected
+    auto tidx2 = std::make_shared<Tensor<int64_t>>(std::vector<int>{2, 1});
+    tidx2->fillToCPU({0, 1});
+    {
+        auto o = make(0);
+        o->setAttribute({{"inner", "3"}, {"reduction", "add"}});
+        EXPECT_THROW(o->onExecute({tdata, tidx2, tupd}, {tout}, 0),
+                     std::runtime_error);
+    }
+    // inner mismatch rejected (updates last dim differs / data last dim)
+    auto tidx = std::make_shared<Tensor<int64_t>>(std::vector<int>{2});
+    tidx->fillToCPU({0, 1});
+    {
+        auto o = make(0);
+        o->setAttribute({{"inner", "2"}, {"reduction", "add"}});
+        EXPECT_THROW(o->onExecute({tdata, tidx, tupd}, {tout}, 0),
+                     std::runtime_error);
+    }
+    // updates count mismatch rejected
+    auto tupd1 = std::make_shared<Tensor<float>>(std::vector<int>{1, 3});
+    fill_float(tupd1, torch::zeros({1, 3}));
+    {
+        auto o = make(0);
+        o->setAttribute({{"inner", "3"}, {"reduction", "add"}});
+        EXPECT_THROW(o->onExecute({tdata, tidx, tupd1}, {tout}, 0),
+                     std::runtime_error);
+    }
+    // missing inner rejected
+    {
+        auto o = make(0);
+        o->setAttribute({{"reduction", "add"}});
+        EXPECT_THROW(o->onExecute({tdata, tidx, tupd}, {tout}, 0),
+                     std::runtime_error);
+    }
+    // fp16 build on fp32 data rejected via dtype mismatch in updates
+    {
+        auto o = make(1);
+        o->setAttribute({{"inner", "3"}, {"reduction", "add"}});
+        auto tupd16 = std::make_shared<Tensor<uint16_t>>(std::vector<int>{2, 3});
+        EXPECT_THROW(o->onExecute({tdata, tidx, tupd16}, {tout}, 0),
+                     std::runtime_error);
+    }
+}
+
 } // namespace

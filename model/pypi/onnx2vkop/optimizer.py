@@ -1156,7 +1156,7 @@ RUNTIME_OPS = frozenset({
     "MaxPool", "MaxPool2d", "Min", "Mod", "MoeDown", "MoeGateUp",
     "Mul", "Neg", "Nms", "NonZero", "Pad", "Pow", "PRelu", "QuantizeLinear",
     "RMSNorm", "Range", "Reduce", "ReduceMean", "Relu", "Reshape", "Resize",
-    "RotaryEmbedding", "ScatterElements", "ScatterND", "Shape", "Sigmoid",
+    "RotaryEmbedding", "ScatterElements", "ScatterRowsAdd", "ScatterND", "Shape", "Sigmoid",
     "Sin", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
     "Tanh", "TopK", "Transpose", "Unsqueeze", "Where", "KVCompact",
 })
@@ -2038,6 +2038,22 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_deepstack_scatter,
                 FusionOptimizer.fold_deepstack_scatter,
                 priority=94,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
+        # Deepstack row-scatter chain: Add -> Reshape -> ScatterElements(
+        # axis=0, add) -> Reshape becomes one ScatterRowsAdd(data, idx1d,
+        # updates, inner), dropping the 6 Reshapes, the Expand of the 1-D row
+        # index and (when data has no other data consumer) the full data copy.
+        # LAYOUT (priority 93), after fold_deepstack_scatter (94) has made the
+        # reduction "add" with the gathered embedding as updates.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_scatter_rows_add",
+                FusionOptimizer.match_scatter_rows_add,
+                FusionOptimizer.fold_scatter_rows_add,
+                priority=93,
                 tier=PassTier.LAYOUT,
             )
         )

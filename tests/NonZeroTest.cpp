@@ -99,4 +99,49 @@ TEST(NonZeroTest, AllZero) {
     EXPECT_TRUE(idx.empty());
 }
 
+// A driver-filled graph input (image_pad_mask) is a read-only leaf in the
+// loader's sense (no node writes it) but carries host_copy_valid, because its
+// bytes change between prompts/rounds. NonZero must not pin its first value:
+// that stale count (0 or 256) is what made a multi-turn image conversation
+// scatter the wrong number of deepstack rows.
+TEST(NonZeroTest, DriverInputLeafIsNotPinned) {
+    auto dev = vkop::tests::TestEnv::get_device();
+    auto cmdpool = vkop::tests::TestEnv::get_command_pool();
+    auto op = ops::create_from_type(ops::OpType::NONZERO, 0, 0, true);
+    op->set_runtime_device(dev, cmdpool);
+    auto tin = std::make_shared<Tensor<int8_t>>(std::vector<int>{6});
+    tin->set_elem_kind(vkop::core::ElemKind::kBool);
+    tin->set_read_only_leaf();
+    tin->set_host_copy_valid();
+    auto tout = std::make_shared<Tensor<int64_t>>(std::vector<int>{1, 6});
+
+    auto run = [&](const std::vector<int8_t> &mask,
+                   const std::vector<int> &shape) {
+        tin->resize(shape);
+        tin->fillToCPU(mask);
+        tin->as_storage_buffer(dev);
+        tin->copyToGPU(cmdpool);
+        op->onExecute({tin}, {tout}, 0);
+        auto cmd = op->get_record();
+        std::vector<VkSubmitInfo> info{cmd->buildSubmitInfo()};
+        vkop::VulkanCommandBuffer::submit(dev->getComputeQueue(), info);
+        cmd->wait();
+        dev->wait_all_done();
+        tout->copyToCPU(cmdpool);
+        return tout->getShape()[1];
+    };
+
+    EXPECT_EQ(run({0, 0, 1, 1, 0, 0}, {6}), 2);
+    auto out_shape = tout->getShape();
+    ASSERT_EQ(out_shape.size(), 2u);
+    EXPECT_EQ(out_shape[0], 1);
+    EXPECT_EQ((*tout)[0], 2);
+    EXPECT_EQ((*tout)[1], 3);
+    // Smaller, different mask with the same op instance: must rescan, not
+    // reuse the pinned first-round value.
+    EXPECT_EQ(run({1, 0, 0, 0}, {4}), 1);
+    EXPECT_EQ((*tout)[0], 0);
+    EXPECT_EQ(run({0, 0, 0}, {3}), 0);
+}
+
 } // namespace

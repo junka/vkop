@@ -68,6 +68,7 @@
 #include "ops/RMSNorm.hpp"
 #include "ops/RotaryEmbedding.hpp"
 #include "ops/ScatterElements.hpp"
+#include "ops/ScatterRowsAdd.hpp"
 #include "ops/ScatterND.hpp"
 #include "ops/Shape.hpp"
 #include "ops/SqueezeUnsqueeze.hpp"
@@ -200,6 +201,8 @@ create_from_type(OpType type, int fp16 = 0, int use_tensorcore = 0,
         return std::make_unique<NonZero>();
     case OpType::SCATTER_ELEMENTS:
         return std::make_unique<ScatterElements>(fp16);
+    case OpType::SCATTER_ROWS_ADD:
+        return std::make_unique<ScatterRowsAdd>(fp16);
     case OpType::SHAPE:
         return std::make_unique<Shape>();
     case OpType::CAST:

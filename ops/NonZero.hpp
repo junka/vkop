@@ -176,7 +176,13 @@ class NonZero : public BufferFactory {
         // A read-only leaf mask cannot change, so its values (and therefore
         // this op's output) are a constant of the node: read once, then reuse
         // forever with no readback at all.
-        const bool leaf_mask = inputs[0]->is_read_only_leaf();
+        // A driver-filled graph input (image_pad_mask) also carries
+        // is_read_only_leaf() because no node writes it, but its bytes DO
+        // change between prompts/rounds (and its shape shrinks in decode).
+        // host_copy_valid marks exactly that class; never pin its values.
+        const bool leaf_mask =
+            inputs[0]->is_read_only_leaf() &&
+            !inputs[0]->get_host_copy_valid();
         std::vector<double> input_fp;
         if (leaf_mask && leaf_mask_valid_) {
             input_fp = leaf_mask_values_;

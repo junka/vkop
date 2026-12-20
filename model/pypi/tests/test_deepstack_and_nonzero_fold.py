@@ -1,4 +1,4 @@
-"""fold_deepstack_scatter and fold_nonzero_transpose_squeeze."""
+"""fold_deepstack_scatter, fold_scatter_rows_add and fold_nonzero_transpose_squeeze."""
 import numpy as np
 from onnx import TensorProto, numpy_helper
 
@@ -245,3 +245,216 @@ def test_nonzero_negative_transpose_output_graph_output():
 def test_nonzero_negative_axes_not_initializer():
     assert FusionOptimizer.match_nonzero_transpose_squeeze(
         nonzero_graph(axes_initializer=False)) == []
+
+
+# ---------------- ScatterRowsAdd (canonical deepstack chain) ----------------
+
+def rows_add_graph(*, reduction="add", extra_pre_consumer=False,
+                   extra_scatter_consumer=False, extra_data_consumer=False,
+                   post_rank=3, post_dtype=F16, updates_shape=(-1, 2048),
+                   updates_dtype=F16, unsq_axes=(1,), idx_rank=1,
+                   post_is_reshape=True, data_rank=3, pre_out_graph_output=False,
+                   scatter_out_graph_output=False, n_scatters=1,
+                   shape_reader=True):
+    m = DAGBasedModel()
+    data_shape = [-1, -1, 2048] if data_rank == 3 else [-1, 2048]
+    post_shape = ([-1, -1, 2048] if post_rank == 3 else [-1, 2048])
+    m.inputs = [td("X", data_shape), td("Y", data_shape),
+                td("deepstack_embeds_0", updates_shape, updates_dtype)]
+    m.initializers["u_axes"] = numpy_helper.from_array(
+        np.array(list(unsq_axes), dtype=np.int64), "u_axes")
+    m.initializers["pre_shape"] = numpy_helper.from_array(
+        np.array([-1, 2048], dtype=np.int64), "pre_shape")
+    m.initializers["post_shape"] = numpy_helper.from_array(
+        np.array(post_shape, dtype=np.int64), "post_shape")
+    m.initializers["expand_shape"] = numpy_helper.from_array(
+        np.array([-1, 2048], dtype=np.int64), "expand_shape")
+
+    idx_shape = [-1] if idx_rank == 1 else [1, -1]
+    m.nodes["nz"] = Node("NonZero", "nz", {},
+                         [td("mask", [-1], BOOL)],
+                         [td("idx", idx_shape, I64)])
+    idx_in = td("idx", idx_shape, I64)
+    m.nodes["unsq"] = Node("Unsqueeze", "unsq", {},
+                           [idx_in, td("u_axes", [1], I64)],
+                           [td("idx_col", [-1, 1], I64)])
+    m.nodes["expand"] = Node("Expand", "expand", {},
+                             [td("idx_col", [-1, 1], I64),
+                              td("expand_shape", [2], I64)],
+                             [td("E", [-1, -1], I64)])
+    m.nodes["add"] = Node("Add", "add", {},
+                          [td("X", data_shape), td("Y", data_shape)],
+                          [td("A", data_shape)])
+    if shape_reader:
+        m.nodes["shape14"] = Node("Shape", "shape14", {},
+                                  [td("A", data_shape)],
+                                  [td("a_shape", [len(data_shape)], I64)])
+    m.nodes["pre"] = Node("Reshape", "pre", {},
+                          [td("A", data_shape),
+                           td("pre_shape", [2], I64)],
+                          [td("A2", [-1, 2048])])
+    m.nodes["scatter"] = Node("ScatterElements", "scatter",
+                              {"axis": 0, "reduction": reduction},
+                              [td("A2", [-1, 2048]),
+                               td("E", [-1, -1], I64),
+                               td("deepstack_embeds_0", updates_shape,
+                                  updates_dtype)],
+                              [td("S_out", [-1, 2048])])
+    if post_is_reshape:
+        m.nodes["post"] = Node("Reshape", "post", {},
+                               [td("S_out", [-1, 2048]),
+                                td("post_shape", [len(post_shape)], I64)],
+                               [td("Out", post_shape, post_dtype)])
+    for i in range(1, n_scatters):
+        m.initializers[f"post_shape_{i}"] = numpy_helper.from_array(
+            np.array(post_shape, dtype=np.int64), f"post_shape_{i}")
+        m.initializers[f"pre_shape_{i}"] = numpy_helper.from_array(
+            np.array([-1, 2048], dtype=np.int64), f"pre_shape_{i}")
+        m.inputs.append(td(f"deepstack_embeds_{i}", updates_shape,
+                           updates_dtype))
+        m.nodes[f"add{i}"] = Node("Add", f"add{i}", {},
+                                  [td("X", data_shape), td("Y", data_shape)],
+                                  [td(f"A_{i}", data_shape)])
+        m.nodes[f"pre{i}"] = Node("Reshape", f"pre{i}", {},
+                                  [td(f"A_{i}", data_shape),
+                                   td(f"pre_shape_{i}", [2], I64)],
+                                  [td(f"A2_{i}", [-1, 2048])])
+        m.nodes[f"scatter{i}"] = Node("ScatterElements", f"scatter{i}",
+                                      {"axis": 0, "reduction": reduction},
+                                      [td(f"A2_{i}", [-1, 2048]),
+                                       td("E", [-1, -1], I64),
+                                       td(f"deepstack_embeds_{i}",
+                                          updates_shape, updates_dtype)],
+                                      [td(f"S_{i}", [-1, 2048])])
+        if post_is_reshape:
+            m.nodes[f"post{i}"] = Node("Reshape", f"post{i}", {},
+                                       [td(f"S_{i}", [-1, 2048]),
+                                        td(f"post_shape_{i}",
+                                           [len(post_shape)], I64)],
+                                       [td(f"Out{i}", post_shape, post_dtype)])
+    if extra_pre_consumer:
+        m.nodes["pre_extra"] = Node("Relu", "pre_extra", {},
+                                    [td("A2", [-1, 2048])],
+                                    [td("pre_extra_out", [-1, 2048])])
+    if extra_scatter_consumer:
+        m.nodes["s_extra"] = Node("Relu", "s_extra", {},
+                                  [td("S_out", [-1, 2048])],
+                                  [td("s_extra_out", [-1, 2048])])
+    if extra_data_consumer:
+        m.nodes["data_extra"] = Node("Relu", "data_extra", {},
+                                     [td("A", data_shape)],
+                                     [td("data_extra_out", data_shape)])
+    outs = [td("Out", post_shape, post_dtype)]
+    if not post_is_reshape:
+        outs = [td("S_out", [-1, 2048])]
+        m.nodes.pop("post", None)
+    for i in range(1, n_scatters):
+        outs.append(td(f"Out{i}", post_shape, post_dtype)
+                    if post_is_reshape else td(f"S_{i}", [-1, 2048]))
+    if extra_pre_consumer:
+        outs.append(td("pre_extra_out", [-1, 2048]))
+    if extra_scatter_consumer:
+        outs.append(td("s_extra_out", [-1, 2048]))
+    if extra_data_consumer:
+        outs.append(td("data_extra_out", data_shape))
+    if shape_reader:
+        outs.append(td("a_shape", [len(data_shape)], I64))
+    if pre_out_graph_output:
+        outs.append(td("A2", [-1, 2048]))
+    if scatter_out_graph_output:
+        outs.append(td("S_out", [-1, 2048]))
+    m.outputs = outs
+    m.build_dependencies()
+    return m
+
+
+def test_rows_add_positive():
+    m = rows_add_graph()
+    ms = FusionOptimizer.match_scatter_rows_add(m)
+    assert len(ms) == 1
+    assert FusionOptimizer.fold_scatter_rows_add(m, ms[0])
+    assert "pre" not in m.nodes and "post" not in m.nodes
+    assert "add" in m.nodes and "shape14" in m.nodes
+    s = m.nodes["scatter"]
+    assert s.op_type == "ScatterRowsAdd"
+    assert [i["name"] for i in s.inputs] == ["A", "idx", "deepstack_embeds_0"]
+    assert [o["name"] for o in s.outputs] == ["Out"]
+    assert s.outputs[0]["shape"] == [-1, -1, 2048]
+    assert s.outputs[0]["dtype"] == F16
+    assert s.attributes["inner"] == 2048
+    assert s.attributes["reduction"] == "add"
+    assert s.attributes["in_place"] is True
+    assert s.name == "scatter"
+
+
+def test_rows_add_in_place_false_with_extra_data_consumer():
+    m = rows_add_graph(extra_data_consumer=True)
+    ms = FusionOptimizer.match_scatter_rows_add(m)
+    assert len(ms) == 1
+    assert ms[0]["in_place"] is False
+    assert FusionOptimizer.fold_scatter_rows_add(m, ms[0])
+    s = m.nodes["scatter"]
+    assert s.op_type == "ScatterRowsAdd"
+    assert "in_place" not in s.attributes
+
+
+def test_rows_add_multiple_scatters_share_expand_chain():
+    m = rows_add_graph(n_scatters=3)
+    ms = FusionOptimizer.match_scatter_rows_add(m)
+    assert len(ms) == 3
+    for h in ms:
+        assert FusionOptimizer.fold_scatter_rows_add(m, h)
+    for i in range(3):
+        n = m.nodes["scatter" if i == 0 else f"scatter{i}"]
+        assert n.op_type == "ScatterRowsAdd"
+        assert n.attributes["in_place"] is True
+        data_name = "A" if i == 0 else f"A_{i}"
+        assert [x["name"] for x in n.inputs] == [
+            data_name, "idx", f"deepstack_embeds_{i}"]
+    # The shared Expand/Unsqueeze chain stays (PRUNE removes it later).
+    assert "expand" in m.nodes and "unsq" in m.nodes
+
+
+def test_rows_add_negative_reduction():
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(reduction="none")) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(reduction="mul")) == []
+
+
+def test_rows_add_negative_extra_consumers():
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(extra_pre_consumer=True)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(extra_scatter_consumer=True)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(post_is_reshape=False)) == []
+
+
+def test_rows_add_negative_shape_or_dtype_mismatch():
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(post_rank=2)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(post_dtype=TensorProto.FLOAT)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(updates_shape=(-1, 1024))) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(updates_dtype=TensorProto.FLOAT)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(unsq_axes=(0,))) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(idx_rank=2)) == []
+
+
+def test_rows_add_negative_graph_outputs():
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(pre_out_graph_output=True)) == []
+    assert FusionOptimizer.match_scatter_rows_add(
+        rows_add_graph(scatter_out_graph_output=True)) == []
+
+
+def test_rows_add_shape_only_consumer_keeps_in_place():
+    # Shape(A) is metadata-only and must not disable in-place.
+    m = rows_add_graph(shape_reader=True)
+    ms = FusionOptimizer.match_scatter_rows_add(m)
+    assert len(ms) == 1 and ms[0]["in_place"] is True

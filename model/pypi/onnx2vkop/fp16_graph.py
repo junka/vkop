@@ -175,6 +175,8 @@ BF16_ACT_OPS = frozenset({
     "Reduce", "ReduceMean", "InstanceNormalization", "InstanceNorm", "PRelu",
     # own bf16 codec (cumsum.comp uint16_t storage, scatter_elements.comp CAS)
     "CumSum", "Cumsum", "ScatterElements",
+    # own bf16 codec (scatter_rows_add.comp word CAS, same as scatter_elements)
+    "ScatterRowsAdd",
 })
 
 # The ops that carry 16-bit words through unchanged. Under --act bf16 they

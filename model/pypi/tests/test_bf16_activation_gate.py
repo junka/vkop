@@ -92,7 +92,7 @@ def test_allow_list_matches_the_runtime():
         "Transpose", "Pad", "RotaryEmbedding", "Resize", "MaxPool",
         "MaxPool2d", "GlobalAveragePool", "Reduce", "ReduceMean",
         "InstanceNormalization", "InstanceNorm", "PRelu", "CumSum",
-        "Cumsum", "ScatterElements"}
+        "Cumsum", "ScatterElements", "ScatterRowsAdd"}
     assert not set(REFUSED) & BF16_ACT_OPS
 
 

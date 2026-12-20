@@ -79,6 +79,7 @@ _EXEC_ONLY_ATTRS = {
     "mask_causal", "flash", "flash_coop8", "kv_split",  # Attention speed hints
     "vkop_host_shape",                           # host_shape (post-fusion)
     "value_dynamic",
+    "in_place",                                  # ScatterRowsAdd alias hint
 }
 
 # Op names the runtime accepts as aliases of a standard op.
@@ -994,6 +995,53 @@ class _Lowerer:
             self.emit("Transpose", [y], out, perm=[0, 2, 1, 3])
         else:
             self.emit("MatMul", [p, v], out, name=node.name)
+
+    def _lower_ScatterRowsAdd(self, node, attrs):
+        """ScatterRowsAdd(data, idx1d[int64], updates, inner[, reduction]):
+        rows of `data` flattened to [rows, inner] are updated in place at the
+        row targets `idx1d`, i.e. ScatterElements(axis=0, reduction, data,
+        Expand(idx1d[:,None], [count, inner]), updates), with `data`'s logical
+        shape restored afterwards."""
+        if len(node.inputs) < 3 or len(node.outputs) < 1:
+            raise LoweringError("ScatterRowsAdd needs 3 inputs and 1 output")
+        data, idx, upd = (_tname(t) for t in node.inputs[:3])
+        out = _tname(node.outputs[0])
+        attrs.pop("in_place", None)
+        attrs.pop("inplace", None)
+        inner = attrs.pop("inner", None)
+        if inner is None:
+            raise LoweringError("ScatterRowsAdd needs an 'inner' attribute")
+        if isinstance(inner, bytes):
+            inner = inner.decode()
+        inner = int(inner)
+        if inner <= 0:
+            raise LoweringError(f"ScatterRowsAdd inner must be > 0 (got {inner})")
+        red = attrs.pop("reduction", "add")
+        if isinstance(red, bytes):
+            red = red.decode()
+        if red is None:
+            red = "add"
+        if red not in ("none", "add", "mul", "max", "min"):
+            raise LoweringError(f"ScatterRowsAdd unsupported reduction '{red}'")
+        if attrs:
+            raise LoweringError(
+                f"ScatterRowsAdd has unknown attributes {sorted(attrs)}")
+        if self.opset < 16 and red != "none":
+            raise LoweringError(
+                "ScatterElements reduction needs opset >= 16")
+        data2 = self.emit("Reshape", [data, self.i64([-1, inner])])
+        count = self.shape_dim(idx, 0)
+        target = self.emit("Concat", [count, self.i64([inner])], axis=0)
+        idx2 = self.unsqueeze(idx, [1])
+        idx_exp = self.emit("Expand", [idx2, target])
+        upd2 = self.emit("Reshape", [upd, target])
+        if red == "none":
+            sc = self.emit("ScatterElements", [data2, idx_exp, upd2], axis=0)
+        else:
+            sc = self.emit("ScatterElements", [data2, idx_exp, upd2], axis=0,
+                           reduction=red)
+        orig_shape = self.emit("Shape", [data])
+        self.emit("Reshape", [sc, orig_shape], out, name=node.name)
 
     def _lower_Conv1d(self, node, attrs):
         """Qwen3.5's causal depthwise conv (ops/Conv1d.hpp): x [C,S] (or

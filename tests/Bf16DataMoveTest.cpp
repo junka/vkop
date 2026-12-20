@@ -2,7 +2,7 @@
 // bfloat16 ACTIVATIONS through the data-movement and reduction kernels:
 // Transpose and RotaryEmbedding (GLM-Edge's hot path), then Pad, Resize,
 // MaxPool, GlobalAveragePool, Reduce/ReduceMean, InstanceNormalization, Clip,
-// PRelu, CumSum and ScatterElements.
+// PRelu, CumSum, ScatterElements and ScatterRowsAdd.
 //
 // Each _bf16 module is checked against a reference computed from the SAME
 // bf16-rounded inputs: a host reference for Transpose (bit-exact, including NaN
@@ -751,6 +751,29 @@ TEST(Bf16DataMoveTest, CumSumMatchesFp32) {
                     {{c.s, x}}, c.s, 1.6e-2, 1.0e3,
                     std::string("CumSum axis ") + c.axis);
     }
+}
+
+TEST(Bf16DataMoveTest, ScatterRowsAddMatchesFp32) {
+    Env e;
+    const std::vector<int> ds = {4, 5};
+    const auto data = vals(numel(ds), 20, 2.0e5F);
+    const auto upd = vals(20, 21, 2.0e5F);
+    const std::vector<float> idx = {3, 0, 1, 2};
+    for (const char *red : {"none", "add", "max"}) {
+        expect_twin(e, OpType::SCATTER_ROWS_ADD,
+                    {{"inner", "5"}, {"reduction", red}},
+                    {{ds, data}, {{4}, idx, true}, {{4, 5}, upd}},
+                    ds, std::string(red) == "add" ? 8e-3 : 0.0, 2e3,
+                    std::string("ScatterRowsAdd rank2 ") + red);
+    }
+    // Rank-3 data with odd inner (3): adjacent columns share words across rows.
+    const std::vector<int> ds3 = {2, 2, 3};
+    const std::vector<float> idx3 = {0, 3};
+    expect_twin(e, OpType::SCATTER_ROWS_ADD,
+                {{"inner", "3"}, {"reduction", "add"}},
+                {{ds3, vals(12, 22, 2.0e5F)}, {{2}, idx3, true},
+                 {{2, 3}, vals(6, 23, 2.0e5F)}},
+                ds3, 8e-3, 2e3, "ScatterRowsAdd rank3 odd inner");
 }
 
 TEST(Bf16DataMoveTest, ScatterElementsMatchesFp32) {

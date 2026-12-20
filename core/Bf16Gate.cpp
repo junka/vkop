@@ -87,6 +87,7 @@ bool bf16_activation_op(ops::OpType type) {
     // re-encodes only its own half with packBF16x2.
     case ops::OpType::CUMSUM:
     case ops::OpType::SCATTER_ELEMENTS:
+    case ops::OpType::SCATTER_ROWS_ADD:
     // Byte movers: alias or copy 16-bit words, never decode an element.
     // Shape/Squeeze/Unsqueeze are host aliases; Reshape aliases the input's
     // VkBuffer (ops/Reshape.hpp, dispatch_by_dtype over uint16_t, CPU
@@ -302,7 +303,8 @@ bool check_bf16_activation(
             "Neg/Floor/Atan/Softplus/Clip), FusedElemwise, Cast, Gather, "
             "Expand, Concat, Transpose, RotaryEmbedding, Pad, Resize, MaxPool, "
             "GlobalAveragePool, Reduce*, InstanceNormalization, PRelu, CumSum "
-            "and ScatterElements (plus the byte-moving Shape/Squeeze/Unsqueeze/"
+            "ScatterElements and ScatterRowsAdd (plus the byte-moving "
+            "Shape/Squeeze/Unsqueeze/"
             "Reshape/Slice); this op's _bf16 build does not decode bf16. "
             "Reconvert with "
             "--act fp16, or keep this op out of the bf16 domain.");

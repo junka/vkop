@@ -907,6 +907,417 @@ class LayoutFusionPasses:
         del dag_model.nodes[a.name]
         return True
 
+    # ---- ScatterRowsAdd: fold the deepstack row-scatter chain ----
+    @staticmethod
+    def _sra_dtype(dag_model, td, name):
+        """Normalize a tensor's element type to an ONNX enum int (or None)."""
+        d = td.get("dtype") if isinstance(td, dict) else None
+        if isinstance(d, (int, np.integer)):
+            return int(d)
+        if isinstance(d, str):
+            m = {"float32": 1, "float64": 11, "float16": 10, "bfloat16": 16,
+                 "int8": 3, "uint8": 2, "uint16": 4, "int16": 5,
+                 "int32": 6, "int64": 7, "bool": 9}
+            if d in m:
+                return m[d]
+        return FusionOptimizer._elem_dtype_int(dag_model, name)
+
+    @staticmethod
+    def _sra_shape_ok(shape, rank=None, allow_dynamic=True):
+        if not isinstance(shape, (list, tuple)):
+            return False
+        if rank is not None and len(shape) != rank:
+            return False
+        for d in shape:
+            if d is None:
+                continue
+            if not isinstance(d, (int, np.integer)):
+                return False
+            d = int(d)
+            if d == 0:
+                return False
+            if d < -1:
+                return False
+            if d == -1 and not allow_dynamic:
+                return False
+        return True
+
+    @staticmethod
+    def _sra_dim_compat(a, b):
+        """Dims agree when both are known positive, or either is dynamic."""
+        def known(x):
+            return isinstance(x, (int, np.integer)) and int(x) > 0
+        if known(a) and known(b):
+            return int(a) == int(b)
+        return True
+
+    @staticmethod
+    def match_scatter_rows_add(dag_model):
+        """Deepstack row scatter (after fold_deepstack_scatter):
+            Add(X, Y) -> Reshape([-1, C]) -> ScatterElements(axis=0, add,
+                data, Expand(Unsq(idx1d, 1), ...), updates) -> Reshape(data.shape)
+
+        == ScatterRowsAdd(data[Add], idx1d, updates, inner=C) whose output has
+        the Add's own shape. The scatter reads `data` flat as [rows, C]; the
+        pre/post Reshapes are pure views, and the expanded [count, C] int64
+        index tensor only repeats the 1-D row index. Folding all three into one
+        op removes 6 Reshape nodes, the Expand dispatch and the 3 full data
+        buffer copies (in-place when `data` has no other data consumer).
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        producers = FusionOptimizer.producer_of(dag_model)
+        graph_outputs = {o.get("name")
+                         for o in getattr(dag_model, "outputs", [])}
+        graph_inputs = {i.get("name")
+                        for i in getattr(dag_model, "inputs", [])}
+        matches = []
+        for s in dag_model.nodes.values():
+            if s.op_type != "ScatterElements":
+                continue
+            if len(s.inputs) != 3 or len(s.outputs) != 1:
+                continue
+            if not set(s.attributes).issubset({"axis", "reduction"}):
+                continue
+            red = s.attributes.get("reduction")
+            if red in (b"add",):
+                red = "add"
+            if red != "add":
+                continue
+            axis = s.attributes.get("axis", 0)
+            if not isinstance(axis, (int, np.integer)):
+                continue
+            axis = int(axis)
+            if axis < 0:
+                axis += 2
+            if axis != 0:
+                continue
+
+            # pre: Reshape(data -> [rows, inner]), single consumer s.
+            pre = producer.get(s.inputs[0]["name"])
+            if pre is None or pre.op_type != "Reshape":
+                continue
+            if len(pre.inputs) not in (1, 2) or len(pre.outputs) != 1:
+                continue
+            if len(pre.inputs) == 1 and \
+                    "vkop_host_shape" not in pre.attributes:
+                continue
+            if not set(pre.attributes).issubset({"allowzero", "vkop_host_shape"}):
+                continue
+            if int(pre.attributes.get("allowzero", 0) or 0) != 0:
+                continue
+            pre_out = pre.outputs[0]["name"]
+            if pre_out != s.inputs[0]["name"] or pre_out in graph_outputs:
+                continue
+            if FusionOptimizer.single_consumer(dag_model, consumers,
+                                               pre_out) is not s:
+                continue
+            pre_shape = pre.outputs[0].get("shape") or []
+            if not FusionOptimizer._sra_shape_ok(pre_shape, rank=2):
+                continue
+
+            # data: Add output, rank >= 2, same trailing width as pre.
+            data_name = pre.inputs[0].get("name")
+            if not data_name:
+                continue
+            a = producer.get(data_name)
+            if a is None or a.op_type != "Add":
+                continue
+            if len(a.inputs) != 2 or len(a.outputs) != 1 or a.attributes:
+                continue
+            if a.outputs[0].get("name") != data_name:
+                continue
+            if data_name in graph_outputs or data_name in graph_inputs or \
+                    data_name in dag_model.initializers:
+                continue
+            data_shape = a.outputs[0].get("shape") or []
+            if len(data_shape) < 2:
+                continue
+            if not FusionOptimizer._sra_shape_ok(data_shape):
+                continue
+            pre_id = int(pre_shape[-1]) if isinstance(pre_shape[-1],
+                                                      (int, np.integer)) \
+                else None
+            if pre_id is None or pre_id <= 0:
+                continue
+            did = int(data_shape[-1]) if isinstance(data_shape[-1],
+                                                    (int, np.integer)) \
+                else None
+            if did is None or did <= 0 or did != pre_id:
+                continue
+            inner = did
+            n_data = FusionOptimizer._numel(data_shape)
+            n_pre = FusionOptimizer._numel(pre_shape)
+            if n_data is not None and n_pre is not None and \
+                    n_data != n_pre:
+                continue
+            data_dt = FusionOptimizer._sra_dtype(dag_model, a.outputs[0],
+                                                 data_name)
+            pre_dt = FusionOptimizer._sra_dtype(dag_model, pre.outputs[0],
+                                                pre_out)
+            if data_dt is not None and pre_dt is not None and \
+                    data_dt != pre_dt:
+                continue
+
+            # post: Reshape(scatter_out -> data.shape), the only consumer.
+            s_out = s.outputs[0]["name"]
+            if s_out in graph_outputs:
+                continue
+            post = FusionOptimizer.single_consumer(dag_model, consumers, s_out)
+            if post is None or post.op_type != "Reshape":
+                continue
+            if len(post.inputs) not in (1, 2) or len(post.outputs) != 1:
+                continue
+            if len(post.inputs) == 1 and \
+                    "vkop_host_shape" not in post.attributes:
+                continue
+            if not set(post.attributes).issubset({"allowzero",
+                                                  "vkop_host_shape"}):
+                continue
+            if int(post.attributes.get("allowzero", 0) or 0) != 0:
+                continue
+            if post.inputs[0].get("name") != s_out:
+                continue
+            post_shape = post.outputs[0].get("shape") or []
+            if len(post_shape) != len(data_shape):
+                continue
+            if not FusionOptimizer._sra_shape_ok(post_shape):
+                continue
+            if any(not FusionOptimizer._sra_dim_compat(post_shape[k],
+                                                       data_shape[k])
+                   for k in range(len(data_shape))):
+                continue
+            n_post = FusionOptimizer._numel(post_shape)
+            if n_data is not None and n_post is not None and n_data != n_post:
+                continue
+            s_out_shape = s.outputs[0].get("shape") or []
+            n_sout = FusionOptimizer._numel(s_out_shape)
+            if n_post is not None and n_sout is not None and \
+                    n_post != n_sout:
+                continue
+            post_out = post.outputs[0]["name"]
+            if post_out == data_name or post_out == s_out:
+                continue
+            post_dt = FusionOptimizer._sra_dtype(dag_model, post.outputs[0],
+                                                 post_out)
+            if data_dt is not None and post_dt is not None and \
+                    data_dt != post_dt:
+                continue
+
+            # updates: [count, inner], same dtype as data.
+            upd = s.inputs[2]
+            upd_name = upd.get("name")
+            if not upd_name or upd_name in (data_name, s_out, post_out):
+                continue
+            upd_shape = upd.get("shape") or []
+            if not FusionOptimizer._sra_shape_ok(upd_shape, rank=2):
+                continue
+            upd_inner = upd_shape[1]
+            if not isinstance(upd_inner, (int, np.integer)) or \
+                    int(upd_inner) != inner:
+                continue
+            upd_dt = FusionOptimizer._sra_dtype(dag_model, upd, upd_name)
+            if data_dt is not None and upd_dt is not None and \
+                    data_dt != upd_dt:
+                continue
+            count_dim = upd_shape[0]
+
+            # index chain: Expand(Unsqueeze(idx1d, [1]), [count, inner] ...)
+            e = producer.get(s.inputs[1]["name"])
+            if e is None or e.op_type != "Expand":
+                continue
+            if len(e.inputs) not in (1, 2) or len(e.outputs) != 1:
+                continue
+            if len(e.inputs) == 1 and "vkop_host_shape" not in e.attributes:
+                continue
+            if not set(e.attributes).issubset({"vkop_host_shape"}):
+                continue
+            if e.outputs[0].get("name") != s.inputs[1]["name"]:
+                continue
+            e_shape = e.outputs[0].get("shape") or []
+            if not FusionOptimizer._sra_shape_ok(e_shape, rank=2):
+                continue
+            if e_shape[1] not in (-1, inner):
+                continue
+            if not FusionOptimizer._sra_dim_compat(e_shape[0], count_dim):
+                continue
+            e_dt = FusionOptimizer._sra_dtype(dag_model, e.outputs[0],
+                                              e.outputs[0]["name"])
+            if e_dt is not None and e_dt != 7:
+                continue
+            e_in = e.inputs[0]
+            u = producer.get(e_in.get("name"))
+            if u is not None and u.op_type == "Unsqueeze":
+                if len(u.inputs) not in (1, 2) or len(u.outputs) != 1:
+                    continue
+                if not set(u.attributes).issubset({"axes"}):
+                    continue
+                if u.outputs[0].get("name") != e_in["name"]:
+                    continue
+                u_axes = FusionOptimizer._axes_as_list(dag_model, u)
+                if u_axes is None:
+                    continue
+                try:
+                    u_norm = sorted({(int(x) + 2 if int(x) < 0 else int(x))
+                                     for x in u_axes})
+                except (TypeError, ValueError):
+                    continue
+                if u_norm != [1]:
+                    continue
+                u_shape = u.outputs[0].get("shape") or []
+                if not FusionOptimizer._sra_shape_ok(u_shape, rank=2):
+                    continue
+                if u_shape[1] != 1:
+                    continue
+                if not FusionOptimizer._sra_dim_compat(u_shape[0], count_dim):
+                    continue
+                u_dt = FusionOptimizer._sra_dtype(dag_model, u.outputs[0],
+                                                  u.outputs[0]["name"])
+                if u_dt is not None and u_dt != 7:
+                    continue
+                idx_in = dict(u.inputs[0])
+                col_shape0 = u_shape[0]
+            elif u is not None and u.op_type not in ("NonZero", "Squeeze",
+                                                     "Gather", "Cast",
+                                                     "Slice", "Range",
+                                                     "Reshape", "Concat"):
+                # Accept an Expand directly over an arbitrary 1-D producer only
+                # when the input dict is still the [count, 1] unsqueezed view
+                # (fold_aliasable_squeeze_unsqueeze may have rewritten the
+                # Expand input to the pre-Unsqueeze tensor name with the view
+                # shape). A known producer whose output is not 1-D is refused.
+                continue
+            else:
+                # Unsqueeze folded away (single consumer): Expand's input is
+                # the original tensor name carrying the [count, 1] view shape,
+                # or a raw 1-D vector (rank-1 Expand is a no-op broadcast).
+                e_in_shape = e_in.get("shape") or []
+                if len(e_in_shape) == 2 and e_in_shape[1] == 1:
+                    if not FusionOptimizer._sra_dim_compat(e_in_shape[0],
+                                                           count_dim):
+                        continue
+                    idx_in = dict(e_in)
+                    idx_in["shape"] = [e_in_shape[0]]
+                    col_shape0 = e_in_shape[0]
+                elif len(e_in_shape) == 1:
+                    if not FusionOptimizer._sra_dim_compat(e_in_shape[0],
+                                                           count_dim):
+                        continue
+                    idx_in = dict(e_in)
+                    col_shape0 = e_in_shape[0]
+                else:
+                    continue
+            idx_name = idx_in.get("name")
+            if not idx_name:
+                continue
+            idx_prod = producers.get(idx_name)
+            if idx_prod is not None:
+                idx_td = dict(idx_prod[0].outputs[idx_prod[1]])
+            else:
+                idx_td = dict(idx_in)
+            idx_shape = idx_td.get("shape") or []
+            if not FusionOptimizer._sra_shape_ok(idx_shape, rank=1):
+                continue
+            if not FusionOptimizer._sra_dim_compat(idx_shape[0], count_dim):
+                continue
+            if not FusionOptimizer._sra_dim_compat(idx_shape[0], e_shape[0]):
+                continue
+            if not FusionOptimizer._sra_dim_compat(idx_shape[0], col_shape0):
+                continue
+            idx_dt = FusionOptimizer._sra_dtype(dag_model, idx_td, idx_name)
+            if idx_dt is not None and idx_dt != 7:
+                continue
+            if idx_name in (data_name, s_out, post_out, upd_name):
+                continue
+
+            # in_place only when `data` has no consumer other than pre (plus
+            # metadata-only Shape/Size readers).
+            in_place = True
+            pre_uses = 0
+            for cn, _ci in consumers.get(data_name, []):
+                if cn is pre:
+                    pre_uses += 1
+                    continue
+                if cn.op_type in ("Shape", "Size"):
+                    continue
+                in_place = False
+            if pre_uses != 1:
+                in_place = False
+
+            data_td = dict(a.outputs[0])
+            upd_prod = producers.get(upd_name)
+            if upd_prod is not None:
+                upd_td = dict(upd_prod[0].outputs[upd_prod[1]])
+            else:
+                upd_td = dict(upd)
+            matches.append({
+                "scatter": s, "pre": pre, "post": post, "add": a,
+                "data": data_td, "idx": idx_td, "updates": upd_td,
+                "inner": inner, "in_place": in_place,
+            })
+        return matches
+
+    @staticmethod
+    def fold_scatter_rows_add(dag_model, match) -> bool:
+        s = match["scatter"]
+        pre = match["pre"]
+        post = match["post"]
+        if (s.name not in dag_model.nodes or pre.name not in dag_model.nodes
+                or post.name not in dag_model.nodes):
+            return False
+        graph_outputs = {o.get("name")
+                         for o in getattr(dag_model, "outputs", [])}
+        data_name = match["data"]["name"]
+        if data_name in graph_outputs:
+            return False
+        pre_out = pre.outputs[0]["name"]
+        s_out = s.outputs[0]["name"]
+        if pre_out in graph_outputs or s_out in graph_outputs:
+            return False
+        if s.inputs[0].get("name") != pre_out:
+            return False
+        if post.inputs[0].get("name") != s_out:
+            return False
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        if FusionOptimizer.single_consumer(dag_model, consumers,
+                                           pre_out) is not s:
+            return False
+        if FusionOptimizer.single_consumer(dag_model, consumers, s_out) is not post:
+            return False
+        if producer.get(data_name) is not match["add"]:
+            return False
+        # Re-check in_place against the live consumers (an earlier match's fold
+        # could have added a reader).
+        in_place = match["in_place"]
+        if in_place:
+            pre_uses = 0
+            for cn, _ci in consumers.get(data_name, []):
+                if cn is pre:
+                    pre_uses += 1
+                    continue
+                if cn.op_type in ("Shape", "Size"):
+                    continue
+                in_place = False
+            if pre_uses != 1:
+                in_place = False
+        post_out_td = dict(post.outputs[0])
+        if post_out_td.get("name") == data_name:
+            return False
+        # Mutate the ScatterElements node in place. It keeps its name/outputs
+        # contract via the post Reshape's output tensor name; pre/post are
+        # pure view nodes and are deleted.
+        s.op_type = "ScatterRowsAdd"
+        s.inputs = [dict(match["data"]), dict(match["idx"]),
+                    dict(match["updates"])]
+        s.attributes = {"inner": int(match["inner"]), "reduction": "add"}
+        if in_place:
+            s.attributes["in_place"] = True
+        s.outputs = [post_out_td]
+        del dag_model.nodes[pre.name]
+        del dag_model.nodes[post.name]
+        return True
+
     @staticmethod
     def match_unsqueeze(dag_model):
         matches = []

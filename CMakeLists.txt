@@ -494,6 +494,7 @@ set(DUAL_FP16_SHADERS
     buffer/attention_flash
     buffer/slice
     buffer/scatter_elements
+    buffer/scatter_rows_add
     buffer/min
     buffer/max
     buffer/mod
@@ -1454,6 +1455,7 @@ set(BDA_SHADERS
     buffer/maxpool2d
     buffer/reshape
     buffer/scatter_elements
+    buffer/scatter_rows_add
     buffer/scatternd
     buffer/slice
     buffer/split

@@ -57,6 +57,10 @@ DEPENDENCIES = [
      "the bias Add must be visible to the chain matcher"),
     ("fold_deepstack_scatter", "fuse_elemwise_chain",
      "the Add(Gather, emb) must still be a plain Add for the deepstack fold"),
+    ("fold_deepstack_scatter", "fold_scatter_rows_add",
+     "the deepstack fold must set reduction=add before the rows fold"),
+    ("fold_scatter_rows_add", "fuse_elemwise_chain",
+     "the rows fold consumes the pre/post Reshapes around the scatter"),
     # ... and one fold that runs AFTER it, because it reads the FusedElemwise
     # the chain fuser produced.
     ("fuse_elemwise_chain", "fuse_scale_bias_into_matmul",

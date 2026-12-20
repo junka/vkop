@@ -121,6 +121,7 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
     case ops::OpType::SPLIT:
     case ops::OpType::RESIZE:
     case ops::OpType::SCATTER_ELEMENTS:
+    case ops::OpType::SCATTER_ROWS_ADD:
     case ops::OpType::RMSNORM:
     case ops::OpType::LAYERNORM:
     case ops::OpType::REDUCEMEAN:

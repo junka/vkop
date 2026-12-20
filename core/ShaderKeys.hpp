@@ -141,6 +141,8 @@ inline std::string shader_key_for(vkop::ops::OpType type, bool backend_buffer,
             return {nullptr, "rotary", false, true};
         case T::SCATTER_ELEMENTS:
             return {nullptr, "scatter_elements", false, true};
+        case T::SCATTER_ROWS_ADD:
+            return {nullptr, "scatter_rows_add", false, true};
         case T::SCATTER_ND:
             return {nullptr, "scatternd", false, false};
         case T::SIGMOID:
