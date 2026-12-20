@@ -215,6 +215,242 @@ kernel void gemv_reduce(device const float *P [[buffer(0)]],
 }
 )";
 
+// Flash attention, plain MSL 3 compute. core/MetalBridge.mm's tensor-op kernel
+// is the Metal 4 form of the same contract (and the same host struct); this
+// one runs on any Metal GPU.
+//
+// One thread owns NV = D / TPR elements of one query row and a lane group of
+// TPR threads shares that row: Q's slice stays in registers, a BC-row K tile is
+// scored with a partial dot plus a cross-lane reduction, the tile's log2
+// scores stay in registers, and O is accumulated from the V tile by the same
+// lane group. FA2 ordering -- the running max moves once per tile and O is
+// rescaled once -- so the softmax costs no barriers. No threadgroup memory at
+// all: the rows of one head in a threadgroup re-read the same K/V tile through
+// L1.
+//
+// K/V are addressed by (batch, head, row) strides, so [B,H,S,D], seq-major
+// [B,S,H,D] and a KV cache's [2,Hkv,cap,D] slab are the same kernel (V arrives
+// at the V slab via the host's byte offset). Y uses Q's strides. Query head h
+// reads kv head h / rep (GQA), so the rows of one threadgroup -- BQ consecutive
+// ones of the flat (head, query row) space, tg.x -- usually share K/V through
+// L1.
+// tg.y is the kv slice: the host splits the range into ns of them so a decode
+// round has more than B*H threadgroups to stream with. With ns > 1 a slice
+// writes its fp32 O and (m, l) per row for attn_comb to merge, else it writes
+// Y directly.
+// CAUSAL: query row r sees kv rows j <= past + r (past = kv - S in AP). MASK:
+// an additive ET bias [B, S, kv].
+const char *kAttnSrc = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+#define TB 256
+#define TPR (TB / BQ)
+#define NV (D / TPR)
+#define L2E 1.4426950408889634f
+
+#if ET_BF16
+typedef ushort T16;
+inline float t2f(ushort b) { return as_type<float>(uint(b) << 16); }
+inline T16 f2t(float f) {
+    uint u = as_type<uint>(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return T16(u >> 16);
+}
+#else
+typedef half T16;
+inline float t2f(half h) { return float(h); }
+inline T16 f2t(float f) { return T16(f); }
+#endif
+
+inline float4 ld4(device const T16 *p) {
+#if ET_BF16
+    const uint2 r = *(device const uint2 *)p;
+    return float4(t2f(ushort(r.x & 0xFFFFu)), t2f(ushort(r.x >> 16)),
+                  t2f(ushort(r.y & 0xFFFFu)), t2f(ushort(r.y >> 16)));
+#else
+    return float4(*(device const half4 *)p);
+#endif
+}
+
+inline void st4(device T16 *p, float4 v) {
+#if ET_BF16
+    *(device uint2 *)p = uint2(uint(f2t(v.x)) | (uint(f2t(v.y)) << 16),
+                               uint(f2t(v.z)) | (uint(f2t(v.w)) << 16));
+#else
+    *(device half4 *)p = half4(v);
+#endif
+}
+
+struct AP {
+    int S, kv, head0, H, rep, q_rs, k_rs, past;
+    float scale;
+    int ns, per, nrows, hd;
+    long q_hs, q_bs, k_hs, k_bs;
+};
+
+kernel void attn(device const T16 *q [[buffer(0)]],
+                 device const T16 *k [[buffer(1)]],
+                 device const T16 *v [[buffer(2)]],
+                 device T16 *y [[buffer(3)]],
+                 constant AP &p [[buffer(4)]],
+                 device const T16 *mask [[buffer(5)]],
+                 device float *po [[buffer(6)]],
+                 device float *pml [[buffer(7)]],
+                 uint3 tg [[threadgroup_position_in_grid]],
+                 uint tid [[thread_index_in_threadgroup]]) {
+    const int r = int(tid) / TPR, part = int(tid) - r * TPR;
+    // Rows are the flat (head, query row) space: a threadgroup covers BQ
+    // consecutive ones, so a decode round (S = 1) puts eight heads in one
+    // threadgroup instead of eight lane groups on one row. tg.y carries the
+    // kv slice, which the whole threadgroup shares.
+    const int row = p.head0 * p.S + int(tg.x) * BQ + r;
+    if (row >= p.nrows) return;
+    const int slice = int(tg.y);
+    const int z = row / p.S, sr = row - z * p.S;
+    const int b = z / p.H, h = z - b * p.H, hk = h / p.rep;
+    const long d0 = long(part) * NV;
+    const long qo = long(b) * p.q_bs + long(h) * p.q_hs + long(sr) * p.q_rs + d0;
+    const long kbo = long(b) * p.k_bs + long(hk) * p.k_hs + d0;
+    float4 qv[NV / 4];
+    #pragma unroll
+    for (int c = 0; c < NV / 4; ++c) qv[c] = ld4(q + qo + c * 4);
+    const float c2 = p.scale * L2E;
+    const int kv0 = slice * p.per;
+    int kv1 = min(p.kv, kv0 + p.per);
+#if CAUSAL
+    kv1 = min(kv1, p.past + sr + 1);
+#endif
+#if MASK
+    device const T16 *mrow = mask + (long(b) * p.S + sr) * p.kv;
+#endif
+    float4 acc[NV / 4];
+    #pragma unroll
+    for (int c = 0; c < NV / 4; ++c) acc[c] = float4(0.0f);
+    float m = -1.0e30f, l = 0.0f;
+    for (int jt = kv0; jt < kv1; jt += BC) {
+        float sc[BC];
+        // Score the whole tile with constant loop bounds: the padding rows of
+        // a short last tile read the last visible row and score -inf, which
+        // keeps sc[] in registers (a `j < lim` loop spills it).
+        #pragma unroll
+        for (int j = 0; j < BC; ++j) {
+            const int jr = jt + j;
+            const int jc = min(jr, kv1 - 1);
+            const long ko = kbo + long(jc) * p.k_rs;
+            float a = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < NV / 4; ++c) a += dot(qv[c], ld4(k + ko + c * 4));
+            #pragma unroll
+            for (int o = TPR / 2; o > 0; o >>= 1)
+                a += simd_shuffle_xor(a, ushort(o));
+            a *= c2;
+#if MASK
+            a += t2f(mrow[jc]) * L2E;
+#endif
+            sc[j] = jr < kv1 ? a : -INFINITY;
+        }
+        float mx = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < BC; ++j) mx = max(mx, sc[j]);
+        if (mx > m) {
+            const float al = exp2(m - mx);
+            m = mx;
+            l *= al;
+            #pragma unroll
+            for (int c = 0; c < NV / 4; ++c) acc[c] *= al;
+        }
+        #pragma unroll
+        for (int j = 0; j < BC; ++j) {
+            const int jr = jt + j;
+            const int jc = min(jr, kv1 - 1);
+            const float e = exp2(sc[j] - m);
+            l += e;
+            const long vo2 = kbo + long(jc) * p.k_rs;
+            #pragma unroll
+            for (int c = 0; c < NV / 4; ++c) acc[c] += e * ld4(v + vo2 + c * 4);
+        }
+    }
+    const long yo = long(b) * p.q_bs + long(h) * p.q_hs + long(sr) * p.q_rs + d0;
+    if (p.ns == 1) {
+        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        #pragma unroll
+        for (int c = 0; c < NV / 4; ++c) st4(y + yo + c * 4, acc[c] * inv);
+    } else {
+        // [ns, B*H*S, D] fp32 partials, (m, l) in the second buffer.
+        const long idx = long(slice) * p.nrows + row;
+        const long o0 = idx * D + d0;
+        #pragma unroll
+        for (int c = 0; c < NV / 4; ++c)
+            *(device float4 *)(po + o0 + c * 4) = acc[c];
+        if (part == 0) {
+            pml[idx * 2] = m;
+            pml[idx * 2 + 1] = l;
+        }
+    }
+}
+
+// Split-KV combine: Y[row] = sum_i e_i O_i / sum_i e_i l_i with
+// e_i = exp2(m_i - M) and M the largest m over the slices -- O_i already holds
+// sum_j exp2(s_j - m_i) v_j, so only the denominator weights by l_i. A slice
+// that saw no row at all has l = 0 and drops out.
+kernel void attn_comb(device const float *po [[buffer(0)]],
+                      device const float *pml [[buffer(1)]],
+                      device T16 *y [[buffer(2)]],
+                      constant AP &p [[buffer(3)]],
+                      uint gid [[thread_position_in_grid]]) {
+    const long idx = long(gid) / p.hd;
+    if (idx >= long(p.nrows)) return;
+    const int d = int(long(gid) - idx * p.hd);
+    const int z = int(idx / p.S), s = int(idx - long(z) * p.S);
+    const int b = z / p.H, h = z - b * p.H;
+    float M = -INFINITY;
+    for (int i = 0; i < p.ns; ++i) M = max(M, pml[(long(i) * p.nrows + idx) * 2]);
+    float L = 0.0f, o = 0.0f;
+    for (int i = 0; i < p.ns; ++i) {
+        const long q2 = (long(i) * p.nrows + idx) * 2;
+        const float mm = pml[q2], ll = pml[q2 + 1];
+        if (ll <= 0.0f) continue;
+        // O_i already holds sum_j exp2(s_j - m_i) v_j: rescale by m_i alone,
+        // and only the denominator carries l_i.
+        const float w = exp2(mm - M);
+        L += w * ll;
+        o += w * po[(long(i) * p.nrows + idx) * p.hd + d];
+    }
+    const long yo = long(b) * p.q_bs + long(h) * p.q_hs + long(s) * p.q_rs + d;
+    y[yo] = f2t(L > 0.0f ? o / L : 0.0f);
+}
+
+// KV cache append (the Metal 4 kernel's contract): the S fresh K/V rows (src,
+// row r of kv head hk at word hk * s_hs + r * s_rs) land at cache rows
+// [past, past + S) of dst ([2, Hkv, dcap, D]); with hist, rows [0, past) are
+// copied from the old cache ([2, Hkv, scap, D]) too. One thread per word.
+struct CP { int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist; };
+kernel void kv_append(device const uint *kn [[buffer(0)]], device const uint *vn [[buffer(1)]],
+                      device const uint *old [[buffer(2)]], device uint *dst [[buffer(3)]],
+                      constant CP &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const int rows = p.hist ? p.past + p.S : p.S;
+    const int total = 2 * p.Hkv * rows * p.W;
+    if (int(gid) >= total) return;
+    const int w = int(gid) % p.W;
+    int t = int(gid) / p.W;
+    const int j = (p.hist ? 0 : p.past) + t % rows;
+    t /= rows;
+    const int hk = t % p.Hkv, cmp = t / p.Hkv;
+    uint val;
+    if (j < p.past) {
+        val = old[(size_t(cmp * p.Hkv + hk) * p.scap + j) * p.W + w];
+    } else {
+        const size_t o = size_t(hk) * p.s_hs + size_t(j - p.past) * p.s_rs + w;
+        val = cmp == 0 ? kn[o] : vn[o];
+    }
+    dst[(size_t(cmp * p.Hkv + hk) * p.dcap + j) * p.W + w] = val;
+}
+)";
+// Rows per K tile. 32 keeps the tile's scores (BC floats per thread) in
+// registers and still amortises the cross-lane reduction over NV dots.
+const int kAttnBC = 32;
+
 struct Bridge {
     bool ok = false;
     VkDevice vk = VK_NULL_HANDLE;
@@ -222,6 +458,17 @@ struct Bridge {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     std::unordered_map<int, id<MTLComputePipelineState>> main_ps, reduce_ps;
+
+    // Attention variants by attn_variant(), compiled on first use; kv_append:
+    // the KV-cache row copier; attn_comb the split-KV combine. attn_ok: the
+    // probe variant compiled at init (proves the MSL toolchain).
+    std::unordered_map<int, id<MTLComputePipelineState>> attn_ps;
+    id<MTLComputePipelineState> kv_append = nil;
+    std::unordered_map<int, id<MTLComputePipelineState>> attn_comb;
+    bool attn_ok = false;
+    // Split-KV partials: fp32 O [ns, rows, D] and (m, l) [ns, rows, 2] per row.
+    id<MTLBuffer> po = nil, pml = nil;
+    std::vector<id<MTLBuffer>> po_old, pml_old;
     // Split-K fp32 partials (private, grown geometrically). Command buffers
     // hold unretained references, so a replaced buffer is kept alive in
     // part_old (growth is rare).
@@ -301,6 +548,59 @@ id<MTLComputePipelineState> gemv_pipeline(Bridge &br, int variant, bool reduce) 
     return ps;
 }
 
+// Host mirror of kAttnSrc's AP (same field order, so the kernel's constant
+// buffer and this struct agree byte for byte).
+struct AP {
+    int S, kv, head0, H, rep, q_rs, k_rs, past;
+    float scale;
+    int ns, per, nrows, hd;
+    long q_hs, q_bs, k_hs, k_bs;
+};
+static_assert(sizeof(AP) == 88, "metal3: AP layout drifted from the MSL one");
+
+// Host mirror of kAttnSrc's kv_append CP.
+struct CP {
+    int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist;
+};
+
+// Attention pipeline key: half | causal << 1 | mask << 2 | (D == 128) << 3 |
+// bqsel << 4 (bqsel: 0 = 8 rows per threadgroup, 1 = 16, 2 = 32).
+int attn_variant(const Attn &a, int bq) {
+    return (a.half ? 1 : 0) | (a.causal ? 2 : 0) | (a.mask ? 4 : 0) |
+           (a.D == 128 ? 8 : 0) | ((bq == 8 ? 0 : bq == 16 ? 1 : 2) << 4);
+}
+
+id<MTLComputePipelineState> attn_pipeline(Bridge &br, int variant) {
+    auto &ps = br.attn_ps[variant];
+    if (!ps) {
+        const int bs = (variant >> 4) & 3;
+        char defs[192];
+        snprintf(defs, sizeof defs,
+                 "#define ET_BF16 %d\n#define BQ %d\n#define BC %d\n#define D %d\n"
+                 "#define CAUSAL %d\n#define MASK %d\n",
+                 (variant & 1) ? 0 : 1, bs == 0 ? 8 : bs == 1 ? 16 : 32, kAttnBC,
+                 (variant & 8) ? 128 : 64, (variant >> 1) & 1, (variant >> 2) & 1);
+        ps = compile(br.dev, defs, kAttnSrc, "attn", "Metal 3 attention");
+    }
+    return ps;
+}
+
+// The split-KV combine stores the activation type (so it is built per ET) and
+// the KV append copies 32-bit words (one build, tile macros unread).
+id<MTLComputePipelineState> attn_aux(Bridge &br, bool combine, bool half) {
+    auto &ps = combine ? br.attn_comb[half ? 1 : 0] : br.kv_append;
+    if (!ps) {
+        char defs[192];
+        snprintf(defs, sizeof defs,
+                 "#define ET_BF16 %d\n#define BQ 16\n#define BC %d\n#define D 128\n"
+                 "#define CAUSAL 0\n#define MASK 0\n",
+                 half ? 0 : 1, kAttnBC);
+        ps = compile(br.dev, defs, kAttnSrc, combine ? "attn_comb" : "kv_append",
+                     combine ? "Metal 3 attention combine" : "Metal 3 KV append");
+    }
+    return ps;
+}
+
 Bridge *bridge_for(VulkanDevice *vdev) {
     static std::mutex mu;
     // Never destroyed: owns a VkSemaphore whose VkDevice may go first.
@@ -334,6 +634,11 @@ Bridge *bridge_for(VulkanDevice *vdev) {
             br.reduce_ps.clear();
             return slot.get();
         }
+        // Likewise the attention kernel (fp16, D = 128, causal, 16-row tile)
+        // before Attention routes a round here.
+        const char *aenv = std::getenv("VKOP_METAL3_ATTN");
+        if (!(aenv && aenv[0] == '0'))
+            br.attn_ok = attn_pipeline(br, 1 | 2 | 8 | (1 << 4)) != nil;
         br.queue = [br.dev newCommandQueue];
         br.done_sem = std::make_unique<VulkanSemaphore>(vk, true, 0);
         try {
@@ -413,6 +718,149 @@ void gemv(VulkanDevice *vdev, const Gemv &g, VkSemaphore after_sem,
         [e endEncoding];
         [cb encodeSignalEvent:br.done_event value:++br.done_val];
         [cb commit];
+        *done_sem = br.done_sem->getSemaphore();
+        *done_val = br.done_val;
+    }
+}
+
+bool attention_supported(VulkanDevice *dev) {
+    if (!dev) return false;
+    Bridge *br = bridge_for(dev);
+    return br->ok && br->attn_ok;
+}
+
+bool attention_eligible(VulkanDevice *dev, int heads, int S, int D) {
+    if (!dev || heads < 1 || S < 1 || (D != 64 && D != 128)) return false;
+    return attention_supported(dev);
+}
+
+void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
+               uint64_t after_val, VkSemaphore *done_sem, uint64_t *done_val) {
+    Bridge &br = *bridge_for(vdev);
+    std::lock_guard<std::mutex> lk(br.mu);
+    @autoreleasepool {
+        // Rows per threadgroup: the smallest tile that holds S, since a dead
+        // row costs a lane group rather than a tile. D = 64 needs TPR <= 16
+        // (NV >= 4) which is why it never takes the 8-row tile.
+        // Rows per threadgroup. Fewer threads per row means wider loads per
+        // kv row (NV = D / TPR halves), which wins while a decode round is
+        // long enough to stream: the crossover sits near 2k of KV for a
+        // single query row. D = 64 cannot use 32 threads per row (NV >= 4).
+        const int bq = a.D == 64 ? (a.S <= 16 ? 16 : 32)
+                      : a.S <= 2 ? (a.kv >= 2048 ? 8 : 32)
+                      : a.S <= 16 ? 8 : 32;
+        id<MTLComputePipelineState> ps = attn_pipeline(br, attn_variant(a, bq));
+        if (!ps)
+            throw std::runtime_error("metal3: attention variant failed to compile");
+        if (a.append && !attn_aux(br, false, a.half))
+            throw std::runtime_error("metal3: KV append failed to compile");
+        // A decode round has only B*H threadgroups to stream a long K/V with,
+        // so split the kv range until ~VKOP_METAL3_ATTN_TG run (4 per CU on
+        // the 16-CU 560X), keeping >= 4 tiles per slice: each slice then
+        // writes its partial O and the combine merges them.
+        static const int tgt = [] {
+            const char *e = std::getenv("VKOP_METAL3_ATTN_TG");
+            return e ? std::atoi(e) : 128;
+        }();
+        const int nz = a.B * a.H;
+        const int nrows = nz * a.S;
+        int ns = 1;
+        if (a.S <= 16) {
+            const int groups = (nrows + bq - 1) / bq;  // threadgroups per slice
+            ns = std::max(1, (tgt + groups - 1) / groups);
+            ns = std::min(ns, std::max(1, a.kv / (kAttnBC * 2)));
+        }
+        int per = (a.kv + ns - 1) / ns;
+        per = ((per + kAttnBC - 1) / kAttnBC) * kAttnBC;  // whole tiles
+        ns = std::max(1, (a.kv + per - 1) / per);
+        if (ns > 1 && !attn_aux(br, true, a.half))
+            throw std::runtime_error("metal3: attention combine failed to compile");
+        if (ns > 1) {
+            const NSUInteger need_o = NSUInteger(ns) * NSUInteger(nrows) *
+                                      NSUInteger(a.D) * sizeof(float);
+            if (!br.po || br.po.length < need_o) {
+                if (br.po) br.po_old.push_back(br.po);
+                br.po = [br.dev newBufferWithLength:std::max<NSUInteger>(need_o, 4096)
+                                            options:MTLResourceStorageModePrivate];
+                if (!br.po) throw std::runtime_error("metal3: partial O allocation failed");
+            }
+            const NSUInteger need_ml = NSUInteger(ns) * NSUInteger(nrows) * 2 * sizeof(float);
+            if (!br.pml || br.pml.length < need_ml) {
+                if (br.pml) br.pml_old.push_back(br.pml);
+                br.pml = [br.dev newBufferWithLength:std::max<NSUInteger>(need_ml, 4096)
+                                             options:MTLResourceStorageModePrivate];
+                if (!br.pml) throw std::runtime_error("metal3: partial (m, l) allocation failed");
+            }
+        }
+        VkDeviceSize qo = 0, ko = 0, vo = 0, yo = 0, mo = 0;
+        id<MTLBuffer> mq = br.buffer(*a.q, &qo), mk = br.buffer(*a.k, &ko),
+                      mv = br.buffer(*a.v, &vo), my = br.buffer(*a.y, &yo);
+        id<MTLBuffer> mm = a.mask ? br.buffer(*a.mask, &mo) : mq;
+        if (!a.mask) mo = qo;
+        const VkDeviceSize vbyte = vo + VkDeviceSize(a.v_off) * 2;
+        AP p{a.S, a.kv, 0, a.H, a.rep, a.q_rs, a.k_rs, a.kv - a.S, a.scale,
+             ns, per, nrows, a.D, a.q_hs, a.q_bs, a.k_hs, a.k_bs};
+        // The macOS GPU watchdog kills a command buffer that runs for seconds:
+        // split the heads so each stays near 0.5 s, at a pessimistic 2 TFLOP/s
+        // (SIMT fp16 on the 560X peaks under that). One queue keeps the order.
+        const double fph =
+            4.0 * double(a.S) * a.kv * a.D * (a.causal ? 0.5 : 1.0);
+        const int per_cb = std::max(1, std::min(nz, int(0.5 * 2e12 / fph)));
+        for (int z0 = 0; z0 < nz; z0 += per_cb) {
+            const int nh = std::min(per_cb, nz - z0);
+            id<MTLCommandBuffer> cb = [br.queue commandBufferWithUnretainedReferences];
+            if (z0 == 0 && after_sem != VK_NULL_HANDLE)
+                [cb encodeWaitForEvent:br.event(after_sem) value:after_val];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            if (z0 == 0 && a.append) {
+                VkDeviceSize no = 0, wo = 0, oo = 0;
+                id<MTLBuffer> mkn = br.buffer(*a.kn, &no), mvn = br.buffer(*a.vn, &wo);
+                id<MTLBuffer> mold = a.old ? br.buffer(*a.old, &oo) : mk;
+                if (!a.old) oo = ko;
+                CP cp{a.D / 2, a.Hkv, a.S, a.past, a.dcap, a.scap, a.s_rs,
+                      a.s_hs, a.old ? 1 : 0};
+                const long total =
+                    2L * a.Hkv * (a.old ? a.past + a.S : a.S) * (a.D / 2);
+                [e setComputePipelineState:attn_aux(br, false, a.half)];
+                [e setBuffer:mkn offset:no atIndex:0];
+                [e setBuffer:mvn offset:wo atIndex:1];
+                [e setBuffer:mold offset:oo atIndex:2];
+                [e setBuffer:mk offset:ko atIndex:3];
+                [e setBytes:&cp length:sizeof cp atIndex:4];
+                [e dispatchThreads:MTLSizeMake(NSUInteger(total), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [e setComputePipelineState:ps];
+            [e setBuffer:mq offset:qo atIndex:0];
+            [e setBuffer:mk offset:ko atIndex:1];
+            [e setBuffer:mv offset:vbyte atIndex:2];
+            [e setBuffer:my offset:yo atIndex:3];
+            p.head0 = z0;
+            [e setBytes:&p length:sizeof p atIndex:4];
+            [e setBuffer:mm offset:mo atIndex:5];
+            [e setBuffer:(ns > 1 ? br.po : mk) offset:(ns > 1 ? 0 : ko) atIndex:6];
+            [e setBuffer:(ns > 1 ? br.pml : mk) offset:(ns > 1 ? 0 : ko) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((nh * a.S + bq - 1) / bq, ns, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            const bool last = z0 + nh >= nz;
+            if (last && ns > 1) {
+                // Merge the split-KV partials in the same command buffer: a
+                // second commit per attention round costs more on the AMD
+                // driver than the combine itself.
+                [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [e setComputePipelineState:attn_aux(br, true, a.half)];
+                [e setBuffer:br.po offset:0 atIndex:0];
+                [e setBuffer:br.pml offset:0 atIndex:1];
+                [e setBuffer:my offset:yo atIndex:2];
+                [e setBytes:&p length:sizeof p atIndex:3];
+                [e dispatchThreads:MTLSizeMake(NSUInteger(nrows) * NSUInteger(a.D), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [e endEncoding];
+            if (last) [cb encodeSignalEvent:br.done_event value:++br.done_val];
+            [cb commit];
+        }
         *done_sem = br.done_sem->getSemaphore();
         *done_val = br.done_val;
     }

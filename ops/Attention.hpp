@@ -5,6 +5,7 @@
 #include "ops/BufferBase.hpp"
 #include "ops/PimplFacade.hpp"
 #include "core/CudaBridge.hpp"
+#include "core/Metal3Bridge.hpp"
 #include "core/MetalBridge.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -1467,6 +1468,14 @@ class AttentionBuffer : public BufferFactory {
                        head_dim, kv_past)) {
             return;
         }
+        // Metal 3 SIMT flash attention (core/Metal3Bridge.mm): the same
+        // contract in plain MSL 3 compute, for the Macs the tensor-op bridge
+        // cannot serve.
+        if (try_metal3(outputs, pc, rank3, seq_major, has_cache, has_mask,
+                       v_comp_count, batch, heads, kv_heads, seq, kv_len,
+                       head_dim, kv_past)) {
+            return;
+        }
         // Decode (q_len == 1) through the CUDA kernel, when this build embeds
         // it and the device can launch it. Same shape of decision as the Metal
         // route above: a self-contained alternative encoding for the case where
@@ -2456,6 +2465,130 @@ class AttentionBuffer : public BufferFactory {
         // assumes it is in the Vulkan recording (did_host_work_last_round).
         metal_last_ = true;
         route_tag_ = "metal4";
+        splits_last_ = 0;
+        return true;
+    }
+
+    // ---- Metal 3 SIMT flash attention (core/Metal3Bridge) ----------------
+    // The same contract as try_metal4 in plain MSL 3 compute, for the Macs
+    // whose SDK/GPU has no Metal 4 tensor ops: every Intel Mac with an AMD /
+    // Intel GPU, and any macOS before 26. A lane group (8 / 16 / 32 threads)
+    // owns one query row and runs FA2's online softmax in registers while it
+    // streams 32-row K/V tiles; a decode round (S <= 16) splits the kv range
+    // across threadgroups -- S = 1 leaves only B*H of them -- and merges the
+    // fp32 partials with a combine pass.
+    //
+    // Shape policy: the Metal 3 build wins where the Vulkan kernel is
+    // bandwidth-starved (decode, and the short speculative-verify chunks);
+    // prefill keeps the Vulkan tiled kernel unless
+    // VKOP_METAL3_ATTN_MAX_ROWS raises the ceiling. VKOP_METAL3=0 / =1 force
+    // the route off / on, VKOP_METAL3_ATTN=0 disables the kernels.
+    bool try_metal3(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                    const AttentionPC &pc, bool rank3, bool seq_major,
+                    bool has_cache, bool has_mask, int v_comp_count, int batch,
+                    int heads, int kv_heads, int seq, int kv_len, int head_dim,
+                    int kv_past) {
+        static const int mode = [] {
+            const char *e = std::getenv("VKOP_METAL3");
+            return e ? std::atoi(e) : -1;
+        }();
+        static const int max_rows = [] {
+            const char *e = std::getenv("VKOP_METAL3_ATTN_MAX_ROWS");
+            return e ? std::atoi(e) : 16;
+        }();
+        const core::ElemKind ek = outputs[0]->elem_kind();
+        const bool half16 = ek == core::ElemKind::kFloat16;
+        if (mode == 0 || !VulkanCommandBuffer::foreign_queue_hook) return false;
+        // On a device the tensor-op bridge serves, keep its attention (and
+        // Vulkan's decode) unless VKOP_METAL3=1 asks for this route: the MSL 3
+        // kernel is tuned from the AMD numbers below.
+        if (mode < 0 && metal4::supported(m_dev_.get())) return false;
+        if (fp16_ != (half16 ? 1 : 2) ||
+            !(half16 || ek == core::ElemKind::kBFloat16) ||
+            mixed_seq_major() || (has_cache && seq_major) ||
+            (rank3 && !seq_major) || (rank3 && batch != 1) ||
+            v_comp_count != 0 || v_combined_ != 0 || pc.paged != 0 ||
+            kv_heads <= 0 || heads % kv_heads != 0 ||
+            (!has_cache && kv_len != seq) ||
+            (has_cache && (pc.cache_fp8 != 0 || pc.ring != 0 || batch != 1 ||
+                           pc.dst_stride < kv_len ||
+                           (pc.inplace == 0 && pc.src_stride < kv_past))) ||
+            seq > max_rows ||
+            !metal3::attention_eligible(m_dev_.get(), batch * heads, seq,
+                                        head_dim)) {
+            return false;
+        }
+        // objs_ = Y, Q, K, V, mask|dummy, cache_in|dummy, cache_out|dummy
+        // (bound above).
+        auto buf = [&](int i) {
+            return std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        };
+        const int D = head_dim;
+        metal3::Attn a;
+        a.y = buf(0);
+        a.q = buf(1);
+        a.B = batch;
+        a.H = heads;
+        a.rep = heads / kv_heads;
+        a.S = seq;
+        a.kv = kv_len;
+        a.D = D;
+        a.scale = scale_;
+        a.half = half16;
+        a.causal = causal_ != 0 || mask_causal_ != 0;
+        if (has_mask) {
+            a.mask = buf(4);
+            if (!a.mask) return false;
+        }
+        a.q_rs = seq_major ? heads * D : D;
+        a.q_hs = seq_major ? D : long(seq) * D;
+        a.q_bs = long(heads) * seq * D;
+        if (has_cache) {
+            // present ([2, Hkv, dst_stride, D]) receives the fresh rows (and
+            // the history when it is not the past buffer), then serves K/V.
+            a.k = a.v = buf(6);
+            a.kn = buf(2);
+            a.vn = buf(3);
+            if (!a.kn || !a.vn) return false;
+            if (pc.inplace == 0) {
+                a.old = buf(5);
+                if (!a.old) return false;
+            }
+            a.append = true;
+            a.Hkv = kv_heads;
+            a.past = kv_past;
+            a.dcap = pc.dst_stride;
+            a.scap = pc.src_stride;
+            a.s_rs = (seq_major ? kv_heads * D : D) / 2;
+            a.s_hs = (seq_major ? D : seq * D) / 2;
+            a.k_rs = D;
+            a.k_hs = long(pc.dst_stride) * D;
+            a.k_bs = 0;
+            a.v_off = long(kv_heads) * pc.dst_stride * D;
+        } else {
+            a.k = buf(2);
+            a.v = buf(3);
+            a.k_rs = seq_major ? kv_heads * D : D;
+            a.k_hs = seq_major ? D : long(kv_len) * D;
+            a.k_bs = long(kv_heads) * kv_len * D;
+        }
+        if (!a.q || !a.k || !a.v || !a.y) return false;
+        // The kernel moves NV*2 >= 8 B from every operand base (part * NV
+        // elements in), so a view offset that breaks 8 B would fault instead
+        // of being slow: refuse it here.
+        for (auto *b : {a.q.get(), a.k.get(), a.v.get(), a.y.get(),
+                        a.mask.get(), a.kn.get(), a.vn.get(), a.old.get()}) {
+            if (b && (b->abs_offset() % 8) != 0) return false;
+        }
+        VulkanDevice *dev = m_dev_.get();
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done,
+                uint64_t *done_val) {
+                metal3::attention(dev, a, after, after_val, done, done_val);
+            });
+        // Encoded on the host every round, like try_metal4.
+        metal_last_ = true;
+        route_tag_ = "metal3";
         splits_last_ = 0;
         return true;
     }
