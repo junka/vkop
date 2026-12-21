@@ -478,6 +478,7 @@ set(DUAL_FP16_SHADERS
     buffer/matmul
     buffer/cos
     buffer/sin
+    buffer/sincos
     buffer/neg
     buffer/erf
     buffer/relu
@@ -1474,6 +1475,7 @@ set(BDA_SHADERS
     buffer/reshape
     buffer/scatter_elements
     buffer/scatter_rows_add
+    buffer/sincos
     buffer/scatternd
     buffer/slice
     buffer/split
@@ -1496,6 +1498,7 @@ endforeach()
 vkop_shader_variant(buffer_slice_bda_bf16 buffer/slice -DFP16 -DBF16 -DBDA)
 vkop_shader_variant(buffer_fused_elemwise_bda_bf16 buffer/fused_elemwise
                     -DFP16 -DBF16 -DBDA)
+vkop_shader_variant(buffer_sincos_bda_bf16 buffer/sincos -DFP16 -DBF16 -DBDA)
 
 # int64 shape-meta twins: separate keys the ops resolve by name, so they need
 # their own -DBDA builds (no fp16 form). The host keeps the descriptor module

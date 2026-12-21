@@ -1157,7 +1157,7 @@ RUNTIME_OPS = frozenset({
     "Mul", "Neg", "Nms", "NonZero", "Pad", "Pow", "PRelu", "QuantizeLinear",
     "RMSNorm", "Range", "Reduce", "ReduceMean", "Relu", "Reshape", "Resize",
     "RotaryEmbedding", "ScatterElements", "ScatterRowsAdd", "ScatterND", "Shape", "Sigmoid",
-    "Sin", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
+    "Sin", "SinCos", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
     "Tanh", "TopK", "Transpose", "Unsqueeze", "Where", "KVCompact",
 })
 
@@ -2054,6 +2054,21 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_scatter_rows_add,
                 FusionOptimizer.fold_scatter_rows_add,
                 priority=93,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
+        # Duplicate-Concat + Cos/Sin (both the visual tower's phase form and
+        # the LLM mrope table form) becomes one dual-output SinCos op. LAYOUT
+        # (priority 92): before fuse_elemwise_chain (60) would swallow the
+        # casts on the branch, and after fold_algebraic_noop (CLEANUP) has
+        # removed the Mul(*1.0) scalings the exports put after Cos/Sin.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_sincos",
+                FusionOptimizer.match_sincos,
+                FusionOptimizer.fold_sincos,
+                priority=92,
                 tier=PassTier.LAYOUT,
             )
         )
@@ -4725,7 +4740,7 @@ class Quantizer:
             # is "Reduce" by the time quantize runs. Include it or the RMSNorm
             # chain breaks at ReduceMean and eps/one get mis-quantized to fp16.
             "Reduce",
-            "Sigmoid", "Tanh", "Gelu", "Erf", "Neg", "Sin", "Cos",
+            "Sigmoid", "Tanh", "Gelu", "Erf", "Neg", "Sin", "Cos", "SinCos",
         }
         tensor_producer = {}
         for node in dag_model.nodes.values():
@@ -4748,7 +4763,7 @@ class Quantizer:
         # Mul reads the fp16 scalar SSBO as fp32 -> cos*1 == 0 -> RoPE zeros
         # q,k -> attention output is all-zero everywhere.
         for node in dag_model.nodes.values():
-            if node.op_type in ("Cos", "Sin"):
+            if node.op_type in ("Cos", "Sin", "SinCos"):
                 for o in node.outputs:
                     fp32_cast_outputs.add(o["name"])
         # Propagate to fixed point.

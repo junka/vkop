@@ -88,6 +88,9 @@ bool bf16_activation_op(ops::OpType type) {
     case ops::OpType::CUMSUM:
     case ops::OpType::SCATTER_ELEMENTS:
     case ops::OpType::SCATTER_ROWS_ADD:
+    // own codec under -DBF16: sincos.comp writes BUF_PACK2 words for both
+    // outputs and reads its phase input through BUF_LOAD/BUF_LOAD.
+    case ops::OpType::SINCOS:
     // Byte movers: alias or copy 16-bit words, never decode an element.
     // Shape/Squeeze/Unsqueeze are host aliases; Reshape aliases the input's
     // VkBuffer (ops/Reshape.hpp, dispatch_by_dtype over uint16_t, CPU
@@ -130,6 +133,10 @@ bool bf16_other_float_ok(ops::OpType type, bool output, size_t index,
     // in X's own format, so fp16 beside bf16 X is not an operand set.
     case ops::OpType::ROTARY_EMBEDDING:
         return !output && fp32 && (index == 1 || index == 2);
+    // Table mode's M table is always fp32; its int64 positions are
+    // non-float operands (bf16_neighbour_ok).
+    case ops::OpType::SINCOS:
+        return !output && fp32 && index == 1;
     default:
         return false;
     }
@@ -303,7 +310,7 @@ bool check_bf16_activation(
             "Neg/Floor/Atan/Softplus/Clip), FusedElemwise, Cast, Gather, "
             "Expand, Concat, Transpose, RotaryEmbedding, Pad, Resize, MaxPool, "
             "GlobalAveragePool, Reduce*, InstanceNormalization, PRelu, CumSum "
-            "ScatterElements and ScatterRowsAdd (plus the byte-moving "
+            "ScatterElements, ScatterRowsAdd and SinCos (plus the byte-moving "
             "Shape/Squeeze/Unsqueeze/"
             "Reshape/Slice); this op's _bf16 build does not decode bf16. "
             "Reconvert with "

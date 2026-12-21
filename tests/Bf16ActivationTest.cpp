@@ -199,7 +199,7 @@ TEST(Bf16ActivationTest, AllowListIsTheVerifiedKernels) {
                      OpType::GLOBALAVERAGEPOOL, OpType::REDUCE,
                      OpType::REDUCEMEAN, OpType::INSTANCENORM, OpType::PRELU,
                      OpType::CUMSUM, OpType::SCATTER_ELEMENTS,
-                     OpType::SCATTER_ROWS_ADD}) {
+                     OpType::SCATTER_ROWS_ADD, OpType::SINCOS}) {
         EXPECT_TRUE(bf16_activation_op(t)) << vkop::ops::convert_optype_to_string(t);
     }
     // Each of these has a _bf16 key in the archive (or falls back to the fp32

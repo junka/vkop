@@ -1043,6 +1043,60 @@ class _Lowerer:
         orig_shape = self.emit("Shape", [data])
         self.emit("Reshape", [sc, orig_shape], out, name=node.name)
 
+    def _lower_SinCos(self, node, attrs):
+        """SinCos(inputs, repeat=N) -> two outputs [cos, sin].
+
+        Phase mode (1 input): cos/sin(x repeated on the last axis N times).
+        Table mode (2 inputs, int64 positions [sections,B,S] x fp32 M
+        [sections,half]): cos/sin(sum_k pos[k]*M[k] on the last axis, repeated
+        N times). The optional terminal Cast of the folded branch is captured
+        in the recorded output dtype.
+        """
+        if not node.inputs or len(node.inputs) > 2 or len(node.outputs) != 2:
+            raise LoweringError(
+                "SinCos needs 1 or 2 inputs and 2 outputs ([cos, sin])")
+        repeat = attrs.pop("repeat", 1)
+        if isinstance(repeat, bytes):
+            repeat = repeat.decode()
+        try:
+            repeat = int(repeat)
+        except (TypeError, ValueError):
+            raise LoweringError(f"SinCos repeat is not an integer: {repeat!r}")
+        if repeat < 1:
+            raise LoweringError(f"SinCos repeat must be >= 1 (got {repeat})")
+        if attrs:
+            raise LoweringError(
+                f"SinCos has unknown attributes {sorted(attrs)}")
+        out_dts = []
+        for o in node.outputs:
+            et = _elem_type(o.get("dtype")) if isinstance(o, dict) else None
+            out_dts.append(et or TensorProto.FLOAT)
+        if self.fp32:
+            out_dts = [TensorProto.FLOAT, TensorProto.FLOAT]
+        if len(node.inputs) == 1:
+            x = _tname(node.inputs[0])
+            phase = x
+            if repeat > 1:
+                phase = self.emit("Concat", [x] * repeat, axis=-1)
+        else:
+            pos = _tname(node.inputs[0])
+            m = _tname(node.inputs[1])
+            pos_f = self.emit("Cast", [pos], to=TensorProto.FLOAT)
+            pos_t = self.emit("Transpose", [pos_f], perm=[1, 2, 0])
+            phase = self.emit("MatMul", [pos_t, m])
+            if repeat > 1:
+                phase = self.emit("Concat", [phase] * repeat, axis=-1)
+        c_out, s_out = _tname(node.outputs[0]), _tname(node.outputs[1])
+        c_name = c_out if out_dts[0] == TensorProto.FLOAT else \
+            self.fresh("SinCos_cos")
+        s_name = s_out if out_dts[1] == TensorProto.FLOAT else \
+            self.fresh("SinCos_sin")
+        self.emit("Cos", [phase], [c_name], name=node.name)
+        self.emit("Sin", [phase], [s_name])
+        if c_name != c_out:
+            self.emit("Cast", [c_name], [c_out], to=out_dts[0])
+            self.emit("Cast", [s_name], [s_out], to=out_dts[1])
+
     def _lower_Conv1d(self, node, attrs):
         """Qwen3.5's causal depthwise conv (ops/Conv1d.hpp): x [C,S] (or
         [1,C,S]), weight [C,K], state [C,K-1] holding the previous round's last

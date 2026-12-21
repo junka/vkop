@@ -1,0 +1,140 @@
+#version 450 core
+
+// Dual-output SinCos SSBO op. Two modes selected by the host PC `mode`:
+//
+//   mode 0 (phase): in [..., in_last] -> cos/sin [..., in_last * repeat],
+//     where the last dim is repeated `repeat` times (the duplicate
+//     Concat(axis=-1) before a Cos/Sin pair in RoPE exports) and the element
+//     at output column c reads input column c % in_last.
+//
+//   mode 1 (table): pos int64 [sections, B*S] x M fp32 [sections, half] ->
+//     cos/sin [B*S, half * repeat], with
+//     phase[row, f] = sum_k float(pos[k*bs + row]) * M[k*half + f]
+//     reading the low 32 bits of each int64 position word and repeating the
+//     output columns `repeat` times (the [freqs, freqs] concat of mRoPE).
+//
+// Bindings (descriptor and the generic BDA address table, same order):
+//   0 = cos output, 1 = sin output, 2 = phase input / int64 positions,
+//   3 = phase input (mode 0 alias) / fp32 M table (mode 1).
+//
+// FP16 packing (also the _bf16 build, with bf16 codec): one thread per
+// output WORD of each output; both elements of the word are computed and
+// written whole (no read-modify-write race). fp32: one thread per element.
+
+#ifdef BDA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#endif
+
+#include "../common/buffer_common.comp"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef BDA
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer BdaUintBuf {
+    uint data[];
+};
+layout(set = 0, binding = 0) readonly buffer BdaTable {
+    BdaUintBuf b0;
+    BdaUintBuf b1;
+    BdaUintBuf b2;
+    BdaUintBuf b3;
+} uBdaTable;
+#define uCos (uBdaTable.b0)
+#define uSin (uBdaTable.b1)
+#define uIn (uBdaTable.b2)
+#define uM (uBdaTable.b3)
+#else
+layout(set = 0, binding = 0) writeonly buffer CosOut {
+    uint data[];
+} uCos;
+layout(set = 0, binding = 1) writeonly buffer SinOut {
+    uint data[];
+} uSin;
+layout(set = 0, binding = 2) readonly buffer InPos {
+    uint data[];
+} uIn;
+layout(set = 0, binding = 3) readonly buffer MTable {
+    uint data[];
+} uM;
+#endif
+
+layout(push_constant) uniform PC {
+    int mode;      // 0 = phase (in, repeat), 1 = table (pos, M)
+    int total_out; // output element count (per output)
+    int in_last;   // mode 0: input last dim; mode 1: half (M columns)
+    int repeat;    // output column repeats (>=1)
+    int bs;        // mode 1: positions row count per section (B*S)
+    int m_cols;    // mode 1: M columns
+    int sections;  // mode 1: M rows / position sections
+    int _pad;
+} uPC;
+
+// One output element's (cos, sin) pair at linear output index `o`.
+vec2 sincos_at(int o) {
+    int cols = uPC.in_last * uPC.repeat;
+    int row = o / cols;
+    int col = o - row * cols;
+    int f = col % uPC.in_last;
+    float phase;
+    if (uPC.mode == 0) {
+        // mode 0: uIn holds the phase tensor directly (fp32 words).
+        phase = uintBitsToFloat(uIn.data[row * uPC.in_last + f]);
+    } else {
+        phase = 0.0;
+        for (int k = 0; k < uPC.sections; ++k) {
+            // int64 positions: low 32 bits at word 2*(k*bs + row).
+            int p = int(uIn.data[2 * (k * uPC.bs + row)]);
+            float m = uintBitsToFloat(uM.data[k * uPC.m_cols + f]);
+            phase += float(p) * m;
+        }
+    }
+    return vec2(cos(phase), sin(phase));
+}
+
+// mode 0 with fp16 input: decode element i from the packed phase input.
+// (`sincos_at` reads fp32 words via uintBitsToFloat; for the 16-bit builds
+// a separate path is used below.)
+void main() {
+    int gid = int(gl_GlobalInvocationID.x);
+#ifdef FP16
+    int nwords = (uPC.total_out + 1) / 2;
+    if (gid >= nwords) return;
+    int o0 = 2 * gid;
+    int o1 = o0 + 1;
+    bool has1 = o1 < uPC.total_out;
+    vec2 c, s;
+    if (uPC.mode == 0) {
+        // 16-bit phase input: element i lives in word i/2, lane i&1.
+        int cols = uPC.in_last * uPC.repeat;
+        int row0 = o0 / cols;
+        int f0 = (o0 - row0 * cols) % uPC.in_last;
+        float p0 = BUF_LOAD(uIn.data, row0 * uPC.in_last + f0);
+        c.x = cos(p0); s.x = sin(p0);
+        if (has1) {
+            int row1 = o1 / cols;
+            int f1 = (o1 - row1 * cols) % uPC.in_last;
+            float p1 = BUF_LOAD(uIn.data, row1 * uPC.in_last + f1);
+            c.y = cos(p1); s.y = sin(p1);
+        } else {
+            c.y = 0.0; s.y = 0.0;
+        }
+    } else {
+        vec2 v0 = sincos_at(o0);
+        c.x = v0.x; s.x = v0.y;
+        if (has1) {
+            vec2 v1 = sincos_at(o1);
+            c.y = v1.x; s.y = v1.y;
+        } else {
+            c.y = 0.0; s.y = 0.0;
+        }
+    }
+    uCos.data[gid] = BUF_PACK2(c);
+    uSin.data[gid] = BUF_PACK2(s);
+#else
+    if (gid >= uPC.total_out) return;
+    vec2 v = sincos_at(gid);
+    uCos.data[gid] = floatBitsToUint(v.x);
+    uSin.data[gid] = floatBitsToUint(v.y);
+#endif
+}

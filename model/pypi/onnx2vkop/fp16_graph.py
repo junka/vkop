@@ -177,6 +177,8 @@ BF16_ACT_OPS = frozenset({
     "CumSum", "Cumsum", "ScatterElements",
     # own bf16 codec (scatter_rows_add.comp word CAS, same as scatter_elements)
     "ScatterRowsAdd",
+    # own bf16 codec (sincos.comp: packed output words, fp32/16-bit phase)
+    "SinCos",
 })
 
 # The ops that carry 16-bit words through unchanged. Under --act bf16 they
@@ -207,6 +209,7 @@ _BF16_OTHER_FLOAT_SLOTS = {
     "Clip": {1: "any", 2: "any"},
     "Pad": {2: "any"},
     "RotaryEmbedding": {1: "fp32", 2: "fp32"},
+    "SinCos": {1: "fp32"},
 }
 
 
@@ -229,6 +232,7 @@ _BF16_OTHER_FLOAT_SLOTS = {
 # MiniMax-H3 VAE decoder, where it left `domain` at 255 of 2340 tensors.
 _FP16_OTHER_WIDTH_SLOTS = {
     "RotaryEmbedding": {1, 2},  # cos, sin
+    "SinCos": {1},              # table-mode M is fp32 by contract
 }
 
 
@@ -542,6 +546,11 @@ class GraphFp16:
             for i in (2, 3):
                 if i < len(node.inputs):
                     candidates.discard(node.inputs[i].get("name"))
+        # SinCos table mode's M table is fp32 by contract (the shader reads
+        # it as float words, never at the activation width).
+        for node in dag_model.nodes.values():
+            if node.op_type == "SinCos" and len(node.inputs) > 1:
+                candidates.discard(node.inputs[1].get("name"))
         return candidates
 
     @staticmethod
@@ -801,7 +810,7 @@ class GraphFp16:
                 producer_of[out.get("name")] = node
         held = 0
         for node in dag_model.nodes.values():
-            if node.op_type not in ("Sin", "Cos") or not node.inputs:
+            if node.op_type not in ("Sin", "Cos", "SinCos") or not node.inputs:
                 continue
             cone, seen_nodes = set(), set()
             stack = [node.inputs[0].get("name")]
@@ -1282,7 +1291,7 @@ class GraphFp16:
                 producer_of[out.get("name")] = node
         held: Dict[str, str] = {}
         for node in dag_model.nodes.values():
-            if node.op_type not in ("Sin", "Cos") or not node.inputs:
+            if node.op_type not in ("Sin", "Cos", "SinCos") or not node.inputs:
                 continue
             seen_nodes, cone = {}, set()
             stack = [node.inputs[0].get("name")]
@@ -1304,6 +1313,11 @@ class GraphFp16:
                     continue
                 stack.extend(i.get("name") for i in src.inputs)
             if not ok:
+                continue
+            # A table-mode SinCos (int64 positions + fp32 M) has no float phase
+            # cone to hold: it runs its _bf16 module and writes bf16 tables,
+            # which RotaryEmbedding reads in X's own format.
+            if not cone and node.op_type == "SinCos":
                 continue
             why = (f"{node.op_type} '{node.name}': RoPE phase held at the "
                    "export width (bf16 has 8 significant bits)")

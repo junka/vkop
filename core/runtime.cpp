@@ -172,6 +172,11 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
         // OUTPUT (terminal) dtype, not input[0], so the output packing matches
         // the terminal.
         return half_width_kind(output);
+    case ops::OpType::SINCOS:
+        // Dual-output SinCos: table mode reads int64 positions as input 0
+        // (half_width_kind would say 0), and phase mode's output width equals
+        // its input's, so the output is authoritative in both modes.
+        return half_width_kind(output);
     default:
         return precision;
     }
@@ -1810,6 +1815,33 @@ void Runtime::LoadModel() {
                                                : "_f16_";
                         } else {
                             dtype_marker = "_f32_";
+                        }
+                    } else if (type == vkop::ops::OpType::SINCOS) {
+                        // Dual-output SinCos: the build and both output
+                        // containers follow the recorded output dtype (a
+                        // table-mode node reads int64 positions, so the
+                        // generic input-0 arm below would say _i64_).
+                        const auto &odt = out_shape.dtype;
+                        if (odt == "float16") {
+                            dtype_marker = "_f16_";
+                        } else if (odt == "float32") {
+                            dtype_marker = "_f32_";
+                        } else if (odt == "bfloat16") {
+                            dtype_marker = "_bf16_";
+                        } else if (!node_inputs.empty() &&
+                                   node_inputs[0] != nullptr &&
+                                   node_inputs[0]->dtype() ==
+                                       typeid(uint16_t)) {
+                            dtype_marker = node_inputs[0]->elem_kind() ==
+                                                   core::ElemKind::kBFloat16
+                                               ? "_bf16_"
+                                               : "_f16_";
+                        } else if (!node_inputs.empty() &&
+                                   node_inputs[0] != nullptr &&
+                                   node_inputs[0]->dtype() == typeid(float)) {
+                            dtype_marker = "_f32_";
+                        } else {
+                            dtype_marker = precision_ == 1 ? "_f16_" : "_f32_";
                         }
                     } else if (type == vkop::ops::OpType::TOPK) {
                         // TopK has two outputs with different dtypes: the

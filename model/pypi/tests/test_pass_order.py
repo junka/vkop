@@ -61,6 +61,9 @@ DEPENDENCIES = [
      "the deepstack fold must set reduction=add before the rows fold"),
     ("fold_scatter_rows_add", "fuse_elemwise_chain",
      "the rows fold consumes the pre/post Reshapes around the scatter"),
+    ("fold_sincos", "fuse_elemwise_chain",
+     "the SinCos fold consumes Concat/Cos/Sin/Mul/Cast before the chain "
+     "fuser swallows the branch"),
     # ... and one fold that runs AFTER it, because it reads the FusedElemwise
     # the chain fuser produced.
     ("fuse_elemwise_chain", "fuse_scale_bias_into_matmul",

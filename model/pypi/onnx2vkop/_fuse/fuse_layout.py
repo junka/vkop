@@ -1318,6 +1318,311 @@ class LayoutFusionPasses:
         del dag_model.nodes[post.name]
         return True
 
+    # ---- SinCos: fold duplicate-Concat + Cos/Sin into one dual-output op ----
+    @staticmethod
+    def _sincos_axis_last(node, input_shape, out_shape):
+        ax = node.attributes.get("axis", 0)
+        if isinstance(ax, bytes):
+            ax = ax.decode()
+        try:
+            ax = int(ax)
+        except (TypeError, ValueError):
+            return False
+        if ax == -1 or ax == 0xFFFFFFFF:
+            return True
+        rank = len(out_shape) if isinstance(out_shape, (list, tuple)) else 0
+        if rank == 0 and isinstance(input_shape, (list, tuple)):
+            rank = len(input_shape)
+        if rank <= 0:
+            return False
+        if ax < 0:
+            ax += rank
+        return ax == rank - 1
+
+    @staticmethod
+    def _sincos_other_scalar_one(dag_model, node, name):
+        if node.op_type != "Mul" or len(node.inputs) != 2:
+            return False
+        other = node.inputs[0] if node.inputs[1].get("name") == name \
+            else node.inputs[1]
+        return FusionOptimizer._const_scalar_value(
+            dag_model, other.get("name")) == 1.0
+
+    @staticmethod
+    def _sincos_walk_branch(dag_model, producer, consumers, graph_outputs,
+                            base, allow_cast):
+        """Follow an optional single-consumer Mul(*1.0) / Cast(to float) chain
+        after a Cos/Sin node. Returns (terminal_node, terminal_td, chain) or
+        None when a consumer makes the branch non-foldable."""
+        chain = []
+        cur_node = base
+        cur_td = base.outputs[0]
+        for _ in range(3):
+            out_name = cur_td.get("name")
+            if out_name in graph_outputs:
+                break
+            cs = consumers.get(out_name, [])
+            if len(cs) != 1:
+                break
+            nxt = cs[0][0]
+            if nxt.op_type == "Mul" and len(nxt.inputs) == 2 and \
+                    len(nxt.outputs) == 1 and \
+                    FusionOptimizer._sincos_other_scalar_one(
+                        dag_model, nxt, out_name):
+                chain.append(nxt)
+                cur_node, cur_td = nxt, nxt.outputs[0]
+                continue
+            if allow_cast and nxt.op_type == "Cast" and \
+                    len(nxt.inputs) == 1 and len(nxt.outputs) == 1:
+                to = nxt.attributes.get("to")
+                if isinstance(to, bytes):
+                    to = to.decode()
+                try:
+                    to = int(to)
+                except (TypeError, ValueError):
+                    return None
+                if to not in (1, 10, 16):
+                    return None
+                chain.append(nxt)
+                cur_node, cur_td = nxt, nxt.outputs[0]
+                continue
+            # A non-Mul/Cast consumer (or several readers, or a graph output)
+            # is downstream of the branch: the SinCos output is the tensor this
+            # node already produces, and the reader is left untouched.
+            break
+        return cur_node, cur_td, chain
+
+    @staticmethod
+    def match_sincos(dag_model):
+        """Concat([x]*repeat, axis=-1) -> Cos/Sin (optionally through a
+        single-consumer Mul(*1.0) and/or Cast to float) becomes one dual-output
+        SinCos op:
+
+          phase mode:  SinCos(x, repeat=N) -> [cos, sin]
+          table mode:  SinCos(int64 positions, fp32 M, repeat=N) -> [cos, sin]
+            when x = MatMul(Transpose(Cast(positions, fp32), [1,2,0]), M)
+            with M an fp32 [sections, half] initializer.
+
+        The duplicate Concat is absorbed (SinCos repeats the output columns
+        itself) and the two trig dispatches become one.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o.get("name")
+                         for o in getattr(dag_model, "outputs", [])}
+        matches = []
+        for cat in list(dag_model.nodes.values()):
+            if cat.op_type != "Concat" or len(cat.outputs) != 1:
+                continue
+            if len(cat.inputs) < 2:
+                continue
+            x0 = cat.inputs[0]
+            x_name = x0.get("name")
+            if not x_name or any(i.get("name") != x_name
+                                 for i in cat.inputs):
+                continue
+            cat_out = cat.outputs[0]
+            cat_name = cat_out.get("name")
+            if cat_name in graph_outputs:
+                continue
+            if not FusionOptimizer._sincos_axis_last(
+                    cat, x0.get("shape"), cat_out.get("shape")):
+                continue
+            cs = consumers.get(cat_name, [])
+            if len(cs) != 2:
+                continue
+            c_nodes = [c for c, _i in cs]
+            ops = sorted(c.op_type for c in c_nodes)
+            if ops != ["Cos", "Sin"]:
+                continue
+            if any(len(c.inputs) != 1 or len(c.outputs) != 1 or
+                   c.inputs[0].get("name") != cat_name for c in c_nodes):
+                continue
+            repeat = len(cat.inputs)
+            cos_node = next(c for c in c_nodes if c.op_type == "Cos")
+            sin_node = next(c for c in c_nodes if c.op_type == "Sin")
+
+            # Table mode detection: x = MatMul(Transpose(Cast(pos, f32)),
+            # M_fp32_init).
+            mm = producer.get(x_name)
+            table = None
+            if mm is not None and mm.op_type == "MatMul" and \
+                    len(mm.inputs) == 2 and len(mm.outputs) == 1 and \
+                    x_name not in graph_outputs and \
+                    consumers.get(x_name) and \
+                    all(c is cat for c, _i in consumers.get(x_name, ())):
+                a_td, m_td = mm.inputs[0], mm.inputs[1]
+                m_init = dag_model.initializers.get(m_td.get("name"))
+                trans = producer.get(a_td.get("name"))
+                if (m_init is not None and int(m_init.data_type) == 1 and
+                        len(m_init.dims) == 2 and
+                        trans is not None and trans.op_type == "Transpose" and
+                        len(trans.inputs) == 1 and len(trans.outputs) == 1 and
+                        trans.outputs[0].get("name") == a_td.get("name") and
+                        FusionOptimizer.single_consumer(
+                            dag_model, consumers, a_td.get("name")) is mm):
+                    perm = trans.attributes.get("perm")
+                    if isinstance(perm, bytes):
+                        perm = perm.decode()
+                    cast = producer.get(trans.inputs[0].get("name"))
+                    if (list(perm or []) == [1, 2, 0] and cast is not None
+                            and cast.op_type == "Cast" and
+                            len(cast.inputs) == 1 and
+                            len(cast.outputs) == 1 and
+                            FusionOptimizer.single_consumer(
+                                dag_model, consumers,
+                                cast.outputs[0].get("name")) is trans):
+                        to = cast.attributes.get("to")
+                        if isinstance(to, bytes):
+                            to = to.decode()
+                        try:
+                            to = int(to)
+                        except (TypeError, ValueError):
+                            to = None
+                        pos_td = cast.inputs[0]
+                        pos_dt = FusionOptimizer._sra_dtype(
+                            dag_model, pos_td, pos_td.get("name"))
+                        if to == 1 and pos_dt == 7 and \
+                                cast.outputs[0].get("name") not in graph_outputs:
+                            table = {
+                                "matmul": mm, "transpose": trans,
+                                "cast": cast, "pos": pos_td, "M": m_td,
+                            }
+                        else:
+                            mm = None
+                    else:
+                        mm = None
+                else:
+                    mm = None
+
+            if table is not None:
+                # Table mode allows optional Cast terminals.
+                cb = FusionOptimizer._sincos_walk_branch(
+                    dag_model, producer, consumers, graph_outputs, cos_node,
+                    True)
+                sb = FusionOptimizer._sincos_walk_branch(
+                    dag_model, producer, consumers, graph_outputs, sin_node,
+                    True)
+                if cb is None or sb is None:
+                    continue
+                cos_term, cos_td, cos_chain = cb
+                sin_term, sin_td, sin_chain = sb
+                if cos_td.get("name") == sin_td.get("name"):
+                    continue
+                # The two terminal nodes must be distinct and not the same
+                # tensor node; their outputs must not be graph-shared.
+                if cos_term is sin_term:
+                    continue
+                dt_c = FusionOptimizer._sra_dtype(
+                    dag_model, cos_td, cos_td.get("name"))
+                dt_s = FusionOptimizer._sra_dtype(
+                    dag_model, sin_td, sin_td.get("name"))
+                if dt_c not in (1, 10, 16) or dt_c != dt_s:
+                    continue
+                matches.append({
+                    "mode": "table", "concat": cat, "x": x0,
+                    "cos_node": cos_node, "sin_node": sin_node,
+                    "cos_term": cos_term, "sin_term": sin_term,
+                    "cos_td": cos_td, "sin_td": sin_td,
+                    "cos_chain": cos_chain, "sin_chain": sin_chain,
+                    "repeat": repeat, "table": table,
+                })
+                continue
+
+            # Phase mode: no Cast anywhere on the branch (the phase-mode
+            # outputs share the input dtype), Mul(*1.0) allowed.
+            if mm is not None:
+                # MatMul without the cast/transpose pattern: leave alone only
+                # if it is not a table; phase mode is still valid for any x,
+                # so fall through.
+                pass
+            cb = FusionOptimizer._sincos_walk_branch(
+                dag_model, producer, consumers, graph_outputs, cos_node,
+                False)
+            sb = FusionOptimizer._sincos_walk_branch(
+                dag_model, producer, consumers, graph_outputs, sin_node,
+                False)
+            if cb is None or sb is None:
+                continue
+            cos_term, cos_td, cos_chain = cb
+            sin_term, sin_td, sin_chain = sb
+            if cos_term is sin_term or \
+                    cos_td.get("name") == sin_td.get("name"):
+                continue
+            dt_x = FusionOptimizer._sra_dtype(dag_model, x0, x_name)
+            dt_c = FusionOptimizer._sra_dtype(
+                dag_model, cos_td, cos_td.get("name"))
+            dt_s = FusionOptimizer._sra_dtype(
+                dag_model, sin_td, sin_td.get("name"))
+            if dt_x not in (1, 10, 16) or dt_c != dt_x or dt_s != dt_x:
+                continue
+            # Static shape compatibility: same rank, last dim * repeat.
+            xs = x0.get("shape")
+            cs_ = cos_td.get("shape")
+            ss_ = sin_td.get("shape")
+            if isinstance(xs, (list, tuple)) and len(xs) >= 1 and \
+                    isinstance(cs_, (list, tuple)) and len(cs_) != len(xs):
+                continue
+            if isinstance(cs_, (list, tuple)) and \
+                    isinstance(ss_, (list, tuple)) and len(cs_) != len(ss_):
+                continue
+            if isinstance(xs, (list, tuple)) and len(xs) >= 1 and \
+                    isinstance(cs_, (list, tuple)) and len(cs_) >= 1:
+                xl, cl = xs[-1], cs_[-1]
+                if isinstance(xl, int) and xl > 0 and \
+                        isinstance(cl, int) and cl > 0 and \
+                        cl != xl * repeat:
+                    continue
+            matches.append({
+                "mode": "phase", "concat": cat, "x": x0,
+                "cos_node": cos_node, "sin_node": sin_node,
+                "cos_term": cos_term, "sin_term": sin_term,
+                "cos_td": cos_td, "sin_td": sin_td,
+                "cos_chain": cos_chain, "sin_chain": sin_chain,
+                "repeat": repeat,
+            })
+        return matches
+
+    @staticmethod
+    def fold_sincos(dag_model, match) -> bool:
+        cat = match["concat"]
+        if cat.name not in dag_model.nodes:
+            return False
+        cos_term = match["cos_term"]
+        sin_term = match["sin_term"]
+        if cos_term.name not in dag_model.nodes or \
+                sin_term.name not in dag_model.nodes:
+            return False
+        graph_outputs = {o.get("name")
+                         for o in getattr(dag_model, "outputs", [])}
+        cos_td = dict(match["cos_td"])
+        sin_td = dict(match["sin_td"])
+        if cos_td.get("name") in graph_outputs and \
+                sin_td.get("name") in graph_outputs and \
+                cos_td.get("name") == sin_td.get("name"):
+            return False
+        dead = [cat, match["cos_node"], match["sin_node"]] + \
+            list(match["cos_chain"]) + list(match["sin_chain"])
+        if match["mode"] == "table":
+            t = match["table"]
+            dead += [t["matmul"], t["transpose"], t["cast"]]
+            inputs = [dict(t["pos"]), dict(t["M"])]
+        else:
+            inputs = [dict(match["x"])]
+        # Mutate the cos terminal node in place (keeps a node name that other
+        # passes may have seen) and delete everything else in the chain.
+        cos_term.op_type = "SinCos"
+        cos_term.inputs = inputs
+        cos_term.outputs = [cos_td, sin_td]
+        cos_term.attributes = {"repeat": int(match["repeat"])}
+        for n in dead:
+            if n.name == cos_term.name:
+                continue
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        dag_model.build_dependencies()
+        return True
+
     @staticmethod
     def match_unsqueeze(dag_model):
         matches = []

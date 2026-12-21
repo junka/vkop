@@ -127,6 +127,7 @@ _PRIMARY: Dict[str, Dict[str, object]] = {
     "ScatterND": (None, "scatternd", False, False),
     "Sigmoid": ("sigmoid", "sigmoid", False, True),
     "Sin": ("sin", "sin", False, True),
+    "SinCos": (None, "sincos", False, True),
     "Slice": ("slice", "slice", False, True),
     "Softmax": ("softmax", "softmax", True, True),
     "Softplus": ("softplus", "softplus", False, True),
@@ -709,6 +710,11 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_scatter_rows_add_bda",
         "buffer_scatter_rows_add_bda_fp16",
     ],
+    ("SinCos", "buffer"): [
+        "buffer_sincos_bda",
+        "buffer_sincos_bda_fp16",
+        "buffer_sincos_bda_bf16",
+    ],
     ("ScatterND", "buffer"): ["buffer_scatternd_bda"],
     ("Slice", "buffer"): [
         "buffer_slice_bda",
@@ -1118,7 +1124,7 @@ _FP16_DTYPE_DRIVEN: Set[str] = {
     "LayerNormalization", "MatMul", "Max", "MaxPool", "MaxPool2d",
     "Maxpool2d", "Min", "Mod", "Mul", "Neg", "Nms", "Pad", "PRelu", "Pow",
     "Reduce", "ReduceMean", "Relu", "Reshape", "Resize", "RMSNorm", "RotaryEmbedding",
-    "ScatterElements", "ScatterRowsAdd", "Sigmoid", "Sin", "Slice", "Softmax", "Softplus",
+    "ScatterElements", "ScatterRowsAdd", "Sigmoid", "Sin", "SinCos", "Slice", "Softmax", "Softplus",
     "Split", "Sqrt", "Sub", "Tanh", "TopK", "Topk", "Transpose",
     # The qwen3_5 linear-attention ops: their data tensors follow the dtype
     # (three builds: fp32, native fp16, packed half2), while their recurrent

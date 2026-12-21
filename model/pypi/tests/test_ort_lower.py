@@ -1138,6 +1138,152 @@ def test_fused_elemwise_leaky_reads_alpha_from_the_scalars_block():
           np.where(x >= 0, x, x * 0.2).astype(np.float32))
 
 
+# ----------------------------------------------------------------- SinCos
+
+def test_sincos_phase_lowers_to_dup_concat_cos_sin():
+    x = rnd(3, 4)
+    dag = make_dag(
+        [Node("SinCos", "sc", {"repeat": 2},
+              [td("x", x.shape)],
+              [td("c", [3, 8]), td("s", [3, 8])])],
+        [td("x", x.shape)], [td("c", [3, 8]), td("s", [3, 8])])
+    out = run_lowered(dag, {"x": x})
+    xr = np.concatenate([x, x], axis=-1)
+    close(out["c"], np.cos(xr))
+    close(out["s"], np.sin(xr))
+
+
+def test_sincos_phase_repeat_one_and_fp16_output():
+    x = rnd(2, 3, 5)
+    x16 = x.astype(np.float16)
+    dag = make_dag(
+        [Node("SinCos", "sc", {"repeat": 1},
+              [td("x", x.shape, TensorProto.FLOAT16)],
+              [td("c", x.shape, TensorProto.FLOAT16),
+               td("s", x.shape, TensorProto.FLOAT16)])],
+        [td("x", x.shape, TensorProto.FLOAT16)],
+        [td("c", x.shape, TensorProto.FLOAT16),
+         td("s", x.shape, TensorProto.FLOAT16)])
+    # lower_dag defaults to fp32=True, so the graph input is fed as fp32 and
+    # the lowered reference computes in fp32.
+    out = run_lowered(dag, {"x": x})
+    close(out["c"], np.cos(x), 1e-4)
+    close(out["s"], np.sin(x), 1e-4)
+
+
+def test_sincos_table_lowers_to_mrope_matmul():
+    pos = np.array([[[0, 1, 2, 3, 4]],
+                    [[5, 6, 7, 8, 9]],
+                    [[1, 1, 1, 1, 1]]], dtype=np.int64)
+    m = rnd(3, 4)
+    m16 = np.concatenate([m, m], axis=-1)
+    dag = make_dag(
+        [Node("SinCos", "sc", {"repeat": 2},
+              [td("pos", pos.shape, TensorProto.INT64),
+               td("M", m.shape)],
+              [td("c", [1, 5, 8], TensorProto.FLOAT16),
+               td("s", [1, 5, 8], TensorProto.FLOAT16)])],
+        [td("pos", pos.shape, TensorProto.INT64)],
+        [td("c", [1, 5, 8], TensorProto.FLOAT16),
+         td("s", [1, 5, 8], TensorProto.FLOAT16)],
+        inits={"M": m})
+    out = run_lowered(dag, {"pos": pos})
+    ph = pos.astype(np.float32).transpose(1, 2, 0) @ m16
+    close(out["c"], np.cos(ph).astype(np.float32), 2e-3)
+    close(out["s"], np.sin(ph).astype(np.float32), 2e-3)
+
+
+def test_sincos_table_fp32_output():
+    pos = np.arange(3 * 2 * 2, dtype=np.int64).reshape(3, 2, 2)
+    m = rnd(3, 4)
+    dag = make_dag(
+        [Node("SinCos", "sc", {"repeat": 1},
+              [td("pos", pos.shape, TensorProto.INT64), td("M", m.shape)],
+              [td("c", [2, 2, 4]), td("s", [2, 2, 4])])],
+        [td("pos", pos.shape, TensorProto.INT64)],
+        [td("c", [2, 2, 4]), td("s", [2, 2, 4])],
+        inits={"M": m})
+    out = run_lowered(dag, {"pos": pos})
+    ph = pos.astype(np.float32).transpose(1, 2, 0) @ m
+    close(out["c"], np.cos(ph))
+    close(out["s"], np.sin(ph))
+
+
+def test_sincos_unknown_attr_and_bad_arity_raise():
+    x = rnd(2, 4)
+    bad_attr = make_dag(
+        [Node("SinCos", "sc", {"repeat": 1, "bogus": 2},
+              [td("x", x.shape)],
+              [td("c", x.shape), td("s", x.shape)])],
+        [td("x", x.shape)], [td("c", x.shape), td("s", x.shape)])
+    with pytest.raises(LoweringError):
+        lower_dag(bad_attr)
+    bad_repeat = make_dag(
+        [Node("SinCos", "sc", {"repeat": 0},
+              [td("x", x.shape)],
+              [td("c", x.shape), td("s", x.shape)])],
+        [td("x", x.shape)], [td("c", x.shape), td("s", x.shape)])
+    with pytest.raises(LoweringError):
+        lower_dag(bad_repeat)
+    bad_arity = make_dag(
+        [Node("SinCos", "sc", {"repeat": 1},
+              [td("x", x.shape)],
+              [td("c", x.shape)])],
+        [td("x", x.shape)], [td("c", x.shape)])
+    with pytest.raises(LoweringError):
+        lower_dag(bad_arity)
+
+
+def test_e2e_sincos_table_chain_folds_and_matches(tmp_path):
+    """Cast -> Transpose -> MatMul -> Concat(dup) -> Cos/Sin -> Cast, the LLM
+    mrope chain, folds to SinCos and lowers to the same math."""
+    nodes = [
+        helper.make_node("Cast", ["position_ids"], ["pos_f"], to=1),
+        helper.make_node("Transpose", ["pos_f"], ["pt"], perm=[1, 2, 0]),
+        helper.make_node("MatMul", ["pt", "M"], ["mm"]),
+        helper.make_node("Concat", ["mm", "mm"], ["cc"], axis=-1),
+        helper.make_node("Cos", ["cc"], ["cv"]),
+        helper.make_node("Sin", ["cc"], ["sv"]),
+        helper.make_node("Cast", ["cv"], ["c"], to=10),
+        helper.make_node("Cast", ["sv"], ["s"], to=10),
+    ]
+    inits = {"M": np.random.default_rng(3).standard_normal((3, 4)).astype(
+        np.float32)}
+    path = save(tmp_path, nodes,
+                [vi("position_ids", [3, 2, 5], TensorProto.INT64)],
+                [vi("c", [2, 5, 8], TensorProto.FLOAT16),
+                 vi("s", [2, 5, 8], TensorProto.FLOAT16)], inits)
+    feeds = {"position_ids": np.random.default_rng(4).integers(
+        0, 100, size=(3, 2, 5)).astype(np.int64)}
+    assert_fusion_preserved(path, feeds, expect_ops=("SinCos",), tol=2e-2)
+    dag = fused_dag(path)
+    sc = [n for n in dag.nodes.values() if n.op_type == "SinCos"]
+    assert len(sc) == 1
+    assert int(sc[0].attributes["repeat"]) == 2
+    assert len(sc[0].outputs) == 2
+
+
+def test_e2e_sincos_phase_chain_folds_and_matches(tmp_path):
+    """Concat(dup) -> Cos/Sin, the visual phase form, folds to one SinCos."""
+    nodes = [
+        helper.make_node("Add", ["x", "y"], ["z"]),
+        helper.make_node("Concat", ["z", "z"], ["cc"], axis=-1),
+        helper.make_node("Cos", ["cc"], ["c"]),
+        helper.make_node("Sin", ["cc"], ["s"]),
+    ]
+    path = save(tmp_path, nodes,
+                [vi("x", [4, 8]), vi("y", [4, 8])],
+                [vi("c", [4, 16]), vi("s", [4, 16])], {})
+    rng = np.random.default_rng(5)
+    feeds = {"x": rng.standard_normal((4, 8)).astype(np.float32),
+             "y": rng.standard_normal((4, 8)).astype(np.float32)}
+    assert_fusion_preserved(path, feeds, expect_ops=("SinCos",))
+    dag = fused_dag(path)
+    sc = [n for n in dag.nodes.values() if n.op_type == "SinCos"]
+    assert len(sc) == 1
+    assert int(sc[0].attributes["repeat"]) == 2
+
+
 # ----------------------------------------------------------------- ScatterRowsAdd
 
 def test_scatter_rows_add_lowers_like_onnx_row_scatter():

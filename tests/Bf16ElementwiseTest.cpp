@@ -272,7 +272,8 @@ TEST(Bf16ElementwiseTest, AllowListHasTheseKernels) {
          {OpType::SIN, OpType::COS, OpType::SIGMOID, OpType::TANH, OpType::ERF,
           OpType::SQRT, OpType::RELU, OpType::NEG, OpType::FLOOR, OpType::ATAN,
           OpType::SOFTPLUS, OpType::CLIP, OpType::FUSED_ELEMWISE, OpType::CAST,
-          OpType::GATHER, OpType::EXPAND, OpType::CONCAT}) {
+          OpType::GATHER, OpType::EXPAND, OpType::CONCAT,
+          OpType::SINCOS}) {
         EXPECT_TRUE(bf16_activation_op(t))
             << vkop::ops::convert_optype_to_string(t);
     }
