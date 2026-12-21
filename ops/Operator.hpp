@@ -969,6 +969,26 @@ class Operator {
             throw std::runtime_error(
                 "vkop: BDA push-constant size does not match the pipeline");
         }
+#ifdef VK_EXT_device_generated_commands
+        // Descriptor-free direct BDA only: table BDA needs its descriptor set
+        // bound at the execution-set bind point and stays on the raw path.
+        if (bda_ds_ == VK_NULL_HANDLE && m_cmd_ && m_dev_ && ptr) {
+            if (!dgc_submitter_) {
+                dgc_submitter_ = std::make_unique<DgcSubmitter>();
+            }
+            if (dgc_submitter_->submit(
+                    *m_cmd_, m_dev_, bda_pipeline_.get(), pc_size, ptr,
+                    static_cast<uint32_t>(width),
+                    static_cast<uint32_t>(height),
+                    static_cast<uint32_t>(layers))) {
+                bda_dispatched_ = true;
+                if (replay_enabled_) {
+                    record_fingerprint(ptr, width, height, layers, pc_size);
+                }
+                return;
+            }
+        }
+#endif
         if (bda_ds_ != VK_NULL_HANDLE) {
             m_cmd_->bind(*bda_pipeline_, bda_ds_);
         } else {
@@ -994,26 +1014,6 @@ class Operator {
             throw std::runtime_error(
                 "vkop: BDA push-constant size does not match the pipeline");
         }
-#ifdef VK_EXT_device_generated_commands
-        // Descriptor-free direct BDA only: table BDA needs its descriptor set
-        // bound at the execution-set bind point and stays on the raw path.
-        if (bda_ds_ == VK_NULL_HANDLE && m_cmd_ && m_dev_ && ptr) {
-            if (!dgc_submitter_) {
-                dgc_submitter_ = std::make_unique<DgcSubmitter>();
-            }
-            if (dgc_submitter_->submit(
-                    *m_cmd_, m_dev_, bda_pipeline_.get(), pc_size, ptr,
-                    static_cast<uint32_t>(width),
-                    static_cast<uint32_t>(height),
-                    static_cast<uint32_t>(layers))) {
-                bda_dispatched_ = true;
-                if (replay_enabled_) {
-                    record_fingerprint(ptr, width, height, layers, pc_size);
-                }
-                return;
-            }
-        }
-#endif
         if (bda_ds_ != VK_NULL_HANDLE) {
             m_cmd_->bind(*bda_pipeline_, bda_ds_);
         } else {
