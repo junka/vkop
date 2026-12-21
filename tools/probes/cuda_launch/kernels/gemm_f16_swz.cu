@@ -4546,21 +4546,58 @@ __device__ __forceinline__ void gemm_f8x8_body(
             return;
         }
     }
-    // Vectorized epilogue: each fragment row's two adjacent columns
-    // (col0 = tig*2, always even; N % 64 == 0) are one packed half2 in C, so
-    // emit a single F2FP.F16.F32.PACK_AB + STG.E.U32 instead of two scalar
-    // __float2half and two 16-bit stores. The scale stays two scalar loads
-    // (Sc may be a 4-byte-offset slice; a float2 load measured only ~0.4-1%
-    // better at 1024^3 and 2% worse at lm_head). Split on f8_tail so the
-    // aligned path has no row predicates and the tail loop skips dead rows
-    // (the unsplit guarded loop re-tested the row bounds per column tile and
-    // made the 1x151936x896 decode shape 1.007-1.016x slower; the split is
-    // 0.997-1.003 there). Measured on b3 (interleaved, warm, 64x64 and 128x64,
-    // both B walks): 2048^3 0.93x, 4096^3 0.94x, 1024^3 0.92x, 512^3 0.92x,
-    // 128x896x4864 0.95x, lm_head tie; bit-identical output (nz=0 on every
-    // shape/ks/geometry/format). This is what closes the gap to cuBLASLt: old
-    // 4096^3 TB1 1.073 vs cuBLAS 1.004 (0.94x), new 1.003 (~1.00x).
-    if (!f8_tail) {
+    // Epilogue. Two store strategies, both bit-identical to the scalar form:
+    //   * 128x64 (BM_ == 128): land the C tile through the idle pipeline smem
+    //     so each warp writes full 32 B sectors with 16-byte uint4 stores
+    //     instead of 8 rows x 16 B partial sectors. Measured on b3 vs the
+    //     packed-half2 direct store (interleaved, warm): 512^3 0.96x,
+    //     1024^3 0.94-0.96x, 2048^3 0.96-0.97x, 4096^3 0.956-0.959x, both B
+    //     walks; bit-identical output.
+    //   * 64x64 (small-M/small-N shapes): direct packed-half2 stores, split
+    //     on f8_tail so the aligned path has no row predicates and the tail
+    //     loop skips threads with no valid rows. The smem staging measured
+    //     mixed there (1.00-1.02x on tb0 small shapes, 0.98-1.00x on tb1), so
+    //     the small geometry keeps the simpler path.
+    // Each fragment row's two adjacent columns (col0 = tig*2, always even;
+    // N % 64 == 0) are one packed half2 in C (F2FP.F16.F32.PACK_AB +
+    // STG.E.U32). The scale stays two scalar loads (Sc may be a 4-byte-offset
+    // slice; a float2 load measured only ~0.4-1% better at 1024^3 and 2%
+    // worse at lm_head).
+    if constexpr (BM_ == 128) {
+        cpa_wait<0>();
+        __syncthreads();
+        constexpr int ST = BN_ + 8;      // 72 halfs = 144 B, 16 B aligned
+        constexpr int CHUNKS = BN_ / 8;  // 16-byte chunks per row
+        __half *sc = reinterpret_cast<__half *>(smem8);
+#pragma unroll
+        for (int nt = 0; nt < NT_; nt++) {
+            const int lcol = wn * WTN_ + nt * 8 + tig * 2;
+            const int col0 = bn + lcol;
+            const float s0 = Sc[col0] * ascale;
+            const float s1 = Sc[col0 + 1] * ascale;
+#pragma unroll
+            for (int mt = 0; mt < MT_; mt++) {
+                const int lrow = wm * WTM_ + mt * 16 + gid;
+                *reinterpret_cast<__half2 *>(sc + (size_t)lrow * ST + lcol) =
+                    __floats2half2_rn(seg[mt][nt][0] * s0,
+                                      seg[mt][nt][1] * s1);
+                *reinterpret_cast<__half2 *>(
+                    sc + (size_t)(lrow + 8) * ST + lcol) =
+                    __floats2half2_rn(seg[mt][nt][2] * s0,
+                                      seg[mt][nt][3] * s1);
+            }
+        }
+        __syncthreads();
+        const int valid_rows = f8_tail ? f8_rows_left : BM_;
+        const int total = valid_rows * CHUNKS;
+        for (int ci = tid; ci < total; ci += NWARPS_ * 32) {
+            const int r = ci / CHUNKS;
+            const int c8 = (ci % CHUNKS) * 8;
+            __stcs(reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * N +
+                                             (bn + c8)),
+                   *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
+        }
+    } else if (!f8_tail) {
         // Fast path (M a multiple of the tile): all rows valid, no predicates.
 #pragma unroll
         for (int nt = 0; nt < NT_; nt++) {
