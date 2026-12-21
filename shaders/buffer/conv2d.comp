@@ -276,7 +276,10 @@ void conv_row3(int x_base_n, int w_base, int ic_base, int icg, int od, int oh,
     // else (tap order, staged x slots, masked-out taps multiplying 0.0) is
     // shared with the float path, so the two stay comparable.
     const bool w8 = uPC.weight_int8 != 0;
-    const float w_scale = w8 ? BUF_LOAD(uScale.data, oc) : 1.0;
+    // The dequant scale is an fp32 table even in an fp16 graph (the optimizer
+    // and the imported-QDQ fold both emit FLOAT), so read it as a raw fp32
+    // word: BUF_LOAD would index it at half density under -DFP16.
+    const float w_scale = w8 ? uintBitsToFloat(uScale.data[oc]) : 1.0;
 
     float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
     float s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
@@ -836,8 +839,9 @@ void main() {
     // Input is [N, IC, ID, IH, IW] row-major.
     int x_base_n = n * uPC.IC * uPC.ID * uPC.IH * uPC.IW;
 
-    // int8 weights: one dequant scale per output channel (read once).
-    float w_scale = (uPC.weight_int8 != 0) ? BUF_LOAD(uScale.data, oc) : 0.0;
+    // int8 weights: one fp32 dequant scale per output channel (read once).
+    float w_scale =
+        (uPC.weight_int8 != 0) ? uintBitsToFloat(uScale.data[oc]) : 0.0;
 
     float sum = 0.0;
     if (uPC.weight_int8 != 0) {

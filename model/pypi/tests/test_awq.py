@@ -740,3 +740,281 @@ def test_collect_stats_exposes_an_intermediate_and_matches_a_manual_run(
     got = awq.collect_stats(path, rows=6, feed={"x": x})
     numpy.testing.assert_allclose(got["r"], numpy.max(numpy.abs(r), axis=0),
                                   rtol=1e-4)
+
+
+# --------------------------------------------------------------------------
+# Conv / ConvTranspose: the rescale along the input-channel axis (C = axis 1)
+# --------------------------------------------------------------------------
+
+def _conv_eval(m, feeds):
+    """`evaluate` plus Conv and ConvTranspose (NCHW/NCL, group, stride, pad)."""
+    env = {k: numpy.asarray(v, dtype=numpy.float64) for k, v in feeds.items()}
+    for name, init in m.initializers.items():
+        env[name] = _arr(init).astype(numpy.float64)
+    pending = list(m.nodes.values())
+    while pending:
+        progressed = False
+        for node in list(pending):
+            ins = [i["name"] for i in node.inputs]
+            if not all(i in env for i in ins if i):
+                continue
+            v = [env[i] if i else None for i in ins]
+            a = node.attributes
+            op = node.op_type
+            if op in ("Conv", "ConvTranspose"):
+                import torch
+                x = torch.from_numpy(v[0].astype(numpy.float32))
+                w = torch.from_numpy(v[1].astype(numpy.float32))
+                b = (torch.from_numpy(v[2].astype(numpy.float32))
+                     if len(v) > 2 and v[2] is not None else None)
+                k = len(w.shape) - 2
+                s = [int(x) for x in a.get("strides", [1] * k)]
+                p = [int(x) for x in a.get("pads", [0] * k)]
+                d = [int(x) for x in a.get("dilations", [1] * k)]
+                g = int(a.get("group", 1) or 1)
+                if op == "Conv":
+                    out = torch.conv1d(x, w, b, s, p, d, g) if k == 1 \
+                        else torch.conv2d(x, w, b, s, p, d, g)
+                else:
+                    out = torch.conv_transpose1d(x, w, b, s, p, d, g) \
+                        if k == 1 else torch.conv_transpose2d(x, w, b, s, p, d, g)
+                out = out.numpy().astype(numpy.float64)
+            elif op == "MatMul":
+                out = v[0] @ v[1]
+            elif op == "RMSNorm":
+                x = v[0]
+                r = x / numpy.sqrt(numpy.mean(x * x, axis=-1, keepdims=True)
+                                   + a.get("eps", 1e-6))
+                out = r * v[1]
+            elif op == "LayerNormalization":
+                x = v[0]
+                mu = x.mean(axis=-1, keepdims=True)
+                var = ((x - mu) ** 2).mean(axis=-1, keepdims=True)
+                out = (x - mu) / numpy.sqrt(var + a.get("epsilon", 1e-5)) * v[1]
+                if len(v) > 2 and v[2] is not None:
+                    out = out + v[2]
+            elif op == "Mul":
+                out = v[0] * v[1]
+            elif op == "Add":
+                out = v[0] + v[1]
+            elif op == "Identity":
+                out = v[0]
+            else:
+                raise NotImplementedError(op)
+            env[node.outputs[0]["name"]] = out
+            pending.remove(node)
+            progressed = True
+        assert progressed, [n.name for n in pending]
+    return env
+
+
+def _conv_graph(w_shape, *, op="Conv", groups=1, norm=None, k=16,
+                attrs=None, channel_first_in=(1, 16, 4, 4),
+                seed=0, with_bias=True):
+    """norm(x) -> Conv/ConvTranspose(W), with skewed input-channel magnitudes."""
+    rng = numpy.random.RandomState(seed)
+    rank = len(w_shape)
+    if op == "Conv":
+        oc, icg = w_shape[0], w_shape[1]
+        assert icg * groups == k
+        w = rng.standard_normal(w_shape).astype(numpy.float32)
+        # Scale input channels (axis 1) strongly differently so s varies.
+        w *= numpy.exp(rng.uniform(-2.0, 2.0, size=(1, icg) + (1,) * (rank - 2))
+                       ).astype(numpy.float32)
+    else:
+        ic, ocg = w_shape[0], w_shape[1]
+        assert ic == k
+        w = rng.standard_normal(w_shape).astype(numpy.float32)
+        w *= numpy.exp(rng.uniform(-2.0, 2.0, size=(ic,) + (1,) * (rank - 1))
+                       ).astype(numpy.float32)
+    m = DAGBasedModel()
+    m.initializers["W"] = numpy_helper.from_array(w, "W")
+    in_shape = list(channel_first_in)
+    if rank == 3:
+        in_shape = [in_shape[0], in_shape[1], in_shape[2]]
+    else:
+        in_shape = [in_shape[0], in_shape[1], in_shape[2], in_shape[3]]
+    ins = [tref("x", in_shape), tref("W", list(w_shape))]
+    if with_bias:
+        m.initializers["b"] = numpy_helper.from_array(
+            rng.standard_normal(w_shape[1 if op != "Conv" else 0] * groups)
+            .astype(numpy.float32), "b")
+    if norm is not None:
+        m.initializers["gamma"] = numpy_helper.from_array(
+            rng.uniform(0.5, 2.0, k).astype(numpy.float32), "gamma")
+        nin = [tref("x", in_shape), tref("gamma", (k,))]
+        if norm != "RMSNorm":
+            m.initializers["beta"] = numpy_helper.from_array(
+                rng.uniform(-1, 1, k).astype(numpy.float32), "beta")
+            nin.append(tref("beta", (k,)))
+        m.nodes["norm"] = Node(norm, "norm", {}, nin, [tref("h", in_shape)])
+        ins[0] = tref("h", in_shape)
+    if with_bias:
+        ins.append(tref("b"))
+    node_attrs = dict(attrs or {})
+    if "group" not in node_attrs:
+        node_attrs["group"] = groups
+    if rank == 3:
+        node_attrs.setdefault("strides", [1])
+        node_attrs.setdefault("pads", [0])
+    else:
+        node_attrs.setdefault("strides", [1, 1])
+        node_attrs.setdefault("pads", [1, 1])
+    m.nodes["conv"] = Node(op, "conv", node_attrs, ins, [tref("y")])
+    m.inputs = [tref("x", in_shape)]
+    m.outputs = [tref("y")]
+    return m
+
+
+def test_conv_awq_fold_is_exact_and_folds_on_the_input():
+    """Conv NCHW: the scale goes on the weight's input-channel axis (axis 1)
+    and 1/s is a constant Mul broadcasting along axis 1 of the graph input."""
+    k, oc = 16, 12
+    m = _conv_graph((oc, k, 3, 3))
+    feeds = {"x": numpy.random.RandomState(0).standard_normal((1, k, 4, 4))}
+    before = _conv_eval(m, feeds)["y"]
+    w0 = _arr(m.initializers["W"])
+
+    scaled, log = run_awq(m, group_size=64, fmt="int8", names={"W"})
+    assert scaled == {"W"}, log
+    after = _conv_eval(m, feeds)["y"]
+    assert rel_l2(after, before) < 1e-5, (rel_l2(after, before), log)
+    # W' / W is constant along each input channel (axis 1).
+    ratio = _arr(m.initializers["W"]) / w0
+    # W' / W is constant along each input channel (axis 1), i.e. broadcast
+    # over OC and the kernel taps.
+    expected = numpy.broadcast_to(ratio[:1, :, :1, :1], ratio.shape)
+    numpy.testing.assert_allclose(ratio, expected, rtol=1e-5)
+    assert numpy.ptp(ratio[0, :, 0, 0]) > 0.1, "s did not vary per channel"
+    # The 1/s constant lives on the graph input's channel axis.
+    assert "x_awq_scale" in m.nodes
+    inv = _arr(m.initializers["x_awq_inv_scale"])
+    assert inv.shape == (1, k, 1, 1), inv.shape
+    assert numpy.allclose(inv.reshape(-1), 1.0 / ratio[0, :, 0, 0], rtol=1e-5)
+    print("  PASS (Conv fold exact, 1/s on NCHW channel axis)")
+
+
+def test_convtranspose_awq_fold_is_exact_rank3_and_grouped():
+    """ConvTranspose rank-3 [IC, OC, K] (audio VAE) and grouped rank-4
+    [IC, OCG, KH, KW]: s multiplies axis 0 (input channels), 1/s broadcasts on
+    axis 1 of the NCL/NCHW input."""
+    rng = numpy.random.RandomState(1)
+    for w_shape, groups, in_x in [
+        ((8, 6, 3), 1, (1, 8, 4)),        # rank-3 1-D upsampler
+        ((8, 3, 3, 3), 2, (1, 8, 3, 3)),  # grouped rank-4
+    ]:
+        m = _conv_graph(w_shape, op="ConvTranspose", groups=groups, k=8,
+                        channel_first_in=(1, 8, 4, 4),
+                        attrs={"strides": [2] if len(w_shape) == 3 else [2, 2]})
+        feeds = {"x": rng.standard_normal(in_x)}
+        before = _conv_eval(m, feeds)["y"]
+        w0 = _arr(m.initializers["W"])
+        scaled, log = run_awq(m, group_size=64, fmt="int8", names={"W"})
+        assert scaled == {"W"}, log
+        after = _conv_eval(m, feeds)["y"]
+        assert rel_l2(after, before) < 1e-5, (rel_l2(after, before), log)
+        ratio = _arr(m.initializers["W"]) / w0
+        # Ratio depends only on input channel (axis 0).
+        lead = ratio.reshape(ratio.shape[0], -1)
+        numpy.testing.assert_allclose(
+            lead, numpy.broadcast_to(lead[:, :1], lead.shape), rtol=1e-5)
+        assert numpy.ptp(lead[:, 0]) > 0.1
+        inv = _arr(m.initializers["x_awq_inv_scale"])
+        assert inv.shape == (1, 8) + (1,) * (len(in_x) - 2), inv.shape
+    print("  PASS (ConvTranspose fold exact, rank-3 and grouped rank-4)")
+
+
+def test_conv_reading_a_norm_is_refused():
+    """The norm ops in this tree normalize the LAST axis, while a Conv's
+    channel axis is 1 (NCHW/NCL). A 1-D gamma of length C would land on the
+    wrong dimension, so a Conv that reads a norm directly (without a view that
+    puts C last) must keep its weight unscaled."""
+    k, oc = 16, 12
+    m = _conv_graph((oc, k, 3, 3), norm="RMSNorm")
+    g0 = _arr(m.initializers["gamma"]).copy()
+    scaled, log = run_awq(m, group_size=64, fmt="int8", names={"W"})
+    assert scaled == set(), log
+    numpy.testing.assert_array_equal(_arr(m.initializers["gamma"]), g0)
+    assert "different axis" in log or "normalizes" in log, log
+
+
+def test_conv_input_from_a_non_view_op_is_refused():
+    """The 1/s fold only lands on a graph input or a norm. A Conv whose
+    activation comes from an ordinary producer (Relu here) has nowhere to put
+    1/s, so its weight must stay untouched."""
+    k, oc = 16, 12
+    m = _conv_graph((oc, k, 3, 3))
+    m.nodes["relu"] = Node("Relu", "relu", {}, [tref("x", (1, k, 4, 4))],
+                           [tref("h", (1, k, 4, 4))])
+    m.nodes["conv"].inputs[0] = tref("h", (1, k, 4, 4))
+    w0 = _arr(m.initializers["W"]).copy()
+    scaled, log = run_awq(m, group_size=64, fmt="int8", names={"W"})
+    assert scaled == set(), log
+    numpy.testing.assert_array_equal(_arr(m.initializers["W"]), w0)
+    assert "Relu" in log
+
+
+def test_awq_then_int8_quantizes_conv_and_convtranspose():
+    """Through the real quantizer for int8 and fp8: the AWQ-scaled Conv/CT
+    weights become byte payloads with a per-output-channel scale appended."""
+    rng = numpy.random.RandomState(2)
+    for op, w_shape, groups, attrs, fmt in [
+        ("Conv", (6, 8, 3, 3), 1, None, "int8"),
+        ("Conv", (6, 8, 3, 3), 1, None, "fp8e4m3"),
+        ("ConvTranspose", (8, 6, 3), 1, {"strides": [1]}, "int8"),
+        ("ConvTranspose", (8, 3, 3, 3), 2, {"strides": [1, 1]}, "fp8e5m2"),
+    ]:
+        m = _conv_graph(w_shape, op=op, groups=groups, k=8,
+                        channel_first_in=(1, 8, 4, 4), attrs=attrs)
+        with contextlib.redirect_stdout(io.StringIO()):
+            scaled = Quantizer.quantize_to_awq_weight_only(m, 64, fmt)
+        assert scaled == {"W"}, (op, fmt, scaled)
+        want = (TensorProto.INT8 if fmt == "int8" else
+                TensorProto.FLOAT8E4M3FN if fmt == "fp8e4m3" else
+                TensorProto.FLOAT8E5M2)
+        assert m.initializers["W"].data_type == want, (op, fmt)
+        ins = [i["name"] for i in m.nodes["conv"].inputs]
+        assert ins[-1] == "W_scale" and "b" == ins[2], (op, fmt, ins)
+        scale = numpy_helper.to_array(m.initializers["W_scale"])
+        oc = w_shape[1] * groups if op == "ConvTranspose" else w_shape[0]
+        assert scale.shape == (oc,), (op, fmt, scale.shape)
+    print("  PASS (AWQ + int8/fp8 on Conv and ConvTranspose)")
+
+
+def test_collect_stats_hooks_conv_inputs_on_the_channel_axis(tmp_path):
+    """ORT calibration records a Conv's NCHW input with channel axis 1, so the
+    per-channel absmax lines up with the weight's input channels."""
+    import onnx
+    from onnx import helper
+    from onnx import TensorProto as TP
+
+    k, oc = 8, 4
+    rng = numpy.random.RandomState(3)
+    w = rng.standard_normal((oc, k, 3, 3)).astype(numpy.float32)
+    graph = helper.make_graph(
+        [helper.make_node("Conv", ["x", "W"], ["h"], strides=[1, 1],
+                          pads=[1, 1, 1, 1]),
+         helper.make_node("Relu", ["h"], ["r"]),
+         helper.make_node("Conv", ["r", "V"], ["y"], strides=[1, 1],
+                          pads=[1, 1, 1, 1])],
+        "calib_conv",
+        [helper.make_tensor_value_info("x", TP.FLOAT, ["N", k, 4, 4])],
+        [helper.make_tensor_value_info("y", TP.FLOAT, ["N", oc, 4, 4])],
+        initializer=[numpy_helper.from_array(w, "W"),
+                     numpy_helper.from_array(
+                         rng.standard_normal((oc, oc, 3, 3)).astype(
+                             numpy.float32), "V")])
+    model = helper.make_model(graph,
+                              opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    path = str(tmp_path / "c.onnx")
+    onnx.save(model, path)
+
+    x = rng.standard_normal((3, k, 4, 4)).astype(numpy.float32)
+    got = awq.collect_stats(path, rows=3, feed={"x": x})
+    import torch
+    h = torch.conv2d(torch.from_numpy(x), torch.from_numpy(w),
+                     stride=(1, 1), padding=(1, 1)).numpy()
+    r = numpy.maximum(h, 0.0)
+    numpy.testing.assert_allclose(got["r"], numpy.max(numpy.abs(r), axis=(0, 2, 3)),
+                                  rtol=1e-4)

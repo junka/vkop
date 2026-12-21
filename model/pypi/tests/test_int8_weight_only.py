@@ -220,3 +220,159 @@ def test_non_float_source_still_preserved():
     assert "W_scale" not in m.initializers
     assert input_names(m.nodes["mm"]) == ["x", "W"]
     print("  PASS (non-float initializer preserved, no scale appended)")
+
+
+# --------------------------------------------------------------------------
+# Conv / ConvTranspose weight-only int8
+# --------------------------------------------------------------------------
+#
+# Both kernels index the per-output-channel scale as [OC]:
+#   * Conv weight [OC, IC/group, *K] -- reduce (IC/group, *K), scale length OC;
+#   * ConvTranspose weight [IC, OC/group, *K] -- view [G, IC/group, OC/group,
+#     *K] and reduce (IC/group, *K), leaving [G, OC/group] flattened to [OC]
+#     with `oc = g*OCG + j`, which is the order the kernel walks.
+# A rank-3 ConvTranspose (audio VAE's 1-D upsamplers) used to crash in the
+# axis helper before any of that existed.
+
+def _conv_build(w, op, attrs, ins=("x", "W")):
+    return build(
+        "W",
+        numpy.asarray(w, dtype=numpy.float32),
+        [(op, "n", attrs, list(ins))],
+    )
+
+
+def test_rank3_conv_weight_quantizes_per_output_channel():
+    """1-D Conv [OC, IC, K]: scale over (IC, K), length OC."""
+    numpy.random.seed(12)
+    oc, ic, k = 6, 4, 3
+    w = numpy.random.randn(oc, ic, k).astype(numpy.float32)
+    m = quantize(_conv_build(
+        w, "Conv",
+        {"kernel_shape": [k], "strides": [1], "pads": [0], "dilations": [1],
+         "group": 1},
+        ins=("x", "W", "b")))
+    assert dtype_of(m, "W") == TensorProto.INT8, "1-D Conv weight stayed float"
+    assert input_names(m.nodes["n"]) == ["x", "W", "b", "W_scale"], \
+        "scale must be appended after the bias"
+    scale = numpy_helper.to_array(m.initializers["W_scale"])
+    assert scale.shape == (oc,), f"scale is {scale.shape}, wants ({oc},)"
+    assert scale.dtype == numpy.float32
+    q = numpy_helper.to_array(m.initializers["W"]).astype(numpy.float32)
+    bcast = scale.reshape(oc, 1, 1)
+    numpy.testing.assert_allclose(scale, numpy.abs(w).max(axis=(1, 2)) / 127.0,
+                                  rtol=1e-6)
+    err = numpy.abs(q * bcast - w)
+    assert numpy.all(err <= bcast / 2.0 + 1e-6)
+
+
+def test_grouped_conv_weight_scale_is_per_output_channel():
+    """Grouped Conv [OC, IC/G, KH, KW]: one scale per OC, no per-group split."""
+    numpy.random.seed(13)
+    oc, icg, g = 8, 2, 2
+    w = numpy.random.randn(oc, icg, 3, 3).astype(numpy.float32)
+    m = quantize(_conv_build(w, "Conv", {"group": g}))
+    assert dtype_of(m, "W") == TensorProto.INT8
+    assert input_names(m.nodes["n"]) == ["x", "W", "W_scale"]
+    scale = numpy_helper.to_array(m.initializers["W_scale"])
+    assert scale.shape == (oc,), scale.shape
+    numpy.testing.assert_allclose(scale, numpy.abs(w).max(axis=(1, 2, 3)) / 127.0,
+                                  rtol=1e-6)
+    q = numpy_helper.to_array(m.initializers["W"]).astype(numpy.float32)
+    err = numpy.abs(q * scale.reshape(oc, 1, 1, 1) - w)
+    assert numpy.all(err <= scale.reshape(oc, 1, 1, 1) / 2.0 + 1e-6)
+
+
+def test_rank3_convtranspose_weight_quantizes_and_keeps_bias_slot():
+    """The audio-VAE upsampler shape [IC, OC, K] that used to raise a broadcast
+    error in _int8_scale_shape: it must quantize, with OC entries on the scale
+    and the bias staying in slot 2."""
+    numpy.random.seed(14)
+    ic, oc, k = 4, 6, 3
+    w = numpy.random.randn(ic, oc, k).astype(numpy.float32)
+    m = quantize(_conv_build(w, "ConvTranspose",
+                             {"strides": [2], "group": 1},
+                             ins=("x", "W", "b")))
+    assert dtype_of(m, "W") == TensorProto.INT8, "rank-3 CT weight stayed float"
+    assert input_names(m.nodes["n"]) == ["x", "W", "b", "W_scale"]
+    scale = numpy_helper.to_array(m.initializers["W_scale"])
+    assert scale.shape == (oc,), f"scale is {scale.shape}, wants ({oc},)"
+    assert scale.dtype == numpy.float32
+    numpy.testing.assert_allclose(scale, numpy.abs(w).max(axis=(0, 2)) / 127.0,
+                                  rtol=1e-6)
+    q = numpy_helper.to_array(m.initializers["W"]).astype(numpy.float32)
+    bcast = scale.reshape(1, oc, 1)
+    err = numpy.abs(q * bcast - w)
+    assert numpy.all(err <= bcast / 2.0 + 1e-6)
+
+
+def test_grouped_convtranspose_scale_view():
+    """Grouped rank-4 CT [IC, OCG, KH, KW]: the kernel's oc = g*OCG + j, so
+    the scale is [G*OCG] in group-major order and each entry folds the
+    IC/G channels (and kernel taps) of that group's output channel."""
+    numpy.random.seed(15)
+    ic, ocg, g = 8, 3, 2
+    w = numpy.random.randn(ic, ocg, 3, 3).astype(numpy.float32)
+    # Make the per-group magnitudes clearly distinct so an axis mistake cannot
+    # hide behind symmetric data.
+    w[:4] *= 3.0
+    w[:, 0] *= 5.0
+    m = quantize(_conv_build(w, "ConvTranspose", {"group": g},
+                             ins=("x", "W", "b")))
+    assert dtype_of(m, "W") == TensorProto.INT8
+    scale = numpy_helper.to_array(m.initializers["W_scale"])
+    oc = ocg * g
+    assert scale.shape == (oc,), scale.shape
+    view = w.reshape(g, ic // g, ocg, 3 * 3)
+    expected = numpy.abs(view).max(axis=(1, 3)).reshape(oc) / 127.0
+    numpy.testing.assert_allclose(scale, expected, rtol=1e-6)
+    q = numpy_helper.to_array(m.initializers["W"]).astype(numpy.float32)
+    bcast = scale.reshape(g, 1, ocg, 1)
+    err = numpy.abs(q.reshape(view.shape) * bcast - view)
+    assert numpy.all(err <= bcast / 2.0 + 1e-6), \
+        "dequant error exceeded half a step — wrong group-major scale axis"
+
+
+def test_fp16_conv_and_convtranspose_quantize_like_their_fp32_twins():
+    numpy.random.seed(16)
+    for op, w in [
+        ("Conv", numpy.random.randn(6, 4, 3, 3).astype(numpy.float16)),
+        ("ConvTranspose", numpy.random.randn(4, 6, 3, 3).astype(numpy.float16)),
+    ]:
+        consumers = [(op, "n", {"group": 1}, ["x", "W"])]
+        m16 = quantize(build("W", w, consumers, dtype=numpy.float16))
+        assert dtype_of(m16, "W") == TensorProto.INT8, op
+        assert input_names(m16.nodes["n"]) == ["x", "W", "W_scale"]
+        m32 = quantize(build("W", w.astype(numpy.float32), consumers))
+        numpy.testing.assert_array_equal(
+            numpy_helper.to_array(m16.initializers["W"]),
+            numpy_helper.to_array(m32.initializers["W"]))
+        numpy.testing.assert_array_equal(
+            numpy_helper.to_array(m16.initializers["W_scale"]),
+            numpy_helper.to_array(m32.initializers["W_scale"]))
+
+
+def test_conv_weight_outside_the_supported_layout_stays_float():
+    """Gates that must not quantize a Conv/CT weight:
+      * read somewhere other than the weight slot (input 1);
+      * CT rank 2 (no kernel axis) or Conv rank 2;
+      * mixed Conv + MatMul consumers (no single layout)."""
+    numpy.random.seed(17)
+    w = numpy.random.randn(4, 6, 3).astype(numpy.float32)
+    # Weight in the A slot.
+    m = quantize(_conv_build(w, "ConvTranspose", {"group": 1},
+                             ins=("W", "x")))
+    assert dtype_of(m, "W") == TensorProto.FLOAT
+    assert input_names(m.nodes["n"]) == ["W", "x"]
+    # CT rank 2.
+    m = quantize(_conv_build(numpy.random.randn(4, 6).astype(numpy.float32),
+                             "ConvTranspose", {"group": 1}))
+    assert dtype_of(m, "W") == TensorProto.FLOAT
+    assert "W_scale" not in m.initializers
+    # Mixed Conv + MatMul readers.
+    w = numpy.random.randn(6, 4, 3, 3).astype(numpy.float32)
+    m = build("W", w, [("Conv", "c", {"group": 1}, ["x", "W"]),
+                       ("MatMul", "mm", {}, ["y", "W"])])
+    m = quantize(m)
+    assert dtype_of(m, "W") == TensorProto.FLOAT
+    assert "W_scale" not in m.initializers

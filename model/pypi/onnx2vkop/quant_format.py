@@ -328,6 +328,33 @@ def quantize_w3(w3, fmt: str):
     # instead of once per use.
     w3f = np.asarray(w3).astype(np.float32, copy=False)
     amax = np.max(np.abs(w3f), axis=1, keepdims=True)
+    # The channel formats are quantized over the same [n_groups, group, N]
+    # view when AWQ scores a candidate: the caller passes the whole K as one
+    # group, so one scale spans every row of an output column. Same scale and
+    # code arithmetic as the in-memory -q passes, so the candidate error the
+    # AWQ search minimizes is exactly what the shipped kernel will make.
+    if fmt == "int8":
+        scale_keepdims = np.where(amax == 0, 1.0, amax / 127.0)
+        q = w3f / scale_keepdims
+        del w3f
+        np.round(q, out=q)
+        np.clip(q, -127, 127, out=q)
+        codes = q.astype(np.int8)
+        del q
+        return codes, scale_keepdims.astype(out_dtype)
+    if fmt in FP8_FORMATS:
+        max_finite, exp_bits, mant_bits = FP8_FORMATS[fmt]
+        scale_keepdims = np.where(amax == 0, 1.0, amax / max_finite)
+        clipped = np.clip(w3f / scale_keepdims, -max_finite, max_finite)
+        del w3f
+        codes = fp8_encode(clipped, exp_bits, mant_bits)
+        del clipped
+        _lut, first_bad = fp8_lut(exp_bits, mant_bits, max_finite)
+        bad = int(np.count_nonzero((codes & 0x7F) >= first_bad))
+        if bad:
+            raise ValueError(
+                f"{fmt}: {bad} value(s) encoded past the finite range")
+        return codes, scale_keepdims.astype(out_dtype)
     if signed:
         scale_keepdims = np.where(amax == 0, 1.0, amax / 7.0)
         q = w3f / scale_keepdims
@@ -351,6 +378,14 @@ def dequantize_w3(codes, scale_keepdims, fmt: str):
     """The float each code stands for, shaped like the w3 it quantized."""
     scale = scale_keepdims.astype(np.float32)
     if fmt == "int4":
+        return codes.astype(np.float32) * scale
+    if fmt in FP8_FORMATS:
+        max_finite, exp_bits, mant_bits = FP8_FORMATS[fmt]
+        lut, _first_bad = fp8_lut(exp_bits, mant_bits, max_finite)
+        c = np.asarray(codes, dtype=np.uint8)
+        mag = lut[c & 0x7F]
+        return np.where(c & 0x80, -mag, mag).astype(np.float32) * scale
+    if fmt == "int8":
         return codes.astype(np.float32) * scale
     return NF4_CODEBOOK[codes.astype(np.int64)] * scale
 

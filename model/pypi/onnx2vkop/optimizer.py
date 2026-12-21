@@ -5162,224 +5162,114 @@ class Quantizer:
             consumers = initializer_consumers.get(name, [])
             consumer_ops = {node.op_type for node in consumers}
 
-            # Gemm/MatMul weights are quantizable only as long as the kernel can
-            # put every scale entry on an output column:
-            #   * the tensor has to be the B operand (inputs[1]) — on the A side
-            #     there is no per-column scale to index;
-            #   * it has to be a plain 2-D matrix — a batched weight would need
-            #     one scale vector per batch, which the shaders do not read;
-            #   * all consuming nodes must agree on transB, because transB is
-            #     what says whether the physical layout is [K, N] or [N, K] and
-            #     therefore which axis holds the output columns.
-            # Anything else stays fp32; emitting it anyway would produce a graph
-            # whose only possible answer is a wrong one.
-            mm_consumers = [
-                node
-                for node in consumers
-                if node.op_type in ("Gemm", "MatMul")
-            ]
-            if mm_consumers:
-                mm_gate = Quantizer._match_weight_only(
-                    name, initializer, consumers, "int8")
-                if not mm_gate["eligible"]:
+            # Every per-output-channel byte kernel (MatMul/Gemm B, Conv,
+            # ConvTranspose) is gated by the shared helper: it validates the
+            # weight slot, rank, layout and grouping, and returns the exact
+            # reduce/broadcast/scale shapes the kernel indexes. Anything else
+            # -- a bias, a Snake table, an LSTM/GRU weight, a mixed-op reader,
+            # a rank this kernel does not take -- stays float instead of
+            # producing a graph whose only possible answer is a wrong one.
+            if not consumers:
+                # Orphaned initializer: nothing reads it, keep it as is.
+                skipped_count += 1
+                continue
+            if not consumer_ops <= safe_weight_operators:
+                if consumer_ops & sensitive_parameters:
                     print(
-                        f"Preserving '{name}' as FP32: "
-                        f"{', '.join(mm_gate['reasons'])}"
+                        f"Preserving '{name}' as FP32: consumed by sensitive "
+                        f"operators {sorted(consumer_ops & sensitive_parameters)}"
                     )
-                    skipped_count += 1
-                    continue
-
-            # A ConvTranspose with an activation epilogue reads extra
-            # per-channel parameters after the weight/bias slots; those are
-            # not weights and must stay float (appending a quantized scale
-            # would also shift the epilogue table input).
-            snake_param = False
-            for node in consumers:
-                if node.op_type != "ConvTranspose":
-                    continue
-                act = node.attributes.get("activation")
-                if act in (None, "", "None"):
-                    continue
-                for idx, inp in enumerate(node.inputs):
-                    if inp.get("name") == name and idx != 1:
-                        snake_param = True
-                        break
-                if snake_param:
-                    break
-            if snake_param:
-                print(f"Preserving '{name}' as FP32: "
-                      f"non-weight input of an activation-fused ConvTranspose")
+                skipped_count += 1
+                continue
+            gate = Quantizer._match_weight_only(
+                name, initializer, consumers, "int8")
+            if not gate["eligible"]:
+                print(
+                    f"Preserving '{name}' as FP32: "
+                    f"{', '.join(gate['reasons'])}"
+                )
                 skipped_count += 1
                 continue
 
-            # Determine if this initializer should be quantized
-            should_quantize = False
-            reason = ""
+            reason = f"consumed by safe operators {consumer_ops}"
+            # fp16 -> fp32 is lossless, so the quantization math and the
+            # error metrics below see exactly what an fp32 source would give.
+            # Read-only from here on (every step below builds a new
+            # array), so the "original" is arr itself, not a second copy.
+            arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
+            original_fp32 = arr
 
-            if any(op in safe_weight_operators for op in consumer_ops):
-                # This initializer is consumed by operators known to be safe for INT8 quantization
-                should_quantize = True
-                reason = f"consumed by safe operators {consumer_ops}"
-            elif not consumers:
-                # Orphaned initializer - better to preserve
-                should_quantize = False
-                reason = "no consumers"
-            elif any(op in sensitive_parameters for op in consumer_ops):
-                # Consumed by sensitive operators like BatchNormalization
-                should_quantize = False
-                reason = f"consumed by sensitive operators {consumer_ops}"
-            else:
-                # Default behavior - check size (small tensors might be sensitive)
-                should_quantize = False
-            # Additional check: skip bias tensors
-            # Bias tensors are typically 1D and have small sizes
-            arr = numpy_helper.to_array(initializer)
-            if len(arr.shape) == 1:  # Common bias tensor characteristics
-                # Check if it's connected to a bias input in operations like Conv, Gemm, etc.
-                is_bias = False
-                for node in consumers:
-                    op_type = node.op_type
-                    if op_type in ["Conv", "ConvTranspose"]:
-                        # Check if this tensor is the bias input (usually the 3rd input for Conv, 2nd for Gemm)
-                        for idx, inp in enumerate(node.inputs):
-                            if inp["name"] == name:
-                                # For Conv: 0=inputs, 1=weights, 2=bias
-                                if (op_type == "Conv" and idx == 2) or (
-                                    op_type == "ConvTranspose" and idx == 2
-                                ):
-                                    is_bias = True
-                                    break
-                if is_bias:
-                    print(f"Preserving bias tensor '{name}' as FP32")
-                    skipped_count += 1
-                    should_quantize = False
-            if should_quantize:
-                # fp16 -> fp32 is lossless, so the quantization math and the
-                # error metrics below see exactly what an fp32 source would give.
-                # Read-only from here on (every step below builds a new
-                # array), so the "original" is arr itself, not a second copy.
-                arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
-                original_fp32 = arr
+            # Per-output-channel reduction in the view the gate described
+            # (Conv/ConvTranspose reshape [G, ICG, OCG, *K] for grouped CT;
+            # MatMul/Gemm reduce transB's K axis).
+            view = arr.reshape(gate["view_shape"])
+            reduce_axes = gate["reduce_axes"]
+            amax_keep = np.amax(np.abs(view), axis=reduce_axes, keepdims=True)
+            scale_keepdims = amax_keep / 127.0
+            scale_keepdims = np.where(scale_keepdims == 0, 1.0, scale_keepdims)
+            arr_int8 = np.round(view / scale_keepdims).astype(np.int8)
 
-                # Determine quantization axis based on operator type and tensor shape
-                if len(arr.shape) >= 2:
-                    # The same axis the shared gate resolved, so the scale this
-                    # pass stores and the scale AWQ assumes it can scale by 1/s
-                    # can never disagree.
-                    axis = mm_gate["axis"] if mm_consumers else \
-                        Quantizer._int8_conv_axis(consumers, list(arr.shape))
-                    if axis is None:
-                        axis = 0
-                else:
-                    # For 1D or smaller tensors, use per-tensor quantization
-                    axis = None
+            amax = np.amax(np.abs(view), axis=reduce_axes, keepdims=False)
+            scale = amax / 127.0
+            scale = np.where(scale == 0, 1.0, scale)
+            # One entry per output channel, flattened for storage.
+            scale = np.ascontiguousarray(scale).reshape(gate["scale_shape"])
+            arr_int8 = arr_int8.reshape(arr.shape)
 
-                # Perform INT8 quantization
-                if axis is not None:
-                    # Calculate scale per specified axis
-                    amax = np.amax(np.abs(arr), axis=axis, keepdims=True)
-                    scale_keepdims = amax / 127.0  # INT8 range is [-128, 127]
+            # === 反量化: INT8 -> FP32 ===
+            # Broadcast the stored scale back over the reduction axes in the
+            # same view the quantizer used, then back to the stored shape.
+            scale_broadcast = np.asarray(scale, dtype=np.float32).reshape(
+                gate["broadcast_shape"])
+            dequantized = (arr_int8.reshape(view.shape).astype(np.float32)
+                           * scale_broadcast).reshape(arr.shape)
+            # === 计算误差指标 ===
+            diff = dequantized - original_fp32
+            mse = np.mean(diff**2)
+            mae = np.mean(np.abs(diff))
+            max_abs_error = np.max(np.abs(diff))
+            # Relative error (avoid division by zero)
+            rel_error = np.abs(diff) / (np.abs(original_fp32) + 1e-8)
+            mean_rel_error = np.mean(rel_error)
+            max_rel_error = np.max(rel_error)
+            print(f"Quantized '{name}':")
+            print(f"  Shape: {original_fp32.shape}")
+            print(f"  Scale shape: {scale.shape if hasattr(scale, 'shape') else 'scalar'}")
+            print(f"  MSE: {mse:.6e}, MAE: {mae:.6e}")
+            print(f"  Max Abs Error: {max_abs_error:.6e}")
+            print(f"  Mean Rel Error: {mean_rel_error:.2%}, Max Rel Error: {max_rel_error:.2%}")
+            numeric_audit.record_roundtrip(
+                name, "int8", original_fp32, dequantized,
+                dead_slices=int(np.count_nonzero(np.asarray(amax) == 0)),
+                via=numeric_audit.consumer_tag(consumers))
 
-                    # Avoid division by zero
-                    scale_keepdims = np.where(scale_keepdims == 0, 1.0, scale_keepdims)
+            # Create INT8 initializer for quantized weights
+            int8_initializer = numpy_helper.from_array(arr_int8.astype(np.int8), name)
+            int8_initializer.data_type = onnx.TensorProto.INT8
 
-                    arr_int8 = np.round(arr / scale_keepdims).astype(np.int8)
+            # Create scale initializer
+            scale_name = f"{name}_scale"
+            scale_initializer = numpy_helper.from_array(scale, scale_name)
+            scale_initializer.data_type = onnx.TensorProto.FLOAT
 
-                    # For most operators (except LSTM/GRU), create 1D scale for storage
-                    if not any(op in ["LSTM", "GRU"] for op in consumer_ops):
-                        # Calculate scale per axis but flatten to 1D for storage
-                        amax_1d = np.amax(np.abs(arr), axis=axis, keepdims=False)  # Flatten scale
-                        scale = amax_1d / 127.0
+            # Update the model: replace original with INT8 weights and add scale
+            dag_model.initializers[name] = int8_initializer
+            dag_model.initializers[scale_name] = scale_initializer
 
-                        # Avoid division by zero
-                        scale = np.where(scale == 0, 1.0, scale)
+            # Add scale as input to the nodes that consume the original initializer
+            for node in consumers:
+                # Add scale tensor as an additional input
+                scale_input = {
+                    "name": scale_name,
+                    "shape": list(scale.shape) if hasattr(scale, "shape") else [],
+                }
+                node.inputs.append(scale_input)
 
-                        # For different operator types, ensure correct shape.
-                        # One entry per output channel, from the shared helper so
-                        # the stored table is the one the gate promised.
-                        if "Conv" in consumer_ops and len(arr.shape) == 4:
-                            scale = scale.reshape(arr.shape[0])
-                        elif "ConvTranspose" in consumer_ops and len(arr.shape) == 4:
-                            scale = scale.reshape(arr.shape[1])
-                        elif ("Gemm" in consumer_ops or "MatMul" in consumer_ops) and len(arr.shape) == 2:
-                            scale = scale.reshape(Quantizer._int8_scale_shape(
-                                consumers, list(arr.shape), axis))
-                        else:
-                            # For other cases, flatten to 1D
-                            scale = scale.flatten()
-                    else:
-                        # For LSTM/GRU, keep the reduced scale but not the original shape
-                        scale = amax_1d / 127.0
-                        scale = np.where(scale == 0, 1.0, scale)
-                else:
-                    # For 1D or smaller tensors, use per-tensor quantization
-                    amax = np.amax(np.abs(arr))
-                    scale_keepdims = amax / 127.0 if amax != 0 else 1.0
-                    scale = scale_keepdims  # For per-tensor, scale is scalar
-                    arr_int8 = np.round(arr / scale_keepdims).astype(np.int8)
-
-                # === 反量化: INT8 -> FP32 ===
-                if axis is not None:
-                    # Broadcast scale back to original shape for dequantization
-                    scale_broadcast = (
-                        np.expand_dims(scale, axis=axis) if np.ndim(scale) > 0 else scale
-                    )
-                    dequantized = arr_int8.astype(np.float32) * scale_broadcast
-                else:
-                    dequantized = arr_int8.astype(np.float32) * scale
-                # === 计算误差指标 ===
-                diff = dequantized - original_fp32
-                mse = np.mean(diff**2)
-                mae = np.mean(np.abs(diff))
-                max_abs_error = np.max(np.abs(diff))
-                # Relative error (avoid division by zero)
-                rel_error = np.abs(diff) / (np.abs(original_fp32) + 1e-8)
-                mean_rel_error = np.mean(rel_error)
-                max_rel_error = np.max(rel_error)
-                print(f"Quantized '{name}':")
-                print(f"  Shape: {original_fp32.shape}")
-                print(f"  Scale shape: {scale.shape if hasattr(scale, 'shape') else 'scalar'}")
-                print(f"  MSE: {mse:.6e}, MAE: {mae:.6e}")
-                print(f"  Max Abs Error: {max_abs_error:.6e}")
-                print(f"  Mean Rel Error: {mean_rel_error:.2%}, Max Rel Error: {max_rel_error:.2%}")
-                numeric_audit.record_roundtrip(
-                    name, "int8", original_fp32, dequantized,
-                    dead_slices=int(np.count_nonzero(np.asarray(amax) == 0)),
-                    via=numeric_audit.consumer_tag(consumers))
-
-                # Create INT8 initializer for quantized weights
-                int8_initializer = numpy_helper.from_array(arr_int8.astype(np.int8), name)
-                int8_initializer.data_type = onnx.TensorProto.INT8
-
-                # Create scale initializer
-                scale_name = f"{name}_scale"
-                scale_initializer = numpy_helper.from_array(scale, scale_name)
-                scale_initializer.data_type = onnx.TensorProto.FLOAT
-
-                # Update the model: replace original with INT8 weights and add scale
-                dag_model.initializers[name] = int8_initializer
-
-                scale_name = f"{name}_scale"
-                scale_initializer = numpy_helper.from_array(scale, scale_name)
-                scale_initializer.data_type = onnx.TensorProto.FLOAT
-                dag_model.initializers[scale_name] = scale_initializer
-
-                # Add scale as input to the nodes that consume the original initializer
-                for node in consumers:
-                    # Add scale tensor as an additional input
-                    scale_input = {
-                        "name": scale_name,
-                        "shape": list(scale.shape) if hasattr(scale, "shape") else [],
-                    }
-                    node.inputs.append(scale_input)
-
-                print(
-                    f"Converted {source_dtype} tensor '{name}' to INT8 with scale tensor '{scale_name}' ({reason})"
-                )
-                print(f"Original shape: {initializer.dims}, scale shape: {scale_initializer.dims}")
-                converted_count += 1
-            else:
-                skipped_count += 1
+            print(
+                f"Converted {source_dtype} tensor '{name}' to INT8 with scale tensor '{scale_name}' ({reason})"
+            )
+            print(f"Original shape: {initializer.dims}, scale shape: {scale_initializer.dims}")
+            converted_count += 1
 
         converted_count += Quantizer._quantize_down_act_weights(
             dag_model, only, exclude)
@@ -5405,17 +5295,18 @@ class Quantizer:
     # quantizer would have taken (a needless precision loss).
     # ------------------------------------------------------------------
 
-    # The ops each format has a kernel for. gemm.comp and conv2d.comp decode
-    # int8 and nothing else; the nibble and fp8 kernels are MatMul-only.
+    # The ops each format has a kernel for. gemm.comp and conv2d.comp/
+    # convtranspose.comp all decode int8 and fp8 (the same two byte grids with
+    # one per-output-channel fp32 scale); the nibble and nvfp4 kernels are
+    # MatMul-only. LSTM/GRU/RNN have no weight-only kernel in this tree, so
+    # they are not listed -- a weight they own stays float instead of landing
+    # in a graph no route can execute.
     _WEIGHT_OPS = {
-        "int8": ("MatMul", "Gemm", "Conv", "ConvTranspose", "LSTM", "GRU",
-                 "RNN"),
-        # fp8 reaches Conv but not ConvTranspose/LSTM/GRU: buffer/conv2d.comp
-        # decodes both grids (the same per-output-channel scale as int8), while
-        # the other three still only have the int8 kernel. Listing only the ops
-        # that have one keeps the gate honest -- a fp8 payload on a ConvTranspose
-        # would be refused here rather than read as exponents.
-        "fp8": ("MatMul", "Conv"),
+        "int8": ("MatMul", "Gemm", "Conv", "ConvTranspose"),
+        # fp8 reaches MatMul, Conv and ConvTranspose: buffer/conv2d.comp and
+        # buffer/convtranspose.comp decode both grids (the same per-output-
+        # channel scale as int8).
+        "fp8": ("MatMul", "Conv", "ConvTranspose"),
         "4bit": ("MatMul",),
     }
 
@@ -5456,7 +5347,9 @@ class Quantizer:
         out = {
             "eligible": False, "reasons": [], "family": family, "dims": dims,
             "k": 0, "n": 0, "n_groups": 0, "group": group_size, "axis": None,
-            "transb": None,
+            "transb": None, "view_shape": dims, "reduce_axes": (),
+            "broadcast_shape": (), "scale_shape": (), "layout": "mm",
+            "chan_axis": -1, "groups": 1,
         }
         reasons = out["reasons"]
 
@@ -5469,21 +5362,6 @@ class Quantizer:
             return out
 
         op_types = {node.op_type for node in consumers}
-        # A ConvTranspose carrying an activation epilogue (Snake) reads extra
-        # per-channel parameters after the weight/bias slots; those are not
-        # weights and a quantized payload + appended scale would shift them.
-        for node in consumers:
-            if node.op_type != "ConvTranspose":
-                continue
-            act = node.attributes.get("activation")
-            if act in (None, "", "None"):
-                continue
-            idxs = [i for i, inp in enumerate(node.inputs)
-                    if inp.get("name") == name]
-            if any(i != 1 for i in idxs):
-                reasons.append(
-                    "non-weight input of an activation-fused ConvTranspose")
-                return out
         allowed = Quantizer._WEIGHT_OPS[family]
         if not op_types <= set(allowed):
             reasons.append(
@@ -5499,19 +5377,34 @@ class Quantizer:
         per_column = [node for node in consumers
                       if node.op_type in ("MatMul", "Gemm")]
         if not per_column:
-            # int8 and fp8 reach Conv weights. Those have their own
-            # per-output-channel axis and no transB, and both kernels index the
-            # scale by output channel -- buffer/conv2d.comp decodes either byte
-            # grid. The other non-MatMul consumers (ConvTranspose/LSTM/GRU) have
-            # no fp8 kernel, and _WEIGHT_OPS["fp8"] excludes them before this
-            # point.
+            # Conv / ConvTranspose weights: per-output-channel reduction with
+            # no transB. Both kernels index the scale by output channel, so the
+            # weight has to sit in the single weight slot (input 1) of every
+            # consumer: a bias (idx 2), a Snake table (idx 3) or any other
+            # shared initializer is not a weight and appending a scale would
+            # shift the node's slots.
             if family not in ("int8", "fp8"):
                 reasons.append("no Gemm/MatMul consumer")
                 return out
-            out["axis"] = Quantizer._int8_conv_axis(consumers, dims)
-            if out["axis"] is None and len(dims) > 1:
-                reasons.append(f"dims={dims} has no output-channel axis")
+            if len(per_column) != 0 and len(op_types) != 1:
+                reasons.append(
+                    f"consumed by more than one weight op {sorted(op_types)}")
                 return out
+            for node in consumers:
+                uses = [i for i, inp in enumerate(node.inputs)
+                        if inp.get("name") == name]
+                if uses != [1]:
+                    reasons.append(
+                        f"{node.op_type} reads '{name}' at input(s) {uses}; "
+                        f"only the weight slot (input 1) is quantizable")
+                    return out
+            layout = Quantizer._conv_weight_layout(consumers, dims)
+            if layout is None:
+                reasons.append(
+                    f"dims={dims} has no supported Conv/ConvTranspose "
+                    f"output-channel layout")
+                return out
+            out.update(layout)
             out["eligible"] = True
             return out
 
@@ -5607,6 +5500,10 @@ class Quantizer:
         # Byte formats: one scale per output column, whatever transB says.
         out["transb"] = next(iter(transb_flags))
         out["axis"] = 1 if out["transb"] == 1 else 0
+        out["view_shape"] = list(dims)
+        out["reduce_axes"] = (out["axis"],)
+        out["broadcast_shape"] = tuple(
+            1 if i == out["axis"] else d for i, d in enumerate(dims))
         # k is the reduction (input-channel) axis: a transB=1 weight is
         # stored [N, K], so its K is the SECOND dim. AWQ reads k to size the
         # per-input-channel scale it multiplies into the weight.
@@ -5614,6 +5511,7 @@ class Quantizer:
             out["n"], out["k"] = dims
         else:
             out["k"], out["n"] = dims
+        out["scale_shape"] = (out["n"],)
         out["eligible"] = True
         return out
 
@@ -5888,30 +5786,106 @@ class Quantizer:
     _validate_down_act_nodes = _validate_folded_weights
 
     @staticmethod
-    def _int8_conv_axis(consumers, dims):
-        """The output-channel axis an int8 Conv/ConvTranspose weight reduces
-        along, or None when the shape has no such axis."""
+    def _conv_weight_layout(consumers, dims):
+        """How a Conv/ConvTranspose weight is quantized per output channel.
+
+        Returns dict(view_shape, reduce_axes, broadcast_shape, scale_shape,
+        axis) or None when the shape/op is not one the runtime kernels read:
+
+          * Conv weight [OC, IC/group, *K] (rank 3/4/5; buffer/conv2d.comp
+            supports 1-D, 2-D and 3-D): reduce the input channels and kernel
+            axes, keep one scale per OC.
+          * ConvTranspose weight [IC, OC/group, *K], with `group` = G from the
+            node: reshape to [G, IC/group, OC/group, *K] (group-major, the
+            order the kernel walks: `oc = g*ocg + j`) and reduce the IC/group
+            and kernel axes, leaving [G, OC/group] flattened to [OC]. A
+            rank-3 [IC, OC, K] 1-D upsampler is the same formula with one
+            kernel axis, which is where the old per-rank special cases crashed.
+
+        The reduce axes live in `view_shape` space; `axis` is an alias for
+        them so callers that only know `axis` (fp8 pass, docs) still work.
+        """
+        if len(consumers) != 1:
+            return None
+        node = consumers[0]
         rank = len(dims)
-        for node in consumers:
-            if node.op_type == "Conv":
-                return (1, 2, 3) if rank == 4 else ((1, 2) if rank == 3 else 0)
-            if node.op_type == "ConvTranspose":
-                return (0, 2, 3) if rank == 4 else 1
-            if node.op_type in ("LSTM", "GRU", "RNN"):
-                return 2 if rank == 3 else 0
-        return None
+        if rank == 0:
+            return None
+        if node.op_type == "Conv":
+            if rank not in (3, 4, 5):
+                return None
+            try:
+                groups = int(node.attributes.get("group", 1) or 1)
+            except (TypeError, ValueError):
+                return None
+            if groups < 1 or dims[1] < 1:
+                return None
+            oc = dims[0]
+            if oc % groups:
+                return None
+            ocg = oc // groups
+            icg = dims[1]
+            k = icg * groups
+            n = ocg * int(np.prod(dims[2:])) if rank > 2 else ocg
+            view = list(dims)
+            reduce_axes = (1,) + tuple(range(2, rank))
+            bcast = [oc] + [1] * (rank - 1)
+            scale_shape = (oc,)
+            layout = "conv"
+        elif node.op_type == "ConvTranspose":
+            if rank not in (3, 4):
+                return None
+            try:
+                groups = int(node.attributes.get("group", 1) or 1)
+            except (TypeError, ValueError):
+                return None
+            if groups < 1 or dims[0] % groups:
+                return None
+            icg = dims[0] // groups
+            if icg < 1:
+                return None
+            ocg = dims[1]
+            oc = ocg * groups
+            k = dims[0]
+            n = ocg * int(np.prod(dims[2:]))
+            view = [groups, icg, ocg] + list(dims[2:])
+            vrank = len(view)
+            reduce_axes = (1,) + tuple(range(3, vrank))
+            bcast = [groups, 1, ocg] + [1] * (rank - 2)
+            scale_shape = (oc,)
+            layout = "conv_transpose"
+        else:
+            return None
+        if oc <= 0 or icg <= 0 or ocg <= 0:
+            return None
+        return {
+            "layout": layout,
+            "groups": groups,
+            "k": k,
+            "n": n,
+            "chan_axis": 1,
+            "view_shape": view,
+            "reduce_axes": reduce_axes,
+            "broadcast_shape": bcast,
+            "scale_shape": scale_shape,
+            "axis": reduce_axes,
+        }
+
+    @staticmethod
+    def _int8_conv_axis(consumers, dims):
+        """Back-compat: the reduce axes a Conv/ConvTranspose weight uses, or
+        None when the shape has no supported layout."""
+        layout = Quantizer._conv_weight_layout(consumers, dims)
+        return None if layout is None else layout["axis"]
 
     @staticmethod
     def _int8_scale_shape(consumers, dims, axis):
-        """The 1-D shape an int8 scale is stored with: one entry per output
-        channel, which is the axis the reduce kept."""
-        op_types = {node.op_type for node in consumers}
-        if "Conv" in op_types and len(dims) == 4:
-            return dims[0]
-        if "ConvTranspose" in op_types and len(dims) == 4:
-            return dims[1]
-        if ("Gemm" in op_types or "MatMul" in op_types) and len(dims) == 2:
-            return dims[1] if axis == 0 else dims[0]
+        """Back-compat: the 1-D scale length a Conv/ConvTranspose weight
+        stores (one entry per output channel), or the old generic fallback for
+        a caller that has already reduced some other axis."""
+        layout = Quantizer._conv_weight_layout(consumers, dims)
+        if layout is not None:
+            return int(layout["scale_shape"][0])
         if axis is None:
             return 1
         survived = [d for i, d in enumerate(dims) if i not in np.atleast_1d(axis)]
@@ -6465,12 +6439,12 @@ class Quantizer:
 
         Same input contract as INT8 (one scale per output channel, whatever
         transB says), and the same consumer set for the ops that have a kernel:
-        MatMul and Conv. Conv weights are 4-D [OC, IC, KH, KW] and take the
-        per-output-channel axis INT8 already uses (``_int8_conv_axis``), so both
-        formats quantize along the same axis and the runtime indexes the scale by
-        output channel either way. ConvTranspose/LSTM/GRU still dequantize int8
-        only and are excluded by ``_WEIGHT_OPS["fp8"]`` rather than being handed
-        a payload whose bytes they would read as two's complement.
+        MatMul, Conv and ConvTranspose (``_WEIGHT_OPS["fp8"]``). Conv weights
+        are [OC, IC/group, *K] and take the per-output-channel layout INT8
+        already uses; ConvTranspose weights are [IC, OC/group, *K] with the
+        group's output channels reduced together, exactly as its int8 kernel
+        indexes the table by output channel. Both runtimes decode either grid
+        with the same per-channel scale.
 
         `exclude` is the --exclude-* weight set, honoured here exactly as in the
         other byte passes: the name keeps its dtype and no scale input is
@@ -6499,6 +6473,10 @@ class Quantizer:
                 continue
             if only is not None and name not in only:
                 continue
+            if name in getattr(dag_model, "deferred_weights", {}):
+                # Streamed weight: its bytes and scale are written by
+                # weight_stream; nothing to decode here.
+                continue
             initializer = dag_model.initializers[name]
             consumers = initializer_consumers.get(name, [])
 
@@ -6510,16 +6488,21 @@ class Quantizer:
 
             dims = gate["dims"]
             # The scale indexes output columns; which physical axis those sit on
-            # is transB's answer, the same one INT8 takes.
+            # is transB's answer (or the gate's Conv layout).
             axis = gate["axis"]
 
             arr = numpy_helper.to_array(initializer).astype(np.float32, copy=False)
-            amax = np.amax(np.abs(arr), axis=axis, keepdims=False)
+            view = arr.reshape(gate["view_shape"])
+            reduce_axes = gate["reduce_axes"]
+            amax = np.amax(np.abs(view), axis=reduce_axes, keepdims=False)
             scale = np.where(amax == 0, 1.0, amax / max_finite).astype(np.float32)
-            broadcast = np.expand_dims(scale, axis=axis)
+            scale = np.ascontiguousarray(scale).reshape(gate["scale_shape"])
+            broadcast = np.asarray(scale, dtype=np.float32).reshape(
+                gate["broadcast_shape"])
 
-            clipped = np.clip(arr / broadcast, -max_finite, max_finite)
-            codes = Quantizer._fp8_encode(clipped, exp_bits, mant_bits)
+            clipped = np.clip(view / broadcast, -max_finite, max_finite)
+            codes = Quantizer._fp8_encode(clipped, exp_bits, mant_bits).reshape(
+                arr.shape)
 
             # A magnitude byte at or past the Inf/NaN encodings means the clip or
             # the encoder is wrong, and a weight that decodes as NaN is worse
@@ -6533,7 +6516,9 @@ class Quantizer:
 
             # What the kernel will read back, for the error metrics below.
             mag = values_lut[codes & 0x7F]
-            dequantized = np.where(codes & 0x80, -mag, mag) * broadcast
+            dequantized = (
+                np.where(codes & 0x80, -mag, mag).reshape(gate["view_shape"])
+                * broadcast).reshape(arr.shape)
 
             diff = dequantized - arr
             rel_error = np.abs(diff) / (np.abs(arr) + 1e-8)

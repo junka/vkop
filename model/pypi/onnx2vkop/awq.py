@@ -92,9 +92,72 @@ def w_amax(w):
                       _EPS)
 
 
+def _conv_quant_error(w, scaled, s, fmt, layout, groups):
+    """Mean output-side squared error of quantizing a scaled Conv or
+    ConvTranspose weight on its real per-output-channel grid.
+
+    `w` and `scaled` have the stored layout; `s` is the per-input-channel
+    scale. The error is divided by the input-channel scale the way the model
+    sees it (activation carries 1/s), matching `_group_error`'s objective.
+    """
+    w = np.asarray(w, dtype=np.float32)
+    scaled = np.asarray(scaled, dtype=np.float32)
+    s = np.asarray(s, dtype=np.float32).reshape(-1)
+    if layout == "conv":
+        # [OC, ICG, *K] with groups splitting OC into group-major blocks:
+        # view [G, OCG, ICG, *K] so the input-channel scale aligns with ICG.
+        oc, icg = w.shape[0], w.shape[1]
+        if oc % groups or s.size != icg * groups:
+            return None
+        ocg = oc // groups
+        v = scaled.reshape((groups, ocg, icg) + w.shape[2:])
+        amax = np.max(np.abs(v), axis=(2,) + tuple(range(3, v.ndim)),
+                      keepdims=True)
+        s_b = s.reshape((groups, 1, icg) + (1,) * (w.ndim - 2))
+    else:
+        # [IC, OCG, *K] with groups splitting IC into group-major blocks:
+        # view [G, ICG, OCG, *K] so the input-channel scale aligns with ICG
+        # and the output-channel reduce axes are (1,) + spatial.
+        ic = w.shape[0]
+        if ic % groups or s.size != ic:
+            return None
+        icg = ic // groups
+        v = scaled.reshape((groups, icg) + w.shape[1:])
+        amax = np.max(np.abs(v), axis=(1,) + tuple(range(3, v.ndim)),
+                      keepdims=True)
+        s_b = s.reshape((groups, icg) + (1,) * (w.ndim - 1))
+    if fmt == "int8":
+        sc = np.where(amax == 0, 1.0, amax / 127.0)
+        q = np.clip(np.round(v / sc), -127, 127)
+        deq = q * sc
+    else:
+        mf, eb, mb = quant_format.FP8_FORMATS[fmt]
+        sc = np.where(amax == 0, 1.0, amax / mf)
+        codes = quant_format.fp8_encode(np.clip(v / sc, -mf, mf), eb, mb)
+        lut, _ = quant_format.fp8_lut(eb, mb, mf)
+        mag = lut[codes & 0x7F]
+        deq = np.where(codes & 0x80, -mag, mag).astype(np.float32) * sc
+    err = (deq - v) / s_b
+    return err
+
+
+def _input_channel_amax(w, layout, groups):
+    """Per-input-channel weight absmax in activation channel order."""
+    w = np.asarray(w, dtype=np.float32)
+    if layout == "conv":
+        oc, icg = w.shape[0], w.shape[1]
+        ocg = oc // groups
+        v = w.reshape((groups, ocg, icg) + w.shape[2:])
+        return np.max(np.abs(v), axis=(1,) + tuple(range(3, v.ndim))).reshape(-1)
+    if layout == "conv_transpose":
+        return np.max(np.abs(w), axis=tuple(range(1, w.ndim))).reshape(-1)
+    return np.max(np.abs(w), axis=tuple(range(1, w.ndim))).reshape(-1)
+
+
 def solve_scales(w, act_amax=None, alpha: float = 0.5,
                  n_grid: int = 20, group_size: int = 64,
-                 fmt: str = "int4", calib_ratio: float = 0.0):
+                 fmt: str = "int4", calib_ratio: float = 0.0,
+                 error_fn=None):
     """The per-input-channel scale s (length K) for a [K, N] weight.
 
     Without `act_amax` this is the paper's `w_only` form: s ∝ w_amax^-alpha,
@@ -123,7 +186,8 @@ def solve_scales(w, act_amax=None, alpha: float = 0.5,
     if w.ndim != 2:
         raise ValueError(f"solve_scales wants a [K, N] weight, got {w.shape}")
     k, n = w.shape
-    w_a = w_amax(w)
+    w_a = w_amax(w) if error_fn is None else np.asarray(
+        error_fn["w_amax"], dtype=np.float32).reshape(-1)
     if act_amax is None:
         return _normalize(np.power(w_a, -float(alpha)))
 
@@ -140,7 +204,10 @@ def solve_scales(w, act_amax=None, alpha: float = 0.5,
     def score(alpha_value):
         s = _normalize(a ** alpha_value * w_a ** (-(1.0 - alpha_value)))
         # s is per input channel, i.e. per ROW of the [K, N] weight.
-        out = _group_error(w * s[:, None], s, group_size, fmt)
+        if error_fn is not None:
+            out = error_fn["error"](s)
+        else:
+            out = _group_error(w * s[:, None], s, group_size, fmt)
         return out, s
 
     if n_grid <= 1:
@@ -164,7 +231,14 @@ def _group_error(scaled, s, group_size, fmt):
     """Output-side reconstruction error of quantize(scaled) dequantized back
     through diag(1/s): the function the alpha search minimizes."""
     k, n = scaled.shape
-    g = group_size if k % group_size == 0 else k
+    # A channel format has exactly ONE scale per output column, whatever
+    # group_size says: the byte kernels index one fp32 table by output
+    # channel. Using k rows per group scores the grid the model will
+    # actually run, not a grouped one that never ships.
+    if fmt in quant_format.CHANNEL:
+        g = k
+    else:
+        g = group_size if k % group_size == 0 else k
     codes, scale = quant_format.quantize_w3(
         scaled.reshape(k // g, g, n), fmt)
     deq = quant_format.dequantize_w3(codes, scale, fmt).reshape(k, n)
@@ -176,7 +250,7 @@ def _group_error(scaled, s, group_size, fmt):
 # activation statistics
 # --------------------------------------------------------------------------
 
-def _per_channel_reduce(arr, how):
+def _per_channel_reduce(arr, how, chan_axis=-1):
     """Reduce a calibration dump to one magnitude per channel.
 
     `absmax` is the AWQ paper's rule and what every existing `--awq-stats`
@@ -186,6 +260,9 @@ def _per_channel_reduce(arr, how):
     That is the failure percentile calibration exists to fix (TensorRT's
     `--calibrate-percentile`, ModelOpt's default), so it is offered here.
 
+    `chan_axis` is the channel axis of the dumped tensor: the last axis for
+    MatMul/Gemm activations, axis 1 for Conv/ConvTranspose NCHW.
+
     Returns `(values, was_reduced)`; a value that is already 1-D is returned
     as-is (it is an absmax by contract, see the docstring of load_stats), and
     `was_reduced` lets the caller say which rule actually ran.
@@ -193,6 +270,9 @@ def _per_channel_reduce(arr, how):
     arr = np.asarray(arr, dtype=np.float32)
     if arr.ndim <= 1:
         return np.abs(arr).reshape(-1), False
+    if chan_axis < 0:
+        chan_axis += arr.ndim
+    arr = np.moveaxis(arr, chan_axis, -1)
     chan_axes = tuple(range(arr.ndim - 1))
     mag = np.abs(arr)
     if how is None or how == "absmax":
@@ -290,11 +370,17 @@ def collect_stats(model_path: str, input_names=None, rows: int = 256,
     graph_inputs = {i.name for i in graph.input}
     producers = {o: n for n in graph.node for o in n.output}
     hooked = set(input_names or [])
-    # A MatMul's A is input 0; Gemm's is too. Both are the operands AWQ's
-    # per-channel scale is solved for.
+    # A MatMul's A is input 0; Gemm's is too. Conv/ConvTranspose's data is
+    # input 0 with its channel axis at index 1 (NCHW) -- the per-channel scale
+    # SmoothQuant/AWQ folds into a Conv is solved on that profile too.
+    hooked_axes = {}
     for node in graph.node:
         if node.op_type in ("MatMul", "Gemm") and node.input:
             hooked.add(node.input[0])
+            hooked_axes.setdefault(node.input[0], -1)
+        elif node.op_type in ("Conv", "ConvTranspose") and node.input:
+            hooked.add(node.input[0])
+            hooked_axes.setdefault(node.input[0], 1)
     # A name that is a graph input or an initializer is a source, not an
     # activation: it has no profile to collect (and ORT will not return it as
     # a value we can hook).
@@ -323,7 +409,8 @@ def collect_stats(model_path: str, input_names=None, rows: int = 256,
     for feed_chunk in _calib_feeds(sess, feed, rows, seed):
         outs = sess.run(run_names, feed_chunk)
         for name, arr in zip(run_names, outs):
-            _acc_channels(acc, name, np.asarray(arr), percentile)
+            _acc_channels(acc, name, np.asarray(arr), percentile,
+                          hooked_axes.get(name, -1))
     stats = {}
     for name, (amax, reservoir) in acc.items():
         stats[name] = _finish_stat(amax, reservoir, percentile)
@@ -396,23 +483,27 @@ def _calib_feeds(sess, feed, rows, seed):
         made += b
 
 
-def _acc_channels(acc, name, arr, percentile):
+def _acc_channels(acc, name, arr, percentile, chan_axis=-1):
     """Fold one tensor's rows into the running per-channel statistics.
 
     `absmax` keeps a running maximum. A percentile needs the distribution, so
     a bounded per-channel reservoir of row values is kept instead (see
     `_RESERVOIR_ROWS`); the reservoir is over flattened leading axes, i.e. it
-    samples rows for each channel independently.
+    samples rows for each channel independently. `chan_axis` is the channel
+    axis of `arr` (-1 for MatMul/Gemm activations, 1 for Conv NCHW).
     """
     if arr.ndim == 0 or arr.size == 0:
         return
-    axes = tuple(range(arr.ndim - 1))
+    if chan_axis < 0:
+        chan_axis += arr.ndim
     mag = np.abs(arr.astype(np.float32, copy=False))
+    mag = np.moveaxis(mag, chan_axis, -1)
+    axes = tuple(range(mag.ndim - 1))
     amax = np.max(mag, axis=axes) if axes else mag
     chans = amax.reshape(-1)
     if percentile is not None and percentile != "absmax":
         # Rows of this channel profile: [rows, K] after the reduce axes merge.
-        rows_here = int(np.prod([arr.shape[a] for a in axes])) if axes else 1
+        rows_here = int(np.prod([mag.shape[a] for a in axes])) if axes else 1
         flat = mag.reshape(rows_here, -1)
         if name in acc:
             amax_prev, res = acc[name]
@@ -460,13 +551,16 @@ class _Site:
     share one; `reason` is set instead when there is nowhere exact to fold."""
 
     def __init__(self, kind=None, key=None, node=None, idx=0, name=None,
-                 reason=None):
+                 reason=None, chan_axis=-1):
         self.kind = kind          # "norm" | "input"
         self.key = key
         self.node = node          # the norm, or the consumer of the input
         self.idx = idx
         self.name = name          # the graph input's name (kind == "input")
         self.reason = reason
+        # Which axis of the activation's shape carries the weight's input
+        # channels: -1 (last) for MatMul/Gemm, 1 (C) for Conv/ConvTranspose.
+        self.chan_axis = chan_axis
 
 
 def _producers(dag_model):
@@ -488,24 +582,32 @@ def _readers(dag_model):
     return out
 
 
-def _moves_channel_axis(node) -> bool:
-    """A Transpose whose last output axis is not the input's last axis puts a
-    different axis where K was: the per-channel 1/s would land on the wrong
-    values (the length checks miss it when two axes are equally long)."""
+def _moves_channel_axis(node, chan_axis=-1) -> bool:
+    """A Transpose whose output channel axis is not the input's puts a
+    different axis where the channel was: the per-channel 1/s would land on
+    the wrong values (the length checks miss it when two axes are equally
+    long). `chan_axis` is the input's channel axis (-1 for MatMul's last
+    axis, 1 for Conv/ConvTranspose NCHW). A view that can change rank or
+    reorder axes without saying so is treated as moving it for a Conv
+    channel: a wrong 1/s is silent, a skipped weight only costs accuracy."""
     if node.op_type != "Transpose":
+        if chan_axis != -1 and node.op_type not in ("Identity", "Cast"):
+            return True
         return False
     perm = node.attributes.get("perm")
     if not perm:
         return True  # the default perm reverses every axis
-    return int(perm[-1]) != len(perm) - 1
+    if chan_axis < 0:
+        return int(perm[-1]) != len(perm) - 1
+    return int(perm[chan_axis]) != chan_axis
 
 
-def _find_site(dag_model, mm_node, producers) -> _Site:
-    """Walk up from the MatMul's A to a norm or a graph input.
+def _find_site(dag_model, mm_node, producers, chan_axis=-1) -> _Site:
+    """Walk up from the MatMul/Conv's data input to a norm or a graph input.
 
-    The walk crosses only metadata-only views that keep the channel axis last.
-    Anything else -- an op that is not a view, a Transpose that moves the
-    channel axis -- is reported, not approximated: a misaligned 1/s is a
+    The walk crosses only metadata-only views that keep the channel axis in
+    place. Anything else -- an op that is not a view, a Transpose that moves
+    the channel axis -- is reported, not approximated: a misaligned 1/s is a
     silently wrong model, the one outcome a fold must never produce.
     """
     node = mm_node
@@ -518,22 +620,32 @@ def _find_site(dag_model, mm_node, producers) -> _Site:
             return _Site(reason=f"input '{name}' is an initializer")
         producer = producers.get(name)
         if producer is None:
-            return _Site(kind="input", key=("input", node.name, idx),
-                         node=node, idx=idx, name=name)
+            return _Site(kind="input", key=("input", node.name, idx, chan_axis),
+                         node=node, idx=idx, name=name, chan_axis=chan_axis)
         if producer.op_type in _NORM_OPS:
             if producer.outputs[0]["name"] != name:
                 # A skip-LayerNorm's residual-sum output is not scaled by the
                 # norm weight.
                 return _Site(reason=f"input is a secondary output of "
                                     f"{producer.op_type} '{producer.name}'")
-            return _Site(kind="norm", key=("norm", producer.name),
-                         node=producer)
+            if chan_axis != -1:
+                # RMSNorm/LayerNorm in this tree normalize the last axis
+                # (the feature axis); on an NCHW Conv input the channel axis
+                # is not last, so a 1-D gamma of length C would be applied
+                # along the wrong dimension. Leave the weight unscaled.
+                return _Site(reason=f"{producer.op_type} '{producer.name}' "
+                                    f"normalizes a different axis than a "
+                                    f"Conv channel")
+            return _Site(kind="norm", key=("norm", producer.name, chan_axis),
+                         node=producer, chan_axis=chan_axis)
         if producer.op_type not in _VIEW_OPS:
             return _Site(
                 reason=f"input comes from {producer.op_type} '{producer.name}'")
-        if _moves_channel_axis(producer):
+        if _moves_channel_axis(producer, chan_axis):
             return _Site(reason=f"Transpose '{producer.name}' moves the "
-                                f"channel axis")
+                                f"channel axis" if producer.op_type == "Transpose"
+                                else f"view '{producer.name}' may move the "
+                                     f"channel axis")
         node = producer
         idx = 0
     return _Site(reason="view chain too long")
@@ -567,8 +679,11 @@ def _scaled_readers(dag_model, site, readers):
         if node.op_type in ("MatMul", "Gemm") and i == 0:
             found[node.name] = node
             continue
+        if node.op_type in ("Conv", "ConvTranspose") and i == 0:
+            found[node.name] = node
+            continue
         if node.op_type in _VIEW_OPS and i == 0 \
-                and not _moves_channel_axis(node):
+                and not _moves_channel_axis(node, site.chan_axis):
             for out in node.outputs:
                 if out["name"] in graph_outputs:
                     return None, f"'{out['name']}' is a graph output"
@@ -662,15 +777,21 @@ def _input_fold_refusal(site, k):
     shape = site.node.inputs[site.idx].get("shape") or []
     if len(shape) == 0:
         return f"input '{site.name}' has unknown rank"
-    if isinstance(shape[-1], int) and shape[-1] > 0 and shape[-1] != k:
-        return f"input '{site.name}' last dim is {shape[-1]}, weight K is {k}"
+    ca = site.chan_axis
+    axis = ca if ca >= 0 else len(shape) + ca
+    if axis >= len(shape):
+        return (f"input '{site.name}' has rank {len(shape)}, too small for "
+                f"channel axis {ca}")
+    if isinstance(shape[axis], int) and shape[axis] > 0 and shape[axis] != k:
+        label = "last dim" if ca < 0 else f"channel dim {axis}"
+        return f"input '{site.name}' {label} is {shape[axis]}, weight K is {k}"
     return None
 
 
 def _apply_input_fold(dag_model, site, s):
     """1/s into a graph input via a constant Mul on the one edge.
 
-    The constant is 1 everywhere but the last axis, where it is 1/s. The
+    The constant is 1 everywhere but the channel axis, where it is 1/s. The
     runtime applies an elementwise Mul over the flat tensor with numpy-style
     right-aligned broadcasting, so the const's rank must equal the input's
     rank for the broadcast to line up with the channel axis.
@@ -681,8 +802,12 @@ def _apply_input_fold(dag_model, site, s):
     shape = consumer.inputs[idx].get("shape") or []
     rank = len(shape)
     k = s.size
-    inv = (1.0 / np.asarray(s, dtype=np.float32)).reshape(
-        [1] * (rank - 1) + [k])
+    ca = site.chan_axis
+    axis = ca if ca >= 0 else rank + ca
+    axis = max(0, min(rank - 1, axis))
+    inv_shape = [1] * rank
+    inv_shape[axis] = k
+    inv = (1.0 / np.asarray(s, dtype=np.float32)).reshape(inv_shape)
     # The MLIR-shape declaration for a graph input carries no dtype, and the
     # Mul shader is chosen from its operands: without one, a half activation
     # meets an fp32 const and the runtime either downcasts the constant (wrong
@@ -743,12 +868,45 @@ def _as_kn(w, transb):
     return w.T if transb else w
 
 
-def scale_weight(w, s, transb=0):
-    """W' = W * diag(s) along the INPUT-channel axis of a stored B weight:
-    the rows of a [K, N] MatMul weight, the columns of a transB=1 [N, K] one.
-    That is the axis A's channels -- which carry 1/s -- are contracted with."""
+def scale_weight(w, s, transb=0, layout="mm"):
+    """W' = W * diag(s) along the INPUT-channel axis of a stored weight:
+
+      * MatMul/Gemm: rows of a [K, N] weight, columns of a transB=1 [N, K] one;
+      * Conv [OC, IC/group, *K]: per input channel, which for a grouped weight
+        is the exact channel `ic` inside its group (`ic = g*ICG + kic`);
+      * ConvTranspose [IC, OC/group, *K]: axis 0 (input channels) directly.
+
+    That is the axis the input's activation channels -- which carry 1/s --
+    are contracted with.
+    """
     w = np.asarray(w, dtype=np.float32)
     s = np.asarray(s, dtype=np.float32).reshape(-1)
+    if layout == "conv":
+        if w.ndim < 3:
+            raise ValueError(f"Conv weight needs rank >= 3, got {w.shape}")
+        oc, icg = w.shape[0], w.shape[1]
+        if s.size == icg:
+            groups = 1
+        elif icg and s.size % icg == 0:
+            groups = s.size // icg
+        else:
+            raise ValueError(
+                f"Conv weight {w.shape} and scale length {s.size} disagree "
+                f"on the input-channel layout")
+        if oc % groups:
+            raise ValueError(
+                f"Conv weight {w.shape} and scale length {s.size} disagree "
+                f"on the group count {groups}")
+        ocg = oc // groups
+        v = w.reshape((groups, ocg, icg) + w.shape[2:])
+        v = v * s.reshape((groups, 1, icg) + (1,) * (w.ndim - 2))
+        return v.reshape(w.shape)
+    if layout == "conv_transpose":
+        if s.size != w.shape[0]:
+            raise ValueError(
+                f"ConvTranspose weight {w.shape} wants {w.shape[0]} input "
+                f"channel scales, got {s.size}")
+        return w * s.reshape((-1,) + (1,) * (w.ndim - 1))
     return w * (s[None, :] if transb else s[:, None])
 
 
@@ -797,7 +955,7 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
               f"{reason}")
 
     # 1. Every eligible weight, its layout, and the fold site of its consumers.
-    cands = {}          # weight name -> {"transb", "k", "dims", "key"}
+    cands = {}          # weight name -> {"transb", "k", "dims", "key", ...}
     sites = {}          # site key -> _Site
     for name in list(dag_model.initializers.keys()):
         if exclude is not None and name in exclude:
@@ -810,25 +968,34 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
         if not gate["eligible"]:
             continue
         dims = list(gate["dims"])
-        if len(dims) != 2 or any(n.op_type not in ("MatMul", "Gemm")
-                                 for n in consumers):
-            continue  # a byte format's Conv weight: no K axis to scale here
-        transb = int(gate.get("transb") or 0)
-        k = int(dims[1] if transb else dims[0])
+        layout = gate.get("layout", "mm")
+        chan_axis = int(gate.get("chan_axis", -1))
+        groups = int(gate.get("groups", 1) or 1)
+        if layout == "mm":
+            transb = int(gate.get("transb") or 0)
+            k = int(dims[1] if transb else dims[0])
+        else:
+            transb = 0
+            k = int(gate["k"])
         keys = set()
         reason = None
         for node in consumers:
-            if int(node.attributes.get("transA", 0) or 0):
+            if layout == "mm" and int(node.attributes.get("transA", 0) or 0):
                 reason = "transA=1 (A's channel axis is not its last)"
                 break
             a_shape = node.inputs[0].get("shape") or []
-            if a_shape and isinstance(a_shape[-1], int) and a_shape[-1] > 0 \
-                    and a_shape[-1] != k:
-                # The B weight's K is not the A's last axis: a transposed A,
-                # or a batched weight. No fold this pass can place.
-                reason = f"A's last dim {a_shape[-1]} is not K={k}"
+            if layout == "mm":
+                if a_shape and isinstance(a_shape[-1], int) \
+                        and a_shape[-1] > 0 and a_shape[-1] != k:
+                    # The B weight's K is not the A's last axis: a transposed A,
+                    # or a batched weight. No fold this pass can place.
+                    reason = f"A's last dim {a_shape[-1]} is not K={k}"
+                    break
+            elif len(a_shape) >= 2 and isinstance(a_shape[1], int) \
+                    and a_shape[1] > 0 and a_shape[1] != k:
+                reason = f"Conv input channels {a_shape[1]} are not K={k}"
                 break
-            site = _find_site(dag_model, node, producers)
+            site = _find_site(dag_model, node, producers, chan_axis=chan_axis)
             if site.reason is not None:
                 reason = site.reason
                 break
@@ -840,7 +1007,11 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
             _skip(name, consumers[0].name, reason)
             continue
         cands[name] = {"transb": transb, "k": k, "dims": dims,
-                       "key": next(iter(keys))}
+                       "key": next(iter(keys)), "layout": layout,
+                       "groups": groups, "chan_axis": chan_axis,
+                       "ocg": (dims[1] if layout == "conv_transpose"
+                               else (dims[0] // groups if layout == "conv"
+                                     else dims[1]))}
 
     # 2. Group by site. A site is folded only if every MatMul its 1/s reaches
     #    has a candidate weight solved with it.
@@ -878,8 +1049,50 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
 
         weights = {m: np.asarray(numpy_helper.to_array(
             dag_model.initializers[m]), dtype=np.float32) for m in members}
-        w_kn = np.concatenate(
-            [_as_kn(weights[m], cands[m]["transb"]) for m in members], axis=1)
+        is_conv_site = cands[members[0]]["layout"] != "mm"
+        # Build the [K, N] scoring matrix. Conv/ConvTranspose layouts have no
+        # K axis of their own: each weight is viewed as [K, M] (K = input
+        # channels, M = its other weight axes), and the channel quantizer
+        # errors the SAME original [K, M] view rather than a grouped 4-bit
+        # grid. A grouped Conv's view has the group channels on rows in
+        # channel order: its last dim is the group-major OC*K layout, which
+        # error scoring only sees through the reshape below.
+        if is_conv_site:
+            k = int(k)
+            # solve_scales only reads the row count from `w` here; the
+            # per-channel profile comes from error_fn["w_amax"] and the error
+            # from the real per-output-channel grid.
+            if len(members) == 1:
+                w_kn = weights[members[0]].reshape(k, -1)
+            else:
+                w_kn = np.concatenate(
+                    [weights[m].reshape(cands[m]["k"], -1) for m in members],
+                    axis=1)
+            # Per-input-channel absmax in activation channel order.
+            w_amax_vec = np.maximum.reduce(
+                [_input_channel_amax(weights[m], cands[m]["layout"],
+                                     cands[m]["groups"]) for m in members])
+
+            def _conv_error(s):
+                err = 0.0
+                total = 0
+                for m in members:
+                    w = weights[m]
+                    layout, groups = cands[m]["layout"], cands[m]["groups"]
+                    sc = scale_weight(w, s, 0, layout=layout)
+                    e = _conv_quant_error(w, sc, s, fmt, layout, groups)
+                    if e is None:
+                        return float("inf")
+                    err += float(np.sum(e * e))
+                    total += e.size
+                return err / max(1, total)
+
+            error_fn = {"w_amax": w_amax_vec, "error": _conv_error}
+        else:
+            w_kn = np.concatenate(
+                [_as_kn(weights[m], cands[m]["transb"]) for m in members],
+                axis=1)
+            error_fn = None
         act = None
         for m in members:
             for node in consumers_of[m]:
@@ -890,7 +1103,7 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
                 break
         s = solve_scales(w_kn, act, alpha=alpha, n_grid=n_grid,
                          group_size=group_size, fmt=fmt,
-                         calib_ratio=calib_ratio)
+                         calib_ratio=calib_ratio, error_fn=error_fn)
         del w_kn
 
         if site.kind == "norm":
@@ -901,7 +1114,8 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
             consumed = f"graph input '{site.name}'"
         for m in members:
             init = dag_model.initializers[m]
-            new_w = scale_weight(weights[m], s, cands[m]["transb"])
+            new_w = scale_weight(weights[m], s, cands[m]["transb"],
+                                 layout=cands[m]["layout"])
             if init.data_type == TensorProto.FLOAT16:
                 # A half weight stays half: the kernels read it at that width,
                 # and the fold's (W·s)·(1/s) identity has to hold in the same
@@ -911,6 +1125,6 @@ def apply(dag_model, group_size: int, fmt: str = "int4",
             scaled_names.add(m)
             print(f"AWQ: scaled '{m}' {cands[m]['dims']} (1/s -> {consumed})")
 
-    print(f"AWQ: scaled {len(scaled_names)} MatMul weight(s), "
+    print(f"AWQ: scaled {len(scaled_names)} weight(s), "
           f"{len(skipped)} weight(s) left on the plain grid")
     return scaled_names

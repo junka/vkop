@@ -346,11 +346,11 @@ def test_gates_preserve_the_float_weight():
         ("Gemm has no fp8 kernel",
          build("W", numpy.random.randn(8, 4).astype(numpy.float32),
                [("Gemm", "g", {"transB": 1}, ["x", "W"])])),
-        # Conv2d has an fp8 kernel (buffer/conv2d.comp decodes both grids); the
-        # ops that still dequantize int8 only are ConvTranspose and the RNNs.
-        ("ConvTranspose has no fp8 kernel",
-         build("W", numpy.random.randn(4, 4, 8, 8).astype(numpy.float32),
-               [("ConvTranspose", "c", {}, ["x", "W"])])),
+        # Conv2d, ConvTranspose and MatMul have fp8 kernels (their shaders
+        # decode both grids); LSTM has no weight-only kernel at all.
+        ("LSTM has no fp8 kernel",
+         build("W", numpy.random.randn(4, 4).astype(numpy.float32),
+               [("LSTM", "r", {}, ["x", "W"])])),
         ("rank-3 batched weight",
          build("W", numpy.random.randn(2, 8, 8).astype(numpy.float32),
                [("MatMul", "mm", {"transB": 0}, ["x", "W"])])),
@@ -562,3 +562,76 @@ def test_folded_weights_stay_float():
     assert [i["name"] for i in out.nodes["mm"].inputs] == ["x", "W"], \
         "a scale input was appended to the swiglu fold"
     print("  PASS (fp8 leaves a SwiGLU gate/up weight float)")
+
+
+def test_convtranspose_weight_quantizes_on_the_output_channel_axis():
+    """ConvTranspose has an fp8 byte-weight kernel too: weight [IC, OC/G, *K]
+    with the per-output-channel scale laid out group-major (oc = g*OCG+j),
+    the order its shader indexes uScale[oc]. Both rank-4 grouped and the
+    audio VAE's rank-3 [IC, OC, K] upsamplers must take it."""
+    numpy.random.seed(12)
+    for fmt in ("fp8e4m3", "fp8e5m2"):
+        max_finite, exp_bits, mant_bits, lut, first_bad = fmt_params(fmt)
+        for (w_shape, groups) in [
+            ([4, 6, 3], 1),           # rank-3 audio VAE 1-D upsampler
+            ([8, 3, 3, 3], 2),        # grouped rank-4
+        ]:
+            w = numpy.random.randn(*w_shape).astype(numpy.float32)
+            if groups > 1:
+                w[: w_shape[0] // groups] *= 2.5
+            m = build("W", w, [("ConvTranspose", "ct", {"group": groups},
+                                ["x", "W", "b"])])
+            quantize(m, fmt)
+            assert m.initializers["W"].data_type == (
+                TensorProto.FLOAT8E4M3FN if fmt == "fp8e4m3"
+                else TensorProto.FLOAT8E5M2), f"{fmt}: CT weight stayed float"
+
+            ocg = w_shape[1]
+            oc = ocg * groups
+            scale = numpy_helper.to_array(m.initializers["W_scale"])
+            assert scale.shape == (oc,), f"{fmt}: scale is {scale.shape}"
+
+            icg = w_shape[0] // groups
+            view = w.reshape((groups, icg, ocg) + tuple(w_shape[2:]))
+            amax = numpy.amax(numpy.abs(view),
+                              axis=(1,) + tuple(range(3, view.ndim)))
+            numpy.testing.assert_allclose(
+                scale, numpy.where(amax == 0, 1.0, amax / max_finite)
+                .reshape(oc).astype(numpy.float32), rtol=1e-6)
+
+            raw = numpy.frombuffer(m.initializers["W"].raw_data,
+                                   dtype=numpy.uint8)
+            assert raw.size == w.size
+            assert numpy.all((raw & 0x7F) < first_bad)
+            bcast = scale.reshape((groups, 1, ocg) + (1,) * (len(w_shape) - 2))
+            deq = signed_codes(raw.reshape(view.shape), lut, first_bad) * bcast
+            bound = half_step_bound(view / bcast, exp_bits, mant_bits) * bcast
+            assert numpy.all(numpy.abs(deq - view) <= bound * 1.001 + 1e-7)
+
+            ins = [i["name"] for i in m.nodes["ct"].inputs]
+            assert ins == ["x", "W", "b", "W_scale"], ins
+    print("  PASS (ConvTranspose weight: group-major per-OC scale, both grids)")
+
+
+def test_conv_and_convtranspose_stay_float_outside_their_layouts():
+    """Same gates as int8: a CT rank-2 weight, a weight read in slot 0, or a
+    weight shared across Conv and MatMul has no single output-channel layout
+    and must stay float with no scale appended."""
+    numpy.random.seed(13)
+    cases = [
+        ("CT rank 2",
+         build("W", numpy.random.randn(4, 6).astype(numpy.float32),
+               [("ConvTranspose", "ct", {"group": 1}, ["x", "W"])])),
+        ("weight in A slot",
+         build("W", numpy.random.randn(4, 6, 3).astype(numpy.float32),
+               [("ConvTranspose", "ct", {"group": 1}, ["W", "x"])])),
+        ("shared Conv+MatMul",
+         build("W", numpy.random.randn(6, 4, 3, 3).astype(numpy.float32),
+               [("Conv", "c", {"group": 1}, ["x", "W"]),
+                ("MatMul", "mm", {}, ["y", "W"])])),
+    ]
+    for label, m in cases:
+        out = quantize(m)
+        assert out.initializers["W"].data_type == TensorProto.FLOAT, label
+        assert "W_scale" not in out.initializers, label
+        print(f"  PASS ({label} stays float)")

@@ -838,3 +838,425 @@ TEST(ConvTransposeTest, ConvStyleWeightRejected) {
     auto out = ct_make_out<float>({1, 1, 10}, d);
     EXPECT_THROW(op->onExecute({x, w}, {out}, 0), std::runtime_error);
 }
+
+// ---- byte (int8 / fp8) weight-only rows -----------------------------------
+//
+// The weight is one byte per value (int8 or fp8 E4M3/E5M2), plus one fp32
+// dequant scale per output channel appended LAST to the node's inputs --
+// [x, W, scale] / [x, W, bias, scale] / [x, W, bias-or-placeholder, snake,
+// scale]. The scale multiplies the finished accumulation before bias/activation
+// (bias is not scaled), exactly like buffer/conv2d.comp's byte kernels.
+// The reference uses the DEQUANTIZED bytes, so the comparison isolates the
+// shader's decode+scale math from quantization noise.
+
+template <typename T>
+bool ct_close_f32(const std::shared_ptr<Tensor<T>> &got,
+                  const torch::Tensor &want, float rtol, float atol) {
+    auto flat = want.cpu().contiguous().flatten();
+    if (got->num_elements() != static_cast<int>(flat.numel())) {
+        LOG_ERROR("ConvTranspose: output has %d elems, reference %lld",
+                  got->num_elements(), static_cast<long long>(flat.numel()));
+        return false;
+    }
+    auto w = flat.accessor<float, 1>();
+    for (int i = 0; i < got->num_elements(); ++i) {
+        float g = 0.0F;
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            g = vkop::core::ITensor::fp16_to_fp32((*got)[i]);
+        } else {
+            g = (*got)[i];
+        }
+        const float e = w[i];
+        const float thr = std::max(std::abs(e) * rtol, atol);
+        if (std::isnan(g) || std::abs(g - e) > thr) {
+            LOG_ERROR("ConvTranspose mismatch at %d: got %f want %f (thr %f)",
+                      i, g, e, thr);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Quantize a float weight [IC, OCG, *K] per output channel (group-major),
+// returning the bytes and the per-OC fp32 scale. `fmt`: "int8", "e4m3", "e5m2".
+struct CtByteWeight {
+    std::vector<int8_t> bytes;
+    std::vector<float> scale;
+};
+
+CtByteWeight ct_byte_quantize(const torch::Tensor &w, int groups,
+                              const std::string &fmt) {
+    // Weight [IC, OCG, *K] with groups split IC: the kernel reads oc = g*OCG+j,
+    // so output channel k = g*OCG + j has its scale over input channels of g.
+    const int ic = static_cast<int>(w.size(0));
+    const int ocg = static_cast<int>(w.size(1));
+    const int oc = ocg * groups;
+    const int icg = ic / groups;
+    auto tw = w.cpu().contiguous().to(torch::kFloat32).reshape(
+        {groups, icg, ocg, -1});
+    // max over icg (and kernel taps) for each (g, j), then flatten [g, j] -> oc.
+    auto amax = tw.abs().amax({1, 3}); // [G, OCG]
+    CtByteWeight out;
+    out.scale.assign(static_cast<size_t>(oc), 0.0F);
+    auto ws = w.cpu().contiguous().to(torch::kFloat32);
+    const bool is_int8 = (fmt == "int8");
+    const float max_finite =
+        fmt == "e5m2" ? 57344.0F : (fmt == "e4m3" ? 448.0F : 127.0F);
+    // Quantize each output channel using its own scale, broadcast over all
+    // input channels and kernel taps of that output channel.
+    auto scale_row = amax / max_finite;
+    auto zero = torch::zeros_like(scale_row);
+    scale_row = torch::where(scale_row == 0, torch::ones_like(scale_row),
+                             scale_row);
+    // Broadcast scale back to [G, ICG, OCG] then to the weight's shape.
+    auto sc_g = scale_row.reshape({groups, 1, ocg});
+    auto sc_full = sc_g.expand({groups, icg, ocg}); // [G, ICG, OCG]
+    // Weight w has shape [IC, OCG, *K] = [G, ICG, OCG, *K].
+    auto wv = w.cpu().contiguous().to(torch::kFloat32).reshape(
+        {groups, icg, ocg, -1});
+    auto sc4 = sc_g.reshape({groups, 1, ocg, 1});
+    auto q = torch::round(wv / sc4).clamp(-max_finite, max_finite);
+    std::vector<int8_t> bytes(static_cast<size_t>(w.numel()), 0);
+    if (is_int8) {
+        auto qi8 = q.to(torch::kInt8).reshape(w.sizes()).contiguous();
+        const auto *p = qi8.data_ptr<int8_t>();
+        bytes.assign(p, p + qi8.numel());
+    } else {
+        auto f8 = (fmt == "e5m2")
+                      ? q.to(c10::ScalarType::Float8_e5m2)
+                      : q.to(c10::ScalarType::Float8_e4m3fn);
+        auto raw = f8.reshape(w.sizes()).contiguous().view(c10::ScalarType::Char);
+        const auto *p = raw.data_ptr<int8_t>();
+        bytes.assign(p, p + raw.numel());
+    }
+    out.bytes = bytes;
+    for (int g = 0; g < groups; ++g) {
+        for (int j = 0; j < ocg; ++j) {
+            out.scale[static_cast<size_t>(g * ocg + j)] =
+                scale_row[g][j].item<float>();
+        }
+    }
+    return out;
+}
+
+// Dequantize bytes back to a float weight [IC, OCG, *K] using the per-OC
+// scale, i.e. what the kernel must compute.
+torch::Tensor ct_byte_dequant(const CtByteWeight &bw,
+                              const std::vector<int> &w_shape, int groups,
+                              const std::string &fmt) {
+    const int ic = w_shape[0];
+    const int ocg = w_shape[1];
+    const int icg = ic / groups;
+    torch::Tensor codes;
+    if (fmt == "int8") {
+        codes = torch::from_blob(
+                    const_cast<int8_t *>(bw.bytes.data()),
+                    {static_cast<int64_t>(bw.bytes.size())},
+                    torch::TensorOptions().dtype(torch::kInt8))
+                    .clone()
+                    .to(torch::kFloat32);
+    } else {
+        auto ch = torch::from_blob(
+                      const_cast<int8_t *>(bw.bytes.data()),
+                      {static_cast<int64_t>(bw.bytes.size())},
+                      torch::TensorOptions().dtype(torch::kInt8))
+                      .clone()
+                      .view(fmt == "e5m2" ? c10::ScalarType::Float8_e5m2
+                                          : c10::ScalarType::Float8_e4m3fn);
+        codes = ch.to(torch::kFloat32);
+    }
+    auto s = torch::from_blob(const_cast<float *>(bw.scale.data()),
+                              {static_cast<int64_t>(bw.scale.size())},
+                              torch::TensorOptions().dtype(torch::kFloat32))
+                 .clone();
+    auto wv = codes.reshape({groups, icg, ocg, -1});
+    auto sc4 = s.reshape({groups, 1, ocg, 1});
+    return (wv * sc4).reshape(
+        std::vector<int64_t>(w_shape.begin(), w_shape.end())).contiguous();
+}
+
+// One byte-weight numeric row. `fmt` in {"int8","e4m3","e5m2"}.
+template <typename T>
+bool ct_byte_case_typed(const torch::Tensor &x, const torch::Tensor &w,
+                        int groups, const std::string &fmt,
+                        const torch::Tensor &bias, bool with_bias,
+                        const std::vector<std::string> &attr_keys,
+                        const std::vector<std::string> &attr_vals,
+                        const torch::Tensor &want, bool fp16) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                          fp16 ? 1 : 0, 0,
+                                          /*backend_buffer=*/true);
+    if (!op) {
+        LOG_ERROR("ConvTranspose: create_from_type returned null");
+        return false;
+    }
+    op->set_runtime_device(d.dev, d.cmdpool);
+    std::unordered_map<std::string, std::string> attrs;
+    for (size_t i = 0; i < attr_keys.size(); ++i) {
+        attrs[attr_keys[i]] = attr_vals[i];
+    }
+    op->setAttribute(attrs);
+
+    auto xin = ct_make<T>(x);
+    ct_upload(xin, d);
+    const CtByteWeight bw = ct_byte_quantize(w, groups, fmt);
+    auto wt = std::make_shared<Tensor<int8_t>>(ct_shape_of(w));
+    wt->fillToCPU(bw.bytes);
+    if (fmt == "e4m3") {
+        wt->set_elem_kind(vkop::core::ElemKind::kFloat8E4M3FN);
+    } else if (fmt == "e5m2") {
+        wt->set_elem_kind(vkop::core::ElemKind::kFloat8E5M2);
+    }
+    ct_upload(wt, d);
+
+    std::vector<std::shared_ptr<vkop::core::ITensor>> inputs{xin, wt};
+    std::shared_ptr<Tensor<T>> bi;
+    if (with_bias) {
+        bi = ct_make<T>(bias);
+        ct_upload(bi, d);
+        inputs.push_back(bi);
+    }
+    auto st = std::make_shared<Tensor<float>>(
+        std::vector<int>{static_cast<int>(bw.scale.size())});
+    st->fillToCPU(bw.scale);
+    ct_upload(st, d);
+    inputs.push_back(st);
+
+    auto out = ct_make_out<T>(ct_shape_of(want), d);
+    op->onExecute(inputs, {out}, 0);
+    ct_run_op(op.get(), d);
+    out->copyToCPU(d.cmdpool);
+
+    // Byte decode is exact (the reference is built from the decoded bytes);
+    // only fp16 output rounding differs, so keep the tolerance tight.
+    const float rtol = fp16 ? 0.02F : 0.005F;
+    const float atol = fp16 ? 0.02F : 0.002F;
+    return ct_close_f32(out, want, rtol, atol);
+}
+
+bool ct_byte_case(const std::vector<int> &in_shape,
+                  const std::vector<int> &w_shape, bool with_bias, int groups,
+                  const std::vector<std::pair<std::string, std::string>> &attrs,
+                  const CtRef &ref, const std::string &fmt, bool fp16) {
+    torch::manual_seed(20260104);
+    auto i64 = [](const std::vector<int> &v) {
+        return std::vector<int64_t>(v.begin(), v.end());
+    };
+    const auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto x = torch::randn(i64(in_shape), opts);
+    auto w = torch::randn(i64(w_shape), opts);
+    const int oc = w_shape[1] * groups;
+    auto bias = torch::randn(std::vector<int64_t>{oc}, opts);
+    auto deq_w = ct_byte_dequant(ct_byte_quantize(w, groups, fmt), w_shape,
+                                 groups, fmt);
+    if (fp16) {
+        x = ct_half_rounded(x);
+        bias = ct_half_rounded(bias);
+        deq_w = ct_half_rounded(deq_w);
+    }
+    auto want = ref(x, deq_w, with_bias ? bias : torch::Tensor());
+    if (!want.defined()) {
+        LOG_ERROR("ConvTranspose: reference produced nothing");
+        return false;
+    }
+    std::vector<std::string> keys, vals;
+    for (const auto &kv : attrs) {
+        keys.push_back(kv.first);
+        vals.push_back(kv.second);
+    }
+    return fp16 ? ct_byte_case_typed<uint16_t>(x, w, groups, fmt, bias,
+                                               with_bias, keys, vals, want,
+                                               true)
+                : ct_byte_case_typed<float>(x, w, groups, fmt, bias, with_bias,
+                                            keys, vals, want, false);
+}
+
+void ct_row_byte(bool fp16) {
+    for (const std::string fmt : {"int8", "e4m3", "e5m2"}) {
+        // 1-D plain, bias, rank-3 weight [IC, OCG, K].
+        EXPECT_TRUE(ct_byte_case({2, 3, 8}, {3, 4, 3}, /*with_bias=*/true, 1,
+                                 {{"strides", ct_list({1})},
+                                  {"pads", ct_list({0, 0})},
+                                  {"group", "1"}},
+                                 ct_ref_1d(1, 0, 0, 1), fmt, fp16))
+            << fmt;
+        // 1-D stride 2 with output_padding, no bias.
+        EXPECT_TRUE(ct_byte_case({1, 4, 6}, {4, 8, 4}, /*with_bias=*/false, 1,
+                                 {{"strides", ct_list({2})},
+                                  {"pads", ct_list({1, 1})},
+                                  {"output_padding", ct_list({1})},
+                                  {"group", "1"}},
+                                 ct_ref_1d(2, 1, 1, 1), fmt, fp16))
+            << fmt;
+        // 1-D depthwise (BigVGAN upsampler shape), bias.
+        const int C = 6;
+        EXPECT_TRUE(ct_byte_case({1, C, 9}, {C, 1, 4}, /*with_bias=*/true, C,
+                                 {{"strides", ct_list({2})},
+                                  {"pads", ct_list({1, 1})},
+                                  {"output_padding", ct_list({1})},
+                                  {"group", std::to_string(C)}},
+                                 ct_ref_1d(2, 1, 1, C), fmt, fp16))
+            << fmt;
+        // 1-D grouped 1 < G < IC.
+        EXPECT_TRUE(ct_byte_case({2, 4, 7}, {4, 3, 3}, /*with_bias=*/true, 2,
+                                 {{"strides", ct_list({2})},
+                                  {"pads", ct_list({0, 0})},
+                                  {"output_padding", ct_list({0})},
+                                  {"group", "2"}},
+                                 ct_ref_1d(2, 0, 0, 2), fmt, fp16))
+            << fmt;
+        // 2-D grouped, bias + output_padding.
+        EXPECT_TRUE(ct_byte_case({1, 4, 4, 3}, {4, 2, 3, 3}, /*with_bias=*/true,
+                                 2,
+                                 {{"strides", ct_list({2, 2})},
+                                  {"pads", ct_list({1, 1, 1, 1})},
+                                  {"output_padding", ct_list({1, 1})},
+                                  {"group", "2"}},
+                                 ct_ref_2d(2, 1, 1, 2, 1), fmt, fp16))
+            << fmt;
+    }
+}
+
+// Byte weight + Snake epilogue (the audio VAE's fused upsampler): the scale is
+// appended after the [2, OC] table, i.e. [x, W, bias-or-placeholder, snake,
+// scale], and bias is not scaled.
+template <typename T>
+bool ct_byte_snake_typed(const torch::Tensor &x, const torch::Tensor &w,
+                         int groups, const std::string &fmt,
+                         const torch::Tensor &bias, bool with_bias,
+                         const torch::Tensor &alpha, const torch::Tensor &ib,
+                         const std::vector<std::string> &attr_keys,
+                         const std::vector<std::string> &attr_vals,
+                         const torch::Tensor &want, bool fp16) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                          fp16 ? 1 : 0, 0,
+                                          /*backend_buffer=*/true);
+    if (!op) return false;
+    op->set_runtime_device(d.dev, d.cmdpool);
+    std::unordered_map<std::string, std::string> attrs;
+    for (size_t i = 0; i < attr_keys.size(); ++i) {
+        attrs[attr_keys[i]] = attr_vals[i];
+    }
+    attrs["activation"] = "Snake";
+    op->setAttribute(attrs);
+
+    auto xin = ct_make<T>(x);
+    ct_upload(xin, d);
+    const CtByteWeight bw = ct_byte_quantize(w, groups, fmt);
+    auto wt = std::make_shared<Tensor<int8_t>>(ct_shape_of(w));
+    wt->fillToCPU(bw.bytes);
+    if (fmt == "e4m3") {
+        wt->set_elem_kind(vkop::core::ElemKind::kFloat8E4M3FN);
+    } else if (fmt == "e5m2") {
+        wt->set_elem_kind(vkop::core::ElemKind::kFloat8E5M2);
+    }
+    ct_upload(wt, d);
+    std::vector<std::shared_ptr<vkop::core::ITensor>> inputs{xin, wt};
+    std::shared_ptr<Tensor<T>> bi;
+    if (with_bias) {
+        bi = ct_make<T>(bias);
+        ct_upload(bi, d);
+        inputs.push_back(bi);
+    } else {
+        inputs.push_back(nullptr);
+    }
+    auto params_t = torch::stack(
+        {alpha.contiguous().flatten(), ib.contiguous().flatten()}, 0);
+    auto params = ct_make<T>(params_t);
+    ct_upload(params, d);
+    inputs.push_back(params);
+    auto st = std::make_shared<Tensor<float>>(
+        std::vector<int>{static_cast<int>(bw.scale.size())});
+    st->fillToCPU(bw.scale);
+    ct_upload(st, d);
+    inputs.push_back(st);
+
+    auto out = ct_make_out<T>(ct_shape_of(want), d);
+    op->onExecute(inputs, {out}, 0);
+    ct_run_op(op.get(), d);
+    out->copyToCPU(d.cmdpool);
+    const float rtol = fp16 ? 0.02F : 0.01F;
+    const float atol = fp16 ? 0.02F : 0.002F;
+    return ct_close_f32(out, want, rtol, atol);
+}
+
+void ct_row_byte_snake(bool fp16) {
+    for (const std::string fmt : {"int8", "e4m3", "e5m2"}) {
+        torch::manual_seed(20260105);
+        auto i64 = [](const std::vector<int> &v) {
+            return std::vector<int64_t>(v.begin(), v.end());
+        };
+        const auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        for (const bool with_bias : {false, true}) {
+            const int C = 6;
+            const std::vector<int> x_shape{1, C, 12};
+            const std::vector<int> w_shape{C, 1, 5};
+            auto x = torch::randn(i64(x_shape), opts);
+            auto w = torch::randn(i64(w_shape), opts);
+            auto bias = torch::randn(std::vector<int64_t>{C}, opts);
+            auto alpha = torch::randn(std::vector<int64_t>{1, C, 1}, opts);
+            auto ib = torch::randn(std::vector<int64_t>{1, C, 1}, opts);
+            auto deq_w =
+                ct_byte_dequant(ct_byte_quantize(w, C, fmt), w_shape, C, fmt);
+            if (fp16) {
+                x = ct_half_rounded(x);
+                bias = ct_half_rounded(bias);
+                alpha = ct_half_rounded(alpha);
+                ib = ct_half_rounded(ib);
+                deq_w = ct_half_rounded(deq_w);
+            }
+            auto base = torch::conv_transpose1d(
+                x, deq_w, with_bias ? bias : torch::Tensor(),
+                torch::IntArrayRef({2}), torch::IntArrayRef({1}),
+                torch::IntArrayRef({0}), C, torch::IntArrayRef({1}));
+            auto want = base + torch::pow(torch::sin(alpha * base), 2) * ib;
+            std::vector<std::string> keys{
+                "strides", "pads", "group"};
+            std::vector<std::string> vals{
+                ct_list({2}), ct_list({1, 1}), std::to_string(C)};
+            bool ok = fp16 ? ct_byte_snake_typed<uint16_t>(
+                                 x, w, C, fmt, bias, with_bias, alpha, ib, keys,
+                                 vals, want, true)
+                           : ct_byte_snake_typed<float>(
+                                 x, w, C, fmt, bias, with_bias, alpha, ib, keys,
+                                 vals, want, false);
+            EXPECT_TRUE(ok) << fmt << " bias=" << with_bias;
+        }
+    }
+}
+
+TEST(ConvTransposeTest, ByteWeightFp32) { ct_row_byte(false); }
+TEST(ConvTransposeTest, ByteWeightFp16) { ct_row_byte(true); }
+TEST(ConvTransposeTest, ByteWeightSnakeFp32) { ct_row_byte_snake(false); }
+TEST(ConvTransposeTest, ByteWeightSnakeFp16) { ct_row_byte_snake(true); }
+
+// Byte weight validation: scale must be an fp32 1-D OC table appended last,
+// and a byte weight without a scale slot must throw.
+TEST(ConvTransposeTest, ByteWeightScaleValidationThrows) {
+    CtDev d;
+    auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE, 0,
+                                          0, /*backend_buffer=*/true);
+    ASSERT_NE(op, nullptr);
+    op->set_runtime_device(d.dev, d.cmdpool);
+    op->setAttribute({{"strides", ct_list({1})}, {"group", "1"}});
+    auto x = ct_make<float>(torch::zeros({1, 2, 4}));
+    auto wi = std::make_shared<Tensor<int8_t>>(std::vector<int>{2, 3, 3});
+    wi->fillToCPU(std::vector<int8_t>(2 * 3 * 3, 1));
+    ct_upload(x, d);
+    ct_upload(wi, d);
+    auto out = ct_make_out<float>({1, 3, 6}, d);
+    // No scale at all.
+    EXPECT_THROW(op->onExecute({x, wi}, {out}, 0), std::runtime_error);
+    // Scale of the wrong dtype.
+    auto hs = std::make_shared<Tensor<uint16_t>>(std::vector<int>{3});
+    hs->fillToCPU(std::vector<uint16_t>(3, 0x3C00));
+    ct_upload(hs, d);
+    EXPECT_THROW(op->onExecute({x, wi, hs}, {out}, 0), std::runtime_error);
+    // Scale of the wrong length.
+    auto short_s = std::make_shared<Tensor<float>>(std::vector<int>{2});
+    short_s->fillToCPU(std::vector<float>(2, 1.0F));
+    ct_upload(short_s, d);
+    EXPECT_THROW(op->onExecute({x, wi, short_s}, {out}, 0), std::runtime_error);
+}

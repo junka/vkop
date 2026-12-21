@@ -21,7 +21,7 @@ namespace convtranspose {
 // Push constant block for shaders/buffer/convtranspose.comp. Field order and
 // types must match the GLSL block exactly (it is declared field-for-field).
 //
-// 31 ints = 124 bytes, still inside the 128-byte push-constant limit.
+// 32 ints = 128 bytes, exactly the push-constant limit.
 //
 // The D fields carry a 1-D or 2-D convolution the same way Conv2dBuffer does:
 // a 1-D ConvTranspose ([N,C,L] / [C,Cout/g,K]) is ID = IH = KD = KH = 1 with
@@ -58,12 +58,15 @@ struct alignas(16) ConvTransposePC {
     // per output channel, table in binding 4 laid out [2, OC]: alpha row then
     // ib row).
     int activation;
+    // Weight format bits: bit 0 = one byte per value (int8 or fp8) with a
+    // per-output-channel fp32 scale in binding 5; bit 1 = fp8 grid; bit 2 =
+    // fp8 E5M2 (else E4M3). 0 = the graph's float weight storage.
+    int weight_flags;
 };
-// 31 ints = 124 B of fields, rounded to 128 by alignas(16) (Conv2dBufferPC
-// carries the same tail padding). The push-constant range covers the fields;
-// the padding bytes are never read by the shader.
+// 32 ints = 128 B of fields (alignas(16) adds nothing more). The
+// push-constant range covers the fields.
 static_assert(sizeof(ConvTransposePC) == 128,
-              "ConvTransposePC is 31 ints + alignas(16) tail padding");
+              "ConvTransposePC is 32 ints = 128 bytes");
 static_assert(offsetof(ConvTransposePC, ocg) == 92,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, icg) == 96,
@@ -79,6 +82,8 @@ static_assert(offsetof(ConvTransposePC, crop_begin) == 112,
 static_assert(offsetof(ConvTransposePC, crop_end) == 116,
               "ConvTransposePC field order drifted from the GLSL block");
 static_assert(offsetof(ConvTransposePC, activation) == 120,
+              "ConvTransposePC field order drifted from the GLSL block");
+static_assert(offsetof(ConvTransposePC, weight_flags) == 124,
               "ConvTransposePC field order drifted from the GLSL block");
 
 } // namespace convtranspose
@@ -111,6 +116,7 @@ class ConvTransposeBuffer : public BufferFactory {
                             DESCRIPTOR_TYPE_STORAGE, // weight
                             DESCRIPTOR_TYPE_STORAGE, // bias (or placeholder)
                             DESCRIPTOR_TYPE_STORAGE, // Snake [2, OC] (or placeholder)
+                            DESCRIPTOR_TYPE_STORAGE, // dequant scale [OC] (or placeholder)
                         },
                         sizeof(convtranspose::ConvTransposePC), fp16) {}
 
@@ -231,13 +237,20 @@ class ConvTransposeBuffer : public BufferFactory {
         if (outputs.empty() || !outputs[0]) {
             throw std::runtime_error("ConvTranspose: no output bound");
         }
-        // This kernel decodes float storage only (there is no int8/fp8
-        // weight-only route here), so a byte payload would be read as half
-        // exponents and produce plausible garbage.
+        // input 0 (the activation) is a float tensor in every route; the
+        // weight is either a float tensor in the graph's storage or a
+        // weight-only byte payload (int8 or fp8) paired with a per-output-
+        // channel fp32 scale appended last. Reject any other kind rather than
+        // reading exponents as data.
         core::require_float_elem(inputs[0]->elem_kind(), "ConvTranspose",
                                  "input 0");
-        core::require_float_elem(inputs[1]->elem_kind(), "ConvTranspose",
-                                 "input 1");
+        const core::ElemKind wkind = inputs[1]->elem_kind();
+        const bool weight_fp8 = wkind == core::ElemKind::kFloat8E4M3FN ||
+                                wkind == core::ElemKind::kFloat8E5M2;
+        const bool weight_byte = wkind == core::ElemKind::kInt8 || weight_fp8;
+        if (!weight_byte) {
+            core::require_float_elem(wkind, "ConvTranspose", "input 1");
+        }
 
         const std::vector<int> in_shape = inputs[0]->getShape();
         const std::vector<int> w_shape = inputs[1]->getShape();
@@ -463,7 +476,27 @@ class ConvTransposeBuffer : public BufferFactory {
             }
         }
 
-        const bool has_bias = inputs.size() > 2 && inputs[2] != nullptr;
+        // Input layout:
+        //   float    : [x, W, (bias)?] or, with Snake,
+        //              [x, W, (bias-or-placeholder), snake_params]
+        //   byte     : the same list with the fp32 dequant scale appended LAST:
+        //              [x, W, scale], [x, W, bias, scale],
+        //              [x, W, (bias-or-placeholder), snake_params, scale]
+        // A byte weight's scale slot is the last input; input 2 is a bias only
+        // when it is not the scale slot (i.e. there is a later scale input)
+        // and is non-null. With Snake at input 3, input 2 is the bias slot
+        // (possibly a placeholder) in both forms.
+        const size_t scale_index =
+            weight_byte ? inputs.size() - 1 : static_cast<size_t>(-1);
+        if (weight_byte && inputs.size() < 3) {
+            throw std::runtime_error(
+                "ConvTranspose: byte weight " + std::to_string(inputs.size()) +
+                " input(s); expected [x, W, scale] at minimum");
+        }
+        const size_t base_inputs =
+            weight_byte ? inputs.size() - 1 : inputs.size();
+        const bool has_bias =
+            base_inputs > 2 && inputs[2] != nullptr;
         if (has_bias) {
             const std::vector<int> b_shape = inputs[2]->getShape();
             if (b_shape.size() != 1 || b_shape[0] != OC) {
@@ -474,6 +507,25 @@ class ConvTransposeBuffer : public BufferFactory {
             core::require_float_elem(inputs[2]->elem_kind(), "ConvTranspose",
                                      "input 2 (bias)");
         }
+        if (weight_byte) {
+            const auto &st = inputs[scale_index];
+            if (!st) {
+                throw std::runtime_error(
+                    "ConvTranspose: byte weight needs a dequant scale input");
+            }
+            if (st->elem_kind() != core::ElemKind::kFloat32) {
+                throw std::runtime_error(
+                    "ConvTranspose: byte weight dequant scale must be float32, "
+                    "got " + std::string(core::elem_name(st->elem_kind())));
+            }
+            const std::vector<int> s_shape = st->getShape();
+            if (s_shape.size() != 1 || s_shape[0] != OC) {
+                throw std::runtime_error(
+                    "ConvTranspose: dequant scale must be 1-D with OC=" +
+                    std::to_string(OC) + " entries, got " +
+                    std::to_string(s_shape.size()) + "-D");
+            }
+        }
 
         // Snake activation: input 3 is the per-channel [2, OC] table (alpha
         // row then ib row). It must be stored in the same element format as
@@ -481,7 +533,7 @@ class ConvTransposeBuffer : public BufferFactory {
         // so an fp32 table beside fp16 data would be read at half density.
         const bool has_snake = activation_ == 8;
         if (has_snake) {
-            if (inputs.size() <= 3 || inputs[3] == nullptr) {
+            if (base_inputs <= 3 || inputs[3] == nullptr) {
                 throw std::runtime_error(
                     "ConvTranspose: activation=Snake needs the [2, OC] "
                     "parameter table at input 3");
@@ -550,6 +602,17 @@ class ConvTransposeBuffer : public BufferFactory {
             // active; same placeholder rule as the bias binding.
             objs_.emplace_back(dummy_buffer_);
         }
+        if (weight_byte) {
+            dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto tag) {
+                using T = decltype(tag);
+                bind_ssbo<T>(inputs[scale_index], /*is_output=*/false);
+            });
+        } else {
+            // Binding 5 is declared in the shader whether or not a byte weight
+            // is bound; the shader never reads it when weight_flags bit 0 is
+            // clear.
+            objs_.emplace_back(dummy_buffer_);
+        }
 
         // The kernel is 3-D; a 1-D/2-D conv compresses into it by putting the
         // spatial axes W (always) and H (2-D only) with the D axis at 1.
@@ -592,6 +655,10 @@ class ConvTransposeBuffer : public BufferFactory {
             pc.crop_end = crop_end[0] & 0xFFFF;
         }
         pc.activation = activation_;
+        pc.weight_flags = weight_byte
+                              ? (1 | (weight_fp8 ? 2 : 0) |
+                                 (wkind == core::ElemKind::kFloat8E5M2 ? 4 : 0))
+                              : 0;
 
         submit(&pc, UP_DIV(total, 256), 1, 1);
     }

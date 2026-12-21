@@ -869,9 +869,17 @@ class Conv2dBuffer : public BufferFactory {
         }
 
         if (weight_int8) {
-            // Scale is fp32 in the optimizer, but the runtime may upload it as
-            // fp16 when the graph is fp16; bind by its own dtype. The shader
-            // reads it via BUF_LOAD (dtype-aware).
+            // The shader reads the scale as raw fp32 (uintBitsToFloat), and
+            // the optimizer / imported-QDQ fold both emit a FLOAT table even
+            // in an fp16 graph. Refuse anything else rather than reading half
+            // words as floats.
+            if (scale_index >= inputs.size() || !inputs[scale_index] ||
+                inputs[scale_index]->elem_kind() !=
+                    core::ElemKind::kFloat32) {
+                throw std::runtime_error(
+                    "vkop: Conv byte-weight dequant scale must be a float32 "
+                    "table appended as the last input");
+            }
             dispatch_by_dtype(inputs[scale_index]->dtype(), [&](auto type_tag) {
                 using T = decltype(type_tag);
                 bind_ssbo<T>(inputs[scale_index], /*is_output=*/false); // scale

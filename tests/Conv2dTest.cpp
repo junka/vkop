@@ -6,6 +6,7 @@
 #include <type_traits>
 #include <vector>
 #include <cassert>
+#include <cstring>
 
 #include "core/Tensor.hpp"
 #include "include/logger.hpp"
@@ -770,6 +771,195 @@ TEST(Conv2dTest, Conv2dFp8WeightOnlyBuffer) {
                 << "shape " << input_shape[0] << "x" << input_shape[1] << "x"
                 << input_shape[2] << "x" << input_shape[3] << " k"
                 << kernel_size << " " << (e5m2 ? "e5m2" : "e4m3");
+        }
+    }
+}
+// fp16 buffer-backend byte-weight Conv2d. The dequant scale is an fp32 table
+// even in an fp16 graph (the optimizer emits FLOAT), so the shader reads it
+// with uintBitsToFloat(uScale.data[oc]) at fp32 density while the activation,
+// bias and output are half. That is the exact mismatch the fp32-only
+// Conv2dInt8Test could not see; this one pins the fp16 build of both the
+// element path and the register-blocked 3x3 path.
+class Conv2dByteFp16Test : public TestCase<uint16_t> {
+  public:
+    std::unordered_map<std::string, std::string> attributes;
+    std::shared_ptr<Tensor<uint16_t>> input;
+    std::shared_ptr<Tensor<uint16_t>> bias_data_;
+    std::shared_ptr<Tensor<float>> scale_data_;
+    std::shared_ptr<Tensor<int8_t>> weight_data_;
+    std::shared_ptr<Tensor<uint16_t>> output;
+
+    Conv2dByteFp16Test(const std::vector<int> &input_shape, int kernel_size,
+                       int stride, int pad, int group, int dilation,
+                       int feature_size, bool fp8, bool e5m2)
+        : TestCase<uint16_t>("Conv2d"), input_shape_(input_shape),
+          kernel_size_(kernel_size), stride_(stride), pad_(pad),
+          group_(group), dilation_(dilation), feature_size_(feature_size),
+          fp8_(fp8), e5m2_(e5m2) {
+        attributes = {{"strides", std::to_string(stride_)},
+                      {"pads", std::to_string(pad_)},
+                      {"dilations", std::to_string(dilation_)},
+                      {"group", std::to_string(group_)},
+                      {"kernel_shape", std::to_string(kernel_size_)}};
+        initTestData();
+    }
+
+    bool
+    verify_output(const std::unique_ptr<vkop::ops::Operator> &op, int idx,
+                  const std::shared_ptr<vkop::core::ITensor> &output,
+                  const std::shared_ptr<vkop::core::ITensor> &expect) override {
+        auto out = vkop::core::as_tensor<uint16_t>(output);
+        auto exp = vkop::core::as_tensor<uint16_t>(expect);
+        for (int i = 0; i < out->num_elements(); i++) {
+            float ov = vkop::core::ITensor::fp16_to_fp32((*out)[i]);
+            float ev = vkop::core::ITensor::fp16_to_fp32((*exp)[i]);
+            if (std::isnan(ov)) {
+                LOG_ERROR("byte fp16 Conv NaN at %d, expected %f", i, ev);
+                return false;
+            }
+            float threshold = std::max(0.05F, std::abs(ev) * 0.05F);
+            if (std::abs(ov - ev) > threshold) {
+                LOG_ERROR("byte fp16 Conv Fail (%d): %f vs %f (thr %f)", i, ov,
+                          ev, threshold);
+                return false;
+            }
+        }
+        return true;
+    }
+
+  private:
+    std::vector<int> input_shape_;
+    int kernel_size_, stride_, pad_, group_, dilation_, feature_size_;
+    bool fp8_, e5m2_;
+
+    void initTestData() {
+        torch::manual_seed(42);
+        auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+        auto torch_input = torch::randn(
+            {input_shape_[0], input_shape_[1], input_shape_[2],
+             input_shape_[3]}, opts);
+        auto torch_weight = torch::randn(
+            {feature_size_, input_shape_[1] / group_, kernel_size_,
+             kernel_size_}, opts);
+        auto torch_bias = torch::randn({feature_size_}, opts);
+
+        // Round the activation and bias to half exactly as the GPU will see
+        // them, then build both sides from those half values.
+        torch_input = torch_input.to(torch::kFloat16).to(torch::kFloat32);
+        torch_bias = torch_bias.to(torch::kFloat16).to(torch::kFloat32);
+
+        input = std::make_shared<Tensor<uint16_t>>(input_shape_);
+        {
+            auto t = torch_input.to(torch::kFloat16).contiguous().flatten();
+            const auto *p = reinterpret_cast<const uint16_t *>(
+                t.data_ptr<at::Half>());
+            input->fillToCPU(std::vector<uint16_t>(p, p + t.numel()));
+        }
+        bias_data_ = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{feature_size_});
+        {
+            auto t = torch_bias.to(torch::kFloat16).contiguous().flatten();
+            const auto *p = reinterpret_cast<const uint16_t *>(
+                t.data_ptr<at::Half>());
+            bias_data_->fillToCPU(std::vector<uint16_t>(p, p + t.numel()));
+        }
+
+        const int oc = feature_size_;
+        auto flat_w = torch_weight.reshape({oc, -1});
+        auto amax = std::get<0>(flat_w.abs().max(1));
+        const float max_finite =
+            fp8_ ? (e5m2_ ? 57344.0F : 448.0F) : 127.0F;
+        auto scale = amax / max_finite;
+        scale = torch::where(scale == 0, torch::ones_like(scale), scale);
+        auto scale_b = scale.reshape({-1, 1});
+        auto q = torch::round(flat_w / scale_b).clamp(-max_finite, max_finite);
+
+        torch::Tensor dequant_flat;
+        weight_data_ = std::make_shared<Tensor<int8_t>>(
+            std::vector<int>{feature_size_, input_shape_[1] / group_,
+                             kernel_size_, kernel_size_});
+        if (!fp8_) {
+            auto qi8 = q.to(torch::kInt8).contiguous();
+            const auto *p = qi8.data_ptr<int8_t>();
+            weight_data_->fillToCPU(
+                std::vector<int8_t>(p, p + qi8.numel()));
+            dequant_flat = qi8.to(torch::kFloat32) * scale_b;
+        } else {
+            auto codes = (e5m2_ ? q.to(c10::ScalarType::Float8_e5m2)
+                                : q.to(c10::ScalarType::Float8_e4m3fn));
+            auto raw = codes.contiguous().view(c10::ScalarType::Char);
+            const auto *p = raw.data_ptr<int8_t>();
+            weight_data_->fillToCPU(
+                std::vector<int8_t>(p, p + raw.numel()));
+            weight_data_->set_elem_kind(
+                e5m2_ ? vkop::core::ElemKind::kFloat8E5M2
+                      : vkop::core::ElemKind::kFloat8E4M3FN);
+            dequant_flat = codes.to(torch::kFloat32) * scale_b;
+        }
+        auto dequant_weight = dequant_flat.reshape(torch_weight.sizes());
+        auto torch_output = torch::conv2d(
+            torch_input, dequant_weight, torch_bias,
+            torch::IntArrayRef({stride_, stride_}),
+            torch::IntArrayRef({pad_, pad_}),
+            torch::IntArrayRef({dilation_, dilation_}), group_);
+
+        std::vector<int> output_shape;
+        for (int i = 0; i < torch_output.dim(); i++) {
+            output_shape.push_back(torch_output.size(i));
+        }
+        output = std::make_shared<Tensor<uint16_t>>(output_shape);
+        {
+            auto t = torch_output.to(torch::kFloat16).contiguous().flatten();
+            const auto *p = reinterpret_cast<const uint16_t *>(
+                t.data_ptr<at::Half>());
+            output->fillToCPU(std::vector<uint16_t>(p, p + t.numel()));
+        }
+
+        scale_data_ = std::make_shared<Tensor<float>>(
+            std::vector<int>{feature_size_});
+        auto cpu_scale = scale.cpu().contiguous().flatten();
+        std::vector<float> svec(cpu_scale.numel());
+        std::memcpy(svec.data(), cpu_scale.data_ptr<float>(),
+                    cpu_scale.numel() * sizeof(float));
+        scale_data_->fillToCPU(svec);
+    }
+};
+
+TEST(Conv2dTest, Conv2dByteWeightFp16Buffer) {
+    // Buffer-backend int8/fp8 byte-weight Conv2d with fp16 activations.
+    const char *env = std::getenv("VKOP_BUFFER_BACKEND");
+    if (!env || env[0] != '1') {
+        GTEST_SKIP() << "byte-weight Conv2d is buffer-backend only; set "
+                        "VKOP_BUFFER_BACKEND=1";
+    }
+    std::vector<std::tuple<std::vector<int>, int, int, int, int, int, int>>
+        cases = {
+            {{1, 10, 7, 7}, 2, 1, 0, 5, 1, 5},     // element path
+            {{1, 32, 20, 20}, 3, 1, 1, 1, 1, 32},  // blocked 3x3, tail chunk
+            {{1, 8, 12, 32}, 3, 1, 1, 1, 1, 8},    // blocked 3x3, even chunks
+            {{2, 4, 10, 10}, 3, 2, 1, 1, 1, 8},    // stride 2, element path
+        };
+    for (const auto &tc : cases) {
+        auto [input_shape, kernel_size, stride, pad, group, dilation,
+              feature_size] = tc;
+        for (const bool fp8 : {false, true}) {
+            for (const bool e5m2 : {false, true}) {
+                if (!fp8 && e5m2) {
+                    continue;
+                }
+                Conv2dByteFp16Test t(input_shape, kernel_size, stride, pad,
+                                     group, dilation, feature_size, fp8, e5m2);
+                EXPECT_TRUE(t.run_test(
+                    {t.input, t.weight_data_, t.bias_data_, t.scale_data_},
+                    {t.output}, [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                        auto *conv_op = dynamic_cast<Conv2d *>(op.get());
+                        ASSERT_NE(conv_op, nullptr);
+                        conv_op->setAttribute(t.attributes);
+                    }))
+                    << "shape " << input_shape[1] << "x" << input_shape[2]
+                    << "x" << input_shape[3] << " k" << kernel_size << " "
+                    << (fp8 ? (e5m2 ? "e5m2" : "e4m3") : "int8");
+            }
         }
     }
 }
