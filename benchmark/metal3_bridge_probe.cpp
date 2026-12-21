@@ -1,7 +1,8 @@
 // Checks core/Metal3Bridge's decode GEMV on vkop buffers against the CPU and
-// times it (dense fp16 / bf16, int8 W8A16 + per-column fp32 scale, SwiGLU,
-// M = 1..8). Completion is observed through the bridge's timeline semaphore
-// with vkWaitSemaphores, i.e. the Metal -> Vulkan path.
+// times it (dense fp16 / bf16, int8 W8A16 + per-column fp32 scale, fp8
+// e4m3fn / e5m2 with the same scale contract, SwiGLU, M = 1..8). Completion is
+// observed through the bridge's timeline semaphore with vkWaitSemaphores, i.e.
+// the Metal -> Vulkan path.
 //
 // Build (after `cmake --build build -j6 --target vkop`):
 //   /usr/bin/clang++ -O2 -std=gnu++17 -fobjc-arc \
@@ -45,6 +46,14 @@ static uint16_t to_f16(float v) {
     memcpy(&h, &f, 2);
     return h;
 }
+// Same bit decode as kGemvSrc's dec_byte: e4m3fn moves the sign to half bit
+// 15, the rest up 7 places and scales by 2^8 (the two exponent biases differ
+// by 8); e5m2 is the high byte of a half. Both are exact for finite bytes,
+// subnormals included.
+static float dec_e4m3(uint8_t b) {
+    return from_f16(uint16_t(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7))) * 256.0f;
+}
+static float dec_e5m2(uint8_t b) { return from_f16(uint16_t(b) << 8); }
 
 int main() {
     Logger::getInstance().setLevel(LOG_ERROR);
@@ -98,7 +107,9 @@ int main() {
     struct Case {
         const char *name;
         int M, N, K;
-        int fmt;       // 0 dense fp16, 1 int8 + per-column fp32 scale
+        // 0 dense fp16, 1 int8, 2 fp8 e4m3fn, 3 fp8 e5m2; 1..3 carry a
+        // per-column fp32 scale.
+        int fmt;
         bool swiglu;
     };
     const Case cases[] = {
@@ -112,6 +123,14 @@ int main() {
         {"int8 down", 1, 2048, 6144, 1, false},
         {"int8 swiglu", 1, 6144, 2048, 1, true},
         {"int8 M=4", 4, 2048, 2048, 1, false},
+        {"e4m3 q/k/v/o", 1, 2048, 2048, 2, false},
+        {"e4m3 gate/up", 1, 6144, 2048, 2, false},
+        {"e4m3 down", 1, 2048, 6144, 2, false},
+        {"e4m3 swiglu", 1, 6144, 2048, 2, true},
+        {"e4m3 M=4", 4, 2048, 2048, 2, false},
+        {"e5m2 q/k/v/o", 1, 2048, 2048, 3, false},
+        {"e5m2 gate/up", 1, 6144, 2048, 3, false},
+        {"e5m2 swiglu", 1, 6144, 2048, 3, true},
     };
     std::mt19937 rng(7);
     for (const auto &cs : cases) {
@@ -144,16 +163,36 @@ int main() {
             B = std::make_shared<VulkanBuffer>(dev, b_elems, use, local);
             S = std::make_shared<VulkanBuffer>(dev, size_t(N) * 4, use, local);
             bf.resize(b_elems);
-            std::vector<int8_t> b8(b_elems);
-            for (size_t i = 0; i < b_elems; ++i) b8[i] = int8_t(int(rng() % 255) - 127);
+            std::vector<uint8_t> b8(b_elems);
+            if (cs.fmt == 1) {
+                for (size_t i = 0; i < b_elems; ++i) b8[i] = uint8_t(int(rng() % 255) - 127);
+            } else {
+                // Uniform over the finite e4m3fn / e5m2 byte space. e5m2's
+                // exponent is capped at 18 (|v| <= 14): a uniform byte puts
+                // 2^15-magnitude weights in most columns and the fp16 output
+                // then overflows -- a data artifact, not a kernel bug.
+                for (size_t i = 0; i < b_elems; ++i) {
+                    uint8_t v;
+                    do {
+                        v = uint8_t(rng());
+                    } while (cs.fmt == 2 ? (v & 0x7Fu) == 0x7Fu
+                                         : ((v >> 2) & 0x1Fu) > 18);
+                    b8[i] = v;
+                }
+            }
             upload(B, b8.data(), b8.size());
             std::vector<float> sv(N);
             for (int j = 0; j < N; ++j)
                 sv[j] = std::ldexp(1.0f, -int(rng() % 7) - 6);  // 2^-6 .. 2^-12
             upload(S, sv.data(), sv.size() * 4);
             for (int k = 0; k < K; ++k)
-                for (int j = 0; j < N; ++j)
-                    bf[size_t(k) * N + j] = float(b8[size_t(k) * N + j]) * sv[j];
+                for (int j = 0; j < N; ++j) {
+                    const uint8_t v = b8[size_t(k) * N + j];
+                    const float w = cs.fmt == 1
+                                        ? float(int(v) - ((v & 0x80u) ? 256 : 0))
+                                        : cs.fmt == 2 ? dec_e4m3(v) : dec_e5m2(v);
+                    bf[size_t(k) * N + j] = w * sv[j];
+                }
         }
         std::vector<uint16_t> zero(size_t(M) * No, 0);
         upload(C, zero.data(), zero.size() * 2);

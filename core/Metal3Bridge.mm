@@ -282,16 +282,79 @@ inline void st4(device T16 *p, float4 v) {
 #endif
 }
 
+// fp8 (E4M3) cache: one byte per element, decoded with the same bit trick as
+// kGemvSrc's FMT 1 and the same values as the Vulkan codec
+// (kv_cache_quant.comp e4m3_decode, subnormals and -0 included). KVF8 makes
+// K/V byte pointers; their strides stay element counts, which for a byte cache
+// is the byte count.
+// The half the bit trick lands on is the cache value times 2^-8 (E4M3's bias
+// is 8 below the half one), so the *2^8 is folded into the K score scale and
+// into V's one O scale instead of costing a multiply per element.
+inline float f8d(uint b) {
+    return float(as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7))));
+}
+inline float4 ld4f8(device const uchar *p) {
+    const uint w = *(device const uint *)p;
+    return float4(f8d(w & 0xFFu), f8d((w >> 8) & 0xFFu), f8d((w >> 16) & 0xFFu),
+                  f8d(w >> 24));
+}
+// fp32 -> E4M3 byte, round-to-nearest-even, saturating at 0x7e (0x7f is Inf /
+// NaN). A line-for-line port of kv_cache_quant.comp's e4m3_encode, so a row
+// this kernel writes is bit-identical to one the Vulkan append writes; the
+// input is already divided by the per-tensor cache scale.
+inline uint f8e(float x) {
+    const uint sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float a = fabs(x);
+    uint code;
+    if (a >= 0.015625f) {
+        const uint bits = as_type<uint>(a);
+        int e32 = int((bits >> 23u) & 0xFFu) - 127;
+        const float frac = a / as_type<float>(uint(e32 + 127) << 23u) - 1.0f;
+        int m_i = int(rint(frac * 8.0f));
+        if (m_i >= 8) {
+            m_i = 0;
+            e32 += 1;
+        }
+        const int e_code = e32 + 7;
+        code = (e_code > 15) ? 0x7Eu : ((uint(e_code) << 3u) | uint(m_i));
+    } else {
+        code = uint(rint(a / 0.001953125f));
+    }
+    return sign | min(code, 0x7Eu);
+}
+#if ET_BF16
+inline float2 t2f2(uint w) {
+    return float2(t2f(ushort(w & 0xFFFFu)), t2f(ushort(w >> 16)));
+}
+#else
+inline float2 t2f2(uint w) {
+    return float2(float(as_type<half>(ushort(w & 0xFFFFu))),
+                  float(as_type<half>(ushort(w >> 16))));
+}
+#endif
+#if KVF8
+#define KVT const uchar
+#define KVL4(p) ld4f8(p)
+// The cache's dequant factor, 2^8 included (see f8d). K folds it into the score
+// scale -- a uniform positive factor on every score -- and V into the single O
+// store, so neither costs anything per element.
+#define VSCALE (p.kv_scale * 256.0f)
+#else
+#define KVT const T16
+#define KVL4(p) ld4(p)
+#define VSCALE 1.0f
+#endif
+
 struct AP {
     int S, kv, head0, H, rep, q_rs, k_rs, past;
-    float scale;
+    float scale, kv_scale;
     int ns, per, nrows, hd;
     long q_hs, q_bs, k_hs, k_bs;
 };
 
 kernel void attn(device const T16 *q [[buffer(0)]],
-                 device const T16 *k [[buffer(1)]],
-                 device const T16 *v [[buffer(2)]],
+                 device KVT *k [[buffer(1)]],
+                 device KVT *v [[buffer(2)]],
                  device T16 *y [[buffer(3)]],
                  constant AP &p [[buffer(4)]],
                  device const T16 *mask [[buffer(5)]],
@@ -315,7 +378,7 @@ kernel void attn(device const T16 *q [[buffer(0)]],
     float4 qv[NV / 4];
     #pragma unroll
     for (int c = 0; c < NV / 4; ++c) qv[c] = ld4(q + qo + c * 4);
-    const float c2 = p.scale * L2E;
+    const float c2 = p.scale * L2E * VSCALE;
     const int kv0 = slice * p.per;
     int kv1 = min(p.kv, kv0 + p.per);
 #if CAUSAL
@@ -340,7 +403,7 @@ kernel void attn(device const T16 *q [[buffer(0)]],
             const long ko = kbo + long(jc) * p.k_rs;
             float a = 0.0f;
             #pragma unroll
-            for (int c = 0; c < NV / 4; ++c) a += dot(qv[c], ld4(k + ko + c * 4));
+            for (int c = 0; c < NV / 4; ++c) a += dot(qv[c], KVL4(k + ko + c * 4));
             #pragma unroll
             for (int o = TPR / 2; o > 0; o >>= 1)
                 a += simd_shuffle_xor(a, ushort(o));
@@ -368,21 +431,21 @@ kernel void attn(device const T16 *q [[buffer(0)]],
             l += e;
             const long vo2 = kbo + long(jc) * p.k_rs;
             #pragma unroll
-            for (int c = 0; c < NV / 4; ++c) acc[c] += e * ld4(v + vo2 + c * 4);
+            for (int c = 0; c < NV / 4; ++c) acc[c] += e * KVL4(v + vo2 + c * 4);
         }
     }
     const long yo = long(b) * p.q_bs + long(h) * p.q_hs + long(sr) * p.q_rs + d0;
     if (p.ns == 1) {
         const float inv = l > 0.0f ? 1.0f / l : 0.0f;
         #pragma unroll
-        for (int c = 0; c < NV / 4; ++c) st4(y + yo + c * 4, acc[c] * inv);
+        for (int c = 0; c < NV / 4; ++c) st4(y + yo + c * 4, acc[c] * (inv * VSCALE));
     } else {
         // [ns, B*H*S, D] fp32 partials, (m, l) in the second buffer.
         const long idx = long(slice) * p.nrows + row;
         const long o0 = idx * D + d0;
         #pragma unroll
         for (int c = 0; c < NV / 4; ++c)
-            *(device float4 *)(po + o0 + c * 4) = acc[c];
+            *(device float4 *)(po + o0 + c * 4) = acc[c] * VSCALE;
         if (part == 0) {
             pml[idx * 2] = m;
             pml[idx * 2 + 1] = l;
@@ -425,7 +488,7 @@ kernel void attn_comb(device const float *po [[buffer(0)]],
 // row r of kv head hk at word hk * s_hs + r * s_rs) land at cache rows
 // [past, past + S) of dst ([2, Hkv, dcap, D]); with hist, rows [0, past) are
 // copied from the old cache ([2, Hkv, scap, D]) too. One thread per word.
-struct CP { int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist; };
+struct CP { int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist; float kscale; };
 kernel void kv_append(device const uint *kn [[buffer(0)]], device const uint *vn [[buffer(1)]],
                       device const uint *old [[buffer(2)]], device uint *dst [[buffer(3)]],
                       constant CP &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
@@ -446,9 +509,45 @@ kernel void kv_append(device const uint *kn [[buffer(0)]], device const uint *vn
     }
     dst[(size_t(cmp * p.Hkv + hk) * p.dcap + j) * p.W + w] = val;
 }
+
+// The fp8 twin of kv_append: one word per lane is still four elements, but a
+// cache row is D bytes (p.W = D / 4) instead of D halves. History rows are a
+// straight byte-word copy (the old cache is fp8 too) and the S fresh rows are
+// encoded from the compute dtype, matching kv_cache_quant.comp's copy_cache_f8.
+kernel void kv_append_f8(device const uint *kn [[buffer(0)]],
+                         device const uint *vn [[buffer(1)]],
+                         device const uint *old [[buffer(2)]],
+                         device uint *dst [[buffer(3)]],
+                         constant CP &p [[buffer(4)]],
+                         uint gid [[thread_position_in_grid]]) {
+    const int rows = p.hist ? p.past + p.S : p.S;
+    const int total = 2 * p.Hkv * rows * p.W;
+    if (int(gid) >= total) return;
+    const int w = int(gid) % p.W;
+    int t = int(gid) / p.W;
+    const int j = (p.hist ? 0 : p.past) + t % rows;
+    t /= rows;
+    const int hk = t % p.Hkv, cmp = t / p.Hkv;
+    uint word;
+    if (j < p.past) {
+        word = old[(size_t(cmp * p.Hkv + hk) * p.scap + j) * p.W + w];
+    } else {
+        // This lane owns elements [4w, 4w + 4) of the fresh row, i.e. the two
+        // compute-dtype words at 2w and 2w + 1 (s_rs / s_hs are in those words).
+        const size_t o = size_t(hk) * p.s_hs + size_t(j - p.past) * p.s_rs + (w << 1);
+        const float2 a = t2f2(cmp == 0 ? kn[o] : vn[o]);
+        const float2 b = t2f2(cmp == 0 ? kn[o + 1] : vn[o + 1]);
+        const float inv = 1.0f / p.kscale;
+        word = f8e(a.x * inv) | (f8e(a.y * inv) << 8u) | (f8e(b.x * inv) << 16u) |
+               (f8e(b.y * inv) << 24u);
+    }
+    dst[(size_t(cmp * p.Hkv + hk) * p.dcap + j) * p.W + w] = word;
+}
 )";
-// Rows per K tile. 32 keeps the tile's scores (BC floats per thread) in
-// registers and still amortises the cross-lane reduction over NV dots.
+// Default rows per K tile: 32 keeps the tile's scores (BC floats per thread)
+// in registers and still amortises the cross-lane reduction over NV dots. The
+// D = 128 kernels take the BC 16 variant instead (see attention() below), where
+// the smaller score array buys back the registers the tile needs.
 const int kAttnBC = 32;
 
 struct Bridge {
@@ -463,7 +562,8 @@ struct Bridge {
     // the KV-cache row copier; attn_comb the split-KV combine. attn_ok: the
     // probe variant compiled at init (proves the MSL toolchain).
     std::unordered_map<int, id<MTLComputePipelineState>> attn_ps;
-    id<MTLComputePipelineState> kv_append = nil;
+    // KV append variants: activation type << 0 | fp8 cache << 1.
+    std::unordered_map<int, id<MTLComputePipelineState>> kv_append;
     std::unordered_map<int, id<MTLComputePipelineState>> attn_comb;
     bool attn_ok = false;
     // Split-KV partials: fp32 O [ns, rows, D] and (m, l) [ns, rows, 2] per row.
@@ -552,7 +652,7 @@ id<MTLComputePipelineState> gemv_pipeline(Bridge &br, int variant, bool reduce) 
 // buffer and this struct agree byte for byte).
 struct AP {
     int S, kv, head0, H, rep, q_rs, k_rs, past;
-    float scale;
+    float scale, kv_scale;
     int ns, per, nrows, hd;
     long q_hs, q_bs, k_hs, k_bs;
 };
@@ -561,44 +661,59 @@ static_assert(sizeof(AP) == 88, "metal3: AP layout drifted from the MSL one");
 // Host mirror of kAttnSrc's kv_append CP.
 struct CP {
     int W, Hkv, S, past, dcap, scap, s_rs, s_hs, hist;
+    float kscale;
 };
 
 // Attention pipeline key: half | causal << 1 | mask << 2 | (D == 128) << 3 |
-// bqsel << 4 (bqsel: 0 = 8 rows per threadgroup, 1 = 16, 2 = 32).
-int attn_variant(const Attn &a, int bq) {
+// bqsel << 4 (bqsel: 0 = 8 rows per threadgroup, 1 = 16, 2 = 32) | bc16 << 6 |
+// fp8 K/V << 7.
+int attn_variant(const Attn &a, int bq, int bc) {
     return (a.half ? 1 : 0) | (a.causal ? 2 : 0) | (a.mask ? 4 : 0) |
-           (a.D == 128 ? 8 : 0) | ((bq == 8 ? 0 : bq == 16 ? 1 : 2) << 4);
+           (a.D == 128 ? 8 : 0) | ((bq == 8 ? 0 : bq == 16 ? 1 : 2) << 4) |
+           ((bc == 16 ? 1 : 0) << 6) | ((a.kv_fmt != 0 ? 1 : 0) << 7);
 }
 
 id<MTLComputePipelineState> attn_pipeline(Bridge &br, int variant) {
     auto &ps = br.attn_ps[variant];
     if (!ps) {
         const int bs = (variant >> 4) & 3;
-        char defs[192];
+        char defs[224];
         snprintf(defs, sizeof defs,
                  "#define ET_BF16 %d\n#define BQ %d\n#define BC %d\n#define D %d\n"
-                 "#define CAUSAL %d\n#define MASK %d\n",
-                 (variant & 1) ? 0 : 1, bs == 0 ? 8 : bs == 1 ? 16 : 32, kAttnBC,
-                 (variant & 8) ? 128 : 64, (variant >> 1) & 1, (variant >> 2) & 1);
+                 "#define CAUSAL %d\n#define MASK %d\n#define KVF8 %d\n",
+                 (variant & 1) ? 0 : 1, bs == 0 ? 8 : bs == 1 ? 16 : 32,
+                 ((variant >> 6) & 1) ? 16 : kAttnBC, (variant & 8) ? 128 : 64,
+                 (variant >> 1) & 1, (variant >> 2) & 1, (variant >> 7) & 1);
         ps = compile(br.dev, defs, kAttnSrc, "attn", "Metal 3 attention");
     }
     return ps;
 }
 
 // The split-KV combine stores the activation type (so it is built per ET) and
-// the KV append copies 32-bit words (one build, tile macros unread).
-id<MTLComputePipelineState> attn_aux(Bridge &br, bool combine, bool half) {
-    auto &ps = combine ? br.attn_comb[half ? 1 : 0] : br.kv_append;
+// the KV append copies 32-bit words -- except into an fp8 cache, where a fresh
+// row has to be encoded, hence one build per (ET, fp8).
+id<MTLComputePipelineState> attn_aux(Bridge &br, bool combine, bool half,
+                                     bool fp8 = false) {
+    const int key = combine ? (half ? 1 : 0) : ((half ? 1 : 0) | (fp8 ? 2 : 0));
+    auto &ps = combine ? br.attn_comb[key] : br.kv_append[key];
     if (!ps) {
-        char defs[192];
+        char defs[224];
         snprintf(defs, sizeof defs,
                  "#define ET_BF16 %d\n#define BQ 16\n#define BC %d\n#define D 128\n"
-                 "#define CAUSAL 0\n#define MASK 0\n",
-                 half ? 0 : 1, kAttnBC);
-        ps = compile(br.dev, defs, kAttnSrc, combine ? "attn_comb" : "kv_append",
-                     combine ? "Metal 3 attention combine" : "Metal 3 KV append");
+                 "#define CAUSAL 0\n#define MASK 0\n#define KVF8 %d\n",
+                 half ? 0 : 1, kAttnBC, fp8 ? 1 : 0);
+        ps = compile(br.dev, defs, kAttnSrc,
+                     combine ? "attn_comb" : fp8 ? "kv_append_f8" : "kv_append",
+                     combine ? "Metal 3 attention combine"
+                             : fp8 ? "Metal 3 fp8 KV append" : "Metal 3 KV append");
     }
     return ps;
+}
+
+// Dev-only integer override for the tile parameters (unset -> def).
+int attn_env(const char *name, int def) {
+    const char *e = std::getenv(name);
+    return e ? std::atoi(e) : def;
 }
 
 Bridge *bridge_for(VulkanDevice *vdev) {
@@ -739,24 +854,33 @@ void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
     Bridge &br = *bridge_for(vdev);
     std::lock_guard<std::mutex> lk(br.mu);
     @autoreleasepool {
-        // Rows per threadgroup: the smallest tile that holds S, since a dead
-        // row costs a lane group rather than a tile. D = 64 needs TPR <= 16
-        // (NV >= 4) which is why it never takes the 8-row tile.
-        // Rows per threadgroup. Fewer threads per row means wider loads per
-        // kv row (NV = D / TPR halves), which wins while a decode round is
-        // long enough to stream: the crossover sits near 2k of KV for a
-        // single query row. D = 64 cannot use 32 threads per row (NV >= 4).
-        const int bq = a.D == 64 ? (a.S <= 16 ? 16 : 32)
-                      : a.S <= 2 ? (a.kv >= 2048 ? 8 : 32)
-                      : a.S <= 16 ? 8 : 32;
-        id<MTLComputePipelineState> ps = attn_pipeline(br, attn_variant(a, bq));
+        // Rows per threadgroup and kv rows per tile. Fewer threads per row
+        // means wider loads per kv row (NV = D / TPR halves) but fewer lane
+        // groups to fill the machine, and a 32-row tile costs BC floats of
+        // scores per thread in registers. Measured on the 560X (this probe,
+        // heat-soaked min of 3 x 20): D = 128 wants the 8-row tile with
+        // BC = 16 -- decode kv 4096 0.355 -> 0.328 ms, S = 16 0.779 -> 0.613,
+        // S = 64 2.652 -> 2.031, prefill 256 @ kv 1024 11.23 -> 7.60 ms
+        // (0.30 TFLOP/s) against the 32-row / BC 32 form; decode at kv 1024
+        // is a wash (0.25-0.28 ms either way). D = 64 cannot use 32 threads
+        // per row (NV >= 4) and was not measured with BC 16, so it keeps its
+        // old tiles.
+        const int bq = a.D == 64 ? (a.S <= 16 ? 16 : 32) : 8;
+        const int bc = a.D == 64 ? kAttnBC : 16;
+        // Dev knobs for tile sweeps (VKOP_METAL3_ATTN_BQ=8|16|32,
+        // VKOP_METAL3_ATTN_BC=16|32); anything else keeps the defaults.
+        const int bqe = attn_env("VKOP_METAL3_ATTN_BQ", 0);
+        const int bce = attn_env("VKOP_METAL3_ATTN_BC", 0);
+        const int bq_ = (bqe == 8 || bqe == 16 || bqe == 32) ? bqe : bq;
+        const int bc_ = (bce == 16 || bce == 32) ? bce : bc;
+        id<MTLComputePipelineState> ps = attn_pipeline(br, attn_variant(a, bq_, bc_));
         if (!ps)
             throw std::runtime_error("metal3: attention variant failed to compile");
-        if (a.append && !attn_aux(br, false, a.half))
+        if (a.append && !attn_aux(br, false, a.half, a.kv_fmt != 0))
             throw std::runtime_error("metal3: KV append failed to compile");
         // A decode round has only B*H threadgroups to stream a long K/V with,
         // so split the kv range until ~VKOP_METAL3_ATTN_TG run (4 per CU on
-        // the 16-CU 560X), keeping >= 4 tiles per slice: each slice then
+        // the 16-CU 560X), keeping >= 2 tiles per slice: each slice then
         // writes its partial O and the combine merges them.
         static const int tgt = [] {
             const char *e = std::getenv("VKOP_METAL3_ATTN_TG");
@@ -766,12 +890,12 @@ void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
         const int nrows = nz * a.S;
         int ns = 1;
         if (a.S <= 16) {
-            const int groups = (nrows + bq - 1) / bq;  // threadgroups per slice
+            const int groups = (nrows + bq_ - 1) / bq_;  // threadgroups per slice
             ns = std::max(1, (tgt + groups - 1) / groups);
-            ns = std::min(ns, std::max(1, a.kv / (kAttnBC * 2)));
+            ns = std::min(ns, std::max(1, a.kv / (bc_ * 2)));
         }
         int per = (a.kv + ns - 1) / ns;
-        per = ((per + kAttnBC - 1) / kAttnBC) * kAttnBC;  // whole tiles
+        per = ((per + bc_ - 1) / bc_) * bc_;  // whole tiles
         ns = std::max(1, (a.kv + per - 1) / per);
         if (ns > 1 && !attn_aux(br, true, a.half))
             throw std::runtime_error("metal3: attention combine failed to compile");
@@ -797,9 +921,12 @@ void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
                       mv = br.buffer(*a.v, &vo), my = br.buffer(*a.y, &yo);
         id<MTLBuffer> mm = a.mask ? br.buffer(*a.mask, &mo) : mq;
         if (!a.mask) mo = qo;
-        const VkDeviceSize vbyte = vo + VkDeviceSize(a.v_off) * 2;
+        // An fp8 cache row is D bytes, so V's slab offset is an element count
+        // as-is; the 16-bit forms need the *2.
+        const VkDeviceSize vbyte =
+            vo + VkDeviceSize(a.v_off) * (a.kv_fmt ? 1 : 2);
         AP p{a.S, a.kv, 0, a.H, a.rep, a.q_rs, a.k_rs, a.kv - a.S, a.scale,
-             ns, per, nrows, a.D, a.q_hs, a.q_bs, a.k_hs, a.k_bs};
+             a.kv_scale, ns, per, nrows, a.D, a.q_hs, a.q_bs, a.k_hs, a.k_bs};
         // The macOS GPU watchdog kills a command buffer that runs for seconds:
         // split the heads so each stays near 0.5 s, at a pessimistic 2 TFLOP/s
         // (SIMT fp16 on the 560X peaks under that). One queue keeps the order.
@@ -817,11 +944,12 @@ void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
                 id<MTLBuffer> mkn = br.buffer(*a.kn, &no), mvn = br.buffer(*a.vn, &wo);
                 id<MTLBuffer> mold = a.old ? br.buffer(*a.old, &oo) : mk;
                 if (!a.old) oo = ko;
-                CP cp{a.D / 2, a.Hkv, a.S, a.past, a.dcap, a.scap, a.s_rs,
-                      a.s_hs, a.old ? 1 : 0};
-                const long total =
-                    2L * a.Hkv * (a.old ? a.past + a.S : a.S) * (a.D / 2);
-                [e setComputePipelineState:attn_aux(br, false, a.half)];
+                CP cp{a.kv_fmt ? a.D / 4 : a.D / 2, a.Hkv, a.S, a.past, a.dcap,
+                      a.scap, a.s_rs, a.s_hs, a.old ? 1 : 0, a.kv_scale};
+                const long total = 2L * a.Hkv * (a.old ? a.past + a.S : a.S) *
+                                   (a.kv_fmt ? a.D / 4 : a.D / 2);
+                [e setComputePipelineState:attn_aux(br, false, a.half,
+                                                    a.kv_fmt != 0)];
                 [e setBuffer:mkn offset:no atIndex:0];
                 [e setBuffer:mvn offset:wo atIndex:1];
                 [e setBuffer:mold offset:oo atIndex:2];
@@ -841,7 +969,7 @@ void attention(VulkanDevice *vdev, const Attn &a, VkSemaphore after_sem,
             [e setBuffer:mm offset:mo atIndex:5];
             [e setBuffer:(ns > 1 ? br.po : mk) offset:(ns > 1 ? 0 : ko) atIndex:6];
             [e setBuffer:(ns > 1 ? br.pml : mk) offset:(ns > 1 ? 0 : ko) atIndex:7];
-            [e dispatchThreadgroups:MTLSizeMake((nh * a.S + bq - 1) / bq, ns, 1)
+            [e dispatchThreadgroups:MTLSizeMake((nh * a.S + bq_ - 1) / bq_, ns, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             const bool last = z0 + nh >= nz;
             if (last && ns > 1) {

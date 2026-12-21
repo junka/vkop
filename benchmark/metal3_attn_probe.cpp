@@ -1,7 +1,8 @@
 // Checks core/Metal3Bridge's SIMT flash attention against the CPU and times
 // it: self attention, causal + GQA, KV-cache append (in place and with a
-// history copy), an additive mask, seq-major layouts, bf16 and fp16, D 64 /
-// 128. With an argument it times LLM decode / prefill shapes instead.
+// history copy), an fp8 (E4M3 bytes + per-tensor scale) KV cache, an additive
+// mask, seq-major layouts, bf16 and fp16, D 64 / 128. With an argument it
+// times LLM decode / prefill shapes instead.
 //
 // Buffers are DEVICE_LOCAL with host-visible staging (the graph's own memory
 // class: reading host-visible shared memory on a dGPU measures PCIe, not the
@@ -53,6 +54,37 @@ static float from_bf16(uint16_t h) {
 static uint16_t to_half(float f) { return __builtin_bit_cast(uint16_t, (_Float16)f); }
 static float from_half(uint16_t h) { return float(__builtin_bit_cast(_Float16, h)); }
 
+// fp32 -> E4M3 byte / back: the port of shaders/common/kv_cache_quant.comp's
+// pair, which is also what the fp8 KV cache's writer uses (round-to-nearest-
+// even, saturating at 0x7e; subnormals below 2^-6).
+static uint8_t e4m3_enc(float x) {
+    const uint32_t sign = x < 0.0f ? 0x80u : 0x00u;
+    const float a = std::fabs(x);
+    uint32_t code;
+    if (a >= 0.015625f) {
+        uint32_t bits;
+        memcpy(&bits, &a, 4);
+        int e32 = int((bits >> 23) & 0xFFu) - 127;
+        const float frac = a / std::ldexp(1.0f, e32) - 1.0f;
+        int m = int(std::nearbyint(frac * 8.0f));
+        if (m >= 8) {
+            m = 0;
+            e32 += 1;
+        }
+        const int e_code = e32 + 7;
+        code = e_code > 15 ? 0x7Eu : ((uint32_t(e_code) << 3) | uint32_t(m));
+    } else {
+        code = uint32_t(std::nearbyint(a / 0.001953125f));
+    }
+    return uint8_t(sign | std::min<uint32_t>(code, 0x7Eu));
+}
+static float e4m3_dec(uint8_t b) {
+    const uint32_t m = b & 0x7Fu;
+    const float v = m > 7u ? std::ldexp(1.0f, int(m >> 3) - 7) * (1.0f + float(m & 7u) * 0.125f)
+                           : float(m) * 0.001953125f;
+    return (b & 0x80u) ? -v : v;
+}
+
 int main(int argc, char **argv) {
     Logger::getInstance().setLevel(LOG_ERROR);
     const auto &phydevs = VulkanInstance::getVulkanInstance().getPhysicalDevices();
@@ -103,6 +135,8 @@ int main(int argc, char **argv) {
         const char *name;
         int B, H, Hkv, S, past, D;
         bool half, causal, cache, inplace, mask, smaj;
+        // E4M3 KV cache: bytes + one per-tensor dequant scale (kF8Scale).
+        bool fp8 = false;
     };
     std::vector<Case> cases = {
         {"self", 2, 4, 4, 300, 0, 128, false, false, false, false, false, false},
@@ -120,6 +154,9 @@ int main(int argc, char **argv) {
         {"s16 decode", 1, 16, 8, 16, 1024, 128, true, true, true, true, false, false},
         // decode: one query row per head, the kv loop split across slices
         {"dec@1k", 1, 16, 8, 1, 1024, 128, true, true, true, true, false, false},
+        // fp8 K/V cache: same shapes as the 16-bit cases, bytes in the cache
+        {"cache f8 inplace", 1, 8, 4, 260, 300, 128, true, true, true, true, false, false, true},
+        {"cache f8 hist", 1, 8, 4, 300, 77, 128, false, true, true, true, true, true, true},
     };
     if (timing) {
         cases = {
@@ -129,6 +166,10 @@ int main(int argc, char **argv) {
             {"s64@1k", 1, 16, 8, 64, 1024, 128, true, true, true, true, false, false},
             {"pre256@1k", 1, 16, 8, 256, 1024, 128, true, true, true, true, false, false},
             {"pre256@4k", 1, 16, 8, 256, 4096, 128, true, true, true, true, false, false},
+            {"f8 dec@1k", 1, 16, 8, 1, 1024, 128, true, true, true, true, false, false, true},
+            {"f8 dec@4k", 1, 16, 8, 1, 4096, 128, true, true, true, true, false, false, true},
+            {"f8 s16@1k", 1, 16, 8, 16, 1024, 128, true, true, true, true, false, false, true},
+            {"f8 s64@1k", 1, 16, 8, 64, 1024, 128, true, true, true, true, false, false, true},
         };
     }
     std::mt19937 rng(11);
@@ -137,6 +178,13 @@ int main(int argc, char **argv) {
         const int B = cs.B, H = cs.H, Hkv = cs.Hkv, S = cs.S, D = cs.D, past = cs.past;
         const int kv = past + S, cap = kv + 37;
         const bool hf = cs.half;
+        // fp8 cache: one byte per element plus a per-tensor fp32 dequant scale.
+        // 2^-3 makes every generated K/V value (multiples of 1/8, 1/4 within
+        // +-2) an exact E4M3 code, so the case checks the codec path -- decode,
+        // scale folding, append encode -- without the codec's own rounding
+        // entering the tolerance.
+        const bool f8 = cs.fp8;
+        const float f8s = 0.125f;
         auto enc = [&](float f) { return hf ? to_half(f) : to_bf16(f); };
         auto dec = [&](uint16_t h) { return hf ? from_half(h) : from_bf16(h); };
         auto mk = [&](size_t elems) {
@@ -145,6 +193,11 @@ int main(int argc, char **argv) {
         auto mk_and_up = [&](size_t elems, const std::vector<uint16_t> &src) {
             auto b = mk(elems);
             if (!src.empty()) upload(b, src.data(), src.size() * 2);
+            return b;
+        };
+        auto mk_bytes = [&](const void *src, size_t bytes) {
+            auto b = std::make_shared<VulkanBuffer>(dev, std::max<size_t>(16, bytes), use, local);
+            if (src) upload(b, src, bytes);
             return b;
         };
         // logical fp32 copies: q[b][h][s][d], kf/vf[b][hk][j][d] over all kv rows
@@ -168,30 +221,39 @@ int main(int argc, char **argv) {
             return cs.smaj ? ((size_t(b) * kvn + j) * Hkv + hk) * D + d
                            : ((size_t(b) * Hkv + hk) * kvn + j) * D + d;
         };
+        const size_t csize = size_t(2) * Hkv * cap * D;  // cache elements
         std::vector<uint16_t> Qv(qf.size()), Yv(qf.size(), 0xFFFF), Kvv(size_t(B) * Hkv * kvn * D),
-            Vvv(size_t(B) * Hkv * kvn * D), Mv(mf.size()), Coutv(size_t(2) * Hkv * cap * D),
-            Coldv(size_t(2) * Hkv * cap * D);
+            Vvv(size_t(B) * Hkv * kvn * D), Mv(mf.size());
+        std::vector<uint16_t> Coutv, Coldv;
+        std::vector<uint8_t> Coutb, Coldb;
+        if (f8) {
+            Coutb.assign(csize, 0x7F);
+            Coldb.assign(csize, 0x7F);
+        } else {
+            Coutv.assign(csize, 0x7F7F);
+            Coldv.assign(csize, 0x7F7F);
+        }
+        auto put = [&](int c, int hk, int j, int d, float val) {
+            const size_t o = (size_t(c * Hkv + hk) * cap + j) * D + d;
+            if (f8) (cs.inplace ? Coutb : Coldb)[o] = e4m3_enc(val * (1.0f / f8s));
+            else (cs.inplace ? Coutv : Coldv)[o] = enc(val);
+        };
         for (int b = 0; b < B; ++b)
             for (int h = 0; h < H; ++h)
                 for (int s = 0; s < S; ++s)
                     for (int d = 0; d < D; ++d)
                         Qv[qidx(b, h, s, d)] = enc(qf[((size_t(b) * H + h) * S + s) * D + d]);
-        std::fill(Coutv.begin(), Coutv.end(), 0x7F7F);
-        std::fill(Coldv.begin(), Coldv.end(), 0x7F7F);
         for (int b = 0; b < B; ++b)
             for (int hk = 0; hk < Hkv; ++hk)
                 for (int j = 0; j < kv; ++j)
                     for (int d = 0; d < D; ++d) {
-                        const uint16_t ke = enc(kf[lidx(b, hk, j, d)]);
-                        const uint16_t ve = enc(vf[lidx(b, hk, j, d)]);
                         const int jn = cs.cache ? j - past : j;
                         if (jn >= 0) {
-                            Kvv[kidx(b, hk, jn, d)] = ke;
-                            Vvv[kidx(b, hk, jn, d)] = ve;
+                            Kvv[kidx(b, hk, jn, d)] = enc(kf[lidx(b, hk, j, d)]);
+                            Vvv[kidx(b, hk, jn, d)] = enc(vf[lidx(b, hk, j, d)]);
                         } else {
-                            auto &cb = cs.inplace ? Coutv : Coldv;
-                            cb[(size_t(0 * Hkv + hk) * cap + j) * D + d] = ke;
-                            cb[(size_t(1 * Hkv + hk) * cap + j) * D + d] = ve;
+                            put(0, hk, j, d, kf[lidx(b, hk, j, d)]);
+                            put(1, hk, j, d, vf[lidx(b, hk, j, d)]);
                         }
                     }
         for (size_t i = 0; i < mf.size(); ++i) Mv[i] = enc(mf[i]);
@@ -199,8 +261,10 @@ int main(int argc, char **argv) {
         auto Y = mk_and_up(Yv.size(), Yv);
         auto M = mk_and_up(Mv.size(), Mv);
         auto Kt = mk_and_up(Kvv.size(), Kvv), Vt = mk_and_up(Vvv.size(), Vvv);
-        auto Cout = mk_and_up(Coutv.size(), Coutv);
-        auto Cold = mk_and_up(Coldv.size(), Coldv);
+        auto Cout = f8 ? mk_bytes(Coutb.data(), Coutb.size())
+                       : mk_and_up(Coutv.size(), Coutv);
+        auto Cold = f8 ? mk_bytes(Coldb.data(), Coldb.size())
+                       : mk_and_up(Coldv.size(), Coldv);
 
         metal3::Attn a;
         a.q = Q; a.y = Y; a.mask = cs.mask ? M : nullptr;
@@ -214,6 +278,8 @@ int main(int argc, char **argv) {
             a.k = a.v = Cout; a.kn = Kt; a.vn = Vt;
             a.old = cs.inplace ? nullptr : Cold;
             a.append = true; a.Hkv = Hkv; a.past = past; a.dcap = cap; a.scap = cap;
+            a.kv_fmt = f8 ? 1 : 0;
+            a.kv_scale = f8s;
             a.s_rs = (cs.smaj ? Hkv * D : D) / 2;
             a.s_hs = (cs.smaj ? D : S * D) / 2;
             a.k_rs = D; a.k_hs = long(cap) * D; a.k_bs = 0;
@@ -281,24 +347,39 @@ int main(int argc, char **argv) {
         // the appended cache rows
         int cbad = 0;
         if (cs.cache) {
-            std::vector<uint16_t> cgot(Coutv.size());
-            download(Cout, cgot.data(), cgot.size() * 2);
-            for (int t = 0; t < 500; ++t) {
-                const int hk = rng() % Hkv, j = rng() % kv, d = rng() % D, c = rng() % 2;
-                const float want = dec(enc((c ? vf : kf)[lidx(0, hk, j, d)]));
-                cbad += dec(cgot[(size_t(c * Hkv + hk) * cap + j) * D + d]) != want;
+            if (f8) {
+                // Every K/V value here is an exact E4M3 code, so the expected
+                // byte is the codec's own encode of the value (a wrong rounding
+                // or a missing /scale shows up as a byte mismatch).
+                std::vector<uint8_t> cgot(Coutb.size());
+                download(Cout, cgot.data(), cgot.size());
+                for (int t = 0; t < 500; ++t) {
+                    const int hk = rng() % Hkv, j = rng() % kv, d = rng() % D, c = rng() % 2;
+                    const uint8_t want = e4m3_enc(
+                        dec(enc((c ? vf : kf)[lidx(0, hk, j, d)])) * (1.0f / f8s));
+                    cbad += cgot[(size_t(c * Hkv + hk) * cap + j) * D + d] != want;
+                }
+            } else {
+                std::vector<uint16_t> cgot(Coutv.size());
+                download(Cout, cgot.data(), cgot.size() * 2);
+                for (int t = 0; t < 500; ++t) {
+                    const int hk = rng() % Hkv, j = rng() % kv, d = rng() % D, c = rng() % 2;
+                    const float want = dec(enc((c ? vf : kf)[lidx(0, hk, j, d)]));
+                    cbad += dec(cgot[(size_t(c * Hkv + hk) * cap + j) * D + d]) != want;
+                }
             }
         }
         fails += (bad || cbad) != 0;
         printf("%-16s %s D=%d B=%d H=%d/%d S=%d past=%d: %s (%d/%d bad, worst abs %.3g, "
                "cache bad %d, %.3f ms cold)",
-               cs.name, hf ? "fp16" : "bf16", D, B, H, Hkv, S, past,
-               (bad || cbad) ? "FAIL" : "ok", bad, checked, worst, cbad, first_ms);
+               cs.name, f8 ? (hf ? "fp16+f8" : "bf16+f8") : (hf ? "fp16" : "bf16"), D, B,
+               H, Hkv, S, past, (bad || cbad) ? "FAIL" : "ok", bad, checked, worst,
+               cbad, first_ms);
         if (timing) {
             run(20);
             double ms = 1e30;
             for (int t = 0; t < 3; ++t) ms = std::min(ms, run(20));
-            const double kb = 2.0 * Hkv * kv * D * 2.0;
+            const double kb = 2.0 * Hkv * kv * D * (f8 ? 1.0 : 2.0);
             const double fl = 4.0 * B * H * double(S) * kv * D * (cs.causal ? 1.0 - 0.5 * S / kv : 1.0);
             printf("  %.3f ms %.1f GB/s %.1f TFLOP/s", ms, kb / ms / 1e6, fl / ms / 1e9);
         }

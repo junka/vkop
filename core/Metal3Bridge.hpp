@@ -81,6 +81,13 @@ struct Attn {
     long q_hs = 0, q_bs = 0, k_hs = 0, k_bs = 0, v_off = 0;
     bool append = false;
     int Hkv = 0, past = 0, dcap = 0, scap = 0, s_rs = 0, s_hs = 0;
+    // 1 = K/V (and the cache) hold one E4M3 byte per element dequantized by
+    // kv_scale, the per-tensor fp32 factor the Vulkan fp8 cache carries in
+    // `cache_scale`. Element strides above stay valid as byte counts (an fp8
+    // cache row is D bytes), and the append encodes fresh rows by
+    // e4m3(x / kv_scale) with the Vulkan codec's rounding.
+    int kv_fmt = 0;
+    float kv_scale = 1.0f;
 };
 
 #if defined(__APPLE__)

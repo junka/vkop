@@ -2686,6 +2686,19 @@ class AttentionBuffer : public BufferFactory {
         }();
         const core::ElemKind ek = outputs[0]->elem_kind();
         const bool half16 = ek == core::ElemKind::kFloat16;
+        // An fp8 (E4M3 + per-tensor cache_scale) KV cache is implemented and
+        // verified (metal3_attn_probe's "cache f8" cases check the decode, the
+        // scale folding and the append's encode byte for byte), but this SIMT
+        // kernel decodes per load and is ALU bound once a threadgroup carries
+        // several query rows, so halving the bytes buys nothing: measured on
+        // the 560X with this probe, decode@4k 0.319 vs 0.326 ms for the 16-bit
+        // cache (a wash), S = 16 0.984 vs 0.607, S = 64 3.376 vs 2.038. Off by
+        // default; VKOP_METAL3_ATTN_F8=1 opts in.
+        static const bool f8_cache = [] {
+            const char *e = std::getenv("VKOP_METAL3_ATTN_F8");
+            return e && e[0] == '1';
+        }();
+        const bool cache_ok = pc.cache_fp8 == 0 || (pc.cache_fp8 == 1 && f8_cache);
         if (mode == 0 || !VulkanCommandBuffer::foreign_queue_hook) return false;
         // On a device the tensor-op bridge serves, keep its attention (and
         // Vulkan's decode) unless VKOP_METAL3=1 asks for this route: the MSL 3
@@ -2698,7 +2711,7 @@ class AttentionBuffer : public BufferFactory {
             v_comp_count != 0 || v_combined_ != 0 || pc.paged != 0 ||
             kv_heads <= 0 || heads % kv_heads != 0 ||
             (!has_cache && kv_len != seq) ||
-            (has_cache && (pc.cache_fp8 != 0 || pc.ring != 0 || batch != 1 ||
+            (has_cache && (!cache_ok || pc.ring != 0 || batch != 1 ||
                            pc.dst_stride < kv_len ||
                            (pc.inplace == 0 && pc.src_stride < kv_past))) ||
             seq > max_rows ||
@@ -2747,6 +2760,10 @@ class AttentionBuffer : public BufferFactory {
             a.past = kv_past;
             a.dcap = pc.dst_stride;
             a.scap = pc.src_stride;
+            // An E4M3 cache: one byte per element, the per-tensor cache_scale
+            // as its dequant factor (the Vulkan fp8 cache's contract).
+            a.kv_fmt = pc.cache_fp8 == 1 ? 1 : 0;
+            a.kv_scale = pc.cache_scale;
             a.s_rs = (seq_major ? kv_heads * D : D) / 2;
             a.s_hs = (seq_major ? D : seq * D) / 2;
             a.k_rs = D;
