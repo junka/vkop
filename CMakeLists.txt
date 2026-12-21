@@ -1250,6 +1250,13 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
     vkop_shader_variant(buffer_attention_flash_bf16_coop
                         buffer/attention_flash_bf16_coop
                         --target-env=vulkan1.3 -O)
+    # Query-row tile BR=128 (8 subgroups x 16 rows = 256 lanes) halves the
+    # K/V DRAM traffic per query row on long prefill shapes. Only the shared
+    # build exists at this tile: its pool is 40.5 KiB, inside the 48 KiB
+    # workgroup limit. BR=256 shared would need 66.5 KiB and is not built.
+    vkop_shader_variant(buffer_attention_flash_bf16_coop_br128
+                        buffer/attention_flash_bf16_coop
+                        --target-env=vulkan1.3 -O -DATTN_BR=128)
     # The SAME kernel with the in-fragment softmax (-DATTN_FRAG_SOFTMAX, see
     # shaders/common/attn_softmax.comp): the row max / exp2 / bf16 P convert run
     # on the accumulator fragments through VK_EXT_cooperative_matrix_maintenance1
@@ -1272,6 +1279,17 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
         vkop_shader_variant(buffer_attention_flash_bf16_coop_frag
                             buffer/attention_flash_bf16_coop
                             --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX)
+        # The fragment-softmax builds of the wider tiles. BR=128 is 4 chunks
+        # Q-staged 64 rows at a time; BR=256 stages 128 rows twice (pool is
+        # exactly 2048 uvec4, zero P/A scratch on this path).
+        vkop_shader_variant(buffer_attention_flash_bf16_coop_frag_br128
+                            buffer/attention_flash_bf16_coop
+                            --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
+                            -DATTN_BR=128)
+        vkop_shader_variant(buffer_attention_flash_bf16_coop_frag_br256
+                            buffer/attention_flash_bf16_coop
+                            --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
+                            -DATTN_BR=256)
     else()
         message(STATUS "glslc cannot emit GL_EXT_cooperative_matrix_maintenance1: "
                        "the in-fragment softmax Attention build is NOT made "

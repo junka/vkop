@@ -195,6 +195,14 @@ def test_secondary_keys_exist_in_master_archive():
         "hand-edited archive — rebuild it."
     )
     bf16_coop_absent_ok = not bf16_coop_present
+    bf16_frag_present = [k for k in shader_map.BF16_FRAG_KEYS if k in master]
+    assert len(bf16_frag_present) in (0, len(shader_map.BF16_FRAG_KEYS)), (
+        "the in-fragment softmax bf16 attention group is partly present in "
+        f"{master_path}: found {bf16_frag_present}. CMake emits those keys "
+        "under one maintenance1 glslc probe, so a partial group means a "
+        "stale or hand-edited archive — rebuild it."
+    )
+    bf16_frag_absent_ok = not bf16_frag_present
     # The fp8 cooperative-matrix group (route kCoopmatFp8) is conditional on the
     # narrower VKOP_GLSLC_HAS_FLOAT8_COOPMAT gate (glslc accepting
     # GL_EXT_float_e4m3 at --target-env=vulkan1.3), so it can be absent even on
@@ -214,6 +222,8 @@ def test_secondary_keys_exist_in_master_archive():
             if dp4a_absent_ok and k in shader_map.DP4A_KEYS:
                 continue
             if bf16_coop_absent_ok and k in shader_map.BF16_COOP_KEYS:
+                continue
+            if bf16_frag_absent_ok and k in shader_map.BF16_FRAG_KEYS:
                 continue
             if f8_coop_absent_ok and k in shader_map.FP8_COOP_KEYS:
                 continue

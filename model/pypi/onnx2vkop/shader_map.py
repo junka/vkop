@@ -671,6 +671,16 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # (it is compiled only when the build's glslc can emit it; see
         # BF16_COOP_KEYS and CMakeLists).
         "buffer_attention_flash_bf16_coop",
+        # Wider query-row tiles of the same kernel (-DATTN_BR=128): half the
+        # K/V DRAM traffic per query row, selected by bf16_br / VKOP_ATTN_BF16_BR.
+        "buffer_attention_flash_bf16_coop_br128",
+        # In-fragment softmax builds (-DATTN_FRAG_SOFTMAX), which need
+        # VK_EXT_cooperative_matrix_maintenance1 on top of the bf16 coopmat
+        # capabilities (see BF16_FRAG_KEYS). BR=256 has only this build: its
+        # shared-softmax pool would exceed the 48 KiB workgroup limit.
+        "buffer_attention_flash_bf16_coop_frag",
+        "buffer_attention_flash_bf16_coop_frag_br128",
+        "buffer_attention_flash_bf16_coop_frag_br256",
     ],
     ("FusedElemwise", "buffer"): [
         "buffer_fused_elemwise_bda",
@@ -888,6 +898,16 @@ COOP_P16_CONTROL_KEYS: tuple = (
 BF16_COOP_KEYS: tuple = (
     "buffer_matmul_bf16_w4_coop",
     "buffer_attention_flash_bf16_coop",
+    "buffer_attention_flash_bf16_coop_br128",
+)
+# The in-fragment softmax (maintenance1) builds of the bf16 coopmat Attention.
+# Conditional on a SECOND probe (glslc emitting GL_EXT_cooperative_matrix_
+# maintenance1 at --target-env=vulkan1.3), so a master can carry BF16_COOP_KEYS
+# without these. All present or all absent, checked the same way.
+BF16_FRAG_KEYS: tuple = (
+    "buffer_attention_flash_bf16_coop_frag",
+    "buffer_attention_flash_bf16_coop_frag_br128",
+    "buffer_attention_flash_bf16_coop_frag_br256",
 )
 
 

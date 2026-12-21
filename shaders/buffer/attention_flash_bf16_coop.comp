@@ -72,7 +72,15 @@
 // and <= 128, and at least flash_min_rows rows. Decode (S == 1) and every other
 // form stay on the row / split-KV / SIMT flash kernels.
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// Query rows per workgroup: 4 subgroups x 16 rows = 64 by default. -DATTN_BR=128
+// doubles the tile to 8 subgroups (256 lanes) and halves the K/V traffic per
+// query row; the pool below scales with NSUB.
+#ifndef ATTN_BR
+#define ATTN_BR 64
+#endif
+#define NSUB (ATTN_BR / 16)
+#define NL (NSUB * 32)
+layout(local_size_x = NL, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer Output {
     uint data[];
@@ -123,7 +131,7 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 #include "../common/attention_state.comp"
 #include "../common/bf16.comp"
 #include "../common/attn_softmax.comp"
-#define BR 64        // query rows per workgroup (4 subgroups x 16)
+#define BR ATTN_BR   // query rows per workgroup (NSUB subgroups x 16)
 #define BC 32        // KV positions per tile
 #define STR 16       // uvec4 per staged row: 128 bf16, the D ceiling
 
@@ -142,13 +150,27 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 // fp32; in-fragment softmax build 1.49-1.90x (h3_34919 2417 -> 1459 ms).
 #define FOR8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
-// Pool layout, uvec4 units (see the header comment).
 #define K_O 0
 #define V_O (BC * STR)                 // 512
 #define SCR_O (2 * BC * STR)           // 1024
-#define P_O (SCR_O + 4 * 128)          // 1536
-#define A_O (P_O + 4 * 64)             // 1792
-#define POOL (A_O + 4 * 4)             // 1808 uvec4 = 28.25 KiB
+#ifdef ATTN_FRAG_SOFTMAX
+#define SCR_STRIDE 64
+#define P_O (SCR_O + NSUB * SCR_STRIDE) // unused on this path (zero size)
+#define A_O P_O
+#define POOL P_O
+// Q staging chunk (rows) must be a power of two so the subgroup's slot is
+// (sg*16) & (QCHUNK-1), and QCHUNK*STR must fit POOL. BR=256 frag has exactly
+// 2048 uvec4, so it stages 128 rows twice; BR=128 frag only has 1536, so it
+// stages 64 rows twice; BR=64 fits in one 64-row chunk.
+#define QCHUNK (BR >= 256 ? 128 : 64)
+#else
+#define SCR_STRIDE 128
+#define P_O (SCR_O + NSUB * SCR_STRIDE) // per-subgroup P tile
+#define A_O (P_O + NSUB * 64)           // per-subgroup row alpha
+#define POOL (A_O + NSUB * 4)
+// Shared-softmax pools hold all BR*STR uvec4 for BR <= 128 (2048 <= 2592).
+#define QCHUNK BR
+#endif
 shared uvec4 sPool[POOL];
 
 #ifdef ATTN_FRAG_SOFTMAX
@@ -244,20 +266,34 @@ void main() {
     const int past = kv - S;
 
     // ---- Q block -> shared -> A fragments ----
-    for (int e = lid; e < BR * HQ; e += 128) {
-        int rr = e / HQ;
-        int w = e - rr * HQ;
-        uvec4 v = uvec4(0u);
-        if (r0 + rr < S) v = uQ4.data[((q_base0 + rr * q_rstep) >> 3) + w];
-        sPool[rr * STR + w] = v;
-    }
-    barrier();
+    // Q staging reuses the pool from word 0 and can overlap K/V/SCR/P/A: all
+    // fragments are loaded and retired by the barrier below before the tile
+    // loop writes those regions. The chunk must fit POOL: 128 rows x STR=16 =
+    // 2048 uvec4, which is the BR=128 shared pool (2592) and exactly the
+    // BR=256 fragment pool. BR=256 stages its 256 rows in two chunks (16
+    // subgroups x 16 rows); every subgroup still executes the load uniformly,
+    // loading the chunk-relative slot and keeping only its own chunk's result.
     FRA q0; FRA q1; FRA q2; FRA q3; FRA q4; FRA q5; FRA q6; FRA q7;
+    const int q_chunk = QCHUNK;
+    for (int q_base = 0; q_base < BR; q_base += q_chunk) {
+        for (int e = lid; e < q_chunk * HQ; e += NL) {
+            int rr = e / HQ;
+            int w = e - rr * HQ;
+            int gr = q_base + rr;
+            uvec4 v = uvec4(0u);
+            if (r0 + gr < S) v = uQ4.data[((q_base0 + gr * q_rstep) >> 3) + w];
+            sPool[rr * STR + w] = v;
+        }
+        barrier();
 #define LOADQ(i) if (i < nd) { \
-        coopMatLoad(q##i, sPool, uint((sg * 16) * STR + i * 2), uint(STR), \
-                    gl_CooperativeMatrixLayoutRowMajor); }
-    FOR8(LOADQ)
-    barrier();  // Q shared reads retired; K/V may overwrite [0, 1024)
+        FRA qt; \
+        const uint qoff = uint(((sg * 16) & (q_chunk - 1)) * STR + i * 2); \
+        coopMatLoad(qt, sPool, qoff, uint(STR), \
+                    gl_CooperativeMatrixLayoutRowMajor); \
+        if (sg * 16 >= q_base && sg * 16 < q_base + q_chunk) q##i = qt; }
+        FOR8(LOADQ)
+        barrier();
+    }
 
     ACC o0 = ACC(0.0); ACC o1 = ACC(0.0); ACC o2 = ACC(0.0); ACC o3 = ACC(0.0);
     ACC o4 = ACC(0.0); ACC o5 = ACC(0.0); ACC o6 = ACC(0.0); ACC o7 = ACC(0.0);
@@ -266,7 +302,7 @@ void main() {
     const int lr = lane >> 1;   // 0..15
     const int lh = lane & 1;    // 0: columns 0..15 (s0), 1: 16..31 (s1)
     const int srow = r0 + sg * 16 + lr;  // query row
-    const int scr = SCR_O + sg * 128;
+    const int scr = SCR_O + sg * SCR_STRIDE;
     const int pb = P_O + sg * 64;
     const int al = A_O + sg * 4;
     float m_ref = -3.402823466e38;
@@ -295,13 +331,16 @@ void main() {
         g_frag_kv = kv;
         g_frag_seq = S;
         g_frag_has_mask = uA.has_mask;
-        g_frag_mask_base = (b * S + srow - lr) * kv;  // row lr == 0 of the block
+        // row lr == 0 of the block. Evaluated only with a mask: the product
+        // overflows signed int once S * kv > INT_MAX (H3 1080p: S = kv =
+        // 147690), and the shared path's `mrow` is short-circuited the same way.
+        g_frag_mask_base = g_frag_has_mask != 0 ? (b * S + srow - lr) * kv : 0;
         g_frag_row0 = srow - lr;
         g_frag_causal = uA.causal;
         g_frag_lim = past + (srow - lr);
 #endif
         // ---- stage K and V tiles ----
-        for (int e = lid; e < BC * HQ; e += 128) {
+        for (int e = lid; e < BC * HQ; e += NL) {
             int rr = e / HQ;
             int w = e - rr * HQ;
             int j = t0 + rr;

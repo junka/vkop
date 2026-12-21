@@ -289,6 +289,20 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_BF16_FRAG_GATE")) {
             frag_shape_gate_ = e[0] != '0';
         }
+        // Query-row tile for the bf16 coopmat flash kernel: 64 (shipped), 128
+        // or 256. Larger tiles halve/quarter the K/V traffic per query row;
+        // 128 has shared- and fragment-softmax builds, 256 only the fragment
+        // one (its shared-softmax pool would exceed the 48 KiB limit). The
+        // archive key decides whether the requested build is available; a
+        // missing key falls back to the next smaller tile.
+        if (attributes.find("bf16_br") != attributes.end()) {
+            const int v = static_cast<int>(std::stol(attributes.at("bf16_br")));
+            flash_bf16_br_ = (v == 128 || v == 256) ? v : kFlashRows;
+        }
+        if (const char *e = getenv("VKOP_ATTN_BF16_BR")) {
+            const int v = std::atoi(e);
+            if (v > 0) flash_bf16_br_ = (v == 128 || v == 256) ? v : kFlashRows;
+        }
         // Split-KV decode (see split_route). `kv_split=0` or
         // VKOP_ATTN_SPLIT=0 keeps the one-workgroup-per-row kernel;
         // VKOP_ATTN_SPLIT_WGS=<n> sets the workgroup count it aims for.
@@ -1137,8 +1151,15 @@ class AttentionBuffer : public BufferFactory {
         route_tag_ = use_flash ? (flash_is_fp8_coop_  ? "flash_fp8_coop"
                                   : flash_is_i8_coop_ ? "flash_i8_coop"
                                   : flash_is_bf16_coop_
-                                      ? (flash_bf16_is_frag_ ? "flash_bf16_frag"
-                                                             : "flash_bf16_coop")
+                                      ? (flash_bf16_rows_ == 256
+                                             ? "flash_bf16_frag_br256"
+                                         : flash_bf16_rows_ == 128
+                                             ? (flash_bf16_is_frag_
+                                                    ? "flash_bf16_frag_br128"
+                                                    : "flash_bf16_coop_br128")
+                                             : (flash_bf16_is_frag_
+                                                    ? "flash_bf16_frag"
+                                                    : "flash_bf16_coop"))
                                   : flash_is_coop8_  ? "flash_coop8"
                                                      : "flash")
                      : use_split ? "split_kv"
@@ -1588,6 +1609,8 @@ class AttentionBuffer : public BufferFactory {
             return tile > 0 ? 4 * tile : kFlashRows;
         }
         if (flash_this_round_set_ == OperandSet::kFp8) return kFlashRows;
+        if (fp16_ == 2)
+            return head_dim > 128 ? kFlashRows : effective_bf16_br();
         if (fp16_ != 1 || head_dim > 128) return kFlashRows;
         const int mode = attn_simt_mode();
         if (mode == 4) return 16;
@@ -1688,10 +1711,10 @@ class AttentionBuffer : public BufferFactory {
     // build: the exact capability set MatmulBuffer::try_bf16_w4_coop checks, so
     // the two native-BF16-coopmat routes light up on the same devices (Ada and
     // newer NVIDIA). Read once, like that one's per-device probe.
-    bool bf16_coop_device_ok() {
+    bool bf16_coop_device_ok() const {
         if (bf16_coop_caps_ != 0) return bf16_coop_caps_ > 0;
         bool ok = false;
-        if (m_dev_->is_support_cooperate_matrix()) {
+        if (m_dev_ != nullptr && m_dev_->is_support_cooperate_matrix()) {
             const auto &caps = m_dev_->shader_caps();
             ok = caps.shader_bfloat16.enabled &&
                  caps.shader_bfloat16_coopmat.enabled &&
@@ -1711,12 +1734,35 @@ class AttentionBuffer : public BufferFactory {
     // feature chain and surfaced as DeviceTraits::coopmat1_fragments; this
     // does NOT accept `coopmat2` in their place, because the conversions
     // capability is maintenance1-only (see vulkan_cm2_compat.hpp). Read once.
-    bool bf16_frag_device_ok() {
+    bool bf16_frag_device_ok() const {
         if (bf16_frag_caps_ != 0) return bf16_frag_caps_ > 0;
-        const bool ok = bf16_coop_device_ok() &&
+        const bool ok = bf16_coop_device_ok() && m_dev_ != nullptr &&
                         m_dev_->device_traits().coopmat1_fragments;
         bf16_frag_caps_ = ok ? 1 : -1;
         return ok;
+    }
+
+    // The query-row tile the bf16 coopmat flash route will actually resolve:
+    // 64 (shipped), 128 or 256. Called during route planning (flash_rows) so
+    // the dispatch grid and the kernel agree; flash_pipeline resolves exactly
+    // this row count and nothing smaller, so a missing key here means the
+    // route falls back to a smaller tile before the grid is planned.
+    int effective_bf16_br() const {
+        if (!flash_bf16_coop_ || fp16_ != 2 || has_cache_) return kFlashRows;
+        if (flash_bf16_br_ <= kFlashRows) return kFlashRows;
+        if (!bf16_coop_device_ok()) return kFlashRows;
+        const bool frag_dev = bf16_frag_device_ok() && flash_bf16_frag_;
+        if (flash_bf16_br_ >= 256 && frag_dev && bf16_br_reject_ != 256 &&
+            archive_has_spv("buffer_attention_flash_bf16_coop_frag_br256")) {
+            return 256;
+        }
+        if (flash_bf16_br_ >= 128 && bf16_br_reject_ != 128 &&
+            ((frag_dev &&
+              archive_has_spv("buffer_attention_flash_bf16_coop_frag_br128")) ||
+             archive_has_spv("buffer_attention_flash_bf16_coop_br128"))) {
+            return 128;
+        }
+        return kFlashRows;
     }
 
     // Whether this device can run the fp8 E4M3 16x16x32 cooperative-matrix
@@ -2048,11 +2094,29 @@ class AttentionBuffer : public BufferFactory {
             // falls through to the shared-memory build of the SAME kernel, not
             // to a different algorithm, so the fallback is still the right
             // answer numerically.
-            const char *keys[2] = {"buffer_attention_flash_bf16_coop_frag",
-                                   "buffer_attention_flash_bf16_coop"};
+            // The tile build is chosen by `rows` (flash_rows ->
+            // effective_bf16_br): 64 has the shipped shared + fragment keys,
+            // 128 has both, 256 has only the fragment build. The fragment
+            // key is preferred only when the device has maintenance1 and the
+            // shape gate admits it; the shared build of the SAME tile is the
+            // fallback, so the grid never disagrees with the kernel.
+            const char *keys[2] = {nullptr, nullptr};
+            if (rows == 256) {
+                keys[0] = "buffer_attention_flash_bf16_coop_frag_br256";
+            } else if (rows == 128) {
+                keys[0] = "buffer_attention_flash_bf16_coop_frag_br128";
+                keys[1] = "buffer_attention_flash_bf16_coop_br128";
+            } else {
+                keys[0] = "buffer_attention_flash_bf16_coop_frag";
+                keys[1] = "buffer_attention_flash_bf16_coop";
+            }
+            // BR=256 has no shared build, so the shape gate is not applied
+            // there: choosing it is already the explicit opt-in.
             const bool frag_ok = bf16_frag_device_ok() && flash_bf16_frag_ &&
-                                 frag_shape_ok(flash_base_wgs_);
+                                 (rows == 256 ||
+                                  frag_shape_ok(flash_base_wgs_));
             for (int k = 0; k < 2; ++k) {
+                if (keys[k] == nullptr) continue;
                 if (k == 0 && !frag_ok) continue;
                 std::pair<const uint32_t *, uint32_t> bc{nullptr, 0};
                 try {
@@ -2072,6 +2136,9 @@ class AttentionBuffer : public BufferFactory {
                         pipeline_cache_);
                     flash_is_bf16_coop_ = true;
                     flash_bf16_is_frag_ = (k == 0);
+                    flash_bf16_rows_ = rows;
+                    flash_pipe_wide_ = wide;
+                    flash_pipe_rows_ = rows;
                     return flash_pipe_.get();
                 } catch (const std::exception &e) {
                     flash_pipe_.reset();
@@ -2081,7 +2148,17 @@ class AttentionBuffer : public BufferFactory {
                                  keys[k], e.what());
                     flash_is_bf16_coop_ = false;
                     flash_bf16_is_frag_ = false;
+                    flash_bf16_rows_ = kFlashRows;
                 }
+            }
+            // A BR>64 build the archive advertised but the driver refused:
+            // the grid was already planned for `rows`, so this round must
+            // not fall through to a 64-row kernel (half the rows would go
+            // unwritten). Refuse the tiled route for this round; the latch
+            // makes the next round plan the 64-row tile.
+            if (rows != kFlashRows) {
+                bf16_br_reject_ = rows;
+                return nullptr;
             }
         }
         // MoltenVK does not advertise VK_KHR_cooperative_matrix but lowers an
@@ -3690,10 +3767,10 @@ class AttentionBuffer : public BufferFactory {
     // VKOP_ATTN_BF16_COOP=0 pins the SIMT tiled kernel; `bf16_coop=0` per op.
     bool flash_bf16_coop_ = true;
     // Per-instance memo of bf16_coop_device_ok(): 0 unknown, 1 yes, -1 no.
-    int bf16_coop_caps_ = 0;
+    mutable int bf16_coop_caps_ = 0;
     // Per-instance memo of bf16_frag_device_ok() (the maintenance1 fragment
     // build's gate): 0 unknown, 1 yes, -1 no.
-    int bf16_frag_caps_ = 0;
+    mutable int bf16_frag_caps_ = 0;
     // The resolved module is the fragment build (buffer_attention_flash_bf16_
     // coop_frag, -DATTN_FRAG_SOFTMAX). Only affects the route tag, so an A/B
     // can tell the two apart in bench_route's route column.
@@ -3715,6 +3792,15 @@ class AttentionBuffer : public BufferFactory {
     // has too few row blocks to hide the extra live accumulators. It is a
     // marginal route, not a default one.
     bool flash_bf16_frag_ = false;
+    // Query-row tile requested for the bf16 coopmat flash route (`bf16_br=64|
+    // 128|256`, VKOP_ATTN_BF16_BR). effective_bf16_br() falls back to the
+    // largest tile whose archive key exists and whose build the device/knob
+    // allows; flash_bf16_rows_ records the tile the resolved module uses.
+    int flash_bf16_br_ = kFlashRows;
+    int flash_bf16_rows_ = kFlashRows;
+    // A BR>64 tile whose pipeline the driver rejected; effective_bf16_br
+    // skips it from then on.
+    mutable int bf16_br_reject_ = 0;
     // Frag shape gate. Set by `bf16_frag_shape_gate=0` (or
     // VKOP_ATTN_BF16_FRAG_GATE=0) to disable; on by default so the opt-in
     // route only takes the shapes it wins. See frag_shape_ok().

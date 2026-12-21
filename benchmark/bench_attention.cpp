@@ -220,7 +220,10 @@ int main(int argc, char **argv) {
         // bf16 copies of every input (same values, bf16-rounded), for the
         // BENCH_ACT_BF16 arm.
         std::vector<std::shared_ptr<core::ITensor>> in_bf;
-        const bool need_bf = act_bf16 || std::getenv("BENCH_BF16_FRAG") != nullptr;
+        const char *bf16_cfg = std::getenv("BENCH_BF16_CFG");
+        const bool need_bf =
+            act_bf16 || std::getenv("BENCH_BF16_FRAG") != nullptr ||
+            bf16_cfg != nullptr;
         if (need_bf) {
             for (const auto &t : in) {
                 auto src = std::dynamic_pointer_cast<T16>(t);
@@ -261,7 +264,8 @@ int main(int argc, char **argv) {
             // coopmat one (MoltenVK). Default: row kernel against tiled.
             const bool bf_arm =
                 (act_bf16 && a == 1) ||
-                (std::getenv("BENCH_BF16_FRAG") != nullptr);
+                (std::getenv("BENCH_BF16_FRAG") != nullptr) ||
+                (bf16_cfg != nullptr);
             if (act_bf16) {
                 at["flash"] = "1";
                 if (a == 0 && f16c8 != nullptr) at["flash_coop8"] = f16c8;
@@ -277,7 +281,7 @@ int main(int argc, char **argv) {
             // paths of attention_flash_bf16_coop.comp on one device -- the
             // usual bf16-vs-fp16 pair changes the algorithm as well.
             const bool frag_ab = std::getenv("BENCH_BF16_FRAG") != nullptr;
-            if (frag_ab) {
+            if (frag_ab || bf16_cfg != nullptr) {
                 at["flash"] = "1";
                 // The bf16 coop route sits behind the same thresholds the
                 // flash route does; force them so a small shape still reaches
@@ -286,6 +290,26 @@ int main(int argc, char **argv) {
                 at["flash_min_wgs"] = "1";
                 at["bf16_coop"] = "1";
                 at["bf16_frag"] = a == 0 ? "0" : "1";
+                if (bf16_cfg != nullptr) {
+                    // BENCH_BF16_CFG="<br>,<frag>;<br>,<frag>" (arm0;arm1):
+                    // arbitrary bf16-coop build per arm, e.g. "64,0;128,1".
+                    // Shape gate forced off so the requested build is taken.
+                    std::string cfg(bf16_cfg);
+                    size_t sep = cfg.find(';');
+                    std::string mine = a == 0 ? cfg.substr(0, sep)
+                                              : (sep == std::string::npos
+                                                     ? std::string()
+                                                     : cfg.substr(sep + 1));
+                    size_t comma = mine.find(',');
+                    if (!mine.empty()) {
+                        at["bf16_br"] = mine.substr(0, comma);
+                        at["bf16_frag"] =
+                            comma == std::string::npos
+                                ? "0"
+                                : mine.substr(comma + 1);
+                        at["bf16_frag_shape_gate"] = "0";
+                    }
+                }
             }
             arm.op = ops::create_from_type(ops::OpType::ATTENTION,
                                            (bf_arm || frag_ab) ? 2 : 1, 0, true);
@@ -304,7 +328,8 @@ int main(int argc, char **argv) {
             const auto &ins = bf_arm ? in_bf : in;
             arm.op->onExecute(ins, out, 0);
             arm.op->onExecute(ins, out, 0);
-            if (act_bf16 || std::getenv("BENCH_BF16_FRAG")) {
+            if (act_bf16 || std::getenv("BENCH_BF16_FRAG") ||
+                bf16_cfg != nullptr) {
                 printf("  arm %d (%s): route %s\n", a, bf_arm ? "bf16" : "fp16",
                        arm.op->route_tag().c_str());
             }

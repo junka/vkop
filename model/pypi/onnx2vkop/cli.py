@@ -98,6 +98,10 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
     absent_bf16_coop = [k for k in shader_map.BF16_COOP_KEYS if k not in master]
     bf16_coop_group_absent = (
         len(absent_bf16_coop) == len(shader_map.BF16_COOP_KEYS))
+    # Same for the maintenance1 in-fragment softmax builds of that kernel.
+    absent_bf16_frag = [k for k in shader_map.BF16_FRAG_KEYS if k not in master]
+    bf16_frag_group_absent = (
+        len(absent_bf16_frag) == len(shader_map.BF16_FRAG_KEYS))
     # The keys above come from the graph's kernel plan, which records the
     # post-fallback spelling per (backend, precision) -- the exact string the
     # runtime will look up. So an absent one is a genuine gap, not a phantom:
@@ -112,7 +116,9 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
                      and not (f8_group_absent and k in shader_map.FP8_HW_KEYS)
                      and not (dp4a_group_absent and k in shader_map.DP4A_KEYS)
                      and not (bf16_coop_group_absent
-                              and k in shader_map.BF16_COOP_KEYS))
+                              and k in shader_map.BF16_COOP_KEYS)
+                     and not (bf16_frag_group_absent
+                              and k in shader_map.BF16_FRAG_KEYS))
     if absent_f8 and not f8_group_absent:
         print(
             f"[shaders] {master_path} carries only part of the fp8 "
@@ -136,6 +142,14 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
             f"coopmat group (missing {', '.join(absent_bf16_coop)}); a partial "
             "group means the archive is inconsistent, and those MatMuls will "
             "keep the software BF16 route. Rebuild the archive.",
+            file=sys.stderr,
+        )
+    if absent_bf16_frag and not bf16_frag_group_absent:
+        print(
+            f"[shaders] {master_path} carries only part of the in-fragment "
+            f"softmax BF16 attention group (missing "
+            f"{', '.join(absent_bf16_frag)}); a partial group means the "
+            "archive is inconsistent. Rebuild the archive.",
             file=sys.stderr,
         )
     return subset, missing, len(master)
