@@ -214,10 +214,12 @@ bool ep_conv_run(const torch::Tensor &x, const torch::Tensor &w,
     if (backend_buffer) {
         out->as_storage_buffer(d.dev);
         out->toGPU();
-    } else {
-        auto cmd = std::make_shared<vkop::VulkanCommandBuffer>(d.cmdpool);
-        out->as_output_image(d.dev, cmd);
     }
+    // Image output: the op's own onExecute creates the output image and
+    // records its layout transition into the command buffer it has begun.
+    // Pre-creating it here with a fresh, never-begun command buffer called
+    // vkCmdPipelineBarrier on an unrecorded command buffer, which crashed
+    // inside the NVIDIA driver on this path.
     op->onExecute(inputs, {out}, 0);
     ep_run(op.get(), d);
     out->copyToCPU(d.cmdpool);
