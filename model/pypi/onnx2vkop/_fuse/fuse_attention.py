@@ -1029,6 +1029,118 @@ class AttentionFusionPasses:
         return True
 
     @staticmethod
+    def match_attention_flat_output(dag_model):
+        """Match an Attention whose Y feeds one Reshape that only flattens the
+        last two axes: [B,S,H,D] -> [B,S,H*D] (or, for a batch-1 encoder,
+        [S,H*D]).
+
+        fuse_attention_seq_major has already made Y seq-major, whose bytes are
+        the contiguous [B,S,H*D] layout already; the Reshape is pure metadata
+        (one host-side shape resolve and one graph level per layer). Declaring
+        `y_flat` on the op lets execute() publish the flat shape directly and
+        the Reshape node disappears (LLM 28, visual 24).
+        """
+        _producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        producers = FusionOptimizer.producer_of(dag_model)
+
+        def dim_compat(got, want):
+            if not isinstance(got, int) or not isinstance(want, int):
+                return True
+            if got < 0 or want < 0:
+                return True
+            return got == want
+
+        matches = []
+        for node in list(dag_model.nodes.values()):
+            if node.op_type != "Attention":
+                continue
+            if len(node.inputs) < 3 or len(node.outputs) < 1:
+                continue
+            attrs = node.attributes or {}
+            if "y_flat" in attrs:
+                continue
+            raw = attrs.get("seq_major", 0) or 0
+            try:
+                raw = int(raw)
+            except (TypeError, ValueError):
+                continue
+            bits = 15 if (raw == 1 or raw < 0) else (raw & 15)
+            if not (bits & 8):
+                continue  # Y is not seq-major: its bytes are [B,H,S,D]
+            y_name = node.outputs[0]["name"]
+            rs = FusionOptimizer.single_consumer(dag_model, consumers, y_name)
+            if rs is None or rs.op_type != "Reshape":
+                continue
+            if len(rs.inputs) < 1 or len(rs.outputs) != 1:
+                continue
+            if rs.inputs[0]["name"] != y_name:
+                continue
+            if int(rs.attributes.get("allowzero", 0) or 0) != 0:
+                continue
+            ydims = FusionOptimizer.tensor_shape(
+                dag_model, producers, node.outputs[0])
+            if not ydims or len(ydims) != 4:
+                continue
+            heads_d, head_dim_d = ydims[-2], ydims[-1]
+            if (not isinstance(heads_d, int) or not isinstance(head_dim_d, int)
+                    or heads_d <= 0 or head_dim_d <= 0):
+                continue
+            width = heads_d * head_dim_d
+            rdims = list(rs.outputs[0].get("shape") or [])
+            flat_rank = 0
+            if len(rdims) == 3:
+                if not dim_compat(rdims[0], ydims[0]):
+                    continue
+                if not dim_compat(rdims[1], ydims[1]):
+                    continue
+                flat_rank = 1
+            elif len(rdims) == 2:
+                # [S, H*D] drops the batch axis: only sound when Y's batch is
+                # statically 1 (the vision tower's rank-3 Q / [1,S,H,D] Y).
+                if ydims[0] != 1:
+                    continue
+                if not dim_compat(rdims[0], ydims[1]):
+                    continue
+                flat_rank = 2
+            else:
+                continue
+            if not (isinstance(rdims[-1], int)
+                    and (rdims[-1] < 0 or rdims[-1] == width)):
+                continue
+            y_numel = FusionOptimizer._numel(ydims)
+            r_numel = FusionOptimizer._numel(rdims)
+            if y_numel is not None and r_numel is not None \
+                    and y_numel != r_numel:
+                continue
+            matches.append({
+                "attention": node,
+                "reshape": rs,
+                "flat_rank": flat_rank,
+                "width": width,
+            })
+        print(f"Found {len(matches)} Attention flat-output patterns "
+              f"for potential fusion")
+        return matches
+
+    @staticmethod
+    def fold_attention_flat_output(dag_model, match) -> bool:
+        """Make the Attention write the Reshape's flat shape directly, take
+        over the Reshape's output tensor (the consumers keep resolving), and
+        drop the Reshape node."""
+        att = match["attention"]
+        rs = match["reshape"]
+        if att.name not in dag_model.nodes or rs.name not in dag_model.nodes:
+            return False
+        att.outputs = [rs.outputs[0]] + list(att.outputs[1:])
+        att.attributes = dict(att.attributes)
+        att.attributes["y_flat"] = int(match["flat_rank"])
+        del dag_model.nodes[rs.name]
+        print(f"Folded flat output Reshape '{rs.name}' into '{att.name}' "
+              f"(y_flat={match['flat_rank']})")
+        return True
+
+    @staticmethod
     def match_qkv_components(dag_model):
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
             dag_model)

@@ -911,6 +911,13 @@ class _Lowerer:
         y_sm = bool(_bits & 8)
         v_comp = int(attrs.get("v_component", -1))
         has_cache = bool(attrs.get("has_cache", 0))
+        y_flat = int(attrs.get("y_flat", 0) or 0)
+        if y_flat not in (0, 1, 2):
+            raise LoweringError(f"Attention y_flat must be 0, 1 or 2 "
+                                f"(got {y_flat})")
+        if y_flat and not y_sm:
+            raise LoweringError("Attention y_flat requires the Y seq_major "
+                                "layout bit")
         ins = list(node.inputs)
         q, k, v = (_tname(t) for t in ins[:3])
         q_rank = len(_tshape(ins[0]) or [0, 0, 0, 0])
@@ -990,7 +997,22 @@ class _Lowerer:
             s = self.emit("Where", [keep, s, self.f32(-np.inf)])
         p = self.emit("Softmax", [s], axis=-1)
         out = _tname(node.outputs[0])
-        if y_sm:
+        if y_flat:
+            # fuse_attention_flat_output: Y is published as [B,S,H*D] (1) or
+            # [S,H*D] batch 1 (2), so the MatMul's native [B,H,S,D] is
+            # transposed back to [B,S,H,D] and reshaped to the flat rank.
+            y = self.emit("MatMul", [p, v])
+            y = self.emit("Transpose", [y], perm=[0, 2, 1, 3])
+            hd = self.emit("Mul", [self.shape_dim(y, 2),
+                                   self.shape_dim(y, 3)])
+            if y_flat == 1:
+                tgt = self.emit("Concat", [self.shape_dim(y, 0),
+                                           self.shape_dim(y, 1), hd], axis=0)
+            else:
+                tgt = self.emit("Concat", [self.shape_dim(y, 1), hd],
+                                axis=0)
+            self.emit("Reshape", [y, tgt], out, name=node.name)
+        elif y_sm:
             y = self.emit("MatMul", [p, v])
             self.emit("Transpose", [y], out, perm=[0, 2, 1, 3])
         else:

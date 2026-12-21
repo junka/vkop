@@ -2757,6 +2757,168 @@ bool brt_attention_case(int B, int H, int S, int D, int kv, int rep,
     return brt_close_to_torch(output, ref, rtol, rtol);
 }
 
+// Attention with `y_flat` (converter's fuse_attention_flat_output): the op
+// publishes Y as the flat seq-major [B,S,H*D] (y_flat=1) or, batch 1, [S,H*D]
+// (y_flat=2) instead of declaring rank 4, so the trailing Reshape that used to
+// do it is gone. The bytes are unchanged (purely a metadata change on the same
+// seq-major output), so the reference is the seq-major result reshaped flat.
+// The output placeholder is handed over with the pre-flat shape to prove the op
+// really resizes it (an element-count-equivalent view would otherwise hide a
+// wrong shape).
+template <typename T>
+bool brt_attention_flat_case(int B, int H, int S, int D, int kv, int rep,
+                             bool causal, int y_flat, int seq_rank = 4,
+                             int seq_mask = 15) {
+    Dev d;
+    const int Hkv = H / rep;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<T>();
+    auto q = torch::randn({B, H, S, D}, opt);
+    auto k = torch::randn({B, Hkv, kv, D}, opt);
+    auto v = torch::randn({B, Hkv, kv, D}, opt);
+
+    auto qf = q.to(torch::kFloat32);
+    auto kf = k.to(torch::kFloat32);
+    auto vf = v.to(torch::kFloat32);
+    auto yf = torch::zeros({B, H, S, D}, torch::kFloat32);
+    for (int g = 0; g < Hkv; ++g) {
+        auto Qg = qf.index(
+            {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()});
+        auto Kg = kf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto Vg = vf.index({Slice(), g, Slice(), Slice()}).unsqueeze(1);
+        auto sc = torch::matmul(Qg, Kg.transpose(-1, -2)) * scale;
+        if (causal) {
+            auto j = torch::arange(kv, torch::kFloat32);
+            auto pos = torch::arange(S, torch::kFloat32) + float(kv - S);
+            auto allow = j.unsqueeze(0) <= pos.unsqueeze(1);
+            sc = sc.masked_fill(~allow.unsqueeze(0).unsqueeze(0), -1e30f);
+        }
+        auto p = torch::softmax(sc, -1);
+        yf.index_put_(
+            {Slice(), Slice(g * rep, (g + 1) * rep), Slice(), Slice()},
+            torch::matmul(p, Vg));
+    }
+    const bool rank3 = seq_rank == 3;
+    const bool q_sm = (seq_mask & 1) != 0;
+    const bool k_sm = (seq_mask & 2) != 0;
+    const bool v_sm = (seq_mask & 4) != 0;
+    auto ref = yf.to(opt.dtype());
+    if (seq_mask & 8) ref = ref.transpose(1, 2).contiguous();
+    const std::vector<int64_t> flat_shape =
+        y_flat == 2 ? std::vector<int64_t>{S, H * D}
+                    : std::vector<int64_t>{B, S, H * D};
+    ref = ref.reshape(flat_shape);
+
+    auto q_i = q_sm ? q.transpose(1, 2).contiguous() : q;
+    auto k_i = k_sm ? k.transpose(1, 2).contiguous() : k;
+    auto v_i = v_sm ? v.transpose(1, 2).contiguous() : v;
+    auto q_shape = q_sm ? std::vector<int>{B, S, H, D}
+                        : std::vector<int>{B, H, S, D};
+    auto kv_shape = [&](bool sm) {
+        return sm ? std::vector<int>{B, kv, Hkv, D}
+                  : std::vector<int>{B, Hkv, kv, D};
+    };
+    if (rank3) {
+        q_shape = q_sm ? std::vector<int>{S, H, D}
+                       : std::vector<int>{H, S, D};
+        auto r3 = [&](bool sm) {
+            return sm ? std::vector<int>{kv, Hkv, D}
+                      : std::vector<int>{Hkv, kv, D};
+        };
+        auto Qi = std::make_shared<Tensor<T>>(q_shape);
+        brt_fill(Qi, q_i);
+        brt_upload(Qi, d);
+        auto Ki = std::make_shared<Tensor<T>>(r3(k_sm));
+        brt_fill(Ki, k_i);
+        brt_upload(Ki, d);
+        auto Vi = std::make_shared<Tensor<T>>(r3(v_sm));
+        brt_fill(Vi, v_i);
+        brt_upload(Vi, d);
+        auto output =
+            brt_make_out<T>(std::vector<int>{S, H, D}, d);
+        auto op = brt_make_op(
+            vkop::ops::OpType::ATTENTION, std::is_same_v<T, uint16_t>,
+            {{"scale", std::to_string(scale)},
+             {"num_heads", std::to_string(H)},
+             {"num_kv_heads", std::to_string(Hkv)},
+             {"causal", causal ? "1" : "0"},
+             {"seq_major", std::to_string(seq_mask == 15 ? 1 : seq_mask)},
+             {"y_flat", std::to_string(y_flat)},
+             {"cuda_attn", "0"}},
+            d);
+        if (!op) return false;
+        op->onExecute({Qi, Ki, Vi}, {output}, 0);
+        brt_run_op(op.get(), d);
+        output->copyToCPU(d.cmdpool);
+        if (output->getShape() != brt_to_int_shape(ref)) {
+            LOG_ERROR("y_flat=%d rank3: Y shape mismatch", y_flat);
+            return false;
+        }
+        const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+        return brt_close_to_torch(output, ref, rtol, rtol);
+    }
+    auto Qi = std::make_shared<Tensor<T>>(q_shape);
+    brt_fill(Qi, q_i);
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<T>>(kv_shape(k_sm));
+    brt_fill(Ki, k_i);
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<T>>(kv_shape(v_sm));
+    brt_fill(Vi, v_i);
+    brt_upload(Vi, d);
+    // Pre-flat placeholder shape: the op must replace it with the flat one.
+    auto output = brt_make_out<T>(
+        seq_mask & 8 ? std::vector<int>{B, S, H, D}
+                     : std::vector<int>{B, H, S, D},
+        d);
+    auto op = brt_make_op(
+        vkop::ops::OpType::ATTENTION, std::is_same_v<T, uint16_t>,
+        {{"scale", std::to_string(scale)},
+         {"num_heads", std::to_string(H)},
+         {"num_kv_heads", std::to_string(Hkv)},
+         {"causal", causal ? "1" : "0"},
+         {"seq_major", std::to_string(seq_mask == 15 ? 1 : seq_mask)},
+         {"y_flat", std::to_string(y_flat)},
+         {"cuda_attn", "0"}},
+        d);
+    if (!op)
+        return false;
+    op->onExecute({Qi, Ki, Vi}, {output}, 0);
+    brt_run_op(op.get(), d);
+    output->copyToCPU(d.cmdpool);
+    if (output->getShape() != brt_to_int_shape(ref)) {
+        LOG_ERROR("y_flat=%d: Y shape mismatch", y_flat);
+        return false;
+    }
+    const float rtol = std::is_same_v<T, uint16_t> ? 0.03f : 0.002f;
+    if (!brt_close_to_torch(output, ref, rtol, rtol)) return false;
+    // The first round published the shape; a repeat round with an unchanged
+    // shape must report no host work (so a segment replay can hit), until a
+    // shape-cache invalidation asks for a fresh publication.
+    op->onExecute({Qi, Ki, Vi}, {output}, 0);
+    brt_run_op(op.get(), d);
+    if (op->did_host_work_last_round()) {
+        LOG_ERROR("y_flat=%d: steady-state round reported host work", y_flat);
+        return false;
+    }
+    op->invalidate_shape_cache();
+    op->onExecute({Qi, Ki, Vi}, {output}, 0);
+    brt_run_op(op.get(), d);
+    if (!op->did_host_work_last_round()) {
+        LOG_ERROR("y_flat=%d: invalidated round reported no host work", y_flat);
+        return false;
+    }
+    op->onExecute({Qi, Ki, Vi}, {output}, 0);
+    brt_run_op(op.get(), d);
+    if (op->did_host_work_last_round()) {
+        LOG_ERROR("y_flat=%d: round after invalidation stayed dirty", y_flat);
+        return false;
+    }
+    output->copyToCPU(d.cmdpool);
+    return brt_close_to_torch(output, ref, rtol, rtol);
+}
+
 // Attention with a KV cache: `past` holds positions [0, kv_past) as
 // [1,2,Hkv,cap,D] (K and V stacked on dim 1), K/V hold the S fresh rows, and
 // the op appends into `present` in the same dispatch. Ref: same softmax over
@@ -3912,6 +4074,187 @@ TEST(BufferRankTest, AttentionSeqMajor) {
                                           false, 3));
     EXPECT_TRUE(brt_attention_case<uint16_t>(1, 16, 196, 64, 196, 1, false,
                                              false, false, 3));
+}
+
+// `y_flat` (converter's fuse_attention_flat_output): the trailing Reshape
+// that flattened the [B,S,H,D] output to [B,S,H*D] (LLM) or [S,H*D] (vision,
+// batch 1) is folded into the op, which publishes the flat logical shape on
+// the very same bytes. Covers rank-4 and rank-3 operands, batch>1, the tiled
+// flash route, and the steady-state host-work answer the per-op replay relies
+// on.
+TEST(BufferRankTest, AttentionFlatOutput) {
+    // LLM-shaped decode/prefill, rank 4, [B,S,H,D] -> [B,S,H*D], GQA.
+    EXPECT_TRUE(brt_attention_flat_case<float>(1, 8, 6, 128, 6, 2, true, 1));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(1, 8, 6, 128, 6, 2, true, 1));
+    // Batch > 1 keeps the batch axis in the flat shape.
+    EXPECT_TRUE(brt_attention_flat_case<float>(2, 4, 5, 64, 5, 1, false, 1));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(2, 4, 5, 64, 5, 1, false, 1));
+    // Transformer mask split (Q/K native, V/Y seq-major).
+    EXPECT_TRUE(brt_attention_flat_case<float>(1, 8, 6, 128, 6, 2, true, 1, 4,
+                                               12));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(1, 8, 6, 128, 6, 2, true, 1,
+                                                  4, 12));
+    // Vision tower: rank-3 operands (batch 1), [S,H*D] flat (y_flat=2).
+    EXPECT_TRUE(brt_attention_flat_case<float>(1, 16, 8, 64, 8, 1, false, 2, 3));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(1, 16, 8, 64, 8, 1, false, 2,
+                                                  3));
+    // Rank 4 with y_flat=2 (batch 1) also flattens to [S,H*D].
+    // Rank 4 with y_flat=2 (batch 1) also flattens to [S,H*D].
+    EXPECT_TRUE(brt_attention_flat_case<float>(1, 4, 5, 64, 5, 1, false, 2));
+    // Tiled flash route (S large enough for the flash kernel): production
+    // visual shape [1,16,196,64] -> [196,1024] and batch-2 prefill.
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(1, 16, 196, 64, 196, 1,
+                                                   false, 2, 3));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(1, 16, 128, 64, 128, 1,
+                                                   false, 1));
+    EXPECT_TRUE(brt_attention_flat_case<uint16_t>(2, 4, 96, 64, 96, 2, false,
+                                                   1));
+}
+
+// The replay-hit path reaches refresh_dynamic_params() without an execute(),
+// so the flat Y shape must be republished there from the cache's growing
+// kv_len exactly as `present`'s shape is (the Reshape that used to publish it
+// is gone). Same three-round CACHED-replay shape as
+// AttentionPagedReplayCachedRefresh, with y_flat=1 and seq_major=1.
+TEST(BufferRankTest, AttentionFlatOutputReplayRefresh) {
+    Dev d;
+    const int H = 4, Hkv = 2, D = 64, S = 1;
+    const int P = 64, n_pages = 3;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    using torch::indexing::Slice;
+    auto opt = brt_torch_opt<float>();
+    auto k1 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto v1 = torch::randn({1, Hkv, S, D}, torch::kFloat32);
+    auto q = torch::randn({1, H, S, D}, opt);
+    auto kf = torch::cat({k1, k1, k1}, 2);
+    auto vf = torch::cat({v1, v1, v1}, 2);
+
+    auto past = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(d.dev,
+                             static_cast<std::size_t>(n_pages) * 2 * Hkv * P * D);
+    past->toGPU();
+    auto pres = std::make_shared<Tensor<float>>(std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+
+    auto pt = std::make_shared<Tensor<int>>(std::vector<int>{n_pages});
+    pt->fillToCPU(std::vector<int>{2, 0, 1});
+    {
+        auto keep = pt->data();
+        pt->as_storage_buffer(d.dev);
+        pt->copyToGPU(d.cmdpool, keep.data());
+    }
+
+    // seq_major=1: Q/K/V are [1,S,H,D].
+    auto Qi = std::make_shared<Tensor<float>>(std::vector<int>{1, S, H, D});
+    brt_fill(Qi, q.transpose(1, 2).contiguous());
+    brt_upload(Qi, d);
+    auto Ki = std::make_shared<Tensor<float>>(std::vector<int>{1, S, Hkv, D});
+    brt_fill(Ki, k1.transpose(1, 2).contiguous());
+    brt_upload(Ki, d);
+    auto Vi = std::make_shared<Tensor<float>>(std::vector<int>{1, S, Hkv, D});
+    brt_fill(Vi, v1.transpose(1, 2).contiguous());
+    brt_upload(Vi, d);
+
+    auto reference = [&](int past_len) {
+        const int kv = past_len + S;
+        auto qf = q.to(torch::kFloat32);
+        auto yf = torch::zeros({1, H, S, D}, torch::kFloat32);
+        for (int g = 0; g < Hkv; ++g) {
+            auto Qg = qf.index(
+                {Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()});
+            auto Kg = kf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto Vg = vf.index({Slice(), g, Slice(0, kv), Slice()}).unsqueeze(1);
+            auto p = torch::softmax(torch::matmul(Qg, Kg.transpose(-1, -2)) * scale,
+                                    -1);
+            yf.index_put_({Slice(), Slice(g * 2, (g + 1) * 2), Slice(), Slice()},
+                          torch::matmul(p, Vg));
+        }
+        // seq-major Y flattened to [1, S, H*D].
+        return yf.transpose(1, 2).contiguous().reshape({1, S, H * D});
+    };
+
+    auto Y = brt_make_out<float>({1, S, H, D}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"has_cache", "1"},
+                           {"paged", "1"},
+                           {"seq_major", "1"},
+                           {"y_flat", "1"},
+                           {"cuda_attn", "0"}},
+                          d);
+    ASSERT_TRUE(op != nullptr);
+    op->enable_replay(true);
+    for (int r = 0; r < 3; ++r) {
+        const int past_len = r * S;
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        std::vector<std::shared_ptr<vkop::core::ITensor>> ins{Qi, Ki, Vi, past,
+                                                             pt};
+        if (r == 2) {
+            // The CACHED early return must still publish the flat shape into
+            // the (resized) Y placeholder.
+            Y->resize(std::vector<int>{1, S, H, D});
+        }
+        op->onExecute(ins, {Y, pres}, 0);
+        brt_run_op(op.get(), d);
+        if (r == 2) {
+            ASSERT_TRUE(op->replay_cached());
+        }
+        Y->copyToCPU(d.cmdpool);
+        ASSERT_EQ(Y->getShape(), (std::vector<int>{1, S, H * D}))
+            << "round " << r;
+        ASSERT_TRUE(brt_close_to_torch(Y, reference(past_len), 0.002f, 0.002f))
+            << "round " << r;
+    }
+}
+
+// y_flat is only valid on top of the Y seq-major layout (the bytes are
+// already flat then) and y_flat=2 only with batch 1; both are refused at
+// attribute-set / execute time instead of silently publishing a wrong shape.
+TEST(BufferRankTest, AttentionFlatOutputRejects) {
+    Dev d;
+    // No Y seq_major bit (seq_major=0) with y_flat=1.
+    EXPECT_THROW(brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                             {{"scale", "0.125"},
+                              {"num_heads", "2"},
+                              {"num_kv_heads", "2"},
+                              {"y_flat", "1"}},
+                             d),
+                 std::runtime_error);
+    // Out-of-range y_flat.
+    EXPECT_THROW(brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                             {{"scale", "0.125"},
+                              {"num_heads", "2"},
+                              {"num_kv_heads", "2"},
+                              {"seq_major", "1"},
+                              {"y_flat", "3"}},
+                             d),
+                 std::runtime_error);
+    // y_flat=2 (rank-2 flat) with a batch > 1 must be refused.
+    auto q = torch::randn({2, 2, 3, 8}, brt_torch_opt<float>());
+    auto k = torch::randn({2, 2, 3, 8}, brt_torch_opt<float>());
+    auto v = torch::randn({2, 2, 3, 8}, brt_torch_opt<float>());
+    auto qi = std::make_shared<Tensor<float>>(brt_to_int_shape(q));
+    auto ki = std::make_shared<Tensor<float>>(brt_to_int_shape(k));
+    auto vi = std::make_shared<Tensor<float>>(brt_to_int_shape(v));
+    brt_fill(qi, q.transpose(1, 2).contiguous());
+    brt_fill(ki, k.transpose(1, 2).contiguous());
+    brt_fill(vi, v.transpose(1, 2).contiguous());
+    brt_upload(qi, d);
+    brt_upload(ki, d);
+    brt_upload(vi, d);
+    auto out = brt_make_out<float>({2, 3, 16}, d);
+    auto op = brt_make_op(vkop::ops::OpType::ATTENTION, false,
+                          {{"scale", "0.35355339"},
+                           {"num_heads", "2"},
+                           {"num_kv_heads", "2"},
+                           {"seq_major", "1"},
+                           {"y_flat", "2"},
+                           {"cuda_attn", "0"}},
+                          d);
+    ASSERT_TRUE(op);
+    EXPECT_THROW(op->onExecute({qi, ki, vi}, {out}, 0), std::runtime_error);
 }
 
 // =========================================================================

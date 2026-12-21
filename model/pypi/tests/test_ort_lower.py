@@ -392,6 +392,57 @@ def test_attention_per_operand_mask_legacy_one_is_all():
     close(y, ref, 1e-4)
 
 
+def test_attention_flat_output_rank3():
+    """fuse_attention_flat_output: Y is published as [B,S,H*D] directly (no
+    Reshape node in the lowered graph)."""
+    B, H, Hkv, S, KV, D = 2, 4, 2, 3, 5, 8
+    q, k = rnd(B, H, S, D), rnd(B, Hkv, KV, D)
+    v = rnd(B, KV, Hkv, D)                      # seq-major
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": Hkv, "causal": 0,
+                          "scale": 0.3, "seq_major": 12, "y_flat": 1},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("v", v.shape)],
+                         [td("y", [B, S, H * D])])],
+                   [td(n, a.shape) for n, a in (("q", q), ("k", k), ("v", v))],
+                   [td("y", [B, S, H * D])])
+    r = run_lowered(dag, {"q": q, "k": k, "v": v})
+    ref = attn_ref(q, k, v.transpose(0, 2, 1, 3), 0.3)
+    ref = ref.transpose(0, 2, 1, 3).reshape(B, S, H * D)
+    close(r["y"], ref, 1e-4)
+
+
+def test_attention_flat_output_rank2():
+    """Visual form: Y is published as [S,H*D] (batch 1)."""
+    S, H, D = 4, 4, 8
+    q, k, v = rnd(S, H, D), rnd(S, H, D), rnd(S, H, D)
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": H, "causal": 0,
+                          "scale": 0.25, "seq_major": 1, "y_flat": 2},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("v", v.shape)], [td("y", [S, H * D])])],
+                   [td(n, a.shape) for n, a in (("q", q), ("k", k), ("v", v))],
+                   [td("y", [S, H * D])])
+    r = run_lowered(dag, {"q": q, "k": k, "v": v})
+    t = lambda a: a.transpose(1, 0, 2)[None]           # [S,H,D] -> [1,H,S,D]
+    ref = attn_ref(t(q), t(k), t(v), 0.25).transpose(0, 2, 1, 3)
+    close(r["y"], ref.reshape(S, H * D), 1e-4)
+
+
+def test_attention_flat_output_requires_y_seq_major():
+    S, H, D = 4, 4, 8
+    q, k, v = rnd(S, H, D), rnd(S, H, D), rnd(S, H, D)
+    dag = make_dag([Node("Attention", "a",
+                         {"num_heads": H, "num_kv_heads": H, "causal": 0,
+                          "y_flat": 1},
+                         [td("q", q.shape), td("k", k.shape),
+                          td("v", v.shape)], [td("y", [S, H * D])])],
+                   [td(n, a.shape) for n, a in (("q", q), ("k", k), ("v", v))],
+                   [td("y", [S, H * D])])
+    with pytest.raises(LoweringError):
+        lower_dag(dag)
+
+
 def test_matmul_transb_and_gqa_b():
     a, b = rnd(1, 4, 3, 8), rnd(1, 2, 5, 8)           # B has 2 kv heads, transB
     dag = make_dag([Node("MatMul", "mm", {"transB": 1},

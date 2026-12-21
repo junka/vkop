@@ -106,6 +106,9 @@ DEPENDENCIES = [
     ("fuse_into_attention", "fuse_kv_cache_append",
      "the cache rewire rewrites the Attention node the fold just made"),
     ("fuse_into_attention", "fuse_attention_seq_major", ""),
+    ("fuse_attention_seq_major", "fuse_attention_flat_output",
+     "the flat-output fold needs Y's seq_major bit set"),
+    ("fuse_parallel_qkv_components", "fuse_attention_flat_output", ""),
     ("fuse_kv_cache_append", "fold_const_index_gather",
      "the KV round's Gather(cache, 0/1) must reach the cache fold first"),
     # Conv folds finish before their weight layout is annotated.

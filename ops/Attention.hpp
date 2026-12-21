@@ -192,6 +192,19 @@ class AttentionBuffer : public BufferFactory {
             seq_major_ =
                 static_cast<int>(std::stol(attributes.at("seq_major")));
         }
+        // y_flat: the converter's fuse_attention_flat_output folded a Reshape
+        // into this op. 0 = Y keeps its [B,S,H,D] shape; 1 = Y is published as
+        // [B,S,H*D]; 2 = Y is published as [S,H*D] (batch 1 only). Only valid
+        // with the Y seq-major bit, because the kernel's seq-major output
+        // bytes are already the flat row-major [B,S,H*D] layout. Purely a
+        // metadata change: the buffer is untouched.
+        if (attributes.find("y_flat") != attributes.end()) {
+            y_flat_ = static_cast<int>(std::stol(attributes.at("y_flat")));
+            if (y_flat_ < 0 || y_flat_ > 2) {
+                throw std::runtime_error(
+                    "Attention: y_flat must be 0, 1 or 2");
+            }
+        }
         if (attributes.find("h3_self_attention") != attributes.end()) {
             h3_self_attention_ =
                 static_cast<int>(std::stol(attributes.at("h3_self_attention")));
@@ -357,7 +370,12 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_CUDA")) {
             cuda_attn_enabled_ = e[0] != '0';
         }
+        if (y_flat_ != 0 && !y_seq_major()) {
+            throw std::runtime_error(
+                "Attention: y_flat requires the Y seq_major layout bit");
+        }
     }
+    void invalidate_shape_cache() override { y_shape_dirty_ = true; }
     bool has_host_side_effects() const override { return true; }
     // The kernel the last execute() recorded: "row" (attention.comp),
     // "split_kv" (its -DKV_SPLIT pair), "flash" (attention_flash.comp) or
@@ -415,7 +433,7 @@ class AttentionBuffer : public BufferFactory {
             return false;
         }
         if (!has_cache_) {
-            return refresh_dynamic_params_no_cache(inputs);
+            return refresh_dynamic_params_no_cache(inputs, outputs);
         }
         // inputs: 0=Q, 1=K, 2=V, 3=cache, [4=mask], [5=ring_head]
         if (inputs.size() < 4 || !inputs[1] || !inputs[3]) {
@@ -452,6 +470,9 @@ class AttentionBuffer : public BufferFactory {
         const int batch = rank3 ? 1 : dim(inputs[0]->getShape(), 0);
         if (batch <= 0 || heads <= 0 || seq <= 0 || kv_heads <= 0 ||
             head_dim <= 0) {
+            return false;
+        }
+        if (!publish_flat_y(outputs, batch, seq, heads, head_dim)) {
             return false;
         }
         // The tiled route's tile size depends on this round's operand set (a
@@ -562,6 +583,44 @@ class AttentionBuffer : public BufferFactory {
         return (i >= 0 && i < static_cast<int>(s.size())) ? s[i] : 1;
     }
 
+    // The logical shape y_flat asks Y to declare: [B,S,H*D] or [S,H*D].
+    std::vector<int> flat_y_shape(int batch, int seq, int heads,
+                                  int head_dim) const {
+        if (y_flat_ == 2) {
+            return std::vector<int>{seq, heads * head_dim};
+        }
+        return std::vector<int>{batch, seq, heads * head_dim};
+    }
+
+    // Publish Y's flat shape from a refresh (a replayed segment skips
+    // execute()). Returns false when outputs[0] is missing or the shape
+    // history says the recording must be rebuilt.
+    bool publish_flat_y(const std::vector<std::shared_ptr<core::ITensor>>
+                            &outputs,
+                        int batch, int seq, int heads, int head_dim) {
+        if (y_flat_ == 0) return true;
+        if (!y_seq_major() || outputs.empty() || !outputs[0]) return false;
+        if (y_flat_ == 2 && batch != 1) return false;
+        const std::vector<int> ys = flat_y_shape(batch, seq, heads, head_dim);
+        dispatch_by_dtype(outputs[0]->dtype(), [&](auto tag) {
+            using TT = decltype(tag);
+            auto out = core::as_tensor<TT>(outputs[0]);
+            if (!out) return;
+            if (out->num_elements() != total_elems(ys)) {
+                out->resize(ys);
+            } else if (out->getShape() != ys) {
+                out->reshape_view(ys);
+            }
+        });
+        const bool changed = y_shape_dirty_ || !y_shape_valid_ ||
+                             y_shape_last_ != ys;
+        y_shape_last_ = ys;
+        y_shape_valid_ = true;
+        y_shape_dirty_ = false;
+        set_did_host_work_last_round(changed);
+        return true;
+    }
+
     // The cache-less half of refresh_dynamic_params(): re-derive this round's
     // kv_len and dispatch grid and republish them into the parameter SSBO.
     //
@@ -571,7 +630,8 @@ class AttentionBuffer : public BufferFactory {
     // (batch, heads, seq). All of those come from the live shapes the per-level
     // reshape_view pre-pass has already updated, so no readback is involved.
     bool refresh_dynamic_params_no_cache(
-        const std::vector<std::shared_ptr<core::ITensor>> &inputs) {
+        const std::vector<std::shared_ptr<core::ITensor>> &inputs,
+        const std::vector<std::shared_ptr<core::ITensor>> &outputs) {
         if (inputs.size() < 3 || !inputs[0] || !inputs[1]) return false;
         const auto q_shape = inputs[0]->getShape();
         const auto k_shape = inputs[1]->getShape();
@@ -589,6 +649,10 @@ class AttentionBuffer : public BufferFactory {
         const int kv_len = rank3 ? dim(k_shape, 0)
                                  : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
         if (heads <= 0 || seq <= 0 || batch <= 0 || kv_len <= 0) return false;
+        const int head_dim = dim(q_shape, q_shape.size() - 1);
+        if (!publish_flat_y(outputs, batch, seq, heads, head_dim)) {
+            return false;
+        }
         // Same reason as execute(): the route planner branches on whether this
         // round is an fp8 operand set, and it must branch on THIS round's
         // answer. The replay-hit path reaches this function without an
@@ -598,7 +662,6 @@ class AttentionBuffer : public BufferFactory {
         // Mirrors execute()'s cache-less grid exactly: one workgroup per query
         // row and nothing else (the copy half only exists with a cache) -- or,
         // on the tiled route, one per 64-row block of a head.
-        const int head_dim = dim(q_shape, q_shape.size() - 1);
         const bool flash = flash_route(
             batch, heads, seq, head_dim, half_q(inputs[0]),
             /*cache_quant=*/false,
@@ -1194,10 +1257,37 @@ class AttentionBuffer : public BufferFactory {
         // Otherwise it is the native rank-4 [B,H,S,D]. Resizing to Q's rank-3
         // shape would declare the wrong dims on that tensor, and the element
         // count can be unchanged, so the shape has to be compared too.
-        std::vector<int> y_shape =
-            y_sm ? std::vector<int>{batch, seq, heads, head_dim}
-                 : std::vector<int>{batch, heads, seq, head_dim};
-        const bool y_relayout = y_sm || rank3;
+        if (y_flat_ != 0 && !y_sm) {
+            throw std::runtime_error(
+                "Attention: y_flat requires the Y seq_major layout bit");
+        }
+        if (y_flat_ == 2 && batch != 1) {
+            throw std::runtime_error(
+                "Attention: y_flat=2 requires batch == 1");
+        }
+        std::vector<int> y_shape;
+        if (y_flat_ != 0) {
+            y_shape = flat_y_shape(batch, seq, heads, head_dim);
+        } else {
+            y_shape = y_sm
+                          ? std::vector<int>{batch, seq, heads, head_dim}
+                          : std::vector<int>{batch, heads, seq, head_dim};
+        }
+        const bool y_relayout = y_sm || rank3 || y_flat_ != 0;
+        // The op's only host-side work on the steady-state path is resizing Y
+        // to this round's shape (the converter's fuse_attention_flat_output
+        // dropped the Reshape that used to do it). Report "no host work" when
+        // the shape is the one the last pass published and no shape cache was
+        // invalidated, so a segment replay can hit. Anything native (y_flat=0)
+        // leaves the base-class answer untouched.
+        if (y_flat_ != 0) {
+            const bool changed = y_shape_dirty_ || !y_shape_valid_ ||
+                                 y_shape_last_ != y_shape;
+            y_shape_last_ = y_shape;
+            y_shape_valid_ = true;
+            y_shape_dirty_ = false;
+            set_did_host_work_last_round(changed);
+        }
         // ---- byte operand set: the fp8a8 / w8a8 attention routes ----
         // Every operand has its OWN container type here, so this cannot ride the
         // single-T dispatch below: Q/K/V are one byte per element (E4M3 or
@@ -3607,6 +3697,13 @@ class AttentionBuffer : public BufferFactory {
     // head-reorder feeding this op; 0 keeps the native [B,H,S,D] addressing
     // every existing graph relies on.
     int seq_major_ = 0;
+    // Converter fold of a trailing Reshape flattening [B,S,H,D] -> [B,S,H*D]
+    // (1) or -> [S,H*D] batch 1 (2). See setAttribute.
+    int y_flat_ = 0;
+    // Last published flat Y shape, for the per-round host-work answer.
+    std::vector<int> y_shape_last_;
+    bool y_shape_valid_ = false;
+    bool y_shape_dirty_ = true;
     // Per-operand layout mask decode (see shaders/common/seq_layout.comp):
     // 0 = all native, 1 (or negative) = all seq-major, else bitmask bit0 Q,
     // bit1 K, bit2 V, bit3 Y. The host and shader decode must agree exactly.

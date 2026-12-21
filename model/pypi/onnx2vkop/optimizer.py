@@ -2513,6 +2513,23 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # Attention flat output: fuse_attention_seq_major leaves Y seq-major
+        # [B,S,H,D], whose bytes are already the [B,S,H*D] row-major layout the
+        # o_proj MatMul reads, and the graph still has a Reshape per layer to
+        # relabel it (28 on the LLM, 24 on the vision tower). Declaring
+        # `y_flat` lets execute() publish the flat shape directly (and refresh
+        # it on a replayed segment) and the Reshape node -- plus its host-side
+        # shape resolution and graph level -- disappears.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_attention_flat_output",
+                FusionOptimizer.match_attention_flat_output,
+                FusionOptimizer.fold_attention_flat_output,
+                priority=70,
+                tier=PassTier.ATTENTION,
+            )
+        )
+
         # SwiGLU down-projection fold. A Qwen3-MLP tail is
         #     gate = MatMul(x, Wg)
         #     up   = MatMul(x, Wu)
