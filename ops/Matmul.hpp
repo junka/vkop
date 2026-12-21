@@ -1581,26 +1581,17 @@ class MatMulBuffer : public BufferFactory {
         if (out_shape.empty())
             out_shape = {1};
 
-        // The element count must fit the int push-constant `total` the pack pass
-        // and the dispatch math use. It genuinely overflows for a materialized
-        // un-fused attention score tensor (e.g. [1,32,10705,10705] = 3.67e9
-        // fp16 elements): the old `batch * m * n_out` wrapped negative, the
-        // output shape stayed huge while num_elements() went negative, and the
-        // aligned buffer size sign-extended to ~2^64. Refuse with the shape
-        // instead of silently corrupting; callers chunk such shapes (the H3
-        // VAE decoder decodes 7-latent clips of <=256 px tiles).
+        // Element count in 64-bit. The int push-constant `total` used by the
+        // Vulkan pack/dispatch paths has an INT_MAX ceiling, but the CUDA
+        // bridge route below addresses its output with size_t and has no such
+        // limit (the H3 1080p 5 s fc1 output is [1,75902,28672] = 2.18e9
+        // elements, 4.35 GB; the BDA Slice that reads it is handled by the
+        // device-address path). Keep the wide count through route selection
+        // and only narrow to `total` once the non-CUDA routes are reached,
+        // refusing there with the shape instead of silently wrapping.
         const int64_t total_wide =
             static_cast<int64_t>(batch) * static_cast<int64_t>(m) *
             static_cast<int64_t>(n_out);
-        if (total_wide > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-            throw std::runtime_error(
-                "vkop: MatMul " + get_name() + " output has " +
-                std::to_string(total_wide) +
-                " elements (> INT_MAX); shape " +
-                vkop::core::shape_to_string(out_shape) +
-                " must be chunked by the caller");
-        }
-        int total = static_cast<int>(total_wide);
 
         if (weight_byte && !down_act_byte) {
             // The scale indexes output columns, so its length IS N. A mismatch
@@ -1704,7 +1695,7 @@ class MatMulBuffer : public BufferFactory {
                 // Fresh/empty output (recorded shape had 0 sentinels): allocate
                 // at the concrete flat size.
                 output->resize(out_shape);
-            } else if (output->num_elements() == total) {
+            } else if (output->num_elements() == total_wide) {
                 // Recycled buffer with the right element count but possibly the
                 // wrong rank (e.g. collapsed to {batch,m,n} on a prior round):
                 // metadata-only reshape — no GPU realloc. The reshape_view
@@ -1744,7 +1735,8 @@ class MatMulBuffer : public BufferFactory {
         // Vulkan submits through the runtime's foreign_queue_hook (graph mode
         // only). Prefill-sized M only; VKOP_METAL4=0 turns it off and
         // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
-        if (try_metal4(inputs, outputs, weight_int4, weight_int8, scale_index,
+        if (total_wide <= static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+            try_metal4(inputs, outputs, weight_int4, weight_int8, scale_index,
                        rank_b, rep, batch, m, n, k, group_size)) {
             return;
         }
@@ -1758,6 +1750,22 @@ class MatMulBuffer : public BufferFactory {
                      a_index)) {
             return;
         }
+
+        // Every Vulkan route below addresses its output through an int
+        // push-constant / index. Refuse an output the CUDA bridge (the one
+        // size_t-addressed route) did not take, rather than letting the
+        // narrow count wrap and sign-extend the allocation.
+        if (total_wide >
+            static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            throw std::runtime_error(
+                "vkop: MatMul " + get_name() + " output has " +
+                std::to_string(total_wide) +
+                " elements (> INT_MAX); shape " +
+                vkop::core::shape_to_string(out_shape) +
+                " needs a size_t-addressed route (CUDA bridge) or must be "
+                "chunked by the caller");
+        }
+        int total = static_cast<int>(total_wide);
 
         // Native BF16 coopmat is independently gated from the software BF16
         // routes. The first implementation handles the common H3 W4 layout --

@@ -539,7 +539,12 @@ class FusedElemwise : public BufferFactory {
             VulkanPipeline *sp = nullptr;
             SpecVariant *var = nullptr;
             if (spec_enabled() && spv_ && nOps <= kFusedMaxOps &&
-                nInputs <= kFusedMaxInputs) {
+                nInputs <= kFusedMaxInputs &&
+                !bound_buffer_exceeds_descriptor_limit()) {
+                // The specialized path binds descriptors directly (it never
+                // goes through submit()'s BDA switch), so an oversized buffer
+                // must fall back to the interpreter path, whose submit() builds
+                // the BDA pipeline on demand.
                 auto v = spec_vector(nInputs);
                 sp = spec_pipeline(v, &var);
                 if (sp) pc._pad0 = var->id;

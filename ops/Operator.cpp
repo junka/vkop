@@ -137,24 +137,26 @@ bool Operator::archive_has_spv(const std::string &key) const {
     return archive->lookup(key).first != nullptr;
 }
 
-void Operator::try_build_bda_pipeline(VkPipelineCache cache) {
+void Operator::try_build_bda_pipeline(VkPipelineCache cache, bool force) {
     // Step 2 rollout gate: the host-side capability (allocation flag, buffer
     // usage) is automatic, but a shader variant is only selected when the
-    // caller opts in. A driver that reports BDA yet miscompiles
-    // PhysicalStorageBuffer therefore cannot change model behaviour until
-    // that driver has been validated; VKOP_NO_BDA remains the global kill
-    // switch.
-    if (!bda_shaders_enabled() || bda_pipeline_ || !supports_bda_variant() ||
-        !m_dev_ || !m_dev_->is_support_buffer_device_address()) {
+    // caller opts in (VKOP_BDA=1) or `force` is set because a bound buffer
+    // exceeds maxStorageBufferRange and descriptors cannot legally bind it.
+    // VKOP_NO_BDA remains the global kill switch.
+    if ((!force && !bda_shaders_enabled()) || bda_pipeline_ ||
+        !supports_bda_variant() || !m_dev_ ||
+        !m_dev_->is_support_buffer_device_address()) {
         return;
     }
-    // No -DBDA -DBF16 module exists: the key below would name the fp16 BDA
-    // build, which decodes bf16 words as fp16. A bf16 op keeps its
-    // descriptor pipeline (the _bf16 module). Cast is the exception: its one
-    // module (and its one BDA build) picks the bf16 modes from the PC.
-    if (fp16_ == 2 && type_ != OpType::CAST) {
+    if (force && std::getenv("VKOP_NO_BDA") != nullptr) {
         return;
     }
+    // A bf16 op (fp16_ == 2) looks for "<base>_bda_bf16", built where a
+    // bf16 activation can outgrow the 4 GiB SSBO descriptor range (Slice,
+    // FusedElemwise: the H3 1080p fc1 [1,seq,28672] half-slices). Cast keeps
+    // its single _bda module, which picks the bf16 modes from the PC
+    // (bda_variant_ignores_fp16).
+    const bool bf16_bda = fp16_ == 2 && type_ != OpType::CAST;
     // Packed fp16 kernels load uint words. Descriptor offsets (the only way a
     // zero-copy view is exposed) are multiples of
     // minStorageBufferOffsetAlignment, so require that to be word-aligned;
@@ -180,7 +182,11 @@ void Operator::try_build_bda_pipeline(VkPipelineCache cache) {
         return;
     }
     std::string key = base + "_bda";
-    if (fp16_ != 0) {
+    if (bf16_bda) {
+        // No subgroup BDA build exists for the bf16 twins; the archive miss
+        // below keeps the descriptor pipeline when the key was not shipped.
+        key += "_bf16";
+    } else if (fp16_ != 0) {
         const std::string fp16_base = core::shader_key_for(type_, true, 1);
         if (fp16_base.empty() || fp16_base == base) {
             // An op with no dual fp16 build normally has no distinct fp16
@@ -198,7 +204,7 @@ void Operator::try_build_bda_pipeline(VkPipelineCache cache) {
     // The runtime prefers <base>[_fp16]_sg when the device advertises subgroup
     // arithmetic. Offer the matching BDA module so enabling BDA does not
     // silently drop the subgroup reduction (attention/norm/softmax/matmul).
-    if (m_dev_->supportsSubgroupArithmetic()) {
+    if (!bf16_bda && m_dev_->supportsSubgroupArithmetic()) {
         const std::string sg_base =
             fp16_ != 0 ? base + "_fp16_sg" : base + "_sg";
         const std::string sg_bda =

@@ -916,11 +916,45 @@ class Operator {
         const std::vector<std::shared_ptr<VulkanResource>> &bufs,
         const void *pc, int width, int height, int layers);
 
-    // Look up "<primary>_bda"[_fp16] in this op's archive and build the
+    // Look up "<primary>_bda"[_fp16|_bf16] in this op's archive and build the
     // second pipeline. Missing key, disabled device feature, or a driver
     // that rejects the module all leave bda_pipeline_ null, which is the
-    // descriptor-only behaviour every existing model expects.
-    void try_build_bda_pipeline(VkPipelineCache cache);
+    // descriptor-only behaviour every existing model expects. `force` skips
+    // the VKOP_BDA opt-in gate for ops whose bound buffers exceed the device's
+    // SSBO descriptor range (maxStorageBufferRange, 4 GiB on Ada): the
+    // descriptor path cannot legally bind them, so the BDA module is the only
+    // way to dispatch, and it is built lazily at record time.
+    void try_build_bda_pipeline(VkPipelineCache cache, bool force = false);
+
+    // True when any bound buffer is larger than maxStorageBufferRange.
+    bool bound_buffer_exceeds_descriptor_limit() const {
+        if (!m_dev_) {
+            return false;
+        }
+        const uint64_t limit =
+            m_dev_->device_traits().max_storage_buffer_range;
+        if (limit == 0) {
+            return false;
+        }
+        for (const auto &o : objs_) {
+            auto buf = as_vk_buffer(o);
+            if (buf && buf->getSize() > limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Build the BDA pipeline on demand when a descriptor binding would be
+    // illegal (oversized buffer). Runs at record time, before the dispatch.
+    void ensure_bda_for_large_buffers() {
+        if (bda_ready() || !bound_buffer_exceeds_descriptor_limit()) {
+            return;
+        }
+        if (!m_dev_ || !m_dev_->is_support_buffer_device_address()) {
+            return;
+        }
+        try_build_bda_pipeline(pipeline_cache_, /*force=*/true);
+    }
 
     // Descriptor-free dispatch: push the BDA push constants and dispatch.
     // objs_ still holds the buffers (bind_ssbo appended them) for lifetime
@@ -1087,9 +1121,22 @@ class Operator {
     }
 
     virtual void submit(void *ptr, int width, int height, int layers) {
+        // A buffer past maxStorageBufferRange cannot be bound through a
+        // descriptor at all: build the BDA module lazily even without
+        // VKOP_BDA=1 (it is the only legal path for such a dispatch).
+        ensure_bda_for_large_buffers();
         // Generic table path: same PC as the descriptor build.
         if (bda_submit_table(ptr, pc_size_, width, height, layers)) {
             return;
+        }
+        if (bound_buffer_exceeds_descriptor_limit()) {
+            throw std::runtime_error(
+                "vkop: " + (name_.empty() ? std::string("operator")
+                                          : name_) +
+                " binds a buffer larger than the device's "
+                "maxStorageBufferRange and no BDA shader variant could be "
+                "built for it; reconvert the model with a master archive that "
+                "carries this op's _bda variant (or chunk the tensor)");
         }
         if (!m_ds_[m_id_]) {
             m_ds_[m_id_] = pipeline_->allocDescriptorSets();
@@ -1147,8 +1194,18 @@ class Operator {
                        int layers) {
         // The table is per-op, not per-pass: multi-pass kernels refill objs_
         // before each call, so the table reflects the pass being recorded.
+        ensure_bda_for_large_buffers();
         if (bda_submit_table(ptr, pc_size_, width, height, layers)) {
             return;
+        }
+        if (bound_buffer_exceeds_descriptor_limit()) {
+            throw std::runtime_error(
+                "vkop: " + (name_.empty() ? std::string("operator")
+                                          : name_) +
+                " binds a buffer larger than the device's "
+                "maxStorageBufferRange and no BDA shader variant could be "
+                "built for it; reconvert the model with a master archive that "
+                "carries this op's _bda variant (or chunk the tensor)");
         }
         fillWriteDescriptorSets(ds);
         pipeline_->updateDescriptorSets(writes_);

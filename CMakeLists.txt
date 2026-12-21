@@ -1487,6 +1487,15 @@ foreach(BDA_NAME ${BDA_SHADERS})
         vkop_shader_variant(${BDA_BASE}_bda_fp16 ${BDA_NAME} -DFP16 -DBDA)
     endif()
 endforeach()
+# bf16 activation twins of the dual BDA builds. Only the two ops whose bf16
+# tensors can cross the 4 GiB SSBO descriptor range are built today: a Slice
+# reading a >INT_MAX-element bf16 MatMul output (H3 1080p fc1 [1,seq,28672])
+# and FusedElemwise over a full-width tensor. The -DBF16 build decodes/packs
+# bf16 words (buffer_common shadows the pack/unpack built-ins), and the host
+# looks the key up as "<base>_bda_bf16" when fp16_ == 2.
+vkop_shader_variant(buffer_slice_bda_bf16 buffer/slice -DFP16 -DBF16 -DBDA)
+vkop_shader_variant(buffer_fused_elemwise_bda_bf16 buffer/fused_elemwise
+                    -DFP16 -DBF16 -DBDA)
 
 # int64 shape-meta twins: separate keys the ops resolve by name, so they need
 # their own -DBDA builds (no fp16 form). The host keeps the descriptor module

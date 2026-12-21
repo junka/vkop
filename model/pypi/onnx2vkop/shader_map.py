@@ -685,6 +685,7 @@ _SECONDARY: Dict[tuple, List[str]] = {
     ("FusedElemwise", "buffer"): [
         "buffer_fused_elemwise_bda",
         "buffer_fused_elemwise_bda_fp16",
+        "buffer_fused_elemwise_bda_bf16",
     ],
     ("Gemm", "buffer"): ["buffer_gemm_bda"],
     ("MaxPool", "buffer"): [
@@ -709,7 +710,11 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_scatter_rows_add_bda_fp16",
     ],
     ("ScatterND", "buffer"): ["buffer_scatternd_bda"],
-    ("Slice", "buffer"): ["buffer_slice_bda", "buffer_slice_bda_fp16"],
+    ("Slice", "buffer"): [
+        "buffer_slice_bda",
+        "buffer_slice_bda_fp16",
+        "buffer_slice_bda_bf16",
+    ],
     ("Split", "buffer"): [
         "buffer_split_bda",
         "buffer_split_bda_fp16",
