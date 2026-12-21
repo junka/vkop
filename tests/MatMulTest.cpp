@@ -3062,31 +3062,72 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
                     gemm_f16_eligible(M, N, K, gemm_f16_split_k(M, N, K)));
             }
 
-    // gemm_f8x8_split_k: the fp8 kernel runs 8 warps at 1 CTA/SM (48
-    // concurrent blocks on b3), so its wave-cost fit keeps full-wave shapes
-    // at ks=1 and only splits small grids. These are the measured best picks
-    // from the b3 37-shape ks sweep (interleaved old/new).
+    // gemm_f8x8_split_k: the fp8 kernel runs a 4-warp 128x64 tile at 2
+    // CTAs/SM (96 concurrent blocks on b3), with T = (N/64)*ceil(M/128) and
+    // kt = K/64 for BOTH walks when K % 64 == 0 (both stage BK=64 there).
+    // One fit serves both arms; these are the measured best picks from the
+    // b3 4-warp BK=64 ks sweep.
     using vkop::cuda::gemm_f8x8_split_k;
-    EXPECT_EQ(gemm_f8x8_split_k(4096, 4096, 4096), 1);
-    EXPECT_EQ(gemm_f8x8_split_k(2048, 4096, 4096), 1); // old 96-slot bit ks=2
-    EXPECT_EQ(gemm_f8x8_split_k(512, 4096, 4096), 1);  // old 96-slot bit ks=3
-    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 2048), 1);
-    EXPECT_EQ(gemm_f8x8_split_k(512, 1024, 512), 1);   // T=16, kt=16
-    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 4096), 3);  // T=32
-    EXPECT_EQ(gemm_f8x8_split_k(1, 896, 4864), 3);     // decode row, T=7
-    EXPECT_EQ(gemm_f8x8_split_k(1, 4864, 896), 1);     // shallow K, T=38
+    EXPECT_EQ(gemm_f8x8_split_k(4096, 4096, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(2048, 4096, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 4096, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 2048, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 1024, 512, false), 1);  // T=16, kt=16
+    EXPECT_EQ(gemm_f8x8_split_k(384, 5120, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(640, 4096, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 4096, false), 1); // T=64, kt=64
+    // 64x64 geometry rules (gemm_f8x8_use64) and its own per-layout split-K
+    // fit: small-M / small-N shapes; 128x64 for the rest.
+    using vkop::cuda::gemm_f8x8_use64;
+    EXPECT_TRUE(gemm_f8x8_use64(1, 896, 4864));
+    EXPECT_TRUE(gemm_f8x8_use64(64, 896, 4864));
+    EXPECT_TRUE(gemm_f8x8_use64(128, 1024, 4096));
+    EXPECT_TRUE(gemm_f8x8_use64(128, 1536, 4096));
+    EXPECT_FALSE(gemm_f8x8_use64(128, 2048, 4096));
+    EXPECT_FALSE(gemm_f8x8_use64(128, 4096, 4096));
+    EXPECT_FALSE(gemm_f8x8_use64(256, 896, 4864));
+    EXPECT_FALSE(gemm_f8x8_use64(1, 896, 4096 + 32)); // K % 64
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1024, 4096, false), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 896, 4864, false), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(256, 4096, 4096, false), 1); // T=128
+    EXPECT_EQ(gemm_f8x8_split_k(1, 896, 4864, false), 3);    // decode row, T=14
+    EXPECT_EQ(gemm_f8x8_split_k(1, 4864, 896, false), 1);    // shallow K
+    EXPECT_EQ(gemm_f8x8_split_k(1, 4096, 4096, false), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(256, 896, 4864, false), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(1024, 1024, 4096, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(64, 896, 4864, false), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1536, 4096, false), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 2048, 4096, false), 2);
+    // [N][K] shares the tile rule; its 64x64 form fits 3 CTAs/SM (slots 144)
+    // and picks shallower splits there.
+    EXPECT_EQ(gemm_f8x8_split_k(4096, 4096, 4096, true), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 4096, true), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1024, 4096, true), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 896, 4864, true), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(1, 4096, 4096, true), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(1, 896, 4864, true), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(64, 896, 4864, true), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1280, 4096, true), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 1024, 512, true), 1);
     for (int M : {1, 128, 512, 2048})
         for (int N : {128, 896, 4096})
             for (int K : {512, 896, 4096}) {
-                EXPECT_TRUE(
-                    gemm_f16_eligible(M, N, K, gemm_f8x8_split_k(M, N, K)));
+                EXPECT_TRUE(gemm_f16_eligible(
+                    M, N, K, gemm_f8x8_split_k(M, N, K, false), 64));
+                EXPECT_TRUE(gemm_f16_eligible(
+                    M, N, K, gemm_f8x8_split_k(M, N, K, true), 64));
             }
+    // The 64-wide tile accepts N % 64 == 0 that the dense 128 tile refuses,
+    // and still refuses a 32 remainder.
+    EXPECT_TRUE(gemm_f16_eligible(128, 64, 32, 1, 64));
+    EXPECT_FALSE(gemm_f16_eligible(128, 32, 32, 1, 64));
+    EXPECT_FALSE(gemm_f16_eligible(128, 64, 32, 1, 128));
 
     // Split-K workspace layout: counter prefix for every arm, plus the fp32
     // accumulation plane for the quantized arms (byte / nibble / int8xint8).
     // The kernel computes the plane base as Ws + gridDim.x * gridDim.y floats,
-    // i.e. right after ceil(M/128)*(N/128) counters, so the byte formula must
-    // equal tiles*4 + M*N*4 and the dense one must stay counters-only.
+    // i.e. right after ceil(M/128)*(N/tile_n) counters, so the byte formula
+    // must equal tiles*4 + M*N*4 and the dense one must stay counters-only.
     using vkop::cuda::gemm_f16_ws_bytes;
     EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 1, true), 0u);
     EXPECT_EQ(gemm_f16_ws_bytes(256, 256, 1, false), 0u);
@@ -3097,6 +3138,12 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, false), 2u * 2u * 4u);
     EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, true),
               2u * 2u * 4u + (size_t)129 * 256 * 4u);
+    // The 64-wide fp8 tile doubles the counter columns.
+    EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, true, 64),
+              2u * 4u * 4u + (size_t)129 * 256 * 4u);
+    // The 64x64 fp8 geometry also halves the row tile: ceil(129/64) = 3.
+    EXPECT_EQ(gemm_f16_ws_bytes(129, 256, 3, true, 64, 64),
+              3u * 4u * 4u + (size_t)129 * 256 * 4u);
 
     // The dtype selector is a matched-triple choice, not a geometry: the
     // eligibility contract above is identical for fp16 and bf16 (same tile).

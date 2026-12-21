@@ -438,35 +438,112 @@ inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
     return gemm_split_k_model(M, N, K, slots, 5.0, 4.0, 0.85);
 }
 
-// Split-K choice for the fp8 x fp8 GEMM arm (gemm_f8x8_swz / _tb_swz).
-// Same wave-cost form as gemm_f16_split_k, refitted for the fp8 kernel's
-// geometry: 8 warps / 256 threads at 1 CTA/SM (48 concurrent CTAs on b3,
-// not 96). With 2 CTAs/SM a split filled half-full waves; the 1-CTA kernel
-// already saturates an SM from one block and pays a larger fixed wait/release
-// per extra split, so the old 96-slot picks (ks=2 on 2048x4096x4096, ks=3 on
-// 512x4096x4096) measured 5-9% slower than ks=1 on the new kernel. Fitted on
-// b3 over a 37-shape x ks in {1,2,3,4,5,6,8} sweep with old/new interleaved:
-// slots=48, fixed 8 K-tiles per CTA, chain 10 K-tiles per split, half-wave
-// 0.85. Leaves every full-wave shape (T >= 48) at ks=1 and splits only small
-// grids (T < 48); mean regret vs the best measured ks 0.2%, max 1.06x on
-// transB=1 128x4096x4096 (new at picked ks still 0.99x old at its pick).
-// Every shape's new@pick is <= 1.004x old@same-pick across the sweep.
-inline int gemm_f8x8_split_k(int M, int N, int K) {
-    return gemm_split_k_model(M, N, K, 48, 8.0, 10.0, 0.85);
+// Whether the fp8 x fp8 kernel runs its small 64x64 tile geometry (4 warps
+// 2x2 of 32x32, 32 outputs/thread) instead of the shipped 128x64 tile. The
+// kernel's F8_ENTRY64 entries and gemm_f16_swz.cu's launcher must agree with
+// this exact rule: the host sizes grid.y = ceil(M/tile_m) and the dynamic
+// shared memory from it. Measured on b3 warm kernel time, 64x64 wins only on
+// shapes with a small M-tile grid and enough N tiles to fill a wave:
+//   M <= 64 or (M <= 128 and N <= 1536), and K % 64 == 0. (M <= 64 covers
+//   every N, including the 151936-column lm_head, where 64x64 is neutral to
+//   slightly better -- 1x151936x896 0.437 vs 0.447 -- because one M row is
+//   still one tile either way.)
+// There the 64x64 tile doubles the CTA grid (28 vs 14 blocks on 1x896x4864)
+// and, for [N][K] (4 stages * 8 KiB = 32 KiB), fits 3 CTAs/SM (144 slots vs
+// 96); times are 0.57-0.85x the 128x64 picks (e.g. 1x896x4864 0.0157 vs
+// 0.0212; 1x4864x896 0.0101 vs 0.0136; 128x1536x4096 0.0247 vs 0.0276;
+// 1x4096x4096 tb1 0.0184 vs 0.0321). Larger shapes keep 128x64 because
+// 64x64 doubles the CTA count once the grid has multiple M tiles or waves
+// (128x4096x4096 1.18x slower, 4096^3 1.31x).
+inline bool gemm_f8x8_use64(int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0) return false;
+    if (K % 64 != 0 || N % 64 != 0) return false;
+    return M <= 64 || (M <= 128 && N <= 1536);
+}
+
+// Split-K choice for the fp8 x fp8 GEMM arm (gemm_f8x8_swz / _tb_swz and the
+// 64x64 *_64_swz entries). Same wave-cost form as gemm_f16_split_k:
+//   T = (N/64) * ceil(M/tile_m), kt = K/64 (both walks, K % 64 == 0) else K/32,
+//   rf = min(M,tile_m)/tile_m (the fp32 split-plane chain scales with the valid
+//   row fraction of the tile),
+//   cost = waves(T*ks, slots) * (kt/ks + fixed) + (ch0 + ch1*rf) * (ks-1).
+// The 128x64 tile (tile_m 128) at 2 CTAs/SM uses slots=96, half-wave 0.8,
+// fixed=6, ch0=0, ch1=16 -- the fit that reaches the measured best ks on
+// every [N][K] and 19/20 [K][N] cells of the b3 4-warp BK=64 sweep.
+// The 64x64 tile (tile_m 64) is fitted per layout on the shapes
+// gemm_f8x8_use64 selects (its own sweep, 39 shapes x tb x ks 1..4): the
+// [K][N] walk is 2 CTAs/SM (slots=96, fixed=0, ch0=0, ch1=4), the [N][K] walk
+// fits 3 CTAs/SM on its 32 KiB stages (slots=144, fixed=0, ch0=4, ch1=8),
+// both with half-wave 0.6. Mean regret over the selected cells is 1.001-1.007.
+// Splits are capped at 4 (the sweep range; larger splits were never faster
+// on either tile).
+inline int gemm_f8x8_split_k(int M, int N, int K, bool trans_b) {
+    if (M <= 0 || N <= 0 || K <= 0) return 1;
+    if (N % 64 || K % 32) return 1;
+    const bool use64 = gemm_f8x8_use64(M, N, K);
+    const int tile_m = use64 ? 64 : 128;
+    const long tiles = (long)(N / 64) * (long)((M + tile_m - 1) / tile_m);
+    const int ktiles = (K % 64 == 0) ? K / 64 : K / 32;
+    if (tiles <= 0 || ktiles <= 0) return 1;
+    long slots;
+    double half_wave, fixed, ch0, ch1;
+    if (!use64) {
+        slots = 96;
+        half_wave = 0.8;
+        fixed = 6.0;
+        ch0 = 0.0;
+        ch1 = 16.0;
+    } else if (!trans_b) {
+        slots = 96;
+        half_wave = 0.6;
+        fixed = 0.0;
+        ch0 = 0.0;
+        ch1 = 4.0;
+    } else {
+        slots = 144;
+        half_wave = 0.6;
+        fixed = 0.0;
+        ch0 = 4.0;
+        ch1 = 8.0;
+    }
+    const long half = slots / 2;
+    const double rfrac = (double)(M < tile_m ? M : tile_m) / (double)tile_m;
+    auto cost = [&](int ks) -> double {
+        const long blocks = tiles * (long)ks;
+        const long full = blocks / slots;
+        const long rem = blocks % slots;
+        const double f = rem == 0 ? 0.0 : (rem <= half ? half_wave : 1.0);
+        return ((double)full + f) * ((double)ktiles / (double)ks + fixed) +
+               (ch0 + ch1 * rfrac) * (double)(ks - 1);
+    };
+    int best = 1;
+    double best_cost = cost(1);
+    for (int ks = 2; ks <= 4; ks++) {
+        if (K / 32 < 16 * ks) break; // too few K tiles per split
+        const double c = cost(ks);
+        if (c < best_cost) {
+            best_cost = c;
+            best = ks;
+        }
+    }
+    return best;
 }
 
 // Bytes of split-K workspace `ws` for an M x N output at `ks` splits.
-// Layout is always the per-tile counters first (ceil(M/128)*(N/128) uint32),
-// which is all the dense 16-bit arm needs. The QUANTIZED arms (byte weight,
+// Layout is always the per-tile counters first (ceil(M/tile_m)*(N/tile_n)
+// uint32; `tile_n` 128 for every arm but fp8 x fp8's 64, and `tile_m` 128
+// except fp8 x fp8's 64x64 geometry -- gemm_f8x8_use64), which is
+// all the dense 16-bit arm needs. The QUANTIZED arms (byte weight,
 // nibble / NVFP4, int8xint8) additionally keep one fp32 [M][N] accumulation
 // plane right after the counters: their split partials can be O(100..1000)
 // while the output is O(1), so accumulating in fp16 (the dense arm's
 // cuBLAS-matching read-add) costs 2-10% relative error on the cancelled
 // output; see splitk_plane_accumulate in gemm_f16_swz.cu. The plane needs no
 // zeroing (split 0 initializes it).
-inline size_t gemm_f16_ws_bytes(int M, int N, int ks, bool quantized) {
+inline size_t gemm_f16_ws_bytes(int M, int N, int ks, bool quantized,
+                                int tile_n = 128, int tile_m = 128) {
     if (ks <= 1 || M <= 0 || N <= 0) return 0;
-    const size_t tiles = (size_t)(N / 128) * (size_t)((M + 127) / 128);
+    const size_t tiles = (size_t)(N / tile_n) * (size_t)((M + tile_m - 1) / tile_m);
     // The kernel indexes Ws as float*: counters occupy the first `tiles`
     // floats, the plane starts at float index `tiles` (see Ws + gridDim.x*
     // gridDim.y in gemm_f16_swz.cu).
@@ -528,8 +605,9 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
 // split (K/32 >= ks); the cut need not divide K -- the first (K/32) % ks splits
 // take one extra K tile, so ks=3 works at K=4096 (128 tiles -> 43/43/42), the
 // same z=3 cuBLAS picks there. The M tail is allowed with any ks: the epilogue
-// read-add and store both mask rows against rows_left.
-bool gemm_f16_eligible(int M, int N, int K, int ks);
+// read-add and store both mask rows against rows_left. `tile_n` is the
+// kernel's N tile (128 for every arm except fp8 x fp8's 128x64).
+bool gemm_f16_eligible(int M, int N, int K, int ks, int tile_n = 128);
 // Whether the fp8 x fp8 GEMM entries ([K][N] and [N][K], E4M3 and E5M2) are
 // present in this build's embedded PTX on this device. Older blobs lack them.
 bool gemm_fp8x8_available(VulkanDevice *dev);
@@ -614,7 +692,7 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd,
 bool fallback_available(VulkanDevice *dev);
 #else
 inline bool supported(VulkanDevice *) { return false; }
-inline bool gemm_f16_eligible(int, int, int, int) { return false; }
+inline bool gemm_f16_eligible(int, int, int, int, int = 128) { return false; }
 inline bool gemm_fp8x8_available(VulkanDevice *) { return false; }
 inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
 // The decode-attention kernel is likewise absent without the bridge. Its gates

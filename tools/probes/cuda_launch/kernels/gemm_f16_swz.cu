@@ -3783,38 +3783,60 @@ vkop_gemm_s8x8_swz(const signed char *__restrict__ A,
 //     exported graph, and it is still one load/one store per byte rather than
 //     per-element global gathers.
 //
-// smem per stage: A plane 4 KiB + B plane 4 KiB (+ B raw 4 KiB for transB=0).
-// Default 4 stages: 32 KiB ([N][K]) / 48 KiB ([K][N]) -- the [K][N] value is
-// exactly the 48 KiB default dynamic limit, and CudaBridge.cpp requests that
-// size (kSmemBytesF8x8 / kSmemBytesF8x8Tb).
+// The shipped geometry is 128x64 with 4 warps (2x2 warps of 64x32 each,
+// 64 outputs/thread) at F8_MINBLK=2 (2 CTAs/SM). Two smaller CTAs per SM keep
+// the barrier/pipeline latency hidden while the 64-output warp tile keeps
+// acc+seg at 128 float registers (0 spill). Both B walks pick BK=64 when K is
+// a multiple of 64: 64-byte rows reach ~1.6 TB/s on sm_89 vs ~1.0-1.2 TB/s
+// for 32-byte rows (bw_cpa13), which was the [K][N] walk's bottleneck.
+//   * [N][K] (transB=1): 4 stages of A 8 KiB + B 4 KiB = 48 KiB.
+//   * [K][N] (transB=0): 3 stages of A 8 KiB + B plane 4 KiB + B raw 4 KiB =
+//     48 KiB; the 2-blocks/thread 4x4 transpose feeds the BK=64 plane. The
+//     pipelined (F8_PIPE_B) transpose needs 4 stages, so the BK=64 walk takes
+//     the generic one-barrier-per-tile loop instead.
+// K not a multiple of 64 falls back to BK=32 (4 stages: 32 KiB for [K][N],
+// 4 * (4 + 2 + 2), and 4 * (4 + 2) = 24 KiB for [N][K]). All fit 2 CTAs/SM
+// on a 100 KiB shared-memory SM; the 48 KiB forms are kSmemBytesF8x8 and the
+// 32 KiB ones kSmemBytesF8x8Bk32 in CudaBridge.cpp.
+//
+// Small-M / small-N shapes run a 64x64 tile geometry (the same 4 warps 2x2 of
+// 32x32 = 32 outputs/thread, so acc+seg halve to 64 float registers; 126/147
+// registers, 0 spill) selected ONLY when K % 64 == 0 and
+//   M <= 64 || (M <= 128 && N <= 1536)
+// (`gemm_f8x8_use64` in CudaBridge.hpp must agree). The tile is half the M
+// and the same N, so the grid doubles in N-tiles instead of M-tiles: for a
+// single M-tile shape that turns a 14-block launch (or one 100%-idle half of
+// every warp tile) into 28 blocks, and the BK=64 staging shrinks to 36 KiB
+// ([K][N], 3 stages of 4+4+4) / 32 KiB ([N][K], 4 stages of 4+4) -- the
+// [N][K] form fits 3 CTAs/SM (144 concurrent CTAs on b3 vs 96). On b3 warm
+// kernel timings this is 0.57-0.85x the 128x64 time on those shapes (e.g.
+// 1x896x4864 0.0157 vs 0.0212; 128x1536x4096 0.0247 vs 0.0276) while every
+// larger shape uses 128x64 because 64x64 doubles the CTA count (1.15-1.36x
+// slower once the grid has multiple M tiles / waves: 128x4096x4096 1.18x,
+// 4096^3 1.31x).
 #ifndef F8_BM
 #define F8_BM 128
 #endif
 #ifndef F8_BN
-#define F8_BN 128
+#define F8_BN 64
 #endif
 enum { kF8BM = F8_BM, kF8BN = F8_BN, kF8BK = 32 };
 // Warp geometry for the fp8 x fp8 body, separate from the 16-bit WM/WN/WTM/WTN
-// so tuning it never perturbs the other kernels. The 8-warp 128x128 tile has
-// 64 outputs per thread (32x64 warp tile), so the two accumulator sets acc+seg
-// need 128 float registers instead of the 4-warp 64x64 tile's 256 -- which
-// spilled the K loop. 8 warps in one CTA is the same 8 warps/SM as the dense
-// arm's 2 CTAs/SM, at 1 CTA/SM and ~170-187 regs/thread with 0 spill.
-// F8_MINBLK=1.
+// so tuning it never perturbs the other kernels.
 #ifndef F8_WM
-#define F8_WM 4
+#define F8_WM 2
 #endif
 #ifndef F8_WN
 #define F8_WN 2
 #endif
 #ifndef F8_WTM
-#define F8_WTM 32
+#define F8_WTM 64
 #endif
 #ifndef F8_WTN
-#define F8_WTN 64
+#define F8_WTN 32
 #endif
 #ifndef F8_MINBLK
-#define F8_MINBLK 1
+#define F8_MINBLK 2
 #endif
 // Pair B's two n8 fragments per ldsm_x4 (plain, non-trans: plane sB is
 // [khalf][n][16B] so matrices 0,1 = n-group 2p khalf 0,1 and 2,3 = 2p+1).
@@ -3867,6 +3889,17 @@ enum { kF8BM = F8_BM, kF8BN = F8_BN, kF8BK = 32 };
 #ifndef F8_SR_SWZ
 #define F8_SR_SWZ 0
 #endif
+// F8_PLANE2: interleaved [row][khalf] 16-byte chunk plane layout:
+//   chunk(row, kh) = row*2 + (kh ^ ((row>>2) & 1))
+// i.e. every row contributes two adjacent 16-byte chunks, so the two cp.async
+// copies of one row (kh=0,1, issued by an adjacent lane pair) land in one
+// 32-byte shared store -- measured 2x faster on sm_89 (bw_cpa11/12: 0.89 vs
+// 1.77 ms) than the [khalf][row] plane whose lane pair split across the two
+// 2 KiB halves. The XOR of bit (row>>2)&1 keeps ldsm m8n8 address groups
+// (8 consecutive rows of one khalf) on 8 distinct 16-byte bank groups.
+#ifndef F8_PLANE2
+#define F8_PLANE2 1
+#endif
 // F8_PIPE_B: issue() for tile n+F8STAGES-1 right after the barrier at the top
 // of iteration n (instead of after compute/transpose). The target buffer was
 // last read by compute(n-1), which finished before that barrier, so it is free,
@@ -3878,9 +3911,9 @@ enum { kF8BM = F8_BM, kF8BN = F8_BN, kF8BK = 32 };
 #define F8_WARPS (F8_WM * F8_WN)
 #define F8_MT (F8_WTM / 16)
 #define F8_NT (F8_WTN / 8)
-#define F8_SA_BYTES (kF8BM * kF8BK)   // 4096
-#define F8_SB_BYTES (kF8BN * kF8BK)   // 4096
-#define F8_SR_BYTES (kF8BK * kF8BN)   // 4096 (only the [K][N] walk)
+#define F8_SA_BYTES (kF8BM * kF8BK)   // 4096 (BK-sized, not compile time)
+#define F8_SB_BYTES (kF8BN * kF8BK)   // 2048 at BN=64
+#define F8_SR_BYTES (kF8BK * kF8BN)   // 2048 (only the [K][N] walk)
 #ifndef F8STAGES
 #define F8STAGES 4
 #endif
@@ -3889,6 +3922,27 @@ enum { kF8BM = F8_BM, kF8BN = F8_BN, kF8BK = 32 };
 #endif
 #define F8_SMEM_BASE(S) ((S) * (F8_SA_BYTES + F8_SB_BYTES))
 #define F8_SMEM_TRANS(S) ((S) * (F8_SA_BYTES + F8_SB_BYTES + (F8_DIRECT_B ? 0 : F8_SR_BYTES)))
+// BK = 64 tile geometry (both walks when K % 64 == 0). The 32-byte-row
+// cp.async path measured ~1.0-1.2 TB/s on sm_89 while 64-byte rows reach
+// ~1.6 TB/s (bw_cpa13). [N][K]: one stage is 128*64 + 64*64 = 12 KiB, so 4
+// stages are 48 KiB (F8_TB_STAGES). [K][N]: one stage is A 8 KiB + B plane
+// 4 KiB + B raw 4 KiB = 16 KiB, 3 stages = 48 KiB (3, not 4: the raw stage
+// makes it 16 KiB, and 3 fits the 48 KiB NVX dynamic-smem cap while still
+// hiding the cp.async latency behind compute + transpose). K not a multiple
+// of 64 (or K == 32) falls back to the BK = 32, 4-stage walks.
+#ifndef F8_TB_BK
+#define F8_TB_BK 64
+#endif
+#ifndef F8_TB_STAGES
+#define F8_TB_STAGES 4
+#endif
+// TB == 1 generic loop: issue the next cp.async stage right after the barrier
+// (before compute) rather than after compute. Only for the TB == 1 arm; the
+// TB == 0 legs have their own F8_EARLY_ISSUE path.
+#ifndef F8_TB_EARLY
+#define F8_TB_EARLY 0
+#endif
+#define F8_SMEM_TB_TILE (F8_TB_STAGES * (F8_BM * F8_TB_BK + F8_BN * F8_TB_BK))
 
 // mma.m16n8k32 with fp8 operands, fp32 accumulator. e4m3/e5m2 is a template
 // parameter over two asm strings: the mnemonic is the only difference and the
@@ -3913,28 +3967,53 @@ __device__ __forceinline__ void mma_f8(float (&d)[4], const unsigned (&a)[4],
     }
 }
 
+// Shared-memory plane chunk index of (row, 16-byte k chunk kc) for BK bytes
+// per row (BK/16 chunks per row). Each row's chunks stay contiguous inside its
+// own 64-byte half-line so the adjacent-lane cp.async pair of a row coalesces
+// into one 32-byte shared store, while the XOR spreads each ldsm m8n8 group
+// (8 consecutive rows at one k chunk) over 8 distinct 16-byte bank groups.
+//   BK == 64: chunk = row*4 + (kc ^ ((row>>1) & 3))   (bw_cpa13 D1, 1615 GB/s)
+//   BK == 32: chunk = row*2 + (kc ^ ((row>>2) & 1))   (F8_PLANE2)
+//             (legacy [khalf][row] plane when F8_PLANE2 == 0)
+__device__ __forceinline__ constexpr int f8_plane_chunk(int row, int kc,
+                                                         int bk_) {
+    if (bk_ == 64) return row * 4 + (kc ^ ((row >> 1) & 3));
+    if (F8_PLANE2 && bk_ == 32) return row * 2 + (kc ^ ((row >> 2) & 1));
+    return kc * 128 + row;
+}
+
 // One fp8 x fp8 tile body. TB == 0: B is [K][N] (row-major, the exported
-// layout); TB == 1: B is [N][K] (the checkpoint layout the s8x8 arm reads).
-template <int Fmt, int TB>
+// layout), F8BK = 32, F8ST = F8STAGES; TB == 1: B is [N][K] (the checkpoint
+// layout the s8x8 arm reads), F8BK = 64 / 3 stages (or 32 / F8STAGES for a K
+// not divisible by 64).
+template <int Fmt, int TB, int F8BK, int F8ST, int BM_, int WM_, int WN_,
+          int WTM_, int WTN_, int BN_ = F8_BN>
 __device__ __forceinline__ void gemm_f8x8_body(
     const unsigned char *__restrict__ A, const unsigned char *__restrict__ B,
     float *__restrict__ Ws, __half *__restrict__ C,
     const float *__restrict__ Sc, float ascale, int M, int N, int K,
     int KTP_arg, int KS, int l2swiz) {
+    constexpr int MT_ = WTM_ / 16;
+    constexpr int NT_ = WTN_ / 8;
+    constexpr int NWARPS_ = WM_ * WN_;
+    constexpr int F8SA_BYTES_T = BM_ * F8BK;
+    constexpr int F8SB_BYTES_T = BN_ * F8BK;
+    constexpr int F8SR_BYTES_T = F8BK * BN_; // TB==0 only
+    static_assert(F8BK == 32 || F8_BPAIR, "F8BK == 64 needs the paired B ldsm");
     extern __shared__ char smem8[];
     unsigned char *sA = reinterpret_cast<unsigned char *>(smem8);
-    unsigned char *sB = sA + (size_t)F8STAGES * F8_SA_BYTES;
-    unsigned char *sR = sB + (size_t)F8STAGES * F8_SB_BYTES; // TB==0 only
+    unsigned char *sB = sA + (size_t)F8ST * F8SA_BYTES_T;
+    unsigned char *sR = sB + (size_t)F8ST * F8SB_BYTES_T; // TB==0 only
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int wm = warp % F8_WM;
-    const int wn = warp / F8_WM;
+    const int wm = warp % WM_;
+    const int wn = warp / WM_;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    int bm = blockIdx.y * F8_BM;
-    int bn = blockIdx.x * F8_BN;
+    int bm = blockIdx.y * BM_;
+    int bn = blockIdx.x * BN_;
     if (l2swiz > 0) {
         const uint gN_ = gridDim.x, gM_ = gridDim.y;
         if (gN_ > (uint)l2swiz) {
@@ -3945,88 +4024,130 @@ __device__ __forceinline__ void gemm_f8x8_body(
             const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
             const uint idx_ = lin_ - band_ * bandSz_;
             const uint tm_ = idx_ / bandW_;
-            bm = tm_ * F8_BM;
-            bn = (bandN0_ + idx_ - tm_ * bandW_) * F8_BN;
+            bm = tm_ * BM_;
+            bn = (bandN0_ + idx_ - tm_ * bandW_) * BN_;
         }
     }
     int KTP, kt0;
-    splitk_range(K, kF8BK, KTP_arg, KS, KTP, kt0);
-    const bool f8_tail = bm + F8_BM > M;
-    const int f8_rows_left = f8_tail ? (M - bm) : F8_BM;
+    splitk_range(K, F8BK, KTP_arg, KS, KTP, kt0);
+    const bool f8_tail = bm + BM_ > M;
+    const int f8_rows_left = f8_tail ? (M - bm) : BM_;
 
-    float acc[F8_MT][F8_NT][4];
-    float seg[F8_MT][F8_NT][4];
+    float acc[MT_][NT_][4];
+    float seg[MT_][NT_][4];
 #pragma unroll
-    for (int i = 0; i < F8_MT; i++)
+    for (int i = 0; i < MT_; i++)
 #pragma unroll
-        for (int j = 0; j < F8_NT; j++)
+        for (int j = 0; j < NT_; j++)
 #pragma unroll
             for (int r = 0; r < 4; r++) {
                 acc[i][j][r] = 0.f;
                 seg[i][j][r] = 0.f;
             }
 
-    constexpr int NTHREADS = F8_WARPS * 32;
-    constexpr int A_CHUNKS = F8_BM * kF8BK / 16;   // 16-byte chunks per stage
-    constexpr int R_CHUNKS = kF8BK * F8_BN / 16;
-    constexpr int NW = F8_BN / 16;                 // 16-byte words per k row
+    constexpr int NTHREADS = NWARPS_ * 32;
+    constexpr int A_CHUNKS = BM_ * F8BK / 16;   // 16-byte chunks per stage
+    constexpr int R_CHUNKS = F8BK * BN_ / 16;
+    constexpr int NW = BN_ / 16;                 // 16-byte words per k row
     constexpr int NWBITS = (NW == 4) ? 2 : (NW == 8) ? 3 : (NW == 16) ? 4 : 5;
+    static_assert(A_CHUNKS % NTHREADS == 0, "A chunks must tile the CTA");
+    static_assert(R_CHUNKS % NTHREADS == 0, "B chunks must tile the CTA");
+    constexpr int A_ITERS = A_CHUNKS / NTHREADS;
+    constexpr int R_ITERS = R_CHUNKS / NTHREADS;
     // Swizzled 16-byte chunk index of raw row kr, chunk nw (F8_SR_SWZ only).
     auto sr_chunk = [](int kr, int nw) -> int {
         const int rot = (nw >> 1) | ((nw & 1) << (NWBITS - 1));
         return kr * NW + (rot ^ ((kr >> 2) & (NW - 1)));
     };
 
-    auto issue = [&](int n, int buf) {
-        const int kt = kt0 + n;
-        unsigned char *dA = sA + (size_t)buf * F8_SA_BYTES;
+    // Per-thread staging plan, hoisted out of the K loop: each thread owns
+    // A_ITERS 16-byte A chunks and R_ITERS B chunks, with the global source
+    // pointer (already offset to k-tile kt0) and the shared destination byte
+    // offset fixed for the whole loop. issue() only advances the source
+    // pointers by one k tile and adds the ring-buffer stage offset, so the
+    // hot loop is a handful of LDGSTS with no loop guards, divisions, or
+    // 64-bit address rebuilds. The old form (`for (idx = tid; idx < CHUNKS;
+    // idx += NTHREADS)`) could not be collapsed by ptxas because tid's range
+    // is unknown to it: it emitted four guarded paths with BSSY/BSYNC/BRA
+    // around every copy and rebuilt the 64-bit address per chunk.
+    const unsigned char *curA[A_ITERS];
+    unsigned sA_off[A_ITERS];
+    bool a_ok[A_ITERS];
 #pragma unroll
-        for (int idx = tid; idx < A_CHUNKS; idx += NTHREADS) {
-            const int m = idx >> 1;          // row
-            const int a_kh = idx & 1;        // 16-byte k half
-            const unsigned char *g = A + (size_t)(bm + m) * K +
-                                     (size_t)kt * kF8BK + a_kh * 16;
-            unsigned char *s =
-                dA + (size_t)a_kh * (F8_BM * 16) + (size_t)m * 16;
-            if (f8_tail)
-                cpa16_or_zero(s, g, m < f8_rows_left);
-            else
-                cpa16(s, g);
+    constexpr int CPR = F8BK / 16; // 16-byte chunks per row
+    for (int i = 0; i < A_ITERS; i++) {
+        const int idx = tid + i * NTHREADS;
+        const int m = idx / CPR;     // row
+        const int a_kh = idx % CPR;  // 16-byte k chunk within the row
+        curA[i] = A + (size_t)(bm + m) * K + (size_t)kt0 * F8BK +
+                  (size_t)a_kh * 16;
+        sA_off[i] = (unsigned)(f8_plane_chunk(m, a_kh, F8BK) * 16);
+        a_ok[i] = m < f8_rows_left;
+    }
+    const unsigned char *curB[R_ITERS];
+    unsigned sB_off[R_ITERS];
+    if constexpr (!(TB == 0 && F8_DIRECT_B)) {
+#pragma unroll
+        for (int i = 0; i < R_ITERS; i++) {
+            const int idx = tid + i * NTHREADS;
+            if constexpr (TB == 1) {
+                const int n_ = idx / CPR;
+                const int b_kh = idx % CPR;
+                curB[i] = B + (size_t)(bn + n_) * K + (size_t)kt0 * F8BK +
+                          (size_t)b_kh * 16;
+                sB_off[i] = (unsigned)(f8_plane_chunk(n_, b_kh, F8BK) * 16);
+            } else {
+                // [K][N]: one 16-byte source chunk per (k row, n word). Staged
+                // raw into sR[buf][k][n] and transposed into the plane later.
+                const int kr = idx / NW;
+                const int nw = idx % NW;
+                curB[i] = B + (size_t)(kt0 * F8BK + kr) * N +
+                          (size_t)bn + (size_t)nw * 16;
+                int dst = idx;
+                if constexpr (F8_SR_SWZ) dst = sr_chunk(kr, nw);
+                sB_off[i] = (unsigned)(dst * 16);
+            }
+        }
+    }
+    const size_t kBStep = (size_t)F8BK * (TB == 1 ? (size_t)1 : (size_t)N);
+
+    // The caller must issue the stages in increasing k-tile order (the
+    // prologue and every loop arm below do), so each call advances the
+    // running source pointers by exactly one k tile.
+    auto issue = [&](int /*n*/, int buf) {
+        const unsigned saA = smem_u32(sA) + (unsigned)buf * F8SA_BYTES_T;
+        if (f8_tail) {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++) {
+                if (a_ok[i]) cpa16_s(saA + sA_off[i], curA[i]);
+                else sts128(saA + sA_off[i], make_uint4(0, 0, 0, 0));
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < A_ITERS; i++)
+                cpa16_s(saA + sA_off[i], curA[i]);
         }
         if constexpr (TB == 1) {
-            unsigned char *dB = sB + (size_t)buf * F8_SB_BYTES;
+            const unsigned saB = smem_u32(sB) + (unsigned)buf * F8SB_BYTES_T;
 #pragma unroll
-            for (int idx = tid; idx < R_CHUNKS; idx += NTHREADS) {
-                const int n_ = idx >> 1;
-                const int b_kh = idx & 1;
-                const unsigned char *g = B + (size_t)(bn + n_) * K +
-                                         (size_t)kt * kF8BK + b_kh * 16;
-                unsigned char *s =
-                    dB + (size_t)b_kh * (F8_BN * 16) + (size_t)n_ * 16;
-                cpa16(s, g);
-            }
+            for (int i = 0; i < R_ITERS; i++)
+                cpa16_s(saB + sB_off[i], curB[i]);
         } else if constexpr (!F8_DIRECT_B) {
-            // [K][N]: one 16-byte source chunk per (k row, n word). Staged raw
-            // into sR[buf][k][n] and transposed into the plane by compute().
-            unsigned char *dR = sR + (size_t)buf * F8_SR_BYTES;
+            const unsigned saR = smem_u32(sR) + (unsigned)buf * F8SR_BYTES_T;
 #pragma unroll
-            for (int idx = tid; idx < R_CHUNKS; idx += NTHREADS) {
-                const int kr = idx / NW;       // k row 0..31
-                const int nw = idx % NW;       // 16-byte word
-                const unsigned char *g =
-                    B + (size_t)(kt * kF8BK + kr) * N +
-                    (size_t)bn + (size_t)nw * 16;
-                int dst = idx;
-                if constexpr (F8_SR_SWZ) {
-                    dst = sr_chunk(kr, nw);
-                }
-                cpa16(dR + (size_t)dst * 16, g);
-            }
+            for (int i = 0; i < R_ITERS; i++)
+                cpa16_s(saR + sB_off[i], curB[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < A_ITERS; i++) curA[i] += F8BK;
+        if constexpr (!(TB == 0 && F8_DIRECT_B)) {
+#pragma unroll
+            for (int i = 0; i < R_ITERS; i++) curB[i] += kBStep;
         }
     };
 
 #pragma unroll
-    for (int s = 0; s < F8STAGES - 1; s++) {
+    for (int s = 0; s < F8ST - 1; s++) {
         if (s < KTP) issue(s, s);
         cpa_commit();
     }
@@ -4036,7 +4157,7 @@ __device__ __forceinline__ void gemm_f8x8_body(
     const int b_lane_n = lane & 7;
     const int b_lane_kh = (lane >> 3) & 1;
 
-    // TB == 0: transpose the raw [BK][BN] stage into the plane
+    // TB == 0: transpose the raw [F8BK][BN] stage into the plane
     // sB[khalf][n][16B]. Each thread writes 16 bytes: one k row contributes one
     // byte to each of 16 n columns, so a 4x4 byte transpose over a 4-k x 4-n
     // block with __byte_perm is the least-instruction form. The 256 raw chunks
@@ -4044,170 +4165,208 @@ __device__ __forceinline__ void gemm_f8x8_body(
     // than scatter bytes one at a time, each thread owns a (n4, k4) 4x4 block:
     // it reads four words (one per k in the block, at the same n-word) and
     // emits four words (one per n, at the same k-word). There are 32*8 such
-    // 4x4 blocks (BK/4 x BN/4) and 128 threads -> 2 blocks per thread.
-    auto transpose_b = [&](int buf) {
-        if constexpr (TB == 0) {
-            const unsigned char *dR = sR + (size_t)buf * F8_SR_BYTES;
-            unsigned char *dB = sB + (size_t)buf * F8_SB_BYTES;
-            // block index: kb in [0, BK/4), nb in [0, BN/4)
-            constexpr int NB4 = F8_BN / 4;
-            constexpr int NBLK = (kF8BK / 4) * NB4;
-            for (int blk = tid; blk < NBLK; blk += F8_WARPS * 32) {
-                int kb, nb, jrot;
-                if constexpr (F8_TR_SWZ) {
-                    // Bank math (32 banks, 1 word per bank; BN = 128):
-                    //  raw LDS bank = ((k0+i)*BN/4 + nb) mod 32 = nb mod 32
-                    //    (row stride BN bytes = 32 words) -- 4-way conflicted
-                    //    with the nb spread below.
-                    //  plane STS bank = (kh*BN*16 + n0*16 + ko + 16*j)/4 mod 32
-                    //    = 16*(nb&1) + (kb&3) + 4*j (mod 32).
-                    //  The original map (kb = warp, nb = lane) leaves only
-                    //  nb&1 varying in a warp -> 2 banks -> 16-way conflict on
-                    //  every STS. Here each warp gets 4 kb values (lane&3) x
-                    //  8 nb values (bits 2-4), and the four stores are rotated
-                    //  by jrot = lane bits 3-4 so that, per STS instruction,
-                    //  the 4 lanes sharing a base bank write j = 0..3 ->
-                    //  banks base+{0,4,8,12}: all 32 banks distinct.
-                    const int w_ = blk >> 5;
-                    const int l_ = blk & 31;
-                    const int kbhi = (w_ >> 2) & 1;      // 2 groups of 4 kb
-                    const int nbg = w_ & 3;              // 4 groups of 8 nb
+    // 4x4 blocks (F8BK/4 x BN/4) and 128 threads -> 2 blocks per thread.
+    // Per-thread transpose geometry (TB == 0): fixed for the whole K loop, so
+    // the block-map arithmetic runs once in the kernel prologue instead of per
+    // tile (ptxas otherwise re-derived kb/nb/jrot from tid inside every
+    // iteration, as predicated SEL chains around the four STS).
+    constexpr int NB4 = BN_ / 4;
+    constexpr int NBLK = (F8BK / 4) * NB4;
+    constexpr int TR_PER_T = NBLK / NTHREADS; // 1 for BK=32, 2 for BK=64 (BN=64)
+    static_assert(TB != 0 || NBLK % NTHREADS == 0,
+                  "transpose_b: whole 4x4 B blocks per thread");
+    int tr_k0[TR_PER_T], tr_n0[TR_PER_T], tr_jrot[TR_PER_T];
+    unsigned tr_roff[TR_PER_T], tr_base[TR_PER_T];
+    if constexpr (TB == 0) {
+#pragma unroll
+        for (int b_ = 0; b_ < TR_PER_T; b_++) {
+            int kb, nb;
+            if constexpr (F8_TR_SWZ) {
+                const int w_ = tid >> 5;
+                const int l_ = tid & 31;
+                if constexpr (NB4 == 32) {
+                    const int kbhi = (w_ >> 2) & 1;
+                    const int nbg = w_ & 3;
                     kb = kbhi * 4 + (l_ & 3);
                     nb = nbg * 8 + ((l_ >> 2) & 7);
-                    jrot = (l_ >> 3) & 3;
+                    tr_jrot[b_] = (l_ >> 3) & 3;
+                } else if constexpr (F8BK == 64) {
+                    // 16 kb x 16 nb over 128 threads: 2 blocks/thread.
+                    // Warp w owns kb in {4w..4w+3}; lane bit 4 picks the
+                    // kb pair, lane bits 0-3 pick nb groups (2 per lane).
+                    kb = w_ * 4 + (l_ >> 4) * 2 + b_;
+                    nb = (l_ & 15);
+                    tr_jrot[b_] = (nb >> 1) & 3;
                 } else {
-                    kb = blk / NB4;
-                    nb = blk % NB4;
-                    jrot = 0;
+                    kb = w_ * 2 + (l_ >> 4);
+                    nb = l_ & 15;
+                    tr_jrot[b_] = (nb >> 1) & 3;
                 }
-                const int k0 = kb * 4, n0 = nb * 4;
-                // Swizzled raw column offset within each row (see sr_chunk);
-                // the row stride stays F8_BN bytes.
-                size_t roff = (size_t)n0;
-                if constexpr (F8_SR_SWZ) {
-                    const int nw_ = nb >> 2;
-                    const int sub_ = (nb & 3) * 4;
-                    const int rot_ = (nw_ >> 1) | ((nw_ & 1) << (NWBITS - 1));
-                    roff = (size_t)(rot_ ^ (kb & (NW - 1))) * 16 +
-                           (size_t)sub_;
-                }
-                // four raw words: row k0+i, bytes n0..n0+3
+            } else {
+                const int idx = tid + b_ * NTHREADS;
+                kb = idx / NB4;
+                nb = idx % NB4;
+            }
+            tr_k0[b_] = kb * 4;
+            tr_n0[b_] = nb * 4;
+            if constexpr (F8_SR_SWZ) {
+                const int nw_ = nb >> 2;
+                const int sub_ = (nb & 3) * 4;
+                const int rot_ = (nw_ >> 1) | ((nw_ & 1) << (NWBITS - 1));
+                tr_roff[b_] = (unsigned)((rot_ ^ (kb & (NW - 1))) * 16 + sub_);
+            } else {
+                tr_roff[b_] = (unsigned)tr_n0[b_];
+            }
+            tr_base[b_] = (unsigned)(f8_plane_chunk(tr_n0[b_], tr_k0[b_] >> 4, F8BK) * 16 +
+                                     (tr_k0[b_] & 15));
+        }
+    }
+    auto transpose_b = [&](int buf) {
+        if constexpr (TB == 0) {
+#pragma unroll
+            for (int b_ = 0; b_ < TR_PER_T; b_++) {
+                const unsigned char *dR =
+                    sR + (size_t)buf * F8SR_BYTES_T + (size_t)tr_roff[b_];
+                unsigned char *dB =
+                    sB + (size_t)buf * F8SB_BYTES_T + (size_t)tr_base[b_];
+                const size_t k0 = (size_t)tr_k0[b_];
                 unsigned r0 = *reinterpret_cast<const unsigned *>(
-                    dR + (size_t)(k0 + 0) * F8_BN + roff);
+                    dR + (k0 + 0) * BN_);
                 unsigned r1 = *reinterpret_cast<const unsigned *>(
-                    dR + (size_t)(k0 + 1) * F8_BN + roff);
+                    dR + (k0 + 1) * BN_);
                 unsigned r2 = *reinterpret_cast<const unsigned *>(
-                    dR + (size_t)(k0 + 2) * F8_BN + roff);
+                    dR + (k0 + 2) * BN_);
                 unsigned r3 = *reinterpret_cast<const unsigned *>(
-                    dR + (size_t)(k0 + 3) * F8_BN + roff);
-                // transpose 4x4: out row j (n0+j) holds [k0..k0+3] in bytes
-                // byte i of out[j] = byte j of r_i.
-                // t0 = [b0k0 b0k1 b1k0 b1k1], t1 = [b0k2 b0k3 b1k2 b1k3];
-                // t2 = [b2k0 b2k1 b3k0 b3k1], t3 = [b2k2 b2k3 b3k2 b3k3].
+                    dR + (k0 + 3) * BN_);
                 const unsigned t0 = __byte_perm(r0, r1, 0x5140);
                 const unsigned t1 = __byte_perm(r2, r3, 0x5140);
-                const unsigned o0 = __byte_perm(t0, t1, 0x5410); // n0, k0..3
-                const unsigned o1 = __byte_perm(t0, t1, 0x7632); // n1, k0..3
+                const unsigned o0 = __byte_perm(t0, t1, 0x5410);
+                const unsigned o1 = __byte_perm(t0, t1, 0x7632);
                 const unsigned t2 = __byte_perm(r0, r1, 0x7362);
                 const unsigned t3 = __byte_perm(r2, r3, 0x7362);
-                const unsigned o2 = __byte_perm(t2, t3, 0x5410); // n2, k0..3
-                const unsigned o3 = __byte_perm(t2, t3, 0x7632); // n3, k0..3
-                // Destination: plane [khalf][n][16B]; k0..k0+3 lie in one
-                // khalf (k0 is a multiple of 4, and half boundaries are 16),
-                // at byte offset (k0 & 15) inside the n row.
-                const int kh = k0 >> 4;
-                const int ko = k0 & 15;
-                const size_t base = (size_t)kh * (F8_BN * 16) +
-                                    (size_t)n0 * 16 + ko;
-                if constexpr (F8_TR_SWZ) {
-                    // Rotate the store order by jrot (see above) so the four
-                    // STS of a warp cover all 32 banks with no conflict.
+                const unsigned o2 = __byte_perm(t2, t3, 0x5410);
+                const unsigned o3 = __byte_perm(t2, t3, 0x7632);
+                if constexpr (F8BK == 64) {
+                    // BK=64 plane: row stride depends on (n>>1)&3, so derive
+                    // each of the four row addresses from its XOR chunk.
+                    const int kc = tr_k0[b_] >> 4;
+                    const int ko = tr_k0[b_] & 15;
+                    unsigned char *base = sB + (size_t)buf * F8SB_BYTES_T + ko;
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
-                        const int j = (jrot + q) & 3;
+                        const int j = F8_TR_SWZ ? ((tr_jrot[b_] + q) & 3) : q;
                         const unsigned ov = (j == 0)   ? o0
                                             : (j == 1) ? o1
                                             : (j == 2) ? o2
                                                        : o3;
-                        *reinterpret_cast<unsigned *>(dB + base + 16 * j) = ov;
+                        const int ch = f8_plane_chunk(tr_n0[b_] + j, kc, F8BK);
+                        *reinterpret_cast<unsigned *>(base + (size_t)ch * 16) = ov;
+                    }
+                } else if constexpr (F8_TR_SWZ) {
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const int j = (tr_jrot[b_] + q) & 3;
+                        const unsigned ov = (j == 0)   ? o0
+                                            : (j == 1) ? o1
+                                            : (j == 2) ? o2
+                                                       : o3;
+                        *reinterpret_cast<unsigned *>(dB + (F8_PLANE2 ? 32 : 16) * j) =
+                            ov;
                     }
                 } else {
-                    *reinterpret_cast<unsigned *>(dB + base) = o0;
-                    *reinterpret_cast<unsigned *>(dB + base + 16) = o1;
-                    *reinterpret_cast<unsigned *>(dB + base + 32) = o2;
-                    *reinterpret_cast<unsigned *>(dB + base + 48) = o3;
+                    constexpr int TS = F8_PLANE2 ? 32 : 16;
+                    *reinterpret_cast<unsigned *>(dB) = o0;
+                    *reinterpret_cast<unsigned *>(dB + TS) = o1;
+                    *reinterpret_cast<unsigned *>(dB + 2 * TS) = o2;
+                    *reinterpret_cast<unsigned *>(dB + 3 * TS) = o3;
                 }
             }
         }
     };
 
+    // Lane-fixed part of the operand addresses: the ring-buffer stage offset
+    // is the only per-tile term left inside compute().
+    const int a_row_ = wm * WTM_ + a_lane_row;
+    const int b_row_ = wn * WTN_ + b_lane_n;
+    constexpr unsigned kPlaneRowBytes =
+        (F8BK == 64) ? 64u : (F8_PLANE2 ? 32u : 16u);
+    constexpr unsigned kARowStep = 16u * kPlaneRowBytes;
+    constexpr unsigned kBRowStep = 16u * kPlaneRowBytes;
+    constexpr int NSUB = F8BK / 32; // mma m16n8k32 sub-tiles per K tile
+    unsigned a_lane_addr[NSUB], b_lane_addr[NSUB];
+#pragma unroll
+    for (int sk = 0; sk < NSUB; sk++) {
+        const int akc = (F8BK == 64) ? (a_lane_kh + 2 * sk) : a_lane_kh;
+        const int bkc = (F8BK == 64) ? (b_lane_kh + 2 * sk) : b_lane_kh;
+        a_lane_addr[sk] = (unsigned)(f8_plane_chunk(a_row_, akc, F8BK) * 16);
+        b_lane_addr[sk] = (unsigned)(f8_plane_chunk(b_row_, bkc, F8BK) * 16);
+    }
+    const unsigned b_lane_hi = ((lane >> 4) & 1) ? (8u * kPlaneRowBytes) : 0u;
     auto compute = [&](int buf) {
-        const unsigned oA = (unsigned)(buf * F8_SA_BYTES);
-        const unsigned oB = (unsigned)(buf * F8_SB_BYTES);
-        unsigned a[F8_MT][4], b[F8_NT][2];
+        const unsigned oA = (unsigned)(buf * F8SA_BYTES_T);
+        const unsigned oB = (unsigned)(buf * F8SB_BYTES_T);
 #pragma unroll
-        for (int mt = 0; mt < F8_MT; mt++) {
-            const unsigned addr =
-                oA + (unsigned)a_lane_kh * (F8_BM * 16) +
-                (unsigned)(wm * F8_WTM + mt * 16 + a_lane_row) * 16u;
-            ldsm_x4(a[mt], smem_u32(sA) + addr);
-        }
-        if constexpr (F8_BPAIR) {
-            // B plane layout [khalf][n][16B] for k-half 0/1 (each half 16 B per
-            // n row, 16 k bytes = 128 bits). ldsm_x4 (no .trans) reads four
-            // b16x8x8 matrices: lane group 0/1 = n8 group 2p khalf 0/1, lane
-            // group 2/3 = n8 group 2p+1 khalf 0/1 -- exactly the {b0,b1} pair
-            // for nt=2p and nt=2p+1. Lanes 0-15 address nt=2p, 16-31 nt=2p+1.
-            const bool lanehi = ((lane >> 4) & 1) != 0;
+        for (int sk = 0; sk < NSUB; sk++) {
+            unsigned a[MT_][4], b[NT_][2];
 #pragma unroll
-            for (int p = 0; p < F8_NT / 2; p++) {
-                const unsigned a0 = oB + (unsigned)b_lane_kh * (F8_BN * 16) +
-                    (unsigned)(wn * F8_WTN + (2 * p) * 8 + b_lane_n) * 16u;
-                const unsigned a1 = oB + (unsigned)b_lane_kh * (F8_BN * 16) +
-                    (unsigned)(wn * F8_WTN + (2 * p + 1) * 8 + b_lane_n) * 16u;
-                ldsm_x4(*reinterpret_cast<unsigned (*)[4]>(b[2 * p]),
-                        smem_u32(sB) + (lanehi ? a1 : a0));
-            }
-        } else {
-#pragma unroll
-            for (int nt = 0; nt < F8_NT; nt++) {
+            for (int mt = 0; mt < MT_; mt++) {
                 const unsigned addr =
-                    oB + (unsigned)b_lane_kh * (F8_BN * 16) +
-                    (unsigned)(wn * F8_WTN + nt * 8 + b_lane_n) * 16u;
-                ldsm_x2(b[nt], smem_u32(sB) + addr);
+                    oA + a_lane_addr[sk] + (unsigned)(mt * kARowStep);
+                ldsm_x4(a[mt], smem_u32(sA) + addr);
             }
+            if constexpr (F8_BPAIR) {
+                // B plane chunk (row, kc): ldsm_x4 (no .trans) reads four
+                // b16x8x8 matrices: lane groups 0/1 = n8 group 2p k-half 0/1,
+                // groups 2/3 = n8 group 2p+1 k-half 0/1 -- exactly the
+                // {b0,b1} pair for nt=2p and nt=2p+1. Lanes 0-15 address
+                // nt=2p, 16-31 nt=2p+1.
+#pragma unroll
+                for (int p = 0; p < NT_ / 2; p++) {
+                    ldsm_x4(*reinterpret_cast<unsigned (*)[4]>(b[2 * p]),
+                            smem_u32(sB) + oB + b_lane_addr[sk] +
+                                (unsigned)(p * kBRowStep) + b_lane_hi);
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT_; nt++) {
+                    const unsigned addr =
+                        oB + (unsigned)b_lane_kh * (BN_ * 16) +
+                        (unsigned)(wn * WTN_ + nt * 8 + b_lane_n) * 16u;
+                    ldsm_x2(b[nt], smem_u32(sB) + addr);
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT_; mt++)
+#pragma unroll
+                for (int nt = 0; nt < NT_; nt++)
+                    mma_f8<Fmt>(acc[mt][nt], a[mt], b[nt]);
         }
-#pragma unroll
-        for (int mt = 0; mt < F8_MT; mt++)
-#pragma unroll
-            for (int nt = 0; nt < F8_NT; nt++)
-                mma_f8<Fmt>(acc[mt][nt], a[mt], b[nt]);
     };
 
     int buf = 0;
     int tiles_in_seg = 0;
     if constexpr (TB == 0 && F8_DIRECT_B) {
         // Direct global->register->plane B path: one barrier per tile.
-        // Requires one 4x4 block per thread (F8STAGES >= 3 so the buffer
+        // Requires one 4x4 block per thread (F8ST >= 3 so the buffer
         // written for tile n+1 is not the one issue() targets).
-        constexpr int NB4 = F8_BN / 4;
-        constexpr int NBLK = (kF8BK / 4) * NB4;
+        constexpr int NB4 = BN_ / 4;
+        constexpr int NBLK = (F8BK / 4) * NB4;
         static_assert(NBLK == NTHREADS, "F8_DIRECT_B: one 4x4 B block/thread");
-        static_assert(F8STAGES >= 3, "F8_DIRECT_B: needs >= 3 stages");
+        static_assert(F8ST >= 3, "F8_DIRECT_B: needs >= 3 stages");
         const int kb = tid / NB4;                 // k/4
         const int nb_ = tid % NB4;                // n/4
         const int k0 = kb * 4, n0 = nb_ * 4;
         auto load_b = [&](int n, unsigned (&r)[4]) {
             const int kt = kt0 + n;
             const unsigned char *gB =
-                B + (size_t)(kt * kF8BK + k0) * N + (size_t)bn + n0;
+                B + (size_t)(kt * F8BK + k0) * N + (size_t)bn + n0;
             r[0] = *reinterpret_cast<const unsigned *>(gB);
             r[1] = *reinterpret_cast<const unsigned *>(gB + N);
             r[2] = *reinterpret_cast<const unsigned *>(gB + 2 * (size_t)N);
             r[3] = *reinterpret_cast<const unsigned *>(gB + 3 * (size_t)N);
         };
         auto store_b = [&](int buf_, const unsigned (&r)[4]) {
-            unsigned char *dB = sB + (size_t)buf_ * F8_SB_BYTES;
+            unsigned char *dB = sB + (size_t)buf_ * F8SB_BYTES_T;
             const unsigned t0 = __byte_perm(r[0], r[1], 0x5140);
             const unsigned t1 = __byte_perm(r[2], r[3], 0x5140);
             const unsigned o0 = __byte_perm(t0, t1, 0x5410);
@@ -4218,7 +4377,7 @@ __device__ __forceinline__ void gemm_f8x8_body(
             const unsigned o3 = __byte_perm(t2, t3, 0x7632);
             const int kh = k0 >> 4;
             const int ko = k0 & 15;
-            const size_t base = (size_t)kh * (F8_BN * 16) +
+            const size_t base = (size_t)kh * (BN_ * 16) +
                                 (size_t)n0 * 16 + ko;
             *reinterpret_cast<unsigned *>(dB + base) = o0;
             *reinterpret_cast<unsigned *>(dB + base + 16) = o1;
@@ -4231,21 +4390,21 @@ __device__ __forceinline__ void gemm_f8x8_body(
             store_b(0, rb);
         }
         for (int n = 0; n < KTP; n++) {
-            cpa_wait<F8STAGES - 2>();
+            cpa_wait<F8ST - 2>();
             __syncthreads();          // A[n] plane AND B[n] plane visible
             // Prefetch tile n+1's raw B blocks into registers while this
             // tile's QMMAs run; store them into the next plane buffer after
-            // compute. With F8STAGES >= 3 that buffer was last read two tiles
+            // compute. With F8ST >= 3 that buffer was last read two tiles
             // ago (already separated by a barrier), so no second barrier is
             // needed.
             if (n + 1 < KTP) load_b(n + 1, rb);
             compute(buf);
-            if (n + 1 < KTP) store_b((buf + 1) % F8STAGES, rb);
+            if (n + 1 < KTP) store_b((buf + 1) % F8ST, rb);
             if (++tiles_in_seg == FP8_SEG) {
 #pragma unroll
-                for (int i = 0; i < F8_MT; i++)
+                for (int i = 0; i < MT_; i++)
 #pragma unroll
-                    for (int j = 0; j < F8_NT; j++)
+                    for (int j = 0; j < NT_; j++)
 #pragma unroll
                         for (int r = 0; r < 4; r++) {
                             seg[i][j][r] += acc[i][j][r];
@@ -4253,12 +4412,12 @@ __device__ __forceinline__ void gemm_f8x8_body(
                         }
                 tiles_in_seg = 0;
             }
-            int nxt = n + F8STAGES - 1;
-            if (nxt < KTP) issue(nxt, nxt % F8STAGES);
+            int nxt = n + F8ST - 1;
+            if (nxt < KTP) issue(nxt, nxt % F8ST);
             cpa_commit();
-            buf = (buf + 1) % F8STAGES;
+            buf = (buf + 1) % F8ST;
         }
-    } else if constexpr (TB == 0 && F8_PIPE_B) {
+    } else if constexpr (TB == 0 && F8_PIPE_B && F8ST >= 4) {
         // for n in 0..KTP:
             //   cpa_wait<ST-3>(); __syncthreads();
             //   compute(buf);                       // QMMA on tile n
@@ -4267,9 +4426,9 @@ __device__ __forceinline__ void gemm_f8x8_body(
             // buf_next = (buf+1)%ST was last READ by compute at tile n+1-ST,
             // and issue() never targets it (n+ST-1 mod ST != (buf+1) mod ST
             // for ST >= 3).
-        static_assert(F8STAGES >= 4, "F8_PIPE_B needs >= 4 stages");
+        static_assert(F8ST >= 4, "F8_PIPE_B needs >= 4 stages");
         if (KTP > 0) {
-            cpa_wait<F8STAGES - 2>();   // group 0: raw B[0] + A[0]
+            cpa_wait<F8ST - 2>();   // group 0: raw B[0] + A[0]
             __syncthreads();
             transpose_b(0);
         }
@@ -4283,30 +4442,30 @@ __device__ __forceinline__ void gemm_f8x8_body(
                                                            : (warp >> 3)) &
                                               1) != 0);
         for (int n = 0; n < KTP; n++) {
-            cpa_wait<F8STAGES - 3>();   // groups n and n+1 complete
+            cpa_wait<F8ST - 3>();   // groups n and n+1 complete
             __syncthreads();            // A[n], plane B[n], raw B[n+1] visible
             if constexpr (F8_EARLY_ISSUE) {
-                const int nxt = n + F8STAGES - 1;
-                if (nxt < KTP) issue(nxt, nxt % F8STAGES);
+                const int nxt = n + F8ST - 1;
+                if (nxt < KTP) issue(nxt, nxt % F8ST);
                 cpa_commit();
             }
             if constexpr (F8_STAGGER) {
                 if (tr_first) {
-                    if (n + 1 < KTP) transpose_b((buf + 1) % F8STAGES);
+                    if (n + 1 < KTP) transpose_b((buf + 1) % F8ST);
                     compute(buf);
                 } else {
                     compute(buf);
-                    if (n + 1 < KTP) transpose_b((buf + 1) % F8STAGES);
+                    if (n + 1 < KTP) transpose_b((buf + 1) % F8ST);
                 }
             } else {
                 compute(buf);
-                if (n + 1 < KTP) transpose_b((buf + 1) % F8STAGES);
+                if (n + 1 < KTP) transpose_b((buf + 1) % F8ST);
             }
             if (++tiles_in_seg == FP8_SEG) {
 #pragma unroll
-                for (int i = 0; i < F8_MT; i++)
+                for (int i = 0; i < MT_; i++)
 #pragma unroll
-                    for (int j = 0; j < F8_NT; j++)
+                    for (int j = 0; j < NT_; j++)
 #pragma unroll
                         for (int r = 0; r < 4; r++) {
                             seg[i][j][r] += acc[i][j][r];
@@ -4315,19 +4474,27 @@ __device__ __forceinline__ void gemm_f8x8_body(
                 tiles_in_seg = 0;
             }
             if constexpr (!F8_EARLY_ISSUE) {
-                int nxt = n + F8STAGES - 1;
-                if (nxt < KTP) issue(nxt, nxt % F8STAGES);
+                int nxt = n + F8ST - 1;
+                if (nxt < KTP) issue(nxt, nxt % F8ST);
                 cpa_commit();
             }
-            buf = (buf + 1) % F8STAGES;
+            buf = (buf + 1) % F8ST;
         }
     } else {
     for (int n = 0; n < KTP; n++) {
-        cpa_wait<F8STAGES - 2>();
+        cpa_wait<F8ST - 2>();
         __syncthreads();
         if constexpr (TB == 0) {
             transpose_b(buf);
             __syncthreads();
+        } else if constexpr (F8_TB_EARLY) {
+            // The stage (n+F8ST-1)%F8ST was last read by compute(n-1), which
+            // finished before the barrier above, so issue its cp.async now and
+            // let it overlap compute(n) -- a full extra tile time of latency for
+            // the 64-byte-row loads.
+            const int nxt = n + F8ST - 1;
+            if (nxt < KTP) issue(nxt, nxt % F8ST);
+            cpa_commit();
         }
         compute(buf);
         // Segmented fp32 flush: the MMA accumulator loses precision once its
@@ -4336,9 +4503,9 @@ __device__ __forceinline__ void gemm_f8x8_body(
         // flush only touches this thread's own registers.
         if (++tiles_in_seg == FP8_SEG) {
 #pragma unroll
-            for (int i = 0; i < F8_MT; i++)
+            for (int i = 0; i < MT_; i++)
 #pragma unroll
-                for (int j = 0; j < F8_NT; j++)
+                for (int j = 0; j < NT_; j++)
 #pragma unroll
                     for (int r = 0; r < 4; r++) {
                         seg[i][j][r] += acc[i][j][r];
@@ -4346,18 +4513,20 @@ __device__ __forceinline__ void gemm_f8x8_body(
                     }
             tiles_in_seg = 0;
         }
-        int nxt = n + F8STAGES - 1;
-        if (nxt < KTP) issue(nxt, nxt % F8STAGES);
-        cpa_commit();
-        buf = (buf + 1) % F8STAGES;
+        if constexpr (!(TB == 1 && F8_TB_EARLY)) {
+            int nxt = n + F8ST - 1;
+            if (nxt < KTP) issue(nxt, nxt % F8ST);
+            cpa_commit();
+        }
+        buf = (buf + 1) % F8ST;
     }
     }
     // Final flush: the tail of the last segment (and the whole sum when
     // FP8_SEG == 0, where the loop never flushed).
 #pragma unroll
-    for (int i = 0; i < F8_MT; i++)
+    for (int i = 0; i < MT_; i++)
 #pragma unroll
-        for (int j = 0; j < F8_NT; j++)
+        for (int j = 0; j < NT_; j++)
 #pragma unroll
             for (int r = 0; r < 4; r++) seg[i][j][r] += acc[i][j][r];
 
@@ -4368,38 +4537,75 @@ __device__ __forceinline__ void gemm_f8x8_body(
                         blockIdx.y * gridDim.x + blockIdx.x;
         splitk_wait(cnt, z, tid);
         if (z == KS - 1) {
-            splitk_plane_read_add<F8_MT, F8_NT, F8_WTM, F8_WTN>(
+            splitk_plane_read_add<MT_, NT_, WTM_, WTN_>(
                 W, N, bm, bn, wm, wn, gid, tig, f8_rows_left, seg);
         } else {
-            splitk_plane_accumulate<F8_MT, F8_NT, F8_WTM, F8_WTN>(
+            splitk_plane_accumulate<MT_, NT_, WTM_, WTN_>(
                 W, N, bm, bn, wm, wn, gid, tig, f8_rows_left, z, seg);
             splitk_release(cnt, z, KS, tid);
             return;
         }
     }
+    // Vectorized epilogue: each fragment row's two adjacent columns
+    // (col0 = tig*2, always even; N % 64 == 0) are one packed half2 in C, so
+    // emit a single F2FP.F16.F32.PACK_AB + STG.E.U32 instead of two scalar
+    // __float2half and two 16-bit stores. The scale stays two scalar loads
+    // (Sc may be a 4-byte-offset slice; a float2 load measured only ~0.4-1%
+    // better at 1024^3 and 2% worse at lm_head). Split on f8_tail so the
+    // aligned path has no row predicates and the tail loop skips dead rows
+    // (the unsplit guarded loop re-tested the row bounds per column tile and
+    // made the 1x151936x896 decode shape 1.007-1.016x slower; the split is
+    // 0.997-1.003 there). Measured on b3 (interleaved, warm, 64x64 and 128x64,
+    // both B walks): 2048^3 0.93x, 4096^3 0.94x, 1024^3 0.92x, 512^3 0.92x,
+    // 128x896x4864 0.95x, lm_head tie; bit-identical output (nz=0 on every
+    // shape/ks/geometry/format). This is what closes the gap to cuBLASLt: old
+    // 4096^3 TB1 1.073 vs cuBLAS 1.004 (0.94x), new 1.003 (~1.00x).
+    if (!f8_tail) {
+        // Fast path (M a multiple of the tile): all rows valid, no predicates.
 #pragma unroll
-    for (int mt = 0; mt < F8_MT; mt++)
+        for (int nt = 0; nt < NT_; nt++) {
+            const int col0 = bn + wn * WTN_ + nt * 8 + tig * 2;
+            const float s0 = Sc[col0] * ascale;
+            const float s1 = Sc[col0 + 1] * ascale;
 #pragma unroll
-        for (int nt = 0; nt < F8_NT; nt++) {
-            const int row0 = bm + wm * F8_WTM + mt * 16 + gid;
-            const int col0 = bn + wn * F8_WTN + nt * 8 + tig * 2;
-            const float s0 = Sc[col0] * ascale, s1 = Sc[col0 + 1] * ascale;
-            const bool r0_ok =
-                !f8_tail || (wm * F8_WTM + mt * 16 + gid) < f8_rows_left;
-            const bool r1_ok =
-                !f8_tail || (wm * F8_WTM + mt * 16 + gid + 8) < f8_rows_left;
-            if (r0_ok) {
-                C[(size_t)row0 * N + col0] = __float2half(seg[mt][nt][0] * s0);
-                C[(size_t)row0 * N + col0 + 1] =
-                    __float2half(seg[mt][nt][1] * s1);
-            }
-            if (r1_ok) {
-                C[(size_t)(row0 + 8) * N + col0] =
-                    __float2half(seg[mt][nt][2] * s0);
-                C[(size_t)(row0 + 8) * N + col0 + 1] =
-                    __float2half(seg[mt][nt][3] * s1);
+            for (int mt = 0; mt < MT_; mt++) {
+                const int row0 = bm + wm * WTM_ + mt * 16 + gid;
+                __half2 *p0 =
+                    reinterpret_cast<__half2 *>(C + (size_t)row0 * N + col0);
+                __half2 *p1 = reinterpret_cast<__half2 *>(
+                    C + (size_t)(row0 + 8) * N + col0);
+                *p0 = __floats2half2_rn(seg[mt][nt][0] * s0,
+                                        seg[mt][nt][1] * s1);
+                *p1 = __floats2half2_rn(seg[mt][nt][2] * s0,
+                                        seg[mt][nt][3] * s1);
             }
         }
+    } else {
+        // Tail path: guard per row, and skip threads with no valid rows.
+#pragma unroll
+        for (int mt = 0; mt < MT_; mt++) {
+            const int r = wm * WTM_ + mt * 16 + gid;
+            const bool r0_ok = r < f8_rows_left;
+            const bool r1_ok = r + 8 < f8_rows_left;
+            if (!r0_ok && !r1_ok) continue;
+            const int row0 = bm + r;
+#pragma unroll
+            for (int nt = 0; nt < NT_; nt++) {
+                const int col0 = bn + wn * WTN_ + nt * 8 + tig * 2;
+                const float s0 = Sc[col0] * ascale;
+                const float s1 = Sc[col0 + 1] * ascale;
+                if (r0_ok)
+                    *reinterpret_cast<__half2 *>(C + (size_t)row0 * N + col0) =
+                        __floats2half2_rn(seg[mt][nt][0] * s0,
+                                          seg[mt][nt][1] * s1);
+                if (r1_ok)
+                    *reinterpret_cast<__half2 *>(
+                        C + (size_t)(row0 + 8) * N + col0) =
+                        __floats2half2_rn(seg[mt][nt][2] * s0,
+                                          seg[mt][nt][3] * s1);
+            }
+        }
+    }
     if (KS > 1)
         splitk_release(reinterpret_cast<unsigned *>(Ws) +
                            blockIdx.y * gridDim.x + blockIdx.x,
@@ -4409,16 +4615,53 @@ __device__ __forceinline__ void gemm_f8x8_body(
 // fp8 x fp8 entries. A is fp8 [M][K], B fp8 [K][N] (transB=0) or [N][K]
 // (transB=1), Sc the per-column weight scale, ascale the per-tensor activation
 // scale by value. 12 params -- the same list as vkop_gemm_s8x8_swz.
-#define F8_ENTRY(NAME, FMT, TB)                                                \
+//
+// The 128x64 entries take both K walks (BK=64 when K % 64 == 0, else BK=32).
+// The *_64_swz entries are the 64x64 tile geometry (select only when
+// gemm_f8x8_use64 is true, which also requires K % 64 == 0, so those entries
+// only compile the BK=64 walk). Keeping the geometry in separate entries is
+// what lets ptxas allocate the 64x64 path ~126/147 registers instead of
+// inheriting the 128x64 path's 205/225 -- 2 CTAs/SM of 128x64 and 3 CTAs/SM
+// of 64x64 on b3's 100 KiB shared memory.
+#define F8_BODY_ARGS                                                           \
+    A, B, Ws, C, Sc, ascale, M, N, K, KTP, KS, l2swiz
+#define F8_ENTRY_GEOM(NAME, FMT, TB, BM, WM, WN, WTM, WTN)                     \
+    extern "C" __global__ void __launch_bounds__((WM * WN) * 32, F8_MINBLK)    \
+        NAME(const unsigned char *__restrict__ A,                              \
+             const unsigned char *__restrict__ B, float *__restrict__ Ws,      \
+             __half *__restrict__ C, const float *__restrict__ Sc,             \
+             float ascale, int M, int N, int K, int KTP, int KS, int l2swiz) { \
+        if constexpr (TB == 1) {                                               \
+            if (K % F8_TB_BK == 0)                                             \
+                gemm_f8x8_body<FMT, 1, F8_TB_BK, F8_TB_STAGES, BM, WM, WN,     \
+                               WTM, WTN>(F8_BODY_ARGS);                        \
+            else                                                               \
+                gemm_f8x8_body<FMT, 1, 32, F8STAGES, BM, WM, WN, WTM, WTN>(    \
+                    F8_BODY_ARGS);                                             \
+        } else {                                                               \
+            if (K % 64 == 0)                                                   \
+                gemm_f8x8_body<FMT, 0, 64, 3, BM, WM, WN, WTM, WTN>(           \
+                    F8_BODY_ARGS);                                             \
+            else                                                               \
+                gemm_f8x8_body<FMT, 0, 32, F8STAGES, BM, WM, WN, WTM, WTN>(    \
+                    F8_BODY_ARGS);                                             \
+        }                                                                      \
+    }
+// 64x64 geometry entries: K % 64 == 0 only (the host rule guarantees it).
+#define F8_ENTRY64(NAME, FMT, TB)                                              \
     extern "C" __global__ void __launch_bounds__(F8_WARPS * 32, F8_MINBLK)      \
         NAME(const unsigned char *__restrict__ A,                              \
              const unsigned char *__restrict__ B, float *__restrict__ Ws,      \
              __half *__restrict__ C, const float *__restrict__ Sc,             \
              float ascale, int M, int N, int K, int KTP, int KS, int l2swiz) { \
-        gemm_f8x8_body<FMT, TB>(A, B, Ws, C, Sc, ascale, M, N, K, KTP, KS,    \
-                                l2swiz);                                       \
+        gemm_f8x8_body<FMT, TB, 64, (TB == 1 ? F8_TB_STAGES : 3), 64, 2, 2,    \
+                       32, 32>(F8_BODY_ARGS);                                 \
     }
-F8_ENTRY(vkop_gemm_e4m3x8_swz, kFmtE4M3, 0)
-F8_ENTRY(vkop_gemm_e4m3x8_tb_swz, kFmtE4M3, 1)
-F8_ENTRY(vkop_gemm_e5m2x8_swz, kFmtE5M2, 0)
-F8_ENTRY(vkop_gemm_e5m2x8_tb_swz, kFmtE5M2, 1)
+F8_ENTRY_GEOM(vkop_gemm_e4m3x8_swz, kFmtE4M3, 0, F8_BM, F8_WM, F8_WN, F8_WTM, F8_WTN)
+F8_ENTRY_GEOM(vkop_gemm_e4m3x8_tb_swz, kFmtE4M3, 1, F8_BM, F8_WM, F8_WN, F8_WTM, F8_WTN)
+F8_ENTRY_GEOM(vkop_gemm_e5m2x8_swz, kFmtE5M2, 0, F8_BM, F8_WM, F8_WN, F8_WTM, F8_WTN)
+F8_ENTRY_GEOM(vkop_gemm_e5m2x8_tb_swz, kFmtE5M2, 1, F8_BM, F8_WM, F8_WN, F8_WTM, F8_WTN)
+F8_ENTRY64(vkop_gemm_e4m3x8_64_swz, kFmtE4M3, 0)
+F8_ENTRY64(vkop_gemm_e4m3x8_tb_64_swz, kFmtE4M3, 1)
+F8_ENTRY64(vkop_gemm_e5m2x8_64_swz, kFmtE5M2, 0)
+F8_ENTRY64(vkop_gemm_e5m2x8_tb_64_swz, kFmtE5M2, 1)

@@ -65,11 +65,17 @@ namespace {
 constexpr int kTileM = 128;
 constexpr int kTileN = 128;
 constexpr int kTileK = 32;
+// fp8 x fp8 uses its own N tile (F8_BN=64 in gemm_f16_swz.cu).
+constexpr int kTileNf8 = 64;
+// The 64x64 fp8 geometry (F8_ENTRY64 entries) used on small-M / small-N
+// shapes; see gemm_f8x8_use64 in CudaBridge.hpp.
+constexpr int kTileMf8_64 = 64;
 constexpr int kThreads = 4 * 32;  // WM(2) * WN(2) warps, 64x64 each
-// fp8 x fp8 runs 8 warps (F8_WM=4 x F8_WN=2, 32x64 each) at 1 CTA/SM: the
-// same 8 warps/SM as the 4-warp x 2 CTA dense arm, but acc+seg (two
-// accumulator sets) then need half the registers per thread.
-constexpr int kThreadsF8x8 = 8 * 32;
+// fp8 x fp8 runs 4 warps (F8_WM=2 x F8_WN=2, 64x32 each, 64 outputs/thread)
+// on a 128x64 tile at 2 CTAs/SM (F8_MINBLK=2): the smaller CTA restores
+// barrier/pipeline overlap across CTAs while acc+seg still fit 128 float
+// registers.
+constexpr int kThreadsF8x8 = 4 * 32;
 // 16-bit (k8 + TAIL_OUT arm, the kernel's default build): STAGES=2 with the
 // register-buffered LDG_STAGE ring, so (128*32 + 32*128) * 2 * 2 = 32 KiB.
 constexpr int kSmemBytes = 32768; // 16-bit: (128*32 + 32*128) * 2 * 2
@@ -82,12 +88,19 @@ constexpr int kSmemBytesNvfp4 = 36864;
 // int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
 // = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
 constexpr int kSmemBytesS8x8 = 24576;
-// fp8 x fp8: 4 stages (F8STAGES=4) of the s8x8 plane staging (A 4K + B 4K per
-// stage = 32 KiB for the [N][K] walk on its own); the pipelined [K][N]
-// (transB=0) walk additionally stages a raw [BK][BN] tile per stage (4K) into
-// sR, so 4 * 12 KiB = 48 KiB -- exactly the default dynamic limit.
-constexpr int kSmemBytesF8x8 = 32768;
-constexpr int kSmemBytesF8x8Tb = 49152;
+// fp8 x fp8 128x64 tile: both walks stage BK=64 when K % 64 == 0. The [N][K]
+// (transB=1) walk uses 4 stages (A 8K + B 4K per stage = 48 KiB); the [K][N]
+// (transB=0) walk uses 3 stages of A 8K + B plane 4K + B raw 4K = 48 KiB
+// (kSmemBytesF8x8). A K not divisible by 64 falls back to BK=32: the [N][K]
+// walk 4 stages = 24 KiB, the [K][N] walk 4 stages of A 4K + B plane 2K + B raw
+// 2K = 32 KiB (kSmemBytesF8x8Bk32). Everything fits 2 CTAs/SM on a 100 KiB
+// shared-memory SM and stays under the 48 KiB default dynamic limit.
+constexpr int kSmemBytesF8x8 = 49152;
+constexpr int kSmemBytesF8x8Bk32 = 32768;
+// 64x64 geometry (K % 64 == 0 only): [K][N] 3 stages * (4+4+4) KiB = 36 KiB;
+// [N][K] 4 stages * (4+4) KiB = 32 KiB (fits 3 CTAs/SM on a 100 KiB SM).
+constexpr int kSmemBytesF8x8_64 = 36864;
+constexpr int kSmemBytesF8x8_64Tb = 32768;
 
 // The embedded PTX text (NUL-terminated by the generator).
 const char *ptx_text() {
@@ -338,12 +351,17 @@ struct Module {
     VkCudaFunctionNV s8x8_nv = VK_NULL_HANDLE;
     // fp8 x fp8: [K][N] / [N][K] x e4m3 / e5m2, optional like s8x8.
     VkCudaFunctionNV f8x8_nv[2][2] = {};
+    // The 64x64 geometry siblings (gemm_f8x8_use64 shapes), optional: an
+    // older embedded PTX lacks them and the host falls back to the 128x64
+    // entries with the matching grid/smem.
+    VkCudaFunctionNV f8x8_64_nv[2][2] = {};
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
     VkCuFunctionNVX qbf_nvx[kNQ] = {};
     VkCuFunctionNVX tb_nvx[2] = {};
     VkCuFunctionNVX s8x8_nvx = VK_NULL_HANDLE;
     VkCuFunctionNVX f8x8_nvx[2][2] = {};
+    VkCuFunctionNVX f8x8_64_nvx[2][2] = {};
     VkCuFunctionNVX red_nvx[2] = {};
 
     // TMA entries (fp16, bf16), loaded from the second module only when the
@@ -460,18 +478,30 @@ struct Module {
         li.pParams = l.params;
         launch_nv(cmd, &li);
     }
+    // The 64x64 fp8 entry for this dtype and B layout, or null if the blob
+    // predates it.
+    const void *f8x8_64_handle(GemmDType dt, bool trans_b) const {
+        const int fi = dt == GemmDType::kE5M2xE5M2 ? 1 : 0;
+        const int ti = trans_b ? 1 : 0;
+        return nvx ? reinterpret_cast<const void *>(f8x8_64_nvx[ti][fi])
+                   : reinterpret_cast<const void *>(f8x8_64_nv[ti][fi]);
+    }
     // The gemm entry for this dtype and B layout. Only the dense 16-bit dtypes
     // have a trans_b sibling; the caller's gate is what keeps the byte / nibble
     // families on trans_b == false. `act_bf16` selects the quantized arms'
     // bf16 build (null if this blob has none -- the caller then declines).
     const void *gemm_handle(GemmDType dt, bool trans_b,
-                            bool act_bf16 = false) const {
+                            bool act_bf16 = false, bool use64 = false) const {
         if (dt == GemmDType::kS8xS8)
             return nvx ? reinterpret_cast<const void *>(s8x8_nvx)
                        : reinterpret_cast<const void *>(s8x8_nv);
         if (dt == GemmDType::kE4M3xE4M3 || dt == GemmDType::kE5M2xE5M2) {
             const int fi = dt == GemmDType::kE5M2xE5M2 ? 1 : 0;
             const int ti = trans_b ? 1 : 0;
+            if (use64) {
+                const void *h = f8x8_64_handle(dt, trans_b);
+                if (h) return h;
+            }
             return nvx ? reinterpret_cast<const void *>(f8x8_nvx[ti][fi])
                        : reinterpret_cast<const void *>(f8x8_nv[ti][fi]);
         }
@@ -696,10 +726,18 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
             static const char *kF8[2][2] = {
                 {"vkop_gemm_e4m3x8_swz", "vkop_gemm_e5m2x8_swz"},
                 {"vkop_gemm_e4m3x8_tb_swz", "vkop_gemm_e5m2x8_tb_swz"}};
+            static const char *kF8_64[2][2] = {
+                {"vkop_gemm_e4m3x8_64_swz", "vkop_gemm_e5m2x8_64_swz"},
+                {"vkop_gemm_e4m3x8_tb_64_swz",
+                 "vkop_gemm_e5m2x8_tb_64_swz"}};
             for (int ti = 0; ti < 2; ++ti)
-                for (int fi = 0; fi < 2; ++fi)
+                for (int fi = 0; fi < 2; ++fi) {
                     if (!make_fn(kF8[ti][fi], &m.f8x8_nvx[ti][fi], true))
                         m.f8x8_nvx[ti][fi] = VK_NULL_HANDLE;
+                    if (!make_fn(kF8_64[ti][fi], &m.f8x8_64_nvx[ti][fi],
+                                 true))
+                        m.f8x8_64_nvx[ti][fi] = VK_NULL_HANDLE;
+                }
         }
         // Decode attention, from its own module. Optional like the siblings.
         m.attn_ok = load_attn_module_nvx(vk, m, CM, CF, diag);
@@ -816,10 +854,16 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
         static const char *kF8[2][2] = {
             {"vkop_gemm_e4m3x8_swz", "vkop_gemm_e5m2x8_swz"},
             {"vkop_gemm_e4m3x8_tb_swz", "vkop_gemm_e5m2x8_tb_swz"}};
+        static const char *kF8_64[2][2] = {
+            {"vkop_gemm_e4m3x8_64_swz", "vkop_gemm_e5m2x8_64_swz"},
+            {"vkop_gemm_e4m3x8_tb_64_swz", "vkop_gemm_e5m2x8_tb_64_swz"}};
         for (int ti = 0; ti < 2; ++ti)
-            for (int fi = 0; fi < 2; ++fi)
+            for (int fi = 0; fi < 2; ++fi) {
                 if (!make_fn(kF8[ti][fi], &m.f8x8_nv[ti][fi], true))
                     m.f8x8_nv[ti][fi] = VK_NULL_HANDLE;
+                if (!make_fn(kF8_64[ti][fi], &m.f8x8_64_nv[ti][fi], true))
+                    m.f8x8_64_nv[ti][fi] = VK_NULL_HANDLE;
+            }
     }
     // Decode attention, from its own module. Optional like the siblings.
     m.attn_ok = load_attn_module_nv(vk, m, CM, CF, diag);
@@ -1067,19 +1111,23 @@ bool gemm_fp8x8_available(VulkanDevice *dev) {
         for (int fi = 0; fi < 2; ++fi)
             if (!m->gemm_handle(fi == 0 ? GemmDType::kE4M3xE4M3
                                         : GemmDType::kE5M2xE5M2,
-                                ti == 1))
+                                ti == 1) ||
+                !m->gemm_handle(fi == 0 ? GemmDType::kE4M3xE4M3
+                                        : GemmDType::kE5M2xE5M2,
+                                ti == 1, false, true))
                 return false;
     return true;
 }
 
-bool gemm_f16_eligible(int M, int N, int K, int ks) {
+bool gemm_f16_eligible(int M, int N, int K, int ks, int tile_n) {
     if (M <= 0 || N <= 0 || K <= 0)
         return false;
-    // Both tiles are 128x128 and the K stage is 32. N and K still have to tile
-    // exactly (N has no remainder path, K is a stage count); M may leave a
-    // remainder: the kernel pads it to whole 128-row tiles, zeros the staging
+    // The dense tile is 128x128 and the K stage is 32. N and K still have to
+    // tile exactly (N has no remainder path, K is a stage count); M may leave
+    // a remainder: the kernel pads it to whole 128-row tiles, zeros the staging
     // of the invalid rows and masks both the epilogue store and the split-K
-    // read-add against rows_left.
+    // read-add against rows_left. `tile_n` is 128 for every arm but fp8 x fp8,
+    // whose kernel tile is 128x64 (F8_BN=64) and whose grid is N/64.
     //
     // Split-K is a single launch (see CudaBridge.hpp): each split past z=0
     // waits on the per-tile counter in `ws`, reads the previous split's
@@ -1087,7 +1135,7 @@ bool gemm_f16_eligible(int M, int N, int K, int ks) {
     // counter. The cut need not divide K -- the first (K/32) % ks splits take
     // one extra K tile -- so the only K requirement is at least one K tile per
     // split (K/32 >= ks).
-    if (N % kTileN || K % kTileK)
+    if (N % tile_n || K % kTileK)
         return false;
     if (ks < 1 || ks > 8)
         return false;
@@ -1190,7 +1238,19 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // the entry first and decline rather than launch a null handle. Only the
     // dense 16-bit dtypes have that arm; a request on any other dtype is a
     // caller bug and the gate in Matmul is what prevents it.
-    const void *fn = m->gemm_handle(g.dtype, g.trans_b, g.act_bf16);
+    const bool f8x8 = g.dtype == GemmDType::kE4M3xE4M3 ||
+                      g.dtype == GemmDType::kE5M2xE5M2;
+    // The 64x64 geometry rule lives in CudaBridge.hpp (gemm_f8x8_use64); the
+    // kernel's separate *_64_swz entries must agree. If those entries are
+    // absent (an older embedded PTX), fall back to the 128x64 kernel with the
+    // matching grid/smem.
+    bool want64 = f8x8 && gemm_f8x8_use64(g.M, g.N, g.K);
+    const void *fn =
+        m->gemm_handle(g.dtype, g.trans_b, g.act_bf16, want64);
+    // Older embedded PTX lacks the *_64_swz entries; gemm_handle already fell
+    // back to the 128x64 entry in that case, so the launch must use 128x64
+    // grid/smem too.
+    if (want64 && !m->f8x8_64_handle(g.dtype, g.trans_b)) want64 = false;
     if (!fn) {
         static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
         if (diag)
@@ -1199,7 +1259,13 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
                     (int)g.dtype);
         return;
     }
-    const int ktp = (g.K / kTileK) / g.ks; // K tiles per split
+    const bool s8x8 = g.dtype == GemmDType::kS8xS8;
+    // K tiles per split. Both fp8 entries pick their BK=64 geometry when K is
+    // a multiple of 64 (see F8_ENTRY in gemm_f16_swz.cu), so the host's tile
+    // count must use the same K tile; every other arm is BK=32.
+    const int ktp = f8x8 && (g.K % 64 == 0)
+                        ? (g.K / 64) / g.ks
+                        : (g.K / kTileK) / g.ks;
 
     // TMA route (opt-in, dense 16-bit, no split-K). The kernel takes the two
     // tensor maps instead of addresses, so only the 7-argument shape applies;
@@ -1275,26 +1341,31 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
                                 &pM, &pN, &pK,  &pKTP, &pKS, &pL2, &pGrp};
     const void *params_s8x8[] = {&pa,  &pb,  &pws,  &pc,  &psc,  &pAsc,
                                  &pM,  &pN,  &pK,   &pKTP, &pKS, &pL2};
-    const bool s8x8 = g.dtype == GemmDType::kS8xS8;
-    const bool f8x8 = g.dtype == GemmDType::kE4M3xE4M3 ||
-                      g.dtype == GemmDType::kE5M2xE5M2;
 
-    // Main kernel: grid (N/128, ceil(M/128), ks). When ks > 1 the splits of
-    // one output tile serialize inside the epilogue through the per-tile
-    // counters in `ws` (the last split resets its counter), so split-K is a
-    // single launch -- no reduce kernel and no pipeline barrier between two
-    // CUDA launches (the driver does not order those).
+    // Main kernel: grid (N/tile_n, ceil(M/tile_m), ks) with tile_n 128 (64 for
+    // fp8 x fp8) and tile_m 128 (64 for fp8 x fp8's 64x64 geometry). When
+    // ks > 1 the splits of one output tile serialize inside the epilogue
+    // through the per-tile counters in `ws` (the last split resets its
+    // counter), so split-K is a single launch -- no reduce kernel and no
+    // pipeline barrier between two CUDA launches (the driver does not order
+    // those).
     Launch li;
-    li.gx = (uint32_t)(g.N / kTileN);
-    li.gy = (uint32_t)((g.M + kTileM - 1) / kTileM);
+    li.gx = (uint32_t)(g.N / (f8x8 ? kTileNf8 : kTileN));
+    li.gy = (uint32_t)((g.M + (want64 ? kTileMf8_64 : kTileM) - 1) /
+                       (want64 ? kTileMf8_64 : kTileM));
     li.gz = (uint32_t)g.ks;
-    // fp8 x fp8 runs an 8-warp (256-thread) CTA: same 128x128 tile, 64
-    // outputs per thread, so acc+seg fit the register file (see F8_MINBLK).
+    // fp8 x fp8 runs a 4-warp (128-thread) CTA for both tile geometries.
     li.bx = f8x8 ? kThreadsF8x8 : kThreads;
-    // The [K][N] (trans_b == false) walk stages a raw B tile per stage, so it
-    // needs the larger 48 KiB; the [N][K] sibling is the plane-only 32 KiB.
-    // (Deliberately 1 CTA/SM for fp8: see kThreadsF8x8.)
-    li.smem = f8x8 ? (g.trans_b ? kSmemBytesF8x8 : kSmemBytesF8x8Tb)
+    // The fp8 128x64 walks stage BK=64 when K % 64 == 0 (48 KiB for both
+    // layouts); the BK=32 fallback needs 32 KiB for [K][N] and 24 KiB for
+    // [N][K]. The 64x64 geometry only runs when K % 64 == 0: 3 stages of
+    // 4+4+4 KiB = 36 KiB for [K][N], 4 stages of 4+4 = 32 KiB for [N][K]
+    // (3 CTAs/SM). All fit 2 CTAs/SM at 128x64; the 64x64 ones fit 2/3.
+    li.smem = f8x8 ? (want64
+                          ? (g.trans_b ? kSmemBytesF8x8_64Tb
+                                       : kSmemBytesF8x8_64)
+                          : ((g.K % 64 == 0) ? kSmemBytesF8x8
+                                             : kSmemBytesF8x8Bk32))
               : s8x8   ? kSmemBytesS8x8
               : nib    ? kSmemBytesNvfp4
               : byte   ? kSmemBytesByte
@@ -1809,7 +1880,7 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
             fprintf(stderr, "[cuda] fallback decline: no buffer objects\n");
         return false;
     }
-    if (!gemm_f16_eligible(g.M, g.N, g.K, 1))
+    if (!gemm_f16_eligible(g.M, g.N, g.K, 1, kTileN))
         return false;
     Fallback *f = fallback_for(dev);
     if (!f) {

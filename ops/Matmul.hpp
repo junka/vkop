@@ -6279,12 +6279,14 @@ class MatMulBuffer : public BufferFactory {
         // unmeasured, and the one-shape rule was fitted without one).
         const bool m_tail = (rows % 128) != 0;
         if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
-        // fp8 x fp8 runs the 8-warp / 1-CTA/SM kernel (48 concurrent blocks on
-        // b3, not 96), so it takes its own wave-cost fit; the 96-slot f16
-        // model over-split it (5-9% slower on full-grid shapes).
-        else if (f8x8_ok) ks = cuda::gemm_f8x8_split_k(rows, n, k);
+        // fp8 x fp8 runs the 4-warp 128x64 kernel at 2 CTAs/SM and has its own
+        // wave-cost fit (T uses N/64 tiles and both arms' BK=64 K tile);
+        // the f16 model is fitted for the 128x128 dense bytes.
+        else if (f8x8_ok)
+            ks = cuda::gemm_f8x8_split_k(rows, n, k, transB_);
         else if (!s8x8_ok) ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots);
-        if (!cuda::gemm_f16_eligible(rows, n, k, ks)) return false;
+        if (!cuda::gemm_f16_eligible(rows, n, k, ks, f8x8_ok ? 64 : 128))
+            return false;
 
         cuda::GemmF16 g;
         g.M = rows;
@@ -6430,8 +6432,9 @@ class MatMulBuffer : public BufferFactory {
             // (the kernel spins on acquire loads of the counters). Grow-only
             // across rounds; only a new allocation needs a synchronous zero.
             const bool quantized = !dense16;
-            const size_t ws_bytes =
-                cuda::gemm_f16_ws_bytes(rows, n, ks, quantized);
+            const size_t ws_bytes = cuda::gemm_f16_ws_bytes(
+                rows, n, ks, quantized, f8x8_ok ? 64 : 128,
+                f8x8_ok && cuda::gemm_f8x8_use64(rows, n, k) ? 64 : 128);
             if (!cuda_ws_ || cuda_ws_bytes_ < ws_bytes) {
                 cuda_ws_ = std::make_shared<VulkanBuffer>(
                     m_dev_, ws_bytes, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
