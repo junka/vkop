@@ -2449,9 +2449,20 @@ TEST(MatMulTest, MatMulFp8A8Buffer) {
                         "and no fp8 cooperative matrix)";
     }
     // Vulkan kCoopmatFp8 shapes: N % 8 == 0, K small, no CUDA tile gate.
-    run_matmul_fp8a8(4, 32, 16, false, 0.05F);
-    run_matmul_fp8a8(16, 64, 24, true, 0.05F);
-    run_matmul_fp8a8(3, 40, 32, false, 0.125F);
+    // A device with only the CUDA fp8x8 bridge (no fp8 cooperative matrix,
+    // e.g. L20) cannot take those: the CUDA arm requires N % 64 == 0 and
+    // K % 32 == 0, and an fp8 A that falls past it hits the op's no-route
+    // refusal. Keep the small-shape coverage there with the smallest shapes
+    // the CUDA arm accepts.
+    if (vulkan_fp8) {
+        run_matmul_fp8a8(4, 32, 16, false, 0.05F);
+        run_matmul_fp8a8(16, 64, 24, true, 0.05F);
+        run_matmul_fp8a8(3, 40, 32, false, 0.125F);
+    } else {
+        run_matmul_fp8a8(4, 32, 64, false, 0.05F);
+        run_matmul_fp8a8(16, 64, 64, true, 0.05F);
+        run_matmul_fp8a8(3, 64, 64, false, 0.125F);
+    }
     // CUDA-bridge fp8x8 shapes on a device that has VK_NV_cuda_kernel_launch
     // (else Vulkan kCoopmatFp8 for the same shapes): tile edges, M tail,
     // split-K (M=1 decode and small grids), both layouts.
