@@ -300,8 +300,10 @@ class _Lowerer:
         if act == "Mish":
             sp = self.emit("Softplus", [x])
             return self.emit("Mul", [x, self.emit("Tanh", [sp])], out)
-        if act == "Swish":
+        if act in ("Swish", "SiLU"):
             return self.emit("Mul", [x, self.emit("Sigmoid", [x])], out)
+        if act == "Relu6":
+            return self.emit("Clip", [x, self.f32(0.0), self.f32(6.0)], out)
         raise LoweringError(f"unknown fused activation '{act}'")
 
     def silu(self, x, out=None):
@@ -584,8 +586,15 @@ class _Lowerer:
         if len(raw) < 2:
             raise LoweringError("ConvTranspose needs input and weight")
         snake = activation == "Snake"
+        post_act = None
         if activation not in (None, "", "None", "Snake"):
-            raise LoweringError(f"unknown fused activation '{activation}'")
+            # The standard pointwise epilogues the Conv family folds; lowered
+            # after the crop Slice so the activation sees the cropped tensor.
+            if activation in ("Relu", "Sigmoid", "Tanh", "HardSwish", "Mish",
+                              "Relu6", "Swish", "SiLU"):
+                post_act = activation
+            else:
+                raise LoweringError(f"unknown fused activation '{activation}'")
         if snake:
             if len(raw) < 4 or not _tname(raw[3]):
                 raise LoweringError(
@@ -610,6 +619,7 @@ class _Lowerer:
             onnx_inputs[0] = {"name": self._emit_edge_pad(
                 _tname(onnx_inputs[0]), attrs.pop("pads"), rank, "ct")}
             prepped = _shallow(node, inputs=onnx_inputs)
+        needs_mid = snake or post_act is not None
         if crop:
             if rank not in (3, 4):
                 raise LoweringError(
@@ -620,7 +630,7 @@ class _Lowerer:
                     f"ConvTranspose out_crop needs {2 * spatial} values, got "
                     f"{list(crop)}")
             ct_out = self.fresh(out + "_ct")
-            mid = self.fresh(out + "_ct") if snake else None
+            mid = self.fresh(out + "_ct") if needs_mid else None
             self._lower_generic(
                 _shallow(prepped, outputs=[{"name": ct_out}]),
                 "ConvTranspose", attrs)
@@ -629,7 +639,7 @@ class _Lowerer:
             for v in crop[spatial:]:
                 ends.append(-int(v) if int(v) > 0
                             else int(np.iinfo(np.int64).max))
-            if snake:
+            if needs_mid:
                 self.emit("Slice", [ct_out, self.i64(begin), self.i64(ends),
                                     self.i64(list(range(rank)))], mid)
             else:
@@ -637,7 +647,7 @@ class _Lowerer:
                                     self.i64(list(range(rank)))], out)
                 return
         else:
-            if snake:
+            if needs_mid:
                 mid = self.fresh(out + "_ct")
                 self._lower_generic(
                     _shallow(prepped, outputs=[{"name": mid}]),
@@ -647,6 +657,8 @@ class _Lowerer:
                 return
         if snake:
             self._emit_snake(mid, params_name, oc, rank, out)
+        else:
+            self.activation(mid, post_act, out)
 
     def _emit_snake(self, x, params_name, oc, rank, out):
         """x + sin(alpha*x)^2 * ib with per-channel alpha/ib rows of params."""

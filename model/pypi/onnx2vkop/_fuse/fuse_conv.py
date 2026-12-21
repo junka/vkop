@@ -218,17 +218,43 @@ class ConvFusionPasses:
 
         return True
 
+    # Pointwise activations each base op's epilogue implements (shaders/
+    # common/activation.comp, ops/Conv2d.hpp, ops/ConvTranspose.hpp, ops/Gemm.hpp,
+    # ops/BatchNorm.hpp, BinaryFactory/BufferBinaryFactory). SiLU is the same
+    # function as Swish and is spelled Swish in the attribute for Conv/Gemm;
+    # Relu6 is Clip(0, 6) as its own epilogue. BatchNorm/Add do not accept a
+    # "Swish" string (BinaryFactory's GateSigmoid is a different fused form and
+    # the buffer binary parser has no Swish), so those two only take Relu6.
+    _BASE_ACTIVATIONS = {
+        "Relu": "Relu", "Sigmoid": "Sigmoid", "Tanh": "Tanh",
+        "HardSwish": "HardSwish", "Mish": "Mish", "Relu6": "Relu6",
+    }
+    ACTIVATIONS = {
+        "Conv": {**_BASE_ACTIVATIONS, "Swish": "Swish", "SiLU": "Swish"},
+        "ConvTranspose": {**_BASE_ACTIVATIONS, "Swish": "Swish",
+                          "SiLU": "Swish"},
+        "Gemm": {**_BASE_ACTIVATIONS, "Swish": "Swish", "SiLU": "Swish"},
+        "BatchNormalization": dict(_BASE_ACTIVATIONS),
+        "Add": dict(_BASE_ACTIVATIONS),
+    }
+
     @staticmethod
     def match_conv_activation(dag_model):
         matches = []
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(dag_model)
-        ACTIVATIONS = {"Relu", "Sigmoid", "Tanh", "HardSwish", "Mish"}
 
         for node in dag_model.nodes.values():
-            if node.op_type not in ["Conv", "BatchNormalization", "Add", "Gemm"]:
+            act_map = ConvFusionPasses.ACTIVATIONS.get(node.op_type)
+            if act_map is None:
                 continue
 
             if len(node.outputs) != 1:
+                continue
+
+            # A node that already carries an epilogue (Snake, or a previously
+            # folded activation) must not have it silently overwritten.
+            existing = (node.attributes or {}).get("activation")
+            if existing not in (None, "", "None"):
                 continue
 
             out_name = node.outputs[0]["name"]
@@ -239,7 +265,7 @@ class ConvFusionPasses:
 
             next_node, _ = outs[0]
 
-            if next_node.op_type not in ACTIVATIONS:
+            if next_node.op_type not in act_map:
                 continue
 
             if len(next_node.inputs) != 1:
@@ -248,10 +274,14 @@ class ConvFusionPasses:
             if next_node.inputs[0]["name"] != out_name:
                 continue
 
+            if len(next_node.outputs) != 1:
+                continue
+
             matches.append(
                 {
                     "base_node": node,
                     "activation_node": next_node,
+                    "activation": act_map[next_node.op_type],
                 }
             )
 
@@ -261,6 +291,13 @@ class ConvFusionPasses:
     def fold_conv_activation(dag_model, match) -> bool:
         base_node = match["base_node"]
         activation_node = match["activation_node"]
+        if base_node.name not in dag_model.nodes or \
+                activation_node.name not in dag_model.nodes:
+            return False
+        # Never clobber an existing epilogue (Snake table at input 3).
+        existing = (base_node.attributes or {}).get("activation")
+        if existing not in (None, "", "None"):
+            return False
 
         fused = Node(
             op_type=base_node.op_type,
@@ -269,7 +306,8 @@ class ConvFusionPasses:
             inputs=base_node.inputs,
             outputs=activation_node.outputs,
         )
-        fused.attributes["activation"] = activation_node.op_type
+        fused.attributes["activation"] = match.get(
+            "activation", activation_node.op_type)
 
         del dag_model.nodes[base_node.name]
         del dag_model.nodes[activation_node.name]

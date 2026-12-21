@@ -48,6 +48,13 @@
 #define DTYPE float
 #endif
 
+// Standard pointwise epilogues accumulate/apply in fp32 in both builds, so
+// force activation.comp's FLOAT macros to fp32 (mirrors buffer/conv2d.comp).
+#define FLOAT  float
+#define FLOAT2 vec2
+#define FLOAT4 vec4
+#include "../common/activation.comp"
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) writeonly buffer Out { DTYPE data[]; } uOutput;
@@ -86,7 +93,8 @@ layout(push_constant) uniform PC {
     // Packed output crop per axis (folded from a following Slice).
     int crop_begin;
     int crop_end;
-    // 0 = none, 1 = Snake (`x + sin(alpha*x)^2 * ib`, per output channel).
+    // 0 = none; 1..7 = ACTIVATION_* from activation.comp; 8 = Snake
+    // (`x + sin(alpha*x)^2 * ib`, per output channel).
     int activation;
 } uPC;
 
@@ -195,14 +203,17 @@ void conv_transpose_element(const int gid) {
     if (uPC.has_bias != 0) {
         sum += LOAD(uBias.data, oc);
     }
-    // Fused Snake epilogue (BigVGAN / AMP block): `x + sin^2(alpha*x) * ib`,
-    // evaluated in fp32 like the accumulation and the old FusedElemwise
-    // island, with the per-channel alpha/ib widened from the graph dtype.
-    if (uPC.activation != 0) {
+    // Fused epilogue. Snake (code 8, BigVGAN / AMP block):
+    // `x + sin^2(alpha*x) * ib`, evaluated in fp32 like the accumulation and
+    // the old FusedElemwise island, with the per-channel alpha/ib widened from
+    // the graph dtype. Codes 1..7 are the shared pointwise activations.
+    if (uPC.activation == 8) {
         const float a = LOAD(uSnake.data, oc);
         const float ib = LOAD(uSnake.data, uPC.OC + oc);
         const float s = sin(a * sum);
         sum += s * s * ib;
+    } else if (uPC.activation != 0) {
+        sum = activation(sum, uPC.activation);
     }
     uOutput.data[gid] = DTYPE(sum);
 }

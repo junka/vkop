@@ -317,6 +317,59 @@ bool ct_snake_case(const std::vector<int> &in_shape,
                                              keys, vals, want, false);
 }
 
+// Standard pointwise epilogue: applied to the torch reference in fp32, which
+// is what the kernel does (fp32 accumulation, activation, then cast to DTYPE).
+torch::Tensor ct_apply_act(const torch::Tensor &base,
+                           const std::string &act) {
+    if (act == "Relu") return torch::relu(base);
+    if (act == "Sigmoid") return torch::sigmoid(base);
+    if (act == "Tanh") return torch::tanh(base);
+    if (act == "HardSwish") {
+        return base * torch::clamp(base + 3.0f, 0.0f, 6.0f) / 6.0f;
+    }
+    if (act == "Mish") {
+        return base * torch::tanh(torch::softplus(base));
+    }
+    if (act == "Relu6") return torch::clamp(base, 0.0f, 6.0f);
+    if (act == "Swish" || act == "SiLU") {
+        return base * torch::sigmoid(base);
+    }
+    return base;
+}
+
+bool ct_act_case(const std::vector<int> &in_shape,
+                 const std::vector<int> &w_shape, bool with_bias, int groups,
+                 const std::vector<std::pair<std::string, std::string>> &attrs,
+                 const std::string &act, const CtRef &ref, bool fp16) {
+    torch::manual_seed(20260103);
+    auto i64 = [](const std::vector<int> &v) {
+        return std::vector<int64_t>(v.begin(), v.end());
+    };
+    const auto opts = torch::TensorOptions().dtype(torch::kFloat32);
+    auto x = torch::randn(i64(in_shape), opts);
+    auto w = torch::randn(i64(w_shape), opts);
+    auto bias = torch::randn(std::vector<int64_t>{w_shape[1] * groups}, opts);
+    if (fp16) {
+        x = ct_half_rounded(x);
+        w = ct_half_rounded(w);
+        bias = ct_half_rounded(bias);
+    }
+    auto base = ref(x, w, with_bias ? bias : torch::Tensor());
+    if (!base.defined()) return false;
+    auto want = ct_apply_act(base, act);
+    std::vector<std::string> keys, vals;
+    for (const auto &kv : attrs) {
+        keys.push_back(kv.first);
+        vals.push_back(kv.second);
+    }
+    keys.push_back("activation");
+    vals.push_back(act);
+    return fp16 ? ct_case_typed<uint16_t>(x, w, bias, with_bias, keys, vals,
+                                          want, true)
+                : ct_case_typed<float>(x, w, bias, with_bias, keys, vals, want,
+                                       false);
+}
+
 // One numeric row.
 bool ct_case(const std::vector<int> &in_shape,
              const std::vector<int> &w_shape, bool with_bias, int groups,
@@ -571,6 +624,71 @@ void ct_row_snake_1d(bool fp16) {
                               ct_ref_2d(2, 1, 1, 2, 1), fp16));
 }
 
+// Standard pointwise epilogue (activation=Relu/Relu6/Swish/SiLU/Sigmoid/Tanh/
+// HardSwish/Mish): 1-D, 2-D, and cropped/edge-padded rows, both fp32 and fp16.
+void ct_row_activation(bool fp16) {
+    for (const char *act : {"Relu", "Relu6", "Swish", "SiLU", "Sigmoid", "Tanh",
+                            "HardSwish", "Mish"}) {
+        const std::string a(act);
+        // 1-D, bias, stride 2 with output_padding.
+        EXPECT_TRUE(ct_act_case({1, 3, 5}, {3, 4, 3}, /*with_bias=*/true, 1,
+                                {{"strides", ct_list({2})},
+                                 {"pads", ct_list({1, 1})},
+                                 {"output_padding", ct_list({1})},
+                                 {"group", "1"}},
+                                a, ct_ref_1d(2, 1, 1, 1), fp16))
+            << a;
+        // 2-D grouped, depthwise, bias, stride 2 + output_padding.
+        const int C = 4;
+        EXPECT_TRUE(ct_act_case({1, C, 4, 3}, {C, 1, 3, 3},
+                                /*with_bias=*/true, C,
+                                {{"strides", ct_list({2, 2})},
+                                 {"pads", ct_list({1, 1, 1, 1})},
+                                 {"output_padding", ct_list({1, 1})},
+                                 {"group", std::to_string(C)}},
+                                a, ct_ref_2d(2, 1, 1, C, 1), fp16))
+            << a;
+    }
+    // Edge-padded + cropped 1-D (the audio VAE upsampler form), no bias.
+    EXPECT_TRUE(ct_act_case(
+        {1, 4, 6}, {4, 2, 4}, /*with_bias=*/false, 4,
+        {{"strides", ct_list({2})}, {"pads", ct_list({1, 1})},
+         {"pad_mode", "1"}, {"out_crop", ct_list({2, 3})},
+         {"group", "4"}},
+        "Swish",
+        [](const torch::Tensor &x, const torch::Tensor &w,
+           const torch::Tensor &) {
+            // Replicate-pad 1 sample on each side, then crop [2, 3).
+            auto xp = torch::cat(
+                {x.index({torch::indexing::Slice(),
+                          torch::indexing::Slice(),
+                          torch::indexing::Slice(0, 1)}),
+                 x,
+                 x.index({torch::indexing::Slice(),
+                          torch::indexing::Slice(),
+                          torch::indexing::Slice(x.size(2) - 1, x.size(2))})},
+                2);
+            auto full = torch::conv_transpose1d(
+                xp, w, torch::Tensor(), torch::IntArrayRef({2}),
+                torch::IntArrayRef({0}), torch::IntArrayRef({0}), 4,
+                torch::IntArrayRef({1}));
+            return full.index({torch::indexing::Slice(),
+                               torch::indexing::Slice(),
+                               torch::indexing::Slice(2, full.size(2) - 3)});
+        },
+        fp16));
+    // Relu6 also works with an existing activation map left alone by fold
+    // guards: an unsupported activation string still throws at attribute time.
+    {
+        CtDev d;
+        auto op = vkop::ops::create_from_type(vkop::ops::OpType::CONVTRANSPOSE,
+                                              0, 0, true);
+        ASSERT_NE(op, nullptr);
+        EXPECT_THROW(
+            op->setAttribute({{"activation", "Elu"}}), std::invalid_argument);
+    }
+}
+
 // The kernel must actually run, not silently fall back: the op resolves
 // buffer_convtranspose from the build archive and builds a pipeline from it.
 void ct_row_shader_resolves(bool fp16) {
@@ -633,6 +751,9 @@ TEST(ConvTransposeTest, ShaderKeyResolvesFp16) { ct_row_shader_resolves(true); }
 
 TEST(ConvTransposeTest, SnakeFp32) { ct_row_snake_1d(false); }
 TEST(ConvTransposeTest, SnakeFp16) { ct_row_snake_1d(true); }
+
+TEST(ConvTransposeTest, ActivationFp32) { ct_row_activation(false); }
+TEST(ConvTransposeTest, ActivationFp16) { ct_row_activation(true); }
 
 // Snake without its parameter table must throw, not run with a dummy binding.
 TEST(ConvTransposeTest, SnakeMissingParamsThrows) {

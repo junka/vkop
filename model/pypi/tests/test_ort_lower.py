@@ -744,6 +744,58 @@ def test_convtranspose_snake_activation_lowered():
     close(y, ref_ct + np.sin(alpha * ref_ct) ** 2 * ib, 1e-5)
 
 
+def _act_ref(x, act):
+    if act == "Relu":
+        return np.maximum(x, 0)
+    if act == "Sigmoid":
+        return 1 / (1 + np.exp(-x))
+    if act == "Tanh":
+        return np.tanh(x)
+    if act == "HardSwish":
+        return x * np.clip(x + 3.0, 0.0, 6.0) / 6.0
+    if act == "Mish":
+        return x * np.tanh(np.log1p(np.exp(x)))
+    if act == "Relu6":
+        return np.clip(x, 0.0, 6.0)
+    if act in ("Swish", "SiLU"):
+        return x / (1 + np.exp(-x))
+    return x
+
+
+@pytest.mark.parametrize("act", ["Relu", "Sigmoid", "Tanh", "HardSwish",
+                                 "Mish", "Relu6", "Swish", "SiLU"])
+def test_convtranspose_standard_activation_lowered(act):
+    """ConvTranspose activation=<pointwise> lowers to CT + the activation,
+    applied after any folded out_crop Slice."""
+    x, w, b = rnd(1, 4, 6), rnd(4, 2, 4), rnd(8)
+    attrs = {"pads": [2, 1], "strides": [2], "group": 4}
+    ref_ct = ort_conv_ref(x, w, b, "ConvTranspose", **attrs)
+    # Crop [2, 3): Slice must run BEFORE the activation.
+    out_shape = list(_act_ref(ref_ct, act).shape)
+    out_shape[2] -= 5
+    dag = make_dag([Node("ConvTranspose", "ct",
+                         dict(attrs, out_crop=[2, 3], activation=act),
+                         [td("x", x.shape), td("w", w.shape), td("b", b.shape)],
+                         [td("y", out_shape)])],
+                   [td("x", x.shape)], [td("y", out_shape)],
+                   {"w": w, "b": b})
+    y = run_lowered(dag, {"x": x})["y"]
+    cropped = ref_ct[:, :, 2:ref_ct.shape[2] - 3]
+    close(y, _act_ref(cropped, act), 1e-5)
+
+
+def test_conv_activation_silu_and_relu6_lowered():
+    x, w = rnd(1, 2, 5, 5), rnd(3, 2, 3, 3)
+    ref = ort_conv_ref(x, w, None, "Conv", pads=[1, 1, 1, 1])
+    for act in ("SiLU", "Relu6"):
+        dag = make_dag([Node("Conv", "c",
+                             {"activation": act, "pads": [1, 1, 1, 1]},
+                             [td("x", x.shape), td("w", w.shape)],
+                             [td("y", ref.shape)])],
+                       [td("x", x.shape)], [td("y", ref.shape)], {"w": w})
+        close(run_lowered(dag, {"x": x})["y"], _act_ref(ref, act), 1e-5)
+
+
 def test_conv_edge_pad_mode_rejects_wrong_pad_count():
     dag = make_dag([Node("Conv", "c", {"pads": [1, 2], "pad_mode": 1},
                          [td("x", [1, 2, 4, 5]), td("w", [3, 2, 3, 3])],

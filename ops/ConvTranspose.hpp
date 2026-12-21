@@ -52,8 +52,11 @@ struct alignas(16) ConvTransposePC {
     // natural - begin - end.
     int crop_begin;
     int crop_end;
-    // 0 = none, 1 = Snake (`x + sin(alpha*x)^2 * ib`, per output channel,
-    // table in binding 4 laid out [2, OC]: alpha row then ib row).
+    // 0 = none; 1..7 = the standard pointwise activations shared with
+    // shaders/common/activation.comp (ACTIVATION_*: Relu, Sigmoid, Tanh,
+    // HardSwish, Mish, Relu6, Swish); 8 = Snake (`x + sin(alpha*x)^2 * ib`,
+    // per output channel, table in binding 4 laid out [2, OC]: alpha row then
+    // ib row).
     int activation;
 };
 // 31 ints = 124 B of fields, rounded to 128 by alignas(16) (Conv2dBufferPC
@@ -134,7 +137,21 @@ class ConvTransposeBuffer : public BufferFactory {
             if (act.empty() || act == "None") {
                 activation_ = 0;
             } else if (act == "Snake") {
+                activation_ = 8;
+            } else if (act == "Relu") {
                 activation_ = 1;
+            } else if (act == "Sigmoid") {
+                activation_ = 2;
+            } else if (act == "Tanh") {
+                activation_ = 3;
+            } else if (act == "HardSwish") {
+                activation_ = 4;
+            } else if (act == "Mish") {
+                activation_ = 5;
+            } else if (act == "Relu6") {
+                activation_ = 6;
+            } else if (act == "Swish" || act == "SiLU") {
+                activation_ = 7;
             } else {
                 throw std::invalid_argument(
                     "ConvTranspose: unsupported activation '" + act + "'");
@@ -462,7 +479,7 @@ class ConvTransposeBuffer : public BufferFactory {
         // row then ib row). It must be stored in the same element format as
         // the data/weight tensors -- the shader build is chosen from input 0,
         // so an fp32 table beside fp16 data would be read at half density.
-        const bool has_snake = activation_ != 0;
+        const bool has_snake = activation_ == 8;
         if (has_snake) {
             if (inputs.size() <= 3 || inputs[3] == nullptr) {
                 throw std::runtime_error(
@@ -590,7 +607,7 @@ class ConvTransposeBuffer : public BufferFactory {
     std::vector<int> out_crop_;
     bool output_shape_set_ = false;
     int groups_ = 1;
-    int activation_ = 0; // 0 = none, 1 = Snake
+    int activation_ = 0; // 0 = none, 1..7 = activation.comp, 8 = Snake
     AutoPad auto_pad_ = AutoPad::NOTSET;
 };
 
