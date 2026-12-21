@@ -2479,9 +2479,20 @@ a shortcut.** Two independent blockers, both confirmed:
 
 (Step 18 independently measured that NVX *dies with `DEVICE_LOST`* on a tcgen05
 cubin, which is the same wall from the other side.) So the route runs on the
-libcuda context the dmabuf fallback already owns, and it is host-completing —
-it uses `foreign_queue_hook` exactly like `gemm_f16_fallback`, because otherwise
-in graph mode it would read A/B before the producing dispatches ran.
+libcuda context the dmabuf fallback already owns and uses `foreign_queue_hook`
+exactly like `gemm_f16_fallback`, because otherwise in graph mode it would read
+A/B before the producing dispatches ran. Its handoff is asynchronous when the
+Vulkan device can export a timeline semaphore as an opaque fd AND libcuda
+reports `CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED`: a dedicated
+non-blocking CUDA stream waits on the submitted segment's exported timeline
+(`cuWaitExternalSemaphoresAsync`), runs the kernel, signals a bridge-owned
+exportable timeline (`cuSignalExternalSemaphoresAsync`), and the hook chains
+that `done_sem`/`done_val` into the next Vulkan segment; there is no host wait
+and no `cuCtxSynchronize`. Imported dmabuf mappings, the imported `after`
+semaphore and the Vulkan buffers themselves stay in a bounded pending list and
+are released from a CUDA completion event (`cuEventQuery`); a round/level drain
+calls `cuda::reclaim_async`. Without that interop (or outside graph mode) the
+old host-wait path remains.
 
 **The device gate (the Ampere question).** `tcgen05.mma` does not exist before
 Blackwell, so there is no cubin to load and no in-kernel fallback. Three
@@ -2585,6 +2596,42 @@ external semaphore) and signals one the next Vulkan submit waits on. It is
 strictly a fallback: only when the NVX route is unavailable or the shape wants
 the deeper pipeline, and gated behind an env flag, so the shipped path is
 unchanged.
+
+#### Step 17d: async timeline-semaphore handoff verified on nv118 (2026-12-21)
+
+Two probes exercise the async handoff without a full LLM model:
+
+- `tools/probes/cuda_launch/tcgen05_async_probe.cpp` installs its own
+  `foreign_queue_hook` mimicking `Runtime::Run()` graph mode (segment 1 writes
+  A GPU-side via `copyStageBufferToBuffer`, so a host-sync handoff would read
+  garbage; the hook chains `encode(after, after_val, &done_sem, &done_val)` into
+  segment 2 which waits on the prev timeline). Supports `VKOP_PROBE_CHAIN=1`
+  (two back-to-back launches per round) and `VKOP_PROBE_FALLBACK=1`
+  (`gemm_f16_fallback`, B as [K][N], `trans_b=0`).
+- `tools/probes/cuda_launch/tcgen05_graph_probe.cpp` loads a `.vkopbin` fixture
+  of two consecutive `transB=1` fp16 MatMuls (256x256x256,
+  `set_backend_buffer(true)`) and runs production `Runtime::Run()` in graph
+  mode. `VKOP_GRAPH_SUBMIT=0` selects the non-hook host-wait path.
+
+On nv118 (Thor GB10B, sm_101a, 14 SMs, PDK Vulkan stack), with an aarch64
+`libvkop.a` built with `VKOP_CUDA_BRIDGE=ON` + `VKOP_CUDA_ARCH_TCGEN05=sm_101a`:
+
+| probe / env | route | result |
+|---|---|---|
+| `tcgen05_route_probe` 1024³/2048³/4096³ | tcgen05 sync (no hook) | PASS, bad=0; 4096³ 123–128 TF/s on this run |
+| `tcgen05_async_probe` 512³/1024³/4096³ | tcgen05 async | PASS, bad=0; `async enqueue` 0.013–0.05 ms; host waits only the final `done_sem` |
+| `VKOP_PROBE_CHAIN=1` 256³/512³/1024³ | tcgen05 async, 2 launches/round | PASS, bad=0 (requires segments kept alive until after the host wait — destroying the exported-semaphore owner in flight hangs) |
+| `VKOP_CUDA_FALLBACK=1 VKOP_PROBE_FALLBACK=1` 1024³ + chain | fallback async | PASS, bad=0; `async enqueue import` 0.10–0.17 ms |
+| `tcgen05_graph_probe` `mm2_tb.vkopbin` `VKOP_CUDA_TCGEN05=1` | production Runtime graph mode, tcgen05 | 3 segments, 0 readback boundaries, both MatMuls `async enqueue` (0.005–0.05 ms), rounds 1–3 1.0 ms, PASS bad=0 |
+| `tcgen05_graph_probe` `mm2_notb.vkopbin` `VKOP_CUDA_FALLBACK=1` | production Runtime graph mode, cp.async fallback ([K][N], `transB=0`) | PASS bad=0; both MatMuls `async enqueue import` (0.10–0.18 ms) |
+| same two with `VKOP_GRAPH_SUBMIT=0` | non-hook host-wait path | PASS bad=0; diag shows synchronous `import + kernel` timing |
+
+Both segments show `ext_timeline=1 exportable=1` from the device query. On
+Thor the first `Run()` is ~22 s (PTX JIT for the NVX/fb module); warm rounds
+are ~1 ms. Route ordering note: `VKOP_CUDA_FALLBACK=1` alone on a `transB=1`
+fixture does not select the fallback arm (it declines `trans_b`); it runs the
+NVX path (`createModuleNVX`), so the fallback test fixture uses `transB=0`
+with [K][N] weights.
 
 ## THE TRAP (cost a whole session)
 

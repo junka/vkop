@@ -12,7 +12,9 @@
 #include "vulkan/VulkanDevice.hpp"
 #include "vulkan/VulkanBuffer.hpp"
 #include "vulkan/VulkanCommandBuffer.hpp"
+#include "vulkan/VulkanSemaphore.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -931,6 +933,27 @@ struct CudaShim {
                   const unsigned long long *, const unsigned *, const unsigned *,
                   int, int, int, int) = nullptr;
     int (*ctx_synchronize)(void) = nullptr;
+    // Stream / event / external-semaphore entry points for the async handoff:
+    // a dedicated non-blocking CUDA stream waits on a Vulkan-exported timeline
+    // semaphore (cuWaitExternalSemaphoresAsync), runs the kernel, and signals
+    // a bridge-owned timeline the next Vulkan submit waits on. All optional
+    // (get_opt): a driver without them keeps the host-waiting path.
+    int (*stream_create)(void **, unsigned) = nullptr;
+    int (*stream_synchronize)(void *) = nullptr;
+    int (*stream_destroy)(void *) = nullptr;
+    int (*event_create)(void **, unsigned) = nullptr;
+    int (*event_record)(void *, void *) = nullptr;
+    int (*event_query)(void *) = nullptr;
+    int (*event_synchronize)(void *) = nullptr;
+    int (*event_destroy)(void *) = nullptr;
+    // CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC / _SIGNAL_PARAMS / _WAIT_PARAMS are
+    // mirrored below (cuda.h is not included in this library).
+    int (*import_external_semaphore)(void **, const void *) = nullptr;
+    int (*signal_external_semaphores_async)(void **, const void *, unsigned,
+                                             void *) = nullptr;
+    int (*wait_external_semaphores_async)(void **, const void *, unsigned,
+                                           void *) = nullptr;
+    int (*destroy_external_semaphore)(void *) = nullptr;
     // VMM import of a dmabuf fd (the working direction on Thor).
     int (*import_shareable)(unsigned long long *, void *, int) = nullptr;
     int (*mem_address_reserve)(unsigned long long *, unsigned long long,
@@ -955,6 +978,76 @@ struct CudaShim {
         fn = reinterpret_cast<T>(dlsym(lib, name));
     }
 };
+
+// Mirrored CUDA external-semaphore ABI (cuda.h is deliberately not included;
+// the layouts are stable and checked against the toolkit headers below).
+//   CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD = 9.
+union CuExtSemHandle {
+    int fd;
+    struct {
+        void *handle;
+        const void *name;
+    } win32;
+    const void *nvSciSyncObj;
+};
+struct CuExtSemHandleDesc {
+    int type;
+    CuExtSemHandle handle;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+static_assert(sizeof(CuExtSemHandleDesc) == 96,
+              "CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC ABI mismatch");
+static_assert(offsetof(CuExtSemHandleDesc, type) == 0 &&
+                  offsetof(CuExtSemHandleDesc, handle) == 8 &&
+                  offsetof(CuExtSemHandleDesc, flags) == 24,
+              "CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC field offsets");
+// The signal and wait param layouts differ only inside the keyed-mutex
+// sub-struct (the wait form carries a timeoutMs), but both are 144 bytes with
+// fence.value at offset 0 and flags at offset 72.
+struct CuExtSemSignalParams {
+    struct {
+        struct {
+            unsigned long long value;
+        } fence;
+        union {
+            void *fence;
+            unsigned long long reserved;
+        } nvSciSync;
+        struct {
+            unsigned long long key;
+        } keyedMutex;
+        unsigned int reserved[12];
+    } params;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+struct CuExtSemWaitParams {
+    struct {
+        struct {
+            unsigned long long value;
+        } fence;
+        union {
+            void *fence;
+            unsigned long long reserved;
+        } nvSciSync;
+        struct {
+            unsigned long long key;
+            unsigned int timeoutMs;
+        } keyedMutex;
+        unsigned int reserved[10];
+    } params;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+static_assert(sizeof(CuExtSemSignalParams) == 144 &&
+                  sizeof(CuExtSemWaitParams) == 144,
+              "CUDA_EXTERNAL_SEMAPHORE_*_PARAMS ABI mismatch");
+static_assert(offsetof(CuExtSemSignalParams, params.fence.value) == 0 &&
+                  offsetof(CuExtSemSignalParams, flags) == 72 &&
+                  offsetof(CuExtSemWaitParams, params.fence.value) == 0 &&
+                  offsetof(CuExtSemWaitParams, flags) == 72,
+              "CUDA_EXTERNAL_SEMAPHORE_*_PARAMS field offsets");
 
 CudaShim &cuda_shim() {
     static CudaShim *sh = [] {
@@ -986,6 +1079,26 @@ CudaShim &cuda_shim() {
         s->get_opt(lib, s->get_attr, "cuDeviceGetAttribute");
         s->get_opt(lib, s->encode, "cuTensorMapEncodeTiled");
         s->get(lib, s->ctx_synchronize, "cuCtxSynchronize");
+        s->get_opt(lib, s->stream_create, "cuStreamCreate");
+        s->get_opt(lib, s->stream_synchronize, "cuStreamSynchronize");
+        s->get_opt(lib, s->stream_destroy, "cuStreamDestroy_v2");
+        if (!s->stream_destroy)
+            s->get_opt(lib, s->stream_destroy, "cuStreamDestroy");
+        s->get_opt(lib, s->event_create, "cuEventCreate");
+        s->get_opt(lib, s->event_record, "cuEventRecord");
+        s->get_opt(lib, s->event_query, "cuEventQuery");
+        s->get_opt(lib, s->event_synchronize, "cuEventSynchronize");
+        s->get_opt(lib, s->event_destroy, "cuEventDestroy_v2");
+        if (!s->event_destroy)
+            s->get_opt(lib, s->event_destroy, "cuEventDestroy");
+        s->get_opt(lib, s->import_external_semaphore,
+                   "cuImportExternalSemaphore");
+        s->get_opt(lib, s->signal_external_semaphores_async,
+                   "cuSignalExternalSemaphoresAsync");
+        s->get_opt(lib, s->wait_external_semaphores_async,
+                   "cuWaitExternalSemaphoresAsync");
+        s->get_opt(lib, s->destroy_external_semaphore,
+                   "cuDestroyExternalSemaphore");
         s->get(lib, s->import_shareable,
                "cuMemImportFromShareableHandle");
         s->get(lib, s->mem_address_reserve, "cuMemAddressReserve");
@@ -1059,6 +1172,38 @@ void cuda_release(Imported &im, CudaShim &s) {
     im = Imported{};
 }
 
+// Import a Vulkan-exported timeline semaphore fd as a CUDA external
+// semaphore. Ownership of `fd` passes to libcuda on success; on failure the
+// caller closes it.
+bool cuda_import_sem_fd(int fd, CudaShim &s, void **out) {
+    if (!s.import_external_semaphore || fd < 0)
+        return false;
+    CuExtSemHandleDesc desc{};
+    desc.type = 9; // CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD
+    desc.handle.fd = fd;
+    void *h = nullptr;
+    if (s.import_external_semaphore(&h, &desc) != 0 || !h)
+        return false;
+    *out = h;
+    return true;
+}
+
+bool cuda_wait_sem(void *ext, uint64_t val, void *stream, CudaShim &s) {
+    if (!s.wait_external_semaphores_async || !ext || !stream)
+        return false;
+    CuExtSemWaitParams p{};
+    p.params.fence.value = val;
+    return s.wait_external_semaphores_async(&ext, &p, 1, stream) == 0;
+}
+
+bool cuda_signal_sem(void *ext, uint64_t val, void *stream, CudaShim &s) {
+    if (!s.signal_external_semaphores_async || !ext || !stream)
+        return false;
+    CuExtSemSignalParams p{};
+    p.params.fence.value = val;
+    return s.signal_external_semaphores_async(&ext, &p, 1, stream) == 0;
+}
+
 // Per-device fallback state: one libcuda context, the module JIT'd from the
 // embedded cp.async PTX, and the two dense 16-bit entry points. Built once,
 // on the first fallback GEMM; teardown never frees the context (it may outlive
@@ -1078,6 +1223,30 @@ struct Fallback {
     void *tc_module = nullptr;
     void *tc_f16 = nullptr;
     void *tc_bf16 = nullptr;
+
+    // ---- async handoff state (see gemm_tcgen05) -------------------------
+    // A dedicated non-blocking CUDA stream, plus a bridge-owned exportable
+    // Vulkan timeline semaphore imported into CUDA once. Capability is probed
+    // lazily on the first graph-mode launch; async_ok stays false (and the
+    // host-waiting path is kept) on any failure.
+    bool async_checked = false;
+    bool async_ok = false;
+    void *stream = nullptr;
+    std::unique_ptr<VulkanSemaphore> done_sem; // CUDA -> Vulkan timeline
+    void *done_ext = nullptr;                  // CUexternalSemaphore
+    uint64_t done_val = 0;
+    // Per-launch state that must survive until the CUDA work actually
+    // completes: the completion event, the imported dmabuf mappings, the
+    // imported `after` semaphore, and the Vulkan buffers themselves (the
+    // activation pool may otherwise hand a freed buffer to a later level).
+    struct Pending {
+        void *event = nullptr;
+        Imported imp[3];
+        void *after_ext = nullptr;
+        std::shared_ptr<VulkanBuffer> bufs[3];
+    };
+    std::vector<Pending> pending;
+    std::mutex mu;
 };
 std::unordered_map<VkDevice, std::unique_ptr<Fallback>> &fallback_cache() {
     static auto *m = new std::unordered_map<VkDevice, std::unique_ptr<Fallback>>();
@@ -1086,6 +1255,112 @@ std::unordered_map<VkDevice, std::unique_ptr<Fallback>> &fallback_cache() {
 std::mutex &fallback_mu() {
     static auto *m = new std::mutex();
     return *m;
+}
+
+// Free every pending record whose completion event has fired. The CUDA
+// context must be current. Called under f.mu before every launch and after
+// a synchronous drain.
+void reclaim_pending(Fallback &f, CudaShim &s) {
+    if (f.pending.empty() || !s.event_query || !s.event_destroy)
+        return;
+    size_t w = 0;
+    for (size_t i = 0; i < f.pending.size(); ++i) {
+        Fallback::Pending &p = f.pending[i];
+        // CUDA_SUCCESS (0) means the event completed.
+        if (s.event_query(p.event) == 0) {
+            s.event_destroy(p.event);
+            for (auto &im : p.imp) cuda_release(im, s);
+            if (p.after_ext && s.destroy_external_semaphore)
+                s.destroy_external_semaphore(p.after_ext);
+            // p.bufs destructors drop the retained Vulkan buffer refs.
+        } else {
+            if (w != i) f.pending[w] = std::move(p);
+            ++w;
+        }
+    }
+    f.pending.resize(w);
+}
+
+// Bound how many launches may be in flight on the CUDA stream at once. Each
+// pending record pins its Vulkan buffers (the activation pool cannot recycle
+// them until the CUDA event fires), and the host records far faster than the
+// GPU executes; without a cap a prefill round would pin every layer's
+// activation buffers. Blocking the host on the oldest completion event costs
+// nothing on the Vulkan timeline: the segments this launch must wait on were
+// already submitted by the foreign-queue hook before encode() runs.
+constexpr size_t kMaxPendingLaunches = 8;
+void bound_pending(Fallback &f, CudaShim &s) {
+    if (!s.event_synchronize)
+        return;
+    while (f.pending.size() >= kMaxPendingLaunches) {
+        void *ev = f.pending.front().event;
+        if (s.event_synchronize(ev) != 0)
+            break;
+        reclaim_pending(f, s);
+        // Guard against an event that queries complete but was not reclaimed.
+        if (!f.pending.empty() && f.pending.front().event == ev)
+            break;
+    }
+}
+
+// Lazily build the async handoff state for this device: a non-blocking CUDA
+// stream and a bridge-owned exportable timeline semaphore imported into CUDA
+// once. Called with f.mu held and the CUDA context current. Returns false
+// (cached) when the Vulkan driver cannot export a timeline semaphore or
+// libcuda cannot import one; callers then keep the host-waiting path.
+bool ensure_async(Fallback &f, VulkanDevice *dev, CudaShim &s) {
+    if (f.async_checked)
+        return f.async_ok;
+    f.async_checked = true;
+    f.async_ok = false;
+    auto fail = [&]() {
+        if (f.stream && s.stream_destroy) {
+            s.stream_destroy(f.stream);
+            f.stream = nullptr;
+        }
+        if (f.done_ext && s.destroy_external_semaphore) {
+            s.destroy_external_semaphore(f.done_ext);
+            f.done_ext = nullptr;
+        }
+        f.done_sem.reset();
+        return false;
+    };
+    if (!dev->is_support_external_fd() || !dev->allocate_exportable() ||
+        !dev->is_support_timeline_semaphore() ||
+        !dev->is_support_external_timeline_semaphore())
+        return false;
+    if (!s.stream_create || !s.stream_synchronize || !s.stream_destroy ||
+        !s.event_create || !s.event_record || !s.event_query ||
+        !s.event_destroy || !s.import_external_semaphore ||
+        !s.signal_external_semaphores_async ||
+        !s.wait_external_semaphores_async || !s.destroy_external_semaphore ||
+        !s.get_attr)
+        return false;
+    // CU_DEVICE_ATTRIBUTE_TIMELINE_SEMAPHORE_INTEROP_SUPPORTED = 114. The
+    // fallback context is created on device ordinal 0.
+    int interop = 0;
+    if (s.get_attr(&interop, 114, 0) != 0 || !interop)
+        return false;
+    if (s.stream_create(&f.stream, 1 /*CU_STREAM_NON_BLOCKING*/) != 0 ||
+        !f.stream)
+        return fail();
+    try {
+        f.done_sem = std::make_unique<VulkanSemaphore>(
+            dev->getLogicalDevice(), true, 0, true);
+    } catch (...) {
+        return fail();
+    }
+    int fd = export_semaphore_fd(dev->getLogicalDevice(),
+                                 f.done_sem->getSemaphore());
+    if (fd < 0)
+        return fail();
+    if (!cuda_import_sem_fd(fd, s, &f.done_ext)) {
+        close(fd);
+        return fail();
+    }
+    f.done_val = 0;
+    f.async_ok = true;
+    return true;
 }
 
 } // namespace
@@ -1545,14 +1820,16 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
 
 // ---- libcuda fallback: public entry ---------------------------------------
 //
-// Ordering contract, conservative on purpose: when the op is recording in
-// graph mode the work rides foreign_queue_hook (which closes and submits the
-// open Vulkan segment, then hands us the timeline value it signalled). We
-// host-wait for that value, run the CUDA GEMM to completion, and the hook
-// resumes the recording in a fresh segment that already sees the result. That
-// serializes the fallback against the neighbouring Vulkan work -- the price of
-// being the last resort, not the hot path. Outside graph mode (no hook) the
-// caller's buffers are already idle, so we just run.
+// Ordering contract: when the op is recording in graph mode the work rides
+// foreign_queue_hook (which closes and submits the open Vulkan segment, then
+// hands us the timeline value it signalled). When timeline-semaphore interop
+// is available the CUDA stream waits on that value (cuWaitExternalSemaphoresAsync),
+// runs the kernel, and signals the bridge's own exportable timeline, which the
+// hook chains into the next segment -- no host wait and no cuCtxSynchronize.
+// Without that interop we host-wait for the segment's value, run to completion
+// and return no semaphore, which serializes the fallback against the
+// neighbouring Vulkan work. Outside graph mode (no hook) the caller's buffers
+// are already idle, so we run and complete synchronously.
 bool fallback_available(VulkanDevice *dev) {
     static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
     if (!dev || std::getenv("VKOP_CUDA_FALLBACK") == nullptr)
@@ -1715,150 +1992,283 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g) {
     if (!f || !f->tc_f16)
         return false;
     CudaShim &s = cuda_shim();
-    // Like the cp.async fallback, this runs on the host: it must not start until
-    // the segment recorded so far has actually executed (the operands are
-    // written by earlier dispatches), and the round must not continue until the
-    // kernel's output lands. In graph mode that ordering is the foreign-queue
-    // hook's job; without it the kernel would read unwritten A/B -- a silent
-    // wrong answer, not a crash.
-    auto run = [&]() -> bool {
-    if (s.ctx_set_current(f->ctx) != 0)
-        return false;
 
-    // Import the three operands zero-copy (same dmabuf path as the cp.async
-    // fallback). Sizes are the FULL logical extents: A is M*K halves with A
-    // [M][K] row-major, B is N*K halves with B [N][K] row-major, D is M*N.
-    Imported ia, ib, ic;
-    const int fda = g.a_buf->getMemoryFd();
-    const int fdb = g.b_buf->getMemoryFd();
-    const int fdc = g.c_buf->getMemoryFd();
-    bool ok = fda >= 0 && fdb >= 0 && fdc >= 0 &&
-              cuda_import_fd(fda, (unsigned long long)(size_t)g.M * g.K * 2, &ia, s) &&
-              cuda_import_fd(fdb, (unsigned long long)(size_t)g.N * g.K * 2, &ib, s) &&
-              cuda_import_fd(fdc, (unsigned long long)(size_t)g.M * g.N * 2, &ic, s);
-    if (fda >= 0) close(fda);
-    if (fdb >= 0) close(fdb);
-    if (fdc >= 0) close(fdc);
-    if (!ok) {
-        cuda_release(ia, s);
-        cuda_release(ib, s);
-        cuda_release(ic, s);
-        return false;
-    }
+    // Run on the bridge context. `async` enqueues on f->stream after a CUDA
+    // wait on the exported `after` timeline, and signals f->done_ext for the
+    // hook to chain into the next Vulkan segment; imports and buffer
+    // references stay in f->pending until the completion event fires. The
+    // synchronous form (outside graph mode, or when async interop is missing)
+    // blocks on the context so the caller sees the result on return.
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (s.ctx_set_current(f->ctx) != 0)
+            return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
 
-    // Tensor maps. CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = 6,
-    // SWIZZLE_128B = 3, SWIZZLE_NONE = 0, L2 promotion 128B = 2.
-    // The DMA-box geometry mirrors the kernel's TMA calls exactly; a mismatch
-    // here is silent (the copy succeeds and lands in the wrong place).
-    CuTensorMap ta{}, tb{}, td{};
-    unsigned st[2] = {1, 1};
-    bool enc_ok = false;
-    if (s.encode) {
-        unsigned long long ga[2] = {(unsigned long long)g.K, (unsigned long long)g.M};
-        unsigned long long sa[1] = {(unsigned long long)g.K * 2};
-        unsigned ba[2] = {64u, 128u};   // {fast=K:64, slow=M:128}
-        unsigned long long gb[2] = {(unsigned long long)g.K, (unsigned long long)g.N};
-        unsigned long long sb[1] = {(unsigned long long)g.K * 2};
-        unsigned bb[2] = {64u, 128u};   // {fast=K:64, slow=N:128}
-        unsigned long long gd[2] = {(unsigned long long)g.N, (unsigned long long)g.M};
-        unsigned long long sd[1] = {(unsigned long long)g.N * 2};
-        unsigned bd[2] = {64u, 128u};   // {fast=N:64, slow=M:128}
-        enc_ok = s.encode(&ta, 6, 2, (void *)ia.devptr, ga, sa, ba, st, 0, 3, 2, 0) == 0 &&
-                 s.encode(&tb, 6, 2, (void *)ib.devptr, gb, sb, bb, st, 0, 3, 2, 0) == 0 &&
-                 s.encode(&td, 6, 2, (void *)ic.devptr, gd, sd, bd, st, 0, 0, 2, 0) == 0;
-    }
-    if (!enc_ok) {
-        cuda_release(ia, s);
-        cuda_release(ib, s);
-        cuda_release(ic, s);
-        if (diag)
-            fprintf(stderr, "[cuda] tcgen05 decline: tensor-map encode failed\n");
-        return false;
-    }
+        // Import the three operands zero-copy (same dmabuf path as the
+        // cp.async fallback). Sizes are the FULL logical extents: A is M*K
+        // halves with A [M][K] row-major, B is N*K halves with B [N][K]
+        // row-major, D is M*N.
+        Imported ia, ib, ic;
+        const int fda = g.a_buf->getMemoryFd();
+        const int fdb = g.b_buf->getMemoryFd();
+        const int fdc = g.c_buf->getMemoryFd();
+        bool ok = fda >= 0 && fdb >= 0 && fdc >= 0 &&
+                  cuda_import_fd(fda,
+                                 (unsigned long long)(size_t)g.M * g.K * 2,
+                                 &ia, s) &&
+                  cuda_import_fd(fdb,
+                                 (unsigned long long)(size_t)g.N * g.K * 2,
+                                 &ib, s) &&
+                  cuda_import_fd(fdc,
+                                 (unsigned long long)(size_t)g.M * g.N * 2,
+                                 &ic, s);
+        if (fda >= 0) close(fda);
+        if (fdb >= 0) close(fdb);
+        if (fdc >= 0) close(fdc);
+        if (!ok) {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+            return false;
+        }
+        auto release_all = [&]() {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+        };
 
-    const int smem = kTcgen05SmemBytes;   // 5 stages + 64 KiB epi, 231424 B
-    s.func_set_attr(f->tc_f16, 8 /*MAX_DYNAMIC_SHARED_SIZE_BYTES*/, smem);
-    // The kernel's 9 parameters, in order:
-    //   ta, tb, td (by value, __grid_constant__), C ptr, M, N, K, l2swiz, smem.
-    // The tensor maps are passed by ADDRESS of the 128-byte blob, which is what
-    // a __grid_constant__ CUtensorMap parameter expects.
-    int M = g.M, N = g.N, K = g.K, swz = tcgen05_l2_swizzle(g.M, g.N, g.K),
-        sm = smem;
-    uint64_t cptr = ic.devptr;
-    void *params[] = {(void *)&ta, (void *)&tb, (void *)&td, (void *)&cptr,
-                      (void *)&M,    (void *)&N,    (void *)&K,    (void *)&swz,
-                      (void *)&sm};
+        // Tensor maps. CU_TENSOR_MAP_DATA_TYPE_FLOAT16 = 6,
+        // SWIZZLE_128B = 3, SWIZZLE_NONE = 0, L2 promotion 128B = 2.
+        // The DMA-box geometry mirrors the kernel's TMA calls exactly; a
+        // mismatch here is silent (the copy succeeds and lands in the wrong
+        // place).
+        CuTensorMap ta{}, tb{}, td{};
+        unsigned st[2] = {1, 1};
+        bool enc_ok = false;
+        if (s.encode) {
+            unsigned long long ga[2] = {(unsigned long long)g.K,
+                                        (unsigned long long)g.M};
+            unsigned long long sa[1] = {(unsigned long long)g.K * 2};
+            unsigned ba[2] = {64u, 128u}; // {fast=K:64, slow=M:128}
+            unsigned long long gb[2] = {(unsigned long long)g.K,
+                                        (unsigned long long)g.N};
+            unsigned long long sb[1] = {(unsigned long long)g.K * 2};
+            unsigned bb[2] = {64u, 128u}; // {fast=K:64, slow=N:128}
+            unsigned long long gd[2] = {(unsigned long long)g.N,
+                                        (unsigned long long)g.M};
+            unsigned long long sd[1] = {(unsigned long long)g.N * 2};
+            unsigned bd[2] = {64u, 128u}; // {fast=N:64, slow=M:128}
+            enc_ok =
+                s.encode(&ta, 6, 2, (void *)ia.devptr, ga, sa, ba, st, 0, 3,
+                         2, 0) == 0 &&
+                s.encode(&tb, 6, 2, (void *)ib.devptr, gb, sb, bb, st, 0, 3,
+                         2, 0) == 0 &&
+                s.encode(&td, 6, 2, (void *)ic.devptr, gd, sd, bd, st, 0, 0,
+                         2, 0) == 0;
+        }
+        if (!enc_ok) {
+            release_all();
+            if (diag)
+                fprintf(stderr,
+                        "[cuda] tcgen05 decline: tensor-map encode failed\n");
+            return false;
+        }
 
-    CuLaunchAttr attr{};
-    attr.id = kCuLaunchAttrClusterDim;
-    attr.value.clusterDim.x = 2;
-    attr.value.clusterDim.y = 1;
-    attr.value.clusterDim.z = 1;
-    const int nclusters =
-        tcgen05_clusters_for(g.M, g.N, g.K, tcgen05_max_clusters());
-    CuLaunchConfig cfg{};
-    cfg.gridDimX = (unsigned)(2 * nclusters);
-    cfg.gridDimY = 1;
-    cfg.gridDimZ = 1;
-    cfg.blockDimX = 256;   // 8 warps: MMA + producer + 128-thread epilogue group
-    cfg.blockDimY = 1;
-    cfg.blockDimZ = 1;
-    cfg.sharedMemBytes = (unsigned)smem;
-    cfg.hStream = nullptr;
-    cfg.attrs = &attr;
-    cfg.numAttrs = 1;
+        // Async state that must be unwound on any error. `enqueued` means a
+        // stream operation (the wait or the launch) was submitted, so the
+        // stream must drain before the imported handles are unmap/destroyed.
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            // CU_EVENT_DISABLE_TIMING = 2.
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0)
+                        close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
 
-    auto tl0 = std::chrono::steady_clock::now();
-    int lr = s.launch_ex(&cfg, f->tc_f16, params, nullptr);
-    if (lr != 0) {
-        cuda_release(ia, s);
-        cuda_release(ib, s);
-        cuda_release(ic, s);
-        if (diag)
-            fprintf(stderr, "[cuda] tcgen05 launch failed %d (smem=%d ncl=%d)\n",
-                    lr, smem, nclusters);
-        return false;
-    }
-    s.ctx_synchronize();
-    if (diag) {
-        const double ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - tl0)
-                              .count();
-        fprintf(stderr,
-                "[cuda] tcgen05 M=%d N=%d K=%d clusters=%d l2swiz=%d: "
-                "%.3f ms %.1f TF/s\n",
-                g.M, g.N, g.K, nclusters, swz, ms,
-                2.0 * g.M * g.N * g.K / ms / 1e9);
-    }
-    cuda_release(ia, s);
-    cuda_release(ib, s);
-    cuda_release(ic, s);
-    return true;
-    };  // run
+        const int smem = kTcgen05SmemBytes; // 5 stages + 64 KiB epi, 231424 B
+        s.func_set_attr(f->tc_f16, 8 /*MAX_DYNAMIC_SHARED_SIZE_BYTES*/, smem);
+        // The kernel's 9 parameters, in order:
+        //   ta, tb, td (by value, __grid_constant__), C ptr, M, N, K, l2swiz,
+        //   smem. The tensor maps are passed by ADDRESS of the 128-byte blob,
+        //   which is what a __grid_constant__ CUtensorMap parameter expects.
+        int M = g.M, N = g.N, K = g.K,
+            swz = tcgen05_l2_swizzle(g.M, g.N, g.K), sm = smem;
+        uint64_t cptr = ic.devptr;
+        void *params[] = {(void *)&ta, (void *)&tb, (void *)&td,
+                          (void *)&cptr, (void *)&M, (void *)&N,
+                          (void *)&K, (void *)&swz, (void *)&sm};
+
+        CuLaunchAttr attr{};
+        attr.id = kCuLaunchAttrClusterDim;
+        attr.value.clusterDim.x = 2;
+        attr.value.clusterDim.y = 1;
+        attr.value.clusterDim.z = 1;
+        const int nclusters =
+            tcgen05_clusters_for(g.M, g.N, g.K, tcgen05_max_clusters());
+        CuLaunchConfig cfg{};
+        cfg.gridDimX = (unsigned)(2 * nclusters);
+        cfg.gridDimY = 1;
+        cfg.gridDimZ = 1;
+        cfg.blockDimX = 256; // 8 warps: MMA + producer + 128-thread epilogue group
+        cfg.blockDimY = 1;
+        cfg.blockDimZ = 1;
+        cfg.sharedMemBytes = (unsigned)smem;
+        cfg.hStream = async ? f->stream : nullptr;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
+        auto tl0 = std::chrono::steady_clock::now();
+        int lr = s.launch_ex(&cfg, f->tc_f16, params, nullptr);
+        if (lr != 0) {
+            cleanup();
+            if (diag)
+                fprintf(stderr,
+                        "[cuda] tcgen05 launch failed %d (smem=%d ncl=%d)\n",
+                        lr, smem, nclusters);
+            return false;
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            // The timeline has advanced to `next` once the signal executes;
+            // keep the counter monotonic even if event record fails below.
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending p;
+            p.event = ev;
+            p.imp[0] = ia;
+            p.imp[1] = ib;
+            p.imp[2] = ic;
+            p.after_ext = after_ext;
+            p.bufs[0] = g.a_buf;
+            p.bufs[1] = g.b_buf;
+            p.bufs[2] = g.c_buf;
+            f->pending.push_back(std::move(p));
+            if (out_done)
+                *out_done = f->done_sem->getSemaphore();
+            if (out_val)
+                *out_val = next;
+            if (diag) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - tl0)
+                                      .count();
+                fprintf(stderr,
+                        "[cuda] tcgen05 M=%d N=%d K=%d clusters=%d l2swiz=%d: "
+                        "async enqueue %.3f ms\n",
+                        g.M, g.N, g.K, nclusters, swz, ms);
+            }
+            return true;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tl0)
+                    .count();
+            fprintf(stderr,
+                    "[cuda] tcgen05 M=%d N=%d K=%d clusters=%d l2swiz=%d: "
+                    "%.3f ms %.1f TF/s\n",
+                    g.M, g.N, g.K, nclusters, swz, ms,
+                    2.0 * g.M * g.N * g.K / ms / 1e9);
+        }
+        release_all();
+        return true;
+    };
+
+    auto host_wait = [&](VkSemaphore after, uint64_t after_val) {
+        if (after != VK_NULL_HANDLE && after_val != 0) {
+            VkSemaphoreWaitInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &after;
+            wi.pValues = &after_val;
+            vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+        }
+    };
 
     bool done = false;
     if (VulkanCommandBuffer::foreign_queue_hook) {
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0)
+                async = ensure_async(*f, dev, s);
+        }
         // Graph mode: the hook submits the open segment, hands us its signal,
-        // and resumes recording afterwards. Block until that segment's writes
-        // land, then run synchronously; the CUDA work completes on the host
-        // before we return, so the next segment needs no semaphore.
+        // and resumes recording afterwards. When async interop is available
+        // the CUDA stream waits on that signal and signals our own exportable
+        // timeline, which the hook chains into the next segment. Otherwise
+        // block the host on the segment, run synchronously, and return no
+        // semaphore.
         VulkanCommandBuffer::foreign_queue_hook(
             [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
                 uint64_t *done_val) {
-                if (after != VK_NULL_HANDLE && after_val != 0) {
-                    VkSemaphoreWaitInfo wi{};
-                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-                    wi.semaphoreCount = 1;
-                    wi.pSemaphores = &after;
-                    wi.pValues = &after_val;
-                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
-                }
                 *done_sem = VK_NULL_HANDLE;
                 *done_val = 0;
-                done = run();
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
+                    // The hook already overwrote graph_prev_sem with what we
+                    // return, so the closed segment must be ordered on the
+                    // host before recording continues.
+                    host_wait(after, after_val);
+                    done = false;
+                    return;
+                }
+                host_wait(after, after_val);
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
             });
     } else {
-        done = run();
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
     }
     return done;
 }
@@ -1903,11 +2313,13 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
     const int smem = kSmemBytes; // 16-bit STAGES=2 ring (see kSmemBytes)
     CudaShim &s = cuda_shim();
 
-    // The whole fallback body: import, launch, sync, release. Run it now if
-    // recording is not graph-chained; otherwise the hook serializes first.
-    auto run = [&]() -> bool {
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
         if (s.ctx_set_current(f->ctx) != 0)
             return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
         auto ti0 = std::chrono::steady_clock::now();
         Imported ia, ib, ic;
         const int fda = g.a_buf->getMemoryFd();
@@ -1930,11 +2342,49 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
             cuda_release(ic, s);
             return false;
         }
+        auto release_all = [&]() {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+        };
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0)
+                        close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
         // A fresh device buffer for the (unused, ks==1) partials slot: the
         // kernel signature still takes the pointer.
         unsigned long long ws = ic.devptr;
         // Attribute: raise the dynamic smem ceiling to what this launch wants.
-        const int kFuncAttrMaxDynSmem = 8; // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        const int kFuncAttrMaxDynSmem =
+            8; // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
         s.func_set_attr(fn, kFuncAttrMaxDynSmem, smem);
         const int ktp = g.K / kTileK;
         const int M = g.M, N = g.N, K = g.K, KS = 1, L2 = g.l2swiz;
@@ -1945,13 +2395,56 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
                           (void *)&KS,          (void *)&L2};
         const unsigned gx = (unsigned)(g.N / kTileN);
         const unsigned gy = (unsigned)((g.M + kTileM - 1) / kTileM);
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
         auto tl0 = std::chrono::steady_clock::now();
-        int lr = s.launch(fn, gx, gy, 1, kThreads, 1, 1, smem, 0, params, 0);
+        int lr = s.launch(fn, gx, gy, 1, kThreads, 1, 1, smem,
+                          async ? f->stream : nullptr, params, 0);
         if (lr != 0) {
-            cuda_release(ia, s);
-            cuda_release(ib, s);
-            cuda_release(ic, s);
+            cleanup();
             return false;
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending p;
+            p.event = ev;
+            p.imp[0] = ia;
+            p.imp[1] = ib;
+            p.imp[2] = ic;
+            p.after_ext = after_ext;
+            p.bufs[0] = g.a_buf;
+            p.bufs[1] = g.b_buf;
+            p.bufs[2] = g.c_buf;
+            f->pending.push_back(std::move(p));
+            if (out_done)
+                *out_done = f->done_sem->getSemaphore();
+            if (out_val)
+                *out_val = next;
+            if (diag) {
+                const double imp = std::chrono::duration<double, std::milli>(
+                                       tl0 - ti0)
+                                       .count();
+                fprintf(stderr,
+                        "[cuda] fallback M=%d N=%d K=%d stages=%d smem=%d: "
+                        "async enqueue import %.3f ms\n",
+                        g.M, g.N, g.K, stages, smem, imp);
+            }
+            return true;
         }
         s.ctx_synchronize();
         if (diag) {
@@ -1967,42 +2460,85 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
                     "import %.3f ms, kernel %.3f ms %.1f TF/s\n",
                     g.M, g.N, g.K, stages, smem, imp, kern, tf);
         }
-        cuda_release(ia, s);
-        cuda_release(ib, s);
-        cuda_release(ic, s);
+        release_all();
         return true;
     };
+
+    auto host_wait = [&](VkSemaphore after, uint64_t after_val) {
+        if (after != VK_NULL_HANDLE && after_val != 0) {
+            VkSemaphoreWaitInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &after;
+            wi.pValues = &after_val;
+            vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+        }
+    };
+
     bool done = false;
     if (VulkanCommandBuffer::foreign_queue_hook) {
-        // Graph mode: submit the open segment first (the hook does that), wait
-        // for its signal, then run. The hook resumes recording afterwards.
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0)
+                async = ensure_async(*f, dev, s);
+        }
         VulkanCommandBuffer::foreign_queue_hook(
             [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
                 uint64_t *done_val) {
-                (void)after;
-                (void)after_val;
-                // The hook closed and submitted the open segment, which
-                // SIGNALS `after` at `after_val`. The CUDA kernel must not run
-                // until that segment's writes land, so block the host on it.
-                if (after != VK_NULL_HANDLE && after_val != 0) {
-                    VkSemaphoreWaitInfo wi{};
-                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-                    wi.semaphoreCount = 1;
-                    wi.pSemaphores = &after;
-                    wi.pValues = &after_val;
-                    vkWaitSemaphores(dev->getLogicalDevice(), &wi,
-                                     UINT64_MAX);
-                }
-                // We do not export a sync fd; the CUDA work completes on the
-                // host before we return, so the next segment needs no wait.
                 *done_sem = VK_NULL_HANDLE;
                 *done_val = 0;
-                done = run();
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
+                    host_wait(after, after_val);
+                    done = false;
+                    return;
+                }
+                host_wait(after, after_val);
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
             });
     } else {
-        done = run();
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
     }
     return done;
+}
+
+void reclaim_async(VulkanDevice *dev, bool drain) {
+    if (!dev)
+        return;
+    Fallback *f = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(fallback_mu());
+        auto &cache = fallback_cache();
+        auto it = cache.find(dev->getLogicalDevice());
+        if (it == cache.end() || !it->second || !it->second->ready)
+            return;
+        f = it->second.get();
+    }
+    std::lock_guard<std::mutex> lk(f->mu);
+    if (f->pending.empty())
+        return;
+    CudaShim &s = cuda_shim();
+    if (s.ctx_set_current(f->ctx) != 0)
+        return;
+    if (drain && s.event_synchronize) {
+        // Round end: every async launch is ordered before the round's final
+        // Vulkan wait, so its completion event is ready (or about to be);
+        // synchronize the few stragglers so their retained buffers return to
+        // the activation pool before finish_round trims.
+        for (auto &p : f->pending) {
+            if (s.event_synchronize(p.event) != 0)
+                break;
+        }
+    }
+    reclaim_pending(*f, s);
 }
 
 } // namespace cuda

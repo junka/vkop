@@ -101,8 +101,17 @@ VulkanCommandBuffer::VulkanCommandBuffer(
     std::shared_ptr<VulkanDevice> device = m_cmdpool_->getVulkanDevice();
     m_support_timeline_ = device->is_support_timeline_semaphore();
 
+    // Exportable when a libcuda route asked for exportable allocations and the
+    // device can export a timeline semaphore as an fd: the async libcuda
+    // handoff (core/CudaBridge) imports the segment's signal semaphore into
+    // CUDA as an external timeline semaphore. Plain Vulkan runs keep
+    // non-exportable semaphores.
+    const bool export_sem =
+        device->allocate_exportable() &&
+        device->is_support_external_timeline_semaphore();
     m_signalsem_ = std::make_unique<VulkanSemaphore>(
-        device->getLogicalDevice(), device->is_support_timeline_semaphore());
+        device->getLogicalDevice(), device->is_support_timeline_semaphore(), 0,
+        export_sem);
 }
 
 void VulkanCommandBuffer::bind(VulkanPipeline &pipeline,

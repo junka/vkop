@@ -122,9 +122,9 @@ int main(int argc, char **argv) {
     g.ks = 1;
     g.dtype = GemmDType::kF16;
     g.trans_b = true; // B is [N][K]
-    g.a_buf = buf_a.get();
-    g.b_buf = buf_b.get();
-    g.c_buf = buf_c.get();
+    g.a_buf = buf_a;
+    g.b_buf = buf_b;
+    g.c_buf = buf_c;
 
     // Repeat: a single call carries the first-touch cost (dmabuf import, module
     // already loaded by availability's fallback_for, cold L2). The route's real

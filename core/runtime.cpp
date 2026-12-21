@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "core/Bf16Gate.hpp"
+#include "core/CudaBridge.hpp"
 #include "core/DType.hpp"
 #include "core/ShaderKeys.hpp"
 #include "core/runtime.hpp"
@@ -5745,6 +5746,10 @@ double Runtime::Run() {
                 level_readback_[level_idx] = true;
             }
             if (activation_reuse) finish_reuse_level(level_idx);
+            // Reclaim completed async libcuda handoffs (core/CudaBridge) so
+            // imported dmabuf mappings and retained activation buffers from
+            // earlier levels are released promptly.
+            cuda::reclaim_async(dev.get());
             if (run_profile) {
                 auto sub_t1 = std::chrono::steady_clock::now();
                 prof_submit_ms +=
@@ -5932,6 +5937,10 @@ double Runtime::Run() {
         fprintf(stderr, "[batchdbg] %d/%d levels had a sync readback\n",
                 n_readback_levels, n_total_levels);
     }
+    // Every segment has been waited above; reclaim whatever async handoff
+    // records are now complete (imported mappings, external semaphores and
+    // buffer references).
+    cuda::reclaim_async(m_cmdpool_->getVulkanDevice().get(), /*drain=*/true);
     if (graph_mode) {
         // Only when the shape of the round changes: an unconditional line
         // here was one unbuffered stderr write per decoded token.

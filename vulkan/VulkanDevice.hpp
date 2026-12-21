@@ -499,6 +499,16 @@ class VulkanDevice {
     // VK_KHR_external_memory_fd + external_semaphore_fd enabled: buffers can be
     // exported as dmabuf fds for a foreign context (core/CudaBridge fallback).
     bool is_support_external_fd() const { return m_support_external_fd_; }
+    // The device can export a TIMELINE semaphore as an opaque fd (the async
+    // libcuda handoff in core/CudaBridge). Reported by
+    // vkGetPhysicalDeviceExternalSemaphoreProperties with a timeline
+    // VkSemaphoreTypeCreateInfo; false when either fd extension is absent or
+    // the driver cannot export a timeline semaphore. Gated on the cuda route
+    // opt-ins (same condition as allocate_exportable()), so plain Vulkan
+    // devices without an NVIDIA CUDA stack never report it.
+    bool is_support_external_timeline_semaphore() const {
+        return m_support_external_timeline_sem_;
+    }
     // Allocate buffers EXPORTABLE as dmabuf, so a libcuda context can import
     // the exact tensor bytes (the fallback bridge's zero-copy path). On only
     // when VKOP_CUDA_FALLBACK is set AND the device has the fd extensions, so
@@ -1087,6 +1097,7 @@ class VulkanDevice {
     bool m_support_external_fd_ = false;
     bool m_external_memory_fd_ok = false;
     bool m_external_semaphore_fd_ok = false;
+    bool m_support_external_timeline_sem_ = false;
     bool m_allocate_exportable_ = false;
     uint32_t m_host_import_alignment_ = 4096;
     bool m_support_memory_budget_ = false;

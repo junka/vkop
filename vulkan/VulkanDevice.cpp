@@ -2169,8 +2169,52 @@ bool VulkanDevice::createLogicalDevice(
             VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
 #endif
     }
+    // Can a TIMELINE semaphore be exported as an opaque fd? The plain
+    // extension check above only says the entry points exist. On Linux a
+    // Vulkan timeline semaphore export is reported through the external
+    // semaphore properties query (VkPhysicalDeviceExternalSemaphoreInfo with
+    // VkSemaphoreTypeCreateInfo chained). This is what the async libcuda
+    // handoff (core/CudaBridge) relies on: a Vulkan segment signals an
+    // exportable timeline, CUDA imports it, and the CUDA stream signals a
+    // bridge-owned timeline Vulkan waits on. A driver that reports the
+    // extension but cannot export timeline semaphores keeps the host-wait
+    // path.
+    m_support_external_timeline_sem_ = false;
+    if (m_support_external_fd_ && m_support_timeline_semaphore_ &&
+        (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
+         std::getenv("VKOP_CUDA_TCGEN05") != nullptr ||
+         std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr)) {
+        auto get_props = reinterpret_cast<
+            PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+            VulkanLib::getVulkanLib().get_proc_address(
+                "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+        if (!get_props) {
+            get_props = reinterpret_cast<
+                PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+                VulkanLib::getVulkanLib().get_proc_address(
+                    "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
+        }
+        if (get_props) {
+            VkSemaphoreTypeCreateInfo timeline{};
+            timeline.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkPhysicalDeviceExternalSemaphoreInfo info{};
+            info.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
+            info.pNext = &timeline;
+            info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            VkExternalSemaphoreProperties props{};
+            props.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+            get_props(physicalDevice_, &info, &props);
+            m_support_external_timeline_sem_ =
+                (props.externalSemaphoreFeatures &
+                 VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
+        }
+    }
     LOG_INFO("external fd export %s available",
              m_support_external_fd_ ? "is" : "is not");
+    LOG_INFO("external timeline semaphore export %s available",
+             m_support_external_timeline_sem_ ? "is" : "is not");
     // Only the arms that import a buffer's dmabuf into another API ask every
     // allocation to be dmabuf-exportable. That is a real (small) cost on every
     // buffer, so it stays off unless requested.

@@ -30,6 +30,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <memory>
 
 namespace vkop {
 class VulkanDevice;
@@ -147,7 +148,11 @@ struct GemmF16 {
     // needs the buffer to export a dmabuf fd (the raw address is enough for
     // the NVX/NV route). Null on that route; set by the caller when it may
     // take the fallback. A view forwards to its root allocation.
-    VulkanBuffer *a_buf = nullptr, *b_buf = nullptr, *c_buf = nullptr;
+    //
+    // shared_ptr, not a raw pointer: the async handoff keeps the buffers alive
+    // until the CUDA stream's completion event fires (the activation pool may
+    // otherwise hand a released buffer to a later level of the same round).
+    std::shared_ptr<VulkanBuffer> a_buf, b_buf, c_buf;
 };
 
 // ---- pure-logic gates ------------------------------------------------------
@@ -586,11 +591,22 @@ bool supported(VulkanDevice *dev);
 //     a clean failure.
 bool tcgen05_available(VulkanDevice *dev);
 
-// Runs the tcgen05 GEMM on the libcuda context and BLOCKS until it completes.
-// Not recordable into a Vulkan command buffer: the kernel needs 231424 B of
-// dynamic smem and a 2-SM cluster, neither of which the CUDA-launch extensions
-// can express. Callers must treat this like the fallback -- it serialises the
-// round (see the foreign-queue hook).
+// Runs the tcgen05 GEMM on the libcuda context. Not recordable into a Vulkan
+// command buffer: the kernel needs 231424 B of dynamic smem and a 2-SM cluster,
+// neither of which the CUDA-launch extensions can express.
+//
+// Ordering: inside graph mode the work rides VulkanCommandBuffer's
+// foreign_queue_hook. When the device can export a timeline semaphore as an fd
+// and libcuda supports timeline-semaphore interop (CU_DEVICE_ATTRIBUTE_
+// TIMELINE_SEMAPHORE_INTEROP_SUPPORTED), the handoff is asynchronous: a
+// dedicated non-blocking CUDA stream waits on the submitted segment's exported
+// timeline (cuWaitExternalSemaphoresAsync), runs the kernel, then signals a
+// bridge-owned exportable timeline (cuSignalExternalSemaphoresAsync) that the
+// hook chains into the next Vulkan segment (done_sem/done_val). No host wait
+// and no cuCtxSynchronize. Where that interop is unavailable the function
+// keeps the conservative path: host-wait for the segment's timeline, run, and
+// finish on the host before returning. Outside graph mode (no hook) the work
+// runs and completes synchronously on the bridge stream.
 //
 // `g` must be dense fp16 with B as [N][K] (trans_b set): the kernel's B tensor
 // map is [N][K] only, and a [K][N] operand would compute a different GEMM
@@ -598,6 +614,7 @@ bool tcgen05_available(VulkanDevice *dev);
 // device is not Blackwell, the build has no sm_100a/101a cubin, the opt-in is
 // off, or the shape does not tile.
 bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
+
 
 // Shapes the fp16 swizzled GEMM takes. Both tiles are 128x128 and the K stage
 // is 32, so N % 128 == 0 and K % 32 == 0; M may leave a remainder (the kernel
@@ -674,22 +691,36 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
 // foreign-queue hook (a timeline-semaphore handoff, the Metal bridge's
 // mechanism), so the caller records it like any other route.
 //
+// The handoff is asynchronous whenever the device exports timeline semaphores
+// and libcuda reports timeline-semaphore interop (see gemm_tcgen05 above):
+// cuWaitExternalSemaphoresAsync on the submitted segment's exported timeline,
+// kernel, cuSignalExternalSemaphoresAsync on a bridge-owned timeline returned
+// through done_sem/done_val. The CUDA completion event is polled on each new
+// launch and the imported dmabuf mappings, external semaphore handles and
+// retained buffer references are released only after it has fired. Without
+// that interop the function falls back to a host wait for the segment and
+// cuCtxSynchronize.
+//
 // Measured on Thor, warm (min of 20 launches), the imported operands cost
 // nothing: 4096^3 runs 8.8 ms on dmabuf-imported memory against 9.3 ms on
 // cudaMalloc (2048^3 and 1024^3 identical), bit-exact -- the same kernel at the
 // same speed as the NVX route. It is NOT a speed win over NVX for cp.async, and
 // STAGES=3 vs STAGES=4 measure the same, so the deeper pipeline is not the
-// point here. The gate is that it serializes: the CUDA launch host-completes
-// inside the round (see the foreign-queue hook below), so it costs a host wait
-// and a segment split the in-buffer NVX route does not. What it uniquely buys
-// is a real CUDA stream -- full sharedMemPerBlockOptin (228 KiB) and tcgen05
-// from a cubin -- which the in-command-buffer path cannot reach. Returns false
-// (caller keeps the NVX route) when the fallback is not requested, not
-// available, or the shape/dtype is unsupported. `stages` must be 2, the depth
-// the embedded PTX carries (the LDG_STAGE two-buffer ring).
+// point here. What it uniquely buys is a real CUDA stream -- full
+// sharedMemPerBlockOptin (228 KiB) and tcgen05 from a cubin -- which the
+// in-command-buffer path cannot reach. Returns false (caller keeps the NVX
+// route) when the fallback is not requested, not available, or the shape/dtype
+// is unsupported. `stages` must be 2, the depth the embedded PTX carries (the
+// LDG_STAGE two-buffer ring).
 bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd,
                        int stages);
 bool fallback_available(VulkanDevice *dev);
+// Release any completed async handoff records (imported dmabuf mappings,
+// external semaphore handles, retained buffer references) for `dev`. Safe to
+// call every level and after a round's final wait; a no-op when idle. With
+// `drain` (round end) remaining completion events are synchronized first so
+// every retained buffer is back in the activation pool before trimming.
+void reclaim_async(VulkanDevice *dev, bool drain = false);
 #else
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_f16_eligible(int, int, int, int, int = 128) { return false; }
@@ -710,6 +741,7 @@ inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }
+inline void reclaim_async(VulkanDevice *, bool = false) {}
 // The tcgen05 arm is absent without the bridge (no cubin, no libcuda path), so
 // its two non-pure entry points decline. gemm_tcgen05_eligible and
 // tcgen05_l2_swizzle are NOT stubbed here: they are pure arithmetic, defined
