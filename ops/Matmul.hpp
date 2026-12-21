@@ -6220,10 +6220,20 @@ class MatMulBuffer : public BufferFactory {
         // measured winner -- the shipped tile or coopvec_w8a8. Enabling this by
         // default would move them unmeasured, so the flag gates it until each
         // configuration is compared on-device.
+        // SM count for the split-K occupancy budgets: the driver-reported
+        // shaderSMCount (VK_NV_shader_sm_builtins -- 48 on b3, 92 on L20),
+        // falling back to b3's 48 when the property is absent.
+        const int cuda_sm = [](const VulkanDevice *dev) {
+            if (dev != nullptr) {
+                const uint32_t n = dev->device_traits().sm_count;
+                if (n > 0) return static_cast<int>(n);
+            }
+            return 48;
+        }(m_dev_.get());
         const long s8x8_blocks = (long)(n / 128) * (long)((rows + 127) / 128);
         const bool s8x8_ok =
             s8x8 && transB_ && !col_bias_ && s8x8_arity_ok && has_a_scale_ &&
-            s8x8_blocks < 96 && w8a8_enabled &&
+            s8x8_blocks < 2L * cuda_sm && w8a8_enabled &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
         // fp8 x fp8: the same [A, B, scale] operand set as the byte arm, with
@@ -6266,16 +6276,18 @@ class MatMulBuffer : public BufferFactory {
             return false;
         }
         // Split-K choice: the wave-cost model in CudaBridge.hpp
-        // (gemm_f16_split_k), fitted on b3 against a full ks sweep (see its
-        // comment for the model and the measured table). It replaces the old
-        // "fill the grid to 96 blocks" loop, which picked ks=8 for
+        // (gemm_f16_split_k / gemm_f8x8_split_k), fitted on b3 against a full
+        // ks sweep (see its comment for the model and the measured table) and
+        // budgeted by the device's SM count (2 CTAs/SM -> 96 slots on b3, 184
+        // on L20; the fp8 64x64 [N][K] walk uses 3 CTAs/SM). It replaces the
+        // old "fill the grid to 96 blocks" loop, which picked ks=8 for
         // 256x4096x4096 and left 512/640-row shapes (blocks1=128/160, just
-        // over the floor) on ks=1 at ~1.2-1.5x cuBLAS. `slots` is 96 (48 SMs
-        // x 2 CTA/SM on b3); VKOP_CUDA_FULL_GRID overrides it for A/B runs
+        // over the floor) on ks=1 at ~1.2-1.5x cuBLAS.
+        // VKOP_CUDA_FULL_GRID overrides the dense arm's slots for A/B runs
         // (kept under the old name).
-        static const int sk_slots = [] {
+        static const int sk_slots_env = [] {
             const char *e = std::getenv("VKOP_CUDA_FULL_GRID");
-            return e ? std::atoi(e) : 96;
+            return e ? std::atoi(e) : 0;
         }();
         const long blocks1 = (long)(n / 128) *
                              (long)((rows + 127) / 128);
@@ -6291,8 +6303,9 @@ class MatMulBuffer : public BufferFactory {
         // wave-cost fit (T uses N/64 tiles and both arms' BK=64 K tile);
         // the f16 model is fitted for the 128x128 dense bytes.
         else if (f8x8_ok)
-            ks = cuda::gemm_f8x8_split_k(rows, n, k, transB_);
-        else if (!s8x8_ok) ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots);
+            ks = cuda::gemm_f8x8_split_k(rows, n, k, transB_, cuda_sm);
+        else if (!s8x8_ok)
+            ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots_env, cuda_sm);
         if (!cuda::gemm_f16_eligible(rows, n, k, ks, f8x8_ok ? 64 : 128))
             return false;
 

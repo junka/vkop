@@ -496,6 +496,19 @@ MMRun run_matmul(Env &e, bool bf16, const std::vector<int> &ashape,
     return {read_half(e, bf16, y), op->route_tag()};
 }
 
+// Route tags on the CUDA bridge name the dtype (cuda_f16 / cuda_bf16, with the
+// same _tb/_sk/_tc/_fb suffixes). Route-agreement assertions between bf16 and
+// fp16 want the same arm, not the same string.
+bool same_16bit_route(const std::string &a, const std::string &b) {
+    if (a == b) return true;
+    auto as_f16 = [](std::string r) {
+        static const std::string bf16 = "cuda_bf16";
+        if (r.rfind(bf16, 0) == 0) r.replace(0, bf16.size(), "cuda_f16");
+        return r;
+    };
+    return as_f16(a) == as_f16(b);
+}
+
 // The route the fp16 graph takes for this shape (same attributes, small
 // in-range inputs): the bf16 route must be the same one now.
 std::string fp16_route(Env &e, const std::vector<int> &ashape,
@@ -660,9 +673,10 @@ TEST(Bf16ActivationTest, MatMulRoutesMatchFp32) {
         // When fp16 stays off the coopmat family too, the two must agree --
         // that part of the old assertion was meaningful and is kept.
         if (want.rfind("coopmat", 0) != 0) {
-            EXPECT_EQ(r.route, want)
+            EXPECT_TRUE(same_16bit_route(r.route, want))
                 << c.why << ": neither dtype may take a coopmat route, so the "
-                << "bf16 and fp16 routes must match";
+                << "bf16 and fp16 routes must match (bf16 \"" << r.route
+                << "\", fp16 \"" << want << "\")";
         }
         if (apple && std::string(c.why).find("coop8") != std::string::npos) {
             EXPECT_EQ(r.route, "coop8") << c.why;
@@ -1378,7 +1392,7 @@ TEST(Bf16ActivationTest, MatMulSwigluFoldMatchesFp32) {
             << "bf16 build (got \"" << r.route << "\", fp16 \"" << want
             << "\") m=" << c.m << " k=" << c.k << " n=" << c.nup;
         if (want.rfind("coopmat", 0) != 0) {
-            EXPECT_EQ(r.route, want)
+            EXPECT_TRUE(same_16bit_route(r.route, want))
                 << c.why << " (bf16 got \"" << r.route << "\", fp16 \"" << want
                 << "\") m=" << c.m << " k=" << c.k << " n=" << c.nup;
         }

@@ -56,6 +56,11 @@ struct DeviceTraits {
     uint32_t vendor_id = 0;
     uint32_t device_id = 0;
     uint32_t driver_id = 0;
+    // SM count reported by VK_NV_shader_sm_builtins (shaderSMCount), 0 when
+    // the driver does not report it. Drives the split-K occupancy budgets
+    // (core::sm_estimate and the CUDA bridge selectors); 0 means "unknown,
+    // use the vendor table in sm_estimate() / the b3 default".
+    uint32_t sm_count = 0;
     bool unified_memory = false;
     // Usable, not merely advertised: MoltenVK sets the feature bool but
     // reports 0 supported stages, and a pipeline built from that combo fails.
@@ -274,6 +279,7 @@ enum class DeviceClass {
     kNativeMma16,     // native discrete with a 16x16x16 MMA tile (Ada class)
     kNativeUmSint8Mma, // native unified-memory iGPU with a SINT8 MMA (Thor)
     kMoltenVkApple,   // Apple GPU behind MoltenVK (M-series, unified memory)
+    kNativeL20,       // native discrete, no usable coopmat, 92 SMs (L20 class)
     kCount
 };
 

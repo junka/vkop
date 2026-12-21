@@ -415,8 +415,12 @@ The probe kernel is now a shipped MatMul route. Anatomy:
   fitted on b3 against a full ks sweep (see its comment): it picks ks=3 for
   128-256 and 512-640-row shapes, ks=1 where the tile grid already fills an
   exact wave (384/768 rows) or the K loop is short (`K/32 < 16*ks`), and
-  ks=4/5 on very small grids. `VKOP_CUDA_FULL_GRID` overrides the model's
-  slot count (default 96 = 48 SM x 2 CTA) for A/B runs. `VKOP_CUDA=0` turns
+  ks=4/5 on very small grids. The slot budget is 2 CTAs/SM x the device's
+  reported SM count (`VK_NV_shader_sm_builtins` shaderSMCount: 48 on b3, 92
+  on L20), and `gemm_f8x8_split_k` takes the same `sm` argument (2*sm slots
+  for the 128x64 and 64x64 [K][N] walks, 3*sm for the 64x64 [N][K] walk).
+  `VKOP_CUDA_FULL_GRID` overrides the dense model's slot count (default
+  `2*sm` = 96 on b3) for A/B runs. `VKOP_CUDA=0` turns
   the whole route off. Route tags `cuda_f16[_sk]` / `cuda_bf16[_sk]` /
   `cuda_s8[_sk]` / `cuda_e4m3[_sk]` / `cuda_e5m2[_sk]` by dtype. A separate
   **TMA arm** (dense 16-bit, `ks == 1`, `VKOP_CUDA_TMA=1`, sm_90+ builds only)

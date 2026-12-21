@@ -36,8 +36,8 @@ int main(int argc, char **argv) {
     const vkop::core::DeviceTraits t = vkop::core::device_traits_from(*dev);
     const vkop::core::DeviceProfile &p = vkop::core::device_profile_for(t);
     printf("\n-- traits --\n");
-    printf("  vendor 0x%04x device 0x%04x driver 0x%08x\n", t.vendor_id,
-           t.device_id, t.driver_id);
+    printf("  vendor 0x%04x device 0x%04x driver 0x%08x sm_count=%u\n",
+           t.vendor_id, t.device_id, t.driver_id, t.sm_count);
     printf("  unified_memory=%d coopmat=%d\n", (int)t.unified_memory,
            (int)t.coopmat);
     printf("  coopmat fp16 8x8x16=%d 16x16x16=%d | sint8 8x8x32=%d "

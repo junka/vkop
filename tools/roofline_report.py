@@ -254,6 +254,38 @@ DEVICES = {
                   "4-VGPR granule, 10 waves/SIMD) + published 907 MHz boost "
                   "+ measured 1 GB copy ceiling",
     },
+    "nvidia-l20": {
+        # NVIDIA L20 (AD102-class, 92 SMs, 96 MiB L2, 2.52 GHz boost, sm_89).
+        # Observed on the container: VK_NV_shader_sm_builtins shaderSMCount 92,
+        # maxComputeSharedMemorySize 49152, maxComputeWorkGroupInvocations
+        # 1024, deviceID 0x26ba, driverID 4 (NVIDIA proprietary), no
+        # VK_KHR_cooperative_matrix (only the legacy VK_NV_cooperative_matrix,
+        # whose pipelines crash under KHR SPIR-V, so no coopmat tiles).
+        "name": "NVIDIA L20 (AD102-class, 92 SM)",
+        "vendor_id": 0x10DE,
+        "sm": 92,
+        "cores_per_sm": 128,
+        "clock_ghz": 2.52,
+        "subgroup_size": 32,
+        "max_invocations_per_wg": 1024,
+        "shared_per_sm": 48 * 1024,
+        "shared_per_wg": 48 * 1024,
+        "reg_file_bytes_per_sm": 64 * 1024 * 4,
+        "reg_granule_regs": 256,
+        "threads_per_sm": 1536,
+        "eu_per_sm": 0,
+        "threads_per_eu": 0,
+        "grf_bytes": 0,
+        "bandwidth_gbs": 864.0,
+        "l2_bytes": 96 * 1024 * 1024,
+        "flops_fp32": 2 * 92 * 128 * 2.52e9,
+        "flops_fp16": 2 * 92 * 128 * 2.52e9 * 2,
+        "flops_int8": 2 * 92 * 128 * 2.52e9 * 4,
+        "source": "VK_NV_shader_sm_builtins (92 SMs, 48 warps/SM) + "
+                  "vkGetPhysicalDeviceProperties on the L20 container "
+                  "(shared 49152, invocations 1024, driverID 4, no KHR "
+                  "coopmat) + L20 published 2.52 GHz / 96 MiB L2 / 864 GB/s",
+    },
     "nvidia-generic": {
         "name": "Generic native NVIDIA dGPU (no coopmat assumed)",
         "vendor_id": 0x10DE,
@@ -996,6 +1028,8 @@ class RoutingOracle:
         deps = [ORACLE_SOURCE,
                 os.path.join(REPO_ROOT, "core", "KernelSelect.cpp"),
                 os.path.join(REPO_ROOT, "core", "KernelSelect.hpp"),
+                os.path.join(REPO_ROOT, "core", "ProfileFile.cpp"),
+                os.path.join(REPO_ROOT, "core", "ProfileFile.hpp"),
                 os.path.join(REPO_ROOT, "vulkan", "VulkanLib.cpp")]
         try:
             if (os.path.exists(out) and
@@ -1009,6 +1043,7 @@ class RoutingOracle:
                 [cxx, "-std=c++17", "-O2", "-I", REPO_ROOT,
                  "-I", os.path.join(REPO_ROOT, "model", "generated"),
                  "-o", out, ORACLE_SOURCE,
+                 os.path.join(REPO_ROOT, "core", "ProfileFile.cpp"),
                  os.path.join(REPO_ROOT, "vulkan", "VulkanLib.cpp"),
                  "-lvulkan", "-ldl", "-lpthread"],
                 capture_output=True, text=True)

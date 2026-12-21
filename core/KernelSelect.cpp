@@ -323,6 +323,39 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     //   - flash from S=16 (not the generic 48): S=16 over a 1k history ran
     //     row 744.8 us vs flash 523.9 us (-29.7%). S=1 has to stay on split
     //     (flash is 7.6x slower on a decode row), and S=64 already took flash.
+    // kNativeL20 (NVIDIA L20, AD102-class, 92 SMs, 96 MiB L2, sm_89): native
+    // discrete, and the driver reports VK_NV_cooperative_matrix (the legacy NV
+    // extension) with fp16 16x16x16 / sint8 16x16x32 tiles, but NOT
+    // VK_KHR_cooperative_matrix -- and this driver SEGFAULTs in
+    // vkCreateComputePipelines on KHR-compiled coopmat SPIR-V, so coopmat is
+    // not usable here and this row MUST come before kNativeMma16 (which keys on
+    // coopmat=1) and before the native-discrete wildcard. DeviceTraits::coopmat
+    // stays false on this device (device_traits_from keys on the KHR extension),
+    // so the selector routes it through the non-coopmat paths: CUDA bridge GEMM
+    // and the split-K GEMV / tiled Vulkan cascade.
+    //
+    // Only the CUDA-bridge split-K wave budget is measured on this part
+    // (gemm_f8x8_split_k, slots 184/184/276 for 92 SMs). The rest of the
+    // profile starts from the native-discrete row's measured crossovers (the
+    // non-coopmat dGPU class) with the SM-count-scale knobs raised for 92 SMs
+    // (ks_target_blocks 2xSM = 184, attention split target 256) and the
+    // ksplit_floor/wide_threshold_w4 pair borrowed from the native-mma16 row
+    // (Ada, 48 SMs, the nearest measured block-count-limited dGPU); those
+    // decode rows and attention values are UNMEASURED on L20 until
+    // bench_route runs there. cache_resident_bytes is the 96 MiB L2 reported
+    // by the device.
+    {{DriverKind::kOther, 0x10de, 0x26ba, /*unified_memory=*/0,
+      /*coopmat=*/0},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeL20, "native-l20",
+                                        9, 9, 6144, 9, 7, 184, 32, 512);
+         p.attn_split_target_wgs = 256;
+         p.attn_flash_min_rows = 16;
+         p.attn_gqa_merge = true;
+         p.dp4a_ktile32 = true;
+         p.cache_resident_bytes = 96ull << 20;
+         return p;
+     }()},
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
      [] {
          DeviceProfile p = make_profile(DeviceClass::kNativeDiscrete,
@@ -1835,6 +1868,10 @@ static int sm_estimate(const DeviceTraits &t) {
         int v = std::atoi(e);
         if (v > 0) return v;
     }
+    // A driver-reported SM count (VK_NV_shader_sm_builtins) beats the vendor
+    // guess: b3 48, L20 92, Thor 20 -- the table below only knows one Ada-like
+    // number per vendor.
+    if (t.sm_count > 0) return static_cast<int>(t.sm_count);
     // Vendor_id-based table. Intel ARL ~8, NVIDIA Ada ~48.
     switch (t.vendor_id) {
     case 0x8086: return 8;   // Intel Arc / UHD / Iris Xe
@@ -2092,6 +2129,8 @@ const char *device_class_name(DeviceClass cls) {
         return "native-um-sint8-mma";
     case DeviceClass::kMoltenVkApple:
         return "moltenvk-apple";
+    case DeviceClass::kNativeL20:
+        return "native-l20";
     case DeviceClass::kGeneric:
     default:
         return "generic";
@@ -2206,6 +2245,7 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.vendor_id = props.properties.vendorID;
     t.device_id = props.properties.deviceID;
     t.driver_id = static_cast<uint32_t>(driver.driverID);
+    t.sm_count = dev.shader_sm_count();
     t.unified_memory = dev.is_unified_memory();
     t.coopmat = dev.is_support_cooperate_matrix() &&
                 dev.coopmat_supported_stages() != 0;

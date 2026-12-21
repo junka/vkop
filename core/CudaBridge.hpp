@@ -438,8 +438,12 @@ inline int gemm_split_k_model(int M, int N, int K, int slots, double fixed,
     return best;
 }
 
-inline int gemm_f16_split_k(int M, int N, int K, int slots = 96) {
-    if (slots <= 0) slots = 96;
+// Dense 16-bit GEMM split-K. `slots` is the concurrent-block budget; 0 (the
+// default) means 2 CTAs/SM x `sm` SMs -- 96 on b3 (sm=48), 184 on a 92-SM
+// part. `sm` is the device's SM count from the VK_NV_shader_sm_builtins
+// property; VKOP_CUDA_FULL_GRID at the call site overrides `slots` for A/B.
+inline int gemm_f16_split_k(int M, int N, int K, int slots = 0, int sm = 48) {
+    if (slots <= 0) slots = 2 * (sm > 0 ? sm : 48);
     return gemm_split_k_model(M, N, K, slots, 5.0, 4.0, 0.85);
 }
 
@@ -472,19 +476,26 @@ inline bool gemm_f8x8_use64(int M, int N, int K) {
 //   rf = min(M,tile_m)/tile_m (the fp32 split-plane chain scales with the valid
 //   row fraction of the tile),
 //   cost = waves(T*ks, slots) * (kt/ks + fixed) + (ch0 + ch1*rf) * (ks-1).
-// The 128x64 tile (tile_m 128) at 2 CTAs/SM uses slots=96, half-wave 0.8,
-// fixed=6, ch0=0, ch1=16 -- the fit that reaches the measured best ks on
-// every [N][K] and 19/20 [K][N] cells of the b3 4-warp BK=64 sweep.
-// The 64x64 tile (tile_m 64) is fitted per layout on the shapes
-// gemm_f8x8_use64 selects (its own sweep, 39 shapes x tb x ks 1..4): the
-// [K][N] walk is 2 CTAs/SM (slots=96, fixed=0, ch0=0, ch1=4), the [N][K] walk
-// fits 3 CTAs/SM on its 32 KiB stages (slots=144, fixed=0, ch0=4, ch1=8),
-// both with half-wave 0.6. Mean regret over the selected cells is 1.001-1.007.
+// `slots` is the concurrent-block budget (CTAs per SM x SMs): 2*sm for the
+// 128x64 tile and the 64x64 [K][N] walk, 3*sm for the 64x64 [N][K] walk,
+// whose 32 KiB stages fit 3 CTAs/SM. `sm` is the device's SM count (the
+// VK_NV_shader_sm_builtins property, b3=48, L20=92), defaulting to b3's 48.
+// The shape coefficients were fitted on the b3 4-warp BK=64 sweep, where the
+// budget is 96/96/144 blocks: the 128x64 tile uses half-wave 0.8, fixed=6,
+// ch0=0, ch1=16 (reaches the measured best ks on every [N][K] and 19/20
+// [K][N] cells), the 64x64 tile uses fixed=0, half-wave 0.6 with ch0=0, ch1=4
+// for [K][N] and ch0=4, ch1=8 for [N][K]. On an L20 sweep (92 SMs, slots
+// 184/184/276, 62 shapes x tb x ks 1..4) the same fit has mean regret 1.03 on
+// the clean rows vs 1.08 with the fixed 96/144 budget.
+// When K % 64 != 0 the kernels take their BK=32 path (twice as many K tiles
+// per split and a deeper split reduction), so `fixed` doubles; this is what
+// moves b3's K=4128 cells (e.g. 512x896x4128 [N][K]) onto their measured ks=1.
 // Splits are capped at 4 (the sweep range; larger splits were never faster
 // on either tile).
-inline int gemm_f8x8_split_k(int M, int N, int K, bool trans_b) {
+inline int gemm_f8x8_split_k(int M, int N, int K, bool trans_b, int sm = 48) {
     if (M <= 0 || N <= 0 || K <= 0) return 1;
     if (N % 64 || K % 32) return 1;
+    if (sm <= 0) sm = 48;
     const bool use64 = gemm_f8x8_use64(M, N, K);
     const int tile_m = use64 ? 64 : 128;
     const long tiles = (long)(N / 64) * (long)((M + tile_m - 1) / tile_m);
@@ -493,24 +504,25 @@ inline int gemm_f8x8_split_k(int M, int N, int K, bool trans_b) {
     long slots;
     double half_wave, fixed, ch0, ch1;
     if (!use64) {
-        slots = 96;
+        slots = 2L * sm;
         half_wave = 0.8;
         fixed = 6.0;
         ch0 = 0.0;
         ch1 = 16.0;
     } else if (!trans_b) {
-        slots = 96;
+        slots = 2L * sm;
         half_wave = 0.6;
         fixed = 0.0;
         ch0 = 0.0;
         ch1 = 4.0;
     } else {
-        slots = 144;
+        slots = 3L * sm;
         half_wave = 0.6;
         fixed = 0.0;
         ch0 = 4.0;
         ch1 = 8.0;
     }
+    if (K % 64 != 0) fixed *= 2.0;
     const long half = slots / 2;
     const double rfrac = (double)(M < tile_m ? M : tile_m) / (double)tile_m;
     auto cost = [&](int ks) -> double {

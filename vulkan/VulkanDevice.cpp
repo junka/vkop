@@ -524,6 +524,16 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
     chain(head, host_import_properties);
 #endif
+#ifdef VK_NV_shader_sm_builtins
+    // shaderSMCount is the GPU's SM count. The driver answers this property
+    // struct in vkGetPhysicalDeviceProperties2 even when the extension is
+    // not enabled on the device (verified on b3 and L20); the loader leaves
+    // it zeroed on drivers that do not know the sType, which reads as 0.
+    VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm_builtins_properties = {};
+    sm_builtins_properties.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV;
+    chain(head, sm_builtins_properties);
+#endif
 
     VkPhysicalDeviceProperties2 properties2 = {};
     properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -604,6 +614,11 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         std::max<VkDeviceSize>(1, limits.nonCoherentAtomSize);
     deviceName_ = properties2.properties.deviceName;
     m_physical_device_id_ = properties2.properties.deviceID;
+#ifdef VK_NV_shader_sm_builtins
+    m_shader_sm_count_ = sm_builtins_properties.shaderSMCount;
+    LOG_INFO("Shader SM count %u (warps/SM %u)", m_shader_sm_count_,
+             sm_builtins_properties.shaderWarpsPerSM);
+#endif
     LOG_INFO("GPU %s", deviceName_.c_str());
     LOG_INFO("Driver ID %d (vendor 0x%x)", driver_properties.driverID,
              properties2.properties.vendorID);

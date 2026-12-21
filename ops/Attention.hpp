@@ -3040,11 +3040,10 @@ class AttentionBuffer : public BufferFactory {
         const int br = use_flash ? cuda::attn_flash_br() : 1;
         const int tiles = use_flash ? (seq + br - 1) / br : seq;
         const int units = kv_heads * (tiles > 0 ? tiles : 1);
+        const int sms = device_sm_estimate();
         a.splits = use_flash
-                       ? cuda::attn_flash_splits(units, kv_len,
-                                                 device_sm_estimate())
-                       : cuda::attn_decode_splits(units, kv_len,
-                                                  device_sm_estimate());
+                       ? cuda::attn_flash_splits(units, kv_len, sms)
+                       : cuda::attn_decode_splits(units, kv_len, sms);
         if (a.splits > 1) {
             const size_t need = (size_t)a.splits * (size_t)heads *
                                 (size_t)seq * (size_t)(head_dim + 2) *
@@ -3166,19 +3165,23 @@ class AttentionBuffer : public BufferFactory {
         return true;
     }
 
-    // How many workgroups the split should aim the grid at. Vulkan does not
-    // report SM count, so this is a fixed target rather than a per-device
-    // number: 48 is b3 (RTX 4000 Ada, where the split was measured) and is a
-    // sound value for the Ada/Hopper parts this extension needs anyway. Too
-    // high only adds combine traffic (which is one pass over Hq*D floats), and
-    // too low leaves SMs idle, so an approximate SM count is not a correctness
-    // risk either way.
-    static int device_sm_estimate() {
-        static const int v = [] {
+    // How many workgroups the split should aim the grid at: the driver-
+    // reported SM count (VK_NV_shader_sm_builtins; b3 48, L20 92), else 48
+    // (b3, where the split was measured). VKOP_CUDA_ATTN_SMS still overrides
+    // for A/B runs. Too high only adds combine traffic (one pass over Hq*D
+    // floats) and too low leaves SMs idle, so an approximate count is not a
+    // correctness risk either way.
+    int device_sm_estimate() const {
+        static const int env_sms = [] {
             const char *e = std::getenv("VKOP_CUDA_ATTN_SMS");
-            return e ? std::atoi(e) : 48;
+            return e ? std::atoi(e) : 0;
         }();
-        return v > 0 ? v : 48;
+        if (env_sms > 0) return env_sms;
+        if (m_dev_ != nullptr) {
+            const uint32_t n = m_dev_->device_traits().sm_count;
+            if (n > 0) return static_cast<int>(n);
+        }
+        return 48;
     }
 
     // ---- kv16: K/V converted to fp16 once, before the bf16 flash kernel ----

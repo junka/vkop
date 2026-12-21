@@ -371,6 +371,13 @@ class VulkanDevice {
     VkDevice getLogicalDevice() const { return logicalDevice_; }
     VkPhysicalDevice getPhysicalDevice() const { return physicalDevice_; }
     size_t getNumComputeQueues() const { return computeQueues_.size(); }
+    // GPU SM count from VkPhysicalDeviceShaderSMBuiltinsPropertiesNV
+    // (VK_NV_shader_sm_builtins), 0 when the driver does not report it.
+    // Unlike most properties, this struct is answered by
+    // vkGetPhysicalDeviceProperties2 even when the extension is not enabled
+    // on the device, so it is queried unconditionally in getProperties().
+    // Feeds DeviceTraits::sm_count / core::sm_estimate().
+    uint32_t shader_sm_count() const { return m_shader_sm_count_; }
 
     // minStorageBufferOffsetAlignment (>= 1). A binding that points an SSBO
     // at a non-zero byte offset (the Slice/Split zero-copy range-view fast
@@ -1135,6 +1142,9 @@ class VulkanDevice {
     // deviceID from the loader's VkPhysicalDeviceProperties, kept so the
     // ICD-only fallback can match the ICD's own physical device to this one.
     uint32_t m_physical_device_id_ = 0;
+    // VK_NV_shader_sm_builtins shaderSMCount, 0 when the driver leaves the
+    // properties struct zeroed.
+    uint32_t m_shader_sm_count_ = 0;
     // Cached DeviceTraits for core/KernelSelect (filled after the logical
     // device exists, see the constructor).
     core::DeviceTraits device_traits_;

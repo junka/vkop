@@ -3109,6 +3109,46 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
     EXPECT_EQ(gemm_f8x8_split_k(64, 896, 4864, true), 2);
     EXPECT_EQ(gemm_f8x8_split_k(128, 1280, 4096, true), 1);
     EXPECT_EQ(gemm_f8x8_split_k(512, 1024, 512, true), 1);
+    // BK=32 path (K % 64 != 0): the `fixed` term doubles because the 32-wide
+    // stage runs twice the K tiles, which moves b3's K=4128 cells (512 rows,
+    // 128x64 tile, T=56) from ks=3 back to the measured ks=1.
+    EXPECT_EQ(gemm_f8x8_split_k(512, 896, 4128, false), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 896, 4128, true), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 896, 4128, false), 3); // T=14, kt=129
+    // An L20-class part (92 SMs) widens the wave budget to 2*92 / 3*92 slots:
+    // the same fits pick deeper splits where the larger device leaves the
+    // grid underfilled (fitted on the 62-row L20 sweep, clean-row mean regret
+    // 1.03 vs 1.08 with the fixed 96/144 budget).
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1024, 4096, false, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 896, 4864, false, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(1, 896, 4864, false, 92), 4);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 4096, 4096, false, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1536, 4096, false, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 896, 4864, false, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 896, 4128, false, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(512, 896, 4128, true, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 896, 4128, true, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(1, 151936, 4096, true, 92), 3);
+    EXPECT_EQ(gemm_f8x8_split_k(128, 1536, 4096, true, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(256, 896, 4864, false, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(64, 896, 4864, true, 92), 2);
+    EXPECT_EQ(gemm_f8x8_split_k(1, 4864, 896, false, 92), 1);
+    EXPECT_EQ(gemm_f8x8_split_k(4096, 4096, 4096, false, 92), 1);
+    // Dense fp16 split-K budget is SM-scaled too: slots=0 means 2*sm
+    // (96 on b3's 48 SMs, 184 on L20's 92 SMs).
+    EXPECT_EQ(gemm_f16_split_k(128, 4096, 4096, 0, 92), 5);
+    EXPECT_EQ(gemm_f16_split_k(512, 4096, 4096, 0, 92), 4);
+    EXPECT_EQ(gemm_f16_split_k(256, 4096, 4096, 0, 92), 2);
+    EXPECT_EQ(gemm_f16_split_k(2048, 4096, 4096, 0, 92), 1);
+    EXPECT_EQ(gemm_f16_split_k(512, 16384, 4096, 0, 92), 1);
+    EXPECT_EQ(gemm_f16_split_k(512, 13824, 5120, 0, 92), 2);
+    EXPECT_EQ(gemm_f16_split_k(128, 1024, 4096, 0, 92), 5);
+    EXPECT_EQ(gemm_f16_split_k(384, 5120, 4096, 0, 92), 3);
+    EXPECT_EQ(gemm_f16_split_k(640, 4096, 4096, 0, 92), 1);
+    EXPECT_EQ(gemm_f16_split_k(128, 151936, 4096, 0, 92), 2);
+    EXPECT_EQ(gemm_f16_split_k(128, 32768, 2048, 0, 92), 2);
+    EXPECT_EQ(gemm_f16_split_k(1024, 4096, 4096, 0, 92), 2);
+    EXPECT_EQ(gemm_f16_split_k(4096, 4096, 4096, 0, 92), 1);
     for (int M : {1, 128, 512, 2048})
         for (int N : {128, 896, 4096})
             for (int K : {512, 896, 4096}) {

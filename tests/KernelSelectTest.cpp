@@ -97,6 +97,20 @@ DeviceTraits traits_thor() {
     return t;
 }
 
+// L20-class: native discrete NVIDIA (device 0x26ba), 92 SMs reported through
+// VK_NV_shader_sm_builtins, and NO usable KHR cooperative matrix (the driver
+// only exposes the legacy VK_NV_cooperative_matrix and crashes in pipeline
+// creation on KHR-compiled coopmat SPIR-V), so traits.coopmat is false.
+DeviceTraits traits_l20() {
+    DeviceTraits t;
+    t.vendor_id = 0x10de;
+    t.device_id = 0x26ba;
+    t.driver_id = 4; // VK_DRIVER_ID_NVIDIA_PROPRIETARY
+    t.sm_count = 92;
+    t.unified_memory = false;
+    return t;
+}
+
 // A native unified-memory iGPU with coopmat but NO SINT8 tile: must stay
 // kGeneric, i.e. keep the W8A8 route opt-in.
 DeviceTraits traits_native_um_no_sint8() {
@@ -428,6 +442,38 @@ void test_profiles() {
     igpu.driver_id = 0; // native
     CHECK(device_profile_for(igpu).device_class == DeviceClass::kGeneric);
     CHECK(device_profile_for(igpu).fp16_min_m == 3);
+
+    // The L20 row: device 0x26ba without a usable KHR coopmat must land on the
+    // native-l20 profile, not on native-mma16 or the native-discrete wildcard.
+    const DeviceTraits l20_traits = traits_l20();
+    const DeviceProfile &l20 = device_profile_for(l20_traits);
+    CHECK(l20.device_class == DeviceClass::kNativeL20);
+    CHECK(l20.name == "native-l20");
+    CHECK(std::string(device_class_name(l20.device_class)) == "native-l20");
+    CHECK(l20.byte_min_m == 9);
+    CHECK(l20.fp16_min_m == 9);
+    CHECK(l20.wide_n == 6144);
+    CHECK(l20.fp16_wide_min_m == 7);
+    CHECK(l20.ks_target_blocks == 184); // 2 x 92 SMs
+    CHECK(l20.ksplit_floor == 32);
+    CHECK(l20.wide_threshold_w4 == 512);
+    CHECK(l20.wide_threshold_byte == 896);
+    CHECK(l20.wide_threshold_fp16 == 2048);
+    CHECK(l20.cache_resident_bytes == (96ull << 20));
+    CHECK(l20.attn_split_target_wgs == 256);
+    CHECK(l20.attn_flash_min_rows == 16);
+    CHECK(l20.attn_gqa_merge);
+    CHECK(l20.dp4a_ktile32);
+    // The same device WITH a KHR 16x16x16 coopmat still takes native-mma16:
+    // the L20 row is pinned to coopmat=0 and is not meant to shadow Ada.
+    DeviceTraits l20_mma = l20_traits;
+    l20_mma.coopmat = true;
+    l20_mma.coopmat_fp16_16x16x16 = true;
+    CHECK(device_profile_for(l20_mma).name == "native-mma16");
+    // Name -> enum round trip (CSV `class` column accepts the new label).
+    DeviceClass l20_cls = DeviceClass::kGeneric;
+    CHECK(device_class_from_name("native-l20", &l20_cls));
+    CHECK(l20_cls == DeviceClass::kNativeL20);
 }
 
 // The four Qwen3-2B decode GEMMs on the GTX 1070 profile, transB == 0.

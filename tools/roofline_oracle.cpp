@@ -225,6 +225,26 @@ void fill_preset(const std::string &name, DevicePreset &p) {
         p.traits.subgroup_rotate = true;
         p.traits.zero_init_wmem = true;
         p.traits.integer_dot_product_packed = false;
+    } else if (name == "nvidia-l20") {
+        // NVIDIA L20 (AD102-class, 92 SMs, 96 MiB L2, sm_89), observed through
+        // VK_NV_shader_sm_builtins (shaderSMCount 92, warpsPerSM 48) and
+        // vkGetPhysicalDeviceProperties (maxComputeSharedMemorySize 49152,
+        // maxComputeWorkGroupInvocations 1024, deviceID 0x26ba, driverID 4).
+        // The driver lists only VK_NV_cooperative_matrix (no KHR), and
+        // KHR-compiled coopmat SPIR-V crashes pipeline creation, so coopmat is
+        // false: the report shows the non-coopmat routes, like nvidia-generic.
+        p.name = "nvidia-l20";
+        p.traits.vendor_id = 0x10DE;
+        p.traits.device_id = 0x26ba;
+        p.traits.driver_id = 4;
+        p.traits.sm_count = 92;
+        p.traits.unified_memory = false;
+        p.traits.coopmat = false;
+        p.traits.subgroup_arithmetic = true;
+        p.traits.subgroup_size = 32;
+        p.traits.shader_float16 = true;
+        p.traits.storage_buffer_8bit = true;
+        p.traits.integer_dot_product_packed = true;
     } else if (name == "nvidia-generic") {
         // A discrete NVIDIA part whose coopmat listing we do not assert: the
         // report then shows the non-coop routes, which is the conservative
