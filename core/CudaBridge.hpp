@@ -342,7 +342,7 @@ struct AttnDecodeF16 {
     int causal = 0;
     // 0 = row kernel, 1 = tiled flash kernel. Also selects the grid: rows
     // gx = Hkv*qrows, gy = splits; flash gx = Hkv*ceil(qrows/BR), gy = splits
-    // with BR = (warps*ATTN_FLASH_R)/REP (computed in the bridge).
+    // with BR = (warps*ATTN_FLASH_M)/REP (computed in the bridge).
     int flash = 0;
 };
 
@@ -556,8 +556,8 @@ bool attn_decode_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
 bool attn_decode_fp8_available(VulkanDevice *dev);
 // Whether the tiled flash entry is present in this build's embedded PTX.
 bool attn_flash_available(VulkanDevice *dev);
-// Query rows per flash workgroup: ATTN_WARPS * ATTN_FLASH_R / ATTN_REP (32 at
-// the shipped constants: 16 at REP=2, 32 at REP=1). Pure arithmetic so the
+// Query rows per flash workgroup: ATTN_WARPS * ATTN_FLASH_M / ATTN_REP (64 at
+// the shipped constants: ATTN_FLASH_M=16 at REP=2). Pure arithmetic so the
 // caller's grid and the kernel agree.
 int attn_flash_br();
 
@@ -565,6 +565,15 @@ int attn_flash_br();
 // device. Pure arithmetic (no device state) so the plan can be tested, and the
 // caller must use the same answer for the grid and the partials.
 int attn_decode_splits(int Hkv, int L, int sms);
+// Split count for the tiled flash entry, whose workgroup owns a whole
+// `attn_flash_br()`-row tile: `units = Hkv * ceil(qrows / BR)` is already the
+// unsplit grid. One flash workgroup does far more work per KV row than a
+// decode workgroup and each output row writes its own partials, so splitting
+// past ~one block per SM slows it down (measured on b3: S=256 kv=512 is
+// 0.062 ms at 1 split vs 0.097 ms at 2, S=128 kv=2048 is 0.108 ms at 3).
+// Target one block per SM and never cut a slice below 256 KV rows (four
+// flash BC=64 tiles).
+int attn_flash_splits(int units, int L, int sms);
 
 // Records the single launch on `cmd` (splits > 1 folds the partials inside
 // the same kernel, serialized by the per-row counters in `cnt`; there is no
@@ -617,6 +626,7 @@ inline bool attn_decode_fp8_available(VulkanDevice *) { return false; }
 inline bool attn_flash_available(VulkanDevice *) { return false; }
 inline int attn_flash_br() { return 1; }
 inline int attn_decode_splits(int, int, int) { return 1; }
+inline int attn_flash_splits(int, int, int) { return 1; }
 inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
                             VkCommandBuffer) {}
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,

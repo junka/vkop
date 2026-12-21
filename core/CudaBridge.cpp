@@ -129,12 +129,12 @@ bool attn_ptx_present() { return false; }
 #ifndef VKOP_CUDA_ATTN_WARPS_VAL
 #define VKOP_CUDA_ATTN_WARPS_VAL 8
 #endif
-#ifndef VKOP_CUDA_ATTN_FLASH_R_VAL
-#define VKOP_CUDA_ATTN_FLASH_R_VAL 4
+#ifndef VKOP_CUDA_ATTN_FLASH_M_VAL
+#define VKOP_CUDA_ATTN_FLASH_M_VAL 16
 #endif
 constexpr int kAttnRep = VKOP_CUDA_ATTN_REP_VAL;
 constexpr int kAttnWarps = VKOP_CUDA_ATTN_WARPS_VAL;
-constexpr int kAttnFlashR = VKOP_CUDA_ATTN_FLASH_R_VAL;
+constexpr int kAttnFlashM = VKOP_CUDA_ATTN_FLASH_M_VAL;
 constexpr int kAttnD = 128;     // the kernel's one supported head_dim
 // Halves one lane owns; 32 lanes * 4 == a whole 128-wide row.
 constexpr int kAttnPer = kAttnD / 32;
@@ -1345,7 +1345,7 @@ bool attn_flash_available(VulkanDevice *dev) {
            m->attn_flash_f8_handle();
 }
 
-int attn_flash_br() { return kAttnWarps * kAttnFlashR / kAttnRep; }
+int attn_flash_br() { return kAttnWarps * kAttnFlashM / kAttnRep; }
 
 int attn_decode_splits(int Hkv, int L, int sms) {
     if (Hkv <= 0 || L <= 0 || sms <= 0) return 1;
@@ -1365,6 +1365,18 @@ int attn_decode_splits(int Hkv, int L, int sms) {
     constexpr int kMinRowsPerSlice = kAttnWarps * 2;
     const int target = sms * kBlocksPerSm;
     int want = (target + Hkv - 1) / Hkv;
+    if (want < 1) want = 1;
+    if (want > L / kMinRowsPerSlice) want = L / kMinRowsPerSlice;
+    if (want < 1) want = 1;
+    return want;
+}
+
+int attn_flash_splits(int units, int L, int sms) {
+    if (units <= 0 || L <= 0 || sms <= 0) return 1;
+    constexpr int kBlocksPerSm = 1;
+    constexpr int kMinRowsPerSlice = 256; // four BC=64 tiles
+    const int target = sms * kBlocksPerSm;
+    int want = target / units;
     if (want < 1) want = 1;
     if (want > L / kMinRowsPerSlice) want = L / kMinRowsPerSlice;
     if (want < 1) want = 1;

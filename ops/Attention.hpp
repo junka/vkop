@@ -2873,8 +2873,11 @@ class AttentionBuffer : public BufferFactory {
         const int br = use_flash ? cuda::attn_flash_br() : 1;
         const int tiles = use_flash ? (seq + br - 1) / br : seq;
         const int units = kv_heads * (tiles > 0 ? tiles : 1);
-        a.splits = cuda::attn_decode_splits(units, kv_len,
-                                            device_sm_estimate());
+        a.splits = use_flash
+                       ? cuda::attn_flash_splits(units, kv_len,
+                                                 device_sm_estimate())
+                       : cuda::attn_decode_splits(units, kv_len,
+                                                  device_sm_estimate());
         if (a.splits > 1) {
             const size_t need = (size_t)a.splits * (size_t)heads *
                                 (size_t)seq * (size_t)(head_dim + 2) *

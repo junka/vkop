@@ -229,6 +229,11 @@ TEST(CudaAttnRowFlash, CachelessFlashAndRow) {
     run(40, 40, false, true, true, 0, "cuda_flash");
     run(64, 130, true, false, true, 0, "cuda_flash");
     run(64, 130, false, false, true, 1, "cuda_flash");
+    // Flash with a multi-split KV slice (kv=1024, Hkv=8 -> 4 flashes of 256
+    // rows each) exercises the per-quad fused split combine in the tensor-core
+    // flash body.
+    run(64, 1024, true, false, true, 0, "cuda_flash");
+    run(64, 1024, false, true, true, 1, "cuda_flash");
     // Row form pinned with flash=0 (S > 1 uses the row kernel there).
     run(8, 130, false, false, false, 0, "cuda_row");
     run(8, 130, true, false, false, 0, "cuda_row");

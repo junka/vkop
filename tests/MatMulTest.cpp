@@ -3261,6 +3261,20 @@ TEST(MatMulTest, CudaAttnDecodeGates) {
     EXPECT_EQ(attn_decode_splits(8, 0, sms), 1);
     EXPECT_EQ(attn_decode_splits(8, 4096, 0), 1);
 
+    // Flash split plan: one block per SM, never a slice below four BC=64
+    // tiles (256 rows). A flash block already owns BR=64 query rows, so its
+    // grid is Hkv*tiles rather than Hkv*rows.
+    using vkop::cuda::attn_flash_splits;
+    EXPECT_EQ(attn_flash_splits(8, 4096, sms), 6);
+    EXPECT_EQ(attn_flash_splits(8, 2048, sms), 6);
+    EXPECT_EQ(attn_flash_splits(8, 512, sms), 2);
+    EXPECT_EQ(attn_flash_splits(8, 130, sms), 1);
+    EXPECT_EQ(attn_flash_splits(16, 4096, sms), 3);
+    EXPECT_EQ(attn_flash_splits(64, 4096, sms), 1);
+    EXPECT_EQ(attn_flash_splits(0, 4096, sms), 1);
+    EXPECT_EQ(attn_flash_splits(8, 0, sms), 1);
+    EXPECT_EQ(attn_flash_splits(8, 4096, 0), 1);
+
     // The kernel's one supported geometry. D=128 and rep=2 are compiled in
     // (VKOP_CUDA_ATTN_REP), so a shape outside them must be refused here --
     // the kernel has no runtime check and would read the wrong head.

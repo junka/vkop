@@ -58,12 +58,15 @@
 //
 //   * Tiled "flash" form (vkop_attn_flash_f16): one workgroup per (kv head,
 //     BR-query-row tile, KV slice) -- the CUDA counterpart of
-//     attention_flash.comp. Eight warps each own RPERW query rows of one kv
-//     head's GQA group; every K/V tile (BC = 16 rows) is staged once in shared
+//     attention_flash.comp. Eight warps each own one m16 tile (16 query
+//     (head, row) pairs of one kv head's GQA group); every K/V tile (BC = 64
+//     rows) is staged once in shared
 //     for all warps, so each K/V element is read once per BR*REP query rows
-//     instead of once per row. BR = ATTN_WARPS * ATTN_FLASH_R / ATTN_REP
-//     (32 query rows per block at REP=2). Accumulators/softmax state match
-//     the row form's math (log2 domain, fp32, chunked rescale).
+//     instead of once per row. QK^T and PV run on the tensor cores
+//     (mma.m16n8k16, ldmatrix staging), one m16 tile per warp;
+//     BR = ATTN_WARPS * ATTN_FLASH_M / ATTN_REP (64 query rows per block at
+//     REP=2). Accumulators/softmax state match the row form's math (log2
+//     domain, fp32, online rescale).
 //
 //   * Paged KV pool: the cache form's history rows come from a pool laid out
 //     [N_pages, 2, Hkv, 64, D] through a uint32 page table (page = table[j>>6],
@@ -107,22 +110,30 @@
 #ifndef ATTN_OUT_F16
 #define ATTN_OUT_F16 1
 #endif
-// Flash form: query rows of the GQA group owned by one warp. 4 x 8 warps = 32
-// query rows per workgroup (BR = 32 / ATTN_REP: 16 at rep 2, 32 at rep 1).
-#ifndef ATTN_FLASH_R
-#define ATTN_FLASH_R 4
+// Flash form: query (head, row) pairs per warp mma tile (m16n8k16 -> 16).
+// Each warp owns ATTN_FLASH_M pairs for the whole KV loop; the CTA owns
+// ATTN_WARPS * ATTN_FLASH_M pairs = ATTN_FLASH_BR query rows of the GQA group
+// (8 * 16 / 2 = 64 rows at rep 2).
+#ifndef ATTN_FLASH_M
+#define ATTN_FLASH_M 16
 #endif
 // Flash form: KV positions staged per shared-memory tile. Divides the 64-row
-// page, so a tile never straddles a page-table entry.
+// page.
 #ifndef ATTN_FLASH_BC
-#define ATTN_FLASH_BC 16
+#define ATTN_FLASH_BC 64
 #endif
+// Shared row stride for K/V staging, in halfs: head_dim + 16 bytes of bank
+// padding (8 halfs), so the 16-byte ldmatrix accesses across rows hit distinct
+// banks. Must stay a multiple of 8 halfs (16 B).
+#define ATTN_FLASH_STRIDE (ATTN_D + 8)
+#define ATTN_FLASH_STRIDE_H2 (ATTN_FLASH_STRIDE / 2)
+#define ATTN_FLASH_ROW_BYTES (ATTN_FLASH_STRIDE * 2)
 
 #define ATTN_THREADS (ATTN_WARPS * 32)
 // Halves one lane owns. 32 lanes * 4 == 128 == a whole row, so the row read is
 // one coalesced 256 B transaction per warp.
 #define ATTN_PER (ATTN_D / 32)
-#define ATTN_FLASH_BR (ATTN_WARPS * ATTN_FLASH_R / ATTN_REP)
+#define ATTN_FLASH_BR (ATTN_WARPS * ATTN_FLASH_M / ATTN_REP)
 
 namespace {
 
@@ -796,26 +807,143 @@ __device__ __forceinline__ void attn_decode_body(
 
 // ---------------------------------------------------------------------------
 // Tiled "flash" form: BR query rows of a kv head's GQA group per workgroup,
-// K/V staged in shared per BC-row tile. Warp w owns RPERW query rows; each lane
-// owns ATTN_PER head dims for every row it owns (the same lane-per-dim mapping
-// as the row form, so V reads and output stores are coalesced).
+// K/V staged in shared per BC-row tile, QK^T and PV on the tensor cores.
 //
-// Block row layout: the workgroup's rows are indexed g = 0 .. BR*REP-1, with
-// warp w owning g = w*RPERW + r. The (query head, query row) of g is
-//   h = hkv*REP + (g % REP),  s = row0 + (g / REP)
-// i.e. head varies fastest so a warp's RPERW rows cover consecutive query rows
-// of one head (REP=2, RPERW=4: rows s..s+1 of two heads).
+// Geometry: the block owns BR*REP query (head, row) pairs as one stacked
+// matrix M = BR*REP. Each warp owns one m16 tile (16 pairs = 8 consecutive
+// query rows of both heads), so ATTN_WARPS warps cover M = 128 at rep 2.
+// The KV tile is BC = 64 rows staged in shared (bank-padded stride).
+//
+//   * QK^T: A = Q m16 x k16 fragments are loaded once from global into
+//     registers (8 k16 chunks = 32 regs) before the KV loop; B = K^T uses
+//     ldmatrix.x2 (non-trans) on the [BC][D] K tile, which is already in the
+//     n-major fragment layout. mma.m16n8k16.f32.f16 for every n8 column group.
+//   * Softmax: the m16n8 accumulator layout puts each row's 8 columns of an
+//     n8 group in the 4 tig lanes of a quad, so row max / sum reduce with two
+//     shfl_xor(1,2) inside the quad -- no shared memory.
+//   * PV: the probability matrix P (m16 x BC) is already in the A fragment
+//     layout (the n8 pair of the score accumulators packs directly into the
+//     two k16 halves); V uses ldmatrix.x4.trans pairing two n8 D tiles.
 //
 // Fresh rows are addressed exactly like the row form but through the shared
 // staging; one designated block (split 0, tile 0) appends.
 // ---------------------------------------------------------------------------
-struct FlashShm {
-    __half2 k[ATTN_FLASH_BC][ATTN_D / 2];
-    __half2 v[ATTN_FLASH_BC][ATTN_D / 2];
+struct __align__(16) FlashShm {
+    __half2 k[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
+    __half2 v[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
 };
 
-#define FLASH_RPERW ATTN_FLASH_R
-#define FLASH_RTOT (ATTN_FLASH_BR * ATTN_REP)
+__device__ __forceinline__ unsigned fsh_smem_u32(const void *p) {
+    return (unsigned)__cvta_generic_to_shared(p);
+}
+__device__ __forceinline__ void fsh_ldsm_x2(unsigned (&r)[2], unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(a));
+}
+__device__ __forceinline__ void fsh_ldsm_x4_trans(unsigned (&r)[4],
+                                                  unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
+                 "{%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void fsh_mma_f16(float (&d)[4],
+                                            const unsigned (&a)[4],
+                                            const unsigned (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ unsigned fsh_half2_bits(__half2 h) {
+    union {
+        __half2 h;
+        unsigned u;
+    } v;
+    v.h = h;
+    return v.u;
+}
+__device__ __forceinline__ float fsh_quad_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    return v;
+}
+__device__ __forceinline__ float fsh_quad_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    return v;
+}
+
+// Split-K combine for one row owned by a 4-lane quad (tig = 0..3): each lane
+// owns 2 dims per n8 D tile (16 tiles -> 32 dims), so the quad writes the
+// whole 128-dim output row. The per-row ticket is broadcast with a per-group
+// shfl, and every lane in the warp calls it (pass `valid` so an invalid row's
+// group never bumps its counter).
+__device__ __forceinline__ void flash_combine_quad(const AttnArgs &a, int hq,
+                                                   int s, int tig) {
+    const int D = a.D;
+    const int PD = D + 2;
+    const int nrows = a.Hq * a.qrows;
+    const int row = hq * a.qrows + s;
+    volatile const float *vp = a.part;
+    float m_all = ATTN_M_INIT;
+    for (int sl = 0; sl < a.splits; ++sl)
+        m_all = fmaxf(m_all, vp[((size_t)sl * nrows + row) * PD + D]);
+    float l_all = 0.f;
+    float fin[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) fin[i] = 0.f;
+    for (int sl = 0; sl < a.splits; ++sl) {
+        const size_t base = ((size_t)sl * nrows + row) * PD;
+        const float m = vp[base + D];
+        if (m <= ATTN_M_INIT) continue;
+        const float wgt = exp2_approx(m - m_all);
+        l_all += vp[base + D + 1] * wgt;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            const int d = nt * 8 + 2 * tig;
+            fin[2 * nt] += vp[base + d] * wgt;
+            fin[2 * nt + 1] += vp[base + d + 1] * wgt;
+        }
+    }
+    const float inv = a.vscale / (l_all + 1e-30f);
+#if ATTN_OUT_F16
+    __half *o = reinterpret_cast<__half *>(a.out) +
+                (size_t)(s * a.y_row_off + hq * a.y_head_off);
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int d = nt * 8 + 2 * tig;
+        *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
+            fin[2 * nt] * inv, fin[2 * nt + 1] * inv);
+    }
+#else
+    float *o = a.out + (size_t)(s * a.y_row_off + hq * a.y_head_off);
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int d = nt * 8 + 2 * tig;
+        o[d] = fin[2 * nt] * inv;
+        o[d + 1] = fin[2 * nt + 1] * inv;
+    }
+#endif
+}
+
+__device__ __forceinline__ void flash_split_ticket(const AttnArgs &a, int hq,
+                                                   int s, int tig, bool valid) {
+    const int lane = threadIdx.x & 31;
+    const unsigned qmask = 0xFu << (lane & ~3);
+    const int row = hq * a.qrows + s;
+    unsigned old = 0;
+    if (valid && tig == 0) old = atomicAdd(&a.cnt[row], 1u);
+    // Per-quad mask: the combine branch below is per row (per quad), so other
+    // quads in the warp may be inside flash_combine_quad when this shfl runs.
+    old = __shfl_sync(qmask, old, lane & ~3);
+    if (valid && old == (unsigned)(a.splits - 1)) {
+        if (tig == 0) atomicExch(&a.cnt[row], 0u);
+        flash_combine_quad(a, hq, s, tig);
+    }
+}
 
 template <int MODE>
 __device__ __forceinline__ void attn_flash_body(
@@ -869,6 +997,8 @@ __device__ __forceinline__ void attn_flash_body(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
     const int hkv = blockIdx.x % a.Hkv;
     const int tile = blockIdx.x / a.Hkv;
     const int sl = blockIdx.y;
@@ -888,46 +1018,68 @@ __device__ __forceinline__ void attn_flash_body(
         }
     }
 
-    const int d0 = lane * ATTN_PER;
-
-    // Each warp's query rows: g = warp*RPERW + r.
-    int qh[FLASH_RPERW];
-    int qs[FLASH_RPERW];
-    float qr[FLASH_RPERW][ATTN_PER];
-    float m_run[FLASH_RPERW], l_run[FLASH_RPERW];
-    float acc[FLASH_RPERW][ATTN_PER];
     const unsigned char *qbytes = reinterpret_cast<const unsigned char *>(q_);
-#pragma unroll
-    for (int r = 0; r < FLASH_RPERW; ++r) {
-        const int g = warp * FLASH_RPERW + r;
-        qh[r] = hkv * ATTN_REP + (g % ATTN_REP);
-        qs[r] = row0 + (g / ATTN_REP);
-        m_run[r] = ATTN_M_INIT;
-        l_run[r] = 0.f;
-#pragma unroll
-        for (int e = 0; e < ATTN_PER; ++e)
-            acc[r][e] = 0.f;
-        const bool valid = qs[r] < a.qrows;
-        const int qbase = (valid ? qs[r] : 0) * a.q_row_off + qh[r] * a.q_head_off + d0;
+    // Load a half2 of Q for pair g (0..BR*REP-1) at dim koff (even). Invalid
+    // query rows and pairs past qrows read as zero.
+    auto load_q2 = [&](int g, int koff) -> unsigned {
+        const int qs = row0 + g / ATTN_REP;
+        if (qs >= a.qrows) return 0u;
+        const int qh = hkv * ATTN_REP + (g % ATTN_REP);
+        const size_t base =
+            (size_t)qs * a.q_row_off + (size_t)qh * a.q_head_off + koff;
         if constexpr (MODE == 2) {
-            const unsigned char *qp = qbytes + qbase;
-#pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                qr[r][e] = valid ? e4m3_decode_bits(__ldg(qp + e)) : 0.f;
+            const unsigned char *p = qbytes + base;
+            const unsigned short w =
+                __ldg(reinterpret_cast<const unsigned short *>(p));
+            const float2 f = e4m3x2_decode(w);
+            return fsh_half2_bits(__floats2half2_rn(f.x, f.y));
         } else {
-            const __half *qp = reinterpret_cast<const __half *>(q_) + qbase;
-#pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                qr[r][e] = valid ? __half2float(__ldg(qp + e)) : 0.f;
+            const __half *p =
+                reinterpret_cast<const __half *>(q_) + base;
+            return fsh_half2_bits(__ldg(reinterpret_cast<const __half2 *>(p)));
         }
+    };
+
+    // This lane's two m16 rows (gid and gid+8) inside the warp's tile.
+    const int g0 = warp * ATTN_FLASH_M + gid;
+    const int g1 = g0 + 8;
+    const int qs0 = row0 + g0 / ATTN_REP;
+    const int qs1 = row0 + g1 / ATTN_REP;
+    const int qh0 = hkv * ATTN_REP + (g0 % ATTN_REP);
+    const int qh1 = hkv * ATTN_REP + (g1 % ATTN_REP);
+    const bool valid0 = qs0 < a.qrows;
+    const bool valid1 = qs1 < a.qrows;
+    const int lim0 = a.causal ? ((a.L - a.qrows) + qs0) : 0x7fffffff;
+    const int lim1 = a.causal ? ((a.L - a.qrows) + qs1) : 0x7fffffff;
+
+    // Q A-fragments: one m16k16 per k16 chunk (D / 16 = 8 chunks), held in
+    // registers for the whole KV loop.
+    unsigned qf[ATTN_D / 16][4];
+#pragma unroll
+    for (int kk = 0; kk < ATTN_D / 16; ++kk) {
+        const int k0 = kk * 16 + 2 * tig;
+        qf[kk][0] = load_q2(g0, k0);
+        qf[kk][1] = load_q2(g1, k0);
+        qf[kk][2] = load_q2(g0, k0 + 8);
+        qf[kk][3] = load_q2(g1, k0 + 8);
     }
+
+    float m_run0 = ATTN_M_INIT, l_run0 = 0.f;
+    float m_run1 = ATTN_M_INIT, l_run1 = 0.f;
+    float acc[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[nt][c] = 0.f;
 
     __shared__ FlashShm shm;
     const int HW = a.D / 2; // half2 words per row
-    // Cooperative tile load: each thread copies whole half2 words for both K
-    // and V of the tile's BC logical KV rows.
-    const int elems = ATTN_FLASH_BC * HW;
+    const unsigned kbase = fsh_smem_u32(&shm.k[0][0]);
+    const unsigned vbase = fsh_smem_u32(&shm.v[0][0]);
+
     for (int t0 = j0; t0 < j1; t0 += ATTN_FLASH_BC) {
+        // ---- cooperative K/V tile staging ----
+        const int elems = ATTN_FLASH_BC * HW;
         for (int i = tid; i < elems; i += ATTN_THREADS) {
             const int rr = i / HW;
             const int w = i - rr * HW;
@@ -1008,130 +1160,203 @@ __device__ __forceinline__ void attn_flash_body(
         }
         __syncthreads();
 
-        // Score the tile for each owned query row (online softmax, log2 domain).
-        const int tn = min(ATTN_FLASH_BC, j1 - t0);
-        float sc[FLASH_RPERW][ATTN_FLASH_BC];
+        // ---- QK^T: scores m16 x BC ----
+        float sc[ATTN_FLASH_BC / 8][4];
 #pragma unroll
-        for (int r = 0; r < FLASH_RPERW; ++r) {
-            const bool row_ok = qs[r] < a.qrows;
-            const int lim =
-                a.causal ? ((a.L - a.qrows) + qs[r]) : 0x7fffffff;
+        for (int j = 0; j < ATTN_FLASH_BC / 8; ++j)
 #pragma unroll
-            for (int c = 0; c < ATTN_FLASH_BC; ++c) {
-                if (!row_ok || c >= tn) {
-                    sc[r][c] = -INFINITY;
-                    continue;
-                }
-                const int j = t0 + c;
-                float dot = 0.f;
+            for (int c = 0; c < 4; ++c) sc[j][c] = 0.f;
 #pragma unroll
-                for (int e = 0; e < ATTN_PER; ++e) {
-                    const int w = (d0 + e) >> 1;
-                    const int hi = (d0 + e) & 1;
-                    const __half2 kk = shm.k[c][w];
-                    const float kf = hi ? __half2float(__high2half(kk))
-                                        : __half2float(__low2half(kk));
-                    dot += qr[r][e] * kf;
-                }
-                dot = warp_sum(dot) * a.scale;
-                if (a.has_mask) {
-                    const float mv =
-                        (lane == 0)
-                            ? __half2float(__ldg(a.mask + (size_t)qs[r] * a.L + j))
-                            : 0.f;
-                    dot += __shfl_sync(0xffffffffu, mv, 0);
-                }
-                sc[r][c] = (j > lim) ? -INFINITY : dot * ATTN_LOG2E;
+        for (int kk = 0; kk < ATTN_D / 16; ++kk) {
+            const int chunk = kk * 2 + ((lane >> 3) & 1);
+#pragma unroll
+            for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
+                const int row = j * 8 + (lane & 7);
+                const unsigned addr =
+                    kbase + (unsigned)(row * ATTN_FLASH_ROW_BYTES + chunk * 16);
+                unsigned b[2];
+                fsh_ldsm_x2(b, addr);
+                fsh_mma_f16(sc[j], qf[kk], b);
             }
         }
-        // One online-softmax step over the whole tile.
+
+        // ---- online softmax in log2 domain ----
 #pragma unroll
-        for (int r = 0; r < FLASH_RPERW; ++r) {
-            float tm = ATTN_M_INIT;
-#pragma unroll
-            for (int c = 0; c < ATTN_FLASH_BC; ++c)
-                tm = fmaxf(tm, sc[r][c]);
-            const float m_new = fmaxf(m_run[r], tm);
-            const float alpha = exp2_approx(m_run[r] - m_new);
-            float p[ATTN_FLASH_BC];
-            float lsum = 0.f;
-#pragma unroll
-            for (int c = 0; c < ATTN_FLASH_BC; ++c) {
-                p[c] = exp2_approx(sc[r][c] - m_new);
-                lsum += p[c];
+        for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
+            const int jc = t0 + j * 8 + 2 * tig;
+            float mask0a = 0.f, mask0b = 0.f, mask1a = 0.f, mask1b = 0.f;
+            if (a.has_mask) {
+                if (valid0 && jc < a.L)
+                    mask0a = __half2float(
+                        __ldg(a.mask + (size_t)qs0 * a.L + jc));
+                if (valid0 && jc + 1 < a.L)
+                    mask0b = __half2float(
+                        __ldg(a.mask + (size_t)qs0 * a.L + jc + 1));
+                if (valid1 && jc < a.L)
+                    mask1a = __half2float(
+                        __ldg(a.mask + (size_t)qs1 * a.L + jc));
+                if (valid1 && jc + 1 < a.L)
+                    mask1b = __half2float(
+                        __ldg(a.mask + (size_t)qs1 * a.L + jc + 1));
             }
-            l_run[r] = l_run[r] * alpha + lsum;
-            m_run[r] = m_new;
+            auto eval = [&](float dot, bool rv, int lim, float madd,
+                            int jcol) -> float {
+                if (!rv || jcol >= j1) return -INFINITY;
+                if (a.causal && jcol > lim) return -INFINITY;
+                const float x = dot * a.scale + madd;
+                return x * ATTN_LOG2E;
+            };
+            sc[j][0] = eval(sc[j][0], valid0, lim0, mask0a, jc);
+            sc[j][1] = eval(sc[j][1], valid0, lim0, mask0b, jc + 1);
+            sc[j][2] = eval(sc[j][2], valid1, lim1, mask1a, jc);
+            sc[j][3] = eval(sc[j][3], valid1, lim1, mask1b, jc + 1);
+        }
+        float mx0 = ATTN_M_INIT, mx1 = ATTN_M_INIT;
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                acc[r][e] *= alpha;
-            // P.V over the tile rows: each lane owns dims d0..d0+3.
+        for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
+            mx0 = fmaxf(mx0, fmaxf(sc[j][0], sc[j][1]));
+            mx1 = fmaxf(mx1, fmaxf(sc[j][2], sc[j][3]));
+        }
+        mx0 = fsh_quad_max(mx0);
+        mx1 = fsh_quad_max(mx1);
+        const float mn0 = fmaxf(m_run0, mx0);
+        const float mn1 = fmaxf(m_run1, mx1);
+        const float alpha0 = exp2_approx(m_run0 - mn0);
+        const float alpha1 = exp2_approx(m_run1 - mn1);
+        float ls0 = 0.f, ls1 = 0.f;
 #pragma unroll
-            for (int c = 0; c < ATTN_FLASH_BC; ++c) {
-                const float pc = p[c];
-                if (pc == 0.f) continue;
+        for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
+            sc[j][0] = exp2_approx(sc[j][0] - mn0);
+            sc[j][1] = exp2_approx(sc[j][1] - mn0);
+            sc[j][2] = exp2_approx(sc[j][2] - mn1);
+            sc[j][3] = exp2_approx(sc[j][3] - mn1);
+            ls0 += sc[j][0] + sc[j][1];
+            ls1 += sc[j][2] + sc[j][3];
+        }
+        ls0 = fsh_quad_sum(ls0);
+        ls1 = fsh_quad_sum(ls1);
+        l_run0 = l_run0 * alpha0 + ls0;
+        l_run1 = l_run1 * alpha1 + ls1;
+        m_run0 = mn0;
+        m_run1 = mn1;
 #pragma unroll
-                for (int e = 0; e < ATTN_PER; e += 2) {
-                    const int w = (d0 + e) >> 1;
-                    const __half2 vv = shm.v[c][w];
-                    acc[r][e] += pc * __half2float(__low2half(vv));
-                    acc[r][e + 1] += pc * __half2float(__high2half(vv));
-                }
+        for (int nt = 0; nt < 16; ++nt) {
+            acc[nt][0] *= alpha0;
+            acc[nt][1] *= alpha0;
+            acc[nt][2] *= alpha1;
+            acc[nt][3] *= alpha1;
+        }
+
+        // ---- PV: P (m16 x BC) times V (BC x 128) ----
+#pragma unroll
+        for (int q = 0; q < ATTN_FLASH_BC / 16; ++q) {
+            unsigned ap[4];
+            ap[0] = fsh_half2_bits(__floats2half2_rn(sc[2 * q][0], sc[2 * q][1]));
+            ap[1] = fsh_half2_bits(__floats2half2_rn(sc[2 * q][2], sc[2 * q][3]));
+            ap[2] = fsh_half2_bits(
+                __floats2half2_rn(sc[2 * q + 1][0], sc[2 * q + 1][1]));
+            ap[3] = fsh_half2_bits(
+                __floats2half2_rn(sc[2 * q + 1][2], sc[2 * q + 1][3]));
+            const int krow = q * 16 + (lane & 15);
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int group = 2 * p + ((lane >> 4) & 1);
+                const unsigned addr =
+                    vbase + (unsigned)(krow * ATTN_FLASH_ROW_BYTES + group * 16);
+                unsigned r[4];
+                fsh_ldsm_x4_trans(r, addr);
+                const unsigned b0[2] = {r[0], r[1]};
+                const unsigned b1[2] = {r[2], r[3]};
+                fsh_mma_f16(acc[2 * p], ap, b0);
+                fsh_mma_f16(acc[2 * p + 1], ap, b1);
             }
         }
         __syncthreads();
     }
 
-    // Store: output or partials.
-#pragma unroll
-    for (int r = 0; r < FLASH_RPERW; ++r) {
-        if (qs[r] >= a.qrows) continue;
-        const int s = qs[r];
-        const int hq = qh[r];
-        if (a.splits == 1) {
-            const float inv = a.vscale / (l_run[r] + 1e-30f);
+    // ---- store ----
+    const int PD = a.D + 2;
+    const int nrows = a.Hq * a.qrows;
+    if (a.splits == 1) {
+        if (valid0) {
+            const float inv = a.vscale / (l_run0 + 1e-30f);
 #if ATTN_OUT_F16
             __half *o = reinterpret_cast<__half *>(a.out) +
-                        (size_t)(s * a.y_row_off + hq * a.y_head_off + d0);
+                        (size_t)(qs0 * a.y_row_off + qh0 * a.y_head_off);
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; e += 2)
-                *reinterpret_cast<__half2 *>(o + e) =
-                    __floats2half2_rn(acc[r][e] * inv, acc[r][e + 1] * inv);
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
+                    acc[nt][0] * inv, acc[nt][1] * inv);
+            }
 #else
             float *o = a.out +
-                       (size_t)(s * a.y_row_off + hq * a.y_head_off + d0);
+                       (size_t)(qs0 * a.y_row_off + qh0 * a.y_head_off);
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                o[e] = acc[r][e] * inv;
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                o[d] = acc[nt][0] * inv;
+                o[d + 1] = acc[nt][1] * inv;
+            }
 #endif
-        } else {
-            const int row = hq * a.qrows + s;
-            float *base =
-                a.part + ((size_t)sl * (size_t)(a.Hq * a.qrows) + row) *
-                             (size_t)(a.D + 2);
+        }
+        if (valid1) {
+            const float inv = a.vscale / (l_run1 + 1e-30f);
+#if ATTN_OUT_F16
+            __half *o = reinterpret_cast<__half *>(a.out) +
+                        (size_t)(qs1 * a.y_row_off + qh1 * a.y_head_off);
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                base[d0 + e] = acc[r][e];
-            if (lane == 0) {
-                // Partials are in the log2 domain, the same convention as the
-                // row form (combine folds with exp2).
-                base[a.D] = m_run[r];
-                base[a.D + 1] = l_run[r];
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
+                    acc[nt][2] * inv, acc[nt][3] * inv);
+            }
+#else
+            float *o = a.out +
+                       (size_t)(qs1 * a.y_row_off + qh1 * a.y_head_off);
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                o[d] = acc[nt][2] * inv;
+                o[d + 1] = acc[nt][3] * inv;
+            }
+#endif
+        }
+    } else {
+        if (valid0) {
+            const int row = qh0 * a.qrows + qs0;
+            float *base =
+                a.part + ((size_t)sl * (size_t)nrows + row) * (size_t)PD;
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                base[d] = acc[nt][0];
+                base[d + 1] = acc[nt][1];
+            }
+            if (tig == 0) {
+                base[a.D] = m_run0;
+                base[a.D + 1] = l_run0;
             }
         }
-    }
-    if (a.splits > 1) {
-        // Fused split-K combine: every warp owns its rows' partials, so each
-        // warp fences and tickets its own rows (no block-wide barrier). Fence
-        // first, then sync, so every lane's partial is visible before the
-        // counter bump.
+        if (valid1) {
+            const int row = qh1 * a.qrows + qs1;
+            float *base =
+                a.part + ((size_t)sl * (size_t)nrows + row) * (size_t)PD;
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const int d = nt * 8 + 2 * tig;
+                base[d] = acc[nt][2];
+                base[d + 1] = acc[nt][3];
+            }
+            if (tig == 0) {
+                base[a.D] = m_run1;
+                base[a.D + 1] = l_run1;
+            }
+        }
         __threadfence();
         __syncwarp();
-#pragma unroll
-        for (int r = 0; r < FLASH_RPERW; ++r) {
-            if (qs[r] >= a.qrows) continue;
-            split_ticket(a, qh[r], qs[r]);
-        }
+        flash_split_ticket(a, qh0, qs0, tig, valid0);
+        flash_split_ticket(a, qh1, qs1, tig, valid1);
     }
 }
 
