@@ -8,7 +8,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # flatbuffers runtime headers (model/generated/flatbuffers/*.h) are committed, so
 # building does NOT require flatc to be installed. When flatc IS available, the
 # custom target below regenerates the header from model/vkop_model.fbs.
-find_program(FLATC flatc)
+# Cross builds (Android) must not run the host flatc into the source tree:
+# the generated header and Python bindings are committed, and a cross build
+# should be reproducible without host tools.
+if(ANDROID)
+    set(FLATC "")
+else()
+    find_program(FLATC flatc)
+endif()
 
 set(FBS_SCHEMA ${CMAKE_CURRENT_SOURCE_DIR}/vkop_model.fbs)
 set(FBS_GENERATED_HEADER ${CMAKE_CURRENT_SOURCE_DIR}/generated/vkop_model_generated.h)

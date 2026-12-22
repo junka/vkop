@@ -27,7 +27,7 @@
 #include <vector>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__x86_64__) || defined(__amd64)
+#elif (defined(__x86_64__) || defined(__amd64)) && !defined(__ANDROID__)
 #include <immintrin.h>
 #endif
 
@@ -508,7 +508,7 @@ class alignas(128) ITensor {
                          : [h] "r"(h)
                          : "h0", "s0");
         return f;
-#elif defined(__x86_64__) || defined(__amd64)
+#elif (defined(__x86_64__) || defined(__amd64)) && !defined(__ANDROID__)
         return _cvtsh_ss(h);
 #else
         uint32_t sign = (static_cast<uint32_t>(h) & 0x8000) << 16;
@@ -555,7 +555,7 @@ class alignas(128) ITensor {
             : "w"(f)
             :);
         return r;
-#elif defined(__x86_64__) || defined(__amd64)
+#elif (defined(__x86_64__) || defined(__amd64)) && !defined(__ANDROID__)
         return _cvtss_sh(f, 0);
 #else
         uint32_t x;

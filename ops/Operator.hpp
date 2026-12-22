@@ -1099,22 +1099,22 @@ class Operator {
     using SupportedTypes = std::tuple<float, uint16_t, int, int64_t, int8_t>;
     template <typename Func>
     void dispatch_by_dtype(const std::type_info &dtype, Func &&func) {
-        bool dispatched = false;
-
-        std::apply(
-            [&](auto... types) {
-                (([&] {
-                     using T = decltype(types);
-                     if (dtype == typeid(T)) {
-                         func.template operator()<T>(T{});
-                         dispatched = true;
-                     }
-                 }()),
-                 ...);
-            },
-            SupportedTypes{});
-
-        if (!dispatched) {
+        // Written as an if-chain rather than std::apply over SupportedTypes:
+        // NDK r27's clang 18 crashes (SIGSEGV in the frontend) on the
+        // std::apply + fold-expression + templated-lambda form this used to
+        // be. The set of types is the same one SupportedTypes names, and
+        // operator() is instantiated with the same T.
+        if (dtype == typeid(float)) {
+            func.template operator()<float>(float{});
+        } else if (dtype == typeid(uint16_t)) {
+            func.template operator()<uint16_t>(uint16_t{});
+        } else if (dtype == typeid(int)) {
+            func.template operator()<int>(int{});
+        } else if (dtype == typeid(int64_t)) {
+            func.template operator()<int64_t>(int64_t{});
+        } else if (dtype == typeid(int8_t)) {
+            func.template operator()<int8_t>(int8_t{});
+        } else {
             throw std::runtime_error("Unsupported dtype: " +
                                      std::string(dtype.name()));
         }

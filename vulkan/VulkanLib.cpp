@@ -14,6 +14,9 @@ VulkanLib::VulkanLib() {
         lib_ = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!lib_ && getenv("DYLD_FALLBACK_LIBRARY_PATH") == nullptr)
         lib_ = dlopen("/usr/local/lib/libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+#elif defined(__ANDROID__)
+    // Android ships the loader as libvulkan.so (no versioned .so.1 symlink).
+    lib_ = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
 #elif defined __linux__
     lib_ = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib_)
@@ -37,8 +40,19 @@ VulkanLib::VulkanLib() {
         return;
     }
 
+    // Some platform loaders (older Android libvulkan.so) export only the
+    // core Vulkan 1.0 entry points as symbols; newer ones are reachable
+    // through vkGetInstanceProcAddr(VK_NULL_HANDLE, name). Try the symbol
+    // first, then that fallback, so a newer function missing on an older
+    // loader stays nullptr instead of reading uninitialized.
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        get_proc_address("vkGetInstanceProcAddr"));
 #define PFN(name)                                                              \
     name = reinterpret_cast<PFN_##name>(get_proc_address(#name));              \
+    if ((name) == nullptr && gipa != nullptr) {                                \
+        name = reinterpret_cast<PFN_##name>(                                   \
+            gipa(VK_NULL_HANDLE, #name));                                      \
+    }                                                                          \
     assert((name) != nullptr);
     VK_FUNCTION_LIST
 #undef PFN

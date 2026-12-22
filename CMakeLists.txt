@@ -34,7 +34,11 @@ if(CCACHE)
         endif()
     endif()
 endif(CCACHE)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(ANDROID)
+    # NDK targets do not enable f16c on x86_64 nor fp16 arith on armv8-a;
+    # core/Tensor.hpp uses the portable conversion path on Android.
+    set(FP16_CXX_FLAGS "")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set(FP16_CXX_FLAGS "-mf16c")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(FP16_CXX_FLAGS "-march=armv8.2-a+fp16")
@@ -126,7 +130,21 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Od /Zi /W3 /fp:fast /utf-8 /bigobj")
 # the project; the suite is memory-bound, so keep the job count around 6.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /FS /MP")
 else()
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0 -g -Wall -Wextra -Werror -fno-omit-frame-pointer ${FP16_CXX_FLAGS}")
+if(ANDROID)
+    # Device builds are shipped by Gradle in Release; -O0 makes inference
+    # host-side loops (sampling, embedding lookup, chat rendering) far too slow.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -g -Wall -Wextra -Werror -fno-omit-frame-pointer ${FP16_CXX_FLAGS}")
+else()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0 -g -Wall -Wextra -Werror -fno-omit-frame-pointer ${FP16_CXX_FLAGS}")
+endif()
+if(ANDROID AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # NDK clang adds warnings over GCC that the existing codebase trips:
+    # unused-private-field (same suppression as the Apple clang branch) and
+    # unused-command-line-argument from the SDK's own flag assembly.
+    string(APPEND CMAKE_CXX_FLAGS " -Wno-unused-command-line-argument")
+    string(APPEND CMAKE_CXX_FLAGS " -Wno-unused-private-field")
+    string(APPEND CMAKE_CXX_FLAGS " -Wno-unused-lambda-capture")
+endif()
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # Warnings clang adds over GCC that the codebase (and vendored VMA /
     # Vulkan headers) trip everywhere — -Werror from GCC's perspective is
@@ -274,7 +292,7 @@ else()
     find_package(Vulkan REQUIRED)
 endif()
 include_directories(${Vulkan_INCLUDE_DIRS})
-include_directories(${CMAKE_SOURCE_DIR})
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 # Source files
 file(GLOB_RECURSE SRC_FILES vulkan/*.cpp ops/*.cpp core/*.cpp)
@@ -285,6 +303,8 @@ file(GLOB_RECURSE SRC_FILES vulkan/*.cpp ops/*.cpp core/*.cpp)
 list(FILTER SRC_FILES EXCLUDE REGEX "/core/[^/]*Check\\.cpp$")
 file(GLOB_RECURSE ALL_SOURCE_FILES vulkan/*.cpp vulkan/*.hpp ops/*.cpp core/*.cpp ops/*.hpp core/*.hpp)
 
+option(VKOP_BUILD_SHADERS "Compile shaders and build the SPIR-V archive (needs glslc and Python 3)" ON)
+if(VKOP_BUILD_SHADERS)
 if(DEFINED GLSLC_EXECUTABLE)
     if(EXISTS ${GLSLC_EXECUTABLE})
         message(STATUS "Using custom glslc executable: ${GLSLC_EXECUTABLE}")
@@ -311,7 +331,7 @@ endif()
 message(STATUS "Found glslc: ${GLSLC_EXECUTABLE}")
 
 # Shader compilation
-set(SHADER_DIR ${CMAKE_SOURCE_DIR}/shaders)
+set(SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/shaders)
 set(SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(GLOB_RECURSE SHADER_FILES ${SHADER_DIR}/*.comp ${SHADER_DIR}/*.vert)
 # Exclude shared #include-only headers in shaders/common/ from standalone
@@ -2496,7 +2516,7 @@ if(VKOP_SPIRV_OPT)
                 COMMAND ${CMAKE_COMMAND}
                     -DSRC=${_src} -DDST=${_dst}
                     -DSPIRV_OPT=${VKOP_SPIRV_OPT_EXECUTABLE}
-                    -P ${CMAKE_SOURCE_DIR}/cmake/spirv_opt_one.cmake
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spirv_opt_one.cmake
                 DEPENDS ${_src}
                 COMMENT "spirv-opt -O ${_key}"
                 VERBATIM)
@@ -2532,13 +2552,22 @@ endif()
 add_custom_command(
     OUTPUT ${VKOP_SHADER_ARCHIVE_FILE}
     COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/tools/spv_to_archive.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/spv_to_archive.py
         ${ARCHIVE_CLI_ARGS}
-    DEPENDS ${ARCHIVE_DEPS} ${CMAKE_SOURCE_DIR}/tools/spv_to_archive.py
+    DEPENDS ${ARCHIVE_DEPS} ${CMAKE_CURRENT_SOURCE_DIR}/tools/spv_to_archive.py
     COMMENT "Packing SPIR-V shaders into vkop_shaders.bin archive"
 )
 add_custom_target(shader_archive ALL DEPENDS ${VKOP_SHADER_ARCHIVE_FILE})
 add_dependencies(shader_archive compile_shaders)
+else()
+# Android/NDK builds ship the SPIR-V inside each model's .vkopbin and do not
+# have glslc or Python on the target build side; keep the target names so the
+# rest of the CMake graph resolves.
+message(STATUS "VKOP_BUILD_SHADERS=OFF: skipping shader compilation and archive")
+add_custom_target(compile_shaders)
+add_custom_target(shader_archive)
+set(VKOP_SHADER_ARCHIVE_FILE "")
+endif()
 
 
 # Metal bridges between Vulkan submits (Apple only; elsewhere the headers'
@@ -2985,8 +3014,10 @@ endif()
 
 # Compiling the SPIR-V is not a dependency of the library (no shader bytes are
 # linked in), but the archive below consumes it, and shader_archive is ALL.
-add_custom_target(compile_shaders DEPENDS ${SPIRV_OUTPUTS})
-add_dependencies(vkop compile_shaders)
+if(VKOP_BUILD_SHADERS)
+    add_custom_target(compile_shaders DEPENDS ${SPIRV_OUTPUTS})
+    add_dependencies(vkop compile_shaders)
+endif()
 
 # FlatBuffers: generated schema header + vendored runtime headers live under
 # model/generated. SYSTEM so -Wall/-Wextra/-Werror skip third-party code.
@@ -3044,9 +3075,14 @@ option(USE_VALIDATION_LAYERS "Enable validation layers" OFF)
 option(USE_DEBUG_LAYERS "Enable debug layers" OFF)
 option(USE_MEASURE_TIME "Enable measuring time" OFF)
 option(USE_VMA "Enable usage of Vulkan Memory Allocator" OFF)
-option(ENABLE_EXAMPLE "Enable example" ON)
-option(ENABLE_BENCHMARK "Enable benchmark" ON)
-option(ENABLE_TESTS "Enable testing" ON)
+if(ANDROID)
+    set(VKOP_HOST_TOOLS_DEFAULT OFF)
+else()
+    set(VKOP_HOST_TOOLS_DEFAULT ON)
+endif()
+option(ENABLE_EXAMPLE "Enable example" ${VKOP_HOST_TOOLS_DEFAULT})
+option(ENABLE_BENCHMARK "Enable benchmark" ${VKOP_HOST_TOOLS_DEFAULT})
+option(ENABLE_TESTS "Enable testing" ${VKOP_HOST_TOOLS_DEFAULT})
 option(ENABLE_CUDA_LAUNCH "Enable cuda kernel launch" OFF)
 # CUDA bridge (VK_NV_cuda_kernel_launch): cp.async GEMM kernels run inside the
 # Vulkan graph to reach the tensor-core ceiling coopMatLoad's synchronous
@@ -3058,12 +3094,13 @@ option(VKOP_CUDA_BRIDGE "Enable the VK_NV_cuda_kernel_launch GEMM bridge" OFF)
 # added under `if (ENABLE_LLM_CHAT)` before that block, and a fresh configure
 # read the still-undefined option as OFF there (llm_chat then failed to link
 # with "library 'tokenizer' not found").
-option(ENABLE_LLM_CHAT "Build the LLM conversational driver (llm_chat)" ON)
+option(ENABLE_LLM_CHAT "Build the LLM conversational driver (llm_chat)" ${VKOP_HOST_TOOLS_DEFAULT})
 option(USE_PLATFORM_WAYLAND "Enable Wayland" OFF)
 # Auto-enable XCB and XLIB on Linux — virtually all desktop systems have X11
 # and Vulkan loader enumerates VK_KHR_xcb_surface / VK_KHR_xlib_surface.
 # GLFW on Linux picks XCB (see glfwGetRequiredInstanceExtensions output).
-if(UNIX AND NOT APPLE)
+# Android defines __linux__ too, but its WSI is VK_KHR_android_surface.
+if(UNIX AND NOT APPLE AND NOT ANDROID)
     option(USE_PLATFORM_XCB "Enable XCB" ON)
     option(USE_PLATFORM_XLIB "Enable XLIB" ON)
 else()
@@ -3071,7 +3108,11 @@ else()
     option(USE_PLATFORM_XLIB "Enable XLIB" OFF)
 endif()
 option(USE_PLATFORM_WIN32 "Enable WIN32" OFF)
-option(USE_PLATFORM_ANDROID "Enable ANDROID" OFF)
+if(ANDROID)
+    option(USE_PLATFORM_ANDROID "Enable ANDROID" ON)
+else()
+    option(USE_PLATFORM_ANDROID "Enable ANDROID" OFF)
+endif()
 option(USE_PLATFORM_METAL "Enable Metal" OFF)
 
 if(USE_VALIDATION_LAYERS)
@@ -3150,7 +3191,9 @@ endif()
 # Pulled in as a subdirectory its project() is locally scoped and
 # enable_testing() is a no-op (the top level already called it), so its
 # tokenizer_test joins the top-level ctest cleanly either way.
-if (ENABLE_LLM_CHAT AND EXISTS ${CMAKE_SOURCE_DIR}/llm/tokenizer/CMakeLists.txt)
+# Android builds also need the tokenizer target (the app's JNI library links
+# it) even though the host-only llm_chat/llm_serve executables default off.
+if ((ENABLE_LLM_CHAT OR ANDROID) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer/CMakeLists.txt)
     add_subdirectory(llm/tokenizer llm_tokenizer)
 endif ()
 if (ENABLE_EXAMPLE)
@@ -3168,6 +3211,7 @@ endif ()
 # powermetrics, no root). In the style of intel_gpu_top / nvtop.
 # Deliberately links nothing but libc (plus IOKit on macOS), so it builds and
 # runs independently of the runtime and of the GPU stack.
+if(NOT ANDROID)
 add_executable(vkop_gpu_top tools/vkop_gpu_top.cpp)
 if (APPLE)
     target_sources(vkop_gpu_top PRIVATE tools/gpu_top_darwin.cpp)
@@ -3176,12 +3220,14 @@ if (APPLE)
 else()
     target_sources(vkop_gpu_top PRIVATE tools/gpu_top_linux.cpp)
 endif()
+endif()
 
 if (ENABLE_TESTS)
 enable_testing()
 add_subdirectory(tests)
 endif()
 
+if(NOT ANDROID)
 # Op probes: one dispatched binary instead of a separate executable per probe.
 # Manual diagnostics rather than ctest tests, so they are listed separately
 # from the suite above (see tools/probes/CMakeLists.txt).
@@ -3208,6 +3254,7 @@ target_link_libraries(minimax_h3_fl2va PRIVATE vkop vload)
 target_compile_features(minimax_h3_fl2va PRIVATE cxx_std_20)
 # host-side VAE blending, RoPE tables and pixel unpacking: seconds at -O0
 target_compile_options(minimax_h3_fl2va PRIVATE -O2)
+endif()
 
 # LLM conversational driver (Qwen3-VL, buffer backend). Text in → text out.
 # Links vkop + vload (graph runtime + model loader) and the standalone Qwen
@@ -3225,7 +3272,7 @@ if (ENABLE_LLM_CHAT)
     add_executable(llm_chat llm/exporter/driver/llm_chat.cpp llm/exporter/driver/conversation.cc)
     target_link_libraries(llm_chat PRIVATE vkop vload tokenizer)
     target_include_directories(llm_chat PRIVATE
-        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+        ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     # GPU argmax rides the engine: llm_chat registers a TopK(k=1) post-process
     # op over the logits output (Runtime::RegisterPostProcess), so the kernel
     # ships in the model's own archive (onnx2vkop --extra-shaders TopK) and
@@ -3261,7 +3308,7 @@ if (ENABLE_LLM_CHAT)
     add_executable(llm_serve llm/exporter/driver/llm_serve.cpp)
     target_link_libraries(llm_serve PRIVATE vkop vload tokenizer)
     target_include_directories(llm_serve PRIVATE
-        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+        ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     target_link_libraries(llm_serve PRIVATE Threads::Threads)
     if(NOT MSVC)
         target_link_libraries(llm_serve PRIVATE utf8proc)
@@ -3273,7 +3320,7 @@ if (ENABLE_LLM_CHAT)
                    llm/exporter/driver/conversation.cc)
     target_link_libraries(llm_bench PRIVATE vkop vload tokenizer Threads::Threads)
     target_include_directories(llm_bench PRIVATE
-        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+        ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     if(APPLE AND BREW_UTF8_PREFIX)
         target_link_directories(llm_bench PRIVATE ${BREW_UTF8_PREFIX}/lib)
     endif()
@@ -3326,7 +3373,7 @@ if (ENABLE_LLM_CHAT)
 endif()
 
 # Image generation driver for Qwen-Image-2.1
-option(ENABLE_IMAGE_GEN "Build the image generation driver (image_gen)" ON)
+option(ENABLE_IMAGE_GEN "Build the image generation driver (image_gen)" ${VKOP_HOST_TOOLS_DEFAULT})
 if (ENABLE_IMAGE_GEN)
     # image_gen tokenizes the prompt itself (raw ChatML template -> ids -> text
     # tower), so it needs the same tokenizer library llm_chat uses. The
@@ -3334,18 +3381,18 @@ if (ENABLE_IMAGE_GEN)
     # target either exists or the option that would add it is off. Guard on the
     # target, not on ENABLE_LLM_CHAT: CMake rejects a repeated
     # add_subdirectory of the same source tree.
-    if (NOT TARGET tokenizer AND EXISTS ${CMAKE_SOURCE_DIR}/llm/tokenizer/CMakeLists.txt)
+    if (NOT TARGET tokenizer AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer/CMakeLists.txt)
         add_subdirectory(llm/tokenizer llm_tokenizer)
     endif()
     add_executable(image_gen image/exporter/image_gen.cpp)
     target_link_libraries(image_gen PRIVATE vkop vload tokenizer)
     target_include_directories(image_gen PRIVATE
-        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+        ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     # Resident line-protocol server over the same pipeline (qwen_image.hpp).
     add_executable(image_serve image/exporter/image_serve.cpp)
     target_link_libraries(image_serve PRIVATE vkop vload tokenizer)
     target_include_directories(image_serve PRIVATE
-        ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+        ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     add_executable(vae_gen image/exporter/vae_gen.cpp)
     target_link_libraries(vae_gen PRIVATE vkop vload)
     add_executable(te_gen image/exporter/te_gen.cpp)
@@ -3355,10 +3402,10 @@ endif()
 # MiniMax-H3 FL2VA (minimax_h3_fl2va above) as a resident line-protocol
 # server for the gateway (llm/server/video_backend.py). Tokenizes in-process, so it needs the
 # tokenizer target (ENABLE_LLM_CHAT or ENABLE_IMAGE_GEN add it above).
-if (TARGET tokenizer)
+if (TARGET tokenizer AND NOT ANDROID)
     add_executable(h3_serve EXCLUDE_FROM_ALL example/minimax_h3/h3_serve.cpp)
     target_link_libraries(h3_serve PRIVATE vkop vload tokenizer)
-    target_include_directories(h3_serve PRIVATE ${CMAKE_SOURCE_DIR}/llm/tokenizer)
+    target_include_directories(h3_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/llm/tokenizer)
     target_compile_features(h3_serve PRIVATE cxx_std_20)
     # fl2va_core.hpp also carries the Ref2VA helpers the server does not use
     target_compile_options(h3_serve PRIVATE -O2 -Wno-unused-function)

@@ -87,3 +87,10 @@ image/exporter/ref_tiny/
 
 # Probe build output (tools/probes/cuda_launch/build.sh --out default)
 /tools/probes/cuda_launch/build/
+
+# Android local SDK pointer and build outputs.
+/android/local.properties
+/android/build/
+/android/app/build/
+/android/.gradle/
+/android/app/.cxx/

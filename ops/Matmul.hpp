@@ -8074,7 +8074,7 @@ class MatMulBuffer : public BufferFactory {
         return a != 0 && (a % 16) == 0;
     }
 
-    bool fill_bda_table() {
+    bool fill_bda_table() override {
         matmul::MatMulBdaArgs args{};
         args.out = bda_addr(0);
         args.in_a = bda_addr(1);

@@ -285,6 +285,7 @@ class Engine {
     qwen::Tokenizer &tok() { return tok_; }
     const qwen::Tokenizer &tok() const { return tok_; }
     const std::shared_ptr<core::Runtime> &runtime() const { return rt_; }
+    std::string device_name() const { return dev_->getDeviceName(); }
     const std::shared_ptr<VulkanCommandPool> &cmdpool() const {
         return cmdpool_;
     }
