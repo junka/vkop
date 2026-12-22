@@ -81,6 +81,7 @@
 //   * Cache-less form (has_cache == 0): kv_past is 0 and all KV rows come
 //     from the K/V input operands (the "fresh" path), with no append.
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -264,6 +265,8 @@ template <>
 struct ElemT<1> { using type = unsigned char; };
 template <>
 struct ElemT<2> { using type = unsigned char; };
+template <>
+struct ElemT<3> { using type = __nv_bfloat16; };
 
 // Element offset for logical KV position j, channel c (0 K, 1 V), kv head h.
 // History (j < kv_past with a cache) addresses the cache/pool; otherwise the
@@ -828,9 +831,13 @@ __device__ __forceinline__ void attn_decode_body(
 // Fresh rows are addressed exactly like the row form but through the shared
 // staging; one designated block (split 0, tile 0) appends.
 // ---------------------------------------------------------------------------
+// The staging rows are raw 32-bit words (two 16-bit elements) so the same
+// buffer serves fp16 (MODE 0/1), fp8-decoded-to-fp16 (MODE 2) and bf16
+// (MODE 3): ldmatrix reads the 16-bit lanes without caring which format they
+// hold, and the matching mma instruction picks the interpretation.
 struct __align__(16) FlashShm {
-    __half2 k[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
-    __half2 v[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
+    unsigned k[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
+    unsigned v[ATTN_FLASH_BC][ATTN_FLASH_STRIDE_H2];
 };
 
 __device__ __forceinline__ unsigned fsh_smem_u32(const void *p) {
@@ -857,9 +864,35 @@ __device__ __forceinline__ void fsh_mma_f16(float (&d)[4],
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+__device__ __forceinline__ void fsh_mma_bf16(float (&d)[4],
+                                             const unsigned (&a)[4],
+                                             const unsigned (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+template <int MODE>
+__device__ __forceinline__ void fsh_mma(float (&d)[4],
+                                        const unsigned (&a)[4],
+                                        const unsigned (&b)[2]) {
+    if constexpr (MODE == 3)
+        fsh_mma_bf16(d, a, b);
+    else
+        fsh_mma_f16(d, a, b);
+}
 __device__ __forceinline__ unsigned fsh_half2_bits(__half2 h) {
     union {
         __half2 h;
+        unsigned u;
+    } v;
+    v.h = h;
+    return v.u;
+}
+__device__ __forceinline__ unsigned fsh_bf2_bits(__nv_bfloat162 h) {
+    union {
+        __nv_bfloat162 h;
         unsigned u;
     } v;
     v.h = h;
@@ -881,6 +914,7 @@ __device__ __forceinline__ float fsh_quad_sum(float v) {
 // whole 128-dim output row. The per-row ticket is broadcast with a per-group
 // shfl, and every lane in the warp calls it (pass `valid` so an invalid row's
 // group never bumps its counter).
+template <int MODE>
 __device__ __forceinline__ void flash_combine_quad(const AttnArgs &a, int hq,
                                                    int s, int tig) {
     const int D = a.D;
@@ -910,13 +944,26 @@ __device__ __forceinline__ void flash_combine_quad(const AttnArgs &a, int hq,
     }
     const float inv = a.vscale / (l_all + 1e-30f);
 #if ATTN_OUT_F16
-    __half *o = reinterpret_cast<__half *>(a.out) +
-                (size_t)(s * a.y_row_off + hq * a.y_head_off);
+    if constexpr (MODE == 3) {
+        __nv_bfloat16 *o =
+            reinterpret_cast<__nv_bfloat16 *>(a.out) +
+            (size_t)(s * a.y_row_off + hq * a.y_head_off);
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-        const int d = nt * 8 + 2 * tig;
-        *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
-            fin[2 * nt] * inv, fin[2 * nt + 1] * inv);
+        for (int nt = 0; nt < 16; ++nt) {
+            const int d = nt * 8 + 2 * tig;
+            *reinterpret_cast<__nv_bfloat162 *>(o + d) =
+                __floats2bfloat162_rn(fin[2 * nt] * inv,
+                                      fin[2 * nt + 1] * inv);
+        }
+    } else {
+        __half *o = reinterpret_cast<__half *>(a.out) +
+                    (size_t)(s * a.y_row_off + hq * a.y_head_off);
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            const int d = nt * 8 + 2 * tig;
+            *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
+                fin[2 * nt] * inv, fin[2 * nt + 1] * inv);
+        }
     }
 #else
     float *o = a.out + (size_t)(s * a.y_row_off + hq * a.y_head_off);
@@ -929,6 +976,7 @@ __device__ __forceinline__ void flash_combine_quad(const AttnArgs &a, int hq,
 #endif
 }
 
+template <int MODE>
 __device__ __forceinline__ void flash_split_ticket(const AttnArgs &a, int hq,
                                                    int s, int tig, bool valid) {
     const int lane = threadIdx.x & 31;
@@ -941,7 +989,7 @@ __device__ __forceinline__ void flash_split_ticket(const AttnArgs &a, int hq,
     old = __shfl_sync(qmask, old, lane & ~3);
     if (valid && old == (unsigned)(a.splits - 1)) {
         if (tig == 0) atomicExch(&a.cnt[row], 0u);
-        flash_combine_quad(a, hq, s, tig);
+        flash_combine_quad<MODE>(a, hq, s, tig);
     }
 }
 
@@ -999,8 +1047,16 @@ __device__ __forceinline__ void attn_flash_body(
     const int lane = tid & 31;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int hkv = blockIdx.x % a.Hkv;
-    const int tile = blockIdx.x / a.Hkv;
+    // Query tiles fastest inside a kv head (block = hkv*ntiles + tile): on a
+    // multi-query-head-per-kv-head group (rep > 1) and especially on MHA
+    // (rep == 1, where every head has its own K/V) the concurrently resident
+    // CTAs then walk the SAME K/V head in lockstep, so each K/V row is fetched
+    // from DRAM once and served to the rest from L2 instead of being re-read
+    // by every query tile of every head.
+    const int ntiles = (a.qrows + ATTN_FLASH_BR - 1) / ATTN_FLASH_BR;
+    const int bid = (int)blockIdx.x;
+    const int hkv = bid / ntiles;
+    const int tile = bid - hkv * ntiles;
     const int sl = blockIdx.y;
     const int row0 = tile * ATTN_FLASH_BR;
 
@@ -1027,7 +1083,11 @@ __device__ __forceinline__ void attn_flash_body(
         const int qh = hkv * ATTN_REP + (g % ATTN_REP);
         const size_t base =
             (size_t)qs * a.q_row_off + (size_t)qh * a.q_head_off + koff;
-        if constexpr (MODE == 2) {
+        if constexpr (MODE == 3) {
+            const unsigned short *p =
+                reinterpret_cast<const unsigned short *>(q_) + base;
+            return __ldg(reinterpret_cast<const unsigned *>(p));
+        } else if constexpr (MODE == 2) {
             const unsigned char *p = qbytes + base;
             const unsigned short w =
                 __ldg(reinterpret_cast<const unsigned short *>(p));
@@ -1077,15 +1137,93 @@ __device__ __forceinline__ void attn_flash_body(
     const unsigned kbase = fsh_smem_u32(&shm.k[0][0]);
     const unsigned vbase = fsh_smem_u32(&shm.v[0][0]);
 
+    // Cache-less bf16 K/V rows at the standard strides (H3 self-attention):
+    // stage with 16-byte vector loads and one shift for the row offset. The
+    // generic element loop below costs an integer divide per element plus a
+    // branchy kv_elem_off per word and issues 32-bit loads; measured with a
+    // clock64 phase split on b3 (S=19804), staging was 8441 of 14870 cycles
+    // per KV tile (57%). This path took the kernel from 31.9 to 60.5 TF/s at
+    // S=19804 and 26.2 to 59.5 TF/s at S=75904.
+    //
+    // Pipelined: the NEXT tile's loads are issued into registers before
+    // QK/softmax/PV of the current tile and stored to shared only after the
+    // trailing __syncthreads(), so global load latency overlaps the ~6000
+    // cycles of tensor-core work instead of sitting in front of it.
+    const bool fast_stage =
+        MODE == 3 && !a.has_cache && a.v_combined_stride <= 0 &&
+        (a.k_row_off & 7) == 0 && (a.v_row_off & 7) == 0 &&
+        (a.k_head_off & 7) == 0 && (a.v_head_off & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(a.knew) |
+          reinterpret_cast<uintptr_t>(a.vnew)) & 15) == 0;
+
+    constexpr int STAGE_VEC = ATTN_D / 8; // uint4 chunks per row
+    constexpr int STAGE_CH = ATTN_FLASH_BC * STAGE_VEC;
+    constexpr int STAGE_ITERS = (2 * STAGE_CH) / ATTN_THREADS;
+    const uint4 *kp = nullptr;
+    const uint4 *vp = nullptr;
+    if constexpr (MODE == 3) {
+        kp = reinterpret_cast<const uint4 *>(
+            reinterpret_cast<const unsigned short *>(a.knew) +
+            (size_t)hkv * a.k_head_off);
+        vp = reinterpret_cast<const uint4 *>(
+            reinterpret_cast<const unsigned short *>(a.vnew) +
+            (size_t)hkv * a.v_head_off);
+    }
+    uint4 pv[STAGE_ITERS];
+    auto stage_load = [&](int tbase) {
+        if constexpr (MODE == 3) {
+#pragma unroll
+            for (int it = 0; it < STAGE_ITERS; ++it) {
+                const int i = tid + it * ATTN_THREADS;
+                const int mat = i >= STAGE_CH ? 1 : 0;
+                const int c = i - mat * STAGE_CH;
+                const int rr = c / STAGE_VEC;
+                const int w4 = c - rr * STAGE_VEC;
+                const int j = tbase + rr;
+                const int r = j - a.kv_past;
+                const bool ok = r >= 0 && j < j1 && j < a.L;
+                const int roff = r * (mat ? a.v_row_off : a.k_row_off);
+                const uint4 *src =
+                    (mat ? vp : kp) + (ok ? (roff >> 3) + w4 : 0);
+                pv[it] = ok ? __ldg(src) : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+    auto stage_store = [&]() {
+        if constexpr (MODE == 3) {
+#pragma unroll
+            for (int it = 0; it < STAGE_ITERS; ++it) {
+                const int i = tid + it * ATTN_THREADS;
+                const int mat = i >= STAGE_CH ? 1 : 0;
+                const int c = i - mat * STAGE_CH;
+                const int rr = c / STAGE_VEC;
+                const int w4 = c - rr * STAGE_VEC;
+                unsigned *dst =
+                    (mat ? &shm.v[rr][0] : &shm.k[rr][0]) + w4 * 4;
+                *reinterpret_cast<uint4 *>(dst) = pv[it];
+            }
+        }
+    };
+    if (fast_stage) {
+        if constexpr (MODE == 3) stage_load(j0);
+    }
+
     for (int t0 = j0; t0 < j1; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
+        if (fast_stage) {
+            if constexpr (MODE == 3) {
+                // Two passes so all STAGE_ITERS loads are in flight before the
+                // first store; interleaving load/store per chunk serialises
+                // them (measured 46.2 vs 60.5 TF/s on b3 at S=19804).
+                stage_store();
+            }
+        } else {
         const int elems = ATTN_FLASH_BC * HW;
         for (int i = tid; i < elems; i += ATTN_THREADS) {
             const int rr = i / HW;
             const int w = i - rr * HW;
             const int j = t0 + rr;
-            __half2 kk = __floats2half2_rn(0.f, 0.f);
-            __half2 vv = __floats2half2_rn(0.f, 0.f);
+            unsigned kb = 0u, vb = 0u;
             if (j < j1) {
                 if constexpr (MODE == 0) {
                     int ksel, vsel, koff, voff;
@@ -1099,8 +1237,26 @@ __device__ __forceinline__ void attn_flash_body(
                                            vsel ? static_cast<const void *>(a.vnew)
                                                 : a.v) +
                                        voff;
-                    kk = *reinterpret_cast<const __half2 *>(kp + w * 2);
-                    vv = *reinterpret_cast<const __half2 *>(vp + w * 2);
+                    kb = fsh_half2_bits(
+                        *reinterpret_cast<const __half2 *>(kp + w * 2));
+                    vb = fsh_half2_bits(
+                        *reinterpret_cast<const __half2 *>(vp + w * 2));
+                } else if constexpr (MODE == 3) {
+                    // bf16 operands, cache-less: load the two bf16 values as
+                    // one 32-bit word; ldmatrix + mma.bf16 consume the bits.
+                    int ksel, vsel, koff, voff;
+                    kv_elem_off(a, 0, hkv, j, ksel, koff);
+                    kv_elem_off(a, 1, hkv, j, vsel, voff);
+                    const unsigned short *kp =
+                        reinterpret_cast<const unsigned short *>(
+                            ksel ? static_cast<const void *>(a.knew) : a.k) +
+                        koff;
+                    const unsigned short *vp =
+                        reinterpret_cast<const unsigned short *>(
+                            vsel ? static_cast<const void *>(a.vnew) : a.v) +
+                        voff;
+                    kb = __ldg(reinterpret_cast<const unsigned *>(kp + w * 2));
+                    vb = __ldg(reinterpret_cast<const unsigned *>(vp + w * 2));
                 } else if constexpr (MODE == 1) {
                     // fp8 cache history is decoded to fp16 in shared; fresh
                     // rows arrive as fp16 and are encoded only when appended.
@@ -1112,53 +1268,61 @@ __device__ __forceinline__ void attn_flash_body(
                             reinterpret_cast<const unsigned char *>(a.k) + koff;
                         const float2 f0 = e4m3x2_decode(
                             *reinterpret_cast<const unsigned short *>(kp + w * 2));
-                        kk = __floats2half2_rn(f0.x, f0.y);
+                        kb = fsh_half2_bits(__floats2half2_rn(f0.x, f0.y));
                     } else {
                         const __half *kp =
                             reinterpret_cast<const __half *>(a.knew) + koff;
                         const float inv = 1.0f / a.cache_scale;
                         const __half2 h = *reinterpret_cast<const __half2 *>(kp + w * 2);
                         const float2 f = __half22float2(h);
-                        kk = __floats2half2_rn(
+                        kb = fsh_half2_bits(__floats2half2_rn(
                             e4m3_decode_bits(e4m3_encode_bits(f.x * inv)),
-                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv)));
+                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv))));
                     }
                     if (vsel == 0) {
                         const unsigned char *vp =
                             reinterpret_cast<const unsigned char *>(a.v) + voff;
                         const float2 f0 = e4m3x2_decode(
                             *reinterpret_cast<const unsigned short *>(vp + w * 2));
-                        vv = __floats2half2_rn(f0.x, f0.y);
+                        vb = fsh_half2_bits(__floats2half2_rn(f0.x, f0.y));
                     } else {
                         const __half *vp =
                             reinterpret_cast<const __half *>(a.vnew) + voff;
                         const float inv = 1.0f / a.cache_scale;
                         const __half2 h = *reinterpret_cast<const __half2 *>(vp + w * 2);
                         const float2 f = __half22float2(h);
-                        vv = __floats2half2_rn(
+                        vb = fsh_half2_bits(__floats2half2_rn(
                             e4m3_decode_bits(e4m3_encode_bits(f.x * inv)),
-                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv)));
+                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv))));
                     }
                 } else {
                     // fp8 operands, no cache: K/V bytes are fp8 too.
-                    const unsigned char *kb =
+                    const unsigned char *kbp =
                         reinterpret_cast<const unsigned char *>(a.k) +
                         (size_t)j * a.k_row_off + (size_t)hkv * a.k_head_off;
-                    const unsigned char *vb =
+                    const unsigned char *vbp =
                         reinterpret_cast<const unsigned char *>(a.v) +
                         (size_t)j * a.v_row_off + (size_t)hkv * a.v_head_off;
                     const float2 f0 = e4m3x2_decode(
-                        *reinterpret_cast<const unsigned short *>(kb + w * 2));
+                        *reinterpret_cast<const unsigned short *>(kbp + w * 2));
                     const float2 f1 = e4m3x2_decode(
-                        *reinterpret_cast<const unsigned short *>(vb + w * 2));
-                    kk = __floats2half2_rn(f0.x, f0.y);
-                    vv = __floats2half2_rn(f1.x, f1.y);
+                        *reinterpret_cast<const unsigned short *>(vbp + w * 2));
+                    kb = fsh_half2_bits(__floats2half2_rn(f0.x, f0.y));
+                    vb = fsh_half2_bits(__floats2half2_rn(f1.x, f1.y));
                 }
             }
-            shm.k[rr][w] = kk;
-            shm.v[rr][w] = vv;
+            shm.k[rr][w] = kb;
+            shm.v[rr][w] = vb;
+        }
         }
         __syncthreads();
+
+        // Issue the NEXT tile's K/V loads now, so their global memory
+        // latency hides under QK^T + softmax + PV of this tile; they are
+        // stored to shared at the top of the next iteration.
+        if (fast_stage) {
+            if constexpr (MODE == 3) stage_load(t0 + ATTN_FLASH_BC);
+        }
 
         // ---- QK^T: scores m16 x BC ----
         float sc[ATTN_FLASH_BC / 8][4];
@@ -1176,28 +1340,49 @@ __device__ __forceinline__ void attn_flash_body(
                     kbase + (unsigned)(row * ATTN_FLASH_ROW_BYTES + chunk * 16);
                 unsigned b[2];
                 fsh_ldsm_x2(b, addr);
-                fsh_mma_f16(sc[j], qf[kk], b);
+                fsh_mma<MODE>(sc[j], qf[kk], b);
             }
         }
 
         // ---- online softmax in log2 domain ----
+        // Interior-tile fast path: no mask, no causal bound, all BC columns
+        // and all BR rows in range. Skips 32 predicated mask loads and ~5
+        // predicates per score element (293 ISETP + 64 FSEL per tile in the
+        // general path, measured 57.4 -> 64.6 TF/s on b3 at S=19804).
+        const bool fast_sm =
+            MODE == 3 && !a.has_mask && !a.causal &&
+            valid0 && valid1 && row0 + ATTN_FLASH_BR <= a.qrows &&
+            t0 + ATTN_FLASH_BC <= j1;
+        if (fast_sm) {
+            const float s2 = a.scale * ATTN_LOG2E;
+#pragma unroll
+            for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
+                sc[j][0] *= s2;
+                sc[j][1] *= s2;
+                sc[j][2] *= s2;
+                sc[j][3] *= s2;
+            }
+        } else {
 #pragma unroll
         for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
             const int jc = t0 + j * 8 + 2 * tig;
             float mask0a = 0.f, mask0b = 0.f, mask1a = 0.f, mask1b = 0.f;
+            auto mask_at = [&](size_t idx) -> float {
+                if constexpr (MODE == 3)
+                    return __bfloat162float(__ldg(
+                        reinterpret_cast<const __nv_bfloat16 *>(a.mask) + idx));
+                else
+                    return __half2float(__ldg(a.mask + idx));
+            };
             if (a.has_mask) {
                 if (valid0 && jc < a.L)
-                    mask0a = __half2float(
-                        __ldg(a.mask + (size_t)qs0 * a.L + jc));
+                    mask0a = mask_at((size_t)qs0 * a.L + jc);
                 if (valid0 && jc + 1 < a.L)
-                    mask0b = __half2float(
-                        __ldg(a.mask + (size_t)qs0 * a.L + jc + 1));
+                    mask0b = mask_at((size_t)qs0 * a.L + jc + 1);
                 if (valid1 && jc < a.L)
-                    mask1a = __half2float(
-                        __ldg(a.mask + (size_t)qs1 * a.L + jc));
+                    mask1a = mask_at((size_t)qs1 * a.L + jc);
                 if (valid1 && jc + 1 < a.L)
-                    mask1b = __half2float(
-                        __ldg(a.mask + (size_t)qs1 * a.L + jc + 1));
+                    mask1b = mask_at((size_t)qs1 * a.L + jc + 1);
             }
             auto eval = [&](float dot, bool rv, int lim, float madd,
                             int jcol) -> float {
@@ -1210,6 +1395,7 @@ __device__ __forceinline__ void attn_flash_body(
             sc[j][1] = eval(sc[j][1], valid0, lim0, mask0b, jc + 1);
             sc[j][2] = eval(sc[j][2], valid1, lim1, mask1a, jc);
             sc[j][3] = eval(sc[j][3], valid1, lim1, mask1b, jc + 1);
+        }
         }
         float mx0 = ATTN_M_INIT, mx1 = ATTN_M_INIT;
 #pragma unroll
@@ -1251,12 +1437,25 @@ __device__ __forceinline__ void attn_flash_body(
 #pragma unroll
         for (int q = 0; q < ATTN_FLASH_BC / 16; ++q) {
             unsigned ap[4];
-            ap[0] = fsh_half2_bits(__floats2half2_rn(sc[2 * q][0], sc[2 * q][1]));
-            ap[1] = fsh_half2_bits(__floats2half2_rn(sc[2 * q][2], sc[2 * q][3]));
-            ap[2] = fsh_half2_bits(
-                __floats2half2_rn(sc[2 * q + 1][0], sc[2 * q + 1][1]));
-            ap[3] = fsh_half2_bits(
-                __floats2half2_rn(sc[2 * q + 1][2], sc[2 * q + 1][3]));
+            if constexpr (MODE == 3) {
+                ap[0] = fsh_bf2_bits(
+                    __floats2bfloat162_rn(sc[2 * q][0], sc[2 * q][1]));
+                ap[1] = fsh_bf2_bits(
+                    __floats2bfloat162_rn(sc[2 * q][2], sc[2 * q][3]));
+                ap[2] = fsh_bf2_bits(
+                    __floats2bfloat162_rn(sc[2 * q + 1][0], sc[2 * q + 1][1]));
+                ap[3] = fsh_bf2_bits(
+                    __floats2bfloat162_rn(sc[2 * q + 1][2], sc[2 * q + 1][3]));
+            } else {
+                ap[0] = fsh_half2_bits(
+                    __floats2half2_rn(sc[2 * q][0], sc[2 * q][1]));
+                ap[1] = fsh_half2_bits(
+                    __floats2half2_rn(sc[2 * q][2], sc[2 * q][3]));
+                ap[2] = fsh_half2_bits(
+                    __floats2half2_rn(sc[2 * q + 1][0], sc[2 * q + 1][1]));
+                ap[3] = fsh_half2_bits(
+                    __floats2half2_rn(sc[2 * q + 1][2], sc[2 * q + 1][3]));
+            }
             const int krow = q * 16 + (lane & 15);
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
@@ -1267,8 +1466,8 @@ __device__ __forceinline__ void attn_flash_body(
                 fsh_ldsm_x4_trans(r, addr);
                 const unsigned b0[2] = {r[0], r[1]};
                 const unsigned b1[2] = {r[2], r[3]};
-                fsh_mma_f16(acc[2 * p], ap, b0);
-                fsh_mma_f16(acc[2 * p + 1], ap, b1);
+                fsh_mma<MODE>(acc[2 * p], ap, b0);
+                fsh_mma<MODE>(acc[2 * p + 1], ap, b1);
             }
         }
         __syncthreads();
@@ -1278,50 +1477,41 @@ __device__ __forceinline__ void attn_flash_body(
     const int PD = a.D + 2;
     const int nrows = a.Hq * a.qrows;
     if (a.splits == 1) {
-        if (valid0) {
-            const float inv = a.vscale / (l_run0 + 1e-30f);
+        auto store_row = [&](int qs, int qh, int c0, float inv) {
+            const size_t off = (size_t)(qs * a.y_row_off + qh * a.y_head_off);
 #if ATTN_OUT_F16
-            __half *o = reinterpret_cast<__half *>(a.out) +
-                        (size_t)(qs0 * a.y_row_off + qh0 * a.y_head_off);
+            if constexpr (MODE == 3) {
+                __nv_bfloat16 *o =
+                    reinterpret_cast<__nv_bfloat16 *>(a.out) + off;
 #pragma unroll
-            for (int nt = 0; nt < 16; ++nt) {
-                const int d = nt * 8 + 2 * tig;
-                *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
-                    acc[nt][0] * inv, acc[nt][1] * inv);
+                for (int nt = 0; nt < 16; ++nt) {
+                    const int d = nt * 8 + 2 * tig;
+                    *reinterpret_cast<__nv_bfloat162 *>(o + d) =
+                        __floats2bfloat162_rn(acc[nt][c0] * inv,
+                                              acc[nt][c0 + 1] * inv);
+                }
+            } else {
+                __half *o = reinterpret_cast<__half *>(a.out) + off;
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    const int d = nt * 8 + 2 * tig;
+                    *reinterpret_cast<__half2 *>(o + d) =
+                        __floats2half2_rn(acc[nt][c0] * inv,
+                                          acc[nt][c0 + 1] * inv);
+                }
             }
 #else
-            float *o = a.out +
-                       (size_t)(qs0 * a.y_row_off + qh0 * a.y_head_off);
+            float *o = a.out + off;
 #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
                 const int d = nt * 8 + 2 * tig;
-                o[d] = acc[nt][0] * inv;
-                o[d + 1] = acc[nt][1] * inv;
+                o[d] = acc[nt][c0] * inv;
+                o[d + 1] = acc[nt][c0 + 1] * inv;
             }
 #endif
-        }
-        if (valid1) {
-            const float inv = a.vscale / (l_run1 + 1e-30f);
-#if ATTN_OUT_F16
-            __half *o = reinterpret_cast<__half *>(a.out) +
-                        (size_t)(qs1 * a.y_row_off + qh1 * a.y_head_off);
-#pragma unroll
-            for (int nt = 0; nt < 16; ++nt) {
-                const int d = nt * 8 + 2 * tig;
-                *reinterpret_cast<__half2 *>(o + d) = __floats2half2_rn(
-                    acc[nt][2] * inv, acc[nt][3] * inv);
-            }
-#else
-            float *o = a.out +
-                       (size_t)(qs1 * a.y_row_off + qh1 * a.y_head_off);
-#pragma unroll
-            for (int nt = 0; nt < 16; ++nt) {
-                const int d = nt * 8 + 2 * tig;
-                o[d] = acc[nt][2] * inv;
-                o[d + 1] = acc[nt][3] * inv;
-            }
-#endif
-        }
+        };
+        if (valid0) store_row(qs0, qh0, 0, a.vscale / (l_run0 + 1e-30f));
+        if (valid1) store_row(qs1, qh1, 2, a.vscale / (l_run1 + 1e-30f));
     } else {
         if (valid0) {
             const int row = qh0 * a.qrows + qs0;
@@ -1355,11 +1545,38 @@ __device__ __forceinline__ void attn_flash_body(
         }
         __threadfence();
         __syncwarp();
-        flash_split_ticket(a, qh0, qs0, tig, valid0);
-        flash_split_ticket(a, qh1, qs1, tig, valid1);
+        flash_split_ticket<MODE>(a, qh0, qs0, tig, valid0);
+        flash_split_ticket<MODE>(a, qh1, qs1, tig, valid1);
     }
 }
 
+#ifdef ATTN_BF16
+// bf16 operands, cache-less (H3 self-attention): MODE 3 flash body with
+// mma.f32.bf16.bf16.f32, compiled in its own PTX with ATTN_REP=1 (MHA).
+// Same 35-parameter list as vkop_attn_flash_f16; the host passes the same
+// attribute/argument block. Only the flash entry is built in this blob.
+extern "C" __global__ void __launch_bounds__(ATTN_THREADS)
+    vkop_attn_flash_bf16(const __nv_bfloat16 *q, __nv_bfloat16 *k,
+                         __nv_bfloat16 *v, const __nv_bfloat16 *mask,
+                         float *out, float *part, int Hq, int Hkv, int L,
+                         int D, int hpitch, const __nv_bfloat16 *knew,
+                         const __nv_bfloat16 *vnew, int S, int kv_past,
+                         int splits, int has_mask, float scale, float vscale,
+                         int vnew_stride, int vnew_off, const unsigned *page,
+                         int qrows, int has_cache, int q_row_off,
+                         int q_head_off, int k_row_off, int k_head_off,
+                         int v_row_off, int v_head_off, int y_row_off,
+                         int y_head_off, int causal, int paged,
+                         unsigned *cnt) {
+    attn_flash_body<3>(
+        q, k, v, reinterpret_cast<const __half *>(mask), out, part, Hq, Hkv, L,
+        D, hpitch, reinterpret_cast<const __half *>(knew),
+        reinterpret_cast<const __half *>(vnew), S, kv_past, splits, has_mask,
+        scale, vscale, vnew_stride, vnew_off, 1.0f, page, qrows, has_cache,
+        q_row_off, q_head_off, k_row_off, k_head_off, v_row_off, v_head_off,
+        y_row_off, y_head_off, causal, paged, cnt);
+}
+#else
 // Plain fp16 decode/row kernel: 21 leading parameters kept in the original
 // order, then the generalisation fields (see core/CudaBridge.cpp's flattened
 // list). MINBLK=2 keeps the register budget at 64 regs/thread for 2 CTAs/SM
@@ -1545,3 +1762,4 @@ extern "C" __global__ void __launch_bounds__(32)
         o[e] = fin[e] * inv;
 #endif
 }
+#endif  // ATTN_BF16

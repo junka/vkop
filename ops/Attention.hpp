@@ -1581,6 +1581,12 @@ class AttentionBuffer : public BufferFactory {
                     std::static_pointer_cast<VulkanResource>(state_buf_));
             });
         });
+        // The cache-less CUDA route returned from inside the dispatch lambda
+        // above, which only leaves the lambda -- not execute(). Without this
+        // guard the code below reaches the second try_cuda_decode call and
+        // launches the whole kernel a second time into the same output
+        // (measured on H3: 682 ms vs 372 ms for one launch).
+        if (cuda_attn_last_) return;
         // binding 8: the split partials, or a dummy for every other route.
         if (use_split || use_flash_split) {
             objs_.emplace_back(
@@ -2835,17 +2841,23 @@ class AttentionBuffer : public BufferFactory {
         if (!cuda_attn_enabled_ || cuda_attn_unavailable_) return false;
         const auto ek = outputs[0]->elem_kind();
         const bool cache_f8 = has_cache && pc.cache_fp8 == kCacheF8;
+        // bf16 operands (cache-less flash only): H3's bf16 self-attention,
+        // compiled in its own PTX with ATTN_REP=1 (MHA). Everything else
+        // follows the fp16 route below.
+        const bool bf16_ops = fp16_ == 2 && ek == core::ElemKind::kBFloat16;
+        const bool fp16_ops = fp16_ == 1 && ek == core::ElemKind::kFloat16;
         // This route serves batch-1 fp16-operand attention (or E4M3 Q/K/V
         // operands via the fp8 entry points). A rank-3 operand needs seq_major:
         // it is [S,H,D] there, whose addressing is the [1,S,H,D] form. A ring
         // rotates the addressing and an NVFP4 cache changes the row width, so
         // both keep the Vulkan kernel.
-        if (fp16_ != 1 || ek != core::ElemKind::kFloat16 || batch != 1 ||
+        if (!(fp16_ops || bf16_ops) || batch != 1 ||
             (rank3 && !seq_major) || v_comp_count != 0 || ring_ != 0 ||
             pc.ring != 0 || kv_heads <= 0 || heads % kv_heads != 0 ||
             head_dim != 128 || seq <= 0 || kv_len <= 0 || kv_past < 0) {
             return false;
         }
+        if (bf16_ops && (has_cache || fp8_ops)) return false;
         if (fp8_ops) {
             // Cache-less E4M3 Q/K/V: K/V hold kv_len rows (kv_new == seq).
             // Combined V is addressed only in MODE 0/1; MODE 2 ignores it.
@@ -2886,15 +2898,28 @@ class AttentionBuffer : public BufferFactory {
         // The capability/shape gate. Only a missing extension / module is
         // latched off for good: a shape or GQA mismatch (heads/kv_heads vs the
         // compiled ATTN_REP) is a property of this call, not of the device.
-        if (!cuda::attn_decode_eligible(m_dev_.get(), heads, kv_heads, kv_len,
-                                        head_dim)) {
+        if (bf16_ops) {
+            if (!cuda::attn_bf16_eligible(m_dev_.get(), heads, kv_heads,
+                                          kv_len, head_dim)) {
+                if (!m_dev_ || !m_dev_->is_support_cuda_kernel_launch()) {
+                    cuda_attn_unavailable_ = true;
+                }
+                return false;
+            }
+        } else if (!cuda::attn_decode_eligible(m_dev_.get(), heads, kv_heads,
+                                               kv_len, head_dim)) {
             if (!m_dev_ || !m_dev_->is_support_cuda_kernel_launch()) {
                 cuda_attn_unavailable_ = true;
             }
             return false;
         }
+        // bf16 has only the flash entry (no row kernel in its blob).
         const bool use_flash =
-            seq > 1 && flash_enabled_ && cuda::attn_flash_available(m_dev_.get());
+            bf16_ops ? (flash_enabled_ &&
+                        cuda::attn_flash_bf16_available(m_dev_.get()))
+                     : (seq > 1 && flash_enabled_ &&
+                        cuda::attn_flash_available(m_dev_.get()));
+        if (bf16_ops && !use_flash) return false;
         // objs_ = Y, Q, K, V, mask|dummy, [cache_in, cache_out, ..., page view]
         // (bound above; the cache-less call site has only 0..4 bound).
         auto buf = [&](int i) -> std::shared_ptr<VulkanBuffer> {
@@ -2919,6 +2944,7 @@ class AttentionBuffer : public BufferFactory {
         a.S = seq;
         a.causal = causal_ != 0 ? 1 : 0;
         a.flash = use_flash ? 1 : 0;
+        a.bf16 = bf16_ops ? 1 : 0;
         // Per-operand layout strides (shaders/common/seq_layout.comp): a row is
         // D contiguous elements in either [B,H,S,D] or [B,S,H,D]. Fresh K/V
         // row count is `seq` with a cache (kv_past history + fresh rows) and
@@ -3054,7 +3080,8 @@ class AttentionBuffer : public BufferFactory {
         }
         // The split count fills the device; its partials are device-local and
         // sized per (split, hq, qrow).
-        const int br = use_flash ? cuda::attn_flash_br() : 1;
+        const int br = bf16_ops ? cuda::attn_flash_br_bf16()
+                                : use_flash ? cuda::attn_flash_br() : 1;
         const int tiles = use_flash ? (seq + br - 1) / br : seq;
         const int units = kv_heads * (tiles > 0 ? tiles : 1);
         const int sms = device_sm_estimate();
@@ -3138,7 +3165,7 @@ class AttentionBuffer : public BufferFactory {
                 int Hq, Hkv, L, D, hpitch, S, kv_past, splits, has_mask;
                 int has_cache, qrows, q_row_off, q_head_off, k_row_off,
                     k_head_off, v_row_off, v_head_off, y_row_off, y_head_off;
-                int causal, paged, flash, fp8_operands, cache_fp8;
+                int causal, paged, flash, fp8_operands, cache_fp8, bf16;
                 int vnew_stride, vnew_off;
                 float scale, vscale, cache_scale;
             } fp{};
@@ -3156,6 +3183,7 @@ class AttentionBuffer : public BufferFactory {
             fp.y_row_off = a.y_row_off; fp.y_head_off = a.y_head_off;
             fp.causal = a.causal; fp.paged = a.paged; fp.flash = a.flash;
             fp.fp8_operands = a.fp8_operands; fp.cache_fp8 = a.cache_fp8;
+            fp.bf16 = a.bf16;
             fp.vnew_stride = a.vnew_stride; fp.vnew_off = a.vnew_off;
             fp.scale = a.scale; fp.vscale = a.vscale;
             fp.cache_scale = a.cache_scale;
@@ -3171,7 +3199,9 @@ class AttentionBuffer : public BufferFactory {
         dyn_live_ = false;
         dyn_this_round_ = false;
         const bool fp8_entry = fp8_ops || cache_f8;
-        if (seq == 1) {
+        if (bf16_ops) {
+            route_tag_ = "cuda_flash_bf16";
+        } else if (seq == 1) {
             route_tag_ = fp8_entry ? "cuda_decode_fp8" : "cuda_decode";
         } else if (use_flash) {
             route_tag_ = fp8_entry ? "cuda_flash_fp8" : "cuda_flash";

@@ -48,6 +48,18 @@
 #include VKOP_CUDA_ATTN_PTX_H
 #define VKOP_HAVE_ATTN_PTX 1
 #endif
+// bf16 cache-less flash (ATTN_REP=1, MHA): its own PTX because the flash
+// geometry (BR) and the mma dtype are compile-time. Optional like the fp16
+// blob -- a build without it leaves the handles null and bf16 attention stays
+// on the Vulkan flash route.
+#ifdef VKOP_CUDA_ATTN_BF16_PTX_H
+#include VKOP_CUDA_ATTN_BF16_PTX_H
+#define VKOP_HAVE_ATTN_BF16_PTX 1
+#endif
+#ifdef VKOP_CUDA_ATTN_BF16_CUBIN_H
+#include VKOP_CUDA_ATTN_BF16_CUBIN_H
+#define VKOP_HAVE_ATTN_BF16_CUBIN 1
+#endif
 // The tcgen05 (Blackwell UMMA) blob, when this build produced one. It is a
 // CUBIN, not PTX: the driver's PTX JIT rejects tcgen05 instructions, so the SASS
 // must be precompiled for the target arch. Absent on any build whose CMake arch
@@ -132,6 +144,34 @@ bool attn_ptx_present() {
 #else
 const char *attn_ptx_text() { return nullptr; }
 bool attn_ptx_present() { return false; }
+#endif
+
+#if defined(VKOP_HAVE_ATTN_BF16_PTX)
+const char *attn_bf16_ptx_text() {
+    return reinterpret_cast<const char *>(kAttnFlashBf16Ptx);
+}
+bool attn_bf16_ptx_present() {
+    const char *s = attn_bf16_ptx_text();
+    return s && std::strstr(s, "vkop_attn_flash_bf16") != nullptr;
+}
+#else
+const char *attn_bf16_ptx_text() { return nullptr; }
+bool attn_bf16_ptx_present() { return false; }
+#endif
+
+// bf16 SASS blob: the same kernel compiled with -cubin. Preferred over the PTX
+// when the device's compute capability matches the arch it was built for --
+// the driver's PTX JIT schedules it slower than nvcc's ptxas (58 vs 67 TF/s at
+// S=19804 on b3, wait-stall 1.86 vs 1.23). A cubin cannot be JIT'd, so on any
+// other arch the PTX blob below stays the fallback.
+#if defined(VKOP_HAVE_ATTN_BF16_CUBIN)
+const void *attn_bf16_cubin_data() { return kAttnFlashBf16Cubin; }
+size_t attn_bf16_cubin_size() { return kAttnFlashBf16CubinSize; }
+bool attn_bf16_cubin_present() { return kAttnFlashBf16CubinSize > 0; }
+#else
+const void *attn_bf16_cubin_data() { return nullptr; }
+size_t attn_bf16_cubin_size() { return 0; }
+bool attn_bf16_cubin_present() { return false; }
 #endif
 
 // The GQA group size the embedded PTX was compiled for (CMake passes
@@ -398,7 +438,17 @@ struct Module {
     VkCuFunctionNVX attn_flash_f8c_nvx = VK_NULL_HANDLE;
     VkCudaFunctionNV attn_flash_f8_nv = VK_NULL_HANDLE;
     VkCuFunctionNVX attn_flash_f8_nvx = VK_NULL_HANDLE;
+    // bf16 cache-less flash (REP=1): its own PTX module on both driver paths.
+    VkCudaModuleNV attn_bf16_mod = VK_NULL_HANDLE;
+    VkCuModuleNVX attn_bf16_mod_x = VK_NULL_HANDLE;
+    VkCudaFunctionNV attn_bf16_nv = VK_NULL_HANDLE;
+    VkCuFunctionNVX attn_bf16_nvx = VK_NULL_HANDLE;
+    bool attn_bf16_ok = false;
     bool attn_ok = false;
+    const void *attn_bf16_handle() const {
+        return nvx ? reinterpret_cast<const void *>(attn_bf16_nvx)
+                   : reinterpret_cast<const void *>(attn_bf16_nv);
+    }
     const void *attn_flash_handle() const {
         return nvx ? reinterpret_cast<const void *>(attn_flash_nvx)
                    : reinterpret_cast<const void *>(attn_flash_nv);
@@ -641,6 +691,118 @@ bool load_attn_module_nvx(VkDevice vk, Module &m, PFN_vkCreateCuModuleNVX CM,
     return true;
 }
 
+// bf16 cache-less flash module: one entry, optional. Kept out of the fp16
+// module so a build without the bf16 blob simply refuses the bf16 route.
+// The cubin is used when the device matches its arch exactly (SASS is not
+// portable); otherwise -- or if the driver refuses the cubin -- the PTX is
+// loaded and JIT'd by the driver.
+bool attn_bf16_cubin_matches() {
+#ifdef VKOP_CUDA_ATTN_BF16_CC
+    if (!attn_bf16_cubin_present()) return false;
+    TmaShim &s = tma_shim();
+    return s.ok && s.cc_major == VKOP_CUDA_ATTN_BF16_CC &&
+           s.cc_minor == VKOP_CUDA_ATTN_BF16_CC_MINOR;
+#else
+    return false;
+#endif
+}
+
+bool load_attn_bf16_module_nv(VkDevice vk, Module &m,
+                              PFN_vkCreateCudaModuleNV CM,
+                              PFN_vkCreateCudaFunctionNV CF, bool diag) {
+    if (!attn_bf16_ptx_present() && !attn_bf16_cubin_present()) return false;
+    const bool try_cubin = attn_bf16_cubin_matches();
+    if (!try_cubin && !attn_bf16_ptx_present()) return false;
+    auto create = [&](const void *blob, size_t size) {
+        VkCudaModuleCreateInfoNV mci{};
+        mci.sType = VK_STRUCTURE_TYPE_CUDA_MODULE_CREATE_INFO_NV;
+        mci.pData = blob;
+        mci.dataSize = size;
+        return CM(vk, &mci, nullptr, &m.attn_bf16_mod) == VK_SUCCESS;
+    };
+    bool ok = false;
+    if (try_cubin) {
+        if (diag)
+            fprintf(stderr, "[cuda] attn bf16 module: cubin (%zu B)\n",
+                    attn_bf16_cubin_size());
+        ok = create(attn_bf16_cubin_data(), attn_bf16_cubin_size());
+        if (!ok) {
+            m.attn_bf16_mod = VK_NULL_HANDLE;
+            if (diag) fprintf(stderr, "[cuda] attn bf16 cubin refused, trying PTX\n");
+        }
+    }
+    if (!ok) {
+        if (!attn_bf16_ptx_present()) return false;
+        if (diag)
+            fprintf(stderr, "[cuda] attn bf16 module: ptx (%zu B)\n",
+                    std::strlen(attn_bf16_ptx_text()) + 1);
+        ok = create(attn_bf16_ptx_text(),
+                    std::strlen(attn_bf16_ptx_text()) + 1);
+        if (!ok) {
+            m.attn_bf16_mod = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    VkCudaFunctionCreateInfoNV fci{};
+    fci.sType = VK_STRUCTURE_TYPE_CUDA_FUNCTION_CREATE_INFO_NV;
+    fci.module = m.attn_bf16_mod;
+    fci.pName = "vkop_attn_flash_bf16";
+    if (CF(vk, &fci, nullptr, &m.attn_bf16_nv) != VK_SUCCESS) {
+        m.attn_bf16_nv = VK_NULL_HANDLE;
+        if (diag) fprintf(stderr, "[cuda] attn bf16 function failed\n");
+        return false;
+    }
+    return true;
+}
+
+bool load_attn_bf16_module_nvx(VkDevice vk, Module &m,
+                               PFN_vkCreateCuModuleNVX CM,
+                               PFN_vkCreateCuFunctionNVX CF, bool diag) {
+    if (!attn_bf16_ptx_present() && !attn_bf16_cubin_present()) return false;
+    const bool try_cubin = attn_bf16_cubin_matches();
+    if (!try_cubin && !attn_bf16_ptx_present()) return false;
+    auto create = [&](const void *blob, size_t size) {
+        VkCuModuleCreateInfoNVX mci{};
+        mci.sType = VK_STRUCTURE_TYPE_CU_MODULE_CREATE_INFO_NVX;
+        mci.pData = blob;
+        mci.dataSize = size;
+        return CM(vk, &mci, nullptr, &m.attn_bf16_mod_x) == VK_SUCCESS;
+    };
+    bool ok = false;
+    if (try_cubin) {
+        if (diag)
+            fprintf(stderr, "[cuda] attn bf16 module (nvx): cubin (%zu B)\n",
+                    attn_bf16_cubin_size());
+        ok = create(attn_bf16_cubin_data(), attn_bf16_cubin_size());
+        if (!ok) {
+            m.attn_bf16_mod_x = VK_NULL_HANDLE;
+            if (diag) fprintf(stderr, "[cuda] attn bf16 cubin refused (nvx), trying PTX\n");
+        }
+    }
+    if (!ok) {
+        if (!attn_bf16_ptx_present()) return false;
+        if (diag)
+            fprintf(stderr, "[cuda] attn bf16 module (nvx): ptx (%zu B)\n",
+                    std::strlen(attn_bf16_ptx_text()) + 1);
+        ok = create(attn_bf16_ptx_text(),
+                    std::strlen(attn_bf16_ptx_text()) + 1);
+        if (!ok) {
+            m.attn_bf16_mod_x = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+    VkCuFunctionCreateInfoNVX fci{};
+    fci.sType = VK_STRUCTURE_TYPE_CU_FUNCTION_CREATE_INFO_NVX;
+    fci.module = m.attn_bf16_mod_x;
+    fci.pName = "vkop_attn_flash_bf16";
+    if (CF(vk, &fci, nullptr, &m.attn_bf16_nvx) != VK_SUCCESS) {
+        m.attn_bf16_nvx = VK_NULL_HANDLE;
+        if (diag) fprintf(stderr, "[cuda] attn bf16 functionNVX failed\n");
+        return false;
+    }
+    return true;
+}
+
 Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice();
     std::lock_guard<std::mutex> lk(cache_mu());
     auto &slot = cache()[vk];
@@ -743,6 +905,8 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
         }
         // Decode attention, from its own module. Optional like the siblings.
         m.attn_ok = load_attn_module_nvx(vk, m, CM, CF, diag);
+        m.attn_bf16_ok =
+            load_attn_bf16_module_nvx(vk, m, CM, CF, diag);
         // bf16 quantized arms -- optional, like the transB siblings: a blob
         // from before them leaves the slot null and such a node declines.
         {
@@ -869,6 +1033,7 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
     }
     // Decode attention, from its own module. Optional like the siblings.
     m.attn_ok = load_attn_module_nv(vk, m, CM, CF, diag);
+    m.attn_bf16_ok = load_attn_bf16_module_nv(vk, m, CM, CF, diag);
     {
         static const char *kQbf[] = {
             "vkop_gemm_s8_bf16_swz",   "vkop_gemm_e4m3_bf16_swz",
@@ -1691,7 +1856,24 @@ bool attn_flash_available(VulkanDevice *dev) {
            m->attn_flash_f8_handle();
 }
 
+bool attn_bf16_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    if (D != kAttnD || Hq <= 0 || Hkv <= 0 || L <= 0) return false;
+    // bf16 blob is compiled for REP=1 (MHA).
+    if (Hq != Hkv) return false;
+    Module *m = module_for(dev);
+    return m->ok && m->attn_bf16_ok && m->attn_bf16_handle() != nullptr;
+}
+
+bool attn_flash_bf16_available(VulkanDevice *dev) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    Module *m = module_for(dev);
+    return m->ok && m->attn_bf16_ok && m->attn_bf16_handle() != nullptr;
+}
+
 int attn_flash_br() { return kAttnWarps * kAttnFlashM / kAttnRep; }
+
+int attn_flash_br_bf16() { return kAttnWarps * kAttnFlashM; }
 
 int attn_decode_splits(int Hkv, int L, int sms) {
     if (Hkv <= 0 || L <= 0 || sms <= 0) return 1;
@@ -1732,21 +1914,24 @@ int attn_flash_splits(int units, int L, int sms) {
 void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
                      VkCommandBuffer cmd) {
     Module *m = module_for(dev);
-    if (!m->ok || !m->attn_ok) return;
+    if (!m->ok) return;
     const bool cache_fp8 = a.cache_fp8 != 0;
     const bool f8_ops = !cache_fp8 && a.fp8_operands != 0;
+    const bool bf16 = !cache_fp8 && !f8_ops && a.bf16 != 0;
+    if (!bf16 && !m->attn_ok) return;
+    if (bf16 && !m->attn_bf16_ok) return;
     const void *fn =
-        a.flash
-            ? (cache_fp8 ? m->attn_flash_f8c_handle()
-                         : f8_ops ? m->attn_flash_f8_handle()
-                                  : m->attn_flash_handle())
-            : (cache_fp8 ? m->attn_f8cache_handle()
-                         : f8_ops ? m->attn_f8ops_handle()
-                                  : m->attn_handle());
+        bf16 ? m->attn_bf16_handle()
+             : a.flash
+                   ? (cache_fp8 ? m->attn_flash_f8c_handle()
+                                : f8_ops ? m->attn_flash_f8_handle()
+                                         : m->attn_flash_handle())
+                   : (cache_fp8 ? m->attn_f8cache_handle()
+                                : f8_ops ? m->attn_f8ops_handle()
+                                         : m->attn_handle());
     if (!fn) return;
     int splits = a.splits > 0 ? a.splits : 1;
     const int qrows = a.qrows > 0 ? a.qrows : a.S;
-
     // ONE launch does the whole attention, including the split-K fold when
     // splits > 1 (per-row counters in a.cnt serialize the splits; a second
     // combine launch would not be ordered after this one by the driver).
@@ -1800,8 +1985,8 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
     }
     const int nparams = cache_fp8 ? 36 : 35;
     Launch li;
-    if (a.flash) {
-        const int br = attn_flash_br();
+    if (a.flash || bf16) {
+        const int br = bf16 ? attn_flash_br_bf16() : attn_flash_br();
         int tiles = (qrows + br - 1) / br;
         if (tiles < 1) tiles = 1;
         li.gx = (uint32_t)(a.Hkv * tiles);

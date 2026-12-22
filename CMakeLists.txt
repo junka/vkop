@@ -2697,7 +2697,83 @@ if(VKOP_CUDA_BRIDGE)
         COMMENT "Embedding the decode-attention PTX as a C header"
     )
     list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_PTX_H})
-    add_custom_target(cuda_attn_ptx DEPENDS ${VKOP_CUDA_ATTN_PTX_H})
+    # bf16 cache-less flash attention (ATTN_REP=1, MHA): the same source
+    # compiled again with -DATTN_BF16=1 for the bf16 mma and the REP=1 flash
+    # geometry (BR=128). Its own PTX so the fp16 blob is untouched.
+    set(VKOP_CUDA_ATTN_BF16_PTX ${CMAKE_CURRENT_BINARY_DIR}/attn_flash_bf16.ptx)
+    set(VKOP_CUDA_ATTN_BF16_PTX_H
+        ${CMAKE_CURRENT_BINARY_DIR}/attn_flash_bf16_ptx.h)
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_BF16_PTX}
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -DATTN_REP=1
+                -DATTN_WARPS=${VKOP_CUDA_ATTN_WARPS}
+                -DATTN_CHUNK=${VKOP_CUDA_ATTN_CHUNK}
+                -DATTN_FLASH_M=${VKOP_CUDA_ATTN_FLASH_M}
+                -DATTN_BF16=1
+                -o ${VKOP_CUDA_ATTN_BF16_PTX} ${VKOP_CUDA_ATTN_SRC}
+        DEPENDS ${VKOP_CUDA_ATTN_SRC}
+        COMMENT "Compiling the CUDA bf16 flash-attention kernel to PTX (${VKOP_CUDA_ARCH})"
+    )
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_BF16_PTX_H}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+                --input ${VKOP_CUDA_ATTN_BF16_PTX}
+                --output ${VKOP_CUDA_ATTN_BF16_PTX_H}
+                --array kAttnFlashBf16Ptx
+        DEPENDS ${VKOP_CUDA_ATTN_BF16_PTX}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+        COMMENT "Embedding the bf16 flash-attention PTX as a C header"
+    )
+    list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_BF16_PTX_H})
+    # bf16 SASS arm: the same kernel compiled to a cubin. The driver's PTX
+    # JIT schedules the same PTX noticeably worse than nvcc's own ptxas --
+    # measured on b3 with identical PTX: 58.2 vs 66.9 TF/s at S=19804
+    # (wait-stall 1.86 vs 1.23). The cubin is arch-locked, so the runtime
+    # gate (attn_bf16_cubin_available) requires an exact compute-capability
+    # match and otherwise falls back to the PTX blob.
+    set(VKOP_CUDA_ATTN_BF16_CUBIN
+        ${CMAKE_CURRENT_BINARY_DIR}/attn_flash_bf16.cubin)
+    set(VKOP_CUDA_ATTN_BF16_CUBIN_H
+        ${CMAKE_CURRENT_BINARY_DIR}/attn_flash_bf16_cubin.h)
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_BF16_CUBIN}
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -DATTN_REP=1
+                -DATTN_WARPS=${VKOP_CUDA_ATTN_WARPS}
+                -DATTN_CHUNK=${VKOP_CUDA_ATTN_CHUNK}
+                -DATTN_FLASH_M=${VKOP_CUDA_ATTN_FLASH_M}
+                -DATTN_BF16=1
+                -o ${VKOP_CUDA_ATTN_BF16_CUBIN} ${VKOP_CUDA_ATTN_SRC}
+        DEPENDS ${VKOP_CUDA_ATTN_SRC}
+        COMMENT "Compiling the CUDA bf16 flash-attention kernel to SASS (${VKOP_CUDA_ARCH})"
+    )
+    add_custom_command(
+        OUTPUT ${VKOP_CUDA_ATTN_BF16_CUBIN_H}
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+                --input ${VKOP_CUDA_ATTN_BF16_CUBIN}
+                --output ${VKOP_CUDA_ATTN_BF16_CUBIN_H}
+                --array kAttnFlashBf16Cubin
+                --size kAttnFlashBf16CubinSize
+        DEPENDS ${VKOP_CUDA_ATTN_BF16_CUBIN}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+        COMMENT "Embedding the bf16 flash-attention CUBIN as a C header"
+    )
+    list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_BF16_CUBIN_H})
+    string(REGEX MATCH "sm_([0-9]+)" _attn_bf16_arch_m "${VKOP_CUDA_ARCH}")
+    if(NOT _attn_bf16_arch_m)
+        message(FATAL_ERROR
+            "VKOP_CUDA_ARCH ('${VKOP_CUDA_ARCH}') is not an sm_<digits> target.")
+    endif()
+    math(EXPR VKOP_CUDA_ATTN_BF16_CC "${CMAKE_MATCH_1} / 10")
+    math(EXPR VKOP_CUDA_ATTN_BF16_CC_MINOR "${CMAKE_MATCH_1} % 10")
+    add_custom_target(cuda_attn_ptx
+                      DEPENDS ${VKOP_CUDA_ATTN_PTX_H} ${VKOP_CUDA_ATTN_BF16_PTX_H}
+                              ${VKOP_CUDA_ATTN_BF16_CUBIN_H})
     # tcgen05 (Blackwell SM100/SM101 UMMA): a CUBIN, not PTX. The driver's PTX
     # JIT rejects tcgen05 instructions, so this arm can only ship precompiled
     # SASS -- which makes it the one CUDA artifact here that is arch-locked.
@@ -2794,6 +2870,12 @@ if(VKOP_CUDA_BRIDGE)
     # kernel.
     target_compile_definitions(vkop PRIVATE
         "VKOP_CUDA_ATTN_PTX_H=\"${VKOP_CUDA_ATTN_PTX_H}\"")
+    target_compile_definitions(vkop PRIVATE
+        "VKOP_CUDA_ATTN_BF16_PTX_H=\"${VKOP_CUDA_ATTN_BF16_PTX_H}\"")
+    target_compile_definitions(vkop PRIVATE
+        "VKOP_CUDA_ATTN_BF16_CUBIN_H=\"${VKOP_CUDA_ATTN_BF16_CUBIN_H}\""
+        VKOP_CUDA_ATTN_BF16_CC=${VKOP_CUDA_ATTN_BF16_CC}
+        VKOP_CUDA_ATTN_BF16_CC_MINOR=${VKOP_CUDA_ATTN_BF16_CC_MINOR})
     # The same rep the PTX was built with. CudaBridge's eligibility gate reads
     # it, so the two can never disagree (a mismatch would address the wrong
     # query head, silently).

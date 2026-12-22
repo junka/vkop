@@ -17,9 +17,11 @@
 // Every test asserts the route tag so a silent Vulkan fallback cannot pass the
 // numeric checks (the Vulkan kernels are correct too).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -908,5 +910,103 @@ TEST(CudaAttnRowFlash, ReplayFingerprintAndSplitReplay) {
         EXPECT_GT((chg_y - chg_ref).abs().max().item<float>(), 0.05f)
             << "changing the page table between rounds had no effect";
     }
+}
+// bf16 MHA (rep 1) cache-less flash: the H3 self-attention shape (H == Hkv,
+// D 128, causal=0, no mask by default). fp16 = 2 is the bf16 activation build;
+// the kernel's own PTX is compiled with ATTN_REP=1 and mma.f32.bf16.bf16.f32.
+// Exercises a multi-tile S (BR=128), the additive mask, causal, and a split
+// path (Hkv=2, kv=1024 -> 4 splits) that folds the bf16 partials in-kernel.
+TEST(CudaAttnRowFlash, Bf16FlashMha) {
+    Env e;
+    const int D = 128;
+    if (!vkop::cuda::attn_bf16_eligible(e.dev.get(), 8, 8, 512, D)) {
+        GTEST_SKIP() << "no CUDA bf16 flash attention kernel";
+    }
+    const float scale = 1.0f / std::sqrt(float(D));
+
+    auto fill_bf16 = [&](const std::shared_ptr<Tensor<uint16_t>> &t,
+                         const torch::Tensor &tt) {
+        auto flat = tt.cpu().contiguous().flatten();
+        const auto *p = flat.data_ptr<float>();
+        std::vector<uint16_t> bits(flat.numel());
+        for (int64_t i = 0; i < flat.numel(); ++i)
+            bits[i] = vkop::core::float_to_bf16(p[i]);
+        t->fillToCPU(bits);
+    };
+    auto round_t = [](const torch::Tensor &t) {
+        auto f = t.cpu().contiguous().flatten();
+        auto o = torch::empty({f.numel()},
+                              torch::TensorOptions().dtype(torch::kFloat32));
+        const auto *p = f.data_ptr<float>();
+        auto *q = o.data_ptr<float>();
+        for (int64_t i = 0; i < f.numel(); ++i)
+            q[i] = vkop::core::bf16_to_float(vkop::core::float_to_bf16(p[i]));
+        return o.reshape(t.sizes());
+    };
+    auto run = [&](int H, int S, int kv, bool causal, bool use_mask,
+                   const char *want_tag) {
+        auto opt = torch::TensorOptions().dtype(torch::kFloat32);
+        auto q = round_t(torch::randn({1, H, S, D}, opt));
+        auto k = round_t(torch::randn({1, H, kv, D}, opt));
+        auto v = round_t(torch::randn({1, H, kv, D}, opt));
+        torch::Tensor mask;
+        if (use_mask) {
+            mask = round_t(torch::randn({1, 1, S, kv}, opt));
+        }
+        const bool ref_causal = causal && !use_mask;
+        auto ref = ref_attn(q, k, v, H, H, S, kv, D, scale, ref_causal, mask);
+        auto mk_in = [&](const std::vector<int> &shape,
+                         const torch::Tensor &src) {
+            auto t = std::make_shared<Tensor<uint16_t>>(shape);
+            t->set_elem_kind(ElemKind::kBFloat16);
+            fill_bf16(t, src);
+            upload_half(t, e);
+            return t;
+        };
+        auto Qi = mk_in({1, H, S, D}, q);
+        auto Ki = mk_in({1, H, kv, D}, k);
+        auto Vi = mk_in({1, H, kv, D}, v);
+        std::vector<std::shared_ptr<ITensor>> ins{Qi, Ki, Vi};
+        if (use_mask) ins.push_back(mk_in({1, 1, S, kv}, mask));
+        auto Y = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, H, S, D});
+        Y->set_elem_kind(ElemKind::kBFloat16);
+        Y->as_storage_buffer(e.dev);
+        Y->toGPU();
+        auto op = vkop::ops::create_from_type(OpType::ATTENTION, 2, 0,
+                                              /*backend_buffer=*/true);
+        op->set_runtime_device(e.dev, e.cmdpool);
+        std::unordered_map<std::string, std::string> a{
+            {"scale", std::to_string(scale)},
+            {"num_heads", std::to_string(H)},
+            {"num_kv_heads", std::to_string(H)},
+            {"causal", ref_causal ? "1" : "0"}};
+        if (use_mask) a["mask_causal"] = "1";
+        op->setAttribute(a);
+        op->onExecute(ins, {Y}, 0);
+        submit(e, op.get());
+        EXPECT_EQ(op->route_tag(), want_tag)
+            << "H=" << H << " S=" << S << " kv=" << kv;
+        Y->copyToCPU(e.cmdpool);
+        const auto &bits = Y->data();
+        float worst = 0.f;
+        const auto rf = ref.contiguous().flatten();
+        for (size_t i = 0; i < bits.size(); ++i) {
+            const float yv = vkop::core::bf16_to_float(bits[i]);
+            const float rv = rf.data_ptr<float>()[i];
+            worst = std::max(worst, std::fabs(yv - rv));
+        }
+        // bf16 output rounding (~2^-8 relative) plus the fp32 accumulation.
+        EXPECT_LT(worst, 2e-2f)
+            << "H=" << H << " S=" << S << " kv=" << kv
+            << " causal=" << causal << " mask=" << use_mask;
+    };
+    // MHA multi-tile (S=130 > BR=128), no mask (the H3 shape), causal, mask.
+    run(8, 130, 300, false, false, "cuda_flash_bf16");
+    run(8, 130, 300, true, false, "cuda_flash_bf16");
+    run(8, 130, 300, false, true, "cuda_flash_bf16");
+    // Split path: units = Hkv * ceil(130/128) = 2 * 2 = 4 -> splits = 4
+    // (kv 1024 / 256). The last split folds the bf16 output in-kernel.
+    run(2, 130, 1024, false, false, "cuda_flash_bf16");
 }
 } // namespace cuda_attn_ns

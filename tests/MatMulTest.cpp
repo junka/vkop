@@ -2330,8 +2330,9 @@ class MatMulFp8A8Test : public TestCase<T> {
             // is orders of magnitude larger than this band.
             if (!(d <= std::max(0.05F, std::abs(ev) * 0.02F))) {
                 ++bad;
-                if (bad <= 4)
+                if (bad <= 4) {
                     LOG_ERROR("fp8a8 MatMul Fail (%d): %f vs %f", i, ov, ev);
+                }
             }
         }
         return bad == 0;

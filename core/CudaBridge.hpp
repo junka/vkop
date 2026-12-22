@@ -349,6 +349,9 @@ struct AttnDecodeF16 {
     // gx = Hkv*qrows, gy = splits; flash gx = Hkv*ceil(qrows/BR), gy = splits
     // with BR = (warps*ATTN_FLASH_M)/REP (computed in the bridge).
     int flash = 0;
+    // 1 = bf16 operands (cache-less flash only): selects the bf16 blob and the
+    // REP=1 flash geometry (attn_flash_br_bf16). q/knew/vnew/out/mask are bf16.
+    int bf16 = 0;
 };
 
 // Split-K choice for the cp.async GEMM (pure arithmetic: no device state, so
@@ -667,6 +670,16 @@ bool attn_flash_available(VulkanDevice *dev);
 // the shipped constants: ATTN_FLASH_M=16 at REP=2). Pure arithmetic so the
 // caller's grid and the kernel agree.
 int attn_flash_br();
+// bf16 cache-less flash (compiled in its own PTX with REP=1, MHA): whether the
+// device can launch it and whether this shape fits (Hq == Hkv == any positive
+// head count, D == 128, positive L). Same Blob-optional pattern as the fp16
+// gate; a build without the bf16 PTX declines and the op keeps its Vulkan
+// bf16 flash route.
+bool attn_bf16_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
+bool attn_flash_bf16_available(VulkanDevice *dev);
+// Query rows per bf16 flash workgroup: ATTN_WARPS * ATTN_FLASH_M / 1 (128 at
+// the shipped constants). Pure arithmetic.
+int attn_flash_br_bf16();
 
 // How many KV splits to cut `L` into so Hkv*splits workgroups actually fill the
 // device. Pure arithmetic (no device state) so the plan can be tested, and the
@@ -746,6 +759,11 @@ inline bool attn_decode_eligible(VulkanDevice *, int, int, int, int) {
 inline bool attn_decode_fp8_available(VulkanDevice *) { return false; }
 inline bool attn_flash_available(VulkanDevice *) { return false; }
 inline int attn_flash_br() { return 1; }
+inline bool attn_bf16_eligible(VulkanDevice *, int, int, int, int) {
+    return false;
+}
+inline bool attn_flash_bf16_available(VulkanDevice *) { return false; }
+inline int attn_flash_br_bf16() { return 1; }
 inline int attn_decode_splits(int, int, int) { return 1; }
 inline int attn_flash_splits(int, int, int) { return 1; }
 inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
