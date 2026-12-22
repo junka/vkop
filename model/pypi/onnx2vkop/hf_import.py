@@ -639,9 +639,10 @@ def export_graph_onnx(ckpt_dir: str, onnx_path: str, *,
     ckpt_dir = os.path.abspath(ckpt_dir)
     load_config(ckpt_dir)                    # a clear error for a wrong dir
     index = SE.SafetensorsIndex(ckpt_dir)
-    # A GPTQ / AutoRound checkpoint has X.qweight/qzeros/scales where the
-    # builder expects X.weight: give each trio a virtual fp16 X.weight
-    # (gptq_source), dequantized only when a reader asks for its bytes.
+    # A GPTQ / AutoRound / AWQ checkpoint has X.qweight/qzeros/scales where
+    # the builder expects X.weight: give each trio a virtual fp16 X.weight
+    # (gptq_source / awq_source), dequantized only when a reader asks for its
+    # bytes.
     from . import gptq_source
     gptq_qc = gptq_source.quant_config(ckpt_dir)
     if gptq_qc is not None:
@@ -652,6 +653,21 @@ def export_graph_onnx(ckpt_dir: str, onnx_path: str, *,
               f"-q kq{gptq_qc.get('bits')} --group-size "
               f"{gptq_qc.get('group_size')} to keep the checkpoint's codes",
               flush=True)
+    else:
+        try:
+            from . import awq_source
+        except ImportError:  # flat-module layout
+            import awq_source
+        awq_qc = awq_source.quant_config(ckpt_dir)
+        if awq_qc is not None:
+            n_virtual = awq_source.virtual_entries(index, awq_qc)
+            print(f"[hf] AWQ checkpoint ({awq_qc.get('quant_method')}, "
+                  f"{awq_qc.get('bits')}-bit, group "
+                  f"{awq_qc.get('group_size')}): {n_virtual} linear(s) read as "
+                  f"dequantized fp16; convert with -q kq{awq_qc.get('bits')} "
+                  f"--group-size {awq_qc.get('group_size')} "
+                  f"--expert-quant kq{awq_qc.get('bits')} to keep the "
+                  f"checkpoint's codes and table", flush=True)
     census = float_dtype_census(index)
     print(f"[hf] {ckpt_dir}: {len(index.entries)} tensor(s) in "
           f"{len(index.shards)} shard(s); "

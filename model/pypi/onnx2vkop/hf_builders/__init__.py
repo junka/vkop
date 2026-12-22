@@ -27,6 +27,7 @@ REGISTRY = {
     "qwen3_vl": "qwen3vl",
     "qwen3_vl_text": "qwen3vl",
     "qwen2_moe": "qwen2_moe",
+    "qwen3_moe": "qwen3_moe",
     "qwen3_5": "qwen3_5",
     "qwen3_5_text": "qwen3_5",
 }

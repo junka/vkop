@@ -277,8 +277,7 @@ def write_kq_codes(entry: dict, out_f, base_dir: str, dag_model) -> int:
         if desc is not None:
             # The checkpoint's own codes, unpacked straight from qweight
             # (its table is what quantize_pools stored for these rows).
-            q = gptq_source.unpack_bitstream(
-                gptq_source._read_ref(desc["qweight"], np.int32), bits, 0)
+            q = gptq_source.unpack_codes(desc)
             words = quant_payload.kq_pack_rows(np.ascontiguousarray(q.T),
                                                bits)
             out_f.write(np.ascontiguousarray(words, dtype="<u4").tobytes())

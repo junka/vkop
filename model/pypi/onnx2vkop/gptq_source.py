@@ -177,9 +177,32 @@ def unpack_bitstream(words: np.ndarray, bits: int, axis: int) -> np.ndarray:
     return np.moveaxis(out, -1, axis)
 
 
+def _is_awq(desc: dict) -> bool:
+    return str(desc.get("format", "")).lower() == "awq"
+
+
+def _awq_module():
+    try:
+        from . import awq_source
+    except ImportError:  # flat-module layout
+        import awq_source
+    return awq_source
+
+
+def unpack_codes(desc: dict) -> np.ndarray:
+    """The raw uint8 codes [K, N] of a trio, from its qweight tensor."""
+    if _is_awq(desc):
+        return _awq_module().codes(desc)
+    return unpack_bitstream(_read_ref(desc["qweight"], np.int32),
+                            desc["bits"], 0)
+
+
 def scales_zeros(desc: dict):
     """The checkpoint's group table as fp32 ([G, N] scales, [G, N] zeros), the
     zeros already in dequant convention (v1's stored + 1 applied)."""
+    if _is_awq(desc):
+        s, z = _awq_module().scale_zero(desc)
+        return np.ascontiguousarray(s.T), np.ascontiguousarray(z.T)
     bits, k, n, group = desc["bits"], desc["k"], desc["n"], desc["group"]
     z = unpack_bitstream(_read_ref(desc["qzeros"], np.int32), bits, 1)   # [G, N]
     if z.shape[0] != k // group or z.shape[1] < n:
@@ -205,6 +228,8 @@ def gptq_scale_zero(desc: dict):
 
 def dequantize(desc: dict) -> np.ndarray:
     """The whole weight as fp32 [N, K] (a Linear weight)."""
+    if _is_awq(desc):
+        return _awq_module().dequantize(desc)
     bits, k, n, group = desc["bits"], desc["k"], desc["n"], desc["group"]
     q = unpack_bitstream(_read_ref(desc["qweight"], np.int32), bits, 0)  # [K, N]
     if q.shape != (k, n):
