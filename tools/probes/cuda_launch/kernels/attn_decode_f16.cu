@@ -158,11 +158,17 @@ __device__ __forceinline__ float warp_sum(float v) {
 // exp2(-inf - m) == 0.
 #define ATTN_M_INIT (-3.402823466e38f)
 
-// 2^x through the hardware instruction directly. CUDA has no __exp2f, and
-// exp2f() lowers to exactly ex2.approx.f32 on sm_80+ (verified in the PTX and
-// SASS), which is what the previous inline asm emitted. -inf maps to 0, which
-// is what the callers rely on for empty splits and dead lanes.
-__device__ __forceinline__ float exp2_approx(float x) { return exp2f(x); }
+// 2^x through the hardware instruction directly. exp2f() lowers to
+// ex2.approx.f32 plus a denormal-range guard (FSETP + FMUL 0.5 before and
+// FMUL after every exp2); softmax inputs are <= 0 shifted scores, for which a
+// result below the denormal range underflows to 0 anyway, so the ftz form is
+// equivalent and drops 2 instructions per exp2 (measured +2% on b3). -inf maps
+// to 0, which is what the callers rely on for empty splits and dead lanes.
+__device__ __forceinline__ float exp2_approx(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
 
 // ---- E4M3 codec: bitwise, matching shaders/common/kv_cache_quant.comp ----
 // The fp8 cache's on-disk bytes must match the Vulkan encoder byte for byte
@@ -1156,11 +1162,22 @@ __device__ __forceinline__ void attn_flash_body(
         ((reinterpret_cast<uintptr_t>(a.knew) |
           reinterpret_cast<uintptr_t>(a.vnew)) & 15) == 0;
 
+    // Staging layout: STAGE_VEC uint4 chunks per row; a warp reads two whole
+    // rows (lanes 0..15 = chunk columns 0..15 of one row, coalesced), and each
+    // thread owns one chunk column (sw) of a row slot (sr) that advances by
+    // ROWS_PASS per pass, so the chunk column is loop-invariant and K then V
+    // is a compile-time split (no per-element mat select).
     constexpr int STAGE_VEC = ATTN_D / 8; // uint4 chunks per row
-    constexpr int STAGE_CH = ATTN_FLASH_BC * STAGE_VEC;
-    constexpr int STAGE_ITERS = (2 * STAGE_CH) / ATTN_THREADS;
+    static_assert(STAGE_VEC == 16, "staging assumes 16-byte chunks per row");
+    constexpr int ROWS_PASS = ATTN_THREADS / STAGE_VEC;
+    static_assert(ATTN_FLASH_BC % ROWS_PASS == 0, "tile rows divide threads");
+    constexpr int K_ITERS = ATTN_FLASH_BC / ROWS_PASS;
+    constexpr int STAGE_ITERS = 2 * K_ITERS;
+    const int sr = tid / STAGE_VEC;              // row slot (0..ROWS_PASS-1)
+    const int sw = tid - sr * STAGE_VEC;         // chunk column (0..15)
     const uint4 *kp = nullptr;
     const uint4 *vp = nullptr;
+    int krs = 0, vrs = 0; // row strides in uint4 chunks
     if constexpr (MODE == 3) {
         kp = reinterpret_cast<const uint4 *>(
             reinterpret_cast<const unsigned short *>(a.knew) +
@@ -1168,44 +1185,60 @@ __device__ __forceinline__ void attn_flash_body(
         vp = reinterpret_cast<const uint4 *>(
             reinterpret_cast<const unsigned short *>(a.vnew) +
             (size_t)hkv * a.v_head_off);
+        krs = a.k_row_off >> 3;
+        vrs = a.v_row_off >> 3;
     }
     uint4 pv[STAGE_ITERS];
-    auto stage_load = [&](int tbase) {
+    // full: every row of the tile is inside [kv_past, j1) and [0, L), so the
+    // loads need no predicate/select (the per-element ok? chain cost ~8 SEL +
+    // 7 ISETP + 8 LEA per thread per tile, ~10% of the loop's instructions).
+    auto stage_load = [&](int tbase, bool full) {
         if constexpr (MODE == 3) {
+            if (full) {
+                const int rbase = tbase - a.kv_past;
+                const uint4 *kb = kp + (size_t)rbase * krs + sw;
+                const uint4 *vb = vp + (size_t)rbase * vrs + sw;
 #pragma unroll
-            for (int it = 0; it < STAGE_ITERS; ++it) {
-                const int i = tid + it * ATTN_THREADS;
-                const int mat = i >= STAGE_CH ? 1 : 0;
-                const int c = i - mat * STAGE_CH;
-                const int rr = c / STAGE_VEC;
-                const int w4 = c - rr * STAGE_VEC;
-                const int j = tbase + rr;
-                const int r = j - a.kv_past;
-                const bool ok = r >= 0 && j < j1 && j < a.L;
-                const int roff = r * (mat ? a.v_row_off : a.k_row_off);
-                const uint4 *src =
-                    (mat ? vp : kp) + (ok ? (roff >> 3) + w4 : 0);
-                pv[it] = ok ? __ldg(src) : make_uint4(0, 0, 0, 0);
+                for (int it = 0; it < K_ITERS; ++it) {
+                    const int rr = sr + it * ROWS_PASS;
+                    pv[it] = __ldg(kb + (size_t)rr * krs);
+                    pv[K_ITERS + it] = __ldg(vb + (size_t)rr * vrs);
+                }
+            } else {
+#pragma unroll
+                for (int it = 0; it < K_ITERS; ++it) {
+                    const int rr = sr + it * ROWS_PASS;
+                    const int j = tbase + rr;
+                    const int r = j - a.kv_past;
+                    const bool ok = r >= 0 && j < j1 && j < a.L;
+                    const uint4 *ks =
+                        kp + (ok ? (size_t)r * krs + sw : 0);
+                    const uint4 *vs =
+                        vp + (ok ? (size_t)r * vrs + sw : 0);
+                    pv[it] = ok ? __ldg(ks) : make_uint4(0, 0, 0, 0);
+                    pv[K_ITERS + it] = ok ? __ldg(vs) : make_uint4(0, 0, 0, 0);
+                }
             }
         }
     };
     auto stage_store = [&]() {
         if constexpr (MODE == 3) {
 #pragma unroll
-            for (int it = 0; it < STAGE_ITERS; ++it) {
-                const int i = tid + it * ATTN_THREADS;
-                const int mat = i >= STAGE_CH ? 1 : 0;
-                const int c = i - mat * STAGE_CH;
-                const int rr = c / STAGE_VEC;
-                const int w4 = c - rr * STAGE_VEC;
-                unsigned *dst =
-                    (mat ? &shm.v[rr][0] : &shm.k[rr][0]) + w4 * 4;
-                *reinterpret_cast<uint4 *>(dst) = pv[it];
+            for (int it = 0; it < K_ITERS; ++it) {
+                const int rr = sr + it * ROWS_PASS;
+                unsigned *kd = &shm.k[rr][0] + sw * 4;
+                unsigned *vd = &shm.v[rr][0] + sw * 4;
+                *reinterpret_cast<uint4 *>(kd) = pv[it];
+                *reinterpret_cast<uint4 *>(vd) = pv[K_ITERS + it];
             }
         }
     };
+    auto tile_is_full = [&](int tbase) {
+        return tbase >= a.kv_past && tbase + ATTN_FLASH_BC <= j1 &&
+               tbase + ATTN_FLASH_BC <= a.L;
+    };
     if (fast_stage) {
-        if constexpr (MODE == 3) stage_load(j0);
+        if constexpr (MODE == 3) stage_load(j0, tile_is_full(j0));
     }
 
     for (int t0 = j0; t0 < j1; t0 += ATTN_FLASH_BC) {
@@ -1317,13 +1350,6 @@ __device__ __forceinline__ void attn_flash_body(
         }
         __syncthreads();
 
-        // Issue the NEXT tile's K/V loads now, so their global memory
-        // latency hides under QK^T + softmax + PV of this tile; they are
-        // stored to shared at the top of the next iteration.
-        if (fast_stage) {
-            if constexpr (MODE == 3) stage_load(t0 + ATTN_FLASH_BC);
-        }
-
         // ---- QK^T: scores m16 x BC ----
         float sc[ATTN_FLASH_BC / 8][4];
 #pragma unroll
@@ -1341,6 +1367,20 @@ __device__ __forceinline__ void attn_flash_body(
                 unsigned b[2];
                 fsh_ldsm_x2(b, addr);
                 fsh_mma<MODE>(sc[j], qf[kk], b);
+            }
+        }
+
+        // Issue the NEXT tile's K/V loads here, after QK. Issued before QK
+        // (as the first version did), ptxas gave the prefetch LDGs the same
+        // scoreboard barrier as the prologue Q loads and the first QK HMMA
+        // waited on the NEXT tile's loads (ncu: 13.6% of all stall samples on
+        // that one HMMA, long_scoreboard 80%). After QK they have softmax +
+        // PV (~2700 cycles) to complete, and the next iteration's STS is the
+        // only consumer.
+        if (fast_stage) {
+            if constexpr (MODE == 3) {
+                const int tn = t0 + ATTN_FLASH_BC;
+                stage_load(tn, tile_is_full(tn));
             }
         }
 
