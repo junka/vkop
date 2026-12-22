@@ -58,15 +58,17 @@
 // exceeds it by more than 2^RESCALE_LOG2; O is then rescaled through the
 // scratch one fragment at a time.
 //
-// Shared memory (one uvec4 pool, 28.25 KiB at the D=128 ceiling):
-//   [0, 512)      K tile [32 rows][16 uvec4 pitch]   (row = 128 bf16 = D ceiling)
-//   [512, 1024)   V tile, same shape
-//   [1024, 1536)  per-subgroup fp32 scratch, 4 x 128 uvec4 (two 16x16 tiles)
-//   [1536, 1792)  per-subgroup P tile, 4 x 64 uvec4  ([16 rows][32 bf16])
-//   [1792, 1808)  per-subgroup row alpha, 4 x 4 uvec4 (16 floats)
-// The Q block [64 rows] reuses [0, 1024) before the tile loop: it is folded to
+// Shared memory (one uvec4 pool, 29.25 KiB at BR=64, 41.5 KiB at BR=128):
+//   [0, 544)      K tile [32 rows][17 uvec4 pitch]  (row = 128 bf16 = D
+//                 ceiling, plus 1 uvec4 bank-conflict pad; see STR)
+//   [544, 1088)   V tile, same shape
+//   [1088, 1600)  per-subgroup fp32 scratch, 4 x 128 uvec4 (two 16x16 tiles)
+//   [1600, 1856)  per-subgroup P tile, 4 x 64 uvec4  ([16 rows][32 bf16])
+//   [1856, 1872)  per-subgroup row alpha, 4 x 4 uvec4 (16 floats)
+// The Q block [64 rows] reuses [0, 1088) before the tile loop: it is folded to
 // A fragments once, and the barrier after the fragment load retires those
 // shared reads before the K/V staging below it overwrites the same words.
+// (With STR=17 the Q block is 64*17 = 1088 uvec4, which is exactly K+V.)
 //
 // Host-gated: bf16 activation (fp16_ == 2), no KV cache, head_dim % 16 == 0
 // and <= 128, and at least flash_min_rows rows. Decode (S == 1) and every other
@@ -133,7 +135,16 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 #include "../common/attn_softmax.comp"
 #define BR ATTN_BR   // query rows per workgroup (NSUB subgroups x 16)
 #define BC 32        // KV positions per tile
-#define STR 16       // uvec4 per staged row: 128 bf16, the D ceiling
+#define STR 17       // uvec4 per staged row: 128 bf16 + 1 uvec4 pad
+// The pad is a bank-conflict break, not data: coopMatLoad walks a column of the
+// [32][STR] tile with stride STR uvec4, and at STR=16 (256 B) every row lands
+// on the same 8 banks (256 B = 2 x the 128 B bank cycle), so the 16 rows of a K
+// column serialize. 17 uvec4 = 272 B is coprime with the 32-bank cycle AND a
+// multiple of 16 bytes (Ada's coopMatLoad silently miscomputes a row stride
+// that is not 16-byte aligned). Measured on b3 (RTX 4000 Ada) at S=2687 H56
+// D128: frag 9.55 -> 6.52 ms, shared 11.58 -> 6.38 ms (1.50-1.82x), bits
+// identical; S=17375 shared 474 -> 254 ms (1.87x), frag 388 -> 259 ms (1.50x).
+// 19 is equivalent; 18/20 are worse (even, not coprime), 24 is no pad at all.
 
 #define FRA coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define FRB coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -151,24 +162,27 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 #define FOR8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 
 #define K_O 0
-#define V_O (BC * STR)                 // 512
-#define SCR_O (2 * BC * STR)           // 1024
+#define V_O (BC * STR)                 // 544
+#define SCR_O (2 * BC * STR)           // 1088
 #ifdef ATTN_FRAG_SOFTMAX
 #define SCR_STRIDE 64
 #define P_O (SCR_O + NSUB * SCR_STRIDE) // unused on this path (zero size)
 #define A_O P_O
 #define POOL P_O
 // Q staging chunk (rows) must be a power of two so the subgroup's slot is
-// (sg*16) & (QCHUNK-1), and QCHUNK*STR must fit POOL. BR=256 frag has exactly
-// 2048 uvec4, so it stages 128 rows twice; BR=128 frag only has 1536, so it
-// stages 64 rows twice; BR=64 fits in one 64-row chunk.
-#define QCHUNK (BR >= 256 ? 128 : 64)
+// (sg*16) & (QCHUNK-1), and QCHUNK*STR must fit POOL. With STR=17: BR=64 frag
+// POOL = 1088 + 4*64 = 1344, BR=128 frag POOL = 1600, BR=256 frag POOL = 2112
+// -- all hold a 64-row chunk (64*17 = 1088), none holds 128 rows (2176), so
+// every frag build stages 16 rows per subgroup per chunk: BR=64 one chunk,
+// BR=128 two, BR=256 four.
+#define QCHUNK 64
 #else
 #define SCR_STRIDE 128
 #define P_O (SCR_O + NSUB * SCR_STRIDE) // per-subgroup P tile
 #define A_O (P_O + NSUB * 64)           // per-subgroup row alpha
 #define POOL (A_O + NSUB * 4)
-// Shared-softmax pools hold all BR*STR uvec4 for BR <= 128 (2048 <= 2592).
+// Shared-softmax pools hold all BR*STR uvec4 for BR <= 128 (128*17 = 2176 <=
+// 2656).
 #define QCHUNK BR
 #endif
 shared uvec4 sPool[POOL];
@@ -213,6 +227,19 @@ float attn_frag_score(const in uint r, const in uint c, const in float s) {
         j < g_frag_kv && (g_frag_causal == 0 || j <= g_frag_lim + int(r));
     float v;
     ATTN_SCORE(v, s, g_frag_scale, mk, visible, (-1.0 / 0.0));
+    return v;
+}
+
+// Fast path for an interior tile of an unmasked, non-causal call: no mask
+// load, no bounds test, no causal test. Bit-identical to ATTN_SCORE with
+// mk = 0 and visible = true: (s * scale + 0) * log2e is s * scale * log2e,
+// and the only special value is the overflowing-score clamp, kept below.
+// Measured on b3 (RTX 4000 Ada) at S=2687 H56 D128 (no mask, non-causal):
+// frag 6.73 -> 5.60 ms (1.20x), shared 6.48 -> 6.11 ms (1.06x), 0 words
+// differ. Uniform decision outside the per-element op, as required.
+float attn_frag_score_plain(const in uint r, const in uint c, const in float s) {
+    float v = s * g_frag_scale * ATTN_LOG2E;
+    if (isinf(v)) v = -3.4e38;
     return v;
 }
 #endif
@@ -268,11 +295,11 @@ void main() {
     // ---- Q block -> shared -> A fragments ----
     // Q staging reuses the pool from word 0 and can overlap K/V/SCR/P/A: all
     // fragments are loaded and retired by the barrier below before the tile
-    // loop writes those regions. The chunk must fit POOL: 128 rows x STR=16 =
-    // 2048 uvec4, which is the BR=128 shared pool (2592) and exactly the
-    // BR=256 fragment pool. BR=256 stages its 256 rows in two chunks (16
-    // subgroups x 16 rows); every subgroup still executes the load uniformly,
-    // loading the chunk-relative slot and keeping only its own chunk's result.
+    // loop writes those regions. The chunk must fit POOL: QCHUNK*STR <= POOL
+    // (see QCHUNK below); 64 rows x STR=17 = 1088 uvec4 fits every build.
+    // BR=256 stages its 256 rows in four chunks (16 subgroups x 16 rows);
+    // every subgroup still executes the load uniformly, loading the
+    // chunk-relative slot and keeping only its own chunk's result.
     FRA q0; FRA q1; FRA q2; FRA q3; FRA q4; FRA q5; FRA q6; FRA q7;
     const int q_chunk = QCHUNK;
     for (int q_base = 0; q_base < BR; q_base += q_chunk) {
@@ -395,14 +422,19 @@ void main() {
         FRA p0f; FRA p1f;
         {
             ACC m_in0;
+            // Unmasked, non-causal, full tile: plain scale functor (same bits).
+            const bool plain = g_frag_has_mask == 0 && g_frag_causal == 0 &&
+                               t0 + BC <= g_frag_kv;
             g_frag_col0 = t0;
-            coopMatPerElementEXT(m_in0, s0, attn_frag_score);
+            if (plain) coopMatPerElementEXT(m_in0, s0, attn_frag_score_plain);
+            else coopMatPerElementEXT(m_in0, s0, attn_frag_score);
             ACC tilemax = ACC(0.0);
             coopMatReduceEXT(tilemax, m_in0, gl_CooperativeMatrixReduceRowEXT,
                              attn_frag_max);
             ACC m_in1;
             g_frag_col0 = t0 + 16;
-            coopMatPerElementEXT(m_in1, s1, attn_frag_score);
+            if (plain) coopMatPerElementEXT(m_in1, s1, attn_frag_score_plain);
+            else coopMatPerElementEXT(m_in1, s1, attn_frag_score);
             ACC tmax1 = ACC(0.0);
             coopMatReduceEXT(tmax1, m_in1, gl_CooperativeMatrixReduceRowEXT,
                              attn_frag_max);
@@ -462,6 +494,20 @@ void main() {
         const int mrow = mrow_ok ? (b * S + srow) * kv : 0;
         const float s_scale = uA.scale;
         float tmax = -3.402823466e38;
+        // Interior tile of an unmasked, non-causal call: no mask load and no
+        // bounds/causal test. Same bits as ATTN_SCORE with mk = 0 (the only
+        // special case is the overflow clamp, kept), measured 1.06x here and
+        // 1.20x on the fragment path at S=2687 H56 D128 (b3, RTX 4000 Ada).
+        const bool plain = mrow_ok == false && uA.causal == 0 &&
+                           uA.mask_causal == 0 && t0 + BC <= kv;
+        if (plain) {
+            [[unroll]] for (int c = 0; c < 16; ++c) {
+                float v = x[c] * s_scale * ATTN_LOG2E;
+                if (isinf(v)) v = -3.4e38;
+                x[c] = v;
+                tmax = max(tmax, v);
+            }
+        } else {
         [[unroll]] for (int c = 0; c < 16; ++c) {
             int j = j0 + c;
             float mk = 0.0;
@@ -479,6 +525,7 @@ void main() {
             if (j > lim || j >= kv) v = -1.0 / 0.0;
             x[c] = v;
             tmax = max(tmax, v);
+        }
         }
         // Row max across the two halves of the row (lh pairs).
         tmax = max(tmax, subgroupShuffleXor(tmax, 1u));

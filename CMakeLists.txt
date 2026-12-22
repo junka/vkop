@@ -1273,8 +1273,9 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
                         --target-env=vulkan1.3 -O)
     # Query-row tile BR=128 (8 subgroups x 16 rows = 256 lanes) halves the
     # K/V DRAM traffic per query row on long prefill shapes. Only the shared
-    # build exists at this tile: its pool is 40.5 KiB, inside the 48 KiB
-    # workgroup limit. BR=256 shared would need 66.5 KiB and is not built.
+    # build exists at this tile: its pool is 41.5 KiB (2656 uvec4 with the
+    # STR=17 pitch), inside the 48 KiB workgroup limit. BR=256 shared would
+    # need 78 KiB and is not built.
     vkop_shader_variant(buffer_attention_flash_bf16_coop_br128
                         buffer/attention_flash_bf16_coop
                         --target-env=vulkan1.3 -O -DATTN_BR=128)
@@ -1289,20 +1290,29 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
     # compile error, so the .spv's existence is the signal.
     set(SPIRV_FILE_ATTN_FRAG
         ${SPIRV_DIR}/buffer_attention_flash_bf16_coop_frag.spv)
-    file(REMOVE ${SPIRV_FILE_ATTN_FRAG})
+    # The probe writes to its OWN scratch path (a random name under the build
+    # dir, like the float8/dp4a probes). Pointing it at SPIRV_FILE_ATTN_FRAG
+    # used to leave the probe's UNOPTIMIZED, no-debug-info SPIR-V sitting at
+    # the final artifact path: the build rule saw a fresh mtime and never
+    # recompiled, and the shipped frag module was the probe output (56708 B,
+    # 28160 B shared mem vs the -O build's 152900 B, 26112 B; 1.02x slower).
+    string(RANDOM LENGTH 8 _attn_frag_rand)
+    set(_attn_frag_probe_out
+        ${CMAKE_CURRENT_BINARY_DIR}/glslc_attn_frag_probe_${_attn_frag_rand}.spv)
+    file(REMOVE ${_attn_frag_probe_out})
     execute_process(
         COMMAND ${GLSLC_EXECUTABLE} -c
                 ${SHADER_DIR}/buffer/attention_flash_bf16_coop.comp
                 -fshader-stage=compute --target-env=vulkan1.3
-                -DATTN_FRAG_SOFTMAX -o ${SPIRV_FILE_ATTN_FRAG}
+                -DATTN_FRAG_SOFTMAX -o ${_attn_frag_probe_out}
         RESULT_VARIABLE _attn_frag_result OUTPUT_QUIET ERROR_QUIET)
-    if(_attn_frag_result EQUAL 0 AND EXISTS ${SPIRV_FILE_ATTN_FRAG})
+    if(_attn_frag_result EQUAL 0 AND EXISTS ${_attn_frag_probe_out})
         vkop_shader_variant(buffer_attention_flash_bf16_coop_frag
                             buffer/attention_flash_bf16_coop
                             --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX)
-        # The fragment-softmax builds of the wider tiles. BR=128 is 4 chunks
-        # Q-staged 64 rows at a time; BR=256 stages 128 rows twice (pool is
-        # exactly 2048 uvec4, zero P/A scratch on this path).
+        # The fragment-softmax builds of the wider tiles. Both Q-stage 64 rows
+        # per chunk: BR=128 in two chunks, BR=256 in four (pool is SCR_O +
+        # NSUB*64, zero P/A scratch on this path).
         vkop_shader_variant(buffer_attention_flash_bf16_coop_frag_br128
                             buffer/attention_flash_bf16_coop
                             --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
