@@ -70,6 +70,7 @@
 #include "ops/ScatterElements.hpp"
 #include "ops/ScatterRowsAdd.hpp"
 #include "ops/SinCos.hpp"
+#include "ops/VisualGridEmbed.hpp"
 #include "ops/ScatterND.hpp"
 #include "ops/Shape.hpp"
 #include "ops/SqueezeUnsqueeze.hpp"
@@ -206,6 +207,8 @@ create_from_type(OpType type, int fp16 = 0, int use_tensorcore = 0,
         return std::make_unique<ScatterRowsAdd>(fp16);
     case OpType::SINCOS:
         return std::make_unique<SinCos>(fp16);
+    case OpType::VISUAL_GRID_EMBED:
+        return std::make_unique<VisualGridEmbed>();
     case OpType::SHAPE:
         return std::make_unique<Shape>();
     case OpType::CAST:

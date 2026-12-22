@@ -1477,3 +1477,160 @@ def test_e2e_scatter_rows_add_chain_folds_and_matches(tmp_path):
     assert int(sra[0].attributes["inner"]) == 5
     assert sra[0].attributes["reduction"] == "add"
     assert sra[0].attributes.get("in_place") in (True, "1", 1)
+
+
+# ------------------------------------------------------- VisualGridEmbed
+
+def _visual_grid_source(tmp_path, m=2, n_side=4, max_grid=8, hid=8, half=4):
+    """The pre-fold Qwen3-VL grid/bilinear/RoPE chain, miniature scale."""
+    rng = np.random.default_rng(11)
+    dh = np.zeros((max_grid // 2 + 1, max_grid), np.float32)
+    fl = np.zeros((max_grid // 2 + 1, max_grid), np.int64)
+    for h in range(2, max_grid + 1, 2):
+        lin = np.linspace(0, n_side - 1, h)
+        f = lin.astype(np.int64)
+        dh[h // 2, :h] = (lin - f.astype(np.float32)).astype(np.float32)
+        fl[h // 2, :h] = f
+    inv = rng.standard_normal((half // 2,)).astype(np.float32) * 0.5
+    z = np.zeros_like(inv)
+    inits = {
+        "lin_fl": fl.reshape(-1), "lin_dh": dh.reshape(-1),
+        "pos_embed_padded": rng.standard_normal(
+            (n_side * n_side + n_side + 1, hid)).astype(np.float32),
+        "inv_hi": np.concatenate([inv, z]),
+        "inv_lo": np.concatenate([z, inv]),
+        "c0": np.array(0, np.int64), "c1": np.array(1, np.int64),
+        "c2": np.array(2, np.int64), "c6": np.array(max_grid, np.int64),
+        "c11": np.array(n_side, np.int64),
+        "c12": np.array([-1, 1, m, 1], np.int64),
+        "c13": np.array([1, -1, 1, m], np.int64),
+        "c14": np.array([-1], np.int64),
+        "c23": np.array(1.0, np.float32),
+        "c35": np.array([1], np.int64),
+        "c37": np.array([[0, 1]], np.int64),
+        "c45": np.array([-1, 1, m, 1, 1], np.int64),
+        "c46": np.array([1, -1, 1, m, 1], np.int64),
+        "c47": np.array([-1, half], np.int64),
+        "two": np.array(2, np.int64),
+    }
+    nodes = []
+    def nd(op, ins, out, **kw):
+        nodes.append(helper.make_node(op, ins, [out], name="/" + out, **kw))
+    nd("Gather", ["grid_thw", "c0"], "Gather", axis=0)
+    nd("Gather", ["Gather", "c1"], "Gather_1", axis=0)
+    nd("Gather", ["Gather", "c2"], "Gather_2", axis=0)
+    nd("Range", ["c0", "Gather_1", "c1"], "Range")
+    nd("Div", ["Gather_1", "c2"], "Div")
+    nd("Mul", ["Div", "c6"], "Mul")
+    nd("Add", ["Range", "Mul"], "Add")
+    nd("Gather", ["lin_fl", "Add"], "Gather_3", axis=0)
+    nd("Gather", ["lin_dh", "Add"], "Gather_4", axis=0)
+    nd("Range", ["c0", "Gather_2", "c1"], "Range_1")
+    nd("Div", ["Gather_2", "c2"], "Div_1")
+    nd("Mul", ["Div_1", "c6"], "Mul_1")
+    nd("Add", ["Range_1", "Mul_1"], "Add_1")
+    nd("Gather", ["lin_fl", "Add_1"], "Gather_5", axis=0)
+    nd("Gather", ["lin_dh", "Add_1"], "Gather_6", axis=0)
+    nd("Mul", ["Gather_3", "c11"], "Mul_2")
+    nd("Reshape", ["Mul_2", "c12"], "Reshape")
+    nd("Reshape", ["Gather_5", "c13"], "Reshape_1")
+    nd("Add", ["Reshape", "Reshape_1"], "Add_2")
+    nd("Reshape", ["Add_2", "c14"], "Reshape_2")
+    nd("Add", ["Add_2", "c1"], "Add_3")
+    nd("Reshape", ["Add_3", "c14"], "Reshape_3")
+    nd("Add", ["Add_2", "c11"], "Add_4")
+    nd("Reshape", ["Add_4", "c14"], "Reshape_4")
+    nd("Add", ["Add_4", "c1"], "Add_5")
+    nd("Reshape", ["Add_5", "c14"], "Reshape_5")
+    nd("Reshape", ["Gather_4", "c12"], "Reshape_6")
+    nd("Reshape", ["Gather_6", "c13"], "Reshape_7")
+    nd("Sub", ["c23", "Reshape_6"], "Sub")
+    nd("Sub", ["c23", "Reshape_7"], "Sub_1")
+    nd("Mul", ["Sub", "Sub_1"], "Mul_3")
+    nd("Mul", ["Sub", "Reshape_7"], "Mul_4")
+    nd("Mul", ["Reshape_6", "Sub_1"], "Mul_5")
+    nd("Mul", ["Reshape_6", "Reshape_7"], "Mul_6")
+    suf_list = ["", "_1", "_2", "_3"]
+    for k in range(4):
+        gidx = ["Reshape_2", "Reshape_3", "Reshape_4", "Reshape_5"][k]
+        widx = ["Mul_3", "Mul_4", "Mul_5", "Mul_6"][k]
+        suf = suf_list[k]
+        nd("Gather", ["pos_embed_padded", gidx], "Gather_7" + suf, axis=0)
+        nd("Reshape", [widx, "c14"], "Reshape_8" + suf)
+        nd("Cast", ["Reshape_8" + suf], "Cast_6" + suf, to=10)
+        nd("Unsqueeze", ["Cast_6" + suf, "c14"], "Unsqueeze" + suf)
+        nd("Mul", ["Gather_7" + suf, "Unsqueeze" + suf], "Mul_7" + suf)
+    nd("Add", ["Mul_7", "Mul_7_1"], "Add_6")
+    nd("Add", ["Add_6", "Mul_7_2"], "Add_7")
+    nd("Add", ["Add_7", "Mul_7_3"], "Add_8")
+    nd("Add", ["patch", "Add_8"], "out0")
+    nd("Range", ["c0", "Div", "c1"], "Range_2")
+    nd("Unsqueeze", ["Range_2", "c35"], "Unsqueeze_4")
+    nd("Mul", ["Unsqueeze_4", "two"], "Mul_11")
+    nd("Add", ["Mul_11", "c37"], "Add_10")
+    nd("Reshape", ["Add_10", "c14"], "Reshape_12")
+    nd("Cast", ["Reshape_12"], "Cast_12", to=1)
+    nd("Reshape", ["Cast_12", "c45"], "Reshape_14")
+    nd("Mul", ["Reshape_14", "inv_hi"], "Mul_13")
+    nd("Range", ["c0", "Div_1", "c1"], "Range_3")
+    nd("Unsqueeze", ["Range_3", "c35"], "Unsqueeze_5")
+    nd("Mul", ["Unsqueeze_5", "two"], "Mul_12")
+    nd("Add", ["Mul_12", "c37"], "Add_11")
+    nd("Reshape", ["Add_11", "c14"], "Reshape_13")
+    nd("Cast", ["Reshape_13"], "Cast_13", to=1)
+    nd("Reshape", ["Cast_13", "c46"], "Reshape_15")
+    nd("Mul", ["Reshape_15", "inv_lo"], "Mul_14")
+    nd("Add", ["Mul_13", "Mul_14"], "Add_12")
+    nd("Reshape", ["Add_12", "c47"], "Reshape_16")
+    nd("Concat", ["Reshape_16", "Reshape_16"], "phase2", axis=-1)
+    p = str(tmp_path / "vge.onnx")
+    g = helper.make_graph(nodes, "g",
+        [helper.make_tensor_value_info("grid_thw", TensorProto.INT64,
+                                       [-1, 3]),
+         helper.make_tensor_value_info("patch", F32, [-1, hid])],
+        [helper.make_tensor_value_info("out0", F32, [-1, hid]),
+         helper.make_tensor_value_info("phase2", F32, [-1, 2 * half])],
+        [numpy_helper.from_array(v, k) for k, v in inits.items()])
+    model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 10
+    onnx.save(model, p)
+    return p, hid, half
+
+
+def test_e2e_visual_grid_chain_folds_and_lowers(tmp_path):
+    p, hid, half = _visual_grid_source(tmp_path)
+    rng = np.random.default_rng(21)
+    for hh, ww in ((4, 4), (4, 6), (2, 8)):
+        feeds = {"grid_thw": np.array([[1, hh, ww]], np.int64),
+                 "patch": rng.standard_normal((hh * ww, hid)).astype(np.float32)}
+        assert_fusion_preserved(p, feeds, expect_ops=("VisualGridEmbed",))
+        dag = fused_dag(p)
+        vge = [n for n in dag.nodes.values()
+               if n.op_type == "VisualGridEmbed"]
+        assert len(vge) == 1
+        assert [i["name"] for i in vge[0].inputs] == [
+            "grid_thw", "lin_fl", "lin_dh", "pos_embed_padded", "inv_hi",
+            "inv_lo"]
+        assert int(vge[0].attributes["num_grid_per_side"]) == 4
+        assert int(vge[0].attributes["max_grid"]) == 8
+        assert int(vge[0].attributes["spatial_merge"]) == 2
+        low = lower_dag(dag, base_dir=str(tmp_path))
+        r_low = ort_all(low, feeds)
+        r_src = ort_all(upcast_model_to_fp32(onnx.load(p)), feeds)
+        for nm in ("out0", "phase2"):
+            assert np.allclose(r_low[nm], r_src[nm], atol=1e-5, rtol=0), nm
+
+
+def test_visual_grid_embed_lowering_rejects_unknown_attributes(tmp_path):
+    x = np.zeros((4, 8), np.float32)
+    dag = make_dag(
+        [Node("VisualGridEmbed", "vge", {"bogus": 1},
+              [td("grid", [1, 3], TensorProto.INT64), td("lf", [16]),
+               td("ld", [16]), td("pe", [4, 8]), td("hi", [4]), td("lo", [4])],
+              [td("o0", [4, 8]), td("o1", [4, 4])])],
+        [], [td("o0", [4, 8]), td("o1", [4, 4])],
+        inits={"lf": np.zeros(16, np.int64), "ld": np.zeros(16, np.float32),
+               "pe": np.zeros((4, 8), np.float32),
+               "hi": np.zeros(4, np.float32), "lo": np.zeros(4, np.float32)})
+    with pytest.raises(LoweringError, match="unknown attributes"):
+        lower_dag(dag)

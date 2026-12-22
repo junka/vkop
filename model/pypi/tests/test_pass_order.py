@@ -61,6 +61,10 @@ DEPENDENCIES = [
      "the deepstack fold must set reduction=add before the rows fold"),
     ("fold_scatter_rows_add", "fuse_elemwise_chain",
      "the rows fold consumes the pre/post Reshapes around the scatter"),
+    ("fold_visual_grid_embed", "fold_sincos",
+     "the grid fold leaves the phase Reshape feeding Concat/Cos/Sin"),
+    ("fold_visual_grid_embed", "fuse_elemwise_chain",
+     "the bilinear blend Add chain must stay unfused for the grid fold"),
     ("fold_sincos", "fuse_elemwise_chain",
      "the SinCos fold consumes Concat/Cos/Sin/Mul/Cast before the chain "
      "fuser swallows the branch"),

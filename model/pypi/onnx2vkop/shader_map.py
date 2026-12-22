@@ -1125,6 +1125,7 @@ _FP16_DTYPE_DRIVEN: Set[str] = {
     "Maxpool2d", "Min", "Mod", "Mul", "Neg", "Nms", "Pad", "PRelu", "Pow",
     "Reduce", "ReduceMean", "Relu", "Reshape", "Resize", "RMSNorm", "RotaryEmbedding",
     "ScatterElements", "ScatterRowsAdd", "Sigmoid", "Sin", "SinCos", "Slice", "Softmax", "Softplus",
+    "VisualGridEmbed",
     "Split", "Sqrt", "Sub", "Tanh", "TopK", "Topk", "Transpose",
     # The qwen3_5 linear-attention ops: their data tensors follow the dtype
     # (three builds: fp32, native fp16, packed half2), while their recurrent
@@ -1188,7 +1189,7 @@ _ARCHIVE_ONLY_SPELLINGS = {"Topk", "Maxpool2d"}
 
 # Host-only ops: real OpType values the runtime handles on the host with no
 # shader, hence absent from `_PRIMARY` (see the closing comment there).
-HOST_ONLY_OPS = {"Shape", "Squeeze", "Unsqueeze"}
+HOST_ONLY_OPS = {"Shape", "Squeeze", "Unsqueeze", "VisualGridEmbed"}
 
 
 def runtime_op_names() -> Set[str]:

@@ -2203,3 +2203,631 @@ class LayoutFusionPasses:
             del dag_model.nodes[u.name]
         return True
 
+
+    # ---- VisualGridEmbed: fold the visual tower's grid/bilinear/RoPE chain ----
+    #
+    # The Qwen3-VL visual export derives, at run time, the interpolated
+    # pos_embed and the RoPE phase from the int64 grid_thw input through ~79
+    # tiny nodes: Range/Div/Mul/Add + linspace Gathers for the h/w indices,
+    # corner-Index Reshape/Add, fp16/fp32 bilinear weights, four pos_embed
+    # Gathers + Muls + Adds, and the phase Range/Cast/Mul/Add/Reshape chain.
+    # None of the int64 grid arithmetic can enter the elementwise chain fuser
+    # (float-only, scalar-init leaves), and vkop_host_shape covers only
+    # Reshape/Expand targets, so every one of those nodes shipped as its own
+    # dispatch/readback. One host-only op (ops/VisualGridEmbed.hpp) evaluates
+    # the whole chain on the host and caches it on the grid_thw fingerprint.
+    #
+    # This pass matches the exact pre-LAYOUT graph the exporter emits and
+    # replaces the chain with one VisualGridEmbed(grid_thw, lin_fl, lin_dh,
+    # pos_embed_padded, inv_hi, inv_lo) -> [pos_embed, phase]; the patch-embed
+    # nodes and the Add_9 / Concat / Cos / Sin consumers are untouched (a later
+    # fold_sincos turns Concat+Cos+Sin into SinCos on the phase output).
+
+    @staticmethod
+    def _vge_init(dag_model, td):
+        """Initializer proto behind a tensor dict, or None."""
+        name = td.get("name") if isinstance(td, dict) else None
+        if not name:
+            return None
+        return dag_model.initializers.get(name)
+
+    @staticmethod
+    def _vge_arr(dag_model, td):
+        init = FusionOptimizer._vge_init(dag_model, td)
+        if init is None:
+            return None
+        try:
+            return numpy_helper.to_array(init)
+        except Exception:
+            return None
+
+    @staticmethod
+    def match_visual_grid_embed(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o.get("name")
+                         for o in getattr(dag_model, "outputs", [])}
+        graph_inputs = {e.get("name")
+                        for e in getattr(dag_model, "inputs", [])}
+        matches = []
+        for anchor in list(dag_model.nodes.values()):
+            # Anchor: the final Reshape([-1, half]) of the phase chain.
+            if anchor.op_type != "Reshape" or len(anchor.inputs) != 2 or \
+                    len(anchor.outputs) != 1:
+                continue
+            if int(anchor.attributes.get("allowzero", 0) or 0) != 0:
+                continue
+            a_shape = FusionOptimizer._vge_arr(dag_model, anchor.inputs[1])
+            if a_shape is None or list(a_shape.shape) != [2] or \
+                    int(a_shape[0]) != -1 or int(a_shape[1]) <= 0:
+                continue
+            # The Reshape's data input is the Add of the hi/lo phase products.
+            add12 = producer.get(anchor.inputs[0].get("name"))
+            if add12 is None or add12.op_type != "Add" or \
+                    len(add12.inputs) != 2:
+                continue
+            m = FusionOptimizer._match_vge_chain(
+                dag_model, producer, consumers, graph_outputs, graph_inputs,
+                anchor, add12)
+            if m is not None:
+                matches.append(m)
+        return matches
+
+    @staticmethod
+    def _match_vge_chain(dag_model, producer, consumers, graph_outputs,
+                         graph_inputs, anchor, add12):
+        """Validate one full visual-grid chain anchored at `anchor`."""
+        half = int(FusionOptimizer._vge_arr(dag_model, anchor.inputs[1])[1])
+        chain = []        # nodes in the chain, in discovery order
+        seen = set()
+
+        def fail():
+            raise ValueError("no-match")
+
+        def one(td, op, nin=None):
+            name = td.get("name") if isinstance(td, dict) else None
+            node = producer.get(name) if name else None
+            if node is None or node.op_type != op or len(node.outputs) != 1 \
+                    or node.outputs[0].get("name") != name:
+                fail()
+            if nin is not None and len(node.inputs) != nin:
+                fail()
+            if node.name not in seen:
+                seen.add(node.name)
+                chain.append(node)
+            return node
+
+        def arr(td, *_a, **_k):
+            return FusionOptimizer._vge_arr(dag_model, td)
+
+        def want_shape(node, want):
+            a = arr(node.inputs[1])
+            if a is None or list(a.shape) != [len(want)]:
+                fail()
+            if [int(x) for x in a] != list(want):
+                fail()
+
+        def want_axis_zero(node):
+            ax = node.attributes.get("axis", 0)
+            if isinstance(ax, bytes):
+                ax = ax.decode()
+            if int(ax) != 0:
+                fail()
+
+        def want_const(td, val):
+            a = arr(td)
+            if a is None:
+                fail()
+            if isinstance(val, list):
+                if [int(x) for x in a.reshape(-1)] != list(val):
+                    fail()
+            elif a.size != 1 or float(a.reshape(-1)[0]) != float(val):
+                fail()
+
+        def want_init(td, rank=None, elems=None):
+            init = FusionOptimizer._vge_init(dag_model, td)
+            if init is None:
+                fail()
+            if rank is not None and len(init.dims) != rank:
+                fail()
+            if elems is not None and int(init.data_type) not in elems:
+                fail()
+            return init
+
+        m = 2
+        try:
+            # ---- phase chain: anchor <- Add(Mul(Mul(Reshape(Cast(...))))) ----
+            seen.add(anchor.name)
+            chain.append(anchor)
+            if add12.name not in seen:
+                seen.add(add12.name)
+                chain.append(add12)
+            # hi side: Add12[0] = Mul(Mul_13 = Mul(Reshape_14, inv_hi))
+            hi = one(add12.inputs[0], "Mul", 2)
+            lo = one(add12.inputs[1], "Mul", 2)
+            if hi.name == lo.name:
+                fail()
+            # Mul operands: reshape * inv table (allow either order)
+            def phase_side(mul, inv_name):
+                a, b = mul.inputs[0], mul.inputs[1]
+                a_tbl = FusionOptimizer._vge_init(dag_model, a)
+                b_tbl = FusionOptimizer._vge_init(dag_model, b)
+                if a_tbl is not None and b_tbl is None:
+                    r_td, tbl_td = b, a
+                elif b_tbl is not None and a_tbl is None:
+                    r_td, tbl_td = a, b
+                else:
+                    fail()
+                r = one(r_td, "Reshape", 2)
+                t = FusionOptimizer._vge_init(dag_model, tbl_td)
+                if t is None or t.name != inv_name or len(t.dims) != 1 or \
+                        int(t.dims[0]) != half or int(t.data_type) != 1:
+                    fail()
+                return r
+
+            r14 = phase_side(hi, "inv_hi")
+            r15 = phase_side(lo, "inv_lo")
+            # Reshape targets: (mh,1,m,1)/(1,mw,1,m) then .../5-D phase shape.
+            s14 = arr(r14.inputs[1])
+            s15 = arr(r15.inputs[1])
+            if [int(x) for x in s14] != [-1, 1, m, 1, 1] or \
+                    [int(x) for x in s15] != [1, -1, 1, m, 1]:
+                fail()
+
+            def idx_branch(reshape_node):
+                cst = one(reshape_node.inputs[0], "Cast", 1)
+                to = cst.attributes.get("to")
+                if isinstance(to, bytes):
+                    to = to.decode()
+                if int(to) != 1:
+                    fail()
+                r12 = one(cst.inputs[0], "Reshape", 2)
+                want_shape(r12, [-1])
+                a10 = one(r12.inputs[0], "Add", 2)
+                # Add(Mul(Unsqueeze(Range(0, div, 1), [1]), 2), [[0, 1]])
+                mu = one(a10.inputs[0], "Mul", 2)
+                want_const(a10.inputs[1], [0, 1])
+                want_const(mu.inputs[1], 2)
+                us = one(mu.inputs[0], "Unsqueeze", 2)
+                ax = arr(us.inputs[1])
+                if ax is None or list(ax.reshape(-1)) != [1]:
+                    fail()
+                rg = one(us.inputs[0], "Range", 3)
+                want_const(rg.inputs[0], 0)
+                want_const(rg.inputs[2], 1)
+                return rg.inputs[1]
+
+            h_div = idx_branch(r14)
+            w_div = idx_branch(r15)
+
+            # ---- grid_thw -> h, w; Div by 2 ----
+            div_h = one(h_div, "Div", 2)
+            div_w = one(w_div, "Div", 2)
+            want_const(div_h.inputs[1], 2)
+            want_const(div_w.inputs[1], 2)
+            h_sc = one(div_h.inputs[0], "Gather", 2)
+            w_sc = one(div_w.inputs[0], "Gather", 2)
+            want_axis_zero(h_sc)
+            want_axis_zero(w_sc)
+            want_const(h_sc.inputs[1], 1)
+            want_const(w_sc.inputs[1], 2)
+            g_out_td = h_sc.inputs[0]
+            if w_sc.inputs[0].get("name") != g_out_td.get("name"):
+                fail()
+            g_out = one(g_out_td, "Gather", 2)
+            want_axis_zero(g_out)
+            want_const(g_out.inputs[1], 0)
+            if g_out.inputs[0].get("name") not in graph_inputs:
+                fail()
+            grid_td = dict(g_out.inputs[0])
+
+            # ---- linspace Gathers: Range(0,h,1) + Div*max -> lin_fl/lin_dh ----
+            # Find h/w axis Adds via the linspace table consumers is easier in
+            # the forward direction: build from h Div / w Div.
+            # h axis: Mul = Mul(Div_h, max_grid); Add = Add(Range(0,h,1), Mul);
+            #         Gather_3 = Gather(lin_fl, Add); Gather_4 = Gather(lin_dh, Add)
+            h_mul = [n for n in dag_model.nodes.values()
+                     if n.op_type == "Mul" and len(n.inputs) == 2 and
+                     any(i.get("name") == div_h.outputs[0]["name"]
+                         for i in n.inputs)]
+            w_mul = [n for n in dag_model.nodes.values()
+                     if n.op_type == "Mul" and len(n.inputs) == 2 and
+                     any(i.get("name") == div_w.outputs[0]["name"]
+                         for i in n.inputs)]
+            # (h_mul includes Mul_11? no; that one consumes Unsqueeze not Div)
+            if len(h_mul) != 1 or len(w_mul) != 1:
+                fail()
+            h_mul = one(h_mul[0].outputs[0], "Mul", 2)
+            w_mul = one(w_mul[0].outputs[0], "Mul", 2)
+            # max_grid constant: one operand is the Div output, the other a
+            # scalar int64 constant
+            def max_of(mu, div):
+                a, b = mu.inputs[0], mu.inputs[1]
+                if a.get("name") == div.outputs[0]["name"]:
+                    c = arr(b)
+                elif b.get("name") == div.outputs[0]["name"]:
+                    c = arr(a)
+                else:
+                    fail()
+                if c is None or c.size != 1:
+                    fail()
+                return int(c.reshape(-1)[0])
+
+            max_grid = max_of(h_mul, div_h)
+            if max_of(w_mul, div_w) != max_grid:
+                fail()
+
+            def axis_add(mu, h_sc_td):
+                # find the Add consuming mu's output and the Range(0,h,1)
+                cands = [n for n in dag_model.nodes.values()
+                         if n.op_type == "Add" and len(n.inputs) == 2 and
+                         any(i.get("name") == mu.outputs[0]["name"]
+                             for i in n.inputs)]
+                if len(cands) != 1:
+                    fail()
+                add = one(cands[0].outputs[0], "Add", 2)
+                a, b = add.inputs[0], add.inputs[1]
+                if a.get("name") == mu.outputs[0]["name"]:
+                    r_td = b
+                elif b.get("name") == mu.outputs[0]["name"]:
+                    r_td = a
+                else:
+                    fail()
+                rg = one(r_td, "Range", 3)
+                want_const(rg.inputs[0], 0)
+                want_const(rg.inputs[2], 1)
+                if rg.inputs[1].get("name") != h_sc_td.get("name"):
+                    fail()
+                return add
+
+            add_h = axis_add(h_mul, h_sc.outputs[0])
+            add_w = axis_add(w_mul, w_sc.outputs[0])
+
+            def axis_gathers(add_node):
+                fl = dh = None
+                for n in dag_model.nodes.values():
+                    if n.op_type != "Gather" or len(n.inputs) != 2:
+                        continue
+                    if n.inputs[1].get("name") != add_node.outputs[0]["name"]:
+                        continue
+                    want_axis_zero(n)
+                    t = FusionOptimizer._vge_init(dag_model, n.inputs[0])
+                    if t is None:
+                        continue
+                    if t.name == "lin_fl":
+                        if fl is not None:
+                            fail()
+                        fl = one(n.outputs[0], "Gather", 2)
+                    elif t.name == "lin_dh":
+                        if dh is not None:
+                            fail()
+                        dh = one(n.outputs[0], "Gather", 2)
+                if fl is None or dh is None:
+                    fail()
+                return fl, dh
+
+            g_fl_h, g_dh_h = axis_gathers(add_h)
+            g_fl_w, g_dh_w = axis_gathers(add_w)
+
+            lin_fl_init = want_init(g_fl_h.inputs[0], rank=1, elems=(7,))
+            lin_dh_init = want_init(g_dh_h.inputs[0], rank=1, elems=(1, 10))
+            if int(lin_dh_init.dims[0]) != int(lin_fl_init.dims[0]):
+                fail()
+            if g_fl_w.inputs[0].get("name") != "lin_fl" or \
+                    g_dh_w.inputs[0].get("name") != "lin_dh":
+                fail()
+
+            # ---- weight chain: r6/r7 -> Sub/Sub_1 -> Mul_3..6 ----
+            def corner_reshape(td, shape):
+                cs = [n for n in dag_model.nodes.values()
+                      if n.op_type == "Reshape" and len(n.inputs) == 2 and
+                      n.inputs[0].get("name") == td.get("name")]
+                if len(cs) != 1:
+                    fail()
+                r = one(cs[0].outputs[0], "Reshape", 2)
+                want_shape(r, shape)
+                return r
+
+            r6 = corner_reshape(g_dh_h.outputs[0], [-1, 1, m, 1])
+            r7 = corner_reshape(g_dh_w.outputs[0], [1, -1, 1, m])
+
+            sub = None
+            sub1 = None
+            c_nodes = [n for n in dag_model.nodes.values()
+                       if n.op_type == "Sub" and len(n.inputs) == 2]
+            if len(c_nodes) != 2:
+                fail()
+            for n in c_nodes:
+                one_oper = n.inputs[0]
+                other = n.inputs[1]
+                if other.get("name") == r6.outputs[0]["name"]:
+                    sub = one(n.outputs[0], "Sub", 2)
+                    want_const(one_oper, 1.0)
+                elif other.get("name") == r7.outputs[0]["name"]:
+                    sub1 = one(n.outputs[0], "Sub", 2)
+                    want_const(one_oper, 1.0)
+                else:
+                    fail()
+            if sub is None or sub1 is None:
+                fail()
+            one24 = FusionOptimizer._vge_init(dag_model, sub.inputs[0])
+            if int(one24.data_type) not in (1, 10):
+                fail()
+
+            def mul_op(a_name, b_name):
+                cands = [n for n in dag_model.nodes.values()
+                         if n.op_type == "Mul" and len(n.inputs) == 2 and
+                         {n.inputs[0].get("name"),
+                          n.inputs[1].get("name")} == {a_name, b_name}]
+                return cands
+
+            m3 = mul_op(sub.outputs[0]["name"], sub1.outputs[0]["name"])
+            m4 = mul_op(sub.outputs[0]["name"], r7.outputs[0]["name"])
+            m5 = mul_op(r6.outputs[0]["name"], sub1.outputs[0]["name"])
+            m6 = mul_op(r6.outputs[0]["name"], r7.outputs[0]["name"])
+            if any(len(x) != 1 for x in (m3, m4, m5, m6)):
+                fail()
+            w_nodes = [one(x[0].outputs[0], "Mul", 2) for x in (m3, m4, m5, m6)]
+
+            # ---- corner index chain: rsh/rsh1 -> Add_2 .. Add_5 ----
+            m2_cands = [n for n in dag_model.nodes.values()
+                        if n.op_type == "Mul" and len(n.inputs) == 2 and
+                        any(i.get("name") == g_fl_h.outputs[0]["name"]
+                            for i in n.inputs)]
+            if len(m2_cands) != 1:
+                fail()
+            mul2 = one(m2_cands[0].outputs[0], "Mul", 2)
+            n_td = mul2.inputs[1] if \
+                mul2.inputs[0].get("name") == g_fl_h.outputs[0]["name"] \
+                else mul2.inputs[0]
+            n_arr = arr(n_td)
+            if n_arr is None or n_arr.size != 1:
+                fail()
+            n_side = int(n_arr.reshape(-1)[0])
+
+            rsh = corner_reshape(mul2.outputs[0], [-1, 1, m, 1])
+            rsh1 = corner_reshape(g_fl_w.outputs[0], [1, -1, 1, m])
+            add2_cands = [n for n in dag_model.nodes.values()
+                          if n.op_type == "Add" and len(n.inputs) == 2 and
+                          {n.inputs[0].get("name"),
+                           n.inputs[1].get("name")} ==
+                          {rsh.outputs[0]["name"], rsh1.outputs[0]["name"]}]
+            if len(add2_cands) != 1:
+                fail()
+            add2 = one(add2_cands[0].outputs[0], "Add", 2)
+            add3 = addnd = add5 = None
+            for n in dag_model.nodes.values():
+                if n.op_type != "Add" or len(n.inputs) != 2:
+                    continue
+                if n.inputs[0].get("name") == add2.outputs[0]["name"]:
+                    c = arr(n.inputs[1])
+                elif n.inputs[1].get("name") == add2.outputs[0]["name"]:
+                    c = arr(n.inputs[0])
+                else:
+                    continue
+                if c is None or c.size != 1:
+                    fail()
+                v = int(c.reshape(-1)[0])
+                if v == 1:
+                    add3 = one(n.outputs[0], "Add", 2)
+                elif v == n_side:
+                    addnd = one(n.outputs[0], "Add", 2)
+            if add3 is None or addnd is None:
+                fail()
+            cands5 = [n for n in dag_model.nodes.values()
+                      if n.op_type == "Add" and len(n.inputs) == 2 and
+                      any(i.get("name") == addnd.outputs[0]["name"]
+                          for i in n.inputs)]
+            if len(cands5) != 1:
+                fail()
+            add5 = one(cands5[0].outputs[0], "Add", 2)
+            c5 = arr(add5.inputs[1]) if \
+                add5.inputs[0].get("name") == addnd.outputs[0]["name"] \
+                else arr(add5.inputs[0])
+            if c5 is None or c5.size != 1 or int(c5.reshape(-1)[0]) != 1:
+                fail()
+
+            idx_reshapes = []
+            for src in (add2, add3, addnd, add5):
+                cs = [n for n in dag_model.nodes.values()
+                      if n.op_type == "Reshape" and len(n.inputs) == 2 and
+                      n.inputs[0].get("name") == src.outputs[0]["name"]]
+                if len(cs) != 1:
+                    fail()
+                r = one(cs[0].outputs[0], "Reshape", 2)
+                want_shape(r, [-1])
+                idx_reshapes.append(r)
+
+            # ---- blend: four Gather(pos_embed, idx) * Cast(to=10)(weight) ----
+            pe_init = None
+            peel = []  # (gather, weight_mul, unsq)
+            for k in range(4):
+                g_c = [n for n in dag_model.nodes.values()
+                       if n.op_type == "Gather" and len(n.inputs) == 2 and
+                       n.inputs[1].get("name") ==
+                       idx_reshapes[k].outputs[0]["name"]]
+                if len(g_c) != 1:
+                    fail()
+                gnode = one(g_c[0].outputs[0], "Gather", 2)
+                want_axis_zero(gnode)
+                pe = want_init(gnode.inputs[0], rank=2, elems=(1, 10))
+                if pe_init is None:
+                    pe_init = pe
+                elif pe.name != pe_init.name:
+                    fail()
+                # weight side: Mul_3..6 -> Reshape(-1) -> Cast(to=10) -> Unsq
+                wrs = [n for n in dag_model.nodes.values()
+                       if n.op_type == "Reshape" and len(n.inputs) == 2 and
+                       n.inputs[0].get("name") == w_nodes[k].outputs[0]["name"]]
+                if len(wrs) != 1:
+                    fail()
+                wr = one(wrs[0].outputs[0], "Reshape", 2)
+                want_shape(wr, [-1])
+                # Cast(to=10) may have been dropped by a dtype-pass cleanup
+                # when the weights already have the target dtype; accept the
+                # Reshape output directly in that case.
+                c_src = wr.outputs[0]
+                c_cs = consumers.get(c_src.get("name"), [])
+                if len(c_cs) != 1:
+                    fail()
+                c_cnode = c_cs[0][0]
+                if c_cnode.op_type == "Cast":
+                    cst = one(c_cnode.outputs[0], "Cast", 1)
+                    if len(cst.inputs) != 1 or \
+                            cst.inputs[0].get("name") != c_src.get("name"):
+                        fail()
+                    to = cst.attributes.get("to")
+                    if isinstance(to, bytes):
+                        to = to.decode()
+                    if int(to) != 10:
+                        fail()
+                    c_src = cst.outputs[0]
+                    c_cs = consumers.get(c_src.get("name"), [])
+                    if len(c_cs) != 1:
+                        fail()
+                    c_cnode = c_cs[0][0]
+                if c_cnode.op_type != "Unsqueeze":
+                    fail()
+                us = one(c_cnode.outputs[0], "Unsqueeze", 2)
+                if len(us.inputs) != 2 or \
+                        us.inputs[0].get("name") != c_src.get("name"):
+                    fail()
+                us_ax = arr(us.inputs[1])
+                if us_ax is None or list(us_ax.reshape(-1)) != [-1]:
+                    fail()
+                # Mul(gather, unsq) — allow either order
+                mu_c = [n for n in dag_model.nodes.values()
+                        if n.op_type == "Mul" and len(n.inputs) == 2 and
+                        {n.inputs[0].get("name"), n.inputs[1].get("name")} ==
+                        {gnode.outputs[0]["name"], us.outputs[0]["name"]}]
+                if len(mu_c) != 1:
+                    fail()
+                mul = one(mu_c[0].outputs[0], "Mul", 2)
+                peel.append(mul)
+
+            # Add_6 = Add(mul0, mul1); Add_7 = Add(Add_6, mul2);
+            # Add_8 = Add(Add_7, mul3)
+            def add_pair(a_td, b_td):
+                cs = [n for n in dag_model.nodes.values()
+                      if n.op_type == "Add" and len(n.inputs) == 2 and
+                      {n.inputs[0].get("name"),
+                       n.inputs[1].get("name")} ==
+                      {a_td.get("name"), b_td.get("name")}]
+                if len(cs) != 1:
+                    fail()
+                return one(cs[0].outputs[0], "Add", 2)
+
+            add6 = add_pair(peel[0].outputs[0], peel[1].outputs[0])
+            add7 = add_pair(add6.outputs[0], peel[2].outputs[0])
+            tail = add_pair(add7.outputs[0], peel[3].outputs[0])
+
+            # ---- consistency: consumers / graph outputs ----
+            chain_names = {n.name for n in chain}
+            surviving_outputs = {
+                tail.outputs[0]["name"], anchor.outputs[0]["name"]}
+            for n in chain:
+                out_name = n.outputs[0]["name"]
+                if out_name in graph_outputs:
+                    fail()
+                cs = consumers.get(out_name, [])
+                if out_name in surviving_outputs:
+                    # out0 -> Add_9 (next stage); out1 -> Concat (fold_sincos)
+                    # which references the same tensor twice.
+                    if not cs or len({c.name for c, _i in cs}) != 1 or \
+                            len(cs) > 2:
+                        fail()
+                    continue
+                if any(c.name not in chain_names for c, _i in cs):
+                    fail()
+            # anchor is the phase output owner (output 1); it is in the chain
+            if anchor.name not in chain_names:
+                fail()
+            # every chain node's input tensor must be a leaf we accept or
+            # produced by another chain node
+            chain_out_names = {n.outputs[0]["name"] for n in chain}
+            for n in chain:
+                for inp in n.inputs:
+                    nm = inp.get("name")
+                    if nm in chain_out_names or nm in dag_model.initializers \
+                            or nm in graph_inputs:
+                        continue
+                    fail()
+            spatial = m
+        except ValueError:
+            return None
+
+        # Inputs in the op's order: grid_thw, lin_fl, lin_dh, pos_embed,
+        # inv_hi, inv_lo.
+        def leaf_td(name, shape=None):
+            init = dag_model.initializers.get(name)
+            td = {"name": name}
+            if init is not None:
+                td["shape"] = [int(d) for d in init.dims]
+                td["dtype"] = int(init.data_type)
+            elif shape is not None:
+                td["shape"] = list(shape)
+            return td
+
+        grid_shape = None
+        for e in getattr(dag_model, "inputs", []):
+            if e.get("name") == grid_td.get("name"):
+                grid_shape = e.get("shape")
+                gd = e.get("dtype")
+                if isinstance(gd, str):
+                    gd = {"int64": 7, "float32": 1, "float16": 10,
+                          "bfloat16": 16}.get(gd)
+        if grid_shape is None:
+            return None
+        inputs_td = [{"name": grid_td.get("name"),
+                      "shape": list(grid_shape),
+                      "dtype": 7}]
+        for nm in ("lin_fl", "lin_dh", "pos_embed_padded", "inv_hi",
+                   "inv_lo"):
+            inputs_td.append(leaf_td(nm))
+        # inv_hi / inv_lo element types must be float32
+        for nm in ("inv_hi", "inv_lo"):
+            init = dag_model.initializers.get(nm)
+            if init is None or int(init.data_type) != 1:
+                return None
+        if int(lin_fl_init.data_type) != 7 or \
+                int(lin_dh_init.data_type) not in (1, 10):
+            return None
+        if int(pe_init.data_type) not in (1, 10) or len(pe_init.dims) != 2:
+            return None
+        return {
+            "tail": tail,
+            "anchor": anchor,
+            "nodes": chain,
+            "inputs": inputs_td,
+            "out0": dict(tail.outputs[0]),
+            "out1": dict(anchor.outputs[0]),
+            "spatial_merge": spatial,
+            "num_grid_per_side": n_side,
+            "max_grid": max_grid,
+            "half": half,
+        }
+
+    @staticmethod
+    def fold_visual_grid_embed(dag_model, match) -> bool:
+        tail = match["tail"]
+        anchor = match["anchor"]
+        if tail.name not in dag_model.nodes or \
+                anchor.name not in dag_model.nodes:
+            return False
+        victims = [n for n in match["nodes"] if n is not tail]
+        if any(n.name not in dag_model.nodes for n in victims):
+            return False
+        # Mutate the tail Add in place: Add_9 keeps reading its output name.
+        tail.op_type = "VisualGridEmbed"
+        tail.inputs = [dict(t) for t in match["inputs"]]
+        tail.outputs = [dict(match["out0"]), dict(match["out1"])]
+        tail.attributes = {
+            "spatial_merge": int(match["spatial_merge"]),
+            "num_grid_per_side": int(match["num_grid_per_side"]),
+            "max_grid": int(match["max_grid"]),
+        }
+        for n in victims:
+            if n.name in dag_model.nodes:
+                del dag_model.nodes[n.name]
+        dag_model.build_dependencies()
+        return True

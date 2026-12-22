@@ -119,7 +119,7 @@ def test_python_table_matches_cpp_table():
     name_to_enum = _parse_opstring_to_enum(OPS_HPP)
     # Every op_type string C++ accepts must be in shader_map._PRIMARY or
     # explicitly host-only (Shape/Squeeze/Unsqueeze/Identity).
-    HOST_ONLY = {"Shape", "Squeeze", "Unsqueeze"}
+    HOST_ONLY = {"Shape", "Squeeze", "Unsqueeze", "VisualGridEmbed"}
     missing = sorted(
         n for n, e in name_to_enum.items()
         if n not in shader_map._PRIMARY and n not in HOST_ONLY

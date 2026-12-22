@@ -179,6 +179,9 @@ BF16_ACT_OPS = frozenset({
     "ScatterRowsAdd",
     # own bf16 codec (sincos.comp: packed output words, fp32/16-bit phase)
     "SinCos",
+    # Host-only: builds its outputs from decoded fp32 tables at the declared
+    # output widths (ops/VisualGridEmbed.hpp).
+    "VisualGridEmbed",
 })
 
 # The ops that carry 16-bit words through unchanged. Under --act bf16 they
@@ -210,6 +213,9 @@ _BF16_OTHER_FLOAT_SLOTS = {
     "Pad": {2: "any"},
     "RotaryEmbedding": {1: "fp32", 2: "fp32"},
     "SinCos": {1: "fp32"},
+    # Host-only: the inv tables are fp32 by contract, the lin_dh/pos_embed
+    # tables are decoded per kind, and output 1 (phase) is always fp32.
+    "VisualGridEmbed": {None: "any", 4: "fp32", 5: "fp32"},
 }
 
 
@@ -307,7 +313,7 @@ _STATE_NAME_PREFIXES = ("conv_state", "recurrent_state")
 # precisely to straddle a Cast: its program carries a per-input fp16 flag
 # (shaders/buffer/fused_elemwise.comp's load helpers) and the build dtype
 # follows the terminal OUTPUT, not input[0] (core/runtime.cpp's op_shader_fp16).
-_MIXED_WIDTH_OPS = {"FusedElemwise"}
+_MIXED_WIDTH_OPS = {"FusedElemwise", "VisualGridEmbed"}
 
 # The RMSNorm variance chain, whose square has to run in FP32:
 #
@@ -551,6 +557,13 @@ class GraphFp16:
         for node in dag_model.nodes.values():
             if node.op_type == "SinCos" and len(node.inputs) > 1:
                 candidates.discard(node.inputs[1].get("name"))
+        # VisualGridEmbed's RoPE inv tables are fp32 by contract (the phase
+        # output is always fp32 and the op reads them as float words).
+        for node in dag_model.nodes.values():
+            if node.op_type == "VisualGridEmbed":
+                for i in (4, 5):
+                    if i < len(node.inputs):
+                        candidates.discard(node.inputs[i].get("name"))
         return candidates
 
     @staticmethod
@@ -823,6 +836,13 @@ class GraphFp16:
                 src = producer_of.get(name)
                 if src is None or src.name in seen_nodes:
                     continue
+                if src.op_type == "VisualGridEmbed":
+                    # Host op: its phase output is fp32 by construction; the
+                    # other outputs / tables are not part of the cone.
+                    if name == src.outputs[1].get("name"):
+                        break
+                    ok = False
+                    break
                 seen_nodes.add(src.name)
                 if len(seen_nodes) > _PHASE_CONE_MAX or \
                         src.op_type not in _PHASE_OPS:
@@ -1304,6 +1324,11 @@ class GraphFp16:
                 src = producer_of.get(name)
                 if src is None or src.name in seen_nodes:
                     continue
+                if src.op_type == "VisualGridEmbed":
+                    if name == src.outputs[1].get("name"):
+                        break
+                    ok = False
+                    break
                 seen_nodes[src.name] = src
                 if len(seen_nodes) > _PHASE_CONE_MAX or \
                         src.op_type not in _PHASE_OPS:
@@ -1417,7 +1442,13 @@ class GraphFp16:
                     break
                 kind = kinds[node.name]
                 if kind == "bf16":
-                    w = _BFLOAT16
+                    # VisualGridEmbed's phase output (output 1) is fp32 by
+                    # construction; only output 0 follows the graph width.
+                    if (node.op_type == "VisualGridEmbed" and
+                            cur == node.outputs[1].get("name")):
+                        w = orig(cur)
+                    else:
+                        w = _BFLOAT16
                     break
                 if kind == "cast":
                     # bf16 only when some reader NEEDS bf16; a reader in a

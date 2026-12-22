@@ -178,6 +178,10 @@ int op_shader_fp16(ops::OpType type, const ITensor *data_input,
         // (half_width_kind would say 0), and phase mode's output width equals
         // its input's, so the output is authoritative in both modes.
         return half_width_kind(output);
+    case ops::OpType::VISUAL_GRID_EMBED:
+        // Host-only, dual output: output 0 carries the graph width (fp16,
+        // bf16 or fp32) and output 1 is always fp32.
+        return half_width_kind(output);
     default:
         return precision;
     }
@@ -1844,6 +1848,19 @@ void Runtime::LoadModel() {
                         } else {
                             dtype_marker = precision_ == 1 ? "_f16_" : "_f32_";
                         }
+                    } else if (type == vkop::ops::OpType::VISUAL_GRID_EMBED) {
+                        // Dual-output host op: output 0 follows the recorded
+                        // dtype (fp16/bf16/fp32), output 1 is always fp32.
+                        const auto &odt = out_shape.dtype;
+                        if (odt == "float16") {
+                            dtype_marker = "_f16_";
+                        } else if (odt == "float32") {
+                            dtype_marker = "_f32_";
+                        } else if (odt == "bfloat16") {
+                            dtype_marker = "_bf16_";
+                        } else {
+                            dtype_marker = precision_ == 1 ? "_f16_" : "_f32_";
+                        }
                     } else if (type == vkop::ops::OpType::TOPK) {
                         // TopK has two outputs with different dtypes: the
                         // values follow the data input, but the indices are
@@ -2325,7 +2342,8 @@ void Runtime::LoadModel() {
             if (type == vkop::ops::OpType::CAST ||
                 type == vkop::ops::OpType::FUSED_ELEMWISE ||
                 type == vkop::ops::OpType::QUANTIZE_LINEAR ||
-                type == vkop::ops::OpType::DEQUANTIZE_LINEAR) {
+                type == vkop::ops::OpType::DEQUANTIZE_LINEAR ||
+                type == vkop::ops::OpType::VISUAL_GRID_EMBED) {
                 continue;
             }
             // The qwen3_5 ops take TWO widths on purpose: their data output

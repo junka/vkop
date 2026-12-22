@@ -102,6 +102,9 @@ bool bf16_activation_op(ops::OpType type) {
     case ops::OpType::UNSQUEEZE:
     case ops::OpType::RESHAPE:
     case ops::OpType::SLICE:
+    // Host-only: builds both outputs from decoded fp32 tables at the
+    // declared output widths.
+    case ops::OpType::VISUAL_GRID_EMBED:
         return true;
     default:
         return false;
@@ -137,6 +140,10 @@ bool bf16_other_float_ok(ops::OpType type, bool output, size_t index,
     // non-float operands (bf16_neighbour_ok).
     case ops::OpType::SINCOS:
         return !output && fp32 && index == 1;
+    // Host-only: the inv tables are always fp32 and the table inputs are
+    // decoded per kind; only the pos_embed output carries the bf16 width.
+    case ops::OpType::VISUAL_GRID_EMBED:
+        return (!output && index >= 2) || (output && index == 1);
     default:
         return false;
     }
@@ -257,6 +264,7 @@ bool bf16_build_matches(
     case ops::OpType::SQUEEZE:
     case ops::OpType::UNSQUEEZE:
     case ops::OpType::CAST:
+    case ops::OpType::VISUAL_GRID_EMBED:
         return true;
     // The build is the OUTPUT's format; a bf16 input is decoded per operand.
     case ops::OpType::FUSED_ELEMWISE:
@@ -310,7 +318,7 @@ bool check_bf16_activation(
             "Neg/Floor/Atan/Softplus/Clip), FusedElemwise, Cast, Gather, "
             "Expand, Concat, Transpose, RotaryEmbedding, Pad, Resize, MaxPool, "
             "GlobalAveragePool, Reduce*, InstanceNormalization, PRelu, CumSum "
-            "ScatterElements, ScatterRowsAdd and SinCos (plus the byte-moving "
+            "ScatterElements, ScatterRowsAdd, SinCos and VisualGridEmbed (plus the byte-moving "
             "Shape/Squeeze/Unsqueeze/"
             "Reshape/Slice); this op's _bf16 build does not decode bf16. "
             "Reconvert with "

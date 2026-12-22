@@ -109,6 +109,7 @@ set(TEST_SOURCES
     ConvEdgePadTest.cpp
     CudaAttnRowFlashTest.cpp
     SinCosTest.cpp
+    VisualGridEmbedTest.cpp
 )
 
 # Test sources are compiled one TU per file. That used to be a bad deal: every

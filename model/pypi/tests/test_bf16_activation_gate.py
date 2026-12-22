@@ -93,7 +93,7 @@ def test_allow_list_matches_the_runtime():
         "MaxPool2d", "GlobalAveragePool", "Reduce", "ReduceMean",
         "InstanceNormalization", "InstanceNorm", "PRelu", "CumSum",
         "Cumsum", "ScatterElements", "ScatterRowsAdd",
-            "SinCos"}
+            "SinCos", "VisualGridEmbed"}
     assert not set(REFUSED) & BF16_ACT_OPS
 
 

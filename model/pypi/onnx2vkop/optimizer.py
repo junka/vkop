@@ -1158,7 +1158,7 @@ RUNTIME_OPS = frozenset({
     "RMSNorm", "Range", "Reduce", "ReduceMean", "Relu", "Reshape", "Resize",
     "RotaryEmbedding", "ScatterElements", "ScatterRowsAdd", "ScatterND", "Shape", "Sigmoid",
     "Sin", "SinCos", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub",
-    "Tanh", "TopK", "Transpose", "Unsqueeze", "Where", "KVCompact",
+    "Tanh", "TopK", "Transpose", "Unsqueeze", "VisualGridEmbed", "Where", "KVCompact",
 })
 
 
@@ -2054,6 +2054,21 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
                 FusionOptimizer.match_scatter_rows_add,
                 FusionOptimizer.fold_scatter_rows_add,
                 priority=93,
+                tier=PassTier.LAYOUT,
+            )
+        )
+
+        # Visual tower grid/bilinear/RoPE chain (int64 grid_thw -> interpolated
+        # pos_embed + RoPE phase, ~75 nodes that fuse_elemwise_chain cannot
+        # touch because the grid arithmetic is int64) becomes one host-only
+        # dual-output op. LAYOUT (priority 98): before fold_sincos (92) which
+        # expects the Concat/Cos/Sin consumer of the phase Reshape output.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fold_visual_grid_embed",
+                FusionOptimizer.match_visual_grid_embed,
+                FusionOptimizer.fold_visual_grid_embed,
+                priority=98,
                 tier=PassTier.LAYOUT,
             )
         )

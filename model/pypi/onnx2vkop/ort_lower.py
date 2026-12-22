@@ -1131,6 +1131,162 @@ class _Lowerer:
             self.emit("Cast", [c_name], [c_out], to=out_dts[0])
             self.emit("Cast", [s_name], [s_out], to=out_dts[1])
 
+    def _lower_VisualGridEmbed(self, node, attrs):
+        """Host-only fused visual tower grid chain (ops/VisualGridEmbed.hpp).
+
+        Inputs: grid_thw int64 [N,3], lin_fl int64, lin_dh float,
+        pos_embed_padded 16-bit/float, inv_hi float, inv_lo float.
+        Outputs: [pos_embed [S, hidden], phase [S, half]].
+
+        Expands to the exporter's own ops so the ORT model runs the pre-fold
+        arithmetic: the bilinear blend in the weight-chain dtype (fp32 in the
+        export, fp16/bf16 after the domain pass), the RoPE phase in fp32.
+        `spatial_merge`/`num_grid_per_side`/`max_grid` are the pre-fold
+        constants; the defaults are the Qwen3-VL values.
+        """
+        if len(node.inputs) != 6 or len(node.outputs) != 2:
+            raise LoweringError(
+                "VisualGridEmbed needs 6 inputs and 2 outputs "
+                "([pos_embed, phase])")
+
+        def take(key, default):
+            v = attrs.pop(key, default)
+            if isinstance(v, bytes):
+                v = v.decode()
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                raise LoweringError(
+                    f"VisualGridEmbed {key} is not an integer: {v!r}")
+            if v <= 0:
+                raise LoweringError(f"VisualGridEmbed {key} must be > 0")
+            return v
+
+        m = take("spatial_merge", 2)
+        n_side = take("num_grid_per_side", 48)
+        max_grid = take("max_grid", 256)
+        if attrs:
+            raise LoweringError(
+                f"VisualGridEmbed has unknown attributes {sorted(attrs)}")
+        if max_grid % m:
+            raise LoweringError(
+                "VisualGridEmbed max_grid must be divisible by spatial_merge")
+
+        grid, lin_fl, lin_dh, pe, inv_hi, inv_lo = (
+            _tname(t) for t in node.inputs)
+        out0, out1 = _tname(node.outputs[0]), _tname(node.outputs[1])
+        # The blend multiplies the Gather(pe) result by Cast(weight, fp16).
+        # In the fp32 lowering everything is fp32 and the cast is a no-op; in
+        # keep-dtype mode the weight chain runs in lin_dh's dtype and the cast
+        # targets the pos_embed output's dtype.
+        blend_dt = _elem_type(node.outputs[0].get("dtype")) \
+            if isinstance(node.outputs[0], dict) else None
+        blend_dt = TensorProto.FLOAT if (self.fp32 or not blend_dt) \
+            else blend_dt
+        weight_dt = _elem_type(node.inputs[2].get("dtype")) \
+            if isinstance(node.inputs[2], dict) else None
+        weight_dt = TensorProto.FLOAT if (self.fp32 or not weight_dt) \
+            else weight_dt
+        np_wdt = np.float16 if weight_dt == TensorProto.FLOAT16 else \
+            (np.float32 if weight_dt == TensorProto.FLOAT else None)
+        if np_wdt is None:
+            # bf16 and anything else: do the weight chain in fp32.
+            weight_dt, np_wdt = TensorProto.FLOAT, np.float32
+            lin_dh = self.emit("Cast", [lin_dh], to=TensorProto.FLOAT)
+
+        # ---- grid_thw -> row0 [3] -> h, w scalars ----
+        idx0 = self.const(np.array(0, np.int64))
+        idx1 = self.const(np.array(1, np.int64))
+        idx2 = self.const(np.array(2, np.int64))
+        g0 = self.emit("Gather", [grid, idx0], axis=0)     # [3]
+        h = self.emit("Gather", [g0, idx1], axis=0)        # scalar int64
+        w = self.emit("Gather", [g0, idx2], axis=0)
+        z64 = self.const(np.array(0, np.int64))
+        o64 = self.const(np.array(1, np.int64))
+        t64 = self.const(np.array(2, np.int64))
+        mg64 = self.const(np.array(max_grid, np.int64))
+        ns64 = self.const(np.array(n_side, np.int64))
+        m64 = self.const(np.array(m, np.int64))
+        div_h = self.emit("Div", [h, m64])
+        div_w = self.emit("Div", [w, m64])
+
+        def lin_axis(limit, div):
+            rng = self.emit("Range", [z64, limit, o64])
+            add = self.emit("Add", [rng, self.emit("Mul", [div, mg64])])
+            fl = self.emit("Gather", [lin_fl, add], axis=0)
+            dh = self.emit("Gather", [lin_dh, add], axis=0)
+            return fl, dh
+
+        fl_h, dh_h = lin_axis(h, div_h)
+        fl_w, dh_w = lin_axis(w, div_w)
+
+        # ---- corner indices: (mh,1,m,1) + (1,mw,1,m) ----
+        rsh_h = self.emit("Reshape", [self.emit("Mul", [fl_h, ns64]),
+                                      self.i64([-1, 1, m, 1])])
+        rsh_w = self.emit("Reshape", [fl_w, self.i64([1, -1, 1, m])])
+        base = self.emit("Add", [rsh_h, rsh_w])
+        c0 = self.emit("Reshape", [base, self.i64([-1])])
+        c1 = self.emit("Reshape",
+                       [self.emit("Add", [base, o64]), self.i64([-1])])
+        base_n = self.emit("Add", [base, ns64])
+        c2 = self.emit("Reshape", [base_n, self.i64([-1])])
+        c3 = self.emit("Reshape",
+                       [self.emit("Add", [base_n, o64]), self.i64([-1])])
+
+        # ---- bilinear weights (in the weight-chain dtype) ----
+        r6 = self.emit("Reshape", [dh_h, self.i64([-1, 1, m, 1])])
+        r7 = self.emit("Reshape", [dh_w, self.i64([1, -1, 1, m])])
+        one_w = self.const(np.array(1.0, np_wdt), dtype=np_wdt)
+        sub0 = self.emit("Sub", [one_w, r6])
+        sub1 = self.emit("Sub", [one_w, r7])
+        wts = (self.emit("Mul", [sub0, sub1]),
+               self.emit("Mul", [sub0, r7]),
+               self.emit("Mul", [r6, sub1]),
+               self.emit("Mul", [r6, r7]))
+
+        # ---- blend: Gather(pe, c_k) * Cast(weight, blend_dt) ----
+        # The Gather result carries the table's dtype (fp16 in the export); in
+        # keep-dtype mode a bf16 output needs both operands at blend_dt.
+        pe_dt = _elem_type(node.inputs[3].get("dtype")) \
+            if isinstance(node.inputs[3], dict) else None
+        acc = None
+        for k, (cidx, wt) in enumerate(zip((c0, c1, c2, c3), wts)):
+            g = self.emit("Gather", [pe, cidx], axis=0)
+            if pe_dt and pe_dt != blend_dt:
+                g = self.emit("Cast", [g], to=blend_dt)
+            wflat = self.emit("Reshape", [wt, self.i64([-1])])
+            if weight_dt != blend_dt:
+                wflat = self.emit("Cast", [wflat], to=blend_dt)
+            wunsq = self.unsqueeze(wflat, [-1])
+            term = self.emit("Mul", [g, wunsq])
+            if acc is None:
+                acc = term
+            elif k == 3:
+                self.emit("Add", [acc, term], [out0])
+                acc = None
+            else:
+                acc = self.emit("Add", [acc, term])
+
+        # ---- RoPE phase (fp32): row coord for the hi table, col for the lo ----
+        inv_s = _tshape(node.inputs[4])
+        half = inv_s[0] if inv_s and inv_s[0] > 0 else -1
+
+        def coord(limit, shape5):
+            rng = self.emit("Range", [z64, limit, o64])
+            rng = self.unsqueeze(rng, [1])
+            rng = self.emit("Mul", [rng, t64])
+            rng = self.emit("Add", [rng, self.i64([[0, 1]])])
+            rng = self.emit("Reshape", [rng, self.i64([-1])])
+            rng = self.emit("Cast", [rng], to=TensorProto.FLOAT)
+            return self.emit("Reshape", [rng, self.i64(shape5)])
+
+        row = coord(div_h, [-1, 1, m, 1, 1])
+        col = coord(div_w, [1, -1, 1, m, 1])
+        hi = self.emit("Mul", [row, inv_hi])
+        lo = self.emit("Mul", [col, inv_lo])
+        ph = self.emit("Add", [hi, lo])
+        self.emit("Reshape", [ph, self.i64([-1, half])], [out1])
+
     def _lower_Conv1d(self, node, attrs):
         """Qwen3.5's causal depthwise conv (ops/Conv1d.hpp): x [C,S] (or
         [1,C,S]), weight [C,K], state [C,K-1] holding the previous round's last
