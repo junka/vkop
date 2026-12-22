@@ -184,6 +184,16 @@ def _fusions_the_target_cannot_run(args) -> dict:
     export's weights -- be refused by Quantizer._validate_folded_weights.
     The unfolded gate/up/SiLU/Mul/down chain runs everywhere, so drop the
     folds instead.
+
+    The column-bias / column-scale folds have the same restriction for the
+    same reason: both finish in matmul_swiglu_pack.comp, which reads and
+    writes fp16/bf16 words only, or in the kq kernel's 16-bit pack path. Under
+    --act fp32 the MatMul writes an fp32 product into the scratch that pack
+    pass then decodes as halves -- the H3 prelude's 50 fp32 MatMuls folded
+    this way (quantized weights are folded without an activation-dtype check
+    because the fp16/bf16 domain pass runs after the fusions) and produced
+    garbage. The image backend has neither the pack pass nor a col_bias
+    epilogue. The unfolded MatMul + Add/Mul chain runs everywhere.
     """
     act = activation_dtype(args)
     if act == "bf16":
@@ -191,25 +201,30 @@ def _fusions_the_target_cannot_run(args) -> dict:
         # swiglu_pack pass read and write bf16); the down fold's module
         # (matmul_down_act.comp) reads fp16 only, so its node would be held
         # FP32 by the bf16 gate -- and no fold kernel takes fp32.
-        # fuse_col_bias is not restricted: both of its forms finish in the
-        # pack pass (matmul_swiglu_pack.comp's bf16 build reads and writes
-        # bf16 words), and the fp16 domain pass now keeps that node's fp32
-        # bias out of the half rewrite (onnx2vkop/fp16_graph.py's col_bias
-        # slot rule), so the pack pass gets the fp32 table it reads.
+        # fuse_col_bias / fuse_col_scale are not restricted: both of their
+        # forms finish in the pack pass (matmul_swiglu_pack.comp's bf16 build
+        # reads and writes bf16 words), and the fp16 domain pass now keeps
+        # that node's fp32 bias out of the half rewrite (onnx2vkop/fp16_graph.py's
+        # col_bias slot rule), so the pack pass gets the fp32 table it reads.
         skip = {"fuse_swiglu_down_proj":
                 "--act bf16: the down-projection fold kernel reads fp16 "
                 "only (the gate/up fold still runs)"}
     elif act == "fp32":
         why = ("--act fp32 keeps fp32 activations and the SwiGLU fold kernels "
                "only run on fp16/bf16 activations")
+        col_why = ("--act fp32 keeps fp32 activations and the col_bias pack "
+                   "pass reads/writes fp16/bf16 words only")
         skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
                 "fuse_swiglu_interleaved": why,
-                "fuse_gelu_into_matmul": why.replace("SwiGLU", "GELU / SwiGLU")}
+                "fuse_gelu_into_matmul": why.replace("SwiGLU", "GELU / SwiGLU"),
+                "fuse_col_bias": col_why, "fuse_col_scale": col_why}
     elif _declared_widths_backend(args) == "image":
         why = "the image backend has no SwiGLU fold kernels"
+        col_why = "the image backend has no col_bias pack pass"
         skip = {"fuse_swiglu_gate_up": why, "fuse_swiglu_down_proj": why,
                 "fuse_swiglu_interleaved": why,
-                "fuse_gelu_into_matmul": "the image backend has no GELU pack pass"}
+                "fuse_gelu_into_matmul": "the image backend has no GELU pack pass",
+                "fuse_col_bias": col_why, "fuse_col_scale": col_why}
     else:
         # fp16 / bf16 on the buffer backend: every SwiGLU fold has a kernel.
         skip = {}

@@ -2653,8 +2653,9 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
         # -> Add(bias[N]) becomes MatMul col_bias=1 [A, W, bias, scale] (the
         # MiniMax-H3 VAE's qkv projection). Runs after the SwiGLU folds, which
         # take their own biased form, and before the elemwise chain grabs the
-        # Add. converter._fusions_the_target_cannot_run limits it to --act
-        # bf16, where the Metal 4 epilogue adds the bias for free.
+        # Add. converter._fusions_the_target_cannot_run drops it for --act
+        # fp32 and the image backend: the pack pass reads/writes 16-bit
+        # activations only, and the image backend has no col_bias path.
         optimizer.register_pass(
             PatternBasedFusionPass(
                 "fuse_col_bias",

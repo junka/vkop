@@ -2210,6 +2210,52 @@ TEST(MatMulTest, MatMulInt8WrongAxisScaleThrows) {
                  std::runtime_error);
 }
 
+// A quantized col_bias (MatMul [A, W, bias, scale] + col_bias=1) finishes in
+// the 16-bit pack pass, which decodes the scratch as fp16/bf16 words. The host
+// used to accept an fp32 activation on this form anyway -- only the dense
+// float-weight form checked act_16bit -- so an H3 prelude MatMul with an int4
+// weight and FLOAT activation folded its bias and ran the pack pass over fp32
+// products, producing garbage. Both quantized weight formats must refuse it
+// before any dispatch.
+TEST(MatMulTest, MatMulQuantizedColBiasRejectsFp32Activation) {
+    vkop::tests::ScopedBufferBackend buffer;
+    auto bias = std::make_shared<Tensor<float>>(std::vector<int>{16});
+    bias->fillToCPU(std::vector<float>(16, 0.0F));
+    {
+        MatMulInt8Test<float> t(/*batch=*/1, /*m=*/4, /*k=*/32, /*n=*/16,
+                                /*transB=*/false, /*batched_b=*/false);
+        t.attr["col_bias"] = "1";
+        std::string what;
+        try {
+            t.run_test({t.inputa, t.weight, bias, t.scale_data}, {t.output},
+                       [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                           op->setAttribute(t.attr);
+                       });
+        } catch (const std::runtime_error &e) {
+            what = e.what();
+        }
+        EXPECT_NE(what.find("16-bit activation"), std::string::npos)
+            << "int8 col_bias fp32: expected the 16-bit refusal, got '"
+            << what << "'";
+    }
+    {
+        MatMulW4Test<float> t(1, 4, 32, 16, 8, false);
+        t.attr["col_bias"] = "1";
+        std::string what;
+        try {
+            t.run_test({t.inputa, t.weight, bias, t.scale_data}, {t.output},
+                       [&t](std::unique_ptr<vkop::ops::Operator> &op) {
+                           op->setAttribute(t.attr);
+                       });
+        } catch (const std::runtime_error &e) {
+            what = e.what();
+        }
+        EXPECT_NE(what.find("16-bit activation"), std::string::npos)
+            << "int4 col_bias fp32: expected the 16-bit refusal, got '"
+            << what << "'";
+    }
+}
+
 // The same shapes the int8 list runs, because fp8 is meant to reach the same
 // kernels through the same [A, B, scale] contract — a byte-grid change should
 // cost the dispatch layer nothing. Both layouts are run per shape (E4M3 and

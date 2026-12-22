@@ -1323,11 +1323,11 @@ class MatMulBuffer : public BufferFactory {
                 "epi_bias / attn_softmax / hadamard");
         }
         if (col_bias_ && !col_bias_dense &&
-            (!(weight_byte || weight_int4) || down_act_ || inputs.size() != 4 ||
-             epi_bias_)) {
+            (!(weight_byte || weight_int4) || !act_16bit || down_act_ ||
+             inputs.size() != 4 || epi_bias_)) {
             throw std::runtime_error(
                 "vkop: MatMul col_bias needs an int8/fp8/int4 weight as "
-                "[A, B, bias, scale], got " +
+                "[A, B, bias, scale] with a 16-bit activation, got " +
                 std::to_string(inputs.size()) + " inputs");
         }
         if (weight_byte || weight_4bit) {
