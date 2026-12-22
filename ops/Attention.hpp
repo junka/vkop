@@ -279,10 +279,11 @@ class AttentionBuffer : public BufferFactory {
             flash_bf16_coop_ = e[0] != '0';
         }
         // Select the in-fragment softmax build (`bf16_frag=1` or
-        // VKOP_ATTN_BF16_FRAG=1) vs the shipped shared-memory one over the
-        // SAME bf16 coopmat kernel. Both are gated on their device
-        // capabilities; this knob only breaks the tie when both are
-        // available. Default is the shared-memory build (see flash_bf16_frag_).
+        // VKOP_ATTN_BF16_FRAG=1) vs the shared-memory one over the SAME bf16
+        // coopmat kernel. Both are gated on their device capabilities; this
+        // knob only breaks the tie when both are available. Default is the
+        // fragment build (see flash_bf16_frag_); `bf16_frag=0` or
+        // VKOP_ATTN_BF16_FRAG=0 pins the shared-memory build.
         if (attributes.find("bf16_frag") != attributes.end()) {
             flash_bf16_frag_ =
                 static_cast<int>(std::stol(attributes.at("bf16_frag"))) != 0;
@@ -290,11 +291,11 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_BF16_FRAG")) {
             flash_bf16_frag_ = e[0] != '0';
         }
-        // The shape gate on that route (see frag_shape_ok). On by default:
-        // the fragment build loses 8% on an under-filled grid, so opting in
-        // should not mean taking that loss on short prefill chunks.
-        // `bf16_frag_shape_gate=0` forces it everywhere, which is what a
-        // measurement A/B wants.
+        // The shape gate on that route (see frag_shape_ok). OFF by default:
+        // since the shared-stride bank-conflict padding (STR=17) the fragment
+        // build is >= shared on every measured shape, including the
+        // under-filled grids that used to lose 8%. The gate stays available
+        // (`bf16_frag_shape_gate=1`) for the old policy; `=0` forces it.
         if (attributes.find("bf16_frag_shape_gate") != attributes.end()) {
             frag_shape_gate_ =
                 static_cast<int>(std::stol(attributes.at("bf16_frag_shape_gate"))) != 0;
@@ -1952,26 +1953,23 @@ class AttentionBuffer : public BufferFactory {
 
     // Whether THIS shape is one the fragment build measured ahead on.
     //
-    // The discriminator is the WORKGROUP COUNT, not the KV length. Measured on
-    // b3 (16 heads, BR=64, 5 repeats of 21 samples, spread < 0.5%, clock
-    // pinned at 1500 MHz):
+    // The old pre-padding policy: the discriminator was the WORKGROUP COUNT,
+    // not the KV length. Measured on b3 (16 heads, BR=64, before the STR=17
+    // shared-stride padding):
     //
     //   case   wgs  kv-tiles   frag/shared
-    //   s16     16      33     0.92x   <- loss
-    //   s32     16      33     0.92x   <- loss
-    //   s48     16      34     0.92x   <- loss
-    //   s64     16      34     0.92x   <- loss
+    //   s16     16      33     0.92x   <- loss before padding
+    //   s32     16      33     0.92x   <- loss before padding
+    //   s48     16      34     0.92x   <- loss before padding
+    //   s64     16      34     0.92x   <- loss before padding
     //   s128    32      36     0.99x   <- flat
     //   s256    64       8     1.04x   <- win
     //   dit     512+    34     1.06x   <- win
     //
-    // Note s64 has 34 KV tiles and still loses while s256 has 8 and wins, so
-    // "tiles per row block" is NOT the mechanism -- the extra live
-    // accumulators the fragment path holds need enough concurrent workgroups
-    // to hide. The threshold is therefore on the grid, set at 2x the worst
-    // losing point (16) so the flat band is included but the loss is not:
-    // 32 workgroups. A caller can force either way with
-    // `bf16_frag_shape_gate=0`.
+    // After the padding (commit 15b295c) the under-filled grids are 0.99-1.00x
+    // and the rest 1.03-1.12x, so the gate is OFF by default: every shape the
+    // device supports takes the fragment build. `bf16_frag_shape_gate=1` or
+    // VKOP_ATTN_BF16_FRAG_GATE=1 re-enables the grid>=32 policy.
     bool frag_shape_ok(int base_wgs) const {
         if (!frag_shape_gate_) return true;
         return base_wgs >= kFragMinWgs;
@@ -3923,22 +3921,20 @@ class AttentionBuffer : public BufferFactory {
     // can tell the two apart in bench_route's route column.
     bool flash_bf16_is_frag_ = false;
     // Whether the fragment build may be PREFERRED over the shared-memory one
-    // when both are available. Opt-in (`bf16_frag=1` / VKOP_ATTN_BF16_FRAG=1),
-    // and even then only on shapes where it measured ahead -- see
-    // frag_shape_ok(). MEASURED on b3 / RTX 4000 Ada (bench_attention
-    // BENCH_BF16_FRAG=1, 15-21 interleaved samples, min of 3 runs, clock pinned
-    // 1500 MHz, fragment vs shared-memory build of the SAME kernel):
-    //   dit 1024x1088 D128 H32   1.06x   (the H3 DiT shape -- the target)
-    //   dit_seqmaj               1.06x
-    //   vit 1024 D64             1.07x
-    //   llm 2048 (causal / mask) 1.00-1.03x
-    //   s16..s64 (grid under-filled)  0.92x
-    //   vit D80 / s128 / small   0.97-1.01x  (noise)
-    // The win is one barrier per KV tile plus the register-space bf16 convert,
-    // so it grows with tiles per row block and shrinks to a LOSS when the grid
-    // has too few row blocks to hide the extra live accumulators. It is a
-    // marginal route, not a default one.
-    bool flash_bf16_frag_ = false;
+    // when both are available. DEFAULT ON (`bf16_frag=0` /
+    // VKOP_ATTN_BF16_FRAG=0 pins the shared-memory build). MEASURED on b3 /
+    // RTX 4000 Ada (bench_attention BENCH_BF16_FRAG / BENCH_BF16_CFG, interleaved
+    // in-process, fragment vs shared-memory build of the SAME kernel):
+    //   Before the STR=17 bank-conflict padding the fragment path was marginal:
+    //     dit 1024x1088 D128 H32 1.06x, llm 1.00-1.03x, s16..s64 0.92x (loss).
+    //   After the padding + plain-score fast path (2026-12-22, commit 15b295c):
+    //     dit 1.273/1.242 ms (frag 1.03x), dit_nomask 0.869/0.792 (1.10x),
+    //     h3_2687 8.65/7.88 ms (1.10x), h3_1018 1.403/1.300 (1.08x),
+    //     vit1024d64 1.12x, s16..s64 0.99-1.00x, few 0.44/0.44 (parity).
+    // The fragment path is now >= shared everywhere measured, so it is the
+    // default and the workgroup-count shape gate (frag_shape_ok) is off unless
+    // `bf16_frag_shape_gate=1` asks for it.
+    bool flash_bf16_frag_ = true;
     // Query-row tile requested for the bf16 coopmat flash route (`bf16_br=64|
     // 128|256`, VKOP_ATTN_BF16_BR). effective_bf16_br() falls back to the
     // largest tile whose archive key exists and whose build the device/knob
@@ -3948,10 +3944,10 @@ class AttentionBuffer : public BufferFactory {
     // A BR>64 tile whose pipeline the driver rejected; effective_bf16_br
     // skips it from then on.
     mutable int bf16_br_reject_ = 0;
-    // Frag shape gate. Set by `bf16_frag_shape_gate=0` (or
-    // VKOP_ATTN_BF16_FRAG_GATE=0) to disable; on by default so the opt-in
-    // route only takes the shapes it wins. See frag_shape_ok().
-    bool frag_shape_gate_ = true;
+    // Frag shape gate. OFF by default; set `bf16_frag_shape_gate=1` (or
+    // VKOP_ATTN_BF16_FRAG_GATE=1) to re-enable the old grid>=32 policy.
+    // See frag_shape_ok().
+    bool frag_shape_gate_ = false;
     // The tiled route's workgroup count for this execution, recorded by
     // flash_route so flash_pipeline can shape-gate the fragment build on it
     // (frag_shape_ok). 0 = not computed yet, which the gate treats as "no

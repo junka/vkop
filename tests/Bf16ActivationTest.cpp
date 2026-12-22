@@ -1550,8 +1550,9 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
         if (!c.big_qk) {
             // A bf16 activation takes the same route as fp16 EXCEPT on a device
             // that resolves the native BF16 coopmat flash build, where bf16
-            // diverges to "flash_bf16_coop" (fp16 keeps the SIMT tile). Both
-            // are bf16-correct; only the route name differs.
+            // diverges to "flash_bf16_frag" (the in-fragment softmax build is
+            // now the default; fp16 keeps the SIMT tile). Both are
+            // bf16-correct; only the route name differs.
             const auto &sc = e.dev->shader_caps();
             const bool coop_ok =
                 e.dev->is_support_cooperate_matrix() &&
@@ -1561,7 +1562,12 @@ TEST(Bf16ActivationTest, AttentionRoutesMatchFp32) {
                 e.dev->supports_coopmat_bf16_tile(16, 16, 16) &&
                 f16.route == "flash";
             if (coop_ok) {
-                EXPECT_EQ(r.route, std::string("flash_bf16_coop")) << c.why;
+                // Two valid bf16 coopmat route tags: the fragment build is the
+                // default; the shared build is what a device without
+                // maintenance1 fragments falls back to.
+                EXPECT_TRUE(r.route == "flash_bf16_frag" ||
+                            r.route == "flash_bf16_coop")
+                    << c.why << " route " << r.route;
             } else {
                 EXPECT_EQ(r.route, f16.route) << c.why;
             }
@@ -2151,12 +2157,14 @@ TEST(Bf16ActivationTest, VaeAttentionShapeMatchesReference) {
 
 // Native BF16 cooperative-matrix flash attention (attention_flash_bf16_coop.
 // comp, NVIDIA). Where the device passes the same gate matmul_bf16_w4_coop
-// uses, the tiled route resolves the new module (route tag "flash_bf16_coop");
-// its output is compared against the SIMT flash kernel (VKOP_ATTN_BF16_COOP=0
-// pins it) at H3's 56-head shape and at 4x its query length. L2 is checked
-// relative to the SIMT result (the numerics reference the task names) and both
-// are checked against an fp32 CPU reference on sampled rows. On a device that
-// does not support the tile the route stays "flash" and the A/B is a no-op.
+// uses, the tiled route resolves the new module (route tag "flash_bf16_frag",
+// or "flash_bf16_coop" for the shared-memory softmax build on devices without
+// maintenance1 fragments); its output is compared against the SIMT flash
+// kernel (VKOP_ATTN_BF16_COOP=0 pins it) at H3's 56-head shape and at 4x its
+// query length. L2 is checked relative to the SIMT result (the numerics
+// reference the task names) and both are checked against an fp32 CPU
+// reference on sampled rows. On a device that does not support the tile the
+// route stays "flash" and the A/B is a no-op.
 TEST(Bf16ActivationTest, H3AttentionBf16CoopMatchesSimt) {
     Env e;
     // The gate the host uses (ops/Attention.hpp bf16_coop_device_ok).
@@ -2211,7 +2219,11 @@ TEST(Bf16ActivationTest, H3AttentionBf16CoopMatchesSimt) {
         const auto got = run(/*coop=*/true);
         if (coop_ok) {
             EXPECT_EQ(ref.second, std::string("flash")) << c.why;
-            EXPECT_EQ(got.second, std::string("flash_bf16_coop")) << c.why;
+            // Default bf16 route is the fragment softmax build; the shared
+            // build is its fallback on devices without maintenance1.
+            EXPECT_TRUE(got.second == "flash_bf16_frag" ||
+                        got.second == "flash_bf16_coop")
+                << c.why << " route " << got.second;
         } else {
             EXPECT_EQ(got.second, ref.second) << c.why;
         }
@@ -2335,8 +2347,9 @@ TEST(Bf16ActivationTest, H3AttentionBf16CoopCausalMasked) {
         const auto ref = run(false);
         const auto got = run(true);
         if (coop_ok) {
-            EXPECT_EQ(got.second, std::string("flash_bf16_coop"))
-                << "mode " << mode;
+            EXPECT_TRUE(got.second == "flash_bf16_frag" ||
+                        got.second == "flash_bf16_coop")
+                << "mode " << mode << " route " << got.second;
         }
         double num = 0.0, den = 0.0;
         size_t nonfinite = 0;
@@ -2375,7 +2388,9 @@ TEST(Bf16ActivationTest, H3AttentionBf16CoopCausalMasked) {
     // Braced so a following `else` could not bind to this EXPECT's own
     // implicit statement: -Werror=dangling-else rejects the bare form.
     if (coop_ok) {
-        EXPECT_EQ(cgot.second, std::string("flash_bf16_coop"));
+        EXPECT_TRUE(cgot.second == "flash_bf16_frag" ||
+                    cgot.second == "flash_bf16_coop")
+            << "route " << cgot.second;
     }
     {
         double num = 0.0, den = 0.0;
@@ -2450,12 +2465,10 @@ TEST(Bf16ActivationTest, H3AttentionBf16FragMatchesShared) {
                     {"flash_min_wgs", "1"},
                     {"bf16_coop", "1"},
                     {"bf16_frag", frag},
-                    // The fragment route is shape-gated (frag_shape_ok): it
-                    // loses ~8% on an under-filled grid, so the opt-in only
-                    // takes shapes with >= 32 workgroups. These A/B cases are
-                    // deliberately small, so the gate is forced off here --
-                    // this test is about numerical agreement between the two
-                    // builds, not about the selection policy.
+                    // This test is about numerical agreement between the two
+                    // builds, not about the selection policy; the gate is
+                    // already off by default and forced off here so the A/B
+                    // cannot be affected by a future gate default change.
                     {"bf16_frag_shape_gate", "0"}};
             auto op = make_op(e, OpType::ATTENTION, 2, a);
             op->onExecute(ins, {y}, 0);
@@ -2824,12 +2837,14 @@ TEST(Bf16ActivationTest, LoadModelMovesBf16BitsThroughByteMovers) {
     }
 }
 
-// The fragment route is opt-in AND shape-gated: it measured 0.92x on an
-// under-filled grid (16 workgroups) and 1.04-1.06x once the grid has enough
-// concurrent blocks, and the discriminator is the workgroup count rather than
-// the KV length (s64 has 34 KV tiles and still loses; s256 has 8 and wins).
-// This pins the policy so a retune of the route cannot silently start taking
-// the losing band, and so `bf16_frag_shape_gate=0` keeps working for A/Bs.
+// The fragment build is now the DEFAULT bf16 route and the workgroup-count
+// shape gate is off by default: after the STR=17 shared-stride padding it is
+// >= the shared build on every measured shape, including the under-filled
+// grids (s16..s64) where it used to lose 8%. This pins the new policy:
+//   - default attributes -> fragment build even on an under-filled grid;
+//   - `bf16_frag=0` still pins the shared-memory build;
+//   - `bf16_frag_shape_gate=1` restores the old grid>=32 gate (under-filled
+//     falls back to shared, well-filled takes fragment).
 TEST(Bf16ActivationTest, H3AttentionBf16FragShapeGate) {
     Env e;
     const auto &caps = e.dev->shader_caps();
@@ -2847,8 +2862,8 @@ TEST(Bf16ActivationTest, H3AttentionBf16FragShapeGate) {
     std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
 
     // BR is 64 for this envelope, so one head of S rows is ceil(S/64)
-    // workgroups. H heads multiplies it. The gate's threshold is 32.
-    auto tag_for = [&](int H, int S, const char *gate) {
+    // workgroups. H heads multiplies it. The old gate's threshold was 32.
+    auto tag_for = [&](int H, int S, const char *frag, const char *gate) {
         const std::vector<int> shape{1, H, S, D};
         const size_t n = static_cast<size_t>(H) * S * D;
         std::vector<std::shared_ptr<ITensor>> ins{
@@ -2863,25 +2878,26 @@ TEST(Bf16ActivationTest, H3AttentionBf16FragShapeGate) {
                 {"flash", "1"},
                 {"flash_min_rows", "1"},
                 {"flash_min_wgs", "1"},
-                {"bf16_coop", "1"},
-                {"bf16_frag", "1"},
-                {"bf16_frag_shape_gate", gate}};
+                {"bf16_coop", "1"}};
+        if (frag != nullptr) a["bf16_frag"] = frag;
+        if (gate != nullptr) a["bf16_frag_shape_gate"] = gate;
         auto op = make_op(e, OpType::ATTENTION, 2, a);
         op->onExecute(ins, {y}, 0);
         submit(e, op.get());
         return op->route_tag();
     };
 
-    // Under-filled: H=4, S=64 -> 1 row tile x 4 heads = 4 workgroups. The
-    // fragment build loses here, so the opt-in must NOT take it.
-    EXPECT_EQ(tag_for(4, 64, "1"), std::string("flash_bf16_coop"))
-        << "under-filled grid must stay on the shared-memory build";
-    // ...but the A/B escape hatch still reaches it, which is how the route was
-    // measured in the first place.
-    EXPECT_EQ(tag_for(4, 64, "0"), std::string("flash_bf16_frag"))
-        << "bf16_frag_shape_gate=0 must still select the fragment build";
-    // Well-filled: H=16, S=384 -> 6 row tiles x 16 = 96 workgroups, above the
-    // 32 threshold, so the gate admits it.
-    EXPECT_EQ(tag_for(16, 384, "1"), std::string("flash_bf16_frag"))
+    // Default attributes: the fragment build is the default and the gate is
+    // off, so even an under-filled grid (H=4, S=64 -> 4 workgroups) takes it.
+    EXPECT_EQ(tag_for(4, 64, nullptr, nullptr), std::string("flash_bf16_frag"))
+        << "default bf16 route must be the fragment build";
+    // The A/B pin still reaches the shared-memory build.
+    EXPECT_EQ(tag_for(4, 64, "0", nullptr), std::string("flash_bf16_coop"))
+        << "bf16_frag=0 must pin the shared-memory build";
+    // The old policy is still available on request: grid gate on, under-filled
+    // (4 workgroups < 32) falls back to shared, well-filled admits fragment.
+    EXPECT_EQ(tag_for(4, 64, "1", "1"), std::string("flash_bf16_coop"))
+        << "bf16_frag_shape_gate=1 must exclude under-filled grids";
+    EXPECT_EQ(tag_for(16, 384, "1", "1"), std::string("flash_bf16_frag"))
         << "well-filled grid must take the fragment build";
 }
