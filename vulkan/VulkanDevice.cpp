@@ -452,6 +452,16 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
     chain(head, coopmat_properties);
 #endif
+#ifdef VK_NV_cooperative_matrix
+    // Legacy NV property struct: the property table and supported stages for
+    // VK_NV_cooperative_matrix. Drivers that only expose the NV extension
+    // (NVIDIA L20 on 535.x) leave the KHR struct zeroed; this is the source of
+    // truth used to build the GL_NV_cooperative_matrix kernels there.
+    VkPhysicalDeviceCooperativeMatrixPropertiesNV nv_coopmat_properties = {};
+    nv_coopmat_properties.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_NV;
+    chain(head, nv_coopmat_properties);
+#endif
 #ifdef VK_NV_cooperative_vector
     // coopvec is a separate extension from coopmat; the property struct carries
     // the supported stages and the max vector width the vector MMA accepts.
@@ -654,6 +664,13 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
              m_coopmat_supported_stages_);
     queryCooperativeMatrixProperties();
 #endif
+#ifdef VK_NV_cooperative_matrix
+    m_nv_coopmat_supported_stages_ =
+        nv_coopmat_properties.cooperativeMatrixSupportedStages;
+    LOG_INFO("NV cooperative matrix supported stages 0x%x",
+             m_nv_coopmat_supported_stages_);
+    queryNvCooperativeMatrixProperties();
+#endif
 #ifdef VK_NV_cooperative_vector
     m_coopvec_supported_stages_ =
         coopvec_properties.cooperativeVectorSupportedStages;
@@ -735,6 +752,84 @@ void VulkanDevice::queryCooperativeMatrixProperties() {
                  "ResultType=%d scope=%d",
                  i, p.MSize, p.NSize, p.KSize, p.AType, p.BType, p.CType,
                  p.ResultType, p.scope);
+    }
+}
+#endif
+
+#ifdef VK_NV_cooperative_matrix
+void VulkanDevice::queryNvCooperativeMatrixProperties() {
+    if (m_nv_coopmat_supported_stages_ == 0) {
+        return;
+    }
+    // Only query the extension entry point when the device actually
+    // enumerates it; vkGetInstanceProcAddr may return a loader trampoline for
+    // unknown names, and calling it on a driver without the extension is not
+    // legal.
+    uint32_t ext_count = 0;
+    if (vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr,
+                                             &ext_count, nullptr) !=
+        VK_SUCCESS) {
+        return;
+    }
+    std::vector<VkExtensionProperties> exts(ext_count);
+    if (ext_count > 0 &&
+        vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr,
+                                             &ext_count, exts.data()) !=
+            VK_SUCCESS) {
+        return;
+    }
+    bool has_ext = false;
+    for (const auto &e : exts) {
+        if (std::strcmp(e.extensionName,
+                        VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
+            has_ext = true;
+            break;
+        }
+    }
+    if (!has_ext) {
+        return;
+    }
+#ifndef VKOP_DISABLE_COOPMAT_RDOC_GUARD
+    static const bool skipped =
+        std::getenv("ENABLE_VULKAN_RENDERDOC_CAPTURE") != nullptr &&
+        std::getenv("VKOP_RDOC_COOPMAT_ENUM") == nullptr;
+#else
+    static constexpr bool skipped = false;
+#endif
+    if (skipped) {
+        LOG_WARN("RenderDoc capture layer active: skipping "
+                 "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV; NV coopmat "
+                 "tile probing disabled");
+        return;
+    }
+    auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV>(
+        vkGetInstanceProcAddr(
+            VulkanInstance::getVulkanInstance().getInstance(),
+            "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV"));
+    if (!fn) {
+        return;
+    }
+    uint32_t count = 0;
+    if (fn(physicalDevice_, &count, nullptr) != VK_SUCCESS) {
+        return;
+    }
+    VkCooperativeMatrixPropertiesNV blank = {};
+    blank.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_NV;
+    nvCoopmatProps_.assign(count, blank);
+    if (count > 0) {
+        if (fn(physicalDevice_, &count, nvCoopmatProps_.data()) != VK_SUCCESS) {
+            nvCoopmatProps_.clear();
+            return;
+        }
+        nvCoopmatProps_.resize(count);
+    }
+    for (uint32_t i = 0; i < nvCoopmatProps_.size(); i++) {
+        const auto &p = nvCoopmatProps_[i];
+        (void)p;
+        LOG_INFO("NV CoopMat [%u]: %ux%ux%u AType=%d BType=%d CType=%d "
+                 "DType=%d scope=%d",
+                 i, p.MSize, p.NSize, p.KSize, p.AType, p.BType, p.CType,
+                 p.DType, p.scope);
     }
 }
 #endif
@@ -1925,6 +2020,14 @@ void VulkanDevice::dumpShaderCapabilities() const {
                  yes_no(t.coopmat_sint8_8x8x32),
                  yes_no(t.coopmat_sint8_16x16x32),
                  yes_no(t.subgroup_arithmetic), t.subgroup_size);
+    std::fprintf(stderr,
+                 "[devcaps] nv_coopmat=%s nv_coopmat_fp16_16x16x16=%s "
+                 "nv_coopmat_sint8_16x16x32=%s nv_stages=0x%x backend=%s\n",
+                 yes_no(t.coopmat_nv),
+                 yes_no(t.coopmat_nv_fp16_16x16x16),
+                 yes_no(t.coopmat_nv_sint8_16x16x32),
+                 m_nv_coopmat_supported_stages_,
+                 t.coopmat_nv ? "nv" : "khr");
     // The resolved class, next to the facts it is derived from: the W8A8
     // crossover (coop_i8_min_m) and every other profile number are chosen
     // per class, so "which row did this device take" is the first thing a

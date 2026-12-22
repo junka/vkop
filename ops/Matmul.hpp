@@ -554,13 +554,22 @@ class MatMulBuffer : public BufferFactory {
         // dimensions"). VKOP_NO_COOP=1 skips the coop paths entirely and keeps
         // the reduce fallback usable on such portability drivers.
         const bool coop_disabled = coop_env_off();
+        // Two cooperative-matrix backends are compiled into separate shader
+        // families: the modern KHR extension (default modules) and the legacy
+        // NV extension (-DCOOP_NV). A driver that advertises only the NV
+        // extension (NVIDIA L20 / 535.x) SEGFAULTs in vkCreateComputePipelines
+        // on KHR-compiled coopmat SPIR-V, so the NV-only device must resolve
+        // the _nv module keys and never the KHR ones. Prefer KHR when both
+        // extensions are exposed (newer NVIDIA drivers).
+        const bool nv_coop = !dev->is_support_cooperate_matrix() &&
+                             dev->is_support_nv_coopmat();
         if (fp16_ != 0 && !coop_pipeline_ && !coop_disabled &&
             // Skip the eager build on devices whose coopmat support is
             // nominal only: MoltenVK advertises the feature bool but reports
             // 0 supported stages (see VulkanDevice's feature gate), and its
             // MSL backend only lowers 8x8 coopmat dims, so pipeline creation
             // here would throw and take the whole MatMul down with it.
-            dev->is_support_cooperate_matrix()) {
+            (dev->is_support_cooperate_matrix() || nv_coop)) {
             // fp16 cooperative-matrix kernel: a single dispatch reads fp16 A/B
             // from SSBO, accumulates in fp32 via a subgroup MMA
             // (coopMatMulAdd), and writes FLAT fp32 results to the scratch
@@ -592,13 +601,21 @@ class MatMulBuffer : public BufferFactory {
             std::vector<ProbedModule> extra;
             coop_fp16_alts_.clear();
             coop_fp16_alts_owner_.clear();
-            if (auto pipe = build_coop_pipeline(kFp16Modules, 0, cache, bm,
-                                                bn, tile16, writes_scratch,
-                                                &extra, primary_coop_key_)) {
+            auto build_fp16 = [&](const auto &mods, bool is_nv) {
+                return build_coop_pipeline(mods, 0, cache, bm, bn, tile16,
+                                           writes_scratch, &extra,
+                                           primary_coop_key_, is_nv);
+            };
+            auto pipe = nv_coop ? build_fp16(kNvFp16Modules, true)
+                                : build_fp16(kFp16Modules, false);
+            if (pipe) {
                 coop_pipeline_ = std::move(pipe);
                 coop_bm_ = bm;
                 coop_bn_ = bn;
-                coop_acc_geo_ = tile16;
+                // The larger ACC geometries and SELF_PACK epilogue are
+                // KHR-only modules (coop_geo_pipeline checks the KHR tile),
+                // so an NV primary must not advertise tile16 to the dispatch.
+                coop_acc_geo_ = tile16 && !nv_coop;
                 coop_no_pack_pass_ = !writes_scratch;
                 for (auto &ds : coop_ds_) {
                     ds = coop_pipeline_->allocDescriptorSets();
@@ -637,7 +654,7 @@ class MatMulBuffer : public BufferFactory {
                 std::string(primary_coop_key_) + "_bda", coop_bda_ds_);
         }
         if (fp16_ != 0 && !coop_i8_pipeline_ &&
-            dev->is_support_cooperate_matrix()) {
+            (dev->is_support_cooperate_matrix() || nv_coop)) {
             // W8A8 cooperative-matrix kernel: int8 weight bytes x an int8
             // activation the kernel quantizes itself (per output row, see the
             // shader header), accumulated in int32 by the SINT8 subgroup MMA.
@@ -650,9 +667,14 @@ class MatMulBuffer : public BufferFactory {
             bool tile16 = false;
             bool writes_scratch = true;
             const char *i8_key = nullptr;
-            if (auto pipe = build_coop_pipeline(kI8Modules, 1, cache, bm, bn,
-                                                tile16, writes_scratch, nullptr,
-                                                i8_key)) {
+            auto build_i8 = [&](const auto &mods, bool is_nv) {
+                return build_coop_pipeline(mods, 1, cache, bm, bn, tile16,
+                                           writes_scratch, nullptr, i8_key,
+                                           is_nv);
+            };
+            auto pipe = nv_coop ? build_i8(kNvI8Modules, true)
+                                : build_i8(kI8Modules, false);
+            if (pipe) {
                 coop_i8_pipeline_ = std::move(pipe);
                 coop_i8_bm_ = bm;
                 coop_i8_bn_ = bn;
@@ -4254,6 +4276,16 @@ class MatMulBuffer : public BufferFactory {
         {8, 8, 16, "buffer_matmul_coop_fp16_8x8x16_bm64bn8", 64, 8, false, false,
          32, false},
     };
+    // Legacy GL_NV_cooperative_matrix (-DCOOP_NV) fp16 modules. Same two
+    // workgroup footprints as the KHR 16x16x16/16x8x16 entries, but separate
+    // archive keys because OpCapability CooperativeMatrixNV is module-wide
+    // (the KHR modules cannot be created on an NV-only driver such as L20,
+    // and vice versa). Selected only when DeviceTraits::coopmat_nv is set.
+    static constexpr CoopModule kNvFp16Modules[] = {
+        {16, 16, 16, "buffer_matmul_coop16_nv", 32, 64, true, false, 32, false},
+        {16, 8, 16, "buffer_matmul_coop16_16x8x16_nv", 32, 32, true, false, 32,
+         false},
+    };
     // fp8 x fp8 builds of shaders/buffer/matmul_coop_fp8.comp. Both fp8
     // formats share one MMA shape (16x16x32 on every device measured), so each
     // is a single entry -- there is no tile ladder like the int8 table's.
@@ -4313,6 +4345,22 @@ class MatMulBuffer : public BufferFactory {
         {16, 8, 32, "buffer_matmul_coop_u8_16x8x32_p16", 32, 32, true, true, 48,
          false},
     };
+    // Legacy GL_NV_integer_cooperative_matrix variants of the SINT8/UINT8
+    // tiles. L20's NV property table lists 16x16x32 / 16x8x32 / 8x8x32, same
+    // shapes and workgroup footprints as the KHR rows above; the -DCOOP_NV
+    // modules are the only ones creatable on an NV-only driver.
+    static constexpr CoopModule kNvI8Modules[] = {
+        {16, 16, 32, "buffer_matmul_coop_i8_16x16x32_nv", 32, 64, true, false,
+         36, true},
+        {16, 8, 32, "buffer_matmul_coop_i8_16x8x32_nv", 32, 32, true, false, 36,
+         true},
+        {8, 8, 32, "buffer_matmul_coop_i8_nv", 16, 32, true, false, 36, true},
+        {16, 16, 32, "buffer_matmul_coop_u8_16x16x32_nv", 32, 64, true, true,
+         36, true},
+        {16, 8, 32, "buffer_matmul_coop_u8_16x8x32_nv", 32, 32, true, true, 36,
+         true},
+        {8, 8, 32, "buffer_matmul_coop_u8_nv", 16, 32, true, true, 36, true},
+    };
 
     // First module whose tile the device lists and whose SPIR-V this op's
     // archive resolves and the driver accepts. A missing key (older archive)
@@ -4338,7 +4386,8 @@ class MatMulBuffer : public BufferFactory {
                         VkPipelineCache cache, int &bm, int &bn, bool &tile16,
                         bool &writes_scratch_out,
                         std::vector<ProbedModule> *extra = nullptr,
-                        const char *&first_key_out = g_dummy_first_key) {
+                        const char *&first_key_out = g_dummy_first_key,
+                        bool nv_backend = false) {
         // `kind`: 0 = fp16 tile, 1 = SINT8/UINT8 tile (the `uint8` flag picks
         // which), 2 = fp8 tile (E4M3 or E5M2, picked by the entry's key). It
         // used to be a bool `sint8`; the fp8 sibling made that a lie -- an fp8
@@ -4371,20 +4420,35 @@ class MatMulBuffer : public BufferFactory {
             if (force_i8 && force_i8[0] != '1' && m.uint8) continue;
             bool listed = false;
             if (sint8) {
-                listed = m.uint8
-                    ? m_dev_->supports_coopmat_uint8_tile(m.cm, m.cn, m.ck)
-                    : m_dev_->supports_coopmat_sint8_tile(m.cm, m.cn, m.ck);
+                if (nv_backend) {
+                    listed = m.uint8
+                        ? m_dev_->supports_nv_coopmat_uint8_tile(m.cm, m.cn, m.ck)
+                        : m_dev_->supports_nv_coopmat_sint8_tile(m.cm, m.cn, m.ck);
+                } else {
+                    listed = m.uint8
+                        ? m_dev_->supports_coopmat_uint8_tile(m.cm, m.cn, m.ck)
+                        : m_dev_->supports_coopmat_sint8_tile(m.cm, m.cn, m.ck);
+                }
             } else if (fp8) {
-                // The entry's key names the format (-DFP8_E5M2 build vs the
-                // default E4M3 one), so the probe asks about the matching
-                // component types. Both report the same 16x16x32 tile on b3,
-                // but they are independent property rows and a device may list
-                // one and not the other.
-                listed = (std::strstr(m.key, "e5m2") != nullptr)
-                    ? m_dev_->supports_coopmat_fp8_e5m2_tile(m.cm, m.cn, m.ck)
-                    : m_dev_->supports_coopmat_fp8_e4m3_tile(m.cm, m.cn, m.ck);
+                // The fp8 cooperative-matrix extension has no legacy NV
+                // property-table counterpart (L20 lists no fp8 rows), so an
+                // NV-backend probe must never admit one.
+                if (nv_backend) {
+                    listed = false;
+                } else {
+                    // The entry's key names the format (-DFP8_E5M2 build vs the
+                    // default E4M3 one), so the probe asks about the matching
+                    // component types. Both report the same 16x16x32 tile on
+                    // b3, but they are independent property rows and a device
+                    // may list one and not the other.
+                    listed = (std::strstr(m.key, "e5m2") != nullptr)
+                        ? m_dev_->supports_coopmat_fp8_e5m2_tile(m.cm, m.cn, m.ck)
+                        : m_dev_->supports_coopmat_fp8_e4m3_tile(m.cm, m.cn, m.ck);
+                }
             } else {
-                listed = m_dev_->supports_coopmat_fp16_tile(m.cm, m.cn, m.ck);
+                listed = nv_backend
+                    ? m_dev_->supports_nv_coopmat_fp16_tile(m.cm, m.cn, m.ck)
+                    : m_dev_->supports_coopmat_fp16_tile(m.cm, m.cn, m.ck);
             }
             // Shared-row stride rule for the COMPILE-TIME builds: the int8 and
             // fp16 kernels stage through the same coopMatLoad, and the rule is

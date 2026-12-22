@@ -254,6 +254,16 @@ _SECONDARY: Dict[tuple, List[str]] = {
         # and CK=16 (16x8x16) always wins the alt-geo lookup on both hardware
         # and perf; we removed it from the archive entirely.
         "buffer_matmul_coop16_16x8x16",
+        # Legacy GL_NV_cooperative_matrix builds (-DCOOP_NV) of the same two
+        # fp16 tiles. A pre-KHR driver (NVIDIA L20 / 535.x) exposes only the
+        # NV extension and SEGFAULTs creating KHR coopmat pipelines; the host
+        # picks this key family when DeviceTraits::coopmat_nv is set, and
+        # probes the _bda twin when BDA is ready. Conditional group in the
+        # master (NV_COOP_KEYS).
+        "buffer_matmul_coop16_nv",
+        "buffer_matmul_coop16_nv_bda",
+        "buffer_matmul_coop16_16x8x16_nv",
+        "buffer_matmul_coop16_16x8x16_nv_bda",
         "buffer_matmul_coop_i8",
         # 16x16x32 SINT8 tile (Ada). 4x the per-MMA output area of the 8x8x32
         # default build, and the only int8 shape Ada lists.
@@ -399,6 +409,13 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_matmul_coop_i8_bda",
         "buffer_matmul_coop_i8_16x16x32_bda",
         "buffer_matmul_coop_i8_16x8x32_bda",
+        # The legacy NV integer cooperative-matrix builds of the same tiles.
+        "buffer_matmul_coop_i8_nv",
+        "buffer_matmul_coop_i8_nv_bda",
+        "buffer_matmul_coop_i8_16x16x32_nv",
+        "buffer_matmul_coop_i8_16x16x32_nv_bda",
+        "buffer_matmul_coop_i8_16x8x32_nv",
+        "buffer_matmul_coop_i8_16x8x32_nv_bda",
         # The BDA twins of the fp8 cooperative-matrix kernel. As above, the
         # descriptor spellings are what a non-BDA device probes; these are the
         # additional device-address builds. Same conditional group.
@@ -407,6 +424,12 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_matmul_coop_u8_bda",
         "buffer_matmul_coop_u8_16x16x32_bda",
         "buffer_matmul_coop_u8_16x8x32_bda",
+        "buffer_matmul_coop_u8_nv",
+        "buffer_matmul_coop_u8_nv_bda",
+        "buffer_matmul_coop_u8_16x16x32_nv",
+        "buffer_matmul_coop_u8_16x16x32_nv_bda",
+        "buffer_matmul_coop_u8_16x8x32_nv",
+        "buffer_matmul_coop_u8_16x8x32_nv_bda",
         # The tile-split-K pair for the tiled fp16 kernel (-DTILED_KS_SPLIT
         # deposit pass, -DTILED_KS_FOLD fold pass; one source, two modules,
         # because a pipeline binds a single entry point and the split half is
@@ -919,6 +942,32 @@ BF16_FRAG_KEYS: tuple = (
     "buffer_attention_flash_bf16_coop_frag",
     "buffer_attention_flash_bf16_coop_frag_br128",
     "buffer_attention_flash_bf16_coop_frag_br256",
+)
+# Legacy GL_NV_cooperative_matrix builds of the fp16/int8 MatMul coop tiles
+# (-DCOOP_NV, CMake gate VKOP_GLSLC_HAS_NV_COOP). A separate conditional group
+# for the same reason as the fp8/BF16 groups: shaderc before ~2024 cannot emit
+# GL_NV_cooperative_matrix / GL_NV_integer_cooperative_matrix, so an old-SDK
+# master legitimately lacks the whole set. All present or all absent, checked
+# as a group by test_secondary_keys_exist_in_master_archive; the host only
+# resolves them when DeviceTraits::coopmat_nv is set (NV-only driver, e.g.
+# L20/535.x), so a device that cannot use them never asks for one.
+NV_COOP_KEYS: tuple = (
+    "buffer_matmul_coop16_nv",
+    "buffer_matmul_coop16_nv_bda",
+    "buffer_matmul_coop16_16x8x16_nv",
+    "buffer_matmul_coop16_16x8x16_nv_bda",
+    "buffer_matmul_coop_i8_nv",
+    "buffer_matmul_coop_i8_nv_bda",
+    "buffer_matmul_coop_i8_16x16x32_nv",
+    "buffer_matmul_coop_i8_16x16x32_nv_bda",
+    "buffer_matmul_coop_i8_16x8x32_nv",
+    "buffer_matmul_coop_i8_16x8x32_nv_bda",
+    "buffer_matmul_coop_u8_nv",
+    "buffer_matmul_coop_u8_nv_bda",
+    "buffer_matmul_coop_u8_16x16x32_nv",
+    "buffer_matmul_coop_u8_16x16x32_nv_bda",
+    "buffer_matmul_coop_u8_16x8x32_nv",
+    "buffer_matmul_coop_u8_16x8x32_nv_bda",
 )
 
 

@@ -1125,6 +1125,7 @@ bool coopmat_splitk_applies(const Ctx &c) {
     if (c.kn->coop_split == 1) return false;
     if (!f.fp16 || f.weight != WeightKind::kFp16) return false;
     if (c.kn->coop_disabled || !c.av->coopmat) return false;
+    if (!c.dev->coopmat) return false; // KHR-only dispatch path, no NV build
     if (f.epi_bias || f.down_act) return false;
     if (s.k < 32) return false;
     // NOTE: no N-parity guard here. This route's DEPOSIT pass writes flat fp32
@@ -1244,6 +1245,9 @@ bool sk_last_applies(const Ctx &c) {
     if (c.kn->coop_split == 1) return false;
     if (!f.fp16 || f.weight != WeightKind::kFp16) return false;
     if (c.kn->coop_disabled || !c.av->coopmat) return false;
+    // SkLast's modules are KHR-compiled only; the legacy NV backend has no
+    // SkLast build, so a device with coopmat_nv must never route here.
+    if (!c.dev->coopmat) return false;
     if (f.epi_bias || f.down_act) return false;
     if (!coopmat_gate(c)) return false;
     // N even — scatter_tile_half2 requires it for the HALF2_EPI variant;
@@ -1925,16 +1929,26 @@ static MatmulPlan coopmat_select_smart(Ctx &c) {
     // use coop_bm/coop_bn from availability as the "actual BM/BN this op
     // has modules for". Fall back to per-shape static pairs if zero.
     std::vector<TileCandidate> candidates;
-    const bool have_16 = t.coopmat_fp16_16x16x16;
+    const bool have_16 = t.coopmat_fp16_16x16x16 || t.coopmat_nv_fp16_16x16x16;
     const bool have_arl = t.coopmat_fp16_8x8x16;
 
     if (have_16) {
-        // Ada: BM/BN = {32x64 (SG2xSG4 ACC1x1), 32x32 (SG2xSG4 half-width),
-        //                64x128 (SG2xSG4 ACC2x2), 32x64 16x8x16 variant}
-        candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 64));
-        candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 32));
-        candidates.push_back(make_tc(s.m, s.n, s.batch, 64, 128));
-        candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 32));  // 16x8x16 same footprint
+        if (t.coopmat_nv) {
+            // Legacy NV backend: the NV shader family ships the 16x16x16
+            // (32x64) and 16x8x16 (32x32) workgroup footprints only. Offering
+            // the KHR ACC 64x128 size here would make the selector name a
+            // tile no NV module has, so dispatch would log a miss and fall
+            // back to 32x64 anyway.
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 64));
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 32));
+        } else {
+            // Ada: BM/BN = {32x64 (SG2xSG4 ACC1x1), 32x32 (SG2xSG4 half-width),
+            //                64x128 (SG2xSG4 ACC2x2), 32x64 16x8x16 variant}
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 64));
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 32));
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 64, 128));
+            candidates.push_back(make_tc(s.m, s.n, s.batch, 32, 32));  // 16x8x16 same footprint
+        }
     }
     if (have_arl) {
         // ARL: BM/BN = {16x32 (default), 8x64 (SG1xSG8), 32x16 (SG4xSG2),
@@ -2048,7 +2062,11 @@ static MatmulPlan coopmat_select_smart(Ctx &c) {
     // table's applies() check would let it win and then dispatch would run
     // plain coopmat underneath a route tag that lies. Guard here: only emit
     // SkLast (has full dispatch wiring), or fall back to plain coopmat.
+    // SkLast has only the KHR-compiled matmul_coop16_sklast* modules; the NV
+    // backend must stay on plain coopmat when it cannot fill the grid (the
+    // plain route ignores coop_split, so reset it below).
     const bool sklast_ok =
+        t.coopmat &&        // KHR backend only (NV has no SkLast module)
         (s.n & 1) == 0 &&   // N even (SK_LASTBLOCK half2 epilogue needs it)
         s.k >= 32 * cs &&   // K/cs >= 32 min per-slice K for SkLast fp32 path
         !c.f->epi_bias;     // no epilogue bias (both split-K routes need this)
@@ -2250,6 +2268,20 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.coopmat = dev.is_support_cooperate_matrix() &&
                 dev.coopmat_supported_stages() != 0;
     t.coopmat_fp16_8x8x16 = dev.supports_coopmat_fp16_tile(8, 8, 16);
+    // Legacy NV coopmat (pre-KHR drivers, e.g. L20/535): only the NV backend
+    // when the KHR extension is absent. Its tile list is the NV property table
+    // (checked by the NV queries), not the KHR one; expose the same trait bits
+    // so the smart selector can build candidates, while keeping t.coopmat
+    // (KHR) false to fence off KHR-only routes.
+    t.coopmat_nv = !dev.is_support_cooperate_matrix() &&
+                   dev.is_support_nv_coopmat();
+    t.coopmat_nv_fp16_16x16x16 =
+        t.coopmat_nv && dev.supports_nv_coopmat_fp16_tile(16, 16, 16);
+    t.coopmat_nv_sint8_16x16x32 =
+        t.coopmat_nv && dev.supports_nv_coopmat_sint8_tile(16, 16, 32);
+    // Keep the t.coopmat_*_tile fields KHR-only too (profile matching in
+    // device_matches keys on them and must keep L20 on native-l20). The smart
+    // selector reads coopmat_nv_* for the NV candidate set.
     t.coopmat_fp16_16x16x16 = dev.supports_coopmat_fp16_tile(16, 16, 16);
     t.coopmat_sint8_8x8x32 = dev.supports_coopmat_sint8_tile(8, 8, 32);
     t.coopmat_sint8_16x16x32 = dev.supports_coopmat_sint8_tile(16, 16, 32);

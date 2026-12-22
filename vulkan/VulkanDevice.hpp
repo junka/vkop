@@ -281,6 +281,13 @@ class VulkanDevice {
 #ifdef VK_KHR_cooperative_matrix
     void queryCooperativeMatrixProperties();
 #endif
+#ifdef VK_NV_cooperative_matrix
+    // The legacy NV property table (pre-KHR drivers such as NVIDIA L20 on
+    // 535.x). The KHR query above only resolves when VK_KHR_cooperative_matrix
+    // is present; this one lets the engine run the GL_NV_cooperative_matrix
+    // kernels on a device that never advertises the KHR extension.
+    void queryNvCooperativeMatrixProperties();
+#endif
     // Enumerate VK_NV_cooperative_matrix2's flexible-dimensions table: the
     // granulariy rows that say which (M, N, K) a workgroup-scope cm2 kernel may
     // be specialized to. Not the same source as queryCooperativeMatrixProperties
@@ -581,6 +588,19 @@ class VulkanDevice {
     bool is_support_cooperate_matrix() const {
         return m_support_cooperate_matrix_;
     }
+    // Legacy VK_NV_cooperative_matrix usable for compute: the NV feature bit
+    // was enabled on the logical device and the physical device reported a
+    // supported stage. Separate from is_support_cooperate_matrix() (KHR) --
+    // NV-only drivers (L20 / 535.x) must never be offered KHR-compiled
+    // cooperative-matrix SPIR-V, which SEGFAULTs inside
+    // vkCreateComputePipelines there.
+    bool is_support_nv_coopmat() const {
+        return m_support_nv_tensor_core_ &&
+               m_nv_coopmat_supported_stages_ != 0;
+    }
+    uint32_t nv_coopmat_supported_stages() const {
+        return m_nv_coopmat_supported_stages_;
+    }
     // cooperativeMatrixSupportedStages as reported by the physical device.
     // MoltenVK advertises the KHR extension and the feature bool, but reports
     // 0 supported stages — a combo that fails at pipeline creation, so the
@@ -810,6 +830,70 @@ class VulkanDevice {
         return false;
     }
     bool supports_coopmat_fp8_e5m2_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+#endif
+#ifdef VK_NV_cooperative_matrix
+    const std::vector<VkCooperativeMatrixPropertiesNV> &
+    getNvCooperativeMatrixProperties() const {
+        return nvCoopmatProps_;
+    }
+    // Legacy NV property rows carry CType/DType instead of the KHR ResultType,
+    // and the component/scope enum values are shared with the KHR spellings.
+    // These are the NV-backend twins of the supports_coopmat_*_tile queries
+    // above; the KHR queries stay KHR-only so a device with ONLY the NV
+    // extension never makes a KHR-only route (SkLast, ACC geometries, cm2,
+    // bf16/fp8 attention) look available.
+    bool supports_nv_coopmat_fp16_tile(uint32_t M, uint32_t N,
+                                       uint32_t K) const {
+        for (const auto &p : nvCoopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_FLOAT16_NV &&
+                p.BType == VK_COMPONENT_TYPE_FLOAT16_NV &&
+                p.CType == VK_COMPONENT_TYPE_FLOAT32_NV &&
+                p.DType == VK_COMPONENT_TYPE_FLOAT32_NV &&
+                p.scope == VK_SCOPE_SUBGROUP_NV && p.MSize == M &&
+                p.NSize == N && p.KSize == K) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool supports_nv_coopmat_sint8_tile(uint32_t M, uint32_t N,
+                                        uint32_t K) const {
+        for (const auto &p : nvCoopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_SINT8_NV &&
+                p.BType == VK_COMPONENT_TYPE_SINT8_NV &&
+                p.CType == VK_COMPONENT_TYPE_SINT32_NV &&
+                p.DType == VK_COMPONENT_TYPE_SINT32_NV &&
+                p.scope == VK_SCOPE_SUBGROUP_NV && p.MSize == M &&
+                p.NSize == N && p.KSize == K) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool supports_nv_coopmat_uint8_tile(uint32_t M, uint32_t N,
+                                        uint32_t K) const {
+        for (const auto &p : nvCoopmatProps_) {
+            if (p.AType == VK_COMPONENT_TYPE_UINT8_NV &&
+                p.BType == VK_COMPONENT_TYPE_UINT8_NV &&
+                p.CType == VK_COMPONENT_TYPE_UINT32_NV &&
+                p.DType == VK_COMPONENT_TYPE_UINT32_NV &&
+                p.scope == VK_SCOPE_SUBGROUP_NV && p.MSize == M &&
+                p.NSize == N && p.KSize == K) {
+                return true;
+            }
+        }
+        return false;
+    }
+#else
+    bool supports_nv_coopmat_fp16_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+    bool supports_nv_coopmat_sint8_tile(uint32_t, uint32_t, uint32_t) const {
+        return false;
+    }
+    bool supports_nv_coopmat_uint8_tile(uint32_t, uint32_t, uint32_t) const {
         return false;
     }
 #endif
@@ -1120,6 +1204,7 @@ class VulkanDevice {
     bool m_support_nv_tensor_core_ = false;
     bool m_support_cooperate_matrix_ = false;
     uint32_t m_coopmat_supported_stages_ = 0;
+    uint32_t m_nv_coopmat_supported_stages_ = 0;
     // VK_NV_cooperative_vector feature bit + physical-device facts. Plain
     // scalars so the accessors compile without the extension headers; the
     // combo list and the resolved entry point are guarded below.
@@ -1224,6 +1309,9 @@ class VulkanDevice {
 
 #ifdef VK_KHR_cooperative_matrix
     std::vector<VkCooperativeMatrixPropertiesKHR> coopmatProps_;
+#endif
+#ifdef VK_NV_cooperative_matrix
+    std::vector<VkCooperativeMatrixPropertiesNV> nvCoopmatProps_;
 #endif
 #ifdef VK_NV_cooperative_vector
     std::vector<VkCooperativeVectorPropertiesNV> coopvecProps_;

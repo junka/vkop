@@ -102,6 +102,14 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
     absent_bf16_frag = [k for k in shader_map.BF16_FRAG_KEYS if k not in master]
     bf16_frag_group_absent = (
         len(absent_bf16_frag) == len(shader_map.BF16_FRAG_KEYS))
+    # And the legacy NV coopmat group: CMake only emits it when the build's
+    # glslc accepts GL_NV_cooperative_matrix + GL_NV_integer_cooperative_matrix
+    # (VKOP_GLSLC_HAS_NV_COOP), so an old SDK master lacks all of it. The host
+    # gates on DeviceTraits::coopmat_nv at run time, so a device that cannot
+    # run them never asks for a key.
+    absent_nv_coop = [k for k in shader_map.NV_COOP_KEYS if k not in master]
+    nv_coop_group_absent = (
+        len(absent_nv_coop) == len(shader_map.NV_COOP_KEYS))
     # The keys above come from the graph's kernel plan, which records the
     # post-fallback spelling per (backend, precision) -- the exact string the
     # runtime will look up. So an absent one is a genuine gap, not a phantom:
@@ -118,7 +126,9 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
                      and not (bf16_coop_group_absent
                               and k in shader_map.BF16_COOP_KEYS)
                      and not (bf16_frag_group_absent
-                              and k in shader_map.BF16_FRAG_KEYS))
+                              and k in shader_map.BF16_FRAG_KEYS)
+                     and not (nv_coop_group_absent
+                              and k in shader_map.NV_COOP_KEYS))
     if absent_f8 and not f8_group_absent:
         print(
             f"[shaders] {master_path} carries only part of the fp8 "
@@ -150,6 +160,13 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
             f"softmax BF16 attention group (missing "
             f"{', '.join(absent_bf16_frag)}); a partial group means the "
             "archive is inconsistent. Rebuild the archive.",
+            file=sys.stderr,
+        )
+    if absent_nv_coop and not nv_coop_group_absent:
+        print(
+            f"[shaders] {master_path} carries only part of the legacy NV "
+            f"coopmat group (missing {', '.join(absent_nv_coop)}); a partial "
+            "group means the archive is inconsistent. Rebuild the archive.",
             file=sys.stderr,
         )
     return subset, missing, len(master)

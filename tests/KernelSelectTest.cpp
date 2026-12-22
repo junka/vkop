@@ -111,6 +111,17 @@ DeviceTraits traits_l20() {
     return t;
 }
 
+// L20 with the legacy GL_NV_cooperative_matrix backend usable: the driver
+// lists fp16 16x16x16 and sint8 16x16x32 in the NV property table while the
+// KHR extension stays absent (traits.coopmat must stay false).
+DeviceTraits traits_l20_nv() {
+    DeviceTraits t = traits_l20();
+    t.coopmat_nv = true;
+    t.coopmat_nv_fp16_16x16x16 = true;
+    t.coopmat_nv_sint8_16x16x32 = true;
+    return t;
+}
+
 // A native unified-memory iGPU with coopmat but NO SINT8 tile: must stay
 // kGeneric, i.e. keep the W8A8 route opt-in.
 DeviceTraits traits_native_um_no_sint8() {
@@ -342,6 +353,9 @@ void test_coop_shared_stride() {
     CHECK(spec.size() == 2 && spec[0] == 48 && spec[1] == 48);
     CHECK(vkop::ops::matmul::i8_stride_spec(traits_thor(), /*bn=*/64, &spec));
     CHECK(spec.size() == 2 && spec[0] == 36 && spec[1] == 68);
+    // NV-only L20: default align 16 -> shared row strides 48 / 80, same as Ada.
+    CHECK(vkop::ops::matmul::i8_stride_spec(traits_l20_nv(), /*bn=*/64, &spec));
+    CHECK(spec.size() == 2 && spec[0] == 48 && spec[1] == 80);
 
     // Per device: Ada's profile must produce a 16-byte multiple for both the
     // 8x8x32 (bn=32) and 16x16x32 (bn=64) tiles; Thor's must keep 36/68.
@@ -672,6 +686,43 @@ void test_coopmat_gate() {
 // kernel, and a SwiGLU down fold (which has its own layout and epilogue). Both
 // used to be enforced only by rule-table ORDER, which the smart selector
 // bypasses by running first.
+void test_nv_coopmat_routes() {
+    const DeviceTraits nv = traits_l20_nv();
+    const MatmulAvailability av = coop_modules();
+
+    // NV-only device keeps the L20 profile row (the KHR tile bits stay false).
+    const DeviceProfile &prof = device_profile_for(nv);
+    CHECK(prof.device_class == DeviceClass::kNativeL20);
+    CHECK(prof.name == "native-l20");
+    CHECK(!nv.coopmat);
+
+    // fp16 selects the plain coopmat route and a workgroup tile the NV module
+    // table ships (32x64 or 32x32), never the KHR-only ACC geometry.
+    MatmulPlan p = select_matmul(nv, sh(1, 32, 2048, 1024), fp16_w(), av);
+    CHECK_ROUTE(p, kCoopmat);
+    CHECK(p.bm == 32 && (p.bn == 64 || p.bn == 32));
+    CHECK(p.coop_split == 1);
+
+    // Insufficient parallelism makes the smart selector compute cs>1; on L20
+    // there is no KHR SkLast module, so it must fall back to plain coopmat and
+    // reset coop_split to 1 rather than naming a route with no pipeline.
+    MatmulKnobs split;
+    split.coop_split = -1;
+    p = select_matmul(nv, sh(1, 16, 2048, 1024), fp16_w(), av, split);
+    CHECK_ROUTE(p, kCoopmat);
+    CHECK(p.coop_split == 1);
+
+    // int8 W8A8 coopmat is opt-in until a crossover is measured for this
+    // class; with the knob on, the NV device selects the route.
+    const MatmulAvailability i8av = int8_coop_modules();
+    p = select_matmul(nv, sh(1, 32, 2048, 1024), weight8(), i8av);
+    CHECK(p.route != MatmulRoute::kCoopmatI8);
+    MatmulKnobs on;
+    on.coop_i8_enabled = true;
+    p = select_matmul(nv, sh(1, 32, 2048, 1024), weight8(), i8av, on);
+    CHECK_ROUTE(p, kCoopmatI8);
+}
+
 void test_coopmat_shape_holes() {
     const DeviceTraits ada = traits_ada();
     MatmulAvailability av = coop_modules();
@@ -1868,6 +1919,7 @@ int main() {
     test_tiled_band_native();
     test_byte_weight_native();
     test_coopmat_gate();
+    test_nv_coopmat_routes();
     test_coopmat_shape_holes();
     test_other_routes();
     test_fallthrough_bits();

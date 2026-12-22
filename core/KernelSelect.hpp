@@ -64,11 +64,23 @@ struct DeviceTraits {
     bool unified_memory = false;
     // Usable, not merely advertised: MoltenVK sets the feature bool but
     // reports 0 supported stages, and a pipeline built from that combo fails.
+    // KHR-cooperative-matrix only: a device whose ONLY coopmat support is the
+    // legacy VK_NV_cooperative_matrix (L20 / 535.x) keeps this false so no
+    // KHR-only route (SkLast, ACC geometries, cm2, bf16/fp8 coopmat) can
+    // trigger; its usable tiles are still surfaced through the fp16/sint8
+    // flags below and DeviceTraits::coopmat_nv.
     bool coopmat = false;
     bool coopmat_fp16_8x8x16 = false;
     bool coopmat_fp16_16x16x16 = false;
     bool coopmat_sint8_8x8x32 = false;
     bool coopmat_sint8_16x16x32 = false;
+    // Legacy VK_NV_cooperative_matrix is the active cooperative-matrix backend
+    // (the device has usable NV coopmat and no KHR coopmat extension). The
+    // host selects the GL_NV_cooperative_matrix SPIR-V modules for these
+    // devices; otherwise those keys are never resolved.
+    bool coopmat_nv = false;
+    bool coopmat_nv_fp16_16x16x16 = false;
+    bool coopmat_nv_sint8_16x16x32 = false;
     // VK_NV_cooperative_vector: the coopVecMatMul vector MMA is live (feature
     // bit enabled on the logical device). `coopvec_fp16` is the trait the fp16
     // weight-GEMV probe keys on: the device lists the F16->F16x(F16->F16)

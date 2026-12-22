@@ -1298,6 +1298,95 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
     endif()
 endif()
 
+# Legacy GL_NV_cooperative_matrix builds of the fp16 and int8 coopmat MatMuls
+# (shaders/buffer/matmul_coop16.comp and matmul_coop_i8.comp under -DCOOP_NV).
+# Pre-KHR drivers (NVIDIA L20 on 535.x) expose ONLY VK_NV_cooperative_matrix
+# and SEGFAULT inside vkCreateComputePipelines on KHR-compiled coopmat SPIR-V,
+# so these modules are a separate key family selected by the host when
+# DeviceTraits::coopmat_nv is set. Probed on the real source: shaderc before
+# ~2024 has no GL_NV_cooperative_matrix, and glslc exits 0 on a compile error,
+# so the existence of a freshly removed output file is the signal (same shape
+# as the float8/dp4a/coopvec probes above). Both descriptor and BDA twins ship
+# because MatMul probes the _bda key when BDA is ready.
+set(VKOP_GLSLC_HAS_NV_COOP FALSE)
+string(RANDOM LENGTH 8 _nv_coop_rand)
+set(_nv_coop_probe_out
+    ${CMAKE_CURRENT_BINARY_DIR}/glslc_nv_coop_probe_${_nv_coop_rand}.spv)
+file(REMOVE ${_nv_coop_probe_out})
+execute_process(
+    COMMAND ${GLSLC_EXECUTABLE} -c
+            ${SHADER_DIR}/buffer/matmul_coop16.comp
+            -fshader-stage=compute -g --target-env=vulkan1.1
+            -DCOOP_NV -DCM=16 -DCN=16 -DCK=16 -o ${_nv_coop_probe_out}
+    OUTPUT_QUIET ERROR_QUIET)
+if(EXISTS ${_nv_coop_probe_out})
+    file(REMOVE ${_nv_coop_probe_out})
+    set(_nv_i8_probe_out
+        ${CMAKE_CURRENT_BINARY_DIR}/glslc_nv_coop_i8_probe_${_nv_coop_rand}.spv)
+    file(REMOVE ${_nv_i8_probe_out})
+    execute_process(
+        COMMAND ${GLSLC_EXECUTABLE} -c
+                ${SHADER_DIR}/buffer/matmul_coop_i8.comp
+                -fshader-stage=compute -g --target-env=vulkan1.1
+                -DCOOP_NV -DCM=16 -DCN=16 -DCK=32 -DCOOP_STRIDE_RUNTIME
+                -o ${_nv_i8_probe_out}
+        OUTPUT_QUIET ERROR_QUIET)
+    if(EXISTS ${_nv_i8_probe_out})
+        set(VKOP_GLSLC_HAS_NV_COOP TRUE)
+        message(STATUS "glslc accepts GL_NV_cooperative_matrix: building the "
+                       "legacy NV coopmat MatMul modules")
+    else()
+        message(STATUS "glslc accepts GL_NV_cooperative_matrix but NOT "
+                       "GL_NV_integer_cooperative_matrix: the NV fp16/int8 "
+                       "coopmat MatMul modules are NOT built")
+    endif()
+    file(REMOVE ${_nv_i8_probe_out})
+else()
+    message(STATUS "glslc rejects GL_NV_cooperative_matrix (shaderc too old): "
+                   "the legacy NV coopmat MatMul modules are NOT built; "
+                   "NV-only devices like L20 keep their non-coopmat routes")
+endif()
+
+if(VKOP_GLSLC_HAS_NV_COOP)
+    # fp16 16x16x16 and 16x8x16, with descriptor / BDA twins. The shapes are
+    # the ones the NV property table lists (16x16x16 I/O = 32x64 workgroup,
+    # 16x8x16 = 32x32); no ACC geometry or SkLast build exists for NV.
+    vkop_shader_variant(buffer_matmul_coop16_nv buffer/matmul_coop16
+                        -DCOOP_NV -DCM=16 -DCN=16 -DCK=16)
+    vkop_shader_variant(buffer_matmul_coop16_nv_bda buffer/matmul_coop16
+                        -DCOOP_NV -DCM=16 -DCN=16 -DCK=16 -DBDA)
+    vkop_shader_variant(buffer_matmul_coop16_16x8x16_nv buffer/matmul_coop16
+                        -DCOOP_NV -DCM=16 -DCN=8 -DCK=16)
+    vkop_shader_variant(buffer_matmul_coop16_16x8x16_nv_bda buffer/matmul_coop16
+                        -DCOOP_NV -DCM=16 -DCN=8 -DCK=16 -DBDA)
+    # SINT8 / UINT8 16x16x32, 16x8x32, 8x8x32. The NV property table lists
+    # all three; the host picks the largest listed tile. Strides are
+    # specialization constants like the KHR runtime-stride builds (the NV
+    # coopMatLoad takes the same padded row stride; L20 measured 48/80).
+    foreach(_nv_i8
+            "buffer_matmul_coop_i8_nv|8|8"
+            "buffer_matmul_coop_i8_16x16x32_nv|16|16"
+            "buffer_matmul_coop_i8_16x8x32_nv|16|8")
+        string(REPLACE "|" ";" _nv_i8_parts "${_nv_i8}")
+        list(GET _nv_i8_parts 0 _nv_key)
+        list(GET _nv_i8_parts 1 _nv_m)
+        list(GET _nv_i8_parts 2 _nv_n)
+        vkop_shader_variant(${_nv_key} buffer/matmul_coop_i8
+                            -DCOOP_NV -DCM=${_nv_m} -DCN=${_nv_n} -DCK=32
+                            -DCOOP_STRIDE_RUNTIME)
+        vkop_shader_variant(${_nv_key}_bda buffer/matmul_coop_i8
+                            -DCOOP_NV -DCM=${_nv_m} -DCN=${_nv_n} -DCK=32
+                            -DCOOP_STRIDE_RUNTIME -DBDA)
+        string(REPLACE "_coop_i8" "_coop_u8" _nv_u8_key "${_nv_key}")
+        vkop_shader_variant(${_nv_u8_key} buffer/matmul_coop_i8
+                            -DCOOP_NV -DIS_SIGNED=0 -DCM=${_nv_m} -DCN=${_nv_n}
+                            -DCK=32 -DCOOP_STRIDE_RUNTIME)
+        vkop_shader_variant(${_nv_u8_key}_bda buffer/matmul_coop_i8
+                            -DCOOP_NV -DIS_SIGNED=0 -DCM=${_nv_m} -DCN=${_nv_n}
+                            -DCK=32 -DCOOP_STRIDE_RUNTIME -DBDA)
+    endforeach()
+endif()
+
 # VK_NV_cooperative_matrix2 MatMul (shaders/buffer/matmul_coop_i8_cm2.comp).
 # Probed rather than assumed, for the same reason the bf16 block above is: a
 # glslc that cannot emit GL_NV_cooperative_matrix2 fails the compile, and the

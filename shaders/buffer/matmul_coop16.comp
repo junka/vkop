@@ -41,7 +41,32 @@
 // go to the flat scratch buffer (binding 3), then buffer_matmul_pack.comp
 // repacks half2 words (odd-N safe). Descriptor layout (6 bindings) matches.
 
+// Two cooperative-matrix backends, selected at compile time:
+//   default (KHR):  GL_KHR_cooperative_matrix -- Ada, Thor, ARL, PPU
+//   -DCOOP_NV:      the legacy GL_NV_cooperative_matrix -- pre-KHR drivers
+//                   (NVIDIA L20 / 535.x), which reject KHR SPIR-V outright
+//                   (L20's vkCreateComputePipelines SEGFAULTs on it). The
+//                   tile shapes the NV table lists are the same 16x16x16 /
+//                   16x8x16 / 16x8x8, and the kernel body below is identical;
+//                   only the type spelling, the load/store/muladd entry
+//                   points, and the shared tile's element type differ:
+//   * GL_NV_cooperative_matrix has no gl_MatrixUseA/B/Accumulator template
+//     parameter: fcoopmatNV<Use/ComponentBits, Scope, Rows, Cols>, with 16 =
+//     fp16 input and 32 = fp32 accumulator (the NV type is only valid for
+//     those two bit widths, not a type name).
+//   * coopMatLoadNV/coopMatStoreNV take a bool colMajor (false = RowMajor),
+//     and coopMatMulAddNV replaces the KHR operator form.
+//   * coopMatLoadNV does NOT accept an f16vec2 shared array (the KHR
+//     overload does). It accepts a uint[] instead, so the shared tile is
+//     declared as packed-half2 uints under COOP_NV. The word count, offset
+//     and stride are numerically identical; only the element type changes.
+//   * DIRECT_B_TRANSB (KHR ColumnMajor global load) is KHR-only; COOP_NV
+//     folds it to 0 and the guarded staging path handles transB.
+#ifdef COOP_NV
+#extension GL_NV_cooperative_matrix : require
+#else
 #extension GL_KHR_cooperative_matrix : enable
+#endif
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -92,6 +117,12 @@
 // arrays. Getting that wrong reads a plausible-but-shifted row set, not
 // garbage -- the same trap the A_OFF stride fix documents.
 #ifndef DIRECT_B_TRANSB
+#define DIRECT_B_TRANSB 0
+#endif
+#if defined(COOP_NV) && DIRECT_B_TRANSB
+// The direct global ColumnMajor load is a KHR-only build; the NV path stages
+// B through shared like every other transB shape.
+#undef DIRECT_B_TRANSB
 #define DIRECT_B_TRANSB 0
 #endif
 // Cooperative-matrix tile. -DCM/-DCN/-DCK let one source serve every fp16
@@ -247,8 +278,16 @@ float16_t loadB(int elem) {
 // half -- the row pitch stays in halves, which is what glslc reports for both
 // declarations (16 for the B tile, 128 for the A tile).
 const int SH_ELEMS = 2;
+#ifdef COOP_NV
+// Same 32-bit packed-half2 word, typed as uint because coopMatLoadNV has no
+// f16vec2[] overload (the KHR path keeps f16vec2, which the PPU emitter's
+// shared-store path was tuned for).
+shared uint shA[2][(BM * K_BLOCK) / SH_ELEMS];
+shared uint shB[2][(K_BLOCK * BN) / SH_ELEMS];
+#else
 shared f16vec2 shA[2][(BM * K_BLOCK) / SH_ELEMS];
 shared f16vec2 shB[2][(K_BLOCK * BN) / SH_ELEMS];
+#endif
 // Each subgroup stores its 16x16 fp32 result tile here before scattering.
 // [sg][256] — one private 256-fp32 region per subgroup (no races). Reused by
 // every accumulator tile in turn, so it does not scale with ACC_M*ACC_N.
@@ -586,7 +625,11 @@ void fetch_b(int b_base, int n0, int k_base, int N, int K,
 // and a register-file move on top of the store. A_WORDS/B_WORDS are
 // compile-time constants, so spelling the walk out leaves a straight run of
 // tsm.st.b32 with no loop bookkeeping.
+#ifdef COOP_NV
+#define STORE_1(T, A, i) (T)[e0 + (i)] = (A)[i];
+#else
 #define STORE_1(T, A, i) (T)[e0 + (i)] = unpackFloat2x16((A)[i]);
+#endif
 #define STORE_2(T, A) STORE_1(T, A, 0) STORE_1(T, A, 1)
 #define STORE_4(T, A) STORE_2(T, A) STORE_1(T, A, 2) STORE_1(T, A, 3)
 #define STORE_8(T, A) STORE_4(T, A) STORE_1(T, A, 4) STORE_1(T, A, 5) \
@@ -621,8 +664,13 @@ void fetch_b(int b_base, int n0, int k_base, int N, int K,
 // Same thread->word map as the fetch: thread t writes tile word t + i*NTHREADS.
 // Both sides must agree or the tile is permuted; the MMA reads the tile by
 // absolute word index, so the pair (fetch, store) is what has to match.
+#ifdef COOP_NV
+#define ISTORE_1(T, A, i)  (T)[int(gl_LocalInvocationIndex) + (i) * NTHREADS] = \
+                               (A)[i];
+#else
 #define ISTORE_1(T, A, i)  (T)[int(gl_LocalInvocationIndex) + (i) * NTHREADS] = \
                                unpackFloat2x16((A)[i]);
+#endif
 #define ISTORE_4(T, A) ISTORE_1(T, A, 0) ISTORE_1(T, A, 1) \
                        ISTORE_1(T, A, 2) ISTORE_1(T, A, 3)
 #define ISTORE_8(T, A) ISTORE_4(T, A) ISTORE_1(T, A, 4) ISTORE_1(T, A, 5) \
@@ -763,16 +811,28 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 #error "matmul_coop16: unsupported ACC_M/ACC_N"
 #endif
 
+#ifdef COOP_NV
+#define MAT_F32_NV(m, n) fcoopmatNV<32, gl_ScopeSubgroup, m, n>
+#define MAT_F16_NV(m, n) fcoopmatNV<16, gl_ScopeSubgroup, m, n>
+#define DECL_C(ai, aj)                                                      \
+    MAT_F32_NV(M_BLOCK, N_BLOCK)                                            \
+        matC##ai##aj = MAT_F32_NV(M_BLOCK, N_BLOCK)(0.0);
+#else
 #define DECL_C(ai, aj)                                                      \
     coopmat<float, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,                      \
              gl_MatrixUseAccumulator>                                       \
         matC##ai##aj =                                                      \
             coopmat<float, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,              \
                     gl_MatrixUseAccumulator>(0.0);
+#endif
 
+#ifdef COOP_NV
+#define DECL_A(ai) MAT_F16_NV(M_BLOCK, K_BLOCK) matA##ai;
+#else
 #define DECL_A(ai)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA>   \
         matA##ai;
+#endif
 // coopMatLoad's offset AND stride are in ELEMENTS OF THE ARRAY it is given,
 // not in halves and not in bytes. shA/shB here are f16vec2 arrays, so one
 // element is TWO halves and BOTH operands must be converted:
@@ -801,12 +861,18 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 // is non-negative by construction, so the shift is exact and one instruction.
 #define A_STRIDE (K_BLOCK / SH_ELEMS)
 #define A_OFF(ai) (((sgy * ACC_M + ai) * M_BLOCK * K_BLOCK) >> 1)
+#ifdef COOP_NV
+#define LOAD_A(ai)                                                          \
+    coopMatLoadNV(matA##ai, shA[buf], A_OFF(ai), A_STRIDE, false);
+#define DECL_B(aj) MAT_F16_NV(K_BLOCK, N_BLOCK) matB##aj;
+#else
 #define LOAD_A(ai)                                                          \
     coopMatLoad(matA##ai, shA[buf], A_OFF(ai), A_STRIDE,                    \
                 gl_CooperativeMatrixLayoutRowMajor);
 #define DECL_B(aj)                                                          \
     coopmat<float16_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>   \
         matB##aj;
+#endif
 // B's row pitch is BN halves, so the f16vec2 stride is BN/SH_ELEMS. Getting
 // this wrong is cheaper to miss than A's: the B fragment is K_BLOCK rows tall,
 // so a doubled stride still lands inside the tile for small K_BLOCK and reads
@@ -814,6 +880,17 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
 // fault.
 #define B_STRIDE (BN / SH_ELEMS)
 #define B_OFF(aj) (((sgx * ACC_N + aj) * N_BLOCK) >> 1)
+#ifdef COOP_NV
+#define LOAD_B(aj)                                                          \
+    coopMatLoadNV(matB##aj, shB[buf], B_OFF(aj), B_STRIDE, false);
+#define MMA(ai, aj)                                                         \
+    matC##ai##aj = coopMatMulAddNV(matA##ai, matB##aj, matC##ai##aj);
+#define STORE_C(ai, aj)                                                     \
+    coopMatStoreNV(matC##ai##aj, shC[sg], 0, N_BLOCK, false);               \
+    barrier();                                                              \
+    scatter_tile(sg, lane, sgy, sgx, ai, aj, m0, n0, M, N, c_base);         \
+    barrier();
+#else
 #define LOAD_B(aj)                                                          \
     coopMatLoad(matB##aj, shB[buf], B_OFF(aj), B_STRIDE,                    \
                 gl_CooperativeMatrixLayoutRowMajor);
@@ -825,6 +902,7 @@ void scatter_tile(uint sg, uint lane, int sgy, int sgx, int ai, int aj, int m0,
     barrier();                                                              \
     scatter_tile(sg, lane, sgy, sgx, ai, aj, m0, n0, M, N, c_base);         \
     barrier();
+#endif
 
 // A fragment per accumulator row, B fragment per accumulator column. Written
 // out per count: a GLSL array of cooperative matrices keeps a dynamic index in

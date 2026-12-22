@@ -47,7 +47,22 @@
 // the existing pack pass (buffer_matmul_pack.comp) repacks it to packed half2
 // -- the same odd-N-straddle reason as the fp16 kernel.
 
+// Two cooperative-matrix backends, selected at compile time:
+//   default (KHR):  GL_KHR_cooperative_matrix -- Ada, Thor, ARL
+//   -DCOOP_NV:      the legacy GL_NV_cooperative_matrix + the integer sibling
+//                   GL_NV_integer_cooperative_matrix -- pre-KHR drivers
+//                   (NVIDIA L20 / 535.x). The NV table lists the same
+//                   16x16x32 / 16x8x32 / 8x8x32 tiles; only the type
+//                   spelling and load/store/muladd entry points differ:
+//                   icoopmatNV/ucoopmatNV<UseBits, Scope, Rows, Cols> with 8
+//                   for the byte input and 32 for the int32/uint32
+//                   accumulator, and a bool colMajor (false = RowMajor).
+#ifdef COOP_NV
+#extension GL_NV_cooperative_matrix : require
+#extension GL_NV_integer_cooperative_matrix : require
+#else
 #extension GL_KHR_cooperative_matrix : enable
+#endif
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
@@ -411,15 +426,25 @@ void main() {
     barrier();
 
 #if IS_SIGNED
+#ifdef COOP_NV
+    icoopmatNV<32, gl_ScopeSubgroup, M_BLOCK, N_BLOCK> matC;
+    matC = icoopmatNV<32, gl_ScopeSubgroup, M_BLOCK, N_BLOCK>(0);
+#else
     coopmat<int, gl_ScopeSubgroup, M_BLOCK, N_BLOCK, gl_MatrixUseAccumulator>
         matC;
     matC = coopmat<int, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,
                    gl_MatrixUseAccumulator>(0);
+#endif
+#else
+#ifdef COOP_NV
+    ucoopmatNV<32, gl_ScopeSubgroup, M_BLOCK, N_BLOCK> matC;
+    matC = ucoopmatNV<32, gl_ScopeSubgroup, M_BLOCK, N_BLOCK>(0);
 #else
     coopmat<uint, gl_ScopeSubgroup, M_BLOCK, N_BLOCK, gl_MatrixUseAccumulator>
         matC;
     matC = coopmat<uint, gl_ScopeSubgroup, M_BLOCK, N_BLOCK,
                    gl_MatrixUseAccumulator>(0);
+#endif
 #endif
 
     int k_tiles = (K + K_BLOCK - 1) / K_BLOCK;
@@ -479,22 +504,44 @@ void main() {
         barrier();
 
 #if IS_SIGNED
+#ifdef COOP_NV
+        icoopmatNV<8, gl_ScopeSubgroup, M_BLOCK, K_BLOCK> matA;
+        icoopmatNV<8, gl_ScopeSubgroup, K_BLOCK, N_BLOCK> matB;
+        coopMatLoadNV(matA, shAq, sgy * M_BLOCK * A_STRIDE, A_STRIDE, false);
+        coopMatLoadNV(matB, shB, sgx * N_BLOCK, B_STRIDE, false);
+#else
         coopmat<int8_t, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA>
             matA;
         coopmat<int8_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>
             matB;
+        coopMatLoad(matA, shAq, sgy * M_BLOCK * A_STRIDE, A_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, shB, sgx * N_BLOCK, B_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+#endif
+#else
+#ifdef COOP_NV
+        ucoopmatNV<8, gl_ScopeSubgroup, M_BLOCK, K_BLOCK> matA;
+        ucoopmatNV<8, gl_ScopeSubgroup, K_BLOCK, N_BLOCK> matB;
+        coopMatLoadNV(matA, shAq, sgy * M_BLOCK * A_STRIDE, A_STRIDE, false);
+        coopMatLoadNV(matB, shB, sgx * N_BLOCK, B_STRIDE, false);
 #else
         coopmat<uint8_t, gl_ScopeSubgroup, M_BLOCK, K_BLOCK, gl_MatrixUseA>
             matA;
         coopmat<uint8_t, gl_ScopeSubgroup, K_BLOCK, N_BLOCK, gl_MatrixUseB>
             matB;
-#endif
         coopMatLoad(matA, shAq, sgy * M_BLOCK * A_STRIDE, A_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(matB, shB, sgx * N_BLOCK, B_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
+#endif
+#endif
 
+#ifdef COOP_NV
+        matC = coopMatMulAddNV(matA, matB, matC);
+#else
         matC = coopMatMulAdd(matA, matB, matC);
+#endif
 
         barrier();
     }
@@ -503,8 +550,12 @@ void main() {
     // The int32 accumulator holds sum(a_q * b_q); the real value is
     // sum(a * b) = acc * scale_a[row] * scale_b[col], applied here once per
     // output element rather than once per K step.
+#ifdef COOP_NV
+    coopMatStoreNV(matC, shC[sg], 0, N_BLOCK, false);
+#else
     coopMatStore(matC, shC[sg], 0, N_BLOCK,
                  gl_CooperativeMatrixLayoutRowMajor);
+#endif
     barrier();
 
     int c_base = b * M * N;
