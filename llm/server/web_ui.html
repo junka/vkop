@@ -174,6 +174,64 @@
     font-size: 11.5px; color: var(--text-muted); margin-top: 4px;
     font-variant-numeric: tabular-nums;
   }
+  /* ---- markdown answer ---- */
+  .bubble.md { white-space: normal; }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p { margin: 0 0 0.65em; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
+    margin: 1em 0 0.5em; line-height: 1.3; font-weight: 650;
+  }
+  .md h1 { font-size: 1.45em; }
+  .md h2 { font-size: 1.28em; }
+  .md h3 { font-size: 1.14em; }
+  .md h4 { font-size: 1.04em; }
+  .md h5, .md h6 { font-size: 1em; color: var(--text-secondary); }
+  .md ul, .md ol { margin: 0.4em 0 0.7em; padding-left: 1.55em; }
+  .md li { margin: 0.2em 0; }
+  .md li > p { margin: 0; }
+  .md li input[type="checkbox"] { margin: 0 0.4em 0 0; vertical-align: -1px; }
+  .md blockquote {
+    margin: 0.5em 0 0.7em; padding: 0.2em 0.9em; color: var(--text-secondary);
+    border-left: 3px solid var(--border);
+  }
+  .md a { color: var(--series-1); text-decoration: underline; text-underline-offset: 2px; }
+  .md a:hover { filter: brightness(1.1); }
+  .md code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.9em; background: var(--code-bg); border-radius: 4px;
+    padding: 0.1em 0.35em;
+  }
+  .md hr { border: none; border-top: 1px solid var(--border); margin: 0.9em 0; }
+  .md table {
+    border-collapse: collapse; margin: 0.5em 0 0.8em; font-size: 0.95em;
+    display: block; overflow-x: auto; max-width: 100%;
+  }
+  .md th, .md td { border: 1px solid var(--border); padding: 5px 10px; white-space: normal; }
+  .md th { background: var(--surface-2); font-weight: 600; }
+  .md del { color: var(--text-muted); }
+  .code-block {
+    margin: 0.55em 0 0.75em; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--code-bg); overflow: hidden;
+  }
+  .code-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 3px 8px 3px 10px; font-size: 11px; color: var(--text-muted);
+    border-bottom: 1px solid var(--border); background: var(--surface-2);
+  }
+  .code-head .lang { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .code-head button {
+    font: inherit; font-size: 11px; color: var(--text-secondary); cursor: pointer;
+    background: transparent; border: 1px solid transparent; border-radius: 5px;
+    padding: 1px 6px; opacity: 0.8;
+  }
+  .code-head button:hover { background: var(--surface-1); border-color: var(--border); color: var(--text-primary); opacity: 1; }
+  .code-block pre {
+    margin: 0; padding: 9px 11px; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; line-height: 1.5; white-space: pre;
+  }
+  .code-block pre code { background: none; padding: 0; font-size: inherit; }
   details.think {
     margin-bottom: 6px; background: var(--think-bg); border-radius: 8px;
     padding: 6px 10px; font-size: 13px; color: var(--text-secondary);
@@ -493,19 +551,370 @@
     scrollToBottom();
   }
 
+  // ------------------------------------------------------------------ markdown
+  // Small self-contained Markdown renderer (no external dependency: the page
+  // is served offline from the same port). Covers what chat replies actually
+  // use: headings, paragraphs with line breaks, bold/italic/strike, inline
+  // code, fenced code blocks with a language label and copy button, ordered
+  // and unordered lists (nested, with task checkboxes), blockquotes, GFM pipe
+  // tables, links and horizontal rules. Everything is HTML-escaped before any
+  // tag is emitted, so model output cannot inject markup.
+  function mdEscape(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function mdSafeUrl(raw) {
+    var u = String(raw).trim();
+    if (/^(https?:|mailto:)/i.test(u) || u.charAt(0) === "#" || u.charAt(0) === "/") {
+      return u;
+    }
+    return null;
+  }
+
+  // Inline formatting on already HTML-escaped text.
+  function mdInline(escaped) {
+    var slots = [];
+    function push(html) {
+      var i = slots.length;
+      slots.push(html);
+      return "\u0000" + i + "\u0000";
+    }
+    var s = escaped;
+    // Inline code: keep the bytes verbatim (already escaped, so just tag it).
+    s = s.replace(/(`+)([^`\n]|[\s\S]*?[^`])\1(?!`)/g, function (m, ticks, body) {
+      if (/^\s/.test(body) && /\s$/.test(body) && body.trim()) body = body.slice(1, -1);
+      return push("<code>" + body + "</code>");
+    });
+    // Markdown links [text](url "title")
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g,
+      function (m, text, url) {
+        var safe = mdSafeUrl(url);
+        if (!safe) return m;
+        return push('<a href="' + safe + '" target="_blank" rel="noopener noreferrer">' +
+                    mdInline(text) + "</a>");
+      });
+    // Bare URLs
+    s = s.replace(/(https?:\/\/[^\s<>"')\]]+)/g, function (m) {
+      return push('<a href="' + m + '" target="_blank" rel="noopener noreferrer">' + m + "</a>");
+    });
+    // Bold (**x** or __x__), italic (*x* or _x_), strikethrough
+    s = s.replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_]+?)__/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~]+?)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^\w_])_([^_\n]+?)_(?![\w_])/g, "$1<em>$2</em>");
+    // Restore placeholders
+    for (var pass = 0; pass < 2; pass++) {
+      s = s.replace(/\u0000(\d+)\u0000/g, function (m, i) {
+        return slots[Number(i)] !== undefined ? slots[Number(i)] : m;
+      });
+    }
+    return s;
+  }
+
+  function mdCodeBlock(code, lang) {
+    var label = mdEscape(lang || "text");
+    return '<div class="code-block"><div class="code-head"><span class="lang">' +
+      label + '</span><button type="button" class="code-copy">复制</button></div>' +
+      "<pre><code>" + mdEscape(code) + "</code></pre></div>";
+  }
+
+  function mdSplitRow(line) {
+    var t = line.trim();
+    if (t.charAt(0) === "|") t = t.slice(1);
+    if (t.charAt(t.length - 1) === "|") t = t.slice(0, -1);
+    var cells = [], cur = "", esc = false;
+    for (var i = 0; i < t.length; i++) {
+      var c = t.charAt(i);
+      if (esc) { cur += c; esc = false; }
+      else if (c === "\\") { cur += c; esc = true; }
+      else if (c === "|") { cells.push(cur); cur = ""; }
+      else cur += c;
+    }
+    cells.push(cur);
+    return cells.map(function (c) { return c.trim(); });
+  }
+
+  function mdIsTableSep(line) {
+    if (line.indexOf("-") < 0 || line.indexOf("|") < 0) return false;
+    return /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(line);
+  }
+
+  function mdAligns(sep) {
+    return mdSplitRow(sep).map(function (c) {
+      var left = c.charAt(0) === ":", right = c.charAt(c.length - 1) === ":";
+      if (left && right) return "center";
+      if (right) return "right";
+      return "left";
+    });
+  }
+
+  function mdListStarter(line) {
+    return /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+  }
+
+  function mdRenderList(items) {
+    // items: [{html, children:[...]}] sorted by nesting already resolved.
+    var out = [];
+    for (var i = 0; i < items.length; i++) {
+      out.push("<li>" + items[i].html + mdRenderList(items[i].children) + "</li>");
+    }
+    return out.join("");
+  }
+
+  function mdParseList(lines, start) {
+    var entries = [];
+    var i = start;
+    var listIndent = null;
+    var rootOrdered = null;
+    var afterBlank = false;
+    while (i < lines.length) {
+      var line = lines[i];
+      if (!line.trim()) {
+        // Blank line: continue only if the next non-blank line is still a
+        // list item (same marker kind at the same indent).
+        var j = i + 1;
+        while (j < lines.length && !lines[j].trim()) j++;
+        if (j < lines.length && mdListStarter(lines[j])) {
+          i = j;
+          afterBlank = true;
+          continue;
+        }
+        break;
+      }
+      var m = mdListStarter(line);
+      if (m) {
+        var indent = m[1].length;
+        if (listIndent === null) {
+          listIndent = indent;
+          rootOrdered = /^\d/.test(m[2]);
+        }
+        var ordered = /^\d/.test(m[2]);
+        // A blank line followed by a different marker kind at the outer
+        // indent starts a NEW list (CommonMark), not a continuation.
+        if (afterBlank && indent <= listIndent && ordered !== rootOrdered) break;
+        afterBlank = false;
+        entries.push({indent: indent, ordered: ordered, text: m[3], children: null});
+        i++;
+        continue;
+      }
+      // Continuation line: indented or belongs to the last item.
+      if (/^\s+/.test(line) && entries.length) {
+        entries[entries.length - 1].text += "\n" + line.trim();
+        i++;
+        continue;
+      }
+      break;
+    }
+    // Build nesting tree from indentation.
+    var roots = [];
+    var stack = [{node: {children: roots, indent: -1}}];
+    entries.forEach(function (e) {
+      while (stack.length > 1 && e.indent <= stack[stack.length - 1].indent) {
+        stack.pop();
+      }
+      var parent = stack[stack.length - 1];
+      var item = {text: e.text, indent: e.indent, ordered: e.ordered, children: []};
+      parent.node.children.push(item);
+      stack.push({node: item, indent: e.indent});
+    });
+    // Mark children ordered/unordered by their own first item's marker.
+    function renderItems(nodes, forcedOrdered) {
+      var html = "";
+      nodes.forEach(function (n) {
+        var body = mdInline(mdEscape(n.text)).replace(/\n/g, "<br>");
+        var task = /^\[([ xX])\]\s+/.exec(n.text);
+        if (task) {
+          body = '<input type="checkbox" disabled' +
+            (task[1] !== " " ? " checked" : "") + ">" +
+            mdInline(mdEscape(n.text.slice(task[0].length)));
+        }
+        html += "<li>" + body +
+          (n.children.length ? renderItems(n.children, n.children[0].ordered) : "") +
+          "</li>";
+      });
+      return forcedOrdered ? "<ol>" + html + "</ol>" : "<ul>" + html + "</ul>";
+    }
+    return {html: renderItems(roots, roots.length && roots[0].ordered), next: i};
+  }
+
+  function mdMatchesBlockStart(line, next) {
+    return /^ {0,3}(#{1,6})\s/.test(line) ||
+      /^ {0,3}&gt;/.test(line) ||
+      /^\s*(```|~~~)/.test(line) ||
+      /^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line) ||
+      mdListStarter(line);
+  }
+
+  function renderMarkdown(src) {
+    var text = String(src || "");
+    // Small models often wrap the WHOLE reply in a ```markdown / ```md fence.
+    // Left alone the chat shows one giant code block; unwrap it so the fence's
+    // content renders as the markdown it was written as.
+    var outer = /^\s*(`{3,}|~{3,})(?:markdown|md)[ \t]*\n([\s\S]*)\n?\1[ \t]*\s*$/
+      .exec(text);
+    if (outer) text = outer[2];
+    var lines = text.replace(/\r\n?/g, "\n").split("\n");
+    var out = [];
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      if (!line.trim()) { i++; continue; }
+
+      // Fenced code block
+      var fence = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/.exec(line);
+      if (fence) {
+        var marker = fence[1], lang = fence[2];
+        var code = [];
+        i++;
+        var closed = false;
+        while (i < lines.length) {
+          // Closing fence: same char, at least as long, optional spaces.
+          var close = /^\s*(`{3,}|~{3,})\s*$/.exec(lines[i]);
+          if (close && close[1].charAt(0) === marker.charAt(0) &&
+              close[1].length >= marker.length) {
+            i++; closed = true; break;
+          }
+          code.push(lines[i]);
+          i++;
+        }
+        out.push(mdCodeBlock(code.join("\n"), lang));
+        continue;
+      }
+
+      // Heading
+      var h = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (h) {
+        var lvl = h[1].length;
+        out.push("<h" + lvl + ">" + mdInline(mdEscape(h[2])) + "</h" + lvl + ">");
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        out.push("<hr>");
+        i++;
+        continue;
+      }
+
+      // Blockquote: consecutive '>' lines (render their content recursively).
+      if (/^ {0,3}>/.test(line)) {
+        var quote = [];
+        while (i < lines.length && /^ {0,3}>/.test(lines[i])) {
+          quote.push(lines[i].replace(/^ {0,3}> ?/, ""));
+          i++;
+        }
+        out.push("<blockquote>" + renderMarkdown(quote.join("\n")) + "</blockquote>");
+        continue;
+      }
+
+      // GFM table: header row with | followed by a separator row.
+      if (line.indexOf("|") >= 0 && i + 1 < lines.length && mdIsTableSep(lines[i + 1])) {
+        var head = mdSplitRow(line);
+        var aligns = mdAligns(lines[i + 1]);
+        i += 2;
+        var rowsHtml = "";
+        while (i < lines.length && lines[i].trim() && lines[i].indexOf("|") >= 0) {
+          var cells = mdSplitRow(lines[i]);
+          var tds = "";
+          for (var c = 0; c < head.length; c++) {
+            var al = aligns[c] || "left";
+            tds += '<td style="text-align:' + al + '">' +
+              mdInline(mdEscape(cells[c] !== undefined ? cells[c] : "")) + "</td>";
+          }
+          rowsHtml += "<tr>" + tds + "</tr>";
+          i++;
+        }
+        var ths = "";
+        for (var c2 = 0; c2 < head.length; c2++) {
+          var al2 = aligns[c2] || "left";
+          ths += '<th style="text-align:' + al2 + '">' + mdInline(mdEscape(head[c2])) + "</th>";
+        }
+        out.push("<table><thead><tr>" + ths + "</tr></thead><tbody>" +
+                 rowsHtml + "</tbody></table>");
+        continue;
+      }
+
+      // List
+      if (mdListStarter(line)) {
+        var r = mdParseList(lines, i);
+        out.push(r.html);
+        i = r.next;
+        continue;
+      }
+
+      // Paragraph: gather ordinary lines until a blank or a block starter.
+      var para = [line];
+      i++;
+      while (i < lines.length && lines[i].trim() &&
+             !mdMatchesBlockStart(lines[i], lines[i + 1]) &&
+             !(lines[i].indexOf("|") >= 0 && i + 1 < lines.length && mdIsTableSep(lines[i + 1]))) {
+        // Don't swallow a table separator when the previous line was a table
+        // header (handled by the paragraph terminator above on the header line).
+        para.push(lines[i]);
+        i++;
+      }
+      out.push("<p>" + mdInline(mdEscape(para.join("\n"))).replace(/\n/g, "<br>") + "</p>");
+    }
+    return out.join("");
+  }
+
+  // Event delegation for the copy buttons inside streamed markdown.
+  messagesEl.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest(".code-copy") : null;
+    if (!btn) return;
+    var block = btn.closest(".code-block");
+    var code = block ? block.querySelector("pre code") : null;
+    if (!code) return;
+    var text = code.textContent || "";
+    function done() {
+      btn.textContent = "已复制";
+      setTimeout(function () { btn.textContent = "复制"; }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () {
+        fallbackCopy(text); done();
+      });
+    } else {
+      fallbackCopy(text); done();
+    }
+  });
+  function fallbackCopy(text) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (e) { /* clipboard unavailable */ }
+  }
+
   function addAssistantShell() {
     var wrap = el("div", "msg assistant");
-    var bubble = el("div", "bubble");
+    var bubble = el("div", "bubble md");
     var meta = el("div", "meta", "");
     wrap.appendChild(bubble);
     wrap.appendChild(meta);
     messagesEl.appendChild(wrap);
-    return {
+    var pendingRender = null;
+    var shell = {
       wrap: wrap, bubble: bubble, meta: meta,
       thinkingText: "",
       answerText: "",
       thinkEl: null, answerEl: null,
-      setText: function (t) { this.answerEl.textContent = t; },
+      renderAnswer: function () {
+        pendingRender = null;
+        if (!this.answerEl) {
+          this.answerEl = el("div", "md-answer", "");
+          bubble.appendChild(this.answerEl);
+        }
+        this.answerEl.innerHTML = renderMarkdown(this.answerText);
+      },
       addThinking: function (t) {
         if (!this.thinkEl) {
           this.thinkEl = el("details", "think");
@@ -520,18 +929,23 @@
         this.thinkBody.textContent = this.thinkingText;
       },
       addAnswer: function (t) {
-        if (!this.answerEl) {
-          this.answerEl = el("span", null, "");
-          bubble.appendChild(this.answerEl);
-        }
         this.answerText += t;
-        this.answerEl.textContent = this.answerText;
+        if (pendingRender === null) {
+          pendingRender = true;
+          var self = this;
+          var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
+          raf(function () { if (pendingRender) self.renderAnswer(); });
+        }
+      },
+      flushAnswer: function () {
+        if (pendingRender !== null || (this.answerText && !this.answerEl)) this.renderAnswer();
       },
       addTool: function (block) {
         var pre = el("div", "tool", block.name + " " + JSON.stringify(block.input || {}, null, 2));
         bubble.appendChild(pre);
       }
     };
+    return shell;
   }
 
   function setGenerating(on) {
@@ -706,6 +1120,7 @@
           history.push({role: "assistant", content: content});
         }
       }
+      shell.flushAnswer();
       updateMeta();
       setGenerating(false);
       abortController = null;

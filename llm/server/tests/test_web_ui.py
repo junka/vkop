@@ -142,6 +142,9 @@ def test_page_and_status():
     check("page has a chat composer and dashboard charts",
           'id="prompt"' in html and 'id="messages"' in html
           and 'id="chart-ttft"' in html and 'id="tiles"' in html)
+    check("page renders assistant replies as markdown",
+          "renderMarkdown" in html and "mdInline" in html
+          and "code-block" in html and "mdParseList" in html)
 
     code, ctype, body = get(srv, "/api/status?limit=5")
     st = json.loads(body)
