@@ -145,6 +145,24 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// Four contiguous 16-bit elements (one lane's ATTN_PER=4 row slice) through
+// one 64-bit read and two half2 conversions instead of four scalar 16-bit
+// loads. Only valid when the element offset is a multiple of 4 (all D=128
+// row/head strides are).
+__device__ __forceinline__ void load_half4(const __half *p, float *out) {
+    union {
+        uint2 u;
+        __half2 h[2];
+    } v;
+    v.u = __ldg(reinterpret_cast<const uint2 *>(p));
+    const float2 f0 = __half22float2(v.h[0]);
+    const float2 f1 = __half22float2(v.h[1]);
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f1.x;
+    out[3] = f1.y;
+}
+
 // log2(e): the kernel runs softmax in base 2 (ex2 is the hardware instruction,
 // and CUDA has no __exp2f), but the scale and the mask it is handed are in
 // NATURAL units -- the Vulkan kernel's `exp(s - m)`. Folding this factor into
@@ -517,9 +535,13 @@ __device__ __forceinline__ void attn_decode_body(
                 qr[h][e] = e4m3_decode_bits(__ldg(qp + e));
         } else {
             const __half *qp = reinterpret_cast<const __half *>(q_) + qbase;
+            if constexpr (MODE == 0 && ATTN_PER == 4) {
+                load_half4(qp, qr[h]);
+            } else {
 #pragma unroll
-            for (int e = 0; e < ATTN_PER; ++e)
-                qr[h][e] = __half2float(__ldg(qp + e));
+                for (int e = 0; e < ATTN_PER; ++e)
+                    qr[h][e] = __half2float(__ldg(qp + e));
+            }
         }
     }
 
@@ -562,12 +584,17 @@ __device__ __forceinline__ void attn_decode_body(
                     reinterpret_cast<const __half *>(ksel ? a.knew : a.k) + ko;
                 const __half *hvp =
                     reinterpret_cast<const __half *>(vsel ? a.vnew : a.v) + vo;
+                if constexpr (ATTN_PER == 4) {
+                    load_half4(hkp, kv_row);
+                    load_half4(hvp, vrow[c]);
+                } else {
 #pragma unroll
-                for (int e = 0; e < ATTN_PER; ++e)
-                    kv_row[e] = __half2float(__ldg(hkp + e));
+                    for (int e = 0; e < ATTN_PER; ++e)
+                        kv_row[e] = __half2float(__ldg(hkp + e));
 #pragma unroll
-                for (int e = 0; e < ATTN_PER; ++e)
-                    vrow[c][e] = __half2float(__ldg(hvp + e));
+                    for (int e = 0; e < ATTN_PER; ++e)
+                        vrow[c][e] = __half2float(__ldg(hvp + e));
+                }
             } else if constexpr (MODE == 1) {
                 // History is E4M3 bytes (raw units, host folds cache_scale into
                 // scale/vscale). Fresh rows are fp16: round-trip them through
@@ -1069,6 +1096,14 @@ __device__ __forceinline__ void attn_flash_body(
     const int per = (a.L + a.splits - 1) / a.splits;
     const int j0 = sl * per;
     const int j1 = min(a.L, j0 + per);
+    // A causal block never needs a KV position past the diagonal of its LAST
+    // query row: every row of this BR-row tile sees only j <= lim_last. This
+    // halves a causal prefill's KV tiles (and makes late splits empty when a
+    // prefill's kv_len is the query length). Non-causal leaves j_end == j1.
+    const int qrow_last = min(row0 + ATTN_FLASH_BR - 1, a.qrows - 1);
+    const int lim_last =
+        a.causal ? ((a.L - a.qrows) + qrow_last) : (a.L - 1);
+    const int j_end = min(j1, lim_last + 1);
 
     // Append fresh rows once per kv head (split 0, tile 0).
     if (sl == 0 && tile == 0 && a.has_cache && a.knew && a.vnew &&
@@ -1156,9 +1191,14 @@ __device__ __forceinline__ void attn_flash_body(
     // trailing __syncthreads(), so global load latency overlaps the ~6000
     // cycles of tensor-core work instead of sitting in front of it.
     const bool fast_stage =
-        MODE == 3 && !a.has_cache && a.v_combined_stride <= 0 &&
+        (MODE == 3 ? !a.has_cache : (MODE == 0)) &&
+        a.v_combined_stride <= 0 && !a.paged &&
         (a.k_row_off & 7) == 0 && (a.v_row_off & 7) == 0 &&
         (a.k_head_off & 7) == 0 && (a.v_head_off & 7) == 0 &&
+        (!a.has_cache ||
+         ((a.hpitch & 7) == 0 &&
+          ((reinterpret_cast<uintptr_t>(a.k) |
+            reinterpret_cast<uintptr_t>(a.v)) & 15) == 0)) &&
         ((reinterpret_cast<uintptr_t>(a.knew) |
           reinterpret_cast<uintptr_t>(a.vnew)) & 15) == 0;
 
@@ -1177,8 +1217,10 @@ __device__ __forceinline__ void attn_flash_body(
     const int sw = tid - sr * STAGE_VEC;         // chunk column (0..15)
     const uint4 *kp = nullptr;
     const uint4 *vp = nullptr;
-    int krs = 0, vrs = 0; // row strides in uint4 chunks
-    if constexpr (MODE == 3) {
+    const uint4 *kc = nullptr;
+    const uint4 *vc = nullptr;
+    int krs = 0, vrs = 0; // fresh row strides in uint4 chunks
+    if constexpr (MODE == 3 || MODE == 0) {
         kp = reinterpret_cast<const uint4 *>(
             reinterpret_cast<const unsigned short *>(a.knew) +
             (size_t)hkv * a.k_head_off);
@@ -1187,14 +1229,46 @@ __device__ __forceinline__ void attn_flash_body(
             (size_t)hkv * a.v_head_off);
         krs = a.k_row_off >> 3;
         vrs = a.v_row_off >> 3;
+        if constexpr (MODE == 0) {
+            if (a.has_cache) {
+                kc = reinterpret_cast<const uint4 *>(
+                    reinterpret_cast<const unsigned short *>(a.k) +
+                    (size_t)hkv * a.hpitch);
+                vc = reinterpret_cast<const uint4 *>(
+                    reinterpret_cast<const unsigned short *>(a.v) +
+                    (size_t)hkv * a.hpitch);
+            }
+        }
     }
     uint4 pv[STAGE_ITERS];
-    // full: every row of the tile is inside [kv_past, j1) and [0, L), so the
-    // loads need no predicate/select (the per-element ok? chain cost ~8 SEL +
-    // 7 ISETP + 8 LEA per thread per tile, ~10% of the loop's instructions).
-    auto stage_load = [&](int tbase, bool full) {
-        if constexpr (MODE == 3) {
-            if (full) {
+    // A full tile is wholly inside [kv_past, j_end) (fresh rows) or wholly
+    // in [0, kv_past) (cache history, contiguous MODE 0), so the loads need
+    // no predicate/select. Only the one tile that straddles kv_past (or the
+    // tail tile) takes the per-row path.
+    auto stage_load = [&](int tbase) {
+        if constexpr (MODE == 3 || MODE == 0) {
+            const bool full_fresh =
+                tbase >= a.kv_past &&
+                tbase + ATTN_FLASH_BC <= j_end &&
+                tbase + ATTN_FLASH_BC <= a.L;
+            const bool full_hist =
+                MODE == 0 && a.has_cache &&
+                tbase + ATTN_FLASH_BC <= a.kv_past &&
+                tbase + ATTN_FLASH_BC <= j_end &&
+                tbase + ATTN_FLASH_BC <= a.L;
+            if (full_hist) {
+                if constexpr (MODE == 0) {
+                    const uint4 *kb = kc + (size_t)tbase * STAGE_VEC + sw;
+                    const uint4 *vb = vc + (size_t)tbase * STAGE_VEC + sw;
+#pragma unroll
+                    for (int it = 0; it < K_ITERS; ++it) {
+                        const int rr = sr + it * ROWS_PASS;
+                        pv[it] = __ldg(kb + (size_t)rr * STAGE_VEC);
+                        pv[K_ITERS + it] =
+                            __ldg(vb + (size_t)rr * STAGE_VEC);
+                    }
+                }
+            } else if (full_fresh) {
                 const int rbase = tbase - a.kv_past;
                 const uint4 *kb = kp + (size_t)rbase * krs + sw;
                 const uint4 *vb = vp + (size_t)rbase * vrs + sw;
@@ -1209,20 +1283,43 @@ __device__ __forceinline__ void attn_flash_body(
                 for (int it = 0; it < K_ITERS; ++it) {
                     const int rr = sr + it * ROWS_PASS;
                     const int j = tbase + rr;
-                    const int r = j - a.kv_past;
-                    const bool ok = r >= 0 && j < j1 && j < a.L;
-                    const uint4 *ks =
-                        kp + (ok ? (size_t)r * krs + sw : 0);
-                    const uint4 *vs =
-                        vp + (ok ? (size_t)r * vrs + sw : 0);
-                    pv[it] = ok ? __ldg(ks) : make_uint4(0, 0, 0, 0);
-                    pv[K_ITERS + it] = ok ? __ldg(vs) : make_uint4(0, 0, 0, 0);
+                    const bool ok = j < j_end && j < a.L;
+                    uint4 kw = make_uint4(0, 0, 0, 0);
+                    uint4 vw = make_uint4(0, 0, 0, 0);
+                    if (ok) {
+                        if constexpr (MODE == 0) {
+                            if (a.has_cache && j < a.kv_past) {
+                                const uint4 *kb =
+                                    kc + (size_t)j * STAGE_VEC + sw;
+                                const uint4 *vb =
+                                    vc + (size_t)j * STAGE_VEC + sw;
+                                kw = __ldg(kb);
+                                vw = __ldg(vb);
+                            } else {
+                                const int r = j - a.kv_past;
+                                const uint4 *kb =
+                                    kp + (size_t)r * krs + sw;
+                                const uint4 *vb =
+                                    vp + (size_t)r * vrs + sw;
+                                kw = __ldg(kb);
+                                vw = __ldg(vb);
+                            }
+                        } else {
+                            const int r = j - a.kv_past;
+                            const uint4 *kb = kp + (size_t)r * krs + sw;
+                            const uint4 *vb = vp + (size_t)r * vrs + sw;
+                            kw = __ldg(kb);
+                            vw = __ldg(vb);
+                        }
+                    }
+                    pv[it] = kw;
+                    pv[K_ITERS + it] = vw;
                 }
             }
         }
     };
     auto stage_store = [&]() {
-        if constexpr (MODE == 3) {
+        if constexpr (MODE == 3 || MODE == 0) {
 #pragma unroll
             for (int it = 0; it < K_ITERS; ++it) {
                 const int rr = sr + it * ROWS_PASS;
@@ -1233,18 +1330,16 @@ __device__ __forceinline__ void attn_flash_body(
             }
         }
     };
-    auto tile_is_full = [&](int tbase) {
-        return tbase >= a.kv_past && tbase + ATTN_FLASH_BC <= j1 &&
-               tbase + ATTN_FLASH_BC <= a.L;
-    };
     if (fast_stage) {
-        if constexpr (MODE == 3) stage_load(j0, tile_is_full(j0));
+        if constexpr (MODE == 3 || MODE == 0) {
+            if (j0 < j_end) stage_load(j0);
+        }
     }
 
-    for (int t0 = j0; t0 < j1; t0 += ATTN_FLASH_BC) {
+    for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {
-            if constexpr (MODE == 3) {
+            if constexpr (MODE == 3 || MODE == 0) {
                 // Two passes so all STAGE_ITERS loads are in flight before the
                 // first store; interleaving load/store per chunk serialises
                 // them (measured 46.2 vs 60.5 TF/s on b3 at S=19804).
@@ -1257,7 +1352,7 @@ __device__ __forceinline__ void attn_flash_body(
             const int w = i - rr * HW;
             const int j = t0 + rr;
             unsigned kb = 0u, vb = 0u;
-            if (j < j1) {
+            if (j < j_end) {
                 if constexpr (MODE == 0) {
                     int ksel, vsel, koff, voff;
                     kv_elem_off(a, 0, hkv, j, ksel, koff);
@@ -1378,9 +1473,9 @@ __device__ __forceinline__ void attn_flash_body(
         // PV (~2700 cycles) to complete, and the next iteration's STS is the
         // only consumer.
         if (fast_stage) {
-            if constexpr (MODE == 3) {
+            if constexpr (MODE == 3 || MODE == 0) {
                 const int tn = t0 + ATTN_FLASH_BC;
-                stage_load(tn, tile_is_full(tn));
+                if (tn < j_end) stage_load(tn);
             }
         }
 
@@ -1389,10 +1484,18 @@ __device__ __forceinline__ void attn_flash_body(
         // and all BR rows in range. Skips 32 predicated mask loads and ~5
         // predicates per score element (293 ISETP + 64 FSEL per tile in the
         // general path, measured 57.4 -> 64.6 TF/s on b3 at S=19804).
+        // An interior tile is plain when no additive mask is present and
+        // every column is visible to every row of this block: for a causal
+        // call that means the tile ends at or before the diagonal of the
+        // block's FIRST row (lim of row0). The diagonal tile keeps the
+        // per-element causal/[...] path.
+        const int lim_first =
+            a.causal ? ((a.L - a.qrows) + row0) : 0x7fffffff;
         const bool fast_sm =
-            MODE == 3 && !a.has_mask && !a.causal &&
+            (MODE == 3 || MODE == 0) && !a.has_mask &&
             valid0 && valid1 && row0 + ATTN_FLASH_BR <= a.qrows &&
-            t0 + ATTN_FLASH_BC <= j1;
+            t0 + ATTN_FLASH_BC <= j_end &&
+            t0 + ATTN_FLASH_BC <= lim_first;
         if (fast_sm) {
             const float s2 = a.scale * ATTN_LOG2E;
 #pragma unroll
@@ -1426,7 +1529,7 @@ __device__ __forceinline__ void attn_flash_body(
             }
             auto eval = [&](float dot, bool rv, int lim, float madd,
                             int jcol) -> float {
-                if (!rv || jcol >= j1) return -INFINITY;
+                if (!rv || jcol >= j_end) return -INFINITY;
                 if (a.causal && jcol > lim) return -INFINITY;
                 const float x = dot * a.scale + madd;
                 return x * ATTN_LOG2E;
