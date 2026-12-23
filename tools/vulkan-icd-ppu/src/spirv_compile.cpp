@@ -411,7 +411,9 @@ uint64_t spirv_cache_key(const uint32_t *spirv, size_t word_count, const char *e
   //  10  int8 k32 (m16n16k32) fragment layout
   //  11  coop gather indexes shared tiles in halves (bitcasts the base first),
   //      so a tile declared float16_t / f16vec2 / uint all address the same
-  constexpr uint64_t kFormatVersion = 11;
+  //  12  coopMatLoad stride is in pointee ELEMENTS (SPIR-V semantics); scale
+  //      it to halves for an f16vec2 tile instead of treating it as halves
+  constexpr uint64_t kFormatVersion = 12;
   uint64_t h = fnv1a(spirv, word_count * sizeof(uint32_t),
                      1469598103934665603ull ^ kFormatVersion);
   if (entry_point != nullptr)

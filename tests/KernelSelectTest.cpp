@@ -502,6 +502,23 @@ void test_profiles() {
     DeviceClass l20_cls = DeviceClass::kGeneric;
     CHECK(device_class_from_name("native-l20", &l20_cls));
     CHECK(l20_cls == DeviceClass::kNativeL20);
+
+    // PPU-ZW810E (vendor 0x1ae0): same 16x16x16 tile as Ada, so it needs its
+    // own row ahead of native-mma16. PPU prefers 8x2 and loses 1.22-1.29x on
+    // 4x4i (bench_route, m=1024/2048/4096, K=N=4096), so it must clear
+    // coop_wide_geo and keep coop_big_geo.
+    DeviceTraits ppu_traits;
+    ppu_traits.vendor_id = 0x1ae0;
+    ppu_traits.driver_id = 0;
+    ppu_traits.unified_memory = false;
+    ppu_traits.coopmat = true;
+    ppu_traits.coopmat_fp16_16x16x16 = true;
+    const DeviceProfile &ppu = device_profile_for(ppu_traits);
+    CHECK(ppu.name == "ppu-mma16");
+    CHECK(ppu.coop_big_geo == 1);
+    CHECK(ppu.coop_wide_geo == 0);
+    CHECK(!ppu.coop_f16_cm2_auto);
+    CHECK(!ppu.coop_i8_cm2_auto);
 }
 
 // The four Qwen3-2B decode GEMMs on the GTX 1070 profile, transB == 0.

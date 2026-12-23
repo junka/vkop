@@ -1844,14 +1844,13 @@ class Emitter {
     // that is a constant (verified on 16 and 32; the instruction itself takes
     // only the base address, so a non-constant stride cannot be expressed).
     std::string emit_coop_load_gather(const CoopType &c, const PtrRef &p,
-                                      uint32_t stride) {
+                                      uint32_t stride_halves) {
         // The tile may be declared with any 16-bit element type: float16_t, or
         // f16vec2 (the natural type for a shared block that stages packed
-        // half2 words). `stride` is the row pitch in HALVES either way --
-        // glslc emits 128 both for a [128 x 16] float16_t tile and for the
-        // [64 x 16] f16vec2 tile holding the same halves -- and the gather
-        // below bitcasts the base to half before indexing, so the element
-        // type only decides how much memory the declaration reserves.
+        // half2 words). The SPIR-V stride operand counts ELEMENTS of the
+        // pointer's pointee type, so an f16vec2 tile's stride is in f16vec2
+        // units (two halves each). The caller converts to halves before
+        // calling this, because the gather indexes the tile in halves.
         if (p.elem != "half" && p.elem != "<2 x half>") return "";
         if (c.rows != 16 || c.cols != 16) return "";
         if (p.as != "3" && p.as != "1") return "";
@@ -1869,7 +1868,7 @@ class Emitter {
         body_ += "  " + bcol + " = shl i32 " + bc1 + ", 3\n";    // 0,8,0,8
         const std::string rs = tmp();
         body_ += "  " + rs + " = mul i32 " + orow + ", " +
-                 std::to_string(stride) + "\n";
+                 std::to_string(stride_halves) + "\n";
         const std::string e = tmp();
         body_ += "  " + e + " = add i32 " + rs + ", " + bcol + "\n";
         const std::string e64 = tmp();
@@ -1921,9 +1920,23 @@ class Emitter {
                               std::to_string(cval(layout_id)) +
                               " (only RowMajor = 0)"};
         const bool stride_const = m_.consts.count(stride_id) != 0;
-        const uint32_t stride = stride_const ? cval(stride_id) : 0;
-        const std::string stride_s = coop_stride(stride_id);
         PtrRef p = coop_ptr(ptr_id);
+        // The SPIR-V stride operand counts ELEMENTS of the pointer's pointee
+        // type. For an f16vec2 tile that is two halves per element, while the
+        // gather and scalar loaders below index the tile in halves, so scale
+        // it up. The old code assumed the stride was always in halves, which
+        // made a standard-conformant f16vec2 coopMatLoad step half a row per
+        // row and returned every fragment after the first from the wrong data.
+        const uint32_t stride_mul = (p.elem == "<2 x half>") ? 2 : 1;
+        const uint32_t stride =
+            stride_const ? cval(stride_id) * stride_mul : 0;
+        std::string stride_s = coop_stride(stride_id);
+        if (stride_mul != 1) {
+            const std::string sv = tmp();
+            body_ += "  " + sv + " = mul i32 " + stride_s + ", " +
+                     std::to_string(stride_mul) + "\n";
+            stride_s = sv;
+        }
         // Escape hatch for A/B benchmarks: force the pre-AIU scalar gather.
         // The gather folds the pitch into its per-lane base address, so it
         // needs the pitch known at emission time.

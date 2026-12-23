@@ -376,12 +376,18 @@ int run_pipe(int M, int N, int K, int iters) {
   struct Tgt {
     const char *obj, *sym, *label;
     int rows, cols;
+  // rows/cols MUST match the kernel's own ROWS = 2*AM*16, COLS = 4*AN*16
+  // (gemm_pipe.cu). They used to say 256 for 4x4 (AM=4 -> 128), which halved
+  // gy: only half the output rows were computed while the TFLOPS formula
+  // divided the full 2MNK by the half-size timing, inflating pipe 4x4 by 2x
+  // (84.8 -> really ~42 TF). The maxabs check missed it because dC happened to
+  // be reallocated over the previous target's correct full-matrix result.
   } tgts[] = {
       {"geom_kernels.o", "gemm_8x2_db1", "ref 8x2 (barrier before mma)", 256, 128},
       {"gemm_pipe.o", "gemm_pipe_8x2", "pipe 8x2 (mma over the loads)", 256, 128},
-      {"gemm_pipe.o", "gemm_pipe_4x4", "pipe 4x4 (mma over the loads)", 256, 256},
-      {"gemm_pipe.o", "gemm_pipe_4x8", "pipe 4x8 (mma over the loads)", 256, 512},
-      {"gemm_pipe.o", "gemm_pipe_8x4", "pipe 8x4 (mma over the loads)", 512, 256},
+      {"gemm_pipe.o", "gemm_pipe_4x4", "pipe 4x4 (mma over the loads)", 128, 256},
+      {"gemm_pipe.o", "gemm_pipe_4x8", "pipe 4x8 (mma over the loads)", 128, 512},
+      {"gemm_pipe.o", "gemm_pipe_8x4", "pipe 8x4 (mma over the loads)", 256, 256},
   };
 
   std::printf("\n  pipelined staging  M=%d N=%d K=%d  (%d launches, min)\n", M,

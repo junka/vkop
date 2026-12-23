@@ -101,6 +101,38 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     {{DriverKind::kMoltenVk, 0x8086},
      make_profile(DeviceClass::kMoltenVkIntel, "moltenvk-intel", 9, 9, 0, 2, 3,
                   32)},
+    // Alibaba PPU-ZW810E (vendor 0x1ae0, 64 SMs, 16x16x16 + SINT8 16x16x32
+    // MMA, KHR cooperative matrix through tools/vulkan-icd-ppu). It has the
+    // same tiles as kNativeMma16 (Ada) so it used to fall into that row and
+    // inherit Ada's geometry order -- 4x4i first -- which is backwards here:
+    // bench_route on an idle PPU (gong, fp16, K=N=4096, spread <=0.3%):
+    //   m=1024   8x2   854 us  vs 4x4i 1043 us  (1.22x)
+    //   m=2048   8x2  1493 us  vs 4x4i 1819 us  (1.22x)
+    //   m=4096   8x2  2786 us  vs 4x4i 3591 us  (1.29x)
+    // (all err 3.7e-04). So this row restores the generic 8x2-first order
+    // and clears coop_wide_geo. The rest of the policy is unmeasured on this
+    // part and stays at the native-mma16 values until a sweep says otherwise.
+    {{DriverKind::kOther, 0x1ae0, kAnyId, /*unified_memory=*/0,
+      /*coopmat=*/1, /*coopmat_fp16_8x8x16=*/-1,
+      /*coopmat_fp16_16x16x16=*/1},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeMma16,
+                                        "ppu-mma16", 9, 9, 6144, 9, 7, 128,
+                                        32, 512);
+         p.attn_split_target_wgs = 256;
+         p.attn_flash_min_rows = 3;
+         p.attn_gqa_merge = true;
+         p.coop_shared_stride_align = 16;
+         // cm2 is not available on this part (no tensor addressing); keep the
+         // auto flags off so the selector never names a route the op cannot
+         // dispatch here.
+         p.coop_f16_cm2_auto = false;
+         p.coop_i8_cm2_auto = false;
+         // 256x128 (8x2) first; 128x256 (4x4i) is slower on every shape above.
+         p.coop_big_geo = 1;
+         p.coop_wide_geo = 0;
+         return p;
+     }()},
     // kNativeMma16 (RTX 4000 Ada, 48 SMs, ~350 GB/s sustained, 16x16x16 MMA).
     // Same split-K-GEMV-first decode as native-discrete -- the tile still owns
     // m >= 9 -- but the quantized launch parameters differ, because here the
