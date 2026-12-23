@@ -148,6 +148,7 @@ def build_status(handler, limit=20):
     child = _proc_mem(getattr(getattr(backend, "proc", None), "pid", None))
     server = _proc_mem(os.getpid())
     system = _system_memory()
+    generation = _generation_info(handler)
 
     return {
         "time": time.time(),
@@ -179,7 +180,44 @@ def build_status(handler, limit=20):
             "llm_mem_gb": getattr(handler, "llm_mem_gb", None),
         },
         "metrics": snap,
+        "generation": generation,
     }
+
+
+def _generation_info(handler):
+    """What the gateway can generate besides chat: image and/or video.
+
+    Built from the live backends (their READY limits), not from the CLI flags,
+    so the web UI's generation form offers exactly what the running server
+    accepts. A missing model is None, not an empty dict.
+    """
+    out = {"images": None, "videos": None}
+    name = getattr(handler, "image_model", None)
+    if name and handler.manager is not None and name in handler.manager.workers:
+        be = handler.manager.workers[name]
+        lim = getattr(handler, "image_limits", {}) or {}
+        out["images"] = {
+            "model": getattr(handler, "image_name", None) or name,
+            "sizes": [f"{be.width}x{be.height}"],
+            "default_steps": getattr(handler, "image_steps", 40),
+            "max_steps": lim.get("max_steps", 200),
+            "max_n": lim.get("max_n", 16),
+            "max_prompt_tokens": getattr(be, "max_prompt_tokens", 0),
+        }
+    video = getattr(handler, "video", None)
+    if video is not None:
+        lim = dict(getattr(video, "limits", {}) or {})
+        be = getattr(video, "backend", None)
+        out["videos"] = {
+            "model": video.model_name,
+            "default_size": lim.get("default_size", "512x288"),
+            "default_seconds": lim.get("default_seconds", 2.3),
+            "max_frames": lim.get("max_frames", 241),
+            "max_steps": lim.get("max_steps", 100),
+            "default_steps": getattr(be, "default_steps", 4),
+            "max_prompt_tokens": getattr(be, "max_prompt_tokens", 0),
+        }
+    return out
 
 
 def handle_get(handler, path, query=""):

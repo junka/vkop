@@ -169,6 +169,95 @@ def test_page_and_status():
     srv.shutdown()
 
 
+def test_generation_capabilities():
+    """The status document tells the web UI which generators exist, with the
+    live limits from the backends (not the CLI flags)."""
+    from model_manager import ModelManager
+    import video_backend as vb
+
+    llm = FakeBackend()
+
+    class FakeImage:
+        mem_gb = 22.0
+        resident = True
+        width = height = 512
+        max_prompt_tokens = 64
+
+        def evict(self):
+            pass
+
+    mm = ModelManager(100, log=lambda s: None)
+    mm.add("llm", llm)
+    mm.add("image", FakeImage())
+
+    class FakeVideoBackend:
+        mem_gb = 18.0
+        resident = False
+        max_prompt_tokens = 512
+        default_steps = 4
+
+        def evict(self):
+            pass
+
+        def stop(self, rid):
+            pass
+
+    svc = vb.VideoService.__new__(vb.VideoService)
+    svc.model_name = "vkop-minimax-h3"
+    svc.name = "video"
+    svc.limits = {"max_steps": 100, "max_frames": 241,
+                  "default_size": "512x288", "default_seconds": 2.3}
+    svc.backend = FakeVideoBackend()
+    svc.queue = vb.JobQueue(lambda job: None, keep=2, log=lambda s: None)
+
+    srv = serve(llm, manager=mm, default_model="vkop-test", max_output=512,
+                sampling={}, image_model="image", image_name="vkop-qwen-image",
+                image_steps=40,
+                image_limits={"max_n": 4, "max_steps": 60},
+                video=svc)
+    st = json.loads(get(srv, "/api/status")[2])
+    g = st["generation"]
+    check("image generator advertised with live limits",
+          g["images"] and g["images"]["model"] == "vkop-qwen-image"
+          and g["images"]["sizes"] == ["512x512"]
+          and g["images"]["max_n"] == 4 and g["images"]["max_steps"] == 60
+          and g["images"]["max_prompt_tokens"] == 64, g["images"])
+    check("video generator advertised with live limits",
+          g["videos"] and g["videos"]["model"] == "vkop-minimax-h3"
+          and g["videos"]["default_size"] == "512x288"
+          and g["videos"]["default_steps"] == 4
+          and g["videos"]["max_frames"] == 241, g["videos"])
+    srv.shutdown()
+
+    # No generators: both None (the UI hides the tab).
+    srv2 = serve(FakeBackend(), default_model="vkop-test", max_output=512,
+                 sampling={}, image_model=None, video=None)
+    st2 = json.loads(get(srv2, "/api/status")[2])
+    check("no generators -> None entries",
+          st2["generation"] == {"images": None, "videos": None},
+          st2["generation"])
+    srv2.shutdown()
+
+
+def test_generation_ui_controls():
+    html = get_page_html()
+    check("generation tab exists with image and video cards",
+          'id="tab-gen"' in html and 'id="gen-image-card"' in html
+          and 'id="gen-video-card"' in html)
+    check("image form posts /v1/images/generations",
+          "/v1/images/generations" in html and 'id="gi-prompt"' in html
+          and 'id="gi-enhance"' in html)
+    check("video form posts /v1/videos and polls/streams content",
+          '"/v1/videos"' in html and "/content" in html
+          and 'id="gv-prompt"' in html)
+
+
+def get_page_html():
+    path = os.path.join(HERE, os.pardir, "web_ui.html")
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 def test_prefix_metrics_recorded_and_aggregated():
     llm = FakeBackend(prefix=(900, 100))
     srv = serve(llm, default_model="vkop-test", max_output=512, sampling={})
@@ -293,7 +382,9 @@ def test_done_frame_parsing():
           and len(frames[-1]) == 4 and frames[-1][3] is None, frames[-1])
 
 
-for fn in (test_page_and_status, test_prefix_metrics_recorded_and_aggregated,
+for fn in (test_page_and_status, test_generation_capabilities,
+           test_generation_ui_controls,
+           test_prefix_metrics_recorded_and_aggregated,
            test_old_backend_has_no_prefix_fields,
            test_stats_never_blocks_behind_a_generation,
            test_disconnect_drains_the_round, test_done_frame_parsing):
