@@ -149,6 +149,9 @@ class Backend:
         self.abi = 1
         self._evicted = False
         self._lock = threading.Lock()
+        # Last STATS snapshot (abi >= 4), served stale while a round holds the
+        # lock so a dashboard poll never queues behind a generation.
+        self._stats_cache = None
         self._spawn()
 
     def _spawn(self):
@@ -229,6 +232,14 @@ class Backend:
                 self.abi = int(fields[0]) if fields else 1
                 if len(fields) > 1 and int(fields[1]) > 0:
                     self.max_kv = int(fields[1])
+                # Seed the dashboard's stats cache: while the first round is
+                # generating, /api/status can then show the pre-round state
+                # instead of nothing.
+                if self.abi >= 4:
+                    try:
+                        self.stats()
+                    except Exception:
+                        pass
                 return
             if kind == "FATAL":
                 raise RuntimeError(base64.b64decode(rest).decode("utf-8", "replace"))
@@ -273,10 +284,52 @@ class Backend:
                     yield ("tokens_in", int(rest.split()[-1]))
                 elif kind == "DONE":
                     parts = rest.split()
-                    yield ("done", parts[1], int(parts[2]))
+                    extra = None
+                    if len(parts) >= 5:
+                        # abi >= 4: DONE <id> <reason> <n_out> <reused> <computed>
+                        try:
+                            extra = {"prefix_reused": int(parts[3]),
+                                     "prefix_computed": int(parts[4])}
+                        except ValueError:
+                            extra = None
+                    yield ("done", parts[1], int(parts[2]), extra)
                     return
                 elif kind == "ERROR":
                     raise RuntimeError(_decode_err(rest))
+
+    def stats(self, rid="stats"):
+        """The backend's memory / KV / prefix snapshot (STATS, abi >= 4).
+
+        Deliberately non-blocking: a dashboard polls this every couple of
+        seconds while a generation may hold `_lock` for minutes. When the lock
+        is busy the last snapshot comes back with "stale": True instead of
+        queueing behind the round. Never relaunches a dead backend -- polling
+        a dashboard must not load a model.
+        """
+        if getattr(self, "abi", 0) < 4:
+            return None
+        if not self._lock.acquire(blocking=False):
+            if self._stats_cache is None:
+                return None
+            return {**self._stats_cache, "stale": True}
+        try:
+            if self.proc.poll() is not None:
+                return None
+            self._send(f"STATS {rid}")
+            while True:
+                line = self._recv()
+                kind, _, rest = line.partition(" ")
+                if kind == "STATS":
+                    _, _, payload = rest.partition(" ")
+                    data = json.loads(base64.b64decode(payload).decode("utf-8"))
+                    self._stats_cache = data
+                    return {**data, "stale": False}
+                if kind == "ERROR":
+                    return None
+        except (OSError, ValueError, RuntimeError):
+            return None
+        finally:
+            self._lock.release()
 
     def stop(self, rid="0"):
         """End the round in flight.
@@ -304,6 +357,10 @@ class Backend:
     @property
     def resident(self):
         return self.proc.poll() is None
+
+    @property
+    def busy(self):
+        return self._lock.locked()
 
     def evict(self):
         """Give the memory back: llm_serve cannot drop its weights and keep
@@ -1179,9 +1236,15 @@ class Metrics:
         self._total = 0
 
     def record(self, msg_id, stream, t0, t_first, input_tokens, out_tokens,
-               stop_reason, trimmed, error=None, t_end=None, t_last=None):
+               stop_reason, trimmed, error=None, t_end=None, t_last=None,
+               prefix_reused=None, prefix_computed=None):
         """t_end is for tests: production passes None and the clock is read
-        here, so callers cannot accidentally measure the wrong span."""
+        here, so callers cannot accidentally measure the wrong span.
+
+        prefix_* are the backend's DONE fields (abi >= 4): how many prompt
+        rows came out of the KV prefix cache this round and how many had to be
+        prefilled. None means an older backend that does not report them.
+        """
         t_end = time.time() if t_end is None else t_end
         wall = t_end - t0
         ttft = (t_first - t0) if t_first is not None else None
@@ -1213,6 +1276,14 @@ class Metrics:
             "stop_reason": stop_reason,
             "trimmed": bool(trimmed),
         }
+        if prefix_reused is not None or prefix_computed is not None:
+            reused = int(prefix_reused or 0)
+            computed = int(prefix_computed or 0)
+            total = reused + computed
+            row["prefix_reused"] = reused
+            row["prefix_computed"] = computed
+            row["prefix_hit_rate"] = (
+                round(reused / total, 4) if total > 0 else None)
         if error is not None:
             row["error"] = error
         with self._lock:
@@ -1266,6 +1337,19 @@ class Metrics:
         out["decode_tokens"] = dec_tokens
         out["decode_tokens_per_s"] = (
             round(dec_tokens / dec_s, 2) if dec_s > 0 else None)
+        # KV prefix cache effectiveness: rows reused vs rows prefilled. A
+        # request is a "hit" when it reused at least one row above zero. Only
+        # rounds whose backend reported the fields (abi >= 4) count.
+        pr = [r for r in rows if "prefix_reused" in r]
+        reused = sum(r["prefix_reused"] for r in pr)
+        computed = sum(r["prefix_computed"] for r in pr)
+        out["prefix_reused"] = reused
+        out["prefix_computed"] = computed
+        out["prefix_hits"] = sum(1 for r in pr if r["prefix_reused"] > 0)
+        out["prefix_reported"] = len(pr)
+        out["prefix_hit_rate"] = (
+            round(reused / (reused + computed), 4)
+            if reused + computed > 0 else None)
         return out
 
     def snapshot(self, limit=20):
@@ -1308,6 +1392,9 @@ class Handler(BaseHTTPRequestHandler):
     max_output = 1024
     sampling = {}           # server defaults for temperature / top_k / top_p
     image_limits = {}       # image_backend.parse_request limits
+    mem_budget_gb = None    # dashboard: gateway memory budget
+    llm_mem_gb = None       # dashboard: LLM's resident estimate
+    started_at = _STARTED_AT  # dashboard: process start (UTC ISO)
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[http] %s\n" % (fmt % args))
@@ -1438,7 +1525,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.path.split("?", 1)[0].rstrip("/") or "/"
 
     def do_HEAD(self):
-        code = 200 if self._path_only() in ("/health", "/healthz", "/") else 404
+        code = 200 if self._path_only() in (
+            "/health", "/healthz", "/", "/ui", "/web", "/api/status") else 404
         self.send_response(code)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1447,6 +1535,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self._path_only()
         if path in ("/health", "/healthz"):
             self._json(200, {"status": "ok"})
+        elif path in ("/", "/ui", "/web") or path == "/api/status":
+            import web_ui
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            if web_ui.handle_get(self, path, query):
+                return
+            self._error(404, "not_found_error", self.path)
         elif path in ("/metrics", "/v1/metrics"):
             # GET /metrics?limit=N -- N most recent requests in "recent" and
             # in the per-request list; "all" always covers the whole window.
@@ -1572,7 +1666,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"input_tokens": n})
 
     def _log_req(self, msg_id, stream, t0, t_first, input_tokens, out_tokens,
-                 stop_reason, trimmed, error=None, t_last=None):
+                 stop_reason, trimmed, error=None, t_last=None,
+                 prefix_reused=None, prefix_computed=None):
         """One line per request: the numbers a client actually feels.
 
         The backend's own log answers a different question and cannot answer
@@ -1605,11 +1700,14 @@ class Handler(BaseHTTPRequestHandler):
             # the old bound rather than dropping the field.
             span = max(1e-6, wall - ttft)
             dec = f" tpot={1000.0 * span / n_dec:.1f}ms/tok"
+        pre = ""
+        if prefix_reused is not None or prefix_computed is not None:
+            pre = f" reuse={int(prefix_reused or 0)}/{int(prefix_computed or 0)}"
         tag = "req" if error is None else "req!"
         sys.stderr.write(
             f"[{tag}] {msg_id} {'stream' if stream else 'sync'} "
             f"in={input_tokens} out={n_out} wall={wall:.3f}s "
-            f"ttft={ttft:.3f}s{dec} stop={stop_reason or 'error'}"
+            f"ttft={ttft:.3f}s{dec}{pre} stop={stop_reason or 'error'}"
             f" trim={'yes' if trimmed else 'no'}"
             + (f" error={error}" if error is not None else "")
             + "\n")
@@ -1619,7 +1717,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.metrics is not None:
             self.metrics.record(msg_id, stream, t0, t_first, input_tokens,
                                 out_tokens, stop_reason, trimmed, error,
-                                t_last=t_last)
+                                t_last=t_last, prefix_reused=prefix_reused,
+                                prefix_computed=prefix_computed)
 
     def _messages(self, req):
         stream = bool(req.get("stream"))
@@ -1684,6 +1783,8 @@ class Handler(BaseHTTPRequestHandler):
         started = False
         done_reason = "stop"
         err = None
+        done_extra = None
+        gen = None
         try:
             gen = self.backend.generate(msgs, max_tokens, rid=msg_id,
                                         sample=_sampling(req, self.sampling))
@@ -1706,11 +1807,21 @@ class Handler(BaseHTTPRequestHandler):
                     writer.feed(frame[1])
                 elif frame[0] == "done":
                     done_reason, out_tokens = frame[1], frame[2]
+                    done_extra = frame[3] if len(frame) > 3 else None
             if not started:
                 writer.message_start(0, msg_id)
             writer.finish(done_reason, out_tokens)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             err = "client disconnected"
+            # The backend round is still running and holds its lock: ask it to
+            # stop at the next decode step and DRAIN the remaining frames to
+            # DONE, so the next request does not read this round's leftovers.
+            try:
+                self.backend.stop(msg_id)
+                done_reason, out_tokens, done_extra = self._drain(gen, done_reason,
+                                                                  out_tokens)
+            except Exception:
+                pass
             return
         except Exception as e:
             err = str(e)
@@ -1721,13 +1832,31 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
         finally:
+            pre_r = done_extra.get("prefix_reused") if done_extra else None
+            pre_c = done_extra.get("prefix_computed") if done_extra else None
             self._log_req(msg_id, stream, t0, t_first, input_tokens,
                           out_tokens, writer.stop_reason, trimmed, err,
-                          t_last=t_last)
+                          t_last=t_last, prefix_reused=pre_r,
+                          prefix_computed=pre_c)
             try:
                 self._sse_close()
             except OSError:
                 pass
+
+    @staticmethod
+    def _drain(gen, done_reason, out_tokens):
+        """Consume a generation to DONE without a client, returning its tail."""
+        if gen is None:
+            return done_reason, out_tokens, None
+        extra = None
+        try:
+            for frame in gen:
+                if frame[0] == "done":
+                    done_reason, out_tokens = frame[1], frame[2]
+                    extra = frame[3] if len(frame) > 3 else None
+        except Exception:
+            pass
+        return done_reason, out_tokens, extra
 
     def _messages_sync(self, req, msgs, model, max_tokens, stop_sequences,
                        msg_id, t0, trimmed):
@@ -1742,6 +1871,7 @@ class Handler(BaseHTTPRequestHandler):
         input_tokens = 0
         t_first = None
         t_last = None
+        done_extra = None
         try:
             for frame in self.backend.generate(msgs, max_tokens, rid=msg_id,
                                                sample=_sampling(req, self.sampling)):
@@ -1755,6 +1885,7 @@ class Handler(BaseHTTPRequestHandler):
                     writer.feed(frame[1])
                 elif frame[0] == "done":
                     reason, out_tokens = frame[1], frame[2]
+                    done_extra = frame[3] if len(frame) > 3 else None
         except Exception as e:
             self._log_req(msg_id, False, t0, t_first, input_tokens, out_tokens,
                           None, trimmed, error=str(e), t_last=t_last)
@@ -1762,8 +1893,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         writer.finish(reason, out_tokens)
+        pre_r = done_extra.get("prefix_reused") if done_extra else None
+        pre_c = done_extra.get("prefix_computed") if done_extra else None
         self._log_req(msg_id, False, t0, t_first, input_tokens, out_tokens,
-                      writer.stop_reason, trimmed, t_last=t_last)
+                      writer.stop_reason, trimmed, t_last=t_last,
+                      prefix_reused=pre_r, prefix_computed=pre_c)
         self._json(200, {
             "id": msg_id,
             "type": "message",
@@ -2341,8 +2475,10 @@ def main():
               f"{args.video_mem_gb:g} GB", file=sys.stderr)
     Handler.default_model = args.model_name
     Handler.max_output = args.max_output
-    print(f"[serve] metrics: http://{args.host}:{args.port}/metrics",
-          file=sys.stderr)
+    Handler.mem_budget_gb = args.mem_budget_gb
+    Handler.llm_mem_gb = args.llm_mem_gb
+    print(f"[serve] metrics: http://{args.host}:{args.port}/metrics", file=sys.stderr)
+    print(f"[serve] web ui: http://{args.host}:{args.port}/", file=sys.stderr)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     try:

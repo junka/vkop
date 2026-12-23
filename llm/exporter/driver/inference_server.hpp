@@ -64,6 +64,9 @@ class InferenceServer {
 
     int max_kv() const { return eng_.max_kv(); }
     std::string device_name() const { return eng_.device_name(); }
+    // Live memory / KV / prefix-reuse snapshot for the line-protocol STATS
+    // command (the HTTP dashboard reads it).
+    EngineStats stats() const { return eng_.stats(); }
     qwen::Tokenizer &tok() { return eng_.tok(); }
     const qwen::Tokenizer &tok() const { return eng_.tok(); }
 

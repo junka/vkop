@@ -13,8 +13,12 @@
 //     <role>\n<text-b64>\n  × nmsg
 //   GEN <id> <max_new> <nmsg>            → TOKENS_IN <id> <n>
 //     <role>\n<text-b64>\n  × nmsg       → DELTA <id> <text-b64>   (0..N 次)
-//     [temperature top_k top_p]          → DONE <id> <stop_reason> <n_out>
+//     [temperature top_k top_p]          → DONE <id> <stop_reason> <n_out> <reused> <computed>
 //       三个采样参数可省略；负值＝客户端没传，用后端默认（贪心）。
+//       reused/computed 是这一轮 prefill 的前缀复用（abi ≥ 4 才有）。
+//   STATS [<id>]                       → STATS <id> <json-b64>
+//       内存 / KV 占用 / 前缀缓存的只读快照。只在后端空闲（两轮之间）时发，
+//       生成期间它会被排在 GEN 后面等本轮结束。
 //   出错                                 → ERROR <id> <msg-b64>
 //   STOP <id>                          → （无独立响应；本轮以 DONE 收尾）
 //     生成期间唯一可发的行：客户端已从流里解析出可用的 tool call，
@@ -244,6 +248,89 @@ void emit(int fd, const std::string &line) {
     }
 }
 
+// Minimal JSON string literal quoting for the STATS frames: the only string
+// fields are names that cannot carry control bytes, but escaping keeps the
+// line a valid JSON document if one ever does.
+std::string json_quote(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string stats_json(const InferenceServer &srv) {
+    const vkop::llm::EngineStats s = srv.stats();
+    std::string j = "{";
+    bool first = true;
+    auto key = [&j, &first](const char *k) {
+        if (!first) j += ",";
+        first = false;
+        j += "\"";
+        j += k;
+        j += "\":";
+    };
+    auto num = [&key, &j](const char *k, auto v) {
+        key(k);
+        j += std::to_string(v);
+    };
+    auto str = [&key, &j](const char *k, const std::string &v) {
+        key(k);
+        j += json_quote(v);
+    };
+    auto boolean = [&key, &j](const char *k, bool v) {
+        key(k);
+        j += v ? "true" : "false";
+    };
+    num("max_kv", s.max_kv);
+    num("kv_rows", s.kv_rows);
+    num("kv_row_bytes", s.kv_row_bytes);
+    num("kv_total_bytes", s.kv_total_bytes);
+    num("kv_used_bytes", s.kv_used_bytes);
+    str("kv_kind", s.kv_kind ? s.kv_kind : "");
+    num("kv_layers", s.kv_layers);
+    num("nkv", s.nkv);
+    num("hd", s.hd);
+    boolean("ring", s.ring);
+    boolean("linear_state", s.linear_state);
+    num("linear_pairs", s.linear_pairs);
+    num("artifact_bytes", s.artifact_bytes);
+    num("page_calls", s.page_calls);
+    num("page_bytes", s.page_bytes);
+    num("paged_bands", s.paged_bands);
+    num("paged_arena_bytes", s.paged_arena_bytes);
+    boolean("has_budget", s.has_budget);
+    num("device_heap_bytes", s.device_heap_bytes);
+    num("device_budget_bytes", s.device_budget_bytes);
+    num("device_usage_bytes", s.device_usage_bytes);
+    num("kv_file_rows", s.kv_file_rows);
+    num("last_reused", s.last_reused);
+    num("last_computed", s.last_computed);
+    num("vocab", s.vocab);
+    str("device_name", s.device_name);
+    j += "}";
+    return j;
+}
+
 const char *kUsage =
     "usage: %s <llm.vkopbin> <embed_tokens.bin> <tokenizer.bin> "
     "[--max-kv N|auto] [--context-length N] [--kv-budget-mb MB] [--kv-kind {auto,fp16,fp8e4m3,fp8e5m2,int4,nf4,nvfp4}] "
@@ -362,7 +449,8 @@ int main(int argc, char **argv) {
     }
     // READY <abi> <window>: the second field is the KV window actually held
     // (after --max-kv auto / clamping); older HTTP layers read only the first.
-    const std::string ready = "READY 3 " + std::to_string(srv->max_kv());
+    // abi 4 adds the STATS command and reused/computed on DONE.
+    const std::string ready = "READY 4 " + std::to_string(srv->max_kv());
     emit(rpc_out, ready);
 
     LineReader in(rpc_in);
@@ -407,6 +495,15 @@ int main(int argc, char **argv) {
             try { srv->reset(); emit(rpc_out, "OK"); }
             catch (const std::exception &e) {
                 emit(rpc_out, "ERROR 0 " + b64_encode(e.what()));
+            }
+            continue;
+        }
+        if (cmd == "STATS") {
+            const std::string id = args.empty() ? "0" : args[0];
+            try {
+                emit(rpc_out, "STATS " + id + " " + b64_encode(stats_json(*srv)));
+            } catch (const std::exception &e) {
+                emit(rpc_out, "ERROR " + id + " " + b64_encode(e.what()));
             }
             continue;
         }
@@ -509,8 +606,11 @@ int main(int argc, char **argv) {
             // Only a completed round leaves a spliceable state: the client
             // will echo this text back as the assistant turn.
             srv->record_turn(streamed, out_ids);
+            const vkop::llm::PrefillInfo &pf = srv->last_stats().prefill;
             emit(rpc_out, "DONE " + id + " " + reason + " " +
-                              std::to_string(out_ids.size()));
+                              std::to_string(out_ids.size()) + " " +
+                              std::to_string(pf.reused) + " " +
+                              std::to_string(pf.computed));
             // The expensive stable prefix is now in the KV buffer, so this is
             // the round worth writing out (no-op after the first one). Done
             // after DONE: the reply is delivered, and a cache write that fails

@@ -163,6 +163,33 @@ struct GenStats {
     double mtp_wall_ms = 0;
 };
 
+// A snapshot of what the engine holds, for the HTTP layer's dashboard: KV
+// cache capacity/occupancy, weight paging, and the device heap budget when
+// VK_EXT_memory_budget is available. Everything here is read-only and cheap.
+struct EngineStats {
+    int max_kv = 0;
+    int kv_rows = 0;             // rows the cache currently holds
+    size_t kv_row_bytes = 0;     // one row across all cache layers
+    size_t kv_total_bytes = 0;   // max_kv * kv_row_bytes
+    size_t kv_used_bytes = 0;    // kv_rows * kv_row_bytes
+    const char *kv_kind = "";    // elem_name(cache_kind)
+    size_t kv_layers = 0;
+    int nkv = 0, hd = 0;
+    bool ring = false;
+    bool linear_state = false;
+    size_t linear_pairs = 0;
+    size_t artifact_bytes = 0;
+    size_t page_calls = 0, page_bytes = 0;
+    size_t paged_bands = 0, paged_arena_bytes = 0;
+    bool has_budget = false;
+    size_t device_heap_bytes = 0, device_budget_bytes = 0,
+           device_usage_bytes = 0;
+    size_t kv_file_rows = 0;
+    int last_reused = 0, last_computed = 0;
+    int vocab = 0;
+    std::string device_name;
+};
+
 struct GenHooks {
     // Every generated token that is not a stop token, in order (the first,
     // from the prefill, included).
@@ -293,6 +320,67 @@ class Engine {
     bool has_linear_state() const { return lin_->present(); }
     int topk_k() const { return topk_k_; }
 
+    // Memory / KV / prefix-reuse snapshot for the HTTP dashboard.
+    EngineStats stats() const {
+        EngineStats s;
+        s.max_kv = max_kv_;
+        s.kv_rows = ring_ ? kv_resident_
+                          : static_cast<int>(covered_ids_.size());
+        s.kv_row_bytes = kv_bytes_per_row_all_layers_();
+        const size_t rows =
+            static_cast<size_t>(std::max(0, max_kv_));
+        const size_t used_rows =
+            static_cast<size_t>(std::max(0, s.kv_rows));
+        s.kv_total_bytes = s.kv_row_bytes * rows;
+        s.kv_used_bytes = s.kv_row_bytes * used_rows;
+        s.kv_kind = core::elem_name(arch_.cache_kind);
+        s.kv_layers = arch_.kv_layers.empty()
+                          ? static_cast<size_t>(arch_.nlayers)
+                          : arch_.kv_layers.size();
+        s.nkv = arch_.nkv;
+        s.hd = arch_.hd;
+        s.ring = ring_;
+        s.linear_state = lin_ && lin_->present();
+        s.linear_pairs = lin_ ? lin_->pair_count() : 0;
+        s.artifact_bytes = artifact_bytes_();
+        s.page_calls = page_calls_;
+        s.page_bytes = page_bytes_;
+        s.paged_bands = pager_ ? pager_->groups().size() : 0;
+        s.paged_arena_bytes = rt_->paged_arena() ? rt_->paged_arena()->getSize()
+                                                 : 0;
+        s.kv_file_rows = kv_file_rows_;
+        s.last_reused = last_reused_;
+        s.last_computed = last_computed_;
+        s.vocab = vocab_;
+        s.device_name = dev_->getDeviceName();
+        // Same heap query as kv_memory_budget_bytes_(), but return the raw
+        // numbers instead of deriving a 25% cache allowance from them.
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{};
+        bp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 mp{};
+        mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        const bool has_budget = dev_->is_support_memory_budget();
+        if (has_budget) mp.pNext = &bp;
+        VulkanLib::getVulkanLib().vkGetPhysicalDeviceMemoryProperties2(
+            dev_->getPhysicalDevice(), &mp);
+        const auto &mem = mp.memoryProperties;
+        uint32_t heap = 0;
+        for (uint32_t h = 0; h < mem.memoryHeapCount; ++h) {
+            if ((mem.memoryHeaps[h].flags &
+                 VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                mem.memoryHeaps[h].size > mem.memoryHeaps[heap].size)
+                heap = h;
+        }
+        s.device_heap_bytes = mem.memoryHeaps[heap].size;
+        s.has_budget = has_budget;
+        if (has_budget) {
+            s.device_budget_bytes = bp.heapBudget[heap];
+            s.device_usage_bytes = bp.heapUsage[heap];
+        }
+        return s;
+    }
+
     // Stop tokens: the tokenizer's by default; a front end adds its own.
     const std::vector<uint32_t> &stop_ids() const { return stop_ids_; }
     void set_stop_ids(std::vector<uint32_t> ids) { stop_ids_ = std::move(ids); }
@@ -350,6 +438,8 @@ class Engine {
         rt_->invalidate_replay();
 
         prefill_(p, st.prefill);
+        last_reused_ = st.prefill.reused;
+        last_computed_ = st.prefill.computed;
         out_ids.clear();
         penalised_.clear();
         seen_.clear();
@@ -1583,6 +1673,7 @@ class Engine {
     // so it must be destroyed first.
     std::unique_ptr<core::WeightPager> pager_;
     size_t page_calls_ = 0, page_bytes_ = 0;
+    int last_reused_ = 0, last_computed_ = 0;
     qwen::Tokenizer tok_;
     ModelArch arch_;
     std::vector<uint16_t> embed_table_;

@@ -1,0 +1,1063 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vkop serve</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f6f7f9;
+    --surface-1: #ffffff;
+    --surface-2: #f0f2f5;
+    --border: #e2e5ea;
+    --grid: #e8ebef;
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --text-muted: #8b8f96;
+    --series-1: #257de0;
+    --series-2: #f47230;
+    --series-3: #00b894;
+    --seq-100: #cce3fd;
+    --seq-400: #338ced;
+    --seq-600: #1757ac;
+    --good: #0aac23;
+    --warning: #fbb315;
+    --critical: #dc3c3d;
+    --user-bg: #eaf2fd;
+    --assistant-bg: #ffffff;
+    --think-bg: #f3f4f7;
+    --code-bg: #f0f2f5;
+    --shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --surface-0: #111214;
+      --surface-1: #191919;
+      --surface-2: #222426;
+      --border: #2c2f33;
+      --grid: #2c2f33;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --text-muted: #7a7e85;
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --series-3: #00a888;
+      --seq-100: #0e3d7e;
+      --seq-400: #338ced;
+      --seq-600: #84b9f3;
+      --user-bg: #1c2f4a;
+      --assistant-bg: #1d1e20;
+      --think-bg: #232528;
+      --code-bg: #24272a;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface-0: #111214;
+    --surface-1: #191919;
+    --surface-2: #222426;
+    --border: #2c2f33;
+    --grid: #2c2f33;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --text-muted: #7a7e85;
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --seq-100: #0e3d7e;
+    --seq-400: #338ced;
+    --seq-600: #84b9f3;
+    --user-bg: #1c2f4a;
+    --assistant-bg: #1d1e20;
+    --think-bg: #232528;
+    --code-bg: #24272a;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+                 "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--surface-0);
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 18px;
+    background: var(--surface-1);
+    border-bottom: 1px solid var(--border);
+    flex: none;
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 15px; font-weight: 650; margin: 0; }
+  .pill {
+    font-size: 12px; color: var(--text-secondary);
+    background: var(--surface-2); border-radius: 999px; padding: 2px 10px;
+    white-space: nowrap;
+  }
+  .pill b { color: var(--text-primary); font-weight: 600; }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--text-muted); display: inline-block; margin-right: 6px;
+    vertical-align: 0;
+  }
+  .dot.ok { background: var(--good); }
+  .dot.busy { background: var(--warning); }
+  .dot.off { background: var(--critical); }
+  header .spacer { flex: 1; }
+  header button, .btn {
+    font: inherit; font-size: 12.5px; cursor: pointer;
+    background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 7px; padding: 5px 11px;
+  }
+  header button:hover, .btn:hover { background: var(--surface-2); }
+  .btn.primary {
+    background: var(--series-1); color: #fff; border-color: transparent;
+  }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+
+  main {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: minmax(0, 1fr) 440px;
+    gap: 14px; padding: 14px 18px;
+  }
+  @media (max-width: 1040px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    body { overflow: auto; }
+    .chat-col { height: 70vh; }
+    .dash-col { max-height: none; }
+  }
+  .panel {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    display: flex; flex-direction: column; min-height: 0;
+    overflow: hidden;
+  }
+  .chat-col { min-height: 0; }
+  .dash-col { min-height: 0; }
+
+  /* ---- chat ---- */
+  #messages {
+    flex: 1; overflow-y: auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .empty {
+    margin: auto; text-align: center; color: var(--text-muted); padding: 40px 20px;
+  }
+  .empty h2 { font-size: 16px; color: var(--text-secondary); font-weight: 600; margin: 0 0 6px; }
+  .msg { display: flex; flex-direction: column; max-width: 92%; }
+  .msg.user { align-self: flex-end; align-items: flex-end; }
+  .msg.assistant { align-self: flex-start; align-items: flex-start; }
+  .bubble {
+    padding: 10px 13px; border-radius: 12px; white-space: pre-wrap;
+    word-break: break-word; overflow-wrap: anywhere;
+  }
+  .msg.user .bubble { background: var(--user-bg); border-bottom-right-radius: 4px; }
+  .msg.assistant .bubble {
+    background: var(--assistant-bg); border: 1px solid var(--border);
+    border-bottom-left-radius: 4px;
+  }
+  .msg .meta {
+    font-size: 11.5px; color: var(--text-muted); margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  details.think {
+    margin-bottom: 6px; background: var(--think-bg); border-radius: 8px;
+    padding: 6px 10px; font-size: 13px; color: var(--text-secondary);
+  }
+  details.think summary { cursor: pointer; color: var(--text-muted); font-size: 12px; }
+  .tool {
+    background: var(--code-bg); border-radius: 8px; padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; white-space: pre-wrap; word-break: break-word;
+    margin-top: 6px;
+  }
+  .cursor::after {
+    content: "▍"; color: var(--series-1); animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .composer {
+    border-top: 1px solid var(--border); padding: 10px 12px;
+    background: var(--surface-1); flex: none;
+  }
+  .composer textarea {
+    width: 100%; resize: vertical; min-height: 54px; max-height: 240px;
+    font: inherit; color: var(--text-primary); background: var(--surface-2);
+    border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px;
+    outline: none;
+  }
+  .composer textarea:focus { border-color: var(--series-1); }
+  .composer .row {
+    display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap;
+  }
+  .composer label { font-size: 12px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 4px; }
+  .composer input[type="number"] {
+    width: 74px; font: inherit; font-size: 12.5px; padding: 3px 6px;
+    background: var(--surface-2); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  .composer .spacer { flex: 1; }
+  .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
+
+  /* ---- dashboard ---- */
+  .dash-body { overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .tile {
+    background: var(--surface-2); border-radius: 10px; padding: 10px 12px;
+    min-width: 0;
+  }
+  .tile .label { font-size: 12px; color: var(--text-secondary); }
+  .tile .value {
+    font-size: 21px; font-weight: 650; letter-spacing: -0.01em; margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tile .sub { font-size: 11.5px; color: var(--text-muted); margin-top: 1px; }
+  .meter { margin-top: 7px; }
+  .meter .track {
+    height: 8px; border-radius: 999px; background: var(--seq-100); overflow: hidden;
+  }
+  .meter .fill {
+    height: 100%; border-radius: 999px; background: var(--seq-400);
+    width: 0; transition: width 0.25s ease;
+  }
+  .meter .fill.warn { background: var(--warning); }
+  .meter .fill.crit { background: var(--critical); }
+  .section-title {
+    font-size: 12px; font-weight: 600; color: var(--text-secondary);
+    text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 8px;
+  }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .chart card, .card {
+    background: var(--surface-2); border-radius: 10px; padding: 10px 12px 8px;
+  }
+  .chart h3 { font-size: 12px; font-weight: 600; margin: 0 0 2px; color: var(--text-secondary); }
+  .chart .chart-sub { font-size: 11px; color: var(--text-muted); margin-bottom: 6px; }
+  .plot { position: relative; height: 110px; }
+  .plot .gridline {
+    position: absolute; left: 0; right: 0; border-top: 1px solid var(--grid);
+    pointer-events: none; z-index: 2;
+  }
+  .plot .gridlabel {
+    position: absolute; right: 2px; top: -7px; font-size: 10px;
+    color: var(--text-muted); background: var(--surface-2); padding: 0 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bars {
+    position: absolute; inset: 0 0 16px 0; z-index: 1;
+    display: flex; align-items: flex-end; gap: 2px; padding-right: 46px;
+  }
+  .bar-wrap {
+    flex: 1; height: 100%; display: flex; align-items: flex-end; justify-content: center;
+    cursor: default; min-width: 0;
+  }
+  .bar {
+    width: 100%; max-width: 18px; min-height: 2px;
+    background: var(--series-1);
+    border-radius: 4px 4px 0 0;
+    transition: height 0.2s ease;
+  }
+  .bar-wrap:hover .bar, .bar-wrap:focus .bar { filter: brightness(1.18); }
+  .bar-wrap:focus { outline: none; }
+  .plot .empty-plot {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: var(--text-muted);
+  }
+  .xlabels { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); }
+
+  table {
+    width: 100%; border-collapse: collapse; font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    text-align: left; font-weight: 600; color: var(--text-secondary);
+    padding: 5px 6px; border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  td { padding: 5px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  td.num, th.num { text-align: right; }
+  tbody tr:last-child td { border-bottom: none; }
+  .table-scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+  .badge {
+    display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 999px;
+    background: var(--surface-1); border: 1px solid var(--border); color: var(--text-secondary);
+  }
+  .badge.ok { color: var(--text-primary); border-color: transparent; }
+  .models { display: flex; flex-direction: column; gap: 6px; }
+  .model-row {
+    display: flex; align-items: center; gap: 8px; font-size: 12.5px;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px;
+  }
+  .model-row .name { font-weight: 600; }
+  .model-row .meta { color: var(--text-secondary); margin-left: auto; font-size: 11.5px; }
+
+  #tooltip {
+    position: fixed; z-index: 50; pointer-events: none; display: none;
+    background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px;
+    font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.16);
+    font-variant-numeric: tabular-nums;
+  }
+  #tooltip .tt-value { font-weight: 650; font-size: 13px; }
+  #tooltip .tt-label { color: var(--text-secondary); font-size: 11px; }
+  .k { color: var(--text-muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>vkop serve</h1>
+  <span class="pill"><span id="conn-dot" class="dot"></span><span id="conn-text">连接中…</span></span>
+  <span class="pill">模型 <b id="hdr-model">—</b></span>
+  <span class="pill">上下文 <b id="hdr-ctx">—</b></span>
+  <span class="pill" id="hdr-device-pill" style="display:none">设备 <b id="hdr-device">—</b></span>
+  <span class="spacer"></span>
+  <button id="theme-toggle" title="切换浅色/深色">主题</button>
+</header>
+
+<main>
+  <section class="panel chat-col">
+    <div id="messages">
+      <div class="empty" id="empty-state">
+        <h2>vkop 本地对话</h2>
+        <div>消息通过 <code>/v1/messages</code> 流式返回，支持思考过程。</div>
+      </div>
+    </div>
+    <div class="composer">
+      <textarea id="prompt" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <div class="row">
+        <label>max_tokens <input id="max-tokens" type="number" min="1" max="32768" value="512"></label>
+        <label>temperature <input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="默认"></label>
+        <span class="spacer"></span>
+        <button class="btn" id="clear-chat">清空对话</button>
+        <button class="btn primary" id="send">发送</button>
+        <button class="btn" id="stop" disabled>停止</button>
+      </div>
+      <div class="hint">输入 token / 输出 token、首字延迟与解码速度在每条回复下方；右侧面板实时显示 KV 占用、显存、前缀缓存命中。</div>
+    </div>
+  </section>
+
+  <section class="panel dash-col">
+    <div class="dash-body">
+      <div>
+        <div class="section-title">状态</div>
+        <div class="tiles" id="tiles"></div>
+      </div>
+
+      <div class="charts">
+        <div class="chart card">
+          <h3>首字延迟 TTFT</h3>
+          <div class="chart-sub">最近请求，毫秒</div>
+          <div class="plot" id="chart-ttft"></div>
+          <div class="xlabels"><span>较早</span><span>最新</span></div>
+        </div>
+        <div class="chart card">
+          <h3>解码速度 TPOT</h3>
+          <div class="chart-sub">每输出 token 毫秒</div>
+          <div class="plot" id="chart-tpot"></div>
+          <div class="xlabels"><span>较早</span><span>最新</span></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">模型</div>
+        <div class="models" id="models"></div>
+      </div>
+
+      <div>
+        <div class="section-title">最近请求</div>
+        <div class="card table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th><th class="num">输入</th><th class="num">输出</th>
+                <th class="num">TTFT</th><th class="num">TPOT</th>
+                <th class="num">复用/新算</th><th>结束</th>
+              </tr>
+            </thead>
+            <tbody id="req-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="tooltip"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ------------------------------------------------------------------ helpers
+  var $ = function (id) { return document.getElementById(id); };
+
+  function fmtBytes(n) {
+    if (n === null || n === undefined || isNaN(n)) return "—";
+    var units = ["B", "KB", "MB", "GB", "TB"];
+    var v = Number(n), i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v.toFixed(0) : v.toFixed(v >= 100 ? 0 : (v >= 10 ? 1 : 2))) + " " + units[i];
+  }
+  function fmtPct(x) {
+    if (x === null || x === undefined || isNaN(x)) return "—";
+    return (Number(x) * 100).toFixed(1) + "%";
+  }
+  function fmtNum(n) {
+    if (n === null || n === undefined || isNaN(n)) return "—";
+    return Number(n).toLocaleString("en-US");
+  }
+  function fmtMs(s) {
+    if (s === null || s === undefined || isNaN(s)) return "—";
+    var v = Number(s) * 1000;
+    return (v >= 10 || v === 0 ? v.toFixed(0) : v.toFixed(1)) + " ms";
+  }
+  function fmtMsPerTok(s) {
+    if (s === null || s === undefined || isNaN(s)) return "—";
+    return (Number(s) * 1000).toFixed(1);
+  }
+  function fmtUptime(s) {
+    if (s === null || s === undefined) return "—";
+    s = Math.floor(Number(s));
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + sec + "s";
+    return sec + "s";
+  }
+  function fmtTime(ts) {
+    if (!ts) return "—";
+    var d = new Date(ts * 1000);
+    return d.toLocaleTimeString("zh-CN", {hour12: false});
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+
+  // ------------------------------------------------------------------ theme
+  var root = document.documentElement;
+  try {
+    var saved = localStorage.getItem("vkop-theme");
+    if (saved) root.setAttribute("data-theme", saved);
+  } catch (e) { /* private mode */ }
+  $("theme-toggle").addEventListener("click", function () {
+    var cur = root.getAttribute("data-theme");
+    if (!cur) {
+      cur = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    var next = cur === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("vkop-theme", next); } catch (e) {}
+    redrawCharts(lastStatus);
+  });
+
+  // ------------------------------------------------------------------ chat
+  var history = [];       // [{role, content: string | blocks}]
+  var generating = false;
+  var abortController = null;
+
+  var messagesEl = $("messages");
+  var promptEl = $("prompt");
+  var sendBtn = $("send");
+  var stopBtn = $("stop");
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function clearEmptyState() {
+    var e = $("empty-state");
+    if (e && e.parentNode) e.parentNode.removeChild(e);
+  }
+
+  function addUserMessage(text) {
+    clearEmptyState();
+    var wrap = el("div", "msg user");
+    var bubble = el("div", "bubble", text);
+    wrap.appendChild(bubble);
+    messagesEl.appendChild(wrap);
+    scrollToBottom();
+  }
+
+  function addAssistantShell() {
+    var wrap = el("div", "msg assistant");
+    var bubble = el("div", "bubble");
+    var meta = el("div", "meta", "");
+    wrap.appendChild(bubble);
+    wrap.appendChild(meta);
+    messagesEl.appendChild(wrap);
+    return {
+      wrap: wrap, bubble: bubble, meta: meta,
+      thinkingText: "",
+      answerText: "",
+      thinkEl: null, answerEl: null,
+      setText: function (t) { this.answerEl.textContent = t; },
+      addThinking: function (t) {
+        if (!this.thinkEl) {
+          this.thinkEl = el("details", "think");
+          this.thinkEl.open = true;
+          var sum = el("summary", null, "思考过程");
+          this.thinkEl.appendChild(sum);
+          this.thinkBody = el("div", null, "");
+          this.thinkEl.appendChild(this.thinkBody);
+          bubble.appendChild(this.thinkEl);
+        }
+        this.thinkingText += t;
+        this.thinkBody.textContent = this.thinkingText;
+      },
+      addAnswer: function (t) {
+        if (!this.answerEl) {
+          this.answerEl = el("span", null, "");
+          bubble.appendChild(this.answerEl);
+        }
+        this.answerText += t;
+        this.answerEl.textContent = this.answerText;
+      },
+      addTool: function (block) {
+        var pre = el("div", "tool", block.name + " " + JSON.stringify(block.input || {}, null, 2));
+        bubble.appendChild(pre);
+      }
+    };
+  }
+
+  function setGenerating(on) {
+    generating = on;
+    sendBtn.disabled = on;
+    stopBtn.disabled = !on;
+    promptEl.disabled = false;
+  }
+
+  // Parse a text/event-stream response, invoking onEvent(name, payload).
+  async function readSSE(response, onEvent) {
+    var reader = response.body.getReader();
+    var decoder = new TextDecoder("utf-8");
+    var buf = "";
+    for (;;) {
+      var r = await reader.read();
+      if (r.done) break;
+      buf += decoder.decode(r.value, {stream: true});
+      var idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        var raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        var eventName = "message";
+        var dataLines = [];
+        raw.split("\n").forEach(function (line) {
+          if (line.indexOf(":") === 0) return; // comment (queue keepalive)
+          if (line.indexOf("event:") === 0) {
+            eventName = line.slice(6).trim();
+          } else if (line.indexOf("data:") === 0) {
+            dataLines.push(line.slice(5).trim());
+          }
+        });
+        if (dataLines.length) {
+          var payload = null;
+          try { payload = JSON.parse(dataLines.join("\n")); } catch (e) { payload = null; }
+          if (payload) onEvent(eventName, payload);
+        }
+      }
+    }
+  }
+
+  async function sendMessage() {
+    if (generating) return;
+    var text = promptEl.value.trim();
+    if (!text) return;
+    promptEl.value = "";
+    addUserMessage(text);
+    history.push({role: "user", content: text});
+
+    var maxTokens = parseInt($("max-tokens").value, 10) || 512;
+    var tempRaw = $("temperature").value;
+    var body = {
+      model: $("hdr-model").textContent || "vkop",
+      max_tokens: maxTokens,
+      messages: history.slice(),
+      stream: true
+    };
+    if (tempRaw !== "") body.temperature = Number(tempRaw);
+
+    var shell = addAssistantShell();
+    setGenerating(true);
+    abortController = new AbortController();
+    var t0 = performance.now();
+    var firstAt = null, lastAt = null;
+    var inputTokens = 0, outputTokens = 0, stopReason = null;
+    var prefixReused = null, prefixComputed = null;
+    var curBlocks = [];
+    var curIndex = -1;
+
+    function updateMeta() {
+      var parts = [];
+      if (inputTokens) parts.push("输入 " + inputTokens + " tok");
+      if (outputTokens) parts.push("输出 " + outputTokens + " tok");
+      if (firstAt !== null) parts.push("TTFT " + ((firstAt - t0)).toFixed(0) + " ms");
+      if (firstAt !== null && lastAt !== null && outputTokens > 1) {
+        var tpot = (lastAt - firstAt) / (outputTokens - 1);
+        parts.push("TPOT " + tpot.toFixed(1) + " ms/tok · " + (1000 / Math.max(tpot, 0.001)).toFixed(1) + " tok/s");
+      }
+      if (prefixReused !== null) {
+        parts.push("KV 复用 " + prefixReused + " / 新算 " + prefixComputed);
+      }
+      if (stopReason) parts.push("结束 " + stopReason);
+      shell.meta.textContent = parts.join(" · ");
+    }
+
+    try {
+      var resp = await fetch("/v1/messages", {
+        method: "POST",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify(body),
+        signal: abortController.signal
+      });
+      if (!resp.ok) {
+        var errText = await resp.text();
+        throw new Error("HTTP " + resp.status + ": " + errText);
+      }
+      await readSSE(resp, function (event, p) {
+        if (event === "message_start") {
+          inputTokens = (p.message && p.message.usage && p.message.usage.input_tokens) || 0;
+          updateMeta();
+        } else if (event === "content_block_start") {
+          curIndex = p.index;
+          var cb = p.content_block || {};
+          var block = Object.assign({type: cb.type || "text"}, cb);
+          if (block.type === "thinking") {
+            block.thinking = block.thinking || "";
+            block.signature = block.signature || "";
+          } else if (block.type === "text") {
+            block.text = block.text || "";
+          } else if (block.type === "tool_use") {
+            block.input = block.input || {};
+            block._partial = "";
+          }
+          curBlocks[curIndex] = block;
+        } else if (event === "content_block_delta") {
+          var d = p.delta || {};
+          var blk = curBlocks[p.index];
+          if (!blk) return;
+          if (d.type === "thinking_delta") {
+            blk.thinking += d.thinking || "";
+            shell.addThinking(d.thinking || "");
+          } else if (d.type === "text_delta") {
+            blk.text += d.text || "";
+            shell.addAnswer(d.text || "");
+          } else if (d.type === "signature_delta") {
+            blk.signature = d.signature || "";
+          } else if (d.type === "input_json_delta") {
+            blk._partial += d.partial_json || "";
+          }
+          if (firstAt === null) firstAt = performance.now();
+          lastAt = performance.now();
+          scrollToBottom();
+        } else if (event === "content_block_stop") {
+          var done = curBlocks[p.index];
+          if (done && done.type === "tool_use") {
+            try { done.input = JSON.parse(done._partial || "{}"); } catch (e) {}
+            delete done._partial;
+            shell.addTool(done);
+          }
+        } else if (event === "message_delta") {
+          if (p.delta && p.delta.stop_reason) stopReason = p.delta.stop_reason;
+          if (p.usage && p.usage.output_tokens !== undefined) outputTokens = p.usage.output_tokens;
+          updateMeta();
+        } else if (event === "error") {
+          var msg = (p.error && p.error.message) || "error";
+          shell.addAnswer("\n[错误] " + msg);
+        }
+      });
+    } catch (e) {
+      if (e && e.name === "AbortError") {
+        if (!shell.answerText && !shell.thinkingText) shell.addAnswer("(已停止)");
+      } else {
+        shell.addAnswer("\n[错误] " + (e && e.message ? e.message : String(e)));
+      }
+    } finally {
+      var content = [];
+      for (var i = 0; i < curBlocks.length; i++) {
+        var b = curBlocks[i];
+        if (!b) continue;
+        if (b.type === "thinking") {
+          content.push({type: "thinking", thinking: b.thinking, signature: b.signature || ""});
+        } else if (b.type === "text") {
+          if (b.text) content.push({type: "text", text: b.text});
+        } else if (b.type === "tool_use") {
+          content.push({type: "tool_use", id: b.id, name: b.name, input: b.input || {}});
+        }
+      }
+      if (content.length) {
+        if (content.length === 1 && content[0].type === "text") {
+          history.push({role: "assistant", content: content[0].text});
+        } else {
+          history.push({role: "assistant", content: content});
+        }
+      }
+      updateMeta();
+      setGenerating(false);
+      abortController = null;
+      promptEl.focus();
+      refreshStatus();
+    }
+  }
+
+  sendBtn.addEventListener("click", sendMessage);
+  promptEl.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  stopBtn.addEventListener("click", function () {
+    if (abortController) abortController.abort();
+  });
+  $("clear-chat").addEventListener("click", function () {
+    if (generating) return;
+    history = [];
+    messagesEl.innerHTML = "";
+    var empty = el("div", "empty");
+    empty.id = "empty-state";
+    var h = el("h2", null, "vkop 本地对话");
+    var d = el("div", null, "消息通过 /v1/messages 流式返回，支持思考过程。");
+    empty.appendChild(h); empty.appendChild(d);
+    messagesEl.appendChild(empty);
+  });
+
+  // ------------------------------------------------------------------ dashboard
+  var lastStatus = null;
+  var tooltip = $("tooltip");
+
+  function showTooltip(evt, value, label) {
+    tooltip.innerHTML = "";
+    tooltip.appendChild(el("div", "tt-value", value));
+    tooltip.appendChild(el("div", "tt-label", label));
+    tooltip.style.display = "block";
+    moveTooltip(evt);
+  }
+  function moveTooltip(evt) {
+    var x = evt.clientX + 12, y = evt.clientY - 12;
+    var r = tooltip.getBoundingClientRect();
+    if (x + r.width > window.innerWidth - 8) x = evt.clientX - r.width - 12;
+    if (y < 8) y = evt.clientY + 16;
+    tooltip.style.left = x + "px";
+    tooltip.style.top = y + "px";
+  }
+  function hideTooltip() { tooltip.style.display = "none"; }
+
+  function meter(pct, warnAt, critAt) {
+    var track = el("div", "track");
+    var fill = el("div", "fill");
+    var p = Math.max(0, Math.min(1, pct || 0));
+    fill.style.width = (p * 100).toFixed(1) + "%";
+    if (critAt && p >= critAt) fill.classList.add("crit");
+    else if (warnAt && p >= warnAt) fill.classList.add("warn");
+    track.appendChild(fill);
+    var m = el("div", "meter");
+    m.appendChild(track);
+    return m;
+  }
+
+  function tile(label, value, sub, meterPct, meterOpts) {
+    var t = el("div", "tile");
+    t.appendChild(el("div", "label", label));
+    t.appendChild(el("div", "value", value));
+    if (sub) t.appendChild(el("div", "sub", sub));
+    if (meterPct !== undefined && meterPct !== null) {
+      var o = meterOpts || {};
+      t.appendChild(meter(meterPct, o.warn, o.crit));
+    }
+    return t;
+  }
+
+  function renderTiles(st) {
+    var tiles = $("tiles");
+    tiles.innerHTML = "";
+    var b = st.backend || {};
+    var s = (b.stats) || {};
+    var m = st.metrics || {};
+    var all = m.all || {};
+    var mem = st.memory || {};
+    var sys = mem.system || null;
+    var models = st.models || {};
+
+    // KV occupancy: rows + bytes.
+    if (s.max_kv === undefined) {
+      tiles.appendChild(tile("KV 占用", "—", "等待后端 abi ≥ 4 的报告"));
+    } else {
+      var kvPct = s.max_kv ? (s.kv_rows / s.max_kv) : 0;
+      tiles.appendChild(tile(
+        "KV 占用",
+        fmtNum(s.kv_rows || 0) + " / " + fmtNum(s.max_kv || 0) + " 行",
+        fmtBytes(s.kv_used_bytes) + " / " + fmtBytes(s.kv_total_bytes) + (s.kv_kind ? " · " + s.kv_kind : ""),
+        kvPct, {warn: 0.75, crit: 0.9}
+      ));
+    }
+
+    // Device heap budget.
+    if (s.has_budget && s.device_budget_bytes) {
+      var devPct = s.device_usage_bytes / s.device_budget_bytes;
+      tiles.appendChild(tile(
+        "设备显存",
+        fmtBytes(s.device_usage_bytes),
+        fmtPct(devPct) + " · 预算 " + fmtBytes(s.device_budget_bytes),
+        devPct, {warn: 0.8, crit: 0.92}
+      ));
+    } else {
+      var rss = (b.process && b.process.rss_bytes) || (mem.backend && mem.backend.rss_bytes);
+      tiles.appendChild(tile(
+        "后端内存 (RSS)",
+        fmtBytes(rss),
+        s.device_heap_bytes ? "堆 " + fmtBytes(s.device_heap_bytes) : (s.stale ? "快照过期" : ""),
+        null
+      ));
+    }
+
+    // System memory.
+    if (sys && sys.total_bytes) {
+      var used = sys.used_bytes !== null && sys.used_bytes !== undefined
+        ? sys.used_bytes : (sys.total_bytes - (sys.available_bytes || 0));
+      tiles.appendChild(tile(
+        "系统内存",
+        fmtBytes(used),
+        "共 " + fmtBytes(sys.total_bytes) +
+          (sys.available_bytes !== null && sys.available_bytes !== undefined
+            ? " · 可用 " + fmtBytes(sys.available_bytes) : ""),
+        used / sys.total_bytes, {warn: 0.85, crit: 0.94}
+      ));
+    }
+
+    // Prefix cache hit rate.
+    var hitRate = all.prefix_hit_rate;
+    var hitSub = all.prefix_reported
+      ? "命中 " + (all.prefix_hits || 0) + " 次 · 复用 " + fmtNum(all.prefix_reused || 0) + " / 新算 " + fmtNum(all.prefix_computed || 0)
+      : "等待后端 abi ≥ 4 的报告";
+    tiles.appendChild(tile(
+      "KV 前缀命中率",
+      hitRate === null || hitRate === undefined ? "—" : fmtPct(hitRate),
+      hitSub,
+      hitRate === null || hitRate === undefined ? null : hitRate,
+      null
+    ));
+
+    // Decode speed.
+    tiles.appendChild(tile(
+      "解码速度",
+      all.decode_tokens_per_s ? all.decode_tokens_per_s.toFixed(1) + " tok/s" : "—",
+      (all.requests || 0) + " 次请求" + (all.errors ? " · " + all.errors + " 失败" : "") +
+        (m.uptime_s !== undefined ? " · 运行 " + fmtUptime(m.uptime_s) : ""),
+      null
+    ));
+
+    // Tokens cumulative.
+    tiles.appendChild(tile(
+      "Token 总计",
+      fmtNum(all.input_tokens || 0) + " / " + fmtNum(all.output_tokens || 0),
+      "累计输入 / 输出 · 词表 " + fmtNum(s.vocab || 0),
+      null
+    ));
+  }
+
+  // 1/2/2.5/5 x 10^n in display units (seconds for ms charts): keeps the
+  // axis labels clean numbers instead of e.g. "13 ms".
+  function niceCeil(v) {
+    if (!(v > 0)) return 1;
+    var exp = Math.floor(Math.log10(v));
+    var f = v / Math.pow(10, exp);
+    var step = f <= 1 ? 1 : (f <= 2 ? 2 : (f <= 2.5 ? 2.5 : (f <= 5 ? 5 : 10)));
+    return step * Math.pow(10, exp);
+  }
+
+  function renderChart(container, rows, field, formatter) {
+    container.innerHTML = "";
+    var vals = rows.map(function (r) { return r[field]; })
+                   .filter(function (v) { return v !== null && v !== undefined; });
+    if (!vals.length) {
+      container.appendChild(el("div", "empty-plot", "暂无数据"));
+      return;
+    }
+    var maxV = niceCeil(Math.max.apply(null, vals));
+
+    // Gridlines at 50% and 100% of the rounded max.
+    var gridTop = el("div", "gridline");
+    gridTop.style.top = "0";
+    gridTop.appendChild(el("span", "gridlabel", formatter(maxV)));
+    container.appendChild(gridTop);
+    var gridMid = el("div", "gridline");
+    gridMid.style.top = "50%";
+    gridMid.appendChild(el("span", "gridlabel", formatter(maxV / 2)));
+    container.appendChild(gridMid);
+    var gridBase = el("div", "gridline");
+    gridBase.style.top = "calc(100% - 16px)";
+    gridBase.appendChild(el("span", "gridlabel", "0"));
+    container.appendChild(gridBase);
+
+    var bars = el("div", "bars");
+    // Keep the newest rows on the right; if fewer than 24, fill from the right
+    // by adding empty leading slots.
+    var maxSlots = 24;
+    var pad = Math.max(0, maxSlots - rows.length);
+    for (var p = 0; p < pad; p++) {
+      bars.appendChild(el("div", "bar-wrap"));
+    }
+    rows.forEach(function (r, i) {
+      var v = r[field];
+      var wrap = el("div", "bar-wrap");
+      wrap.tabIndex = 0;
+      wrap.setAttribute("aria-label", r.id + " " + formatter(v));
+      var bar = el("div", "bar");
+      bar.style.height = "0%";
+      if (v !== null && v !== undefined) {
+        bar.style.height = (Math.max(0, v) / maxV * 100).toFixed(1) + "%";
+      }
+      wrap.appendChild(bar);
+      var label = "请求 " + (rows.length - i) + " · " + (r.id || "").slice(0, 12);
+      wrap.addEventListener("pointerenter", function (e) {
+        showTooltip(e, formatter(v), label);
+      });
+      wrap.addEventListener("pointermove", moveTooltip);
+      wrap.addEventListener("pointerleave", hideTooltip);
+      wrap.addEventListener("focus", function () {
+        var rect = wrap.getBoundingClientRect();
+        tooltip.innerHTML = "";
+        tooltip.appendChild(el("div", "tt-value", formatter(v)));
+        tooltip.appendChild(el("div", "tt-label", label));
+        tooltip.style.display = "block";
+        tooltip.style.left = (rect.left - 4) + "px";
+        tooltip.style.top = (rect.top - 46) + "px";
+      });
+      wrap.addEventListener("blur", hideTooltip);
+      bars.appendChild(wrap);
+    });
+    container.appendChild(bars);
+  }
+
+  function redrawCharts(st) {
+    if (!st) return;
+    var rows = (st.metrics && st.metrics.requests) || [];
+    // /metrics returns newest first; charts read left -> right oldest -> newest.
+    var ordered = rows.slice().reverse();
+    renderChart($("chart-ttft"), ordered, "ttft_s", function (v) {
+      return fmtMs(v);
+    });
+    renderChart($("chart-tpot"), ordered, "tpot_s", function (v) {
+      return fmtMsPerTok(v) + " ms/tok";
+    });
+  }
+
+  function renderModels(st) {
+    var elm = $("models");
+    elm.innerHTML = "";
+    var models = st.models || {};
+    var names = Object.keys(models);
+    if (!names.length) {
+      elm.appendChild(el("div", "meta", "无模型信息"));
+      return;
+    }
+    names.forEach(function (name) {
+      var m = models[name];
+      var row = el("div", "model-row");
+      var dot = el("span", "dot " + (m.resident ? (m.busy ? "busy" : "ok") : "off"));
+      row.appendChild(dot);
+      row.appendChild(el("span", "name", m.id || name));
+      var metaParts = [];
+      metaParts.push(m.resident ? (m.busy ? "运行中" : "常驻") : "已释放");
+      if (m.waiting) metaParts.push("排队 " + m.waiting);
+      if (m.mem_gb !== undefined) metaParts.push(m.mem_gb + " GB");
+      row.appendChild(el("span", "meta", metaParts.join(" · ")));
+      elm.appendChild(row);
+    });
+  }
+
+  function renderRequests(st) {
+    var tbody = $("req-rows");
+    tbody.innerHTML = "";
+    var rows = (st.metrics && st.metrics.requests) || [];
+    if (!rows.length) {
+      var tr = document.createElement("tr");
+      var td = document.createElement("td");
+      td.colSpan = 7;
+      td.textContent = "还没有请求";
+      td.style.color = "var(--text-muted)";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    rows.forEach(function (r) {
+      var tr = document.createElement("tr");
+      tr.appendChild(el("td", null, fmtTime(r.at)));
+      tr.appendChild(el("td", "num", fmtNum(r.input_tokens)));
+      tr.appendChild(el("td", "num", fmtNum(r.output_tokens)));
+      tr.appendChild(el("td", "num", fmtMs(r.ttft_s)));
+      tr.appendChild(el("td", "num", r.tpot_s !== null && r.tpot_s !== undefined
+          ? fmtMsPerTok(r.tpot_s) : "—"));
+      var pre = "—";
+      if (r.prefix_reused !== undefined) {
+        pre = fmtNum(r.prefix_reused) + " / " + fmtNum(r.prefix_computed);
+      }
+      tr.appendChild(el("td", "num", pre));
+      var stop = r.stop_reason || (r.error ? "error" : "—");
+      var badge = el("span", "badge" + (r.error ? "" : " ok"), stop);
+      var stopTd = el("td");
+      stopTd.appendChild(badge);
+      if (r.error) stopTd.title = r.error;
+      tr.appendChild(stopTd);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function applyStatus(st) {
+    lastStatus = st;
+    var b = st.backend || {};
+    var s = b.stats || {};
+    var model = st.model || {};
+    $("hdr-model").textContent = model.id || "—";
+    $("hdr-ctx").textContent = fmtNum(model.max_kv || 0) + " tok";
+    if (s.device_name) {
+      $("hdr-device-pill").style.display = "";
+      $("hdr-device").textContent = s.device_name;
+    }
+    var dot = $("conn-dot");
+    var txt = $("conn-text");
+    dot.className = "dot " + (b.resident ? (b.busy ? "busy" : "ok") : "off");
+    if (!b.resident) txt.textContent = "后端未加载";
+    else if (b.busy) txt.textContent = "生成中";
+    else txt.textContent = "就绪";
+    if (s.stale) txt.textContent += "（数据快照）";
+    renderTiles(st);
+    redrawCharts(st);
+    renderModels(st);
+    renderRequests(st);
+  }
+
+  async function refreshStatus() {
+    try {
+      var resp = await fetch("/api/status?limit=24", {cache: "no-store"});
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      var st = await resp.json();
+      applyStatus(st);
+    } catch (e) {
+      $("conn-dot").className = "dot off";
+      $("conn-text").textContent = "服务不可达";
+    }
+  }
+
+  refreshStatus();
+  setInterval(refreshStatus, 2000);
+  promptEl.focus();
+})();
+</script>
+</body>
+</html>

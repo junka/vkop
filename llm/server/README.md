@@ -11,7 +11,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
 | 层 | 文件 | 负责 |
 |---|---|---|
 | Python | `llm/server/anthropic_server.py` | HTTP 路由、Anthropic schema、SSE 帧、tool_use 解析、历史裁剪 |
-| C++ | `llm/exporter/driver/llm_serve.cpp` | 加载 vkop 图、prefill/decode、KV cache、token 流 |
+| Python | `llm/server/web_ui.py`、`web_ui.html` | 内置网页：流式对话（`GET /`）+ 状态面板（`GET /api/status`） |
+| C++ | `llm/exporter/driver/llm_serve.cpp` | 加载 vkop 图、prefill/decode、KV cache、token 流、`STATS` 快照 |
 | Python | `llm/server/image_backend.py`、`model_manager.py` | 出图路由（`--image`）、多模型的 GPU 排队与内存预算 |
 | C++ | `image/exporter/image_serve.cpp` | Qwen-Image 常驻出图，按 prompt 缓存文本 KV |
 
@@ -317,6 +318,15 @@ curl -s 'localhost:8787/metrics?limit=5'      # recent 只看最近 5 条；limi
 `decode_tokens_per_s` 是**按 token 加权**的总速率（Σtoken / Σdecode 秒），不是各请求
 TPOT 的平均——一条 100 token 的回复和一条 1 token 的回复不该等权。
 
+**KV 前缀缓存命中**来自后端 `DONE` 帧（abi ≥ 4）：`prefix_reused` 是这一轮从上一轮
+KV 里直接复用的提示行数，`prefix_computed` 是实际 prefill 的新行数（两者之和是 prompt
+行数）。`all`/`recent` 里多了 `prefix_reused`、`prefix_computed`、`prefix_hits`（至少
+复用了一行的请求数）、`prefix_reported`（报告了该字段的请求数）和
+`prefix_hit_rate = reused / (reused + computed)`；每条 `requests` 行也带
+`prefix_reused` / `prefix_computed` / `prefix_hit_rate` 三个字段。
+旧后端（abi < 4）不报这两个字段，行里就不出现它们，聚合里 `prefix_hit_rate` 为 `null`。
+`[req]` 行末尾也多了 ` reuse=<复用的行>/<新算的行>`。
+
 窗口是进程内最近 256 条，进程重启即清零；`completed_since_start` 是累计值。要跨重启
 留存就把 `[req]` 行落到文件里另存。
 
@@ -378,6 +388,35 @@ chunk 是一轮，decode 每步一轮），`VKOP_SUBMITPROF_TOPN=N` 控制最慢
 同一进程里 decode 一步的 MatMul 合计约 11.9ms、TOTAL 约 12.6ms。它和 `[req]` 的
 `decode=21ms/tok` 之差就是 host 侧开销（record + logits 回读做 argmax），不是 GPU 空转。
 `VKOP_OPPROF=1` 是 host 侧的对应物，另外还打 `[rbprof]` 的同步回读计数。
+
+## 内置网页（`GET /`）：对话 + 状态面板
+
+同一个端口直接提供，不需要额外安装或启动前端：
+
+- 浏览器打开 `http://127.0.0.1:8787/`：左侧是对话区（Enter 发送、Shift+Enter 换行、
+  「停止」发 SSE abort），走 `POST /v1/messages` 流式返回，思考过程在可折叠的块里，
+  每条回复下方显示输入/输出 token、TTFT、TPOT 和 tok/s，对话历史保留在内存里供多轮
+  续聊；右侧是状态面板，每 2 秒拉一次 `GET /api/status`。
+- 状态面板显示：KV 窗口占用（已用行 / 最大行、字节数、缓存 dtype）、设备显存预算与
+  使用量（来自 `VK_EXT_memory_budget`，没有该扩展时退回后端进程 RSS）、系统内存、
+  KV 前缀缓存命中率（累计请求里复用了多少行 / 新算了多少行）、解码速度、累计 token、
+  最近请求的 TTFT / TPOT 柱状图（悬停/聚焦看单条数值），以及模型常驻/运行中/排队状态。
+- 所有数字都不阻塞生成：`GET /api/status` 在生成锁被占用时返回上一次快照并在
+  `backend.stats.stale` 标记为 `true`；后端未加载时不会为了面板去重新拉起模型。
+- 另外也有 JSON 形式：`GET /api/status`（面板用的整合视图）、`GET /metrics`（原有的
+  请求/延迟/前缀命中聚合，见上）。
+
+### `STATS` 协议与 `DONE` 扩展（abi 4）
+
+`llm_serve.cpp` 顶部协议注释同步更新：
+
+```
+STATS [<id>]   → STATS <id> <json-b64>     内存/KV/分页/前缀快照（只在两轮之间发）
+DONE <id> <reason> <n_out> <reused> <computed>   本轮前缀复用行数/新算行数
+```
+
+`READY 4 <max_kv>` 表示支持这两项；旧 HTTP 层忽略 `DONE` 多出的字段，旧后端
+（abi 3）照常工作，网页上的前缀命中率显示为「等待后端 abi ≥ 4 的报告」。
 
 ## 出图（`--image`）：一个网关，两类模型
 
