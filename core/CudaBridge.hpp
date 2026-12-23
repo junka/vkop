@@ -310,11 +310,12 @@ struct AttnDecodeF16 {
     float scale = 0.f;   // 1/sqrt(D) * q_scale * k_scale
     float vscale = 1.f;  // V dequant scale (1.0 for a plain fp16 cache)
     // fp8 (E4M3) KV cache: k/v point at the byte cache rows (head pitch
-    // `hpitch` BYTES, not elements) while q/knew/vnew stay fp16. Fresh rows are
-    // encoded as value / cache_scale; history bytes are decoded raw and the
-    // caller folds cache_scale into `scale` and `vscale` (so the products get
-    // cache_scale once each, exactly like the Vulkan kernels). 0 keeps the
-    // plain fp16 kernel.
+    // `hpitch` BYTES, not elements) while q/knew/vnew stay fp16. Mirrors the
+    // Vulkan kernels' contract: history bytes are decoded and multiplied by
+    // cache_scale in-kernel (so `scale` and `vscale` carry no cache_scale for
+    // this arm; caller passes raw scale and vscale = 1), and fresh rows are
+    // read raw fp16 for this round's attention (encoded as value / cache_scale
+    // only when appended to the cache). 0 keeps the plain fp16 kernel.
     int cache_fp8 = 0;
     float cache_scale = 1.f;
     // fp8 (E4M3) Q/K/V operands, no cache: q/k/v are bytes and the caller

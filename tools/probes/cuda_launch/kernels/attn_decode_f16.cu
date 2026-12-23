@@ -234,6 +234,44 @@ __device__ __forceinline__ unsigned e4m3_encode_bits(float x) {
     return sign | min(code, 0x7Eu);
 }
 
+__device__ __forceinline__ unsigned pack_half2_bits(float a, float b) {
+    union {
+        __half2 h;
+        unsigned u;
+    } v;
+    v.h = __floats2half2_rn(a, b);
+    return v.u;
+}
+
+// Hardware E4M3 pack of two floats into one 16-bit pair (cvt.rn.satfinite
+// .e4m3x2.f32 on sm_89+). Bit-exact with e4m3_encode_bits for every finite
+// value except -0 (the shader's encoder maps -0 to 0x00, the hardware to
+// 0x80): both decode to zero, and the cache writer's inputs are nonzero fp16
+// rows, so the bytes compare equal on everything a cache actually holds.
+__device__ __forceinline__ unsigned short e4m3x2_encode(float a, float b) {
+    unsigned short out;
+    asm("{cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;}\n"
+        : "=h"(out)
+        : "f"(a), "f"(b));
+    return out;
+}
+
+// Eight E4M3 bytes (one 8-byte row chunk, the width of one 16-byte shared
+// staging chunk after decode) to eight fp16 values packed into a uint4,
+// each multiplied by `scale`. The flash MODE 1 path passes cache_scale so
+// staged history rows carry real units (fresh rows are raw fp16); MODE 2
+// passes 1.0f (the host folds operand scales into a.scale/a.vscale).
+__device__ __forceinline__ uint4 f8_chunk_to_half(uint2 v, float scale) {
+    const float2 f0 = e4m3x2_decode((unsigned short)(v.x & 0xFFFFu));
+    const float2 f1 = e4m3x2_decode((unsigned short)(v.x >> 16));
+    const float2 f2 = e4m3x2_decode((unsigned short)(v.y & 0xFFFFu));
+    const float2 f3 = e4m3x2_decode((unsigned short)(v.y >> 16));
+    return make_uint4(pack_half2_bits(f0.x * scale, f0.y * scale),
+                      pack_half2_bits(f1.x * scale, f1.y * scale),
+                      pack_half2_bits(f2.x * scale, f2.y * scale),
+                      pack_half2_bits(f3.x * scale, f3.y * scale));
+}
+
 } // namespace
 
 // ELEMENT addressing shared by the row and flash bodies. Every layout is the
@@ -323,17 +361,14 @@ __device__ __forceinline__ void kv_elem_off(const AttnArgs &a, int c, int h,
     off = r * roff + h * hoff;
 }
 
-// Copy one fresh KV row j = kv_past + r of kv head h into the cache/pool.
-// `c` selects K (0) or V (1). Handles the per-operand fresh layouts, the
-// combined rank-3 V, the paged pool and the fp8 cache encode.
-template <int MODE>
-__device__ __forceinline__ void append_fresh_row(const AttnArgs &a, int c,
-                                                 int h, int r) {
-    using CT = typename ElemT<MODE>::type;
+// Addresses of fresh row r of kv head h in channel c: where its fp16 source
+// lives and where it lands in the cache/pool (ELEMENT offset for MODE 0,
+// BYTE offset for the fp8 cache).
+__device__ __forceinline__ void fresh_row_locs(const AttnArgs &a, int c, int h,
+                                               int r, const __half *&src,
+                                               int &src_off, int &dst_off) {
     const int j = a.kv_past + r;
     const int D = a.D;
-    const __half *src;
-    int src_off;
     if (c == 1 && a.v_combined_stride > 0) {
         src = a.vnew;
         src_off = r * a.v_combined_stride + a.v_combined_off + h * D;
@@ -342,13 +377,25 @@ __device__ __forceinline__ void append_fresh_row(const AttnArgs &a, int c,
         src_off = r * (c == 0 ? a.k_row_off : a.v_row_off) +
                   h * (c == 0 ? a.k_head_off : a.v_head_off);
     }
-    int dst_off;
     if (a.paged) {
         const int p = int(__ldg(a.page + (j >> 6)));
         dst_off = ((((p * 2 + c) * a.Hkv + h) << 6) + (j & 63)) * D;
     } else {
         dst_off = h * a.hpitch + j * D;
     }
+}
+
+// Copy one fresh KV row j = kv_past + r of kv head h into the cache/pool.
+// `c` selects K (0) or V (1). Handles the per-operand fresh layouts, the
+// combined rank-3 V, the paged pool and the fp8 cache encode.
+template <int MODE>
+__device__ __forceinline__ void append_fresh_row(const AttnArgs &a, int c,
+                                                 int h, int r) {
+    using CT = typename ElemT<MODE>::type;
+    const int D = a.D;
+    const __half *src;
+    int src_off, dst_off;
+    fresh_row_locs(a, c, h, r, src, src_off, dst_off);
     // Contiguous: a.k / a.v are already the K and V halves. Paged: both point
     // at the pool base and the channel picks its half above.
     CT *dst = reinterpret_cast<CT *>(c == 0 ? a.k : a.v) + (size_t)dst_off;
@@ -363,6 +410,81 @@ __device__ __forceinline__ void append_fresh_row(const AttnArgs &a, int c,
         const float inv = 1.0f / a.cache_scale;
         for (int d = 0; d < D; ++d)
             dst[d] = (unsigned char)e4m3_encode_bits(__half2float(s[d]) * inv);
+    }
+}
+
+// Block-cooperative append of every fresh row of kv head h: one 4-element
+// chunk per thread, flattened over [channel, fresh row, D/4], so adjacent
+// lanes touch adjacent 4-byte words of a row (the per-thread whole-row loop
+// above issued 1-byte stores with a D-byte stride between lanes and measured
+// 25-155 us on L20 for one prefill chunk). Falls back to the per-row loop
+// when a stride is not a multiple of 4 elements (not reachable at D=128).
+template <int MODE>
+__device__ __forceinline__ void append_fresh_rows(const AttnArgs &a, int h,
+                                                  int nfresh, int tid) {
+    if constexpr (MODE == 0 || MODE == 1) {
+        const int D = a.D;
+        const bool vec_ok =
+            (D & 3) == 0 && (a.k_row_off & 3) == 0 &&
+            (a.v_row_off & 3) == 0 && (a.k_head_off & 3) == 0 &&
+            (a.v_head_off & 3) == 0 &&
+            (a.v_combined_stride <= 0 ||
+             ((a.v_combined_stride & 3) == 0 && (a.v_combined_off & 3) == 0)) &&
+            (a.paged || (a.hpitch & 3) == 0) &&
+            (((reinterpret_cast<uintptr_t>(a.k) |
+               reinterpret_cast<uintptr_t>(a.v) |
+               reinterpret_cast<uintptr_t>(a.knew) |
+               reinterpret_cast<uintptr_t>(a.vnew)) &
+              7) == 0);
+        if (!vec_ok) {
+            for (int i = tid; i < nfresh; i += ATTN_THREADS) {
+                append_fresh_row<MODE>(a, 0, h, i);
+                append_fresh_row<MODE>(a, 1, h, i);
+            }
+            return;
+        }
+        const int cw = D >> 2; // 4-element chunks per row
+        const int total = 2 * nfresh * cw;
+        if constexpr (MODE == 1) {
+            const float inv = 1.0f / a.cache_scale;
+            for (int idx = tid; idx < total; idx += ATTN_THREADS) {
+                const int w = idx % cw;
+                const int row = idx / cw;
+                const int r = row % nfresh;
+                const int c = row / nfresh;
+                const __half *src;
+                int src_off, dst_off;
+                fresh_row_locs(a, c, h, r, src, src_off, dst_off);
+                const __half *s = src + src_off + (w << 2);
+                const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(s));
+                const __half2 h0 = *reinterpret_cast<const __half2 *>(&raw.x);
+                const __half2 h1 = *reinterpret_cast<const __half2 *>(&raw.y);
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const unsigned short b0 = e4m3x2_encode(f0.x * inv, f0.y * inv);
+                const unsigned short b1 = e4m3x2_encode(f1.x * inv, f1.y * inv);
+                const unsigned word = (unsigned)b0 | ((unsigned)b1 << 16u);
+                unsigned char *d =
+                    reinterpret_cast<unsigned char *>(c == 0 ? a.k : a.v) +
+                    dst_off + (w << 2);
+                *reinterpret_cast<unsigned *>(d) = word;
+            }
+        } else {
+            for (int idx = tid; idx < total; idx += ATTN_THREADS) {
+                const int w = idx % cw;
+                const int row = idx / cw;
+                const int r = row % nfresh;
+                const int c = row / nfresh;
+                const __half *src;
+                int src_off, dst_off;
+                fresh_row_locs(a, c, h, r, src, src_off, dst_off);
+                const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(
+                    src + src_off + (w << 2)));
+                __half *d = reinterpret_cast<__half *>(c == 0 ? a.k : a.v) +
+                            dst_off + (w << 2);
+                *reinterpret_cast<uint2 *>(d) = raw;
+            }
+        }
     }
 }
 
@@ -513,11 +635,7 @@ __device__ __forceinline__ void attn_decode_body(
     // identical bytes; none reads them.
     if (sl == 0 && s == 0 && a.has_cache && a.knew && a.vnew &&
         a.L > a.kv_past) {
-        const int nfresh = a.L - a.kv_past;
-        for (int i = tid; i < nfresh; i += ATTN_THREADS) {
-            append_fresh_row<MODE>(a, 0, hkv, i);
-            append_fresh_row<MODE>(a, 1, hkv, i);
-        }
+        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid);
     }
 
     // Q for every query head in this KV head's group, for query row s.
@@ -596,18 +714,21 @@ __device__ __forceinline__ void attn_decode_body(
                         vrow[c][e] = __half2float(__ldg(hvp + e));
                 }
             } else if constexpr (MODE == 1) {
-                // History is E4M3 bytes (raw units, host folds cache_scale into
-                // scale/vscale). Fresh rows are fp16: round-trip them through
-                // the cache codec so they carry the same raw units, matching
-                // what the cache holds for the next round.
-                const float inv = 1.0f / a.cache_scale;
+                // History is E4M3 bytes; decode and apply cache_scale so staged
+                // values are in real units. Fresh rows are raw fp16, matching
+                // the Vulkan kernels (fresh rows are never round-tripped for
+                // the current round's attention). a.scale/a.vscale therefore
+                // carry no cache_scale for MODE 1.
+                const float cs = a.cache_scale;
                 if (ksel) {
                     const __half *hkp =
                         reinterpret_cast<const __half *>(a.knew) + ko;
+                    if constexpr (ATTN_PER == 4) {
+                        load_half4(hkp, kv_row);
+                    } else {
 #pragma unroll
-                    for (int e = 0; e < ATTN_PER; ++e) {
-                        const float x = __half2float(__ldg(hkp + e)) * inv;
-                        kv_row[e] = e4m3_decode_bits(e4m3_encode_bits(x));
+                        for (int e = 0; e < ATTN_PER; ++e)
+                            kv_row[e] = __half2float(__ldg(hkp + e));
                     }
                 } else {
                     const unsigned char *kpb =
@@ -619,21 +740,24 @@ __device__ __forceinline__ void attn_decode_body(
                             e4m3x2_decode((unsigned short)(kw & 0xFFFFu));
                         const float2 k1 =
                             e4m3x2_decode((unsigned short)(kw >> 16));
-                        kv_row[0] = k0.x; kv_row[1] = k0.y;
-                        kv_row[2] = k1.x; kv_row[3] = k1.y;
+                        kv_row[0] = k0.x * cs; kv_row[1] = k0.y * cs;
+                        kv_row[2] = k1.x * cs; kv_row[3] = k1.y * cs;
                     } else {
 #pragma unroll
                         for (int e = 0; e < ATTN_PER; ++e)
-                            kv_row[e] = e4m3_decode_bits(__ldg(kpb + e));
+                            kv_row[e] =
+                                e4m3_decode_bits(__ldg(kpb + e)) * cs;
                     }
                 }
                 if (vsel) {
                     const __half *hvp =
                         reinterpret_cast<const __half *>(a.vnew) + vo;
+                    if constexpr (ATTN_PER == 4) {
+                        load_half4(hvp, vrow[c]);
+                    } else {
 #pragma unroll
-                    for (int e = 0; e < ATTN_PER; ++e) {
-                        const float x = __half2float(__ldg(hvp + e)) * inv;
-                        vrow[c][e] = e4m3_decode_bits(e4m3_encode_bits(x));
+                        for (int e = 0; e < ATTN_PER; ++e)
+                            vrow[c][e] = __half2float(__ldg(hvp + e));
                     }
                 } else {
                     const unsigned char *vpb =
@@ -645,12 +769,13 @@ __device__ __forceinline__ void attn_decode_body(
                             e4m3x2_decode((unsigned short)(vw & 0xFFFFu));
                         const float2 v1 =
                             e4m3x2_decode((unsigned short)(vw >> 16));
-                        vrow[c][0] = v0.x; vrow[c][1] = v0.y;
-                        vrow[c][2] = v1.x; vrow[c][3] = v1.y;
+                        vrow[c][0] = v0.x * cs; vrow[c][1] = v0.y * cs;
+                        vrow[c][2] = v1.x * cs; vrow[c][3] = v1.y * cs;
                     } else {
 #pragma unroll
                         for (int e = 0; e < ATTN_PER; ++e)
-                            vrow[c][e] = e4m3_decode_bits(__ldg(vpb + e));
+                            vrow[c][e] =
+                                e4m3_decode_bits(__ldg(vpb + e)) * cs;
                     }
                 }
             } else {
@@ -1108,11 +1233,7 @@ __device__ __forceinline__ void attn_flash_body(
     // Append fresh rows once per kv head (split 0, tile 0).
     if (sl == 0 && tile == 0 && a.has_cache && a.knew && a.vnew &&
         a.L > a.kv_past) {
-        const int nfresh = a.L - a.kv_past;
-        for (int i = tid; i < nfresh; i += ATTN_THREADS) {
-            append_fresh_row<MODE>(a, 0, hkv, i);
-            append_fresh_row<MODE>(a, 1, hkv, i);
-        }
+        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid);
     }
 
     const unsigned char *qbytes = reinterpret_cast<const unsigned char *>(q_);
@@ -1191,16 +1312,22 @@ __device__ __forceinline__ void attn_flash_body(
     // trailing __syncthreads(), so global load latency overlaps the ~6000
     // cycles of tensor-core work instead of sitting in front of it.
     const bool fast_stage =
-        (MODE == 3 ? !a.has_cache : (MODE == 0)) &&
+        (MODE == 3 ? !a.has_cache
+                   : (MODE == 0 || MODE == 2 || (MODE == 1 && a.has_cache))) &&
         a.v_combined_stride <= 0 && !a.paged &&
         (a.k_row_off & 7) == 0 && (a.v_row_off & 7) == 0 &&
         (a.k_head_off & 7) == 0 && (a.v_head_off & 7) == 0 &&
-        (!a.has_cache ||
-         ((a.hpitch & 7) == 0 &&
-          ((reinterpret_cast<uintptr_t>(a.k) |
-            reinterpret_cast<uintptr_t>(a.v)) & 15) == 0)) &&
-        ((reinterpret_cast<uintptr_t>(a.knew) |
-          reinterpret_cast<uintptr_t>(a.vnew)) & 15) == 0;
+        (MODE == 2
+             ? (((reinterpret_cast<uintptr_t>(a.k) |
+                  reinterpret_cast<uintptr_t>(a.v)) &
+                 7) == 0)
+             : (((reinterpret_cast<uintptr_t>(a.knew) |
+                  reinterpret_cast<uintptr_t>(a.vnew)) &
+                 15) == 0 &&
+                (!a.has_cache ||
+                 ((a.hpitch & 7) == 0 &&
+                  ((reinterpret_cast<uintptr_t>(a.k) |
+                    reinterpret_cast<uintptr_t>(a.v)) & 15) == 0))));
 
     // Staging layout: STAGE_VEC uint4 chunks per row; a warp reads two whole
     // rows (lanes 0..15 = chunk columns 0..15 of one row, coalesced), and each
@@ -1215,12 +1342,18 @@ __device__ __forceinline__ void attn_flash_body(
     constexpr int STAGE_ITERS = 2 * K_ITERS;
     const int sr = tid / STAGE_VEC;              // row slot (0..ROWS_PASS-1)
     const int sw = tid - sr * STAGE_VEC;         // chunk column (0..15)
-    const uint4 *kp = nullptr;
+    const uint4 *kp = nullptr;   // fresh rows, 16-bit (MODE 0/3/1)
     const uint4 *vp = nullptr;
-    const uint4 *kc = nullptr;
+    const uint4 *kc = nullptr;   // cache rows, raw fp16 (MODE 0)
     const uint4 *vc = nullptr;
-    int krs = 0, vrs = 0; // fresh row strides in uint4 chunks
-    if constexpr (MODE == 3 || MODE == 0) {
+    const uint2 *kc8 = nullptr;  // fp8 cache rows (MODE 1), 8 B per chunk
+    const uint2 *vc8 = nullptr;
+    const uint2 *kf8 = nullptr;  // fp8 operand rows (MODE 2), 8 B per chunk
+    const uint2 *vf8 = nullptr;
+    int krs = 0, vrs = 0; // fresh / operand row strides in 16-bit uint4 chunks
+    int krs8 = 0, vrs8 = 0; // fp8 row strides in 8-byte uint2 chunks
+    constexpr int F8_VECS = ATTN_D / 8; // 8-byte chunks per fp8 row
+    if constexpr (MODE == 3 || MODE == 0 || MODE == 1) {
         kp = reinterpret_cast<const uint4 *>(
             reinterpret_cast<const unsigned short *>(a.knew) +
             (size_t)hkv * a.k_head_off);
@@ -1239,20 +1372,40 @@ __device__ __forceinline__ void attn_flash_body(
                     (size_t)hkv * a.hpitch);
             }
         }
+        if constexpr (MODE == 1) {
+            // fp8 cache rows: D bytes = F8_VECS 8-byte chunks per row; the
+            // head pitch is in BYTES (host contract for an fp8 cache).
+            kc8 = reinterpret_cast<const uint2 *>(
+                reinterpret_cast<const unsigned char *>(a.k) +
+                (size_t)hkv * a.hpitch);
+            vc8 = reinterpret_cast<const uint2 *>(
+                reinterpret_cast<const unsigned char *>(a.v) +
+                (size_t)hkv * a.hpitch);
+        }
+    }
+    if constexpr (MODE == 2) {
+        kf8 = reinterpret_cast<const uint2 *>(
+            reinterpret_cast<const unsigned char *>(a.k) +
+            (size_t)hkv * a.k_head_off);
+        vf8 = reinterpret_cast<const uint2 *>(
+            reinterpret_cast<const unsigned char *>(a.v) +
+            (size_t)hkv * a.v_head_off);
+        krs8 = a.k_row_off >> 3;
+        vrs8 = a.v_row_off >> 3;
     }
     uint4 pv[STAGE_ITERS];
     // A full tile is wholly inside [kv_past, j_end) (fresh rows) or wholly
-    // in [0, kv_past) (cache history, contiguous MODE 0), so the loads need
-    // no predicate/select. Only the one tile that straddles kv_past (or the
-    // tail tile) takes the per-row path.
+    // in [0, kv_past) (cache history, contiguous), so the loads need no
+    // predicate/select. Only the one tile that straddles kv_past (or the tail
+    // tile) takes the per-row path.
     auto stage_load = [&](int tbase) {
-        if constexpr (MODE == 3 || MODE == 0) {
+        if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
             const bool full_fresh =
                 tbase >= a.kv_past &&
                 tbase + ATTN_FLASH_BC <= j_end &&
                 tbase + ATTN_FLASH_BC <= a.L;
             const bool full_hist =
-                MODE == 0 && a.has_cache &&
+                (MODE == 0 || MODE == 1) && a.has_cache &&
                 tbase + ATTN_FLASH_BC <= a.kv_past &&
                 tbase + ATTN_FLASH_BC <= j_end &&
                 tbase + ATTN_FLASH_BC <= a.L;
@@ -1267,16 +1420,44 @@ __device__ __forceinline__ void attn_flash_body(
                         pv[K_ITERS + it] =
                             __ldg(vb + (size_t)rr * STAGE_VEC);
                     }
+                } else if constexpr (MODE == 1) {
+                    // Decode 8 E4M3 bytes per chunk (one uint2) into a 16-byte
+                    // fp16 shared chunk, applying cache_scale so staged history
+                    // is in real units like Vulkan's kvq_word.
+                    const uint2 *kb = kc8 + (size_t)tbase * F8_VECS + sw;
+                    const uint2 *vb = vc8 + (size_t)tbase * F8_VECS + sw;
+                    const float cs = a.cache_scale;
+#pragma unroll
+                    for (int it = 0; it < K_ITERS; ++it) {
+                        const int rr = sr + it * ROWS_PASS;
+                        pv[it] = f8_chunk_to_half(
+                            __ldg(kb + (size_t)rr * F8_VECS), cs);
+                        pv[K_ITERS + it] = f8_chunk_to_half(
+                            __ldg(vb + (size_t)rr * F8_VECS), cs);
+                    }
                 }
             } else if (full_fresh) {
-                const int rbase = tbase - a.kv_past;
-                const uint4 *kb = kp + (size_t)rbase * krs + sw;
-                const uint4 *vb = vp + (size_t)rbase * vrs + sw;
+                if constexpr (MODE == 2) {
+                    const uint2 *kb = kf8 + (size_t)tbase * krs8 + sw;
+                    const uint2 *vb = vf8 + (size_t)tbase * vrs8 + sw;
 #pragma unroll
-                for (int it = 0; it < K_ITERS; ++it) {
-                    const int rr = sr + it * ROWS_PASS;
-                    pv[it] = __ldg(kb + (size_t)rr * krs);
-                    pv[K_ITERS + it] = __ldg(vb + (size_t)rr * vrs);
+                    for (int it = 0; it < K_ITERS; ++it) {
+                        const int rr = sr + it * ROWS_PASS;
+                        pv[it] = f8_chunk_to_half(
+                            __ldg(kb + (size_t)rr * krs8), 1.0f);
+                        pv[K_ITERS + it] = f8_chunk_to_half(
+                            __ldg(vb + (size_t)rr * vrs8), 1.0f);
+                    }
+                } else {
+                    const int rbase = tbase - a.kv_past;
+                    const uint4 *kb = kp + (size_t)rbase * krs + sw;
+                    const uint4 *vb = vp + (size_t)rbase * vrs + sw;
+#pragma unroll
+                    for (int it = 0; it < K_ITERS; ++it) {
+                        const int rr = sr + it * ROWS_PASS;
+                        pv[it] = __ldg(kb + (size_t)rr * krs);
+                        pv[K_ITERS + it] = __ldg(vb + (size_t)rr * vrs);
+                    }
                 }
             } else {
 #pragma unroll
@@ -1304,6 +1485,28 @@ __device__ __forceinline__ void attn_flash_body(
                                 kw = __ldg(kb);
                                 vw = __ldg(vb);
                             }
+                        } else if constexpr (MODE == 1) {
+                            if (a.has_cache && j < a.kv_past) {
+                                const uint2 *kb =
+                                    kc8 + (size_t)j * F8_VECS + sw;
+                                const uint2 *vb =
+                                    vc8 + (size_t)j * F8_VECS + sw;
+                                kw = f8_chunk_to_half(__ldg(kb), a.cache_scale);
+                                vw = f8_chunk_to_half(__ldg(vb), a.cache_scale);
+                            } else {
+                                const int r = j - a.kv_past;
+                                const uint4 *kb =
+                                    kp + (size_t)r * krs + sw;
+                                const uint4 *vb =
+                                    vp + (size_t)r * vrs + sw;
+                                kw = __ldg(kb);
+                                vw = __ldg(vb);
+                            }
+                        } else if constexpr (MODE == 2) {
+                            const uint2 *kb = kf8 + (size_t)j * krs8 + sw;
+                            const uint2 *vb = vf8 + (size_t)j * vrs8 + sw;
+                            kw = f8_chunk_to_half(__ldg(kb), 1.0f);
+                            vw = f8_chunk_to_half(__ldg(vb), 1.0f);
                         } else {
                             const int r = j - a.kv_past;
                             const uint4 *kb = kp + (size_t)r * krs + sw;
@@ -1319,7 +1522,7 @@ __device__ __forceinline__ void attn_flash_body(
         }
     };
     auto stage_store = [&]() {
-        if constexpr (MODE == 3 || MODE == 0) {
+        if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
 #pragma unroll
             for (int it = 0; it < K_ITERS; ++it) {
                 const int rr = sr + it * ROWS_PASS;
@@ -1331,7 +1534,7 @@ __device__ __forceinline__ void attn_flash_body(
         }
     };
     if (fast_stage) {
-        if constexpr (MODE == 3 || MODE == 0) {
+        if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
             if (j0 < j_end) stage_load(j0);
         }
     }
@@ -1346,7 +1549,7 @@ __device__ __forceinline__ void attn_flash_body(
     for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {
-            if constexpr (MODE == 3 || MODE == 0) {
+            if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
                 // Two passes so all STAGE_ITERS loads are in flight before the
                 // first store; interleaving load/store per chunk serialises
                 // them (measured 46.2 vs 60.5 TF/s on b3 at S=19804).
@@ -1393,8 +1596,9 @@ __device__ __forceinline__ void attn_flash_body(
                     kb = __ldg(reinterpret_cast<const unsigned *>(kp + w * 2));
                     vb = __ldg(reinterpret_cast<const unsigned *>(vp + w * 2));
                 } else if constexpr (MODE == 1) {
-                    // fp8 cache history is decoded to fp16 in shared; fresh
-                    // rows arrive as fp16 and are encoded only when appended.
+                    // fp8 cache history is decoded to fp16 in shared and scaled
+                    // by cache_scale (matching Vulkan's kvq_word); fresh rows
+                    // arrive as raw fp16 and are encoded only when appended.
                     int ksel, vsel, koff, voff;
                     kv_elem_off(a, 0, hkv, j, ksel, koff);
                     kv_elem_off(a, 1, hkv, j, vsel, voff);
@@ -1403,32 +1607,26 @@ __device__ __forceinline__ void attn_flash_body(
                             reinterpret_cast<const unsigned char *>(a.k) + koff;
                         const float2 f0 = e4m3x2_decode(
                             *reinterpret_cast<const unsigned short *>(kp + w * 2));
-                        kb = fsh_half2_bits(__floats2half2_rn(f0.x, f0.y));
+                        kb = fsh_half2_bits(__floats2half2_rn(
+                            f0.x * a.cache_scale, f0.y * a.cache_scale));
                     } else {
                         const __half *kp =
                             reinterpret_cast<const __half *>(a.knew) + koff;
-                        const float inv = 1.0f / a.cache_scale;
-                        const __half2 h = *reinterpret_cast<const __half2 *>(kp + w * 2);
-                        const float2 f = __half22float2(h);
-                        kb = fsh_half2_bits(__floats2half2_rn(
-                            e4m3_decode_bits(e4m3_encode_bits(f.x * inv)),
-                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv))));
+                        kb = fsh_half2_bits(
+                            *reinterpret_cast<const __half2 *>(kp + w * 2));
                     }
                     if (vsel == 0) {
                         const unsigned char *vp =
                             reinterpret_cast<const unsigned char *>(a.v) + voff;
                         const float2 f0 = e4m3x2_decode(
                             *reinterpret_cast<const unsigned short *>(vp + w * 2));
-                        vb = fsh_half2_bits(__floats2half2_rn(f0.x, f0.y));
+                        vb = fsh_half2_bits(__floats2half2_rn(
+                            f0.x * a.cache_scale, f0.y * a.cache_scale));
                     } else {
                         const __half *vp =
                             reinterpret_cast<const __half *>(a.vnew) + voff;
-                        const float inv = 1.0f / a.cache_scale;
-                        const __half2 h = *reinterpret_cast<const __half2 *>(vp + w * 2);
-                        const float2 f = __half22float2(h);
-                        vb = fsh_half2_bits(__floats2half2_rn(
-                            e4m3_decode_bits(e4m3_encode_bits(f.x * inv)),
-                            e4m3_decode_bits(e4m3_encode_bits(f.y * inv))));
+                        vb = fsh_half2_bits(
+                            *reinterpret_cast<const __half2 *>(vp + w * 2));
                     }
                 } else {
                     // fp8 operands, no cache: K/V bytes are fp8 too.
@@ -1485,7 +1683,7 @@ __device__ __forceinline__ void attn_flash_body(
         // PV (~2700 cycles) to complete, and the next iteration's STS is the
         // only consumer.
         if (fast_stage) {
-            if constexpr (MODE == 3 || MODE == 0) {
+            if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
                 const int tn = t0 + ATTN_FLASH_BC;
                 if (tn < j_end) stage_load(tn);
             }
@@ -1504,7 +1702,8 @@ __device__ __forceinline__ void attn_flash_body(
         const int lim_first =
             a.causal ? ((a.L - a.qrows) + row0) : 0x7fffffff;
         const bool fast_sm =
-            (MODE == 3 || MODE == 0) && !a.has_mask &&
+            (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) &&
+            !a.has_mask &&
             valid0 && valid1 && row0 + ATTN_FLASH_BR <= a.qrows &&
             t0 + ATTN_FLASH_BC <= j_end &&
             t0 + ATTN_FLASH_BC <= lim_first;

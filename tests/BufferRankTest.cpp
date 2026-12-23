@@ -3814,25 +3814,14 @@ bool brt_attention_nvfp4_case(int H, int D, int S0, int S1, int rep,
         brt_fill(Vi, vn.to(opt.dtype()));
         brt_upload(Vi, d);
 
-        // Reference over [quantized history | fresh fp16 rows]. A round the
-        // CUDA decode kernel serves appends the fresh rows to the cache before
-        // reading them and therefore reads its own quantization, so it is
-        // compared against the quantized fresh rows as well.
-        const bool cuda_round =
-            r == 1 && route1 != nullptr &&
-            std::string(route1).rfind("cuda_", 0) == 0;
-        auto Ke = cuda_round
-                      ? kq.index({Slice(), Slice(), Slice(0, kv)})
-                      : torch::cat(
-                            {kq.index({Slice(), Slice(), Slice(0, past_len)}),
-                             kn},
-                            2);
-        auto Ve = cuda_round
-                      ? vq.index({Slice(), Slice(), Slice(0, kv)})
-                      : torch::cat(
-                            {vq.index({Slice(), Slice(), Slice(0, past_len)}),
-                             vn},
-                            2);
+        // Reference over [quantized history | fresh fp16 rows]. Both the
+        // Vulkan kernels and the CUDA decode kernel read fresh rows raw as
+        // fp16 for this round's attention and encode them only when appending
+        // to the cache, so the reference is the same on every route.
+        auto Ke = torch::cat(
+            {kq.index({Slice(), Slice(), Slice(0, past_len)}), kn}, 2);
+        auto Ve = torch::cat(
+            {vq.index({Slice(), Slice(), Slice(0, past_len)}), vn}, 2);
         auto qf = q.to(torch::kFloat32);
         auto ref = torch::zeros({1, H, S, D});
         for (int gk = 0; gk < Hkv; ++gk) {
@@ -3981,6 +3970,21 @@ TEST(BufferRankTest, AttentionFp8Cache) {
     }
     EXPECT_TRUE(brt_attention_nvfp4_case(8, 128, 1024, 1, 2, true, true,
                                          0.004f, true, cuda_route8));
+    // Multi-row (S > 1) rounds over an in-place E4M3 cache now share the CUDA
+    // flash route with decode: the CUDA MODE 1 entry matches the Vulkan
+    // contract (history decoded * cache_scale in-kernel, fresh rows raw fp16
+    // for this round and encoded only when appended), so both a prefill and a
+    // chunked prefill take cuda_flash_fp8 when the device has the entries.
+    const char *cuda_flash_route = nullptr;
+    if (vkop::cuda::attn_decode_fp8_available(d.dev.get()) &&
+        vkop::cuda::attn_flash_available(d.dev.get()) &&
+        vkop::cuda::attn_decode_eligible(d.dev.get(), 16, 8, 428, 128)) {
+        cuda_flash_route = "cuda_flash_fp8";
+    }
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 300, 128, 2, true, true,
+                                         0.004f, true, cuda_flash_route));
+    EXPECT_TRUE(brt_attention_nvfp4_case(16, 128, 300, 128, 2, false, true,
+                                         0.01f, true, cuda_flash_route));
 }
 
 // The NVFP4 cache's format contract: head_dim a multiple of 64 and a positive

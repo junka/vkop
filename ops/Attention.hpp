@@ -2869,13 +2869,12 @@ class AttentionBuffer : public BufferFactory {
             if (pc.inplace == 0 || pc.src_stride <= 0) return false;
             if (kv_past > pc.src_stride) return false;
             if (v_combined_ && v_combined_stride_ <= 0) return false;
-            if (cache_f8) {
-                // The CUDA MODE 1 entry round-trips fresh rows through the E4M3
-                // codec for this round's attention too, while Vulkan reads
-                // fresh rows as raw fp16. That difference is only accepted for
-                // S == 1 decode (the prefill rounds must stay Vulkan).
-                if (seq != 1) return false;
-            }
+            // CUDA MODE 1 matches the Vulkan kernels' fp8-cache contract:
+            // history rows are decoded and multiplied by cache_scale in the
+            // kernel, fresh rows are read raw as fp16 for this round (and
+            // encoded only when appended), and a.scale/a.vscale carry no
+            // cache_scale. That makes S > 1 prefill rounds safe on the same
+            // route as S == 1 decode.
             if (pc.paged != 0) {
                 if (paged_ == 0) return false;
                 if (!page_view_ || !page_view_->hasDeviceAddress()) return false;
@@ -3021,8 +3020,8 @@ class AttentionBuffer : public BufferFactory {
                 if (cache_f8) {
                     a.cache_fp8 = 1;
                     a.cache_scale = pc.cache_scale;
-                    a.scale = scale_ * pc.cache_scale;
-                    a.vscale = pc.cache_scale;
+                    a.scale = scale_;
+                    a.vscale = 1.0f;
                 } else {
                     a.cache_fp8 = 0;
                     a.cache_scale = 1.0f;
@@ -3044,10 +3043,10 @@ class AttentionBuffer : public BufferFactory {
                     a.hpitch = (int)hpitch_bytes;
                     a.cache_fp8 = 1;
                     a.cache_scale = pc.cache_scale;
-                    // the decoded raw bytes need cache_scale on both the score
-                    // and the V product; fold it into the two factors.
-                    a.scale = scale_ * pc.cache_scale;
-                    a.vscale = pc.cache_scale;
+                    // History decode applies cache_scale in-kernel; fresh rows
+                    // are raw fp16 for this round. a.scale/a.vscale stay raw.
+                    a.scale = scale_;
+                    a.vscale = 1.0f;
                 } else {
                     const long hpitch_elems = cap_rows * head_dim;
                     a.v = a.k + (VkDeviceAddress)((long)kv_heads * hpitch_elems *

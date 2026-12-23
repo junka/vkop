@@ -662,6 +662,144 @@ TEST(CudaAttnRowFlash, Fp8OperandsFlashAndRow) {
     run(8, false, false, "cuda_row_fp8");
 }
 
+// fp8 (E4M3) S > 1 cache over multiple in-place rounds: history is quantified
+// E4M3 bytes decoded and scaled by cache_scale in-kernel, fresh rows are raw
+// fp16 for this round and encoded only when appended. The flash entry serves
+// both prefill and chunked rounds (row pinned with flash=0). The reference is
+// built over [quantized history | raw fresh rows], exactly the Vulkan contract.
+TEST(CudaAttnRowFlash, Fp8CacheFlashAndRow) {
+    Env e;
+    const int H = 16, Hkv = 8, D = 128, rep = H / Hkv;
+    (void)rep;
+    if (!cuda_attn_ok(e, H, Hkv, 428) ||
+        !vkop::cuda::attn_decode_fp8_available(e.dev.get())) {
+        GTEST_SKIP() << "no CUDA fp8 attention entry";
+    }
+    const float scale = 1.0f / std::sqrt(float(D));
+    const float g = 0.004f;
+    auto opt = torch::TensorOptions().dtype(torch::kFloat16);
+    using torch::indexing::Slice;
+
+    auto enc = [](float x) -> unsigned char {
+        const int sign = (x < 0.0F) ? 0x80 : 0;
+        float a = std::fabs(x);
+        if (a == 0.0F) return static_cast<unsigned char>(sign);
+        if (a >= 448.0F) return static_cast<unsigned char>(sign | 0x7E);
+        int ex = static_cast<int>(std::floor(std::log2(a)));
+        ex = std::max(-6, std::min(8, ex));
+        double step = std::ldexp(1.0, ex - 3 > -6 ? ex - 3 : -9);
+        double q = std::round(double(a) / step) * step;
+        if (q >= 448.0) return static_cast<unsigned char>(sign | 0x7E);
+        int ef, mant;
+        if (q < std::ldexp(1.0, -6)) {
+            ef = 0;
+            mant = static_cast<int>(std::round(q / std::ldexp(1.0, -9)));
+            if (mant > 7) { ef = 1; mant = 0; }
+        } else {
+            ef = ex + 7;
+            mant = static_cast<int>(
+                std::round((q / std::ldexp(1.0, ex) - 1.0) * 8.0));
+            if (mant > 7) { ef++; mant = 0; }
+        }
+        return static_cast<unsigned char>(sign | ((ef & 0xf) << 3) | (mant & 7));
+    };
+    auto dec = [](unsigned char c) -> double {
+        const int ex = (c >> 3) & 0xf, m = c & 7;
+        double v = ex == 0 ? std::ldexp(double(m) / 8.0, -6)
+                           : std::ldexp(1.0 + m / 8.0, ex - 7);
+        return (c & 0x80) ? -v : v;
+    };
+
+    auto run = [&](int S0, int S1, bool causal, bool use_flash) {
+        const int kv_total = S0 + S1;
+        auto kf = torch::randn({1, Hkv, kv_total, D}, opt);
+        auto vf = torch::randn({1, Hkv, kv_total, D}, opt);
+        auto kq = torch::zeros_like(kf), vq = torch::zeros_like(vf);
+        for (int h = 0; h < Hkv; ++h)
+            for (int j = 0; j < kv_total; ++j)
+                for (int d = 0; d < D; ++d) {
+                    const float kv_ = kf[0][h][j][d].item<float>();
+                    const float vv_ = vf[0][h][j][d].item<float>();
+                    kq.index_put_({0, h, j, d},
+                                  float(dec(enc(kv_ / g))) * g);
+                    vq.index_put_({0, h, j, d},
+                                  float(dec(enc(vv_ / g))) * g);
+                }
+
+        auto past = std::make_shared<Tensor<int8_t>>(
+            std::vector<int>{1, 2, Hkv, 0, D});
+        past->resize(std::vector<int>{1, 2, Hkv, kv_total, D});
+        past->preallocate_buffer(
+            e.dev, static_cast<std::size_t>(2) * Hkv * kv_total * D);
+        past->toGPU();
+        past->resize(std::vector<int>{1, 2, Hkv, 0, D});
+        auto pres = std::make_shared<Tensor<int8_t>>(
+            std::vector<int>{1, 2, Hkv, 0, D});
+        pres->alias_gpu_buffer(*past);
+
+        const int rounds[2] = {S0, S1};
+        const char *tags[2] = {
+            use_flash ? "cuda_flash_fp8" : "cuda_row_fp8",
+            (S1 == 1) ? "cuda_decode_fp8"
+            : use_flash ? "cuda_flash_fp8"
+                        : "cuda_row_fp8"};
+        for (int r = 0; r < 2; ++r) {
+            const int Sr = rounds[r];
+            const int past_len = (r == 0) ? 0 : S0;
+            const int kv = past_len + Sr;
+            auto q = torch::randn({1, H, Sr, D}, opt);
+            auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                          .contiguous();
+            auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                          .contiguous();
+            auto Qi =
+                std::make_shared<Tensor<uint16_t>>(std::vector<int>{1, H, Sr, D});
+            fill_half(Qi, q);
+            upload_half(Qi, e);
+            auto Ki = std::make_shared<Tensor<uint16_t>>(
+                std::vector<int>{1, Hkv, Sr, D});
+            fill_half(Ki, kn);
+            upload_half(Ki, e);
+            auto Vi = std::make_shared<Tensor<uint16_t>>(
+                std::vector<int>{1, Hkv, Sr, D});
+            fill_half(Vi, vn);
+            upload_half(Vi, e);
+            past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+
+            auto Ke = torch::cat(
+                {kq.index({Slice(), Slice(), Slice(0, past_len)}), kn}, 2);
+            auto Ve = torch::cat(
+                {vq.index({Slice(), Slice(), Slice(0, past_len)}), vn}, 2);
+            auto ref = ref_attn(q, Ke, Ve, H, Hkv, Sr, kv, D, scale, causal);
+
+            auto Y = out_half({1, H, Sr, D}, e);
+            char gs[32];
+            std::snprintf(gs, sizeof(gs), "%.9g", g);
+            auto op = make_op(e, true, {{"scale", std::to_string(scale)},
+                                        {"num_heads", std::to_string(H)},
+                                        {"num_kv_heads", std::to_string(Hkv)},
+                                        {"causal", causal ? "1" : "0"},
+                                        {"has_cache", "1"},
+                                        {"cache_scale", gs},
+                                        {"flash", use_flash ? "1" : "0"}});
+            op->onExecute({Qi, Ki, Vi, past}, {Y, pres}, 0);
+            submit(e, op.get());
+            EXPECT_EQ(op->route_tag(), tags[r])
+                << "S0=" << S0 << " S1=" << S1 << " round " << r
+                << " use_flash=" << use_flash;
+            Y->copyToCPU(e.cmdpool);
+            EXPECT_LT(max_abs_diff(Y, ref.to(opt.dtype()).to(torch::kFloat32)),
+                      3e-2f)
+                << "S0=" << S0 << " S1=" << S1 << " round " << r
+                << " use_flash=" << use_flash;
+        }
+    };
+    run(300, 128, true, true);
+    run(300, 128, false, true);
+    run(130, 1, true, true);
+    run(8, 130, false, false);
+}
+
 // Replay / fingerprint contract of the CUDA route. The CUDA launch bakes every
 // per-round value into its kernel arguments, so a per-op CACHED replay must
 // only hit when those arguments are byte-identical; a changing L / kv_past /
