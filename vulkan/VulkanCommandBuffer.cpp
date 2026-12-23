@@ -36,12 +36,22 @@ thread_local std::function<void(core::ITensor &)>
     VulkanCommandBuffer::pre_readback_hook = nullptr;
 
 void VulkanCommandBuffer::pipelineBarrier(bool order_transfer_writes) {
-    // Narrow barrier: the graph segment only ever issues compute shader
-    // dispatches + vkCmdCopyBuffer/vkCmdUpdateBuffer/image transfer. We do
-    // NOT emit graphics, raytrace, host-copy or indirect-dispatch reads
-    // between levels (indirect dispatch dimensions are baked at build time).
-    // COMPUTE_SHADER|TRANSFER + SHADER|TRANSFER access is the tightest safe
-    // scope and cuts ~0.2 ms/barrier from the 980-level decode loop.
+    // Narrow barrier: the graph segment only issues compute shader dispatches,
+    // vkCmdDispatchIndirect (Attention's flash/row/split routines read their
+    // grid from the device-local RoundState buffer) and
+    // vkCmdCopyBuffer/vkCmdUpdateBuffer/image transfers. We do NOT emit
+    // graphics, raytrace or host-copy work between levels.
+    //
+    // DRAW_INDIRECT / INDIRECT_COMMAND_READ must be in scope on both sides:
+    // the dst side orders the state-buffer copy (or any prior writer) before
+    // the next level's vkCmdDispatchIndirect grid read; the src side orders a
+    // prior level's indirect read before a later writer reuses that buffer.
+    // Measured on MiniMax-H3 with ALAP + activation reuse: a schedule that
+    // reuses buffers across levels produced nondeterministic outputs until
+    // this scope was added (bit-exact vs the VKOP_ACTIVATION_REUSE=0 reference
+    // after). COMPUTE_SHADER|TRANSFER|DRAW_INDIRECT + SHADER|TRANSFER|INDIRECT
+    // access is still far tighter than ALL_COMMANDS and kept the ~0.01 ms/
+    // barrier cost of the 980-level decode loop.
     VkMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     barrier.pNext = nullptr;
@@ -49,21 +59,19 @@ void VulkanCommandBuffer::pipelineBarrier(bool order_transfer_writes) {
         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
                             VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_READ_BIT;
+                            VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     // Activation reuse hands a buffer to a later level's writer, which may be
     // a vkCmdUpdateBuffer/copy (write-after-write through a transfer).
     if (order_transfer_writes)
         barrier.dstAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(
-        m_commandBuffer_,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0, 1, &barrier, 0, nullptr, 0, nullptr);
-    barrier_track_global(
-        m_commandBuffer_,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        barrier.dstAccessMask);
+    const VkPipelineStageFlags stages =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    vkCmdPipelineBarrier(m_commandBuffer_, stages, stages, 0, 1, &barrier, 0,
+                         nullptr, 0, nullptr);
+    barrier_track_global(m_commandBuffer_, stages, stages,
+                         barrier.dstAccessMask);
 }
 
 void VulkanCommandBuffer::fullMemoryBarrier() {
