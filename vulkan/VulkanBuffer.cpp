@@ -42,6 +42,13 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
                      /*allow_buffer_device_address=*/true,
                      /*export_dmabuf=*/m_vdev_->allocate_exportable(),
                      memory_type_mask)) {
+        // The destructor does not run when a constructor throws: release the
+        // VkBuffer here so callers that retry allocation do not leak one
+        // handle per failed attempt.
+        if (m_buffer_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(m_vdev_->getLogicalDevice(), m_buffer_, nullptr);
+            m_buffer_ = VK_NULL_HANDLE;
+        }
         throw std::runtime_error(
             "vkop: vkAllocateMemory failed for a " +
             std::to_string(mem_requirements.size) + "-byte buffer (usage=" +
@@ -51,6 +58,11 @@ VulkanBuffer::VulkanBuffer(std::shared_ptr<VulkanDevice> &vdev,
     const VkResult bind_ret = vkBindBufferMemory(
         m_vdev_->getLogicalDevice(), m_buffer_, getMemory(), 0);
     if (bind_ret != VK_SUCCESS) {
+        // m_memory_ is freed by ~VulkanResource when this constructor throws.
+        if (m_buffer_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(m_vdev_->getLogicalDevice(), m_buffer_, nullptr);
+            m_buffer_ = VK_NULL_HANDLE;
+        }
         throw std::runtime_error(
             "vkop: vkBindBufferMemory failed (vkret=" +
             std::to_string(bind_ret) + ") for a " +

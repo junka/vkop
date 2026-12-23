@@ -5070,8 +5070,12 @@ double Runtime::Run() {
             if (!buffer) continue;
             // A sub-range view (Split/Slice/Gather zero-copy) borrows its
             // parent's VkBuffer; dropping the view object frees nothing.
-            const VulkanBuffer *root =
-                buffer->is_view_range() ? buffer->parent().get() : buffer.get();
+            // Walk the whole view chain: a zero-copy view of a pooled tensor
+            // has the pool root several levels up, and stopping at the
+            // immediate parent would skip its release and leak that buffer
+            // for the round.
+            const VulkanBuffer *root = buffer.get();
+            while (root && root->is_view_range()) root = root->parent().get();
             // A planned arena slot: the arena stays, the tensor lets go of
             // its view so it acquires (in the same order) next round.
             if (pool->is_arena(root)) {
@@ -6066,7 +6070,7 @@ double Runtime::Run() {
                     if (!b || !b->is_view_range()) continue;
                     const VulkanBuffer *r = b.get();
                     while (r->is_view_range()) r = r->parent().get();
-                    if (!activation_buffer_pool_->is_arena(r)) continue;
+                    if (!r || !activation_buffer_pool_->is_arena(r)) continue;
                     b.reset();
                     t->retire_activation_buffer();
                 }
@@ -6105,9 +6109,10 @@ double Runtime::Run() {
                     auto b = std::dynamic_pointer_cast<VulkanBuffer>(
                         t->gpu_buffer());
                     if (!b) continue;
-                    const VulkanBuffer *root =
-                        b->is_view_range() ? b->parent().get() : b.get();
-                    if (activation_buffer_pool_->owns(root) ||
+                    const VulkanBuffer *root = b.get();
+                    while (root && root->is_view_range())
+                        root = root->parent().get();
+                    if (!root || activation_buffer_pool_->owns(root) ||
                         !seen.insert(root).second)
                         continue;
                     std::string r =
