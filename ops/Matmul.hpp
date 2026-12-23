@@ -524,7 +524,6 @@ class MatMulBuffer : public BufferFactory {
         if (scratch_is_level_lease_) {
             scratch_.reset();
             scratch_bytes_ = 0;
-            scratch_host_visible_ = false;
             scratch_is_level_lease_ = false;
         }
     }
@@ -1039,8 +1038,8 @@ class MatMulBuffer : public BufferFactory {
     void execute_core(
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) {
-        // Host work here is only the split-K / down-act control header written
-        // through a HOST_COHERENT mapping, and even that is suppressed unless
+        // Host work here is only the split-K / down-act control header upload
+        // (a recorded vkCmdUpdateBuffer), and even that is suppressed unless
         // the cut actually changed. Default to "no host work" and flip it at
         // the two sites that really write; a segment holding a plain MatMul is
         // then replayable.
@@ -2468,17 +2467,19 @@ class MatMulBuffer : public BufferFactory {
                 scratch_ = pool->acquire_scratch(m_dev_, scratch_bytes,
                                                  /*host_visible=*/false);
                 scratch_bytes_ = scratch_bytes;
-                scratch_host_visible_ = false;
                 scratch_is_level_lease_ = true;
-            } else if (!scratch_ || scratch_bytes_ < scratch_bytes ||
-                       scratch_host_visible_) {
+            } else if (!scratch_ || scratch_bytes_ < scratch_bytes) {
                 scratch_ = std::make_shared<VulkanBuffer>(
                     m_dev_, scratch_bytes,
                     STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 scratch_bytes_ = scratch_bytes;
-                scratch_host_visible_ = false;
+                scratch_is_level_lease_ = false;
             }
+            // The product branch overwrites the same buffer's header words, so
+            // a later tiled_ks use of this buffer must restage its control
+            // header even if the shape matches the last ks round.
+            ks_words_.clear();
             objs_.emplace_back(scratch_);
         } else if (ks_n > 1) {
             // Tile-split-K: the deposit pass writes one fp32 MxN plane per K
@@ -2499,35 +2500,30 @@ class MatMulBuffer : public BufferFactory {
                      static_cast<size_t>(m) * static_cast<size_t>(n)) *
                 sizeof(float);
             if (!scratch_ || scratch_bytes_ < ks_bytes ||
-                !scratch_host_visible_) {
-                // Host-visible on purpose: words 0..KS_PART_OFF are a control
-                // header and slice table written from the CPU through
-                // getMappedMemory() below. On a discrete GPU that means system
-                // memory, which is fine for a few kilobytes of header -- the
-                // partials that follow are large, but this path is the
-                // tile-split-K fallback, not the cooperative-matrix product.
+                scratch_is_level_lease_) {
+                // Device-local, like every other scratch. The partials are
+                // M*N*ks_n*4 bytes of GPU traffic; a HOST_VISIBLE request with
+                // no DEVICE_LOCAL resolves to system memory on a discrete GPU,
+                // which made this path pay the whole product over PCIe
+                // (measured on L20: 44.7 ms vs ~0.1 ms at m=64, 2048x4096).
+                // The control header is staged with a recorded
+                // vkCmdUpdateBuffer instead of a mapped write (see below).
                 scratch_ = std::make_shared<VulkanBuffer>(
                     m_dev_, ks_bytes,
                     STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 scratch_bytes_ = ks_bytes;
-                scratch_host_visible_ = true;
+                scratch_is_level_lease_ = false;
                 ks_words_.clear();
             }
-            // Stage the control header. HOST_COHERENT host writes are visible
-            // to the device at the next submit without an explicit flush, and
-            // the dispatch reads them after any queued writes from earlier ops.
-            //
-            // The header and the slice table are staged HERE, at record time,
-            // not at the dispatch: a cached replay round re-runs the recorded
-            // commands but skips this function entirely, so a table written at
-            // the dispatch site would still be the recording round's cut. The
-            // cut is a function of the shape, so the two rounds agree -- but
-            // the buffer must already hold it when the replayed dispatch runs.
-            // Writing only on a real change keeps the cached path free.
-            if (auto *words =
-                    static_cast<uint32_t *>(scratch_->getMappedMemory())) {
+            // Stage the control header. The header and the slice table are
+            // staged HERE, at record time, not at the dispatch: vkCmdUpdateBuffer
+            // is recorded into the command buffer, so a cached replay round
+            // re-runs the upload together with the recorded dispatches even
+            // though this function is skipped then. The cut is a function of
+            // the shape, so the recording and replay rounds agree; writing only
+            // on a real change keeps the steady state to one vector compare.
+            {
                 std::vector<uint32_t> hdr;
                 hdr.reserve(ks_part_off);
                 hdr.push_back(0);
@@ -2544,16 +2540,13 @@ class MatMulBuffer : public BufferFactory {
                 if (hdr != ks_words_) {
                     ks_words_ = hdr;
                     set_did_host_work_last_round(true);
-                    for (size_t t = 0; t < hdr.size(); ++t) {
-                        words[t] = hdr[t];
-                    }
-                    // HOST_COHERENT makes the bytes device-visible without a
-                    // flush, but RenderDoc only reconstructs buffer contents
-                    // from map/unmap/flush events — without this the captured
-                    // header (and the indirect counts derived from it) replay
-                    // as stale/zero bytes.
-                    scratch_->flushMappedRange(0, hdr.size() * sizeof(uint32_t));
                 }
+                // Recorded unconditionally: this is a NEW command buffer each
+                // recording round (round 1 is the one kept and replayed), and
+                // vkCmdUpdateBuffer lives in the command buffer, not in a
+                // persistent host mapping. A replayed recording already
+                // carries the upload made when it was recorded.
+                stage_scratch_header(*scratch_, hdr);
             }
             objs_.emplace_back(scratch_);
         } else {
@@ -3553,17 +3546,17 @@ class MatMulBuffer : public BufferFactory {
                 const size_t da_words =
                     static_cast<size_t>(da_hdr) + da_up_words + da_dp_words;
                 if (!scratch_da_ || scratch_da_bytes_ < da_words) {
-                    // HOST_COHERENT, not DEVICE_LOCAL: the slice table is
-                    // written through the mapping below at RECORD time (a cached
-                    // replay round re-runs the recorded dispatches without
-                    // re-entering this function, so a table written at dispatch
-                    // time would still be the recording round's). The partials
-                    // live past the header in the same buffer.
+                    // Device-local like the tiled_ks scratch: the gate/up/down
+                    // partials are the bulk of the traffic and a HOST_VISIBLE
+                    // request lands in system memory on a discrete GPU. The
+                    // slice table is staged with a recorded vkCmdUpdateBuffer
+                    // below at RECORD time (a cached replay round re-runs the
+                    // recorded upload and dispatches without re-entering this
+                    // function).
                     scratch_da_ = std::make_shared<VulkanBuffer>(
                         m_dev_, da_words * sizeof(float),
                         STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                     scratch_da_bytes_ = da_words;
                     da_words_hdr_.clear();
                 }
@@ -3586,14 +3579,11 @@ class MatMulBuffer : public BufferFactory {
                     hdr[2] = 0;
                     hdr[3] = static_cast<uint32_t>(k_out);
                     if (hdr != da_words_hdr_) {
-                        if (auto *words = static_cast<uint32_t *>(
-                                scratch_da_->getMappedMemory())) {
-                            for (size_t t = 0; t < hdr.size(); ++t)
-                                words[t] = hdr[t];
-                            da_words_hdr_ = hdr;
-                            set_did_host_work_last_round(true);
-                        }
+                        da_words_hdr_ = hdr;
+                        set_did_host_work_last_round(true);
                     }
+                    // Recorded every recording round (see tiled_ks above).
+                    stage_scratch_header(*scratch_da_, hdr);
                 }
                 objs_.resize(9, nullptr);
                 // Binding 0 is the reduce pass's output; binding 3 is the
@@ -5887,7 +5877,14 @@ class MatMulBuffer : public BufferFactory {
         // out too: it is the number a 48-SM device is judged against, and
         // recomputing it by hand from q is how a 21%-occupancy launch looked
         // busy for weeks.
-        const int per_block_cols = r.wide ? 16 : 4;
+        // Columns per lane differ by route: the byte WIDE build packs 16 per
+        // lane (grid.x = UP_DIV(n/16, q)), while the fp16/4-bit WIDE builds
+        // and the byte 512-lane non-WIDE build pack 8/8/4 per block column
+        // (see the dispatch switch: kKsplitWide* is UP_DIV(n/8, q), the plain
+        // GEMV is UP_DIV(n/4, q)).
+        const bool byte_wide = route_snap_tag_ == "ksplit_w8wide" ||
+                               route_snap_tag_ == "ksplit_w8wide512";
+        const int per_block_cols = byte_wide ? 16 : (r.wide ? 8 : 4);
         const int gx =
             r.q > 0
                 ? UP_DIV((n / per_block_cols) + (n % per_block_cols != 0),
@@ -5945,6 +5942,27 @@ class MatMulBuffer : public BufferFactory {
         const int want = 256;
         const int n = (k_out + want - 1) / want;
         return n < 1 ? 1 : n;
+    }
+
+    // Stage a small control header into a DEVICE_LOCAL scratch with a
+    // recorded vkCmdUpdateBuffer. The update is baked into the command buffer,
+    // so a replayed recording re-runs it with the dispatches that read it.
+    // readBarrier pre-sets SHADER_READ so updateBuffer's restore barrier is a
+    // real TRANSFER_WRITE -> SHADER_READ visibility edge for the compute
+    // dispatch (the BDA tables use the same pattern). Chunked at the
+    // vkCmdUpdateBuffer limit (64 KiB) so an env-pinned split depth cannot
+    // trip the assert.
+    void stage_scratch_header(VulkanBuffer &buf,
+                              const std::vector<uint32_t> &hdr) {
+        constexpr VkDeviceSize kMaxUpdate = 65536;
+        const VkDeviceSize bytes = hdr.size() * sizeof(uint32_t);
+        buf.readBarrier(m_cmd_->get(), bytes, 0);
+        for (VkDeviceSize off = 0; off < bytes; off += kMaxUpdate) {
+            const VkDeviceSize n = std::min(kMaxUpdate, bytes - off);
+            buf.updateBuffer(m_cmd_->get(),
+                             reinterpret_cast<const char *>(hdr.data()) + off,
+                             n, off);
+        }
     }
 
     // Bind, push and dispatch one half of the tile-split-K pair. Same body as
@@ -6108,11 +6126,27 @@ class MatMulBuffer : public BufferFactory {
                   bool weight_4bit, bool weight_byte, bool act_bf16,
                   size_t scale_index, int rank_b, int batch, int m, int n,
                   int k, int group_size, int a_index) {
-        static const int min_rows = [] {
+        static const int env_min_rows = [] {
             const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
-            return e ? std::atoi(e) : 128;
+            return e ? std::atoi(e) : -1;
         }();
+        const core::DeviceProfile &prof =
+            core::device_profile_for(m_dev_->device_traits());
+        int min_rows = env_min_rows;
+        if (min_rows < 0) {
+            min_rows = prof.cuda_min_rows > 0 ? prof.cuda_min_rows : 128;
+        }
         const int rows = batch * m;
+        // Dense 16-bit (fp16/bf16) wide-N early entry: on a device whose
+        // non-coopmat GEMV and tile are both slower than the cp.async bridge
+        // from a handful of rows across wide projections (L20 m>=6, N>=4096),
+        // the bridge takes those shapes before the tile/GEMV fill-in. Gated
+        // on the profile and on the dense16 arm so the byte/4-bit arms (which
+        // the GEMV still wins there) keep min_rows.
+        const bool dense_wide_entry =
+            env_min_rows < 0 && prof.cuda_min_rows_wide > 0 &&
+            prof.cuda_wide_n > 0 && rows >= prof.cuda_min_rows_wide &&
+            n >= prof.cuda_wide_n;
         static const bool cuda_diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
         const bool supported = cuda::supported(m_dev_.get());
         // A is whichever slot the op resolved this round (see a_index in
@@ -6322,7 +6356,9 @@ class MatMulBuffer : public BufferFactory {
             (weight_4bit && !nvfp4 && !nib_grp) ||
             (transB_ && !tb_ok && !s8x8_ok && !f8x8_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
-            gelu_ || batch < 1 || (rows < min_rows && !f8x8_ok) || !supported) {
+            gelu_ || batch < 1 ||
+            (rows < min_rows && !f8x8_ok && !(dense_wide_entry && dense16)) ||
+            !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
             // reached (the shape/feature gates above are numerous).
@@ -7584,14 +7620,6 @@ class MatMulBuffer : public BufferFactory {
     matmul::GpuMatMulParam para_;
     std::shared_ptr<VulkanBuffer> scratch_;
     bool scratch_is_level_lease_ = false;
-    // Which placement class the CURRENT scratch_ belongs to. scratch_ is shared
-    // between the GEMM-product branch (device-local) and the tile-split-K
-    // branch (host-visible, because the CPU writes its control header), and
-    // both reuse it by "large enough". Without this flag a model that ran both
-    // would reuse the previous branch's buffer, and the K-split header write --
-    // vkMapMemory on a DEVICE_LOCAL allocation -- would return null and be
-    // skipped silently, leaving the fold pass a stale slice table.
-    bool scratch_host_visible_ = false;
     // SwiGLU-fold scratch: the split-K GEMV's fp32 partials. One 64x64-word
     // slot per (batch, output tile, K slice).
     std::shared_ptr<VulkanBuffer> scratch_da_;

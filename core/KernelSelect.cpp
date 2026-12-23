@@ -354,6 +354,29 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          p.attn_gqa_merge = true;
          p.dp4a_ktile32 = true;
          p.cache_resident_bytes = 96ull << 20;
+         // GEMV / CUDA launch (bench_matmul, gpu-med, 2026-12-22): 92 SMs
+         // want 64-128 blocks per slice on the WIDE GEMV kernels (see
+         // DeviceProfile's wide_q_floor / byte_wide_q8_max_n notes), and the
+         // wide-band fp16 tile crossover at m=7 measured 0.16 ms (2048x6144)
+         // / 0.31 ms (2048x12288) vs 0.057-0.086 ms on the CUDA bridge and
+         // 0.06-0.13 ms on the GEMV -> keep fp16 on the GEMV through m=8.
+         p.fp16_wide_min_m = 9;
+         p.wide_q_floor = 64;
+         p.wide_q_min = 8;
+         p.wide_q_floor_k = 4096;
+         p.wide_q_floor_n = 16384;
+         p.wide_q_max_mid = 16;
+         p.byte_wide_q8_max_n = 16384;
+         p.byte_ksplit512_max_n = 4096;
+         p.ksplit512_byte = true;
+         p.ksplit512_w8_wide = false;
+         p.ksplit512_floor = 64;
+         p.ksplit512_fp16_wide = true;
+         // CUDA bridge from the tiled band up (m >= 9), plus the dense
+         // fp16/bf16 wide-N entry at m >= 6 (N >= 4096). See DeviceProfile.
+         p.cuda_min_rows = 9;
+         p.cuda_min_rows_wide = 6;
+         p.cuda_wide_n = 4096;
          return p;
      }()},
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
@@ -416,6 +439,8 @@ struct Ctx {
     bool wide_disabled = false;
     bool wide_forced = false;
     bool ks512 = false;
+    bool ks512_w8_wide = false;
+    bool ks512_fp16_wide = false;
     int tiled_min_m = 0;
     int ks_n = 0;
     // Profile value unless a knob overrides it; resolved once in make_ctx so
@@ -626,6 +651,11 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
     // its kernel reads B with unpackHalf2x16.
     c.ks512 = !kn.ksplit512_disabled &&
               (kn.ksplit512_enabled || (prof.ksplit512_byte && c.weight_byte));
+    c.ks512_w8_wide = c.ks512 &&
+                      (kn.ksplit512_enabled || prof.ksplit512_w8_wide);
+    c.ks512_fp16_wide =
+        !kn.ksplit512_disabled && !c.weight_byte && !c.weight_4bit &&
+        (kn.ksplit512_enabled || prof.ksplit512_fp16_wide);
     return c;
 }
 
@@ -1318,13 +1348,21 @@ bool tiled_applies(const Ctx &c) { return c.tiled; }
 bool w8_wide_ok(const Ctx &c) {
     // The WIDE (16 columns/lane) kernels read [batch, K, N] only, so a transB
     // byte weight must not reach them; it takes the 4-column split-K form.
+    // A profile may also keep a narrow band on the non-WIDE 512-lane kernel
+    // (byte_ksplit512_max_n): L20 m=1-2, N<=4096 measured faster there.
+    const bool narrow512 =
+        c.ks512 && c.av->ksplit512 && !c.wide_forced &&
+        c.prof->byte_ksplit512_max_n > 0 &&
+        c.s->batch * c.s->m <= 2 &&
+        c.s->n <= c.prof->byte_ksplit512_max_n;
     return c.ksplit_ok && !c.ksplit_transb && !c.wide_disabled &&
-           c.weight_byte && (c.s->n % 16 == 0) &&
+           !narrow512 && c.weight_byte && (c.s->n % 16 == 0) &&
            (c.wide_forced || c.s->n >= c.wide_thr_byte);
 }
 
 bool ksplit_w8_wide512_applies(const Ctx &c) {
-    return w8_wide_ok(c) && c.ks512 && c.av->w8_wide && c.av->w8_wide512;
+    return w8_wide_ok(c) && c.ks512_w8_wide && c.av->w8_wide &&
+           c.av->w8_wide512;
 }
 
 bool ksplit_w8_wide_applies(const Ctx &c) {
@@ -1348,7 +1386,7 @@ bool fp16_wide_ok(const Ctx &c) {
 }
 
 bool ksplit_wide512_applies(const Ctx &c) {
-    return fp16_wide_ok(c) && c.ks512 && c.av->ksplit512;
+    return fp16_wide_ok(c) && c.ks512_fp16_wide && c.av->ksplit512;
 }
 
 bool ksplit_wide_applies(const Ctx &c) { return fp16_wide_ok(c); }
@@ -1657,7 +1695,13 @@ void q_plain(Ctx &c) {
         // Upper bound only: a pin may still ask for a SMALLER q (more blocks).
         q = std::min(q, 8);
     }
-    while (q > 4 && up_div(c.s->n / 4, q) < 32) {
+    // The 512-lane build may carry a higher m=1 block floor (DeviceProfile).
+    int floor = 32;
+    if (c.ks512 && c.av->ksplit512 && c.s->batch * c.s->m == 1 &&
+        c.prof->ksplit512_floor > 0) {
+        floor = c.prof->ksplit512_floor;
+    }
+    while (q > 4 && up_div(c.s->n / 4, q) < floor) {
         q /= 2;
     }
     c.q = q;
@@ -1674,9 +1718,27 @@ void q_fp16_wide(Ctx &c) {
         if (c.weight_4bit && c.prof->quant_wide_q_max > 0) {
             q = std::min(q, c.prof->quant_wide_q_max);
         }
-    }
-    while (q > 4 && up_div(c.s->n / 8, q) < 32) {
-        q /= 2;
+        // A device may ask for more blocks per slice on the moderate
+        // K/N band (DeviceProfile::wide_q_floor).
+        const DeviceProfile &p = *c.prof;
+        const bool mid_floor =
+            p.wide_q_floor > 0 && c.s->batch * c.s->m == 1 &&
+            (p.wide_q_floor_k <= 0 || c.s->k <= p.wide_q_floor_k) &&
+            (p.wide_q_floor_n <= 0 || c.s->n <= p.wide_q_floor_n);
+        if (mid_floor) {
+            if (p.wide_q_max_mid > 0) {
+                q = std::min(q, p.wide_q_max_mid);
+            }
+            const int minq =
+                (p.wide_q_min > 0 && !c.weight_4bit) ? p.wide_q_min : 4;
+            while (q > minq && up_div(c.s->n / 8, q) < p.wide_q_floor) {
+                q /= 2;
+            }
+        } else {
+            while (q > 4 && up_div(c.s->n / 8, q) < 32) {
+                q /= 2;
+            }
+        }
     }
     c.q = q;
     c.wide = true;
@@ -1691,8 +1753,15 @@ void q_byte_wide(Ctx &c) {
         while (q > 4 && up_div(c.s->n / 16, q) < c.ksplit_floor) {
             q /= 2;
         }
-        // Deep K: fewer, longer K slices per column (DeviceProfile).
+        // Moderate-N shapes want more blocks than the floor's q gives on a
+        // many-SM part (DeviceProfile::byte_wide_q8_max_n). Only lowers q,
+        // never raises a narrow shape's q=4 (N=1024 q=4 0.0115 vs q=8 0.0152).
         const DeviceProfile &p = *c.prof;
+        if (p.byte_wide_q8_max_n > 0 && c.s->batch * c.s->m == 1 &&
+            c.s->n <= p.byte_wide_q8_max_n && q > 8) {
+            q = 8;
+        }
+        // Deep K: fewer, longer K slices per column (DeviceProfile).
         if (p.byte_wide_deep_k > 0 && c.s->k >= p.byte_wide_deep_k &&
             q < p.byte_wide_deep_q &&
             up_div(c.s->n / 16, p.byte_wide_deep_q) >= 2) {

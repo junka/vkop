@@ -352,6 +352,56 @@ struct DeviceProfile {
     // 4-bit WIDE GEMVs (the q search otherwise starts at 256 for a large N).
     // 0 = no bound.
     int quant_wide_q_max = 0;
+    // Block-count floor for the fp16 / 4-bit WIDE GEMV (0 = the built-in 32)
+    // and its minimum q (0 = built-in 4), applied at batch*m == 1 when
+    // K <= wide_q_floor_k and N <= wide_q_floor_n (0 = no limit). At m >= 2
+    // the extra row dimension already fills the device and the default
+    // launch measured better or tied (e.g. fp16 2048x6144 m=2 q=8 0.0230 vs
+    // q=16 0.0218; int8 2048x4096 m=4 q=4 0.0328 vs q=8 0.0218). L20 (92
+    // SMs) needs more blocks per slice than the 32-block default at m=1
+    // (bench_matmul, gpu-med, 2026-12-22):
+    //   fp16 wide: N=4096 q=8 (64 blocks) 0.0110 vs q=16 (32) 0.0131;
+    //     N=6144 q=8 (96) 0.0140 vs q=16 (48) 0.0146; N=8192 q=16 (64)
+    //     0.0158 vs q=32 (32) 0.0198; N=12288 q=16 (96) 0.0215 vs q=32 (48)
+    //     0.0228; N=16384 q=16 (128) 0.0243 vs q=64 (32) 0.0332; K=4096
+    //     N=4096 q=8 0.0164 vs q=16 0.0227; K=6144 N=2048 q=8 0.0174 vs
+    //     q=4 0.0245. N=2048 q=4 would be 0.0111 vs q=8 0.0099, hence
+    //     wide_q_min=8. Deep-K / huge-N shapes keep the old larger q
+    //     (8192x16384 q=64 0.371 vs q=16 0.383; 2048x65536 q=256 0.370 vs
+    //     q=16 0.384; lm_head q=256 0.860).
+    //   4-bit wide shares this search: 2048x4096 q=8 0.0117 vs q=16 0.0157
+    //     (int4), 0.0131 vs 0.0175 (nvfp4); 2048x16384 q=16 0.0230 vs q=64
+    //     0.0419; 4096x4096 q=8 0.0166 vs q=16 0.0244.
+    int wide_q_floor = 0;
+    int wide_q_min = 0;
+    int wide_q_floor_k = 0;
+    int wide_q_floor_n = 0;
+    // Cap q at this inside the floor region (0 = no cap). L20: 16 (the
+    // moderate-N optimum measured above; N=16384 q=32 0.0256 vs q=16 0.0243).
+    int wide_q_max_mid = 0;
+    // Byte WIDE GEMV: at batch*m == 1 cap q at 8 for N <= this (0 = off).
+    // L20 m=1: N=6144 q=8 0.0153 vs q=16 0.0222; N=8192 q=8 0.0155 vs q=16
+    // 0.0222; N=12288 q=8 0.0220 vs q=16 0.0228; N=16384 q=8 0.0217 vs
+    // q=32 0.0374. lm_head (N=151936) stays uncapped (q=128 0.444 vs q=256
+    // 0.458).
+    int byte_wide_q8_max_n = 0;
+    // Byte GEMV: route N <= this (and batch*m <= 2) to the non-WIDE 512-lane
+    // kernel instead of the byte WIDE one. L20 (ksplit512_byte on) m=1:
+    // N=1024 0.0085 vs WIDE 0.0115; N=2048 0.0103 vs 0.0118; N=4096 0.0116
+    // vs 0.0150; m=2: 0.0097/0.0116/0.0157 vs 0.0118/0.0131/0.0155.
+    int byte_ksplit512_max_n = 0;
+    // Block-count floor for the non-WIDE 512-lane fp16/byte GEMV at
+    // batch*m == 1 (0 = the built-in 32). L20: q=4/8/16 at N=1024/2048/4096
+    // (64 blocks) = 0.0085/0.0103/0.0116.
+    int ksplit512_floor = 0;
+    // Allow the 512-lane byte WIDE kernel (kKsplitW8Wide512). Default true;
+    // L20 turns it off so its byte WIDE shapes keep the 256-lane build (the
+    // 512-lane wide build is equal or behind at N>=6144 for its q values).
+    bool ksplit512_w8_wide = true;
+    // Allow the 512-lane fp16 WIDE kernel (kKsplitWide512). L20 measured a
+    // small win (2048x2048 0.0093 vs 0.0097, 2048x12288 0.0204 vs 0.0215,
+    // 6144x2048 0.0161 vs 0.0171). Off by default; only wide fp16.
+    bool ksplit512_fp16_wide = false;
     // Stage 32 k per step in the 64-row DP4A prefill tile instead of 16. The
     // choice is a device property, not a source constant: 32 halves the
     // barrier count for 4.6 KB more shared (10.1 -> 14.7 KB on that tile).
@@ -558,6 +608,38 @@ struct DeviceProfile {
     // two are separate modules at all. Off by default: only a part that
     // measured a win turns it on.
     bool attn_gqa_merge = false;
+
+    // Minimum batch*m for the CUDA bridge's GEMM arm (ops/Matmul.hpp
+    // try_cuda; VKOP_CUDA_MIN_ROWS still overrides when set). 0 = the op's
+    // built-in 128, the prefill-only policy every device shipped with.
+    //
+    // On a device whose Vulkan non-coopmat prefill tile is slow, the
+    // cp.async bridge wins far earlier than 128 rows. Measured on L20
+    // (bench_matmul, gpu-med, 2048x4096 unless noted), CUDA vs the Vulkan
+    // route the selector would otherwise take:
+    //   fp16  m=9..127: tiled_ks 0.111-0.160 ms -> cuda_f16_sk 0.041-0.047 ms
+    //         (m=120 0.1597 -> 0.0474, 3.4x; N=12288 m=16 0.303 -> 0.085)
+    //   int8  m=16: tiled 0.152 -> cuda_s8 0.048 (3.2x)
+    //   int4  m=16: tiled 0.116 -> cuda_int4 0.049 (2.4x)
+    //   nvfp4 m=16: tiled 0.134 -> cuda_nvfp4 0.078 (1.7x)
+    // Below 9 rows the split-K GEMV already wins (int8 m=8 0.029 vs 0.046,
+    // fp16 m=5 0.030 vs 0.041), and L20's tiled_min_m is 9, so 9 is the
+    // crossover between those two bands.
+    //
+    // The dense fp16/bf16 arm has a second, wide-N early entry: at rows >=
+    // cuda_min_rows_wide (6) with N >= cuda_wide_n (4096) it beats both the
+    // GEMV and the tile on L20 (bench_matmul, gpu-med):
+    //   m=6: 2048x4096 cuda 0.041 vs GEMV 0.043-0.053; 2048x6144 0.049 vs
+    //        0.058; 2048x12288 0.086 vs 0.110
+    //   m=7/8: 4096x4096 0.060-0.069 vs GEMV 0.097-0.110; 8192x8192 0.209 vs
+    //        0.379; 8192x16384 0.439 vs 0.815
+    // At m=5 it loses the narrow shapes (2048x4096 0.041 vs 0.033) and at
+    // N<=4096 the GEMV holds through m=8 (2048x2048 m=7/8 ~0.032 vs 0.034),
+    // so both gates stay. byte/4-bit arms stay on the GEMV through m=8
+    // (int8 2048x12288 m=7 0.066 vs cuda 0.088; int4 0.072 vs 0.091).
+    int cuda_min_rows_wide = 0;
+    int cuda_wide_n = 0;
+    int cuda_min_rows = 0;
 };
 
 // First matching row wins; the last row is the generic default.

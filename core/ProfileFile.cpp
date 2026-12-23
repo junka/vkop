@@ -187,12 +187,25 @@ const char *const kKnownColumns[] = {
     "byte_wide_deep_k",
     "byte_wide_deep_q",
     "quant_wide_q_max",
+    "wide_q_floor",
+    "wide_q_min",
+    "wide_q_floor_k",
+    "wide_q_floor_n",
+    "wide_q_max_mid",
+    "byte_wide_q8_max_n",
+    "byte_ksplit512_max_n",
+    "ksplit512_floor",
+    "ksplit512_w8_wide",
+    "ksplit512_fp16_wide",
     "coop_i8_min_m",
     "coop_big_geo",
     "coop_wide_geo",
     "coop_shared_stride_align",
     "attn_split_target_wgs",
     "attn_flash_min_rows",
+    "cuda_min_rows",
+    "cuda_min_rows_wide",
+    "cuda_wide_n",
 };
 
 bool is_known_column(const std::string &name) {
@@ -369,6 +382,14 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
             {"byte_wide_deep_k", &row.profile.byte_wide_deep_k},
             {"byte_wide_deep_q", &row.profile.byte_wide_deep_q},
             {"quant_wide_q_max", &row.profile.quant_wide_q_max},
+            {"wide_q_floor", &row.profile.wide_q_floor},
+            {"wide_q_min", &row.profile.wide_q_min},
+            {"wide_q_floor_k", &row.profile.wide_q_floor_k},
+            {"wide_q_floor_n", &row.profile.wide_q_floor_n},
+            {"wide_q_max_mid", &row.profile.wide_q_max_mid},
+            {"byte_wide_q8_max_n", &row.profile.byte_wide_q8_max_n},
+            {"byte_ksplit512_max_n", &row.profile.byte_ksplit512_max_n},
+            {"ksplit512_floor", &row.profile.ksplit512_floor},
             {"coop_i8_min_m", &row.profile.coop_i8_min_m},
             {"coop_big_geo", &row.profile.coop_big_geo},
             {"coop_wide_geo", &row.profile.coop_wide_geo},
@@ -376,6 +397,9 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
              &row.profile.coop_shared_stride_align},
             {"attn_split_target_wgs", &row.profile.attn_split_target_wgs},
             {"attn_flash_min_rows", &row.profile.attn_flash_min_rows},
+            {"cuda_min_rows", &row.profile.cuda_min_rows},
+            {"cuda_min_rows_wide", &row.profile.cuda_min_rows_wide},
+            {"cuda_wide_n", &row.profile.cuda_wide_n},
         };
         for (const IntColumn &col : int_columns) {
             const std::string v = cell(col.name);
@@ -403,6 +427,22 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
                 return fail(lineno, "bad ksplit512_byte '" + value + "'");
             }
             row.profile.ksplit512_byte = b;
+        }
+        const char *bool_cols[] = {"ksplit512_w8_wide", "ksplit512_fp16_wide"};
+        bool *bool_slots[] = {&row.profile.ksplit512_w8_wide,
+                              &row.profile.ksplit512_fp16_wide};
+        for (int i = 0; i < 2; ++i) {
+            value = cell(bool_cols[i]);
+            if (value.empty()) {
+                continue;
+            }
+            bool b = false;
+            if (!parse_bool(value, &b)) {
+                return fail(lineno,
+                            std::string("bad ") + bool_cols[i] + " '" + value +
+                                "'");
+            }
+            *bool_slots[i] = b;
         }
 
         table.rows.push_back(std::move(row));
