@@ -1336,6 +1336,13 @@ __device__ __forceinline__ void attn_flash_body(
         }
     }
 
+    // bf16 fast path: warps 0-3 (lead) and 4-7 (lag) run their QK phases
+    // staggered by one named barrier so the tensor pipe is never left idle
+    // while one half of the warps does softmax/staging. The lead group
+    // arrives on barrier 1 right after its QK; the lag group waits there
+    // before starting its own. Every warp still meets the trailing
+    // __syncthreads() each tile, which also retires barrier 1 for reuse.
+    const bool qk_stagger = MODE == 3 && fast_stage;
     for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {
@@ -1444,6 +1451,8 @@ __device__ __forceinline__ void attn_flash_body(
         }
         }
         __syncthreads();
+        if (qk_stagger && warp >= 4)
+            asm volatile("bar.sync 1, 256;" ::: "memory");
 
         // ---- QK^T: scores m16 x BC ----
         float sc[ATTN_FLASH_BC / 8][4];
@@ -1464,6 +1473,9 @@ __device__ __forceinline__ void attn_flash_body(
                 fsh_mma<MODE>(sc[j], qf[kk], b);
             }
         }
+
+        if (qk_stagger && warp < 4)
+            asm volatile("bar.arrive 1, 256;" ::: "memory");
 
         // Issue the NEXT tile's K/V loads here, after QK. Issued before QK
         // (as the first version did), ptxas gave the prefetch LDGs the same
