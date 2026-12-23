@@ -63,9 +63,10 @@
 #define MINBLK 2
 #endif
 // The byte-weight body needs three shared tiles per stage (A fp16, B raw
-// bytes, B dequantized fp16), so a stage is 20 KiB and its stage count is its
-// own knob: 3 stages = 60 KiB (b3's 99 KiB opt-in, but only 1 CTA/SM), 2 = 40
-// KiB (fits a 48 KiB-class device and 2 CTA/SM). Default 2.
+// bytes, B dequantized fp16), so a stage is 20 KiB. Its loop is a one-barrier
+// pipeline with NA_SLOTS_B = BSTAGES + 1 A slots (see gemm_byte_body), so
+// default 2 is 3*8K + 2*4K + 2*8K = 48 KiB (fits the in-command-buffer route
+// and 2 CTA/SM); 3 would be 72 KiB (1 CTA/SM). Default 2.
 #ifndef BSTAGES
 #define BSTAGES 2
 #endif
@@ -665,6 +666,12 @@
 #define NT (WTN / 8)
 #define SA_STAGE (BM * BK)
 #define SB_STAGE (BK * BN)
+// Byte body: A(8K) + B_raw(4K) + B_fp16(8K) per stage, one-barrier pipeline
+// with NA_SLOTS_B = BSTAGES + 1 A slots (see gemm_byte_body). Default
+// BSTAGES=2 is 3*8K + 2*4K + 2*8K = 48 KiB, the in-command-buffer cap.
+#define NA_SLOTS_B (BSTAGES + 1)
+#define BYTE_SMEM_BYTES                                                        \
+    (NA_SLOTS_B * SA_STAGE * 2 + BSTAGES * (SB_STAGE + SB_STAGE * 2))
 #define SMEM_BYTES ((SA_STAGE + SB_STAGE) * STAGES * 2)
 // The WS barriers are STATIC shared, not carved out of the dynamic ring. That
 // is not a style choice: the in-command-buffer CUDA-launch route (NVX/NV)
@@ -732,7 +739,7 @@ static_assert(EPI_SPLIT >= 1 && BM % EPI_SPLIT == 0,
 #define SMEM_REQ_BYTES SMEM_BYTES
 static_assert(EPI_BYTES <= SMEM_BYTES, "epilogue scratch must fit the pipeline smem");
 #endif
-static_assert(EPI_BYTES <= BSTAGES * (SA_STAGE * 2 + SB_STAGE + SB_STAGE * 2),
+static_assert(EPI_BYTES <= BYTE_SMEM_BYTES,
               "epilogue scratch must fit the byte body's smem");
 
 // L2HINT adds the L2 prefetch-size qualifier to every cp.async. cuBLAS's loop
@@ -2728,8 +2735,11 @@ extern "C" __global__ void vkop_gemm_bf16_red(const float *__restrict__ Ws,
 // The 8-bit mma (m16n8k32) is NOT used and is the wrong tool here: it needs
 // both operands 8-bit, and the activation is fp16. See the README.
 //
-// smem per stage = A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB; 3 stages = 60 KiB
-// (fits b3's 99 KiB opt-in; for a 48 KiB-class device use STAGES=2 = 40 KiB).
+// smem per stage = A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB. The loop is a
+// one-barrier pipeline (see the loop comment in gemm_byte_body): the A ring
+// needs NA_SLOTS_B = BSTAGES + 1 slots so the cp.async prefetch of stage n+1
+// and the MMA of stage n-1 stay live at once while the B rings (raw and
+// dequantized) take BSTAGES slots (BYTE_SMEM_BYTES above).
 enum { kFmtS8 = 0, kFmtE4M3 = 1, kFmtE5M2 = 2 };
 
 __device__ __forceinline__ float deq_byte(int fmt, unsigned char b) {
@@ -2767,9 +2777,12 @@ __device__ __forceinline__ void gemm_byte_body(
     char *base = reinterpret_cast<char *>(smem_raw);
     E *sA = reinterpret_cast<E *>(base);
     unsigned char *sBraw = reinterpret_cast<unsigned char *>(
-        base + (size_t)BSTAGES * SA_STAGE * 2);
+        base + (size_t)NA_SLOTS_B * SA_STAGE * 2);
     E *sB = reinterpret_cast<E *>(
-        base + (size_t)BSTAGES * (SA_STAGE * 2 + SB_STAGE));
+        base + (size_t)NA_SLOTS_B * SA_STAGE * 2 +
+        (size_t)BSTAGES * SB_STAGE);
+    static_assert(BYTE_SMEM_BYTES <= 49152,
+                  "byte body must fit the in-command-buffer 48 KiB smem cap");
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -2844,10 +2857,10 @@ __device__ __forceinline__ void gemm_byte_body(
     const int b_col16 = tid % (BN / 16);         // 16-byte (16-col) chunk
     const int b_sstride = ((WARPS * 32) / (BN / 16)) * BN;
 
-    auto issue = [&](int n, int buf) {
+    auto issue = [&](int n, int abuf, int bbuf) {
         const int kt = kt0 + n;
-        E *dA = sA + buf * SA_STAGE;
-        unsigned char *dB = sBraw + (size_t)buf * SB_STAGE;
+        E *dA = sA + abuf * SA_STAGE;
+        unsigned char *dB = sBraw + (size_t)bbuf * SB_STAGE;
         const E *gA =
             A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
         const unsigned char *gB =
@@ -2889,7 +2902,7 @@ __device__ __forceinline__ void gemm_byte_body(
 
 #pragma unroll
     for (int s = 0; s < BSTAGES - 1; s++) {
-        if (s < KTP) issue(s, s);
+        if (s < KTP) issue(s, s % NA_SLOTS_B, s % BSTAGES);
         cpa_commit();
     }
 
@@ -2908,9 +2921,9 @@ __device__ __forceinline__ void gemm_byte_body(
     }
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
 
-    auto compute = [&](int buf) {
-        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
-        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+    auto compute = [&](int abuf, int bbuf) {
+        const unsigned oA = (unsigned)(abuf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(bbuf * SB_STAGE * 2);
         unsigned a[2][MT][4], b[2][NT][2];
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
@@ -2943,17 +2956,34 @@ __device__ __forceinline__ void gemm_byte_body(
         }
     };
 
-    int buf = 0;
+    // One barrier per K stage (the nibble body's structure). In lap n:
+    // wait for every issued stage (stage n's copies have landed), barrier,
+    // issue stage n+BSTAGES-1, dequant(n) raw bytes into sB[n%BSTAGES], then
+    // compute(n-1) from sA[(n-1)%NA_SLOTS_B] and sB[(n-1)%BSTAGES]. The
+    // barrier at the top both publishes the copies that landed and proves
+    // every warp finished reading the slot issue(n+BSTAGES-1) targets (last
+    // read two laps earlier), and since dequant(n) and compute(n-1) touch
+    // disjoint buffers the warps free-run from the decode ALU into the tensor
+    // pipe and the two overlap across warps. The old loop had two barriers
+    // around dequant (strictly serial, since every warp had to finish dequant
+    // before any could read sB) and issued the next copies after compute,
+    // exposing their latency at the next wait. Measured on b3 (4096^3,
+    // in-process interleaved, bit-exact on every shape tried incl. M-tail and
+    // small K): 1.19-1.21x.
     for (int n = 0; n < KTP; n++) {
-        cpa_wait<BSTAGES - 2>();
+        cpa_wait<0>();          // every issued stage's copies have landed
         __syncthreads();
-        dequant(buf);           // raw bytes -> swizzled fp16 tile
-        __syncthreads();        // tile visible to every warp before compute
-        compute(buf);
-        int nxt = n + BSTAGES - 1;
-        if (nxt < KTP) issue(nxt, nxt % BSTAGES);
+        const int nxt = n + BSTAGES - 1;
+        if (nxt < KTP) issue(nxt, nxt % NA_SLOTS_B, nxt % BSTAGES);
         cpa_commit();
-        buf = (buf + 1) % BSTAGES;
+        dequant(n % BSTAGES);   // raw bytes -> swizzled fp16 tile
+        if (n > 0)
+            compute((n - 1) % NA_SLOTS_B, (n - 1) % BSTAGES);
+    }
+    if (KTP >= 1) {
+        __syncthreads();
+        const int last = KTP - 1;
+        compute(last % NA_SLOTS_B, last % BSTAGES);
     }
 
     if (KS == 1) {

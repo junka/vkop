@@ -112,7 +112,7 @@ int run_byte(int argc, char **argv) {
                             &pM, &pN, &pK, &pKTP, &pKS, &pL2};
 
     GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
-                    (uint32_t)KS, 128, 40960, 11, params};
+                    (uint32_t)KS, 128, 49152, 11, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
     SplitK sk{&cmd, li, KS > 1};
 

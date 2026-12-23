@@ -36,7 +36,7 @@ static float timeit(F fn, const Shape &s, int reps) {
 int main() {
     cudaDeviceProp p{};
     cudaGetDeviceProperties(&p, 0);
-    printf("%s  (byte arm smem %d, s8x8 smem %d)\n", p.name, 40960,
+    printf("%s  (byte arm smem %d, s8x8 smem %d)\n", p.name, 49152,
            S8_SMEM_BYTES);
 
     // The shapes that matter: Qwen3-2B-ish projections, lm_head, and squares.
@@ -83,7 +83,7 @@ int main() {
         }
         auto shipped = [&](int kk) {
             vkop_gemm_s8_swz<<<dim3(s.N / 128, s.M / 128, kk), WARPS * 32,
-                               40960>>>(dAf, dBb, dWs, dC, dS, s.M, s.N, s.K,
+                               49152>>>(dAf, dBb, dWs, dC, dS, s.M, s.N, s.K,
                                         s.K / BK / kk, kk, 16);
         };
         const float t_shipped = timeit([&] { shipped(ks); }, s, reps);

@@ -573,8 +573,10 @@ forces an uncoalesced offline-transpose of a `[K][N]` weight; verified 0/128 bad
 for the fp16-style `x2.trans`, and a `[K][N]` layout mis-aligns.)
 
 smem: a byte stage is A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB, so the byte body
-has its own stage knob (`BSTAGES`, default 2 = 40 KiB, which also fits a 48 KiB
-device and gives 2 CTA/SM; 3 = 60 KiB). Register use 214-216, zero spills.
+has its own stage knob (`BSTAGES`, default 2). The loop is a one-barrier
+pipeline with NA_SLOTS_B = BSTAGES + 1 A slots (same shape as the nibble arm),
+so default 2 = 3*8K + 2*4K + 2*8K = 48 KiB (the in-command-buffer route cap,
+2 CTA/SM; 3 would be 72 KiB). Register use 214-216, zero spills.
 
 **Why it matters: the shipped int8/fp8 prefill route is *scalar*.** With a byte
 weight and no int8 A, the engine falls to the `tiled` fp32 kernel. The opt-in

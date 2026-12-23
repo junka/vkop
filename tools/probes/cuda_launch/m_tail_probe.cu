@@ -156,7 +156,7 @@ static int run_s8w(int M, int N, int K) {
     cudaMemcpy(dSc, hSc, (size_t)N * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(dC, 0, (size_t)M * N * 2);
     dim3 g(N / BN, (M + BM - 1) / BM, 1);
-    vkop_gemm_s8_swz<<<g, WARPS * 32, 40960>>>(dA, (unsigned char *)dB,
+    vkop_gemm_s8_swz<<<g, WARPS * 32, 49152>>>(dA, (unsigned char *)dB,
                                                     nullptr, dC, dSc, M, N, K,
                                                     K / BK, 1, 0);
     int taked = cudaDeviceSynchronize() != cudaSuccess;

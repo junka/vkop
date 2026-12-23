@@ -128,7 +128,7 @@ static int run_byte(int fmt, const char *name, int M, int N, int K) {
     cudaMemset(dC16, 0, (size_t)M * N * 2);
     cudaMemset(dCbf, 0, (size_t)M * N * 2);
     dim3 g(N / BN, (M + BM - 1) / BM, 1);
-    const int sm = 40960;
+    const int sm = 49152;
     using F16Fn = void (*)(const __half *, const unsigned char *, float *,
                            __half *, const float *, int, int, int, int, int, int);
     using BF16Fn = void (*)(const __nv_bfloat16 *, const unsigned char *, float *,

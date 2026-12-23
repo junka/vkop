@@ -1539,13 +1539,16 @@ __device__ __forceinline__ void attn_flash_body(
         }
     }
 
-    // bf16 fast path: warps 0-3 (lead) and 4-7 (lag) run their QK phases
-    // staggered by one named barrier so the tensor pipe is never left idle
-    // while one half of the warps does softmax/staging. The lead group
-    // arrives on barrier 1 right after its QK; the lag group waits there
-    // before starting its own. Every warp still meets the trailing
-    // __syncthreads() each tile, which also retires barrier 1 for reuse.
-    const bool qk_stagger = MODE == 3 && fast_stage;
+    // Fast path (bf16 and fp16 operands, fp8 operands): warps 0-3 (lead) and
+    // 4-7 (lag) run their QK phases staggered by one named barrier so the
+    // tensor pipe is never left idle while one half of the warps does
+    // softmax/staging. The lead group arrives on barrier 1 right after its QK;
+    // the lag group waits there before starting its own. Every warp still
+    // meets the trailing __syncthreads() each tile, which also retires barrier
+    // 1 for reuse. Measured on b3 (S=19804, in-process interleaved, bit-exact):
+    // bf16 1.046x, fp16 1.056x, fp8 operands 1.071x.
+    const bool qk_stagger =
+        (MODE == 3 || MODE == 0 || MODE == 2) && fast_stage;
     for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {
