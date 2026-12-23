@@ -3056,8 +3056,9 @@ vkop_gemm_e5m2_bf16_swz(const __nv_bfloat16 *__restrict__ A,
 // scale is a per-column constant over the stage. It rides the same dequant path
 // as NVFP4 so every nibble format is one code path.
 //
-// smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB. NVSTAGES mirrors
-// BSTAGES: 3 stages = 54 KiB (b3 99 KiB opt-in), 2 = 36 KiB (48 KiB-class).
+// smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB, plus one extra A
+// slot in gemm_nib_body (NA_SLOTS = NVSTAGES + 1, see there), so NVSTAGES=2
+// needs 44 KiB (45056 B, still under the 48 KiB in-command-buffer cap).
 #ifndef NVSTAGES
 #define NVSTAGES 2
 #endif
@@ -3126,13 +3127,18 @@ struct FmtNvfp4 {
 struct FmtInt4 {
     static constexpr int kScaleElem = 4;
     static __device__ __forceinline__ float dec(unsigned n) {
-        return float((int)(n & 15u) - (int)((n & 8u) ? 16 : 0));  // sign-extend
+        // Two's-complement sign extension in two ops: XOR 8 maps [-8,7] into
+        // [0,15] so (int)(n ^ 8) - 8 is the signed code.
+        return float((int)(n ^ 8u) - 8);
     }
     static __device__ __forceinline__ void scale8(const unsigned char *sc,
                                                   float /*g*/, float (&s)[8]) {
-        const float *f = reinterpret_cast<const float *>(sc);
-#pragma unroll
-        for (int j = 0; j < 8; j++) s[j] = f[j];
+        // Two 16-byte loads instead of eight scalar LDGs (the scale row is
+        // 16-byte aligned: 8 fp32 per chunk).
+        const float4 v0 = __ldg(reinterpret_cast<const float4 *>(sc));
+        const float4 v1 = __ldg(reinterpret_cast<const float4 *>(sc + 16));
+        s[0] = v0.x; s[1] = v0.y; s[2] = v0.z; s[3] = v0.w;
+        s[4] = v1.x; s[5] = v1.y; s[6] = v1.z; s[7] = v1.w;
     }
 };
 struct FmtUint4 {
@@ -3140,9 +3146,10 @@ struct FmtUint4 {
     static __device__ __forceinline__ float dec(unsigned n) { return float(n & 15u); }
     static __device__ __forceinline__ void scale8(const unsigned char *sc,
                                                   float /*g*/, float (&s)[8]) {
-        const float *f = reinterpret_cast<const float *>(sc);
-#pragma unroll
-        for (int j = 0; j < 8; j++) s[j] = f[j];
+        const float4 v0 = __ldg(reinterpret_cast<const float4 *>(sc));
+        const float4 v1 = __ldg(reinterpret_cast<const float4 *>(sc + 16));
+        s[0] = v0.x; s[1] = v0.y; s[2] = v0.z; s[3] = v0.w;
+        s[4] = v1.x; s[5] = v1.y; s[6] = v1.z; s[7] = v1.w;
     }
 };
 struct FmtNf4 {
@@ -3150,9 +3157,10 @@ struct FmtNf4 {
     static __device__ __forceinline__ float dec(unsigned n) { return nf4_code(n); }
     static __device__ __forceinline__ void scale8(const unsigned char *sc,
                                                   float /*g*/, float (&s)[8]) {
-        const float *f = reinterpret_cast<const float *>(sc);
-#pragma unroll
-        for (int j = 0; j < 8; j++) s[j] = f[j];
+        const float4 v0 = __ldg(reinterpret_cast<const float4 *>(sc));
+        const float4 v1 = __ldg(reinterpret_cast<const float4 *>(sc + 16));
+        s[0] = v0.x; s[1] = v0.y; s[2] = v0.z; s[3] = v0.w;
+        s[4] = v1.x; s[5] = v1.y; s[6] = v1.z; s[7] = v1.w;
     }
 };
 
@@ -3172,6 +3180,23 @@ __device__ __forceinline__ uint4 deq_nib8(const unsigned char *p,
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
+// Same as deq_nib8 but from a 32-bit packed word: one LDS.32 per four bytes
+// (the byte-wise walk emitted four LDS.U8; the tile's packing keeps a chunk's
+// four bytes contiguous, so one 32-bit load fetches all eight nibbles).
+template <class FMT, typename E = __half>
+__device__ __forceinline__ uint4 deq_nib8_u32(unsigned pk,
+                                              const float (&s)[8]) {
+    unsigned w[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const unsigned b = (pk >> (8 * i)) & 0xffu;
+        const unsigned short v0 = f2e16<E>(FMT::dec(b & 15u) * s[2 * i]);
+        const unsigned short v1 =
+            f2e16<E>(FMT::dec((b >> 4) & 15u) * s[2 * i + 1]);
+        w[i] = (unsigned)v0 | ((unsigned)v1 << 16);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
 
 // Same 128x128 CTA / 64x64 warp tile as gemm16_body, but B is a packed-nibble
 // weight [K][N/2]. FMT picks the decode and the scale layout; Gs is the
@@ -3185,10 +3210,19 @@ __device__ __forceinline__ void gemm_nib_body(
     extern __shared__ __half smem_raw[];
     char *base = reinterpret_cast<char *>(smem_raw);
     E *sA = reinterpret_cast<E *>(base);
+    // One barrier per K stage means dequant(stage n) writes sB[n%2] while
+    // compute(stage n-1) still reads sA[(n-1)%3]: the A ring needs a third
+    // slot. 3*8K (A) + 2*2K (Braw) + 2*8K (Bfp16) = 44 KiB, still 2 CTAs/SM on
+    // Ada's 100 KiB SM and under the 48 KiB dynamic-smem cap of the
+    // in-command-buffer launch route (49152 B).
+    constexpr int NA_SLOTS = NVSTAGES + 1;
+    static_assert(NA_SLOTS * SA_STAGE * 2 + NVSTAGES * (SNB_STAGE + SB_STAGE * 2) <=
+                      49152,
+                  "nibble arm must fit the in-command-buffer 48 KiB smem cap");
     unsigned char *sBraw = reinterpret_cast<unsigned char *>(
-        base + (size_t)NVSTAGES * SA_STAGE * 2);
+        base + (size_t)NA_SLOTS * SA_STAGE * 2);
     E *sB = reinterpret_cast<E *>(
-        base + (size_t)NVSTAGES * (SA_STAGE * 2 + SNB_STAGE));
+        base + (size_t)NA_SLOTS * SA_STAGE * 2 + (size_t)NVSTAGES * SNB_STAGE);
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3265,10 +3299,10 @@ __device__ __forceinline__ void gemm_nib_body(
     const int b_col32 = tid % (BN / 32);          // 32-column (16-byte) chunk
     const int b_sstride = ((WARPS * 32) / (BN / 32)) * (BN / 2);
 
-    auto issue = [&](int n, int buf) {
+    auto issue = [&](int n, int abuf, int bbuf) {
         const int kt = kt0 + n;
-        E *dA = sA + buf * SA_STAGE;
-        unsigned char *dB = sBraw + (size_t)buf * SNB_STAGE;
+        E *dA = sA + abuf * SA_STAGE;
+        unsigned char *dB = sBraw + (size_t)bbuf * SNB_STAGE;
         const E *gA =
             A + (size_t)bm * K + (size_t)kt * BK + (size_t)a_row0 * K + a_c8;
         // The weight's row stride is N/2 BYTES (N nibble columns), so a
@@ -3299,11 +3333,49 @@ __device__ __forceinline__ void gemm_nib_body(
     // otherwise), so a chunk's 8 factors are at row (kblock0+r)/group, column.
     // group % BK == 0 is a host-side contract, so one stage is one row.
     const int D_ITERS = (BK * (BN / 8)) / (WARPS * 32);
-    auto dequant = [&](int n, int buf) {
+    // Group-scale formats: the host contract group % BK == 0 makes one BK=32
+    // stage lie inside a single scale-table row (grp = kblock/group is the same
+    // for every row r of the stage). Keep that row as a running counter so no
+    // integer division runs per stage (the old per-chunk (kblock0+r)/group was
+    // a ~25-instruction MUFU.RCP chain inside the K loop), and hoist the row
+    // stride out. NVFP4 keeps the generic path: its scale block is 16 K rows,
+    // shorter than BK, so it can straddle a stage.
+    const int grp_G = (group > 0 && group >= BK) ? (group / BK) : 1;
+    int stage_grp = kt0 / grp_G;
+    int stage_ph = kt0 - stage_grp * grp_G;
+    auto dequant = [&](int n, int buf, int grp_cur) {
         const unsigned char *raw = sBraw + (size_t)buf * SNB_STAGE;
         E *dst = sB + buf * SB_STAGE;
         const int kblock0 = (kt0 + n) * BK;          // this stage's first K
         const unsigned char *scb = reinterpret_cast<const unsigned char *>(Sc);
+        constexpr int ROWS = (WARPS * 32) / (BN / 8);  // rows per chunk step
+        constexpr bool FAST =
+            FMT::kScaleElem == 4 && BK == 32 && BN == 128 && WARPS == 4 &&
+            D_ITERS == BK / ROWS && ROWS % 4 == 0;
+        if constexpr (FAST) {
+            // A thread's chunk column c = tid % (BN/8) is the same in every
+            // row it converts, so its 8 column scales are loaded ONCE per
+            // stage (two LDG.128) instead of once per row; the swizzled column
+            // swz_chunk(c, r0 + i*ROWS) is row-invariant because the row step
+            // ROWS = 8 is a multiple of 4, so the chunks walk linear strides
+            // and the packed word is one LDS.32.
+            const int c = tid % (BN / 8);
+            const int r0 = tid / (BN / 8);
+            const size_t sc_off = (size_t)grp_cur * N * FMT::kScaleElem +
+                                  (size_t)(bn + c * 8) * FMT::kScaleElem;
+            float s[8];
+            FMT::scale8(scb + sc_off, gscale, s);
+            const unsigned char *src0 = raw + r0 * (BN / 2) + c * 4;
+            E *dst0 = dst + r0 * BN + swz_chunk(c, r0) * 8;
+#pragma unroll
+            for (int i = 0; i < D_ITERS; i++) {
+                const unsigned pk = *reinterpret_cast<const unsigned *>(
+                    src0 + (size_t)i * ROWS * (BN / 2));
+                *reinterpret_cast<uint4 *>(dst0 + (size_t)i * ROWS * BN) =
+                    deq_nib8_u32<FMT, E>(pk, s);
+            }
+            return;
+        }
 #pragma unroll
         for (int i = 0; i < D_ITERS; i++) {
             const int ci = tid + i * (WARPS * 32);
@@ -3324,7 +3396,7 @@ __device__ __forceinline__ void gemm_nib_body(
 
 #pragma unroll
     for (int s = 0; s < NVSTAGES - 1; s++) {
-        if (s < KTP) issue(s, s);
+        if (s < KTP) issue(s, s, s);
         cpa_commit();
     }
 
@@ -3343,9 +3415,9 @@ __device__ __forceinline__ void gemm_nib_body(
     }
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
 
-    auto compute = [&](int buf) {
-        const unsigned oA = (unsigned)(buf * SA_STAGE * 2);
-        const unsigned oB = (unsigned)(buf * SB_STAGE * 2);
+    auto compute = [&](int abuf, int sbuf) {
+        const unsigned oA = (unsigned)(abuf * SA_STAGE * 2);
+        const unsigned oB = (unsigned)(sbuf * SB_STAGE * 2);
         unsigned a[2][MT][4], b[2][NT][2];
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
@@ -3353,8 +3425,20 @@ __device__ __forceinline__ void gemm_nib_body(
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
         }
 #pragma unroll
-        for (int nt = 0; nt < NT; nt++)
-            ldsm_x2_trans(b[0][nt], smem_u32(sB) + oB + rowB0 * 2 + colB[nt] * 2);
+        {
+            // Pair n fragments (2p, 2p+1) into one ldmatrix.x4.trans: halves
+            // B's LDSM count (8 -> 4 per k16 here), as dense BPAIR does.
+            const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+            for (int p = 0; p < NT / 2; p++) {
+                const unsigned a0 =
+                    smem_u32(sB) + oB + rowB0 * 2 + colB[2 * p] * 2;
+                const unsigned a1 =
+                    smem_u32(sB) + oB + rowB0 * 2 + colB[2 * p + 1] * 2;
+                ldsm_x4_trans(*reinterpret_cast<unsigned (*)[4]>(b[0][2 * p]),
+                              lanehi ? a1 : a0);
+            }
+        }
 #pragma unroll
         for (int k16 = 0; k16 < BK / 16; k16++) {
             const int cur = k16 & 1, nxt = cur ^ 1;
@@ -3366,9 +3450,19 @@ __device__ __forceinline__ void gemm_nib_body(
                     ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
                 }
 #pragma unroll
-                for (int nt = 0; nt < NT; nt++) {
-                    unsigned rowB = rowB0 + (unsigned)k1 * 16 * BN;
-                    ldsm_x2_trans(b[nxt][nt], smem_u32(sB) + oB + rowB * 2 + colB[nt] * 2);
+                {
+                    const bool lanehi = ((lane >> 4) & 1) != 0;
+#pragma unroll
+                    for (int p = 0; p < NT / 2; p++) {
+                        const unsigned rowB = rowB0 + (unsigned)k1 * 16 * BN;
+                        const unsigned a0 =
+                            smem_u32(sB) + oB + rowB * 2 + colB[2 * p] * 2;
+                        const unsigned a1 =
+                            smem_u32(sB) + oB + rowB * 2 + colB[2 * p + 1] * 2;
+                        ldsm_x4_trans(
+                            *reinterpret_cast<unsigned (*)[4]>(b[nxt][2 * p]),
+                            lanehi ? a1 : a0);
+                    }
                 }
             }
 #pragma unroll
@@ -3378,17 +3472,30 @@ __device__ __forceinline__ void gemm_nib_body(
         }
     };
 
-    int buf = 0;
+    // One barrier per K stage. In lap n: wait for stage n's copies, barrier,
+    // issue stage n+1, dequant(n) into sB[n%2], then compute(n-1) from
+    // sA[(n-1)%3] and sB[(n-1)%2]. The barrier at the top both publishes the
+    // copies that landed and proves every warp finished reading the sA slot
+    // stage n+2 will reuse (issued one stage after the barrier); dequant(n)
+    // and compute(n-1) touch disjoint buffers, so warps free-run from the
+    // decode ALU into the tensor pipe and the two overlap across warps. The
+    // shipped loop had two barriers around dequant (strictly serial, since
+    // every warp must finish dequant before any may read sB) and issued the
+    // next copies after compute, so their latency was exposed at the next
+    // wait instead of hidden behind the whole body.
     for (int n = 0; n < KTP; n++) {
-        cpa_wait<NVSTAGES - 2>();
+        cpa_wait<0>();          // stage n's copies have landed
         __syncthreads();
-        dequant(n, buf);        // packed nibbles + block scales -> fp16 tile
-        __syncthreads();
-        compute(buf);
-        int nxt = n + NVSTAGES - 1;
-        if (nxt < KTP) issue(nxt, nxt % NVSTAGES);
+        const int nxt = n + 1;
+        if (nxt < KTP) issue(nxt, nxt % NA_SLOTS, nxt % NVSTAGES);
         cpa_commit();
-        buf = (buf + 1) % NVSTAGES;
+        dequant(n, n % NVSTAGES, stage_grp);
+        if (++stage_ph == grp_G) { stage_ph = 0; ++stage_grp; }
+        if (n > 0) compute((n - 1) % NA_SLOTS, (n - 1) % NVSTAGES);
+    }
+    if (KTP > 0) {
+        __syncthreads();
+        compute((KTP - 1) % NA_SLOTS, (KTP - 1) % NVSTAGES);
     }
 
     // No scale in the epilogue: the block scale already multiplied the weight

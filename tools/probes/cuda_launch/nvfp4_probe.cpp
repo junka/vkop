@@ -125,7 +125,7 @@ int run_nvfp4(int argc, char **argv) {
                             &pN, &pK, &pKTP, &pKS, &pL2, &pGrp};
 
     GemmLaunch gemm{(uint32_t)(N / 128), (uint32_t)((M + 127) / 128),
-                    (uint32_t)KS, 128, 36864, 13, params};
+                    (uint32_t)KS, 128, 45056, 13, params};
     VkCudaLaunchInfoNV li = gemm.info(fn_gemm);
     SplitK sk{&cmd, li, KS > 1};
 

@@ -631,7 +631,10 @@ So B is staged as packed nibbles (`[BK][BN/2]` bytes, half the byte family's raw
 stage) and dequantized into the *same* swizzled fp16 tile; the block scale is
 looked up per 8-column chunk inside that dequant (`gemm_nvfp4_body`,
 `deq4_8`). smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB (`NVSTAGES`,
-default 2 = 36 KiB). Registers 218, zero spills.
+default 2 = 36 KiB), plus one extra A slot (`NA_SLOTS = NVSTAGES + 1`, 8 KiB)
+for the one-barrier pipeline of 2026-12-22 -> 44 KiB (45056 B, still 2 CTAs/SM).
+The one-barrier pipeline and the int4 dequant rewrite are described under
+"Packed-nibble arm: one-barrier pipeline + dequant rewrite (2026-12-22)".
 
 **THE TRAP this cost: a `const float cb[16]` E2M1 table indexed by a per-lane
 code lowers to LOCAL memory on nvcc** (161 `ld.local`/`st.local` in the PTX),
@@ -743,7 +746,7 @@ All three ride `gemm_nib_body<FMT>` -- one body, three `FMT` policies that
 supply `dec()` (nibble -> float) and `scale8()` (the fp32 row -> 8 column
 factors). The kernel folds the group scale into the dequant exactly like NVFP4;
 since a stage's group is constant, it is a per-column multiply either way.
-smem and stage count are NVFP4's (18 KiB/stage, 36 KiB by default). 220-221
+smem and stage count are NVFP4's (18 KiB/stage + the A slot -> 44 KiB by default). 220-221
 registers, zero spills.
 
 **The local-memory trap, second form.** NF4 needs a 16-entry codebook, and the
@@ -3087,3 +3090,64 @@ recoverable from git history). The remaining pure-CUDA kernel was renamed
 `gemm_tcgen05_2sm.cu` / `vkop_tcgen05_gemm_f16_2sm` (was `..._v25_nocute.cu` /
 `vkop_tcgen05_gemm_f16_2sm_v25`; "v25" is retired), and its tile raster was
 replaced by the serpentine band raster described in the kernel header.
+
+
+## Packed-nibble arm: one-barrier pipeline + dequant rewrite (2026-12-22)
+
+`gemm_nib_body<FMT,E>` (int4/uint4/nf4/nvfp4, both fp16 and bf16 entries) had
+two structural inefficiencies in its K loop, independent of tile shape:
+
+1. **Two-barrier, serialized K loop.** Shipped loop: wait stage n, barrier,
+   dequant(n), barrier, compute(n), then issue stage n+1. Every warp had to
+   finish the decode before any warp could start MMA (barrier between dequant
+   and compute), and the next cp.async batch was issued only after compute, so
+   its latency was exposed at the next wait. Patched loop uses ONE barrier per
+   stage and overlaps dequant(n) with compute(n-1): wait, barrier, issue(n+1),
+   commit, dequant(n) into sB[n%2], compute(n-1) from sA[(n-1)%3]/sB[(n-1)%2].
+   Dequant and compute touch disjoint buffers, so warps free-run from the
+   decode ALU into the tensor pipe. The A ring needs a third slot
+   (`NA_SLOTS = NVSTAGES + 1`): 3*8K + 2*2K + 2*8K = 44 KiB (45056 B), still
+   under the 48 KiB in-command-buffer cap and still 2 CTAs/SM (255 regs).
+   `core/CudaBridge.cpp` `kSmemBytesNvfp4` and the four probes
+   (`bf16_act_probe.cu`, `nib_probe.cpp`, `nvfp4_probe.cpp`, `m_tail_probe.cu`)
+   updated 36864 -> 45056.
+
+2. **Dequant per-chunk overhead (group-scale formats).** The old lambda loaded
+   8 fp32 scales per 8-column chunk on EVERY row of the stage (8 scalar LDGs
+   each), computed `(kblock0+r)/group` per chunk (a ~25-instr MUFU.RCP integer
+   division in the inner loop), and read the packed bytes with four LDS.U8.
+   For group % 32 == 0 the whole BK=32 stage sits in one scale row, so the
+   patched lambda takes a running `stage_grp` counter (no division), and the
+   FAST path (kScaleElem==4 && BK==32 && BN==128 && WARPS==4) hoists the scale
+   row load to ONCE per stage (two LDG.128 via `scale8`), reads one LDS.32 per
+   4-byte chunk (`deq_nib8_u32`), and writes the same swizzled uint4 tile. The
+   int4 `dec()` became `(int)(n ^ 8) - 8` (two ops, no branch/select).
+   NVFP4 keeps the generic path (its 16-K scale block is shorter than BK).
+
+B fragment loads: pairs of `ldsm_x2_trans` replaced by `ldsm_x4_trans` with the
+lane-hi/lane-lo address select (same trick as dense BPAIR).
+
+**Measured (interleaved in-process, same cuModule loaded twice/cubin, tx L20
+sm_89 92 SM / cuBLAS f16 4096^3 109.9 TF/s; b3 GPU was occupied all session —
+pid 3376086 llm_serve held 19.6 of 20 GB, so absolute ms are L20, ratios are
+the tuning signal):** M=16384 N=28672 K=5376 grp=128, 7-15 rounds:
+shipped median 93.75 ms (53.9 TF/s) -> patched 83.1-87.7 ms (57.6-60.8 TF/s),
+ratio 0.87-0.89; at full M=75904: gate/up 428.9 -> 392.9 ms (54.6 -> 59.6
+TF/s, ratio 0.942, 12 rounds), qkv 102.8 -> 96.7 ms (ratio 0.955), out
+116.8 -> 96.3 ms (ratio 0.815), down 221.0 -> 196.6 ms (ratio 0.935). Noisy
+shared GPU, but the patched arm wins every round-median. SASS K-loop body
+604 -> 387 instructions (HMMA 64, LDSM 16 x4, LDGSTS 9, FMUL 32, F2FP 16,
+I2FP 32, IMAD 98, 1 bar). Ablations (compute is ~64% of the loop; dequant
+~8%; issue+dequant combined ~2-8% when removed): the win is from barrier
+removal/overlap, not from a DRAM reduction.
+
+**Correctness:** `bf16_act_probe` (on final kernel) ALL OK incl. int4/uint4/nf4
+at 128x128 & 130x128; `ref_probe` fp64 reference ALL OK for int4/uint4/nf4 x
+{bf16, fp16} x M={128,130} x grp={32,64,128} x K={256,384,1024} x
+KS={1,2,3,4,6}; `nvfp4_probe` ALL OK; multi-arm cross-check vs shipped cubin at
+M={1,64,127,128,129,130,256}: 0 bad, maxabs 0 (bit-identical). Variants tried
+and rejected (all slower or neutral): 8 warps / 256x128 / 128x256 tiles,
+NVSTAGES=3/4 (occupancy 2->1 CTA/SM), 128x64 & 64x128, BPAIR4, L2 band
+{0,4,8,32,64} (16 kept), preload/ring/swap tweaks. Host `cuda_int4` route
+(ops/Matmul.hpp) unchanged: `min_rows=128` with `VKOP_CUDA_MIN_ROWS`, group%32
+and k%group gates, split-K unchanged.

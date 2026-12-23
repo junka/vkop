@@ -96,9 +96,13 @@ constexpr int kSmemBytes = 32768; // 16-bit: (128*32 + 32*128) * 2 * 2
 // Byte weight: per stage A(8K) + B_raw(4K) + B_fp16(8K) = 20 KiB; the kernel's
 // BSTAGES defaults to 2, so 40 KiB (which also fits a 48 KiB-class device).
 constexpr int kSmemBytesByte = 40960;
-// NVFP4: per stage A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB; NVSTAGES defaults
-// to 2, so 36 KiB.
-constexpr int kSmemBytesNvfp4 = 36864;
+// Packed-nibble arm (NVFP4, int4, uint4, nf4): per stage A(8K) + B_raw(2K) +
+// B_fp16(8K) = 18 KiB; NVSTAGES defaults to 2 and the A ring holds NA_SLOTS =
+// NVSTAGES + 1 slots so the cp.async prefetch of stage n+1 and the MMA of stage
+// n-1 stay live at once while the B rings take NVSTAGES slots: (2+1)*8K +
+// 2*2K + 2*8K = 44 KiB. Fits 2 CTAs/SM and stays under the 48 KiB default
+// dynamic shared limit.
+constexpr int kSmemBytesNvfp4 = 45056;
 // int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
 // = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
 constexpr int kSmemBytesS8x8 = 24576;
