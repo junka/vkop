@@ -2939,7 +2939,15 @@ class AttentionBuffer : public BufferFactory {
         a.D = head_dim;
         a.qrows = seq;
         a.S = seq;
-        a.causal = causal_ != 0 ? 1 : 0;
+        // mask_causal declares that the bound additive mask IS the standard
+        // causal mask (0 at j <= kv_len - seq + s, fp16 min above): the CUDA
+        // kernels can apply causality directly (causal limit + tile skip) and
+        // skip reading the mask. That is the production graph form (causal=0,
+        // mask_causal=1, where the mask is what carries causality); with
+        // causal=1 too the declaration is equally valid and the mask is just
+        // redundant.
+        const bool mask_is_causal = has_mask && mask_causal_ != 0;
+        a.causal = (causal_ != 0 || mask_is_causal) ? 1 : 0;
         a.flash = use_flash ? 1 : 0;
         a.bf16 = bf16_ops ? 1 : 0;
         // Per-operand layout strides (shaders/common/seq_layout.comp): a row is
@@ -3065,10 +3073,15 @@ class AttentionBuffer : public BufferFactory {
             a.has_cache = 1;
         }
         // The additive mask [B,S,kv] flat (B == 1), one row of addends per
-        // query row, indexed s*L + j by the kernel.
+        // query row, indexed s*L + j by the kernel. A declared-causal mask is
+        // redundant with the causal limit the kernel applies itself, so skip
+        // the mask loads (saves 32 mask reads + predicates per flash tile and
+        // enables the mask-free interior-tile fast path). The mask is only
+        // dropped when mask_causal declared it standard causal; with causal_
+        // set as well the kernel already applies both the limit and the mask.
         a.mask = 0;
         a.has_mask = 0;
-        if (has_mask) {
+        if (has_mask && mask_causal_ == 0) {
             auto mb = buf(4);
             if (!mb || !mb->hasDeviceAddress()) return false;
             a.mask = mb->getDeviceAddress();

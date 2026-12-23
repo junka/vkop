@@ -421,9 +421,11 @@ __device__ __forceinline__ void append_fresh_row(const AttnArgs &a, int c,
 // when a stride is not a multiple of 4 elements (not reachable at D=128).
 template <int MODE>
 __device__ __forceinline__ void append_fresh_rows(const AttnArgs &a, int h,
-                                                  int nfresh, int tid) {
+                                                  int nfresh, int tid,
+                                                  int part = 0, int nparts = 1) {
     if constexpr (MODE == 0 || MODE == 1) {
         const int D = a.D;
+        if (nparts < 1) nparts = 1;
         const bool vec_ok =
             (D & 3) == 0 && (a.k_row_off & 3) == 0 &&
             (a.v_row_off & 3) == 0 && (a.k_head_off & 3) == 0 &&
@@ -437,6 +439,7 @@ __device__ __forceinline__ void append_fresh_rows(const AttnArgs &a, int h,
                reinterpret_cast<uintptr_t>(a.vnew)) &
               7) == 0);
         if (!vec_ok) {
+            if (part != 0) return;
             for (int i = tid; i < nfresh; i += ATTN_THREADS) {
                 append_fresh_row<MODE>(a, 0, h, i);
                 append_fresh_row<MODE>(a, 1, h, i);
@@ -445,9 +448,11 @@ __device__ __forceinline__ void append_fresh_rows(const AttnArgs &a, int h,
         }
         const int cw = D >> 2; // 4-element chunks per row
         const int total = 2 * nfresh * cw;
+        const int step = nparts * ATTN_THREADS;
         if constexpr (MODE == 1) {
             const float inv = 1.0f / a.cache_scale;
-            for (int idx = tid; idx < total; idx += ATTN_THREADS) {
+            for (int idx = part * ATTN_THREADS + tid; idx < total;
+                 idx += step) {
                 const int w = idx % cw;
                 const int row = idx / cw;
                 const int r = row % nfresh;
@@ -470,7 +475,8 @@ __device__ __forceinline__ void append_fresh_rows(const AttnArgs &a, int h,
                 *reinterpret_cast<unsigned *>(d) = word;
             }
         } else {
-            for (int idx = tid; idx < total; idx += ATTN_THREADS) {
+            for (int idx = part * ATTN_THREADS + tid; idx < total;
+                 idx += step) {
                 const int w = idx % cw;
                 const int row = idx / cw;
                 const int r = row % nfresh;
@@ -628,14 +634,13 @@ __device__ __forceinline__ void attn_decode_body(
     const int j1 = min(a.L, j0 + per);
     const int d0 = lane * ATTN_PER;
 
-    // ---- append this round's fresh rows, once per KV head ----
-    // Attention reads fresh rows (j >= kv_past) straight from knew/vnew, so no
-    // block depends on this write; the designated block (split 0, query row 0)
-    // makes the cache/pool correct for the NEXT round. Blocks that append write
-    // identical bytes; none reads them.
-    if (sl == 0 && s == 0 && a.has_cache && a.knew && a.vnew &&
-        a.L > a.kv_past) {
-        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid);
+    // Append this round's fresh rows, once per KV head. All qrows blocks of a
+    // KV head share the work in disjoint slices (the block's s index picks
+    // the slice), so a long prefill does not serialize the whole encode in one
+    // block per head. Blocks that append write identical bytes; none reads
+    // them this launch (attention reads fresh rows from knew/vnew).
+    if (sl == 0 && a.has_cache && a.knew && a.vnew && a.L > a.kv_past) {
+        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid, s, a.qrows);
     }
 
     // Q for every query head in this KV head's group, for query row s.
@@ -1230,10 +1235,14 @@ __device__ __forceinline__ void attn_flash_body(
         a.causal ? ((a.L - a.qrows) + qrow_last) : (a.L - 1);
     const int j_end = min(j1, lim_last + 1);
 
-    // Append fresh rows once per kv head (split 0, tile 0).
-    if (sl == 0 && tile == 0 && a.has_cache && a.knew && a.vnew &&
-        a.L > a.kv_past) {
-        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid);
+    // Append fresh rows once per kv head. All (tile, split) blocks of a KV
+    // head share the work in disjoint slices; with one tile and one split
+    // this collapses to the old tile==0, split==0 owner. Attention reads fresh
+    // rows from knew/vnew, so no block depends on this write until next round.
+    if (a.has_cache && a.knew && a.vnew && a.L > a.kv_past) {
+        const int nparts = ntiles * a.splits;
+        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid,
+                                tile + sl * ntiles, nparts);
     }
 
     const unsigned char *qbytes = reinterpret_cast<const unsigned char *>(q_);
@@ -1539,16 +1548,16 @@ __device__ __forceinline__ void attn_flash_body(
         }
     }
 
-    // Fast path (bf16 and fp16 operands, fp8 operands): warps 0-3 (lead) and
-    // 4-7 (lag) run their QK phases staggered by one named barrier so the
-    // tensor pipe is never left idle while one half of the warps does
-    // softmax/staging. The lead group arrives on barrier 1 right after its QK;
-    // the lag group waits there before starting its own. Every warp still
-    // meets the trailing __syncthreads() each tile, which also retires barrier
-    // 1 for reuse. Measured on b3 (S=19804, in-process interleaved, bit-exact):
-    // bf16 1.046x, fp16 1.056x, fp8 operands 1.071x.
+    // Fast path (all four modes): warps 0-3 (lead) and 4-7 (lag) run their QK
+    // phases staggered by one named barrier so the tensor pipe is never left
+    // idle while one half of the warps does softmax/staging. The lead group
+    // arrives on barrier 1 right after its QK; the lag group waits there
+    // before starting its own. Every warp still meets the trailing
+    // __syncthreads() each tile, which also retires barrier 1 for reuse.
+    // Measured on b3 (S=19804, in-process interleaved, bit-exact): bf16 1.046x,
+    // fp16 1.056x, fp8 operands 1.071x.
     const bool qk_stagger =
-        (MODE == 3 || MODE == 0 || MODE == 2) && fast_stage;
+        (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) && fast_stage;
     for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {

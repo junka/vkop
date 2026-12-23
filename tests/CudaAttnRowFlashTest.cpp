@@ -242,6 +242,140 @@ TEST(CudaAttnRowFlash, CachelessFlashAndRow) {
     run(8, 130, false, true, false, 1, "cuda_row");
 }
 
+// A declared causal mask (causal=0, mask_causal=1 with the standard additive
+// causal bias bound as input 3): the production graph form. The CUDA route
+// folds the declaration into its own causal limit and skips the mask reads,
+// so a kernel that ignored the declaration (mask dropped without causal
+// applied) would let every query row see the whole KV history.
+TEST(CudaAttnRowFlash, MaskCausalDeclared) {
+    Env e;
+    const int H = 16, Hkv = 8, D = 128;
+    if (!cuda_attn_ok(e, H, Hkv, 4001)) {
+        GTEST_SKIP() << "no CUDA kernel launch / attention kernel";
+    }
+    const float scale = 1.0f / std::sqrt(float(D));
+    auto opt = torch::TensorOptions().dtype(torch::kFloat16);
+    using torch::indexing::Slice;
+    auto make_causal_mask = [&](int S, int kv) {
+        auto m = torch::full({1, 1, S, kv}, -65504.0f, opt);
+        for (int i = 0; i < S; ++i)
+            m.index_put_(
+                {Slice(), Slice(), i, Slice(0, i + (kv - S) + 1)}, 0.0f);
+        return m;
+    };
+
+    // Cache-less flash (multi-tile S and a split KV slice) and row form.
+    auto run_plain = [&](int S, int kv, bool flash, const char *want_tag) {
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto k = torch::randn({1, Hkv, kv, D}, opt);
+        auto v = torch::randn({1, Hkv, kv, D}, opt);
+        auto mask = make_causal_mask(S, kv);
+        auto ref = ref_attn(q, k, v, H, Hkv, S, kv, D, scale, false, mask);
+        auto Qi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, H, S, D});
+        fill_half(Qi, q);
+        upload_half(Qi, e);
+        auto Ki = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, Hkv, kv, D});
+        fill_half(Ki, k);
+        upload_half(Ki, e);
+        auto Vi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, Hkv, kv, D});
+        fill_half(Vi, v);
+        upload_half(Vi, e);
+        auto Mi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, 1, S, kv});
+        fill_half(Mi, mask);
+        upload_half(Mi, e);
+        auto Y = out_half({1, H, S, D}, e);
+        auto op = make_op(e, true,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"causal", "0"},
+                           {"mask_causal", "1"},
+                           {"flash", flash ? "1" : "0"}});
+        op->onExecute({Qi, Ki, Vi, Mi}, {Y}, 0);
+        submit(e, op.get());
+        EXPECT_EQ(op->route_tag(), want_tag) << "S=" << S << " kv=" << kv;
+        Y->copyToCPU(e.cmdpool);
+        EXPECT_LT(max_abs_diff(Y, ref.to(opt.dtype()).to(torch::kFloat32)),
+                  2e-3f)
+            << "S=" << S << " kv=" << kv << " flash=" << flash;
+    };
+    run_plain(130, 300, true, "cuda_flash");
+    run_plain(40, 1024, true, "cuda_flash");
+    run_plain(8, 130, false, "cuda_row");
+
+    // Cache form (in place): a prefill round, a short chunk and a decode, each
+    // carrying the declared causal mask against the grown history.
+    const int max_kv = 512;
+    const int rounds[3] = {130, 33, 1};
+    const int kv_total = 164;
+    auto kf = torch::randn({1, Hkv, kv_total, D}, opt);
+    auto vf = torch::randn({1, Hkv, kv_total, D}, opt);
+    auto past = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    past->preallocate_buffer(e.dev,
+                             static_cast<std::size_t>(2) * Hkv * max_kv * D);
+    past->resize(std::vector<int>{1, 2, Hkv, max_kv, D});
+    {
+        auto full = torch::zeros({1, 2, Hkv, max_kv, D}, opt.dtype());
+        fill_half(past, full);
+    }
+    past->copyToGPU(e.cmdpool);
+    past->resize(std::vector<int>{1, 2, Hkv, 0, D});
+    auto pres = std::make_shared<Tensor<uint16_t>>(
+        std::vector<int>{1, 2, Hkv, 0, D});
+    pres->alias_gpu_buffer(*past);
+    const char *tags[3] = {"cuda_flash", "cuda_flash", "cuda_decode"};
+    int past_len = 0;
+    for (int r = 0; r < 3; ++r) {
+        const int S = rounds[r];
+        const int kv = past_len + S;
+        auto q = torch::randn({1, H, S, D}, opt);
+        auto kn = kf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous();
+        auto vn = vf.index({Slice(), Slice(), Slice(past_len, kv), Slice()})
+                      .contiguous();
+        auto Qi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, H, S, D});
+        fill_half(Qi, q);
+        upload_half(Qi, e);
+        auto Ki = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, Hkv, S, D});
+        fill_half(Ki, kn);
+        upload_half(Ki, e);
+        auto Vi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, Hkv, S, D});
+        fill_half(Vi, vn);
+        upload_half(Vi, e);
+        auto mask = make_causal_mask(S, kv);
+        auto Mi = std::make_shared<Tensor<uint16_t>>(
+            std::vector<int>{1, 1, S, kv});
+        fill_half(Mi, mask);
+        upload_half(Mi, e);
+        past->resize(std::vector<int>{1, 2, Hkv, past_len, D});
+        auto ref = ref_attn(q, kf, vf, H, Hkv, S, kv, D, scale, false, mask);
+        auto Y = out_half({1, H, S, D}, e);
+        auto op = make_op(e, true,
+                          {{"scale", std::to_string(scale)},
+                           {"num_heads", std::to_string(H)},
+                           {"num_kv_heads", std::to_string(Hkv)},
+                           {"causal", "0"},
+                           {"mask_causal", "1"},
+                           {"has_cache", "1"}});
+        op->onExecute({Qi, Ki, Vi, past, Mi}, {Y, pres}, 0);
+        submit(e, op.get());
+        EXPECT_EQ(op->route_tag(), tags[r]) << "round " << r;
+        Y->copyToCPU(e.cmdpool);
+        EXPECT_LT(max_abs_diff(Y, ref.to(opt.dtype()).to(torch::kFloat32)),
+                  2e-3f)
+            << "round " << r << " S=" << S << " kv=" << kv;
+        past_len = kv;
+    }
+}
+
 // Cache form with present == past (preallocated in-place) over rounds: a
 // prefill (flash), a decode (row) reading the history the prefill appended,
 // and a long 4000-row decode that fills many splits and exercises the fused
@@ -1089,7 +1223,14 @@ TEST(CudaAttnRowFlash, Bf16FlashMha) {
         auto v = round_t(torch::randn({1, H, kv, D}, opt));
         torch::Tensor mask;
         if (use_mask) {
-            mask = round_t(torch::randn({1, 1, S, kv}, opt));
+            // A declared causal mask (mask_causal=1) must be the standard
+            // causal one: 0 at j <= kv - S + s, fp16 min above.
+            mask = torch::full({1, 1, S, kv}, -65504.0f, opt);
+            for (int i = 0; i < S; ++i)
+                mask.index_put_({torch::indexing::Slice(),
+                                 torch::indexing::Slice(), i,
+                                 torch::indexing::Slice(0, i + (kv - S) + 1)},
+                                0.0f);
         }
         const bool ref_causal = causal && !use_mask;
         auto ref = ref_attn(q, k, v, H, H, S, kv, D, scale, ref_causal, mask);

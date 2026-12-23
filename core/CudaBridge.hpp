@@ -343,8 +343,9 @@ struct AttnDecodeF16 {
     int k_row_off = 0, k_head_off = 0;
     int v_row_off = 0, v_head_off = 0;
     int y_row_off = 0, y_head_off = 0;
-    // 1: per-row causal mask j > kv_past + s. (mask_causal only enables the
-    // same tile skipping in Vulkan; the additive mask carries the diagonal.)
+    // 1: per-row causal limit j > kv_past + s (and causal tile skipping).
+    // (mask_causal is folded into this by the host and the redundant additive
+    // mask is not read.)
     int causal = 0;
     // 0 = row kernel, 1 = tiled flash kernel. Also selects the grid: rows
     // gx = Hkv*qrows, gy = splits; flash gx = Hkv*ceil(qrows/BR), gy = splits

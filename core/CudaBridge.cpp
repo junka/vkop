@@ -1908,6 +1908,12 @@ int attn_decode_splits(int Hkv, int L, int sms) {
 
 int attn_flash_splits(int units, int L, int sms) {
     if (units <= 0 || L <= 0 || sms <= 0) return 1;
+    // Explicit split count for A/B tuning (0 / unset = auto).
+    static const int env_splits = [] {
+        const char *e = std::getenv("VKOP_CUDA_ATTN_FLASH_SPLITS");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (env_splits > 0) return env_splits;
     constexpr int kBlocksPerSm = 1;
     constexpr int kMinRowsPerSlice = 256; // four BC=64 tiles
     const int target = sms * kBlocksPerSm;
