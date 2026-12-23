@@ -25,8 +25,10 @@ Limits that are deliberate
   sends them; llm_serve samples from the GPU's top-64 logits and reads the
   full row only on the steps the candidates cannot settle exactly
   (Sampler::pick_topk in llm/exporter/driver/llm_common.hpp).
-* Images are not accepted (the vision tower is a separate graph); an image
-  block is reported as text so the model at least knows one was dropped.
+* Images are accepted when a visual tower graph is configured (--visual,
+  default llm/exporter/visual.vkopbin): image blocks are decoded, smart-resized
+  and run through the visual tower by llm_serve (GENM/COUNTM). Without a tower
+  an image block is reported as text so the model knows one was dropped.
 * One request at a time: there is one GPU context and one KV cache.
 """
 import argparse
@@ -147,6 +149,7 @@ class Backend:
         self.argv = argv
         self.env = env
         self.abi = 1
+        self.images = False     # READY declared a working vision path (abi >= 5)
         self._evicted = False
         self._lock = threading.Lock()
         # Last STATS snapshot (abi >= 4), served stale while a round holds the
@@ -232,6 +235,10 @@ class Backend:
                 self.abi = int(fields[0]) if fields else 1
                 if len(fields) > 1 and int(fields[1]) > 0:
                     self.max_kv = int(fields[1])
+                # READY 5 <window> <images>: the third field says the backend
+                # has a ready vision path (visual artifact + tokenizer
+                # placeholders + multimodal graph inputs).
+                self.images = len(fields) > 2 and fields[2] == "1"
                 # Seed the dashboard's stats cache: while the first round is
                 # generating, /api/status can then show the pre-round state
                 # instead of nothing.
@@ -247,14 +254,39 @@ class Backend:
 
     @staticmethod
     def _write_msgs(send, messages):
-        for role, text in messages:
-            send(role)
-            send(base64.b64encode(text.encode()).decode())
+        for m in messages:
+            if isinstance(m, tuple):
+                # Legacy (role, text) pair: used by tests and the image/video
+                # wrappers that drive Backend directly.
+                send(m[0])
+                send(base64.b64encode(m[1].encode()).decode())
+                continue
+            # ServerMessage-shaped dict: {"role": ..., "parts": [...]} where a
+            # part is ("text", str) or ("image", mime, bytes).
+            send(m["role"])
+            send(str(len(m["parts"])))
+            for part in m["parts"]:
+                if part[0] == "text":
+                    send("T")
+                    send(base64.b64encode(part[1].encode()).decode())
+                else:
+                    send("I")
+                    send(base64.b64encode(part[1].encode()).decode())
+                    send(base64.b64encode(part[2]).decode())
+
+    @staticmethod
+    def _uses_parts(messages):
+        for m in messages:
+            if isinstance(m, dict) and any(p[0] == "image" for p in m["parts"]):
+                return True
+        return False
 
     def count(self, messages, rid="0"):
         with self._lock:
             self._ensure_alive()
-            self._send(f"COUNT {rid} {len(messages)}")
+            parts = self._uses_parts(messages)
+            cmd = "COUNTM" if parts else "COUNT"
+            self._send(f"{cmd} {rid} {len(messages)}")
             self._write_msgs(self._send, messages)
             while True:
                 line = self._recv()
@@ -269,7 +301,8 @@ class Backend:
         """Yield ('tokens_in', n), ('delta', text), ('done', reason, n_out)."""
         with self._lock:
             self._ensure_alive()
-            head = f"GEN {rid} {max_new} {len(messages)}"
+            parts = self._uses_parts(messages)
+            head = f"{'GENM' if parts else 'GEN'} {rid} {max_new} {len(messages)}"
             if sample is not None:
                 head += " %g %d %g" % sample
             self._send(head)
@@ -382,26 +415,86 @@ def _decode_err(rest):
 
 
 # --------------------------------------------------------------------------
-# Anthropic request -> ChatML role/text pairs
+# Anthropic request -> ChatML role/text pairs (or parts when images are sent)
 # --------------------------------------------------------------------------
-def _text_of(content):
-    """Flatten Anthropic `content` (string or block list) to plain text."""
+# Image block size limits: the decoded bytes come from the request and the
+# whole request is read into memory, so refuse a payload that would only waste
+# it before ever reaching the tokenizer/vision path.
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_IMAGES_PER_REQUEST = 8
+
+
+def _image_part(block):
+    """An Anthropic image block -> ("image", mime, bytes), or raise ValueError.
+
+    Accepts the three shapes a client uses: `source.type == "base64"` (the
+    normal one), `"url"` (not fetched here -- no outbound network in this
+    server) and `"file"` (flag as unsupported)."""
+    src = block.get("source")
+    if not isinstance(src, dict):
+        raise ValueError("image block has no source")
+    kind = src.get("type")
+    if kind == "base64":
+        data_b64 = src.get("data") or ""
+        try:
+            data = base64.b64decode(data_b64)
+        except Exception as e:
+            raise ValueError(f"image base64 is invalid: {e}")
+    elif kind == "url":
+        raise ValueError("image source type url is not supported; send base64")
+    else:
+        raise ValueError(f"image source type {kind!r} is not supported")
+    mime = src.get("media_type") or src.get("mime_type") or "image/png"
+    if not data:
+        raise ValueError("image is empty")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"image is {len(data)} bytes, over the {MAX_IMAGE_BYTES} limit")
+    return ("image", str(mime), data)
+
+
+def _content_parts(content, allow_images):
+    """Flatten Anthropic `content` into ordered parts.
+
+    Each part is ("text", str) or ("image", mime, bytes). A content string is
+    one text part. Tool result blocks become text (their inner text only;
+    images inside tool results are not forwarded). When allow_images is false
+    an image block turns into the same explanatory text the old backend gave.
+    """
     if content is None:
-        return ""
+        return []
     if isinstance(content, str):
-        return content
-    out = []
+        return [("text", content)] if content else []
+    parts = []
+    text_run = []
+
+    def flush_text():
+        if text_run:
+            parts.append(("text", "".join(text_run)))
+            text_run.clear()
+
     for block in content:
         if not isinstance(block, dict):
             continue
         t = block.get("type")
         if t == "text":
-            out.append(block.get("text", ""))
+            text_run.append(block.get("text", ""))
         elif t == "image":
-            out.append("[image omitted: this backend has no vision tower]")
+            if allow_images:
+                flush_text()
+                parts.append(_image_part(block))
+            else:
+                text_run.append("[image omitted: this backend has no vision "
+                                "tower]")
         elif t == "tool_result":
-            out.append(_tool_result_text(block))
-    return "".join(out)
+            text_run.append(_tool_result_text(block))
+    flush_text()
+    return parts
+
+
+def _text_of(content):
+    """Flatten Anthropic `content` (string or block list) to plain text."""
+    return "".join(p[1] for p in _content_parts(content, allow_images=False))
 
 
 def _tool_result_text(block):
@@ -512,8 +605,15 @@ def _sampling(req, defaults=None):
     return (num("temperature", float), num("top_k", int), num("top_p", float))
 
 
-def to_backend_messages(req):
-    """Anthropic request -> [(role, text)] with the tool markup folded in.
+def to_backend_messages(req, allow_images=False):
+    """Anthropic request -> backend messages with the tool markup folded in.
+
+    Text-only requests return [(role, text)] pairs (what every backend and test
+    has always seen). With allow_images=True a message that carries an image
+    becomes {"role": ..., "parts": [...]} in content order, where a part is
+    ("text", str) or ("image", mime, bytes) -- the GENM/COUNTM framing. Parts
+    preserve the client's order (text before image, image before text, ...)
+    because the chat template renders them in that order.
 
     Consecutive tool_result blocks become one user turn, matching the template
     (it opens <|im_start|>user for the first of a run and closes it after the
@@ -541,11 +641,19 @@ def to_backend_messages(req):
         out.append(("system", system))
 
     pending_tool_results = []
+    images_seen = [0]
 
     def flush_tool_results():
         if pending_tool_results:
             out.append(("user", "\n".join(pending_tool_results)))
             pending_tool_results.clear()
+
+    def emit(role, parts):
+        """Append a turn: plain pair when text-only, parts dict when imaged."""
+        if allow_images and any(p[0] == "image" for p in parts):
+            out.append({"role": role, "parts": parts})
+        else:
+            out.append((role, "".join(p[1] for p in parts if p[0] == "text")))
 
     for msg in msgs_in:
         role = msg.get("role")
@@ -569,9 +677,21 @@ def to_backend_messages(req):
             for block in content:
                 pending_tool_results.append(_tool_result_text(block))
             continue
-        flush_tool_results()
-        out.append(("user", _text_of(content)))
+        # A user turn mixing tool results and ordinary content: flush the tool
+        # results first so a later image does not get folded into them.
+        has_image = isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "image" for b in content)
+        if has_image and pending_tool_results:
+            flush_tool_results()
+        parts = _content_parts(content, allow_images)
+        if allow_images:
+            images_seen[0] += sum(1 for p in parts if p[0] == "image")
+        emit("user", parts)
     flush_tool_results()
+    if images_seen[0] > MAX_IMAGES_PER_REQUEST:
+        raise ValueError(
+            f"request carries {images_seen[0]} images, over the "
+            f"{MAX_IMAGES_PER_REQUEST} limit")
     return out
 
 
@@ -583,6 +703,24 @@ def to_backend_messages(req):
 # insert). The margins below are several times what any shipped template adds.
 _TEMPLATE_IDS_PER_TURN = 16
 _TEMPLATE_IDS_FIXED = 128
+# The bound cannot see how many vision tokens an image expands to (that needs
+# the image dimensions), so a history with images always pays the exact COUNT.
+# Here the image's own tokens are estimated conservatively from the byte size
+# only to keep the helper total.
+
+def _msg_text(m):
+    """Text of a backend message (pair or parts dict), for size estimates."""
+    if isinstance(m, dict):
+        return "".join(p[1] for p in m["parts"] if p[0] == "text")
+    return m[1]
+
+
+def _msg_role(m):
+    return m["role"] if isinstance(m, dict) else m[0]
+
+
+def _msg_has_image(m):
+    return isinstance(m, dict) and any(p[0] == "image" for p in m["parts"])
 
 
 def token_upper_bound(msgs):
@@ -595,8 +733,9 @@ def token_upper_bound(msgs):
     that is every request.
     """
     return _TEMPLATE_IDS_FIXED + sum(
-        len(text.encode("utf-8")) + len(role) + _TEMPLATE_IDS_PER_TURN
-        for role, text in msgs)
+        len(_msg_text(m).encode("utf-8")) + len(_msg_role(m))
+        + _TEMPLATE_IDS_PER_TURN
+        for m in msgs)
 
 
 def trim_to_window(msgs, max_tokens, budget, count=None):
@@ -616,18 +755,18 @@ def trim_to_window(msgs, max_tokens, budget, count=None):
     """
     if budget <= 0 or len(msgs) <= 2:
         return msgs, False
-    head = [msgs[0]] if msgs and msgs[0][0] == "system" else []
+    head = [msgs[0]] if msgs and _msg_role(msgs[0]) == "system" else []
     body = msgs[1:] if head else msgs
 
     def fits(b):
         if count is not None:
             return count(head + b) + max_tokens <= budget
-        return sum(len(t) for _, t in b) // 3 + max_tokens <= budget
+        return sum(len(_msg_text(m)) for m in b) // 3 + max_tokens <= budget
 
     # Every history a drop-one-round-at-a-time loop could stop at, in order.
     cuts, i = [0], 0
     while len(body) - i > 1:
-        if body[i][0] == "user" and body[i + 1][0] == "assistant":
+        if _msg_role(body[i]) == "user" and _msg_role(body[i + 1]) == "assistant":
             i += 2
         else:
             i += 1
@@ -1420,11 +1559,16 @@ class Handler(BaseHTTPRequestHandler):
                                 if k in st}}}
 
         sp = {k: v for k, v in self.sampling.items() if v is not None}
-        out = [entry(self.default_model, self.llm_model,
-                     ["messages", "streaming", "tools", "count_tokens"],
+        caps = ["messages", "streaming", "tools", "count_tokens"]
+        if getattr(self.backend, "images", False):
+            caps.append("images")
+        out = [entry(self.default_model, self.llm_model, caps,
                      {"context_window": self.backend.max_kv,
                       "max_output_tokens": self.max_output,
-                      "sampling_defaults": sp or "greedy"})]
+                      "sampling_defaults": sp or "greedy",
+                      **({"max_images": MAX_IMAGES_PER_REQUEST,
+                          "image_max_bytes": MAX_IMAGE_BYTES}
+                         if getattr(self.backend, "images", False) else {})})]
         if self.image_model:
             be = self.manager.workers[self.image_model]
             lim = self.image_limits
@@ -1626,7 +1770,9 @@ class Handler(BaseHTTPRequestHandler):
         be shortened here: unlike llm_chat there is no ring window, so the
         whole conversation has to fit at once.
         """
-        msgs = to_backend_messages(req)
+        allow_images = bool(getattr(self.backend, "images", False))
+        msgs = to_backend_messages(req, allow_images=allow_images)
+        has_images = any(_msg_has_image(m) for m in msgs)
         # A client's max_tokens is a ceiling, not a target. Claude Code asks
         # for 32000 and treats a truncated reply as an error ("exceeded the
         # 32000 output token maximum"), so the safe shape is: honour a small
@@ -1643,7 +1789,10 @@ class Handler(BaseHTTPRequestHandler):
             # closer to 1.3 bytes/token, so 3 chars/token under-estimates
             # badly and would let an over-long prompt through.
             msgs, trimmed = trim_to_window(msgs, max_tokens, budget)
-            if token_upper_bound(msgs) + max_tokens <= budget:
+            # The byte upper bound cannot see how many vision tokens an image
+            # expands to (that needs its dimensions), so an image history
+            # always goes through the exact COUNT.
+            if not has_images and token_upper_bound(msgs) + max_tokens <= budget:
                 return msgs, max_tokens, trimmed
             try:
                 if self.backend.count(msgs) + max_tokens > budget:
@@ -1658,7 +1807,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _count_tokens(self, req):
         try:
-            msgs = to_backend_messages(req)
+            allow_images = bool(getattr(self.backend, "images", False))
+            msgs = to_backend_messages(req, allow_images=allow_images)
             n = self.backend.count(msgs)
         except Exception as e:
             self._error(400, "invalid_request_error", str(e))
@@ -1935,6 +2085,14 @@ def build_backend(args):
         argv += ["--repetition-penalty", repr(args.repetition_penalty)]
     if args.seed != 0:
         argv += ["--seed", str(args.seed)]
+    visual = getattr(args, "visual", "") or ""
+    if visual:
+        visual = os.path.abspath(os.path.expanduser(visual))
+        if os.path.exists(visual):
+            argv += ["--visual", visual]
+        else:
+            sys.stderr.write(f"[serve] visual tower missing: {visual} "
+                             "(image input disabled)\n")
     env = {}
     # The coopmat routes compute wrong values on this GPU in the current
     # build (MatMulTest/MatMulGroupedBatchBuffer fail without any model, and
@@ -2025,6 +2183,7 @@ _PRESET_OPTIONS = {
     "kv-kind": (False, str),
     "prefill-chunk": (False, int),
     "kv-cache": (True, str),
+    "visual": (True, str),
     "coop": (False, bool),
     "repetition-penalty": (False, float),
     "seed": (False, int),
@@ -2077,7 +2236,7 @@ _PRESET_ENV = {
     "tokenizer": "VKOP_TOKENIZER", "max-kv": "VKOP_MAX_KV",
     "context-length": "VKOP_CONTEXT_LENGTH", "kv-budget-mb": "VKOP_KV_BUDGET_MB",
     "kv-kind": "VKOP_KV_KIND", "prefill-chunk": "VKOP_SERVE_CHUNK",
-    "kv-cache": "VKOP_KV_CACHE",
+    "kv-cache": "VKOP_KV_CACHE", "visual": "VKOP_VISUAL",
     "repetition-penalty": "VKOP_REPETITION_PENALTY",
     "seed": "VKOP_SEED", "max-output": "VKOP_MAX_OUTPUT",
 }
@@ -2223,6 +2382,13 @@ def main():
                     default=float(os.environ.get("VKOP_KV_BUDGET_MB", "0")),
                     help="Device memory the KV cache may take under "
                          "--max-kv auto. 0 = 25%% of the free device heap.")
+    ap.add_argument("--visual", default=os.environ.get(
+        "VKOP_VISUAL", os.path.join(ROOT, "llm", "exporter",
+                                    "visual.vkopbin")),
+        metavar="FILE",
+        help="Qwen3-VL visual tower graph (visual.vkopbin): enables image "
+             "blocks in /v1/messages and the web UI. Loaded lazily on the "
+             "first image; a missing file just disables image input.")
     ap.add_argument("--kv-kind", default=os.environ.get("VKOP_KV_KIND", "auto"))
     ap.add_argument("--prefill-chunk", type=int,
                     default=int(os.environ.get("VKOP_SERVE_CHUNK", "256")),

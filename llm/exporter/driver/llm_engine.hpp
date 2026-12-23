@@ -188,6 +188,13 @@ struct EngineStats {
     int last_reused = 0, last_computed = 0;
     int vocab = 0;
     std::string device_name;
+    // Image inputs currently held for the session (0 = text-only model or none
+    // attached yet).
+    size_t visual_images = 0;
+    size_t visual_tokens = 0;
+    bool has_deepstack = false;
+    bool has_image_pad_mask = false;
+    bool supports_images = false;
 };
 
 struct GenHooks {
@@ -353,6 +360,13 @@ class Engine {
         s.last_computed = last_computed_;
         s.vocab = vocab_;
         s.device_name = dev_->getDeviceName();
+        s.visual_images = have_visual_
+                              ? visual_.blocks.size() : 0;
+        s.visual_tokens = 0;
+        for (const auto &b : visual_.blocks) s.visual_tokens +=
+            static_cast<size_t>(b.n_img);
+        s.has_deepstack = arch_.has_deepstack;
+        s.has_image_pad_mask = arch_.has_image_pad_mask;
         // Same heap query as kv_memory_budget_bytes_(), but return the raw
         // numbers instead of deriving a 25% cache allowance from them.
         VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{};
@@ -397,6 +411,15 @@ class Engine {
     void set_visual(VisualInputs v) {
         visual_ = std::move(v);
         have_visual_ = true;
+    }
+    // Drop every attached image (text-only session after one with images).
+    void clear_visual() {
+        visual_ = VisualInputs{};
+        have_visual_ = false;
+    }
+    bool has_visual() const { return have_visual_; }
+    bool supports_visual() const {
+        return arch_.has_deepstack && arch_.has_image_pad_mask;
     }
 
     // ---- generation ----

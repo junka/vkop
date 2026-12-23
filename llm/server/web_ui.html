@@ -270,6 +270,38 @@
   }
   .composer .spacer { flex: 1; }
   .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
+  .file-btn {
+    cursor: pointer; user-select: none;
+  }
+  .file-btn input[type="file"] { display: none; }
+  .attachments {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;
+  }
+  .attachments:empty { display: none; }
+  .att-chip {
+    position: relative; width: 68px; height: 68px; border-radius: 9px;
+    overflow: hidden; border: 1px solid var(--border); background: var(--surface-2);
+    flex: none;
+  }
+  .att-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .att-chip button {
+    position: absolute; top: 2px; right: 2px; width: 20px; height: 20px;
+    border: none; border-radius: 50%; padding: 0; cursor: pointer;
+    background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 13px; line-height: 20px;
+  }
+  .att-chip .sz {
+    position: absolute; left: 0; right: 0; bottom: 0; font-size: 9.5px;
+    color: #fff; background: rgba(0, 0, 0, 0.55); text-align: center;
+    padding: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .msg .imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .msg.user .imgs { justify-content: flex-end; }
+  .msg .imgs img {
+    max-width: 220px; max-height: 220px; border-radius: 8px; display: block;
+    border: 1px solid var(--border);
+  }
+  .composer.dragover { outline: 2px dashed var(--series-1); outline-offset: -4px; }
+  .hdr-img-pill { display: none; }
 
   /* ---- dashboard ---- */
   .dash-body { overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
@@ -381,6 +413,7 @@
   <span class="pill">模型 <b id="hdr-model">—</b></span>
   <span class="pill">上下文 <b id="hdr-ctx">—</b></span>
   <span class="pill" id="hdr-device-pill" style="display:none">设备 <b id="hdr-device">—</b></span>
+  <span class="pill" id="hdr-img-pill" style="display:none">视觉 <b id="hdr-img">—</b></span>
   <span class="spacer"></span>
   <button id="theme-toggle" title="切换浅色/深色">主题</button>
 </header>
@@ -393,17 +426,21 @@
         <div>消息通过 <code>/v1/messages</code> 流式返回，支持思考过程。</div>
       </div>
     </div>
-    <div class="composer">
-      <textarea id="prompt" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+    <div class="composer" id="composer">
+      <div class="attachments" id="attachments"></div>
+      <textarea id="prompt" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可粘贴或拖入图片"></textarea>
       <div class="row">
-        <label>max_tokens <input id="max-tokens" type="number" min="1" max="32768" value="512"></label>
+        <label class="btn file-btn" id="attach-btn" title="添加图片（也可直接粘贴或拖入）">
+          图片<input id="image-file" type="file" accept="image/*" multiple>
+        </label>
+        <label>max_tokens <input id="max-tokens" type="number" min="1" max="32768" value="512"><span id="max-tokens-hint" class="k"></span></label>
         <label>temperature <input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="默认"></label>
         <span class="spacer"></span>
         <button class="btn" id="clear-chat">清空对话</button>
         <button class="btn primary" id="send">发送</button>
         <button class="btn" id="stop" disabled>停止</button>
       </div>
-      <div class="hint">输入 token / 输出 token、首字延迟与解码速度在每条回复下方；右侧面板实时显示 KV 占用、显存、前缀缓存命中。</div>
+      <div class="hint">输入 token / 输出 token、首字延迟与解码速度在每条回复下方；右侧面板实时显示 KV 占用、显存、前缀缓存命中。图片需服务端启用视觉塔（--visual），上限 8 张 / 32 MB。</div>
     </div>
   </section>
 
@@ -532,6 +569,10 @@
   var promptEl = $("prompt");
   var sendBtn = $("send");
   var stopBtn = $("stop");
+  var imageSupported = false;
+  var MAX_IMAGES = 8;
+  var MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+  var pendingImages = [];   // [{dataUrl, mediaType, dataB64, bytes, name}]
 
   function scrollToBottom() {
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -542,14 +583,141 @@
     if (e && e.parentNode) e.parentNode.removeChild(e);
   }
 
-  function addUserMessage(text) {
+  function addUserMessage(text, images) {
     clearEmptyState();
     var wrap = el("div", "msg user");
-    var bubble = el("div", "bubble", text);
+    var bubble = el("div", "bubble");
+    if (images && images.length) {
+      var imgs = el("div", "imgs");
+      images.forEach(function (im) {
+        var img = document.createElement("img");
+        img.src = im.dataUrl;
+        img.alt = im.name || "image";
+        imgs.appendChild(img);
+      });
+      bubble.appendChild(imgs);
+    }
+    if (text) {
+      var txt = el("div", null, text);
+      bubble.appendChild(txt);
+    }
     wrap.appendChild(bubble);
     messagesEl.appendChild(wrap);
     scrollToBottom();
   }
+
+  // ---- image attachments (file picker, paste, drag & drop) ----
+  function fileToAttachment(file) {
+    return new Promise(function (resolve, reject) {
+      if (!file.type || file.type.indexOf("image/") !== 0) {
+        reject(new Error("不是图片文件: " + (file.name || "?")));
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        reject(new Error("图片过大: " + fmtBytes(file.size) + "（上限 " +
+                         fmtBytes(MAX_IMAGE_BYTES) + "）"));
+        return;
+      }
+      var rd = new FileReader();
+      rd.onerror = function () { reject(new Error("读取图片失败")); };
+      rd.onload = function () {
+        var dataUrl = String(rd.result || "");
+        var comma = dataUrl.indexOf(",");
+        if (comma < 0) { reject(new Error("图片读取结果异常")); return; }
+        var meta = dataUrl.slice(5, comma);   // e.g. image/png;base64
+        var mime = meta.split(";")[0] || file.type || "image/png";
+        var b64 = dataUrl.slice(comma + 1);
+        resolve({dataUrl: dataUrl, mediaType: mime, dataB64: b64,
+                 bytes: file.size, name: file.name || "image"});
+      };
+      rd.readAsDataURL(file);
+    });
+  }
+
+  function renderAttachments() {
+    var box = $("attachments");
+    box.innerHTML = "";
+    pendingImages.forEach(function (im, idx) {
+      var chip = el("div", "att-chip");
+      var img = document.createElement("img");
+      img.src = im.dataUrl;
+      img.alt = im.name;
+      chip.appendChild(img);
+      var rm = el("button", null, "×");
+      rm.type = "button";
+      rm.title = "移除";
+      rm.addEventListener("click", function () {
+        pendingImages.splice(idx, 1);
+        renderAttachments();
+      });
+      chip.appendChild(rm);
+      chip.appendChild(el("div", "sz", fmtBytes(im.bytes)));
+      box.appendChild(chip);
+    });
+    $("attach-btn").style.display = imageSupported ? "" : "none";
+  }
+
+  function addFiles(files) {
+    files = Array.prototype.slice.call(files || []);
+    if (!files.length) return;
+    if (!imageSupported) {
+      alert("当前服务端没有启用视觉塔（启动时加 --visual 指向 visual.vkopbin）");
+      return;
+    }
+    if (pendingImages.length + files.length > MAX_IMAGES) {
+      alert("一次最多 " + MAX_IMAGES + " 张图片");
+      files = files.slice(0, Math.max(0, MAX_IMAGES - pendingImages.length));
+    }
+    Promise.all(files.map(function (f) {
+      return fileToAttachment(f).catch(function (e) {
+        alert(e.message || String(e));
+        return null;
+      });
+    })).then(function (list) {
+      list.forEach(function (im) { if (im) pendingImages.push(im); });
+      renderAttachments();
+    });
+  }
+
+  $("image-file").addEventListener("change", function () {
+    addFiles(this.files);
+    this.value = "";   // allow picking the same file again
+  });
+  promptEl.addEventListener("paste", function (ev) {
+    var items = ev.clipboardData && ev.clipboardData.items;
+    if (!items) return;
+    var files = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].kind === "file" && items[i].type.indexOf("image/") === 0) {
+        var f = items[i].getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      ev.preventDefault();
+      addFiles(files);
+    }
+  });
+  var composerEl = $("composer");
+  composerEl.addEventListener("dragover", function (ev) {
+    if (!imageSupported) return;
+    if (ev.dataTransfer && Array.prototype.indexOf.call(
+          ev.dataTransfer.types || [], "Files") >= 0) {
+      ev.preventDefault();
+      composerEl.classList.add("dragover");
+    }
+  });
+  composerEl.addEventListener("dragleave", function () {
+    composerEl.classList.remove("dragover");
+  });
+  composerEl.addEventListener("drop", function (ev) {
+    composerEl.classList.remove("dragover");
+    var files = ev.dataTransfer && ev.dataTransfer.files;
+    if (files && files.length) {
+      ev.preventDefault();
+      addFiles(files);
+    }
+  });
 
   // ------------------------------------------------------------------ markdown
   // Small self-contained Markdown renderer (no external dependency: the page
@@ -990,10 +1158,30 @@
   async function sendMessage() {
     if (generating) return;
     var text = promptEl.value.trim();
-    if (!text) return;
+    var images = pendingImages.slice();
+    if (!text && !images.length) return;
+    if (images.length && !imageSupported) {
+      alert("当前服务端没有启用视觉塔（启动时加 --visual）");
+      return;
+    }
     promptEl.value = "";
-    addUserMessage(text);
-    history.push({role: "user", content: text});
+    pendingImages = [];
+    renderAttachments();
+    addUserMessage(text, images);
+    // History keeps Anthropic-shaped content blocks when images are present;
+    // text-only turns stay a plain string (what Claude Code and the tests
+    // already send).
+    if (images.length) {
+      var content = images.map(function (im) {
+        return {type: "image", source: {type: "base64",
+                                        media_type: im.mediaType,
+                                        data: im.dataB64}};
+      });
+      if (text) content.push({type: "text", text: text});
+      history.push({role: "user", content: content});
+    } else {
+      history.push({role: "user", content: text});
+    }
 
     var maxTokens = parseInt($("max-tokens").value, 10) || 512;
     var tempRaw = $("temperature").value;
@@ -1021,13 +1209,19 @@
       if (outputTokens) parts.push("输出 " + outputTokens + " tok");
       if (firstAt !== null) parts.push("TTFT " + ((firstAt - t0)).toFixed(0) + " ms");
       if (firstAt !== null && lastAt !== null && outputTokens > 1) {
-        var tpot = (lastAt - firstAt) / (outputTokens - 1);
-        parts.push("TPOT " + tpot.toFixed(1) + " ms/tok · " + (1000 / Math.max(tpot, 0.001)).toFixed(1) + " tok/s");
+        var span = lastAt - firstAt;
+        if (span >= 1) {
+          var tpot = span / (outputTokens - 1);
+          parts.push("TPOT " + tpot.toFixed(1) + " ms/tok · " +
+                     (1000 / Math.max(tpot, 0.001)).toFixed(1) + " tok/s");
+        }
       }
       if (prefixReused !== null) {
         parts.push("KV 复用 " + prefixReused + " / 新算 " + prefixComputed);
       }
-      if (stopReason) parts.push("结束 " + stopReason);
+      if (stopReason) {
+        parts.push("结束 " + stopReason + (stopReason === "max_tokens" ? "（达到输出上限）" : ""));
+      }
       shell.meta.textContent = parts.join(" · ");
     }
 
@@ -1129,6 +1323,9 @@
     }
   }
 
+  $("max-tokens").addEventListener("input", function () {
+    this.dataset.touched = "1";
+  });
   sendBtn.addEventListener("click", sendMessage);
   promptEl.addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1142,6 +1339,8 @@
   $("clear-chat").addEventListener("click", function () {
     if (generating) return;
     history = [];
+    pendingImages = [];
+    renderAttachments();
     messagesEl.innerHTML = "";
     var empty = el("div", "empty");
     empty.id = "empty-state";
@@ -1440,9 +1639,39 @@
     var model = st.model || {};
     $("hdr-model").textContent = model.id || "—";
     $("hdr-ctx").textContent = fmtNum(model.max_kv || 0) + " tok";
+    // The server clamps every request to model.max_output; mirror that in
+    // the composer so the user sees (and can pick) the real ceiling.
+    var cap = model.max_output || 0;
+    var mt = $("max-tokens");
+    if (cap > 0) {
+      if (!mt.dataset.touched) {
+        mt.max = String(cap);
+        mt.value = String(cap);
+      }
+      mt.title = "服务端上限 --max-output " + cap;
+      $("max-tokens-hint").textContent = "服务端上限 " + cap;
+    }
     if (s.device_name) {
       $("hdr-device-pill").style.display = "";
       $("hdr-device").textContent = s.device_name;
+    }
+    // Image support comes from the live stats snapshot (or the model list, if
+    // a backend with no STATS is in front).
+    var imgOk = s.supports_images === true;
+    if (!imgOk) {
+      var mt = (st.models && st.models.llm) || {};
+      // no capability list here; leave false unless stats said so
+    }
+    if (imgOk !== imageSupported) {
+      imageSupported = imgOk;
+      renderAttachments();
+    }
+    if (imageSupported) {
+      $("hdr-img-pill").style.display = "";
+      $("hdr-img").textContent = (s.visual_images || 0) + " 图 / " +
+        (s.visual_tokens || 0) + " tok";
+    } else {
+      $("hdr-img-pill").style.display = "none";
     }
     var dot = $("conn-dot");
     var txt = $("conn-text");

@@ -265,17 +265,15 @@ def test_disconnect_drains_the_round():
 
 def test_done_frame_parsing():
     """Backend.generate accepts both the abi-3 DONE (3 fields) and abi-4."""
-    class PipeBackend(FakeBackend):
-        pass
-
     def run(done_line):
-        be = PipeBackend()
+        be = m.Backend.__new__(m.Backend)
         be.abi = 4
-        be.lock = threading.Lock()
+        be.images = False
         be._lock = threading.Lock()
         be._evicted = False
         be.proc = FakeProc()
         be.env = None
+        be._stats_cache = None
         lines = ["TOKENS_IN 0 5", "DELTA 0 " + base64.b64encode(b"hi").decode(),
                  done_line]
         buf = io.StringIO("\n".join(lines) + "\n")

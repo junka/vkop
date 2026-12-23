@@ -16,15 +16,35 @@
 //      -> transpose(0,3,6,4,7,2,1,5,8)
 //      -> flatten (grid_t*gh*gw, C*tps*patch*patch)
 //
-// do_resize=True / smart_resize is NOT handled here — the exported visual.onnx
-// bakes grid_thw at export time (224x224 -> grid_thw=[1,16,16]), so the image
-// must already be the exported size. Resizing arbitrary images is a later stage.
+// do_resize=False path: H,W must already be multiples of 32. preprocess_image_auto
+// / preprocess_image_file / preprocess_image_bytes add HF's smart_resize
+// (aspect-preserving, HF pixel limits) + bicubic resize before this step, so a
+// caller with an arbitrary image (the HTTP API, the web UI) does not have to
+// pre-size it. The visual graph's dynamic-grid export accepts any grid whose
+// sides are even and <= 256.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 #include <string>
 
 #include "core/Tensor.hpp" // for ITensor::fp32_to_fp16
+
+// The stb pair is implemented once in libvkop (core/function.cpp) and linked
+// into every driver, so this header only needs the declarations. A driver that
+// defines STB_IMAGE_IMPLEMENTATION itself before including this header
+// (llm_chat, visual_probe, the example) has already pulled the full header in;
+// include it again here only when it has not been seen yet (include guards
+// make that a no-op for them). stb_image_resize2 has no zero-cost declaration
+// mode: include it plain, the IMPLEMENTATION macro being absent is fine.
+#ifndef STBI_INCLUDE_STB_IMAGE_H
+#include "include/stb_image.h"
+#endif
+#ifndef STB_IMAGE_RESIZE2_H
+#include "include/stb_image_resize2.h"
+#endif
 
 namespace vkop {
 namespace export_ {
@@ -155,6 +175,127 @@ inline PreprocResult preprocess_image_noresize(const uint8_t *hwc, int H, int W,
             coord[k] = 0;
         }
     }
+    return r;
+}
+
+// HF Qwen3-VL processor limits (preprocessor_config.json: size.longest_edge /
+// shortest_edge, patch 16, merge 2). Smart-resize targets the same range so a
+// phone photo near 4k x 4k still leaves room in the KV window; the cap
+// (4096x4096 = 16.7M pixels) is what the dynamic visual graph was exported for.
+inline constexpr int kMinPixels = 65536;
+inline constexpr int kMaxPixels = 16777216;
+// The uploaded image is capped before resize so one request cannot allocate a
+// huge pixel buffer to rescale; HF itself caps at the same total.
+inline constexpr int kMaxInputPixels = 64 * 1000 * 1000;
+
+// HF smart_resize: aspect-preserving, both sides a multiple of factor (32).
+// Mirrors transformers image_processing_qwen2_vl.smart_resize.
+inline bool smart_resize(int height, int width, int &out_h, int &out_w,
+                         int min_pixels = kMinPixels,
+                         int max_pixels = kMaxPixels) {
+    const int factor = kPatch * kMerge;
+    if (height <= 0 || width <= 0) return false;
+    if (std::max(height, width) / std::min(height, width) > 200) return false;
+    int h_bar = static_cast<int>(std::lround(
+        static_cast<double>(height) / factor)) * factor;
+    int w_bar = static_cast<int>(std::lround(
+        static_cast<double>(width) / factor)) * factor;
+    if (h_bar * w_bar > max_pixels) {
+        const double beta =
+            std::sqrt(static_cast<double>(height) * width / max_pixels);
+        h_bar = std::max(factor,
+                         static_cast<int>(std::floor(height / beta / factor)) *
+                             factor);
+        w_bar = std::max(factor,
+                         static_cast<int>(std::floor(width / beta / factor)) *
+                             factor);
+    } else if (h_bar * w_bar < min_pixels) {
+        const double beta =
+            std::sqrt(static_cast<double>(min_pixels) /
+                      (static_cast<double>(height) * width));
+        h_bar = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+        w_bar = static_cast<int>(std::ceil(width * beta / factor)) * factor;
+    }
+    out_h = h_bar;
+    out_w = w_bar;
+    return true;
+}
+
+// Bicubic (Catmull-Rom) resize of HWC uint8 RGB, matching torchvision's
+// Resize(BICUBIC, antialias=True) closely enough for the processor (stb's
+// default down/up filter pair is Mitchell/Catmull-Rom; PIL bicubic is the
+// Catmull-Rom kernel).
+inline bool resize_rgb_bicubic(const uint8_t *src, int src_w, int src_h,
+                               uint8_t *dst, int dst_w, int dst_h) {
+    if (!src || !dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+        return false;
+    const void *res = stbir_resize(src, src_w, src_h, 0, dst, dst_w, dst_h, 0,
+                                   STBIR_RGB, STBIR_TYPE_UINT8_SRGB,
+                                   STBIR_EDGE_CLAMP, STBIR_FILTER_CATMULLROM);
+    return res != nullptr;
+}
+
+// Decode, smart-resize, preprocess: what a processor does for one image.
+// Returns empty pixel_values on a decode error or invalid aspect ratio.
+inline PreprocResult preprocess_image_auto(const uint8_t *hwc, int H, int W,
+                                           int C) {
+    if (C != kInChans || H <= 0 || W <= 0) return PreprocResult{};
+    int dh = 0, dw = 0;
+    if (!smart_resize(H, W, dh, dw)) return PreprocResult{};
+    if (dh == H && dw == W) return preprocess_image_noresize(hwc, H, W, C);
+    std::vector<uint8_t> resized(static_cast<size_t>(dw) * dh * 3);
+    if (!resize_rgb_bicubic(hwc, W, H, resized.data(), dw, dh))
+        return PreprocResult{};
+    return preprocess_image_noresize(resized.data(), dh, dw, 3);
+}
+
+// Decode encoded image bytes (PNG/JPEG/... via stb) and preprocess them.
+inline PreprocResult preprocess_image_bytes(const std::string &bytes,
+                                            int *orig_h = nullptr,
+                                            int *orig_w = nullptr) {
+    if (bytes.empty()) return PreprocResult{};
+    int w = 0, h = 0, c = 0;
+    unsigned char *img = stbi_load_from_memory(
+        reinterpret_cast<const unsigned char *>(bytes.data()),
+        static_cast<int>(bytes.size()), &w, &h, &c, 3);
+    if (!img)
+        throw std::runtime_error(
+            std::string("cannot decode image bytes: ") +
+            (stbi_failure_reason() ? stbi_failure_reason() : "unknown format"));
+    if (orig_h) *orig_h = h;
+    if (orig_w) *orig_w = w;
+    if (static_cast<int64_t>(w) * h > kMaxInputPixels) {
+        stbi_image_free(img);
+        throw std::runtime_error("image is too large (" + std::to_string(w) +
+                                 "x" + std::to_string(h) + ", max " +
+                                 std::to_string(kMaxInputPixels) + " pixels)");
+    }
+    PreprocResult r = preprocess_image_auto(img, h, w, 3);
+    stbi_image_free(img);
+    return r;
+}
+
+// Decode an image file and preprocess it to the visual graph's input.
+inline PreprocResult preprocess_image_file(const std::string &path,
+                                           int *orig_h = nullptr,
+                                           int *orig_w = nullptr) {
+    int w = 0, h = 0, c = 0;
+    unsigned char *img = stbi_load(path.c_str(), &w, &h, &c, 3);
+    if (!img)
+        throw std::runtime_error("stbi_load failed: " + path + " (" +
+                                 (stbi_failure_reason() ? stbi_failure_reason()
+                                                        : "?") + ")");
+    if (orig_h) *orig_h = h;
+    if (orig_w) *orig_w = w;
+    if (static_cast<int64_t>(w) * h > kMaxInputPixels) {
+        stbi_image_free(img);
+        throw std::runtime_error("image is too large (" + std::to_string(w) +
+                                 "x" + std::to_string(h) +
+                                 ", max " + std::to_string(kMaxInputPixels) +
+                                 " pixels)");
+    }
+    PreprocResult r = preprocess_image_auto(img, h, w, 3);
+    stbi_image_free(img);
     return r;
 }
 

@@ -4,6 +4,13 @@
 // spliced back, the extra stop ids an agent needs, which special tokens may
 // reach the client, and when the prefix cache file gets written. Inference is
 // the Engine's.
+//
+// Image inputs: a message may be plain text or an ordered list of parts where
+// each part is text or an image. Images arrive already encoded (the HTTP layer
+// owns base64 decoding); the server runs the visual tower for each image and
+// expands the template's image placeholders to `n_img` tokens per image, the
+// same expansion llm_chat's Conversation performs, so a multimodal history is
+// rendered identically whichever driver asked for it.
 #ifndef LLM_EXPORTER_DRIVER_INFERENCE_SERVER_HPP_
 #define LLM_EXPORTER_DRIVER_INFERENCE_SERVER_HPP_
 
@@ -14,25 +21,65 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "llm_engine.hpp"
+#include "visual_engine.hpp"
 
 namespace vkop {
 namespace llm {
 
+// One piece of a message. Plain text (type "text") or an image whose bytes
+// are the raw encoded file (PNG/JPEG/WebP) to run through the visual tower.
+struct MessagePart {
+    std::string type;    // "text" | "image"
+    std::string text;    // type == "text"
+    std::string data;    // type == "image": encoded image bytes
+    std::string mime;    // type == "image": informational
+};
+
+struct ServerMessage {
+    std::string role;               // "system" | "user" | "assistant" | "tool"
+    std::vector<MessagePart> parts; // at least one text part for text-only turns
+
+    // Convenience factory for the common role/text case.
+    static ServerMessage text(const std::string &role, const std::string &body) {
+        ServerMessage m;
+        m.role = role;
+        m.parts.push_back({/*type=*/"text", /*text=*/body, /*data=*/{},
+                           /*mime=*/{}});
+        return m;
+    }
+    bool has_image() const {
+        for (const auto &p : parts)
+            if (p.type == "image") return true;
+        return false;
+    }
+    std::string joined_text() const {
+        std::string out;
+        for (const auto &p : parts) {
+            if (p.type != "text") continue;
+            if (!out.empty()) out += "\n";
+            out += p.text;
+        }
+        return out;
+    }
+};
+
 // ------------------------------------------------------------- the server ----
-// The protocol half: chat-template rendering with the previous round's ids
-// spliced back, the extra stop ids an agent needs, which special tokens may
-// reach the client, and when the prefix cache file gets written. Inference is
-// the Engine's.
 class InferenceServer {
   public:
-    InferenceServer(const EngineOptions &o, float repetition_penalty)
-        : eng_(o) {
+    // `visual_vkopbin` may be empty: images are then rejected at render time
+    // (a text-only model keeps working with no visual tower loaded). When it is
+    // given the visual tower is loaded lazily on the first image, so a server
+    // that never receives an image pays nothing for it.
+    InferenceServer(const EngineOptions &o, float repetition_penalty,
+                    const std::string &visual_vkopbin = "")
+        : eng_(o), visual_path_(visual_vkopbin) {
         defaults_.repetition_penalty = repetition_penalty;
         // Turn boundaries the chat template's own stop list leaves out. A
         // model that writes a new turn header (<|im_start|>), the document
@@ -66,9 +113,25 @@ class InferenceServer {
     std::string device_name() const { return eng_.device_name(); }
     // Live memory / KV / prefix-reuse snapshot for the line-protocol STATS
     // command (the HTTP dashboard reads it).
-    EngineStats stats() const { return eng_.stats(); }
+    EngineStats stats() const {
+        EngineStats s = eng_.stats();
+        s.supports_images = supports_images();
+        return s;
+    }
     qwen::Tokenizer &tok() { return eng_.tok(); }
     const qwen::Tokenizer &tok() const { return eng_.tok(); }
+
+    // Whether this server can accept images at all: a visual tower artifact
+    // was configured, the tokenizer has image content placeholders, and the
+    // graph declares the multimodal inputs (deepstack + image_pad_mask).
+    bool supports_images() const {
+        return !visual_path_.empty() &&
+               tok().chat_template().content_types.count("image") != 0 &&
+               eng_.supports_visual();
+    }
+    // Whether a visual tower artifact path was configured at all (used to
+    // report the capability even before the tower is lazily loaded).
+    bool visual_configured() const { return !visual_path_.empty(); }
 
     static bool turn_eq(const qwen::ChatMessage &a, const qwen::ChatMessage &b) {
         if (a.role != b.role || a.contents.size() != b.contents.size())
@@ -81,24 +144,29 @@ class InferenceServer {
         return true;
     }
 
-    static std::vector<qwen::ChatMessage> to_chat(
+    // A rendered round: the full prompt ids, the multimodal side of them, and
+    // the turn list the next request splices onto.
+    struct Round {
+        std::vector<uint32_t> ids;
+        std::vector<int32_t> mm_types;
+        std::vector<export_::RenderedContext::Span> spans;
+        std::vector<qwen::ChatMessage> turns;
+    };
+
+    // ---- text-only compatibility overloads (Android JNI) ----
+    std::vector<uint32_t> render(
         const std::vector<std::pair<std::string, std::string>> &msgs) {
-        std::vector<qwen::ChatMessage> chat;
-        chat.reserve(msgs.size());
-        for (const auto &m : msgs) {
-            qwen::ChatMessage cm;
-            cm.role = m.first;
-            cm.contents.push_back({/*type=*/"text", m.second});
-            chat.push_back(std::move(cm));
-        }
-        return chat;
+        return render(wrap_text(msgs));
+    }
+    std::vector<uint32_t> begin_round(
+        const std::vector<std::pair<std::string, std::string>> &msgs) {
+        return begin_round(wrap_text(msgs));
     }
 
-    // Render the request's role/text pairs through the tokenizer's chat
-    // template and return the token ids. The callers pass assistant turns as
-    // their literal text (the HTTP layer flattens tool_use into the
-    // <tool_call> text the template itself would emit), so nothing here has to
-    // know about tools.
+    // Render the request's messages through the tokenizer's chat template and
+    // return the token ids. The callers pass assistant turns as their literal
+    // text (the HTTP layer flattens tool_use into the <tool_call> text the
+    // template itself would emit), so nothing here has to know about tools.
     //
     // Why the previous round's ids are spliced back instead of re-tokenizing:
     // BBPE decode -> encode is not an identity. The word-start space marker is
@@ -112,43 +180,28 @@ class InferenceServer {
     //
     // Pure with respect to the splice cache: `begin_round()` is what records
     // the turn list, so a COUNT request between two GENs cannot disturb it.
-    std::vector<uint32_t> render(
-        const std::vector<std::pair<std::string, std::string>> &msgs) const {
-        std::vector<qwen::ChatMessage> chat = to_chat(msgs);
-        // Splice only when every previous turn is still present unchanged:
-        // then the previous round's id stream (prompt + generated tokens + the
-        // turn terminator) is a literal prefix of this prompt. Anything else --
-        // an edited or trimmed history -- must be rendered whole, because the
-        // ids past the divergence point are not derivable from the text.
-        if (!prev_turns_.empty() && prev_turns_.size() <= chat.size()) {
-            bool same = true;
-            for (std::size_t i = 0; i < prev_turns_.size() && same; ++i)
-                same = turn_eq(prev_turns_[i], chat[i]);
-            if (same) {
-                std::vector<uint32_t> ids = prev_prefix_ids_;
-                const std::vector<qwen::ChatMessage> rest(
-                    chat.begin() + static_cast<std::ptrdiff_t>(prev_turns_.size()),
-                    chat.end());
-                const std::vector<uint32_t> more = tok().encode(
-                    tok().apply_chat_template(rest, /*add_generation_prompt=*/true));
-                ids.insert(ids.end(), more.begin(), more.end());
-                return ids;
-            }
-        }
-        const std::string text =
-            tok().apply_chat_template(chat, /*add_generation_prompt=*/true);
-        if (text.empty())
-            throw std::runtime_error(
-                "chat template produced an empty prompt (tokenizer.bin has no "
-                "template?)");
-        return tok().encode(text);
+    // A history containing images always renders whole (the splice cache keeps
+    // text turns only); its KV prefix reuse happens in the engine instead.
+    std::vector<uint32_t> render(const std::vector<ServerMessage> &msgs) {
+        return build_round(msgs, /*keep_state=*/false, false).ids;
     }
 
     // Render and remember the turn list, so the next request can splice.
-    std::vector<uint32_t> begin_round(
-        const std::vector<std::pair<std::string, std::string>> &msgs) {
-        last_render_turns_ = to_chat(msgs);
-        return render(msgs);
+    std::vector<uint32_t> begin_round(const std::vector<ServerMessage> &msgs) {
+        Round r = build_round(msgs, /*keep_state=*/true, false);
+        last_render_turns_ = r.turns;
+        return r.ids;
+    }
+
+    // The last rendered round (begin_round): generate_round() reads its
+    // mm_types/spans so image prompts reach the engine.
+    const Round &last_round() const { return last_round_; }
+
+    // Host-only exact token count for a COUNT round: images are decoded and
+    // smart-resized in host memory to learn their n_img, but the visual tower
+    // is NOT run and no engine/session state is touched.
+    std::vector<uint32_t> count_round(const std::vector<ServerMessage> &msgs) {
+        return build_round(msgs, /*keep_state=*/false, /*dry=*/true).ids;
     }
 
     // Capture what the next request will splice onto. Called after generation,
@@ -218,8 +271,70 @@ class InferenceServer {
                          const std::function<void(uint32_t)> &on_token,
                          const SampleParams &sp,
                          const std::function<bool()> &should_stop = nullptr) {
+        return generate_impl(ids, {}, {}, max_new, out_ids, on_token, sp,
+                             should_stop);
+    }
+
+    // As generate(), using the multimodal part of the round begin_round() just
+    // rendered (image spans + mm types). Callers that sent images must use
+    // this one; text-only rounds have empty vectors anyway.
+    std::string generate_round(const std::vector<uint32_t> &ids, int max_new,
+                               std::vector<uint32_t> &out_ids,
+                               const std::function<void(uint32_t)> &on_token,
+                               const SampleParams &sp,
+                               const std::function<bool()> &should_stop = nullptr) {
+        const Round &r = last_round_;
+        return generate_impl(ids, r.mm_types, r.spans, max_new, out_ids,
+                             on_token, sp, should_stop);
+    }
+
+    void reset() {
+        eng_.reset();
+        invalidate_prefix_state();
+    }
+
+    // A round that threw after its prefill started leaves cache rows that
+    // belong to neither the old stream nor the new one; the whole prefix claim
+    // goes, and the next round re-prefills from row 0. The cache FILE is not
+    // touched -- its rows still are what its own id stream produced.
+    void invalidate_prefix_state() {
+        eng_.invalidate_prefix_state();
+        prev_turns_.clear();
+        prev_prefix_ids_.clear();
+        last_render_turns_.clear();
+    }
+    bool prefix_trusted() const { return eng_.prefix_trusted(); }
+
+    // Whether a generated (non-stop) token belongs in the reply text. Decoding
+    // runs with skip_special=false so the tool-call markers survive, which
+    // also let every other control token (<|vision_start|>, <|image_pad|>,
+    // ...) through as literal text. Only the allow-listed markers pass.
+    bool emits_text(uint32_t id) const {
+        if (!tok().id_to_piece(id, /*skip_special=*/true).empty()) return true;
+        if (!tok().id_to_piece(id, /*skip_special=*/false).empty()) return true;
+        return std::find(text_specials_.begin(), text_specials_.end(), id) !=
+               text_specials_.end();
+    }
+
+  private:
+    static std::vector<ServerMessage> wrap_text(
+        const std::vector<std::pair<std::string, std::string>> &msgs) {
+        std::vector<ServerMessage> out;
+        out.reserve(msgs.size());
+        for (const auto &m : msgs) out.push_back(ServerMessage::text(m.first, m.second));
+        return out;
+    }
+
+    std::string generate_impl(
+        const std::vector<uint32_t> &ids, const std::vector<int32_t> &mm_types,
+        const std::vector<export_::RenderedContext::Span> &spans, int max_new,
+        std::vector<uint32_t> &out_ids,
+        const std::function<void(uint32_t)> &on_token, const SampleParams &sp,
+        const std::function<bool()> &should_stop) {
         vkop::llm::Prompt p;
         p.ids = ids;
+        p.mm_types = mm_types;
+        p.spans = spans;
         vkop::llm::GenHooks hooks;
         hooks.on_token = on_token;
         hooks.should_stop = should_stop;
@@ -255,35 +370,214 @@ class InferenceServer {
         return reason;
     }
 
-    void reset() {
-        eng_.reset();
-        invalidate_prefix_state();
+    // The full render path. Text-only histories can splice on the previous
+    // round's ids (see render()'s comment); a history with any image renders
+    // through the chat template with image placeholders expanded to n_img
+    // tokens, producing spans + mm_types alongside the ids.
+    Round build_round(const std::vector<ServerMessage> &msgs, bool keep_state,
+                      bool dry) {
+        Round r;
+        for (const auto &m : msgs)
+            for (const auto &p : m.parts)
+                if (p.type != "text" && p.type != "image")
+                    throw std::runtime_error("unsupported message part type: " +
+                                             p.type);
+
+        const bool any_image = std::any_of(
+            msgs.begin(), msgs.end(),
+            [](const ServerMessage &m) { return m.has_image(); });
+        if (any_image) {
+            if (!supports_images())
+                throw std::runtime_error(
+                    "this server has no vision tower (start it with --visual "
+                    "pointing at visual.vkopbin) or the model is text-only");
+            build_image_round(msgs, r, dry);
+            if (dry) return r;
+            // Image histories are always rendered whole; do not let a stale
+            // text splice state splice around the image turn.
+            last_render_turns_.clear();
+            last_round_ = r;
+            return r;
+        }
+        // Text-only: the image features of an earlier image session are no
+        // longer referenced by this prompt; drop them so the next image does
+        // not mix rows from two sessions.
+        if (!dry && eng_.has_visual()) eng_.clear_visual();
+
+        auto chat = to_chat(msgs);
+        r.turns = chat;
+        // Splice only when every previous turn is still present unchanged:
+        // then the previous round's id stream (prompt + generated tokens + the
+        // turn terminator) is a literal prefix of this prompt. Anything else --
+        // an edited or trimmed history -- must be rendered whole, because the
+        // ids past the divergence point are not derivable from the text.
+        if (keep_state && !prev_turns_.empty() &&
+            prev_turns_.size() <= chat.size()) {
+            bool same = true;
+            for (std::size_t i = 0; i < prev_turns_.size() && same; ++i)
+                same = turn_eq(prev_turns_[i], chat[i]);
+            if (same) {
+                r.ids = prev_prefix_ids_;
+                const std::vector<qwen::ChatMessage> rest(
+                    chat.begin() + static_cast<std::ptrdiff_t>(prev_turns_.size()),
+                    chat.end());
+                const std::vector<uint32_t> more = tok().encode(
+                    tok().apply_chat_template(rest, /*add_generation_prompt=*/true));
+                r.ids.insert(r.ids.end(), more.begin(), more.end());
+                if (!dry) last_round_ = r;
+                return r;
+            }
+        }
+        const std::string text =
+            tok().apply_chat_template(chat, /*add_generation_prompt=*/true);
+        if (text.empty())
+            throw std::runtime_error(
+                "chat template produced an empty prompt (tokenizer.bin has no "
+                "template?)");
+        r.ids = tok().encode(text);
+        if (!dry) last_round_ = r;
+        return r;
     }
 
-    // A round that threw after its prefill started leaves cache rows that
-    // belong to neither the old stream nor the new one; the whole prefix claim
-    // goes, and the next round re-prefills from row 0. The cache FILE is not
-    // touched -- its rows still are what its own id stream produced.
-    void invalidate_prefix_state() {
-        eng_.invalidate_prefix_state();
-        prev_turns_.clear();
-        prev_prefix_ids_.clear();
-        last_render_turns_.clear();
-    }
-    bool prefix_trusted() const { return eng_.prefix_trusted(); }
+    // Render a history that contains images: encode each image part through
+    // the visual tower (session cache by content hash), register every image
+    // as an ImageBlock in message order, render the whole history through the
+    // chat template (image parts become the template's placeholder), then
+    // expand each placeholder token to the block's n_img tokens, exactly as
+    // HF's processor and llm_chat's Conversation do.
+    void build_image_round(const std::vector<ServerMessage> &msgs, Round &r,
+                           bool dry) {
+        if (!dry && !visual_)
+            visual_ = std::make_unique<VisualEngine>(eng_.cmdpool(), visual_path_);
+        vkop::llm::VisualInputs vin;
+        int total_img = 0;
+        std::vector<export_::ImageBlock> blocks;
+        for (const auto &m : msgs) {
+            if (m.role != "user") continue;
+            for (const auto &p : m.parts) {
+                if (p.type != "image") continue;
+                if (dry) {
+                    // Count only: host decode + smart_resize tells us the grid
+                    // and n_img without running the visual tower.
+                    auto pr = export_::preprocess_image_bytes(p.data);
+                    if (pr.pixel_values_fp16.empty())
+                        throw std::runtime_error(
+                            "image could not be preprocessed (bad aspect ratio "
+                            "or size)");
+                    const int n_img =
+                        pr.seq_len / (export_::kMerge * export_::kMerge);
+                    blocks.push_back({n_img, pr.grid_t, pr.grid_h, pr.grid_w,
+                                      fnv1a64(p.data)});
+                    total_img += n_img;
+                    continue;
+                }
+                const VisualFeatures vf = encode_cached(p);
+                vin.block_row0.push_back(total_img);
+                vin.image_features.insert(vin.image_features.end(),
+                                          vf.image_features.begin(),
+                                          vf.image_features.end());
+                for (int d = 0; d < 3; ++d)
+                    vin.deepstack[d].insert(vin.deepstack[d].end(),
+                                            vf.deepstack[d].begin(),
+                                            vf.deepstack[d].end());
+                blocks.push_back({vf.n_img, vf.grid_t, vf.grid_h, vf.grid_w,
+                                  fnv1a64(p.data)});
+                total_img += vf.n_img;
+            }
+        }
+        if (!dry) {
+            // The blocks are part of the visual inputs the engine scatters
+            // from, and the spans below carry the block index + content hash.
+            vin.blocks = blocks;
+            eng_.set_visual(std::move(vin));
+            // The text-splice cache cannot describe an image history: drop it
+            // so a later text-only request never splices onto pre-image ids.
+            prev_turns_.clear();
+            prev_prefix_ids_.clear();
+        }
 
-    // Whether a generated (non-stop) token belongs in the reply text. Decoding
-    // runs with skip_special=false so the tool-call markers survive, which
-    // also let every other control token (<|vision_start|>, <|image_pad|>,
-    // ...) through as literal text. Only the allow-listed markers pass.
-    bool emits_text(uint32_t id) const {
-        if (!tok().id_to_piece(id, /*skip_special=*/true).empty()) return true;
-        if (tok().id_to_piece(id, /*skip_special=*/false).empty()) return true;
-        return std::find(text_specials_.begin(), text_specials_.end(), id) !=
-               text_specials_.end();
+        auto chat = to_chat(msgs);
+        const std::string text =
+            tok().apply_chat_template(chat, /*add_generation_prompt=*/true);
+        if (text.empty())
+            throw std::runtime_error(
+                "chat template produced an empty prompt (tokenizer.bin has no "
+                "template?)");
+        const std::vector<uint32_t> raw = tok().encode(text);
+        const int32_t pad = tok().image_pad_token_id();
+        const uint32_t pad_id = pad < 0 ? 0u : static_cast<uint32_t>(pad);
+        int placeholders = 0;
+        for (uint32_t id : raw)
+            if (pad_id && id == pad_id) ++placeholders;
+        if (placeholders != static_cast<int>(blocks.size()))
+            throw std::runtime_error(
+                "chat template rendered " + std::to_string(placeholders) +
+                " image placeholder(s) for a prompt carrying " +
+                std::to_string(blocks.size()) + " image(s)");
+
+        r.ids.reserve(raw.size() + static_cast<size_t>(total_img));
+        size_t next_block = 0;
+        for (uint32_t id : raw) {
+            if (pad_id && id == pad_id && next_block < blocks.size()) {
+                const export_::ImageBlock &b = blocks[next_block];
+                r.spans.push_back({static_cast<int>(r.ids.size()), b.n_img,
+                                   static_cast<int>(next_block), b.hash});
+                for (int k = 0; k < b.n_img; ++k) r.ids.push_back(pad_id);
+                ++next_block;
+            } else {
+                r.ids.push_back(id);
+            }
+        }
+        r.mm_types.assign(r.ids.size(), 0);
+        for (const auto &s : r.spans)
+            for (int i = 0; i < s.count; ++i) r.mm_types[s.start + i] = 1;
+        r.turns.clear();
     }
 
-  private:
+    static std::vector<qwen::ChatMessage> to_chat(
+        const std::vector<ServerMessage> &msgs) {
+        std::vector<qwen::ChatMessage> chat;
+        chat.reserve(msgs.size());
+        for (const auto &m : msgs) {
+            qwen::ChatMessage cm;
+            cm.role = m.role;
+            for (const auto &p : m.parts) {
+                if (p.type == "text")
+                    cm.contents.push_back({/*type=*/"text", p.text});
+                else if (p.type == "image")
+                    cm.contents.push_back({/*type=*/"image", ""});
+            }
+            chat.push_back(std::move(cm));
+        }
+        return chat;
+    }
+
+    // Encode one image, reusing features when the same bytes were already
+    // encoded in this session (a client resends the whole history every round,
+    // so only a new image pays the tower). The cache is bounded: a long
+    // session that keeps changing images must not grow host memory forever.
+    VisualFeatures encode_cached(const MessagePart &p) {
+        const uint64_t hash = fnv1a64(p.data);
+        for (const auto &e : image_cache_)
+            if (e.hash == hash) return e.features;
+        VisualFeatures vf = visual_->run_encoded(
+            p.data, p.mime.empty() ? "image" : p.mime);
+        static const size_t kMaxCachedImages = 16;
+        while (image_cache_.size() >= kMaxCachedImages)
+            image_cache_.erase(image_cache_.begin());
+        image_cache_.push_back({hash, vf});
+        return vf;
+    }
+
+    static uint64_t fnv1a64(const std::string &s) {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
     // Skip the write when the KV does not cover more than the file already
     // does: a round served entirely from --kv-warm leaves both equal.
     void dump_if_longer_() {
@@ -306,6 +600,15 @@ class InferenceServer {
     std::vector<qwen::ChatMessage> prev_turns_;
     std::vector<uint32_t> prev_prefix_ids_;
     std::vector<qwen::ChatMessage> last_render_turns_;
+    Round last_round_;
+    // Vision tower, loaded lazily on the first image request.
+    std::string visual_path_;
+    std::unique_ptr<VisualEngine> visual_;
+    struct CachedImage {
+        uint64_t hash = 0;
+        VisualFeatures features;
+    };
+    std::vector<CachedImage> image_cache_;
 };
 
 

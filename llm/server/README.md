@@ -11,7 +11,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
 | 层 | 文件 | 负责 |
 |---|---|---|
 | Python | `llm/server/anthropic_server.py` | HTTP 路由、Anthropic schema、SSE 帧、tool_use 解析、历史裁剪 |
-| Python | `llm/server/web_ui.py`、`web_ui.html` | 内置网页：流式对话（`GET /`）+ 状态面板（`GET /api/status`） |
+| Python | `llm/server/web_ui.py`、`web_ui.html` | 内置网页：流式对话（`GET /`，含图片上传）+ 状态面板（`GET /api/status`） |
 | C++ | `llm/exporter/driver/llm_serve.cpp` | 加载 vkop 图、prefill/decode、KV cache、token 流、`STATS` 快照 |
 | Python | `llm/server/image_backend.py`、`model_manager.py` | 出图路由（`--image`）、多模型的 GPU 排队与内存预算 |
 | C++ | `image/exporter/image_serve.cpp` | Qwen-Image 常驻出图，按 prompt 缓存文本 KV |
@@ -397,6 +397,9 @@ chunk 是一轮，decode 每步一轮），`VKOP_SUBMITPROF_TOPN=N` 控制最慢
   「停止」发 SSE abort），走 `POST /v1/messages` 流式返回，思考过程在可折叠的块里，
   每条回复下方显示输入/输出 token、TTFT、TPOT 和 tok/s，对话历史保留在内存里供多轮
   续聊；右侧是状态面板，每 2 秒拉一次 `GET /api/status`。
+- 输入框支持图片：点「图片」选文件，或直接粘贴 / 拖入；最多 8 张、单张 ≤ 32 MB，
+  缩略图可移除。消息以 Anthropic `image` block 发送（base64），历史里保留图片。
+  服务端未启用视觉塔时按钮隐藏并提示。顶栏显示 `视觉 N 图 / M tok`。
 - 助手回复按 Markdown 渲染（内置解析器，无外部依赖）：标题、段落/换行、粗体/斜体/
   删除线、行内代码、带语言标签和「复制」按钮的围栏代码块、有序/无序/嵌套/任务列表、
   引用、GFM 表格（对齐）、链接和分隔线；输出先整体转义再生成标签，模型文本无法注入
@@ -422,6 +425,22 @@ DONE <id> <reason> <n_out> <reused> <computed>   本轮前缀复用行数/新算
 
 `READY 4 <max_kv>` 表示支持这两项；旧 HTTP 层忽略 `DONE` 多出的字段，旧后端
 （abi 3）照常工作，网页上的前缀命中率显示为「等待后端 abi ≥ 4 的报告」。
+
+abi 5 新增带图的命令和字段：
+
+```
+READY 5 <max_kv> <images>       第三个字段 1 = 视觉路径就绪（--visual 提供了且
+                                模型有 deepstack/image_pad_mask、tokenizer 有 image 占位）
+GENM / COUNTM  <id> [<max_new>] <nmsg> [temp top_k top_p]
+  每条消息：<role>\n<npart>\n 然后按顺序每个 part：
+    T\n<text-b64>\n               （文本段）
+    I\n<mime-b64>\n<data-b64>\n  （图片段，原始编码文件字节 PNG/JPEG/…）
+```
+
+文本命令 `GEN`/`COUNT` 保持不变；只有含图片请求才走 `GENM`/`COUNTM`，part 顺序就是
+chat template 渲染 content 的顺序；`COUNTM` 只做主机侧解码 + smart_resize 算
+`n_img`，不跑视觉塔、不改会话状态。`STATS` 多了 `supports_images`、
+`visual_images`、`visual_tokens`。
 
 ## 出图（`--image`）：一个网关，两类模型
 
@@ -595,7 +614,17 @@ curl -s -o fox.mp4 http://127.0.0.1:8787/v1/videos/$ID/content
   合法地重复工具名和 JSON 标点，惩罚它们会把工具调用压坏。开着它解码仍然是确定性的。
   实测边界：1.1 下工具调用的路径仍然正确；**1.5 会把 JSON 里反复出现的 `"` `:` `/`
   压歪，路径被幻觉成别的字符串**。结构化输出场景不要超过 1.1。
-- **图片**：不接受（视觉塔是另一张图）。图片 block 会被替换成一行说明文字。
+- **图片**：当服务端配置了视觉塔（`--visual`，默认 `llm/exporter/visual.vkopbin`）时接受
+  `{"type": "image", "source": {"type": "base64", "media_type": "...", "data": "..."}}`
+  block（`content` 里可与文字任意顺序混排）；一次请求最多 8 张、单张解码后 ≤ 32 MB。
+  llm_serve 用内嵌的 stb_image 解码，按 HF `smart_resize`（Qwen3-VL 默认
+  `longest_edge`/`shortest_edge`，边对齐 32、总像素 64K..16M）做 bicubic 缩放，再跑
+  视觉塔（`visual.vkopbin` 动态 grid，延迟到第一张图才加载），把模板里的每个
+  `image_pad` 展开成 `n_img` 个视觉 token（`GENM`/`COUNTM` 行协议，见下）。同一会话
+  里相同图片字节走缓存，不重复跑视觉塔；换图时前缀缓存按图像内容 hash 校验，不会复用
+  旧图的 KV。没配视觉塔或纯文本模型时图片 block 仍回退成一行说明文字（旧行为）。
+  `/v1/models` 的 capabilities 多一个 `images` 和 `max_images`/`image_max_bytes` 上限；
+  内置网页的对话输入框支持选图、粘贴和拖入图片（缩略图可移除），用户消息里带缩略图。
 - **窗口检查不必每次分词**：`_prepare` 原来每个请求都发一次 `COUNT`（整段历史过一遍
   分词器，实测约 3.5 ms / 1k token，Claude Code 的 12k token 提示约 40 ms，而前缀命中后
   TTFT 只有 0.13–0.38 s）。byte-level BPE 每个 token 至少一个字节，所以「UTF-8 字节数 +

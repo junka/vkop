@@ -16,6 +16,13 @@
 //     [temperature top_k top_p]          → DONE <id> <stop_reason> <n_out> <reused> <computed>
 //       三个采样参数可省略；负值＝客户端没传，用后端默认（贪心）。
 //       reused/computed 是这一轮 prefill 的前缀复用（abi ≥ 4 才有）。
+//   GENM / COUNTM：带图/分片的同款命令（abi ≥ 5，需 --visual）：
+//     <id> [<max_new>] <nmsg> [temp top_k top_p]
+//     每条消息：<role>\n<npart>\n 然后把每个 part 按原顺序写：
+//       T\n<text-b64>\n                 （文本段）
+//       I\n<mime-b64>\n<data-b64>\n    （图片段，原始编码文件字节 PNG/JPEG/…）
+//     part 顺序就是模板渲染顺序（HF: content 列表原样渲染）。
+//     文本命令（GEN/COUNT）保持不变，旧客户端照常发。
 //   STATS [<id>]                       → STATS <id> <json-b64>
 //       内存 / KV 占用 / 前缀缓存的只读快照。只在后端空闲（两轮之间）时发，
 //       生成期间它会被排在 GEN 后面等本轮结束。
@@ -80,6 +87,7 @@ using qwen::Tokenizer;
 using vkop::llm::Engine;
 using vkop::llm::EngineOptions;
 using vkop::llm::InferenceServer;
+using vkop::llm::ServerMessage;
 using vkop::llm::SampleParams;
 
 namespace {
@@ -327,6 +335,9 @@ std::string stats_json(const InferenceServer &srv) {
     num("last_computed", s.last_computed);
     num("vocab", s.vocab);
     str("device_name", s.device_name);
+    num("visual_images", s.visual_images);
+    num("visual_tokens", s.visual_tokens);
+    boolean("supports_images", s.supports_images);
     j += "}";
     return j;
 }
@@ -336,8 +347,13 @@ const char *kUsage =
     "[--max-kv N|auto] [--context-length N] [--kv-budget-mb MB] [--kv-kind {auto,fp16,fp8e4m3,fp8e5m2,int4,nf4,nvfp4}] "
     "[--prefill-chunk N] [--kv-warm FILE] [--kv-dump FILE] "
     "[--page-weights {all|float:MiB|none}] "
+    "[--visual visual.vkopbin] "
     "[--repetition-penalty F] [--seed N] [--sample-topk K] "
     "[--rpc-in FD] [--rpc-out FD]\n"
+    "\n"
+    "  --visual FILE   Qwen3-VL visual tower graph (vision.vkopbin): enables\n"
+    "                  GENM/COUNTM image prompts. Loaded lazily on the first\n"
+    "                  image; text-only traffic never touches it.\n"
     "\n"
     "  --page-weights  stream the single-consuming-level weights from the\n"
     "                  artifact through one shared VRAM arena instead of\n"
@@ -371,6 +387,7 @@ int main(int argc, char **argv) {
     int rpc_in = 3, rpc_out = 4;
     std::string kv_kind = "auto";
     std::string kv_warm, kv_dump;
+    std::string visual_path;
     // "" = paging off (the historical behaviour, every weight resident).
     std::string page_policy;
     float repetition_penalty = 1.0f;
@@ -391,6 +408,7 @@ int main(int argc, char **argv) {
             kv_budget_mb = std::atof(argv[++i]);
         else if (a == "--kv-kind" && i + 1 < argc) kv_kind = argv[++i];
         else if (a == "--page-weights" && i + 1 < argc) page_policy = argv[++i];
+        else if (a == "--visual" && i + 1 < argc) visual_path = argv[++i];
         else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::atoi(argv[++i]);
         else if (a == "--kv-warm" && i + 1 < argc) kv_warm = argv[++i];
         else if (a == "--kv-dump" && i + 1 < argc) kv_dump = argv[++i];
@@ -440,7 +458,7 @@ int main(int argc, char **argv) {
         eo.page_policy = page_policy;
         eo.kv_warm = kv_warm;
         eo.tag = "serve";
-        srv = std::make_unique<InferenceServer>(eo, repetition_penalty);
+        srv = std::make_unique<InferenceServer>(eo, repetition_penalty, visual_path);
         srv->set_kv_dump_path(kv_dump);
     } catch (const std::exception &e) {
         emit(rpc_out, std::string("FATAL ") + b64_encode(e.what()));
@@ -450,7 +468,8 @@ int main(int argc, char **argv) {
     // READY <abi> <window>: the second field is the KV window actually held
     // (after --max-kv auto / clamping); older HTTP layers read only the first.
     // abi 4 adds the STATS command and reused/computed on DONE.
-    const std::string ready = "READY 4 " + std::to_string(srv->max_kv());
+    const std::string ready = "READY 5 " + std::to_string(srv->max_kv()) +
+                              " " + (srv->supports_images() ? "1" : "0");
     emit(rpc_out, ready);
 
     LineReader in(rpc_in);
@@ -507,7 +526,8 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        if (cmd != "GEN" && cmd != "COUNT") {
+        const bool multimodal = cmd == "GENM" || cmd == "COUNTM";
+        if (cmd != "GEN" && cmd != "COUNT" && !multimodal) {
             emit(rpc_out, "ERROR 0 " + b64_encode("unknown command: " + cmd));
             continue;
         }
@@ -519,10 +539,10 @@ int main(int argc, char **argv) {
         // default stands -- which is greedy.
         float req_temp = -1.0f, req_top_p = -1.0f;
         int req_top_k = -1;
-        if (cmd == "GEN") {
+        if (cmd == "GEN" || cmd == "GENM") {
             if (args.size() < 3) {
                 emit(rpc_out, "ERROR " + id + " " +
-                                  b64_encode("GEN needs <id> <max_new> <nmsg>"));
+                                  b64_encode(cmd + " needs <id> <max_new> <nmsg>"));
                 continue;
             }
             max_new = std::atoi(args[1].c_str());
@@ -535,22 +555,72 @@ int main(int argc, char **argv) {
         } else {
             if (args.size() < 2) {
                 emit(rpc_out, "ERROR " + id + " " +
-                                  b64_encode("COUNT needs <id> <nmsg>"));
+                                  b64_encode(cmd + " needs <id> <nmsg>"));
                 continue;
             }
             nmsg = static_cast<size_t>(std::atoi(args[1].c_str()));
         }
 
-        std::vector<std::pair<std::string, std::string>> msgs;
+        std::vector<ServerMessage> msgs;
         msgs.reserve(nmsg);
         bool framing_ok = true;
-        for (size_t k = 0; k < nmsg; ++k) {
-            std::string role, text;
-            if (!in.getline(role) || !in.getline(text)) {
+        for (size_t k = 0; k < nmsg && framing_ok; ++k) {
+            ServerMessage m;
+            if (!in.getline(m.role)) {
                 framing_ok = false;
                 break;
             }
-            msgs.emplace_back(std::move(role), b64_decode(text));
+            if (!multimodal) {
+                std::string text;
+                if (!in.getline(text)) {
+                    framing_ok = false;
+                    break;
+                }
+                m.parts.push_back({/*type=*/"text", /*text=*/b64_decode(text),
+                                   /*data=*/{}, /*mime=*/{}});
+                msgs.push_back(std::move(m));
+                continue;
+            }
+            std::string npart_line;
+            if (!in.getline(npart_line)) {
+                framing_ok = false;
+                break;
+            }
+            const int n_part = std::atoi(npart_line.c_str());
+            if (n_part < 0 || n_part > 128) {
+                framing_ok = false;
+                break;
+            }
+            for (int j = 0; j < n_part; ++j) {
+                std::string kind;
+                if (!in.getline(kind)) {
+                    framing_ok = false;
+                    break;
+                }
+                if (kind == "T") {
+                    std::string text;
+                    if (!in.getline(text)) {
+                        framing_ok = false;
+                        break;
+                    }
+                    m.parts.push_back({/*type=*/"text",
+                                       /*text=*/b64_decode(text), /*data=*/{},
+                                       /*mime=*/{}});
+                } else if (kind == "I") {
+                    std::string mime_b64, data_b64;
+                    if (!in.getline(mime_b64) || !in.getline(data_b64)) {
+                        framing_ok = false;
+                        break;
+                    }
+                    m.parts.push_back({/*type=*/"image", /*text=*/{},
+                                       /*data=*/b64_decode(data_b64),
+                                       /*mime=*/b64_decode(mime_b64)});
+                } else {
+                    framing_ok = false;
+                    break;
+                }
+            }
+            if (framing_ok) msgs.push_back(std::move(m));
         }
         if (!framing_ok) {
             emit(rpc_out, "ERROR " + id + " " + b64_encode("truncated message block"));
@@ -561,9 +631,11 @@ int main(int argc, char **argv) {
             // begin_round, not render: it also remembers the turn list, which
             // is what record_turn() below splices from. COUNT must not touch
             // that state (it is a different request that never generates).
-            std::vector<uint32_t> ids =
-                cmd == "GEN" ? srv->begin_round(msgs) : srv->render(msgs);
-            if (cmd == "COUNT") {
+            std::vector<uint32_t> ids;
+            if (cmd == "GEN" || cmd == "GENM") ids = srv->begin_round(msgs);
+            else if (cmd == "COUNTM") ids = srv->count_round(msgs);
+            else ids = srv->render(msgs);
+            if (cmd == "COUNT" || cmd == "COUNTM") {
                 emit(rpc_out, "COUNTED " + id + " " + std::to_string(ids.size()));
                 continue;
             }
@@ -596,8 +668,8 @@ int main(int argc, char **argv) {
             if (req_top_k >= 0) sp.top_k = req_top_k;
             if (req_top_p >= 0.0f) sp.top_p = req_top_p;
             const std::string reason =
-                srv->generate(ids, max_new, out_ids, cb, sp,
-                              [&in, &id]() { return in.poll_stop(id); });
+                srv->generate_round(ids, max_new, out_ids, cb, sp,
+                                    [&in, &id]() { return in.poll_stop(id); });
             const std::string tail = srv->tok().emit_delta_flush(st);
             if (!tail.empty()) {
                 streamed += tail;
@@ -630,6 +702,11 @@ int main(int argc, char **argv) {
             // the prefix costs the next round a re-prefill; trusting it would
             // answer from rows the model overwrote.
             if (!srv->prefix_trusted()) srv->invalidate_prefix_state();
+            // An exception can also leave the runtime's multiformat shape
+            // check unbalanced (e.g. a rejected ResizeInput on a changed image
+            // size after a cached image of another size). Dropping replay and
+            // the splice state makes the next round re-record cleanly.
+            srv->invalidate_prefix_state();
             // A lost GPU is terminal for this VkDevice: every later request
             // fails the same way while the parent still believes it owns a
             // live backend. Exit instead of answering 500 forever -- the

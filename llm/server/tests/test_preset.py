@@ -185,7 +185,7 @@ extra = set(m._PRESET_OPTIONS) - declared
 check("the table invents no option", not extra, "unknown: %s" % sorted(extra))
 # Every path-flagged key must really be a path, and vice versa: a wrong flag
 # would resolve a model name against the config dir or leave a path unrooted.
-LLM_PATHS = {"bin", "model", "embed", "tokenizer", "kv-cache"}
+LLM_PATHS = {"bin", "model", "embed", "tokenizer", "kv-cache", "visual"}
 PATHY = LLM_PATHS | {"image-bin", "image-prefill", "image-decode",
                      "image-text-encoder", "image-embeds", "image-tokenizer",
                      "image-vae",

@@ -42,6 +42,9 @@ struct ImageBlock {
     int grid_t = 0;
     int grid_h = 0;
     int grid_w = 0;
+    // Content fingerprint (0 when the caller does not track it). Used to tell
+    // two different images apart in prefix reuse and turn comparison.
+    uint64_t hash = 0;
 };
 
 // 一次 prefill 的全部序列信息：图像占位已展开，可直接据此建输入。
@@ -52,6 +55,10 @@ struct RenderedContext {
         int start = 0;   // ids 里的位置
         int count = 0;   // 该图占的 token 数
         int block = 0;   // 第几张登记过的图（== 视觉特征块下标）
+        // Fingerprint of the image bytes behind this span. 0 for drivers whose
+        // images never change mid-session (llm_chat); the HTTP server sets it
+        // so a changed image cannot reuse a prefix KV computed for the old one.
+        uint64_t hash = 0;
     };
     // 按序列里出现的顺序 —— 也就是特征拼进 image_features / deepstack_embeds_*
     // 的行顺序。

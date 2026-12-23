@@ -343,6 +343,7 @@ constexpr int kDefaultPrefillChunk = 8192;
 // A span type with no members, for callers that have no image spans.
 struct NoSpan {
     int start = 0, count = 0, block = 0;
+    uint64_t hash = 0;
 };
 
 // How many leading KV rows computed for `cov_ids` can be reused for `ids`.
@@ -391,7 +392,7 @@ inline int reusable_prefix(const std::vector<uint32_t> &cov_ids,
                 if (other)
                     for (const auto &o : *other)
                         if (o.start == s.start && o.count == s.count &&
-                            o.block == s.block) {
+                            o.block == s.block && o.hash == s.hash) {
                             ok = true;
                             break;
                         }
