@@ -553,7 +553,18 @@ class ActivationBufferPool {
                     if (off + need <= b.first) break;
                     off = std::max(off, b.second);
                 }
-                if (off + need <= kArenaCap || c->arenas[ai].empty()) break;
+                // The 2 GiB cap keeps a single arena from growing without
+                // bound, but a record larger than the cap (the H3 1080p fc1
+                // output is 4.15 GiB bf16) cannot be split: without the
+                // `max(kArenaCap, size)` floor it is placed alone in a fresh
+                // arena, so every live-overlapping large tensor buys another
+                // ~4 GiB and the recorded plan needs hundreds of them (OOM on
+                // the next round). Once an arena holds such a record its cap
+                // rises to the arena's own high-water mark, so the other
+                // large tensors reuse the gaps of the ones that do fit.
+                const VkDeviceSize cap =
+                    std::max(kArenaCap, c->sizes[ai]);
+                if (off + need <= cap || c->arenas[ai].empty()) break;
             }
             c->arenas[ai].push_back({r.first_level, r.free_level, off, off + need});
             c->sizes[ai] = std::max(c->sizes[ai], off + need);
