@@ -984,6 +984,24 @@ __device__ __forceinline__ void mma_bf16_2(float (&d)[4],
 __device__ __forceinline__ int swz_chunk(int chunk, int row) {
     return (chunk & ~3) | ((chunk ^ row) & 3);
 }
+// 16-bit dense-body swizzles. A 16-byte chunk occupies 4 banks, so the shared
+// bank group of a chunk is (chunk_index mod 8) in the row-major tile.
+//  * 64-byte rows (A [BM][BK], and the [N][K] B tile): 4 chunks per row, bank
+//    group = 4*(row&1) + c. The 8 addresses an ldmatrix phase supplies must hit
+//    8 distinct groups, so the XOR key has to cover the four rows of each
+//    parity: (row>>1)&3. Keying on row&3 instead makes two of every eight
+//    lanes collide (2-way) on every ldmatrix.
+//  * 256-byte rows ([K][N] B tile, BN halves): 16 chunks per row, bank group
+//    = c mod 8 (row-independent) -> an 8-chunk XOR keyed by row&7.
+// Both keep the 4-chunk/8-chunk group permutation property the staging walk
+// relies on (a thread's row stride is a multiple of 4, so the key is constant
+// along its walk).
+__device__ __forceinline__ int swz_a16(int chunk, int row) {
+    return (chunk & ~3) | ((chunk ^ ((row >> 1) & 3)) & 3);
+}
+__device__ __forceinline__ int swz_b16(int chunk, int row) {
+    return (chunk & ~7) | ((chunk ^ (row & 7)) & 7);
+}
 
 #if WS_PRODUCERS > 0 && !WS_BARRIER
 // ---- warp-specialization handoff (see the WS_PRODUCERS comment above) ----
@@ -1460,7 +1478,10 @@ __device__ __forceinline__ void gemm16_body(
             const uint bandW_ = min((uint)l2swiz, gN_ - bandN0_);
             const uint idx_ = lin_ - band_ * bandSz_;
             const uint tm_ = idx_ / bandW_;
-            bm = tm_ * BM;
+            // Serpentine: odd bands walk M downward so the M tile adjacent to
+            // the previous band's tail (still hot in L2) is visited first,
+            // giving A one extra reuse across each band boundary.
+            bm = ((band_ & 1) ? (gM_ - 1 - tm_) : tm_) * BM;
             bn = (bandN0_ + idx_ - tm_ * bandW_) * BN;
         }
     }
@@ -1512,7 +1533,7 @@ __device__ __forceinline__ void gemm16_body(
     const int a_row0 = stid / (BK / 8);
     const int a_chunk = stid % (BK / 8);
     const int a_c8 = a_chunk * 8;
-    const int a_sc = swz_chunk(a_chunk, a_row0) * 8;
+    const int a_sc = swz_a16(a_chunk, a_row0) * 8;
     const int a_sbase = a_row0 * BK + a_sc;
     const int a_sstride = ((STG_THREADS) / (BK / 8)) * BK;
     const size_t a_gstride = (size_t)((STG_THREADS) / (BK / 8)) * K;
@@ -1525,7 +1546,7 @@ __device__ __forceinline__ void gemm16_body(
     const int b_row0 = stid / B_CHUNKS_PER_ROW;
     const int b_chunk = stid % B_CHUNKS_PER_ROW;
     const int b_c8 = b_chunk * 8;
-    const int b_sc = swz_chunk(b_chunk, b_row0) * 8;
+    const int b_sc = (TRANSP_B ? swz_a16(b_chunk, b_row0) : swz_b16(b_chunk, b_row0)) * 8;
     const int b_sbase = b_row0 * B_ROW_W + b_sc;
     const int b_sstride = ((STG_THREADS) / B_CHUNKS_PER_ROW) * B_ROW_W;
     // [K][N] walks K rows (stride N in global); [N][K] walks N rows (stride K).
@@ -1869,13 +1890,13 @@ __device__ __forceinline__ void gemm16_body(
         cpa_commit();
     }
 #endif
-    const int a3 = (lane & 15) & 3;
+    const int a3 = (lane & 15) & 7;
     unsigned rowA[MT];
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
         rowA[mt] = (unsigned)(wm * WTM + mt * 16 + (lane & 15)) * BK;
     const unsigned colAbase = (unsigned)(lane >> 4);
-    const int b3 = (lane & 15) & 3;
+    const int b3 = (lane & 15) & 7;
 #if BPAIR4
     // Half-sized table: entry p is the OWN chunk (nt = p) for lanes 0-15 and the
     // PARTNER chunk (nt = p + NB) for lanes 16-31. Both are compile-time
@@ -1897,7 +1918,7 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
     for (int p = 0; p < (TRANSP_B ? NT : NB); p++) {
         const int chunk = wn * (WTN / 8) + p;
-        colB[p] = (unsigned)swz_chunk(chunk, b3) * 8 +
+        colB[p] = (unsigned)swz_b16(chunk, b3) * 8 +
                   (unsigned)(TRANSP_B ? 0 : lanehi * NB * 8);
     }
 #else
@@ -1905,7 +1926,7 @@ __device__ __forceinline__ void gemm16_body(
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
         int chunk = wn * (WTN / 8) + nt;
-        colB[nt] = (unsigned)swz_chunk(chunk, b3) * 8;
+        colB[nt] = (unsigned)swz_b16(chunk, b3) * 8;
     }
 #endif
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
@@ -1921,7 +1942,7 @@ __device__ __forceinline__ void gemm16_body(
     for (int k16 = 0; k16 < 2; k16++)
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
-            const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+            const unsigned sc = swz_a16((int)colAbase + 2 * k16, a3) * 8;
             aByte[k16][mt] = smem_u32(sA) + rowA[mt] * 2 + sc * 2;
         }
 #endif
@@ -1942,7 +1963,7 @@ __device__ __forceinline__ void gemm16_body(
             // the two need separate chunk arithmetic.)
             const int n_row = wn * WTN + nt * 8 + (lane & 7);
             const int chunk = k16 * 2 + ((lane >> 3) & 1);
-            return (unsigned)(n_row * BK + swz_chunk(chunk, n_row) * 8);
+            return (unsigned)(n_row * BK + swz_a16(chunk, n_row) * 8);
         } else {
             return rowB0 + (unsigned)k16 * 16 * BN + colB[nt];
         }
@@ -2008,7 +2029,7 @@ __device__ __forceinline__ void gemm16_body(
         for (int k16 = 0; k16 < BK / 16; k16++) {
 #pragma unroll
             for (int mt = 0; mt < MT; mt++) {
-                const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+                const unsigned sc = swz_a16((int)colAbase + 2 * k16, a3) * 8;
                 ldsm_x4(fa[k16][mt], au + rowA[mt] * 2 + sc * 2);
             }
             if constexpr (!TRANSP_B && BPAIR) {
@@ -2077,7 +2098,7 @@ __device__ __forceinline__ void gemm16_body(
         for (int kp = 0; kp < 2; kp++) {
 #pragma unroll
             for (int mt = 0; mt < MT; mt++) {
-                unsigned sc = swz_chunk((int)colAbase + 2 * kp, a3) * 8;
+                unsigned sc = swz_a16((int)colAbase + 2 * kp, a3) * 8;
                 ldsm_x4(a[kp][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
             }
             if constexpr (!TRANSP_B && BPAIR) {
@@ -2119,7 +2140,7 @@ __device__ __forceinline__ void gemm16_body(
 #if ADDR_BYTE
             ldsm_x4(a[0][mt], aByte[0][mt] + oA);
 #else
-            unsigned sc = swz_chunk((int)colAbase + 0, a3) * 8;
+            unsigned sc = swz_a16((int)colAbase + 0, a3) * 8;
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
 #endif
         }
@@ -2164,7 +2185,7 @@ __device__ __forceinline__ void gemm16_body(
 #if ADDR_BYTE
                     ldsm_x4(a[nxt][mt], aByte[k1][mt] + oA);
 #else
-                    unsigned sc = swz_chunk((int)colAbase + 2 * k1, a3) * 8;
+                    unsigned sc = swz_a16((int)colAbase + 2 * k1, a3) * 8;
                     ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
 #endif
                 }
@@ -2263,7 +2284,7 @@ __device__ __forceinline__ void gemm16_body(
 #if ADDR_BYTE
             ldsm_x4(fa[k16][mt], aByte[k16][mt] + oA);
 #else
-            const unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+            const unsigned sc = swz_a16((int)colAbase + 2 * k16, a3) * 8;
             ldsm_x4(fa[k16][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
 #endif
         }
@@ -2359,7 +2380,7 @@ __device__ __forceinline__ void gemm16_body(
         for (int k16 = 0; k16 < BK / 16; k16++) {
 #pragma unroll
             for (int mt = 0; mt < MT; mt++) {
-                unsigned sc = swz_chunk((int)colAbase + 2 * k16, a3) * 8;
+                unsigned sc = swz_a16((int)colAbase + 2 * k16, a3) * 8;
                 ldsm_x4(pf_a[k16][mt],
                         smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
             }
