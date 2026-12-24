@@ -354,6 +354,13 @@ struct AttnDecodeF16 {
     // 1 = bf16 operands (cache-less flash only): selects the bf16 blob and the
     // REP=1 flash geometry (attn_flash_br_bf16). q/knew/vnew/out/mask are bf16.
     int bf16 = 0;
+    // The VulkanBuffers behind the addresses above, for the libcuda fallback
+    // (which imports their dmabuf fds zero-copy): the raw address is enough
+    // for the NVX/NV route, so these stay null there. Cache-less bf16 uses
+    // q_buf, k_buf (knew), v_buf (vnew), out_buf and mask_buf (when has_mask).
+    // shared_ptr so the async handoff keeps them alive until the CUDA
+    // completion event has fired.
+    std::shared_ptr<VulkanBuffer> q_buf, k_buf, v_buf, out_buf, mask_buf;
 };
 
 // Split-K choice for the cp.async GEMM (pure arithmetic: no device state, so
@@ -679,6 +686,13 @@ int attn_flash_br();
 // bf16 flash route.
 bool attn_bf16_eligible(VulkanDevice *dev, int Hq, int Hkv, int L, int D);
 bool attn_flash_bf16_available(VulkanDevice *dev);
+// Whether the bf16 cache-less flash has a libcuda fallback (the dbuf kernel:
+// cp.async double-buffered K/V staging + 4/4 warp stagger, 69632 B dynamic smem
+// -- over the 49152 B NVX cap). Requires VKOP_CUDA_FALLBACK, dmabuf-exportable
+// allocations and a build that embedded the dbuf PTX/CUBIN. Works even when
+// the NVX module is absent, so the fallback can serve bf16 attention on its
+// own; splits > 1 stays on NVX.
+bool attn_bf16_fallback_available(VulkanDevice *dev);
 // Query rows per bf16 flash workgroup: ATTN_WARPS * ATTN_FLASH_M / 1 (128 at
 // the shipped constants). Pure arithmetic.
 int attn_flash_br_bf16();
@@ -706,6 +720,16 @@ int attn_flash_splits(int units, int L, int sms);
 // caller brackets the launch with its own barrier, as for gemm_f16.
 void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
                      VkCommandBuffer cmd);
+// The bf16 cache-less flash fallback on the libcuda context (dbuf kernel). Same
+// 35 scalar parameters and grid as the NVX launch; only splits == 1, no cache,
+// no fp8, D == 128, Hq == Hkv, with the operand buffers set above. Ordering is
+// the same contract as gemm_f16_fallback: foreign_queue_hook + async timeline
+// handoff when the op is recording in graph mode, synchronous completion
+// (cuCtxSynchronize) when there is no hook (benchmarks/tests). Returns false
+// and leaves the caller on the NVX route when the shape or environment does
+// not qualify. `cmd` is unused (kept for signature symmetry).
+bool attn_decode_f16_fallback(VulkanDevice *dev, const AttnDecodeF16 &a,
+                              VkCommandBuffer cmd);
 
 // The libcuda fallback (last resort). When VKOP_CUDA_FALLBACK is set, the
 // GEMM can run on a real libcuda context instead of the NVX/NV in-command-
@@ -765,11 +789,14 @@ inline bool attn_bf16_eligible(VulkanDevice *, int, int, int, int) {
     return false;
 }
 inline bool attn_flash_bf16_available(VulkanDevice *) { return false; }
+inline bool attn_bf16_fallback_available(VulkanDevice *) { return false; }
 inline int attn_flash_br_bf16() { return 1; }
 inline int attn_decode_splits(int, int, int) { return 1; }
 inline int attn_flash_splits(int, int, int) { return 1; }
 inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
                             VkCommandBuffer) {}
+inline bool attn_decode_f16_fallback(VulkanDevice *, const AttnDecodeF16 &,
+                                     VkCommandBuffer) { return false; }
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }

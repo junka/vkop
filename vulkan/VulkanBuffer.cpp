@@ -90,7 +90,11 @@ int VulkanBuffer::getMemoryFd() const {
     VkMemoryGetFdInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
     info.memory = getMemory();
-    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    info.handleType = static_cast<VkExternalMemoryHandleTypeFlagBits>(
+        m_vdev_->external_memory_handle_type());
+    if (info.handleType == 0)
+        throw std::runtime_error(
+            "vkop: getMemoryFd on a buffer not allocated exportable");
     int fd = -1;
     VkResult r = getfd(m_vdev_->getLogicalDevice(), &info, &fd);
     if (r != VK_SUCCESS)
@@ -360,11 +364,12 @@ void VulkanBuffer::createBuffer(VkBufferUsageFlags usage,
         buffer_info.pQueueFamilyIndices = nullptr;
     }
     // The fallback bridge shares these bytes with a libcuda context: declare
-    // the dmabuf handle at creation and export the allocation below. Only when
-    // VKOP_CUDA_FALLBACK is set (device gate), so no other run pays for it.
+    // the external handle at creation and export the allocation below. Only
+    // when VKOP_CUDA_FALLBACK is set (device gate), so no other run pays for it.
     VkExternalMemoryBufferCreateInfo ext_buf_info{};
     ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-    ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    ext_buf_info.handleTypes = static_cast<VkExternalMemoryHandleTypeFlagBits>(
+        m_vdev_->external_memory_handle_type());
     const bool exportable = m_vdev_->allocate_exportable();
     if (exportable) {
         ext_buf_info.pNext = buffer_info.pNext;

@@ -60,6 +60,17 @@
 #include VKOP_CUDA_ATTN_BF16_CUBIN_H
 #define VKOP_HAVE_ATTN_BF16_CUBIN 1
 #endif
+// bf16 cache-less flash with cp.async double-buffered K/V staging and 4/4 warp
+// stagger (ATTN_DBUF=1). Needs 69632 B dynamic smem, over the NVX/NV 49152 B
+// cap, so only the libcuda fallback consumes it.
+#ifdef VKOP_CUDA_ATTN_BF16_DBUF_PTX_H
+#include VKOP_CUDA_ATTN_BF16_DBUF_PTX_H
+#define VKOP_HAVE_ATTN_BF16_DBUF_PTX 1
+#endif
+#ifdef VKOP_CUDA_ATTN_BF16_DBUF_CUBIN_H
+#include VKOP_CUDA_ATTN_BF16_DBUF_CUBIN_H
+#define VKOP_HAVE_ATTN_BF16_DBUF_CUBIN 1
+#endif
 // The tcgen05 (Blackwell UMMA) blob, when this build produced one. It is a
 // CUBIN, not PTX: the driver's PTX JIT rejects tcgen05 instructions, so the SASS
 // must be precompiled for the target arch. Absent on any build whose CMake arch
@@ -179,6 +190,33 @@ bool attn_bf16_cubin_present() { return kAttnFlashBf16CubinSize > 0; }
 const void *attn_bf16_cubin_data() { return nullptr; }
 size_t attn_bf16_cubin_size() { return 0; }
 bool attn_bf16_cubin_present() { return false; }
+#endif
+
+// Double-buffered + staggered bf16 flash blob (ATTN_DBUF=1, only runnable via
+// the libcuda fallback: 69632 B dynamic smem). Same entry name as the NVX
+// blob; the host picks whichever build its launch path can run.
+#if defined(VKOP_HAVE_ATTN_BF16_DBUF_PTX)
+const char *attn_bf16_dbuf_ptx_text() {
+    return reinterpret_cast<const char *>(kAttnFlashBf16DbufPtx);
+}
+bool attn_bf16_dbuf_ptx_present() {
+    const char *s = attn_bf16_dbuf_ptx_text();
+    return s && std::strstr(s, "vkop_attn_flash_bf16") != nullptr;
+}
+#else
+const char *attn_bf16_dbuf_ptx_text() { return nullptr; }
+bool attn_bf16_dbuf_ptx_present() { return false; }
+#endif
+#if defined(VKOP_HAVE_ATTN_BF16_DBUF_CUBIN)
+const void *attn_bf16_dbuf_cubin_data() { return kAttnFlashBf16DbufCubin; }
+[[maybe_unused]] size_t attn_bf16_dbuf_cubin_size() {
+    return kAttnFlashBf16DbufCubinSize;
+}
+bool attn_bf16_dbuf_cubin_present() { return kAttnFlashBf16DbufCubinSize > 0; }
+#else
+const void *attn_bf16_dbuf_cubin_data() { return nullptr; }
+size_t attn_bf16_dbuf_cubin_size() { return 0; }
+bool attn_bf16_dbuf_cubin_present() { return false; }
 #endif
 
 // The GQA group size the embedded PTX was compiled for (CMake passes
@@ -1395,6 +1433,13 @@ struct Fallback {
     void *tc_module = nullptr;
     void *tc_f16 = nullptr;
     void *tc_bf16 = nullptr;
+    // bf16 cache-less flash dbuf module (ATTN_DBUF=1: cp.async double-buffered
+    // K/V + 4/4 warp stagger, 69632 B dynamic smem). Loaded from the embedded
+    // dbuf CUBIN when its arch matches, else PTX; optional -- a build without
+    // the blob leaves attn_fn null and the route stays on NVX.
+    void *attn_module = nullptr;
+    void *attn_fn = nullptr;
+    bool attn_cubin = false;
 
     // ---- async handoff state (see gemm_tcgen05) -------------------------
     // A dedicated non-blocking CUDA stream, plus a bridge-owned exportable
@@ -1413,9 +1458,11 @@ struct Fallback {
     // activation pool may otherwise hand a freed buffer to a later level).
     struct Pending {
         void *event = nullptr;
-        Imported imp[3];
+        // Five operands: GEMM/tcgen05 use 0..2 (A, B, C); attention uses
+        // 0..4 (Q, out, mask, knew, vnew), unused slots default-empty.
+        Imported imp[5];
         void *after_ext = nullptr;
-        std::shared_ptr<VulkanBuffer> bufs[3];
+        std::shared_ptr<VulkanBuffer> bufs[5];
     };
     std::vector<Pending> pending;
     std::mutex mu;
@@ -2057,6 +2104,7 @@ Fallback *fallback_for(VulkanDevice *dev) {
     slot = std::make_unique<Fallback>();
     CudaShim &s = cuda_shim();
     Fallback &f = *slot;
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
     if (s.init(0) != 0)
         return nullptr;
     void *cdev = nullptr;
@@ -2098,10 +2146,377 @@ Fallback *fallback_for(VulkanDevice *dev) {
             f.tc_bf16 = nullptr;
         }
     }
+    // bf16 cache-less flash dbuf module: OPTIONAL and independent of the GEMM
+    // module. Prefer the CUBIN when its arch matches this device (ptxas
+    // schedules it faster than the driver's PTX JIT), else the PTX blob.
+    if (attn_bf16_dbuf_cubin_present() || attn_bf16_dbuf_ptx_present()) {
+        const bool want_cubin =
+            attn_bf16_dbuf_cubin_present() && attn_bf16_cubin_matches();
+        if (want_cubin &&
+            s.module_load_data(&f.attn_module,
+                               attn_bf16_dbuf_cubin_data()) == 0) {
+            f.attn_cubin = true;
+        } else if (attn_bf16_dbuf_ptx_present() &&
+                   s.module_load_data(&f.attn_module,
+                                      (const void *)attn_bf16_dbuf_ptx_text()) ==
+                       0) {
+            f.attn_cubin = false;
+        } else {
+            f.attn_module = nullptr;
+        }
+        if (f.attn_module &&
+            s.module_get_function(&f.attn_fn, f.attn_module,
+                                  "vkop_attn_flash_bf16") != 0) {
+            f.attn_fn = nullptr;
+        }
+        // Diagnostic only: the module is optional; the NVX route remains.
+        if (diag)
+            fprintf(stderr, "[cuda] fallback attn module: %s\n",
+                    f.attn_fn ? (f.attn_cubin ? "cubin" : "ptx") : "absent");
+    }
     f.ready = true;
     return &f;
 }
+
+// Whether the dbuf attention blob embedded in this build can load here.
+bool attn_bf16_dbuf_blob_available() {
+    // Prefer the SASS cubin only on an exact compute-capability match (same
+    // rule as the NVX bf16 module); otherwise the PTX blob is JIT'd.
+    if (attn_bf16_dbuf_cubin_present() && attn_bf16_cubin_matches()) return true;
+    return attn_bf16_dbuf_ptx_present();
+}
 } // namespace
+
+bool attn_bf16_fallback_available(VulkanDevice *dev) {
+    if (!fallback_available(dev)) return false;
+    if (!attn_bf16_dbuf_blob_available()) return false;
+    Fallback *f = fallback_for(dev);
+    return f && f->attn_fn != nullptr;
+}
+
+// ---- bf16 cache-less flash libcuda fallback (dbuf kernel) -----------------
+//
+// The cp.async double-buffered + 4/4 warp-staggered MODE 3 flash kernel needs
+// 2*FlashShm = 69632 B of dynamic shared memory, over the 49152 B cap of the
+// NVX/NV launch route. The libcuda fallback imports the operands' dmabuf fds
+// zero-copy and launches the dbuf cubin/PTX on the bridge context with
+// cuFuncSetAttribute(8, 69632). Same 35 scalar parameters, grid (Hkv*ceil(
+// qrows/128), splits=1, 1), block 256 as the NVX launch.
+//
+// Scope: only the cache-less bf16 flash shape (no cache, no fp8, D == 128,
+// Hq == Hkv, splits == 1). Splits > 1 stays on NVX; so do all fp16/fp8/decode
+// routes. Ordering follows gemm_f16_fallback exactly: foreign_queue_hook +
+// async timeline handoff in graph mode, synchronous completion (cuCtxSynchronize)
+// outside graph mode or when timeline interop is unavailable.
+namespace {
+constexpr int kAttnDbufSmem = 2 * 34816; // 2 * sizeof(FlashShm)
+
+// Import one operand buffer zero-copy. The fd exports the ROOT allocation, so
+// a view's byte offset is added to the returned device pointer (the kernel
+// indexes by shape from the base). Returns false on any failure; the caller
+// releases whatever was already imported.
+bool import_attn_buf(const std::shared_ptr<VulkanBuffer> &b,
+                     unsigned long long *devptr, Imported *out, CudaShim &s,
+                     bool *present = nullptr) {
+    *present = false;
+    if (!b) {
+        out->devptr = 0;
+        return true;
+    }
+    *present = true;
+    try {
+        const int fd = b->getMemoryFd();
+        if (fd < 0) {
+            if (std::getenv("VKOP_CUDA_DIAG"))
+                fprintf(stderr, "[cuda] attn import fd<0\n");
+            return false;
+        }
+        // The root allocation's size: a view forwards getMemoryFd to its root,
+        // and importing its own smaller logical size would map the fd short.
+        auto root = b;
+        while (root->parent()) root = root->parent();
+        const unsigned long long full =
+            (unsigned long long)root->getSize();
+        const unsigned long long off =
+            (unsigned long long)b->abs_offset();
+        const bool ok = cuda_import_fd(fd, full, out, s);
+        if (!ok && std::getenv("VKOP_CUDA_DIAG"))
+            fprintf(stderr,
+                    "[cuda] attn import_shareable failed fd=%d bytes=%llu "
+                    "off=%llu\n",
+                    fd, full, off);
+        close(fd);
+        if (!ok) return false;
+        *devptr = out->devptr + off;
+        return true;
+    } catch (const std::exception &e) {
+        if (std::getenv("VKOP_CUDA_DIAG"))
+            fprintf(stderr, "[cuda] attn import exception: %s\n", e.what());
+        return false;
+    } catch (...) {
+        if (std::getenv("VKOP_CUDA_DIAG"))
+            fprintf(stderr, "[cuda] attn import unknown exception\n");
+        return false;
+    }
+}
+} // namespace
+
+bool attn_decode_f16_fallback(VulkanDevice *dev, const AttnDecodeF16 &a,
+                              VkCommandBuffer) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!fallback_available(dev)) return false;
+    // The dbuf kernel's kernel body is MODE 3 bf16 fast_stage; that path is
+    // selected only for cache-less bf16 operands with D=128, Hq==Hkv and the
+    // standard fresh-row strides (fast_stage checks the alignment itself).
+    if (a.bf16 == 0 || a.has_cache != 0 || a.cache_fp8 != 0 ||
+        a.fp8_operands != 0 || a.paged != 0 || a.D != kAttnD ||
+        a.Hkv <= 0 || a.Hq != a.Hkv || a.L <= 0 || a.qrows <= 0)
+        return false;
+    if (a.splits != 1) return false;
+    if (!a.q_buf || !a.out_buf || !a.k_buf || !a.v_buf) {
+        if (diag)
+            fprintf(stderr, "[cuda] attn fallback decline: missing buffers\n");
+        return false;
+    }
+    // fast_stage requires contiguous fresh rows (no combined V) and aligned
+    // bases/strides; with vnew_stride > 0 the generic staging path runs (and
+    // k/v may not be free for the 2x smem kernel). The production H3 shape is
+    // the standard [B,H,S,D]/[B,S,H,D] form.
+    if (a.vnew_stride > 0 || a.kv_past != 0) return false;
+    if ((a.k_head_off & 7) || (a.v_head_off & 7) ||
+        (a.k_row_off & 7) || (a.v_row_off & 7))
+        return false;
+    if (((a.knew | a.vnew) & 15ull) != 0) return false;
+    Fallback *f = fallback_for(dev);
+    if (!f || !f->attn_fn) {
+        if (diag)
+            fprintf(stderr, "[cuda] attn fallback decline: no dbuf module\n");
+        return false;
+    }
+    CudaShim &s = cuda_shim();
+    void *fn = f->attn_fn;
+    const int smem = kAttnDbufSmem;
+    const int Hkv = a.Hkv;
+    const int qrows = a.qrows;
+    const int tiles = (qrows + attn_flash_br_bf16() - 1) / attn_flash_br_bf16();
+    const unsigned gx = (unsigned)(Hkv * (tiles > 0 ? tiles : 1));
+    const unsigned bx = (unsigned)(kAttnWarps * 32);
+
+    // Mirrors attn_decode_f16's scalar parameters. nparams == 35 (no cache
+    // scale: the bf16 entry is cache-less). The k/v slots are zero (cache-less
+    // MODE 3 reads knew/vnew only); the q/knew/vnew/out/mask pointers are the
+    // imported CUDA addresses.
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (s.ctx_set_current(f->ctx) != 0) return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
+        auto ti0 = std::chrono::steady_clock::now();
+
+        // Import Q, out, mask (optional), knew, vnew. Imported[] is kept in
+        // the Pending record until the completion event fires; on any failure
+        // below each already-mapped entry is released.
+        Imported imp[5];
+        unsigned long long p[5] = {0, 0, 0, 0, 0};
+        bool present[5] = {false, false, false, false, false};
+        const std::shared_ptr<VulkanBuffer> bufs[5] = {
+            a.q_buf, a.out_buf, a.mask_buf, a.k_buf, a.v_buf};
+        bool ok = true;
+        for (int i = 0; i < 5; ++i) {
+            if (!import_attn_buf(bufs[i], &p[i], &imp[i], s, &present[i])) {
+                ok = false;
+                // Release the ones imported so far (only those with va set).
+                break;
+            }
+        }
+        // has_mask must have a real buffer; a mask with mask_causal skipped is
+        // has_mask=0 and mask_buf null.
+        if (ok && a.has_mask != 0 && !present[2]) ok = false;
+        if (!ok) {
+            for (int i = 0; i < 5; ++i) cuda_release(imp[i], s);
+            if (diag)
+                fprintf(stderr, "[cuda] attn fallback decline: dmabuf import\n");
+            return false;
+        }
+        auto release_all = [&]() {
+            for (int i = 0; i < 5; ++i) cuda_release(imp[i], s);
+        };
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            // CU_EVENT_DISABLE_TIMING = 2.
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0) close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+
+        // Function attribute: raise the dynamic smem ceiling to 69632.
+        // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8.
+        s.func_set_attr(fn, 8, smem);
+
+        uint64_t pq = p[0], pk = 0, pv = 0, pmask = p[2], pout = p[1],
+                 ppart = 0, pcnt = 0;
+        uint64_t pknew = p[3], pvnew = p[4], ppage = 0;
+        int32_t pHq = a.Hq, pHkv = a.Hkv, pL = a.L, pD = a.D, pHp = 0;
+        int32_t pS = a.S, ppast = 0;
+        int32_t psp = 1, pHasMask = a.has_mask;
+        int32_t pvns = a.vnew_stride, pvno = a.vnew_off;
+        int32_t pQrows = qrows, pHasCache = 0, pPaged = 0;
+        int32_t pQro = a.q_row_off, pQho = a.q_head_off;
+        int32_t pKro = a.k_row_off, pKho = a.k_head_off;
+        int32_t pVro = a.v_row_off, pVho = a.v_head_off;
+        int32_t pYro = a.y_row_off, pYho = a.y_head_off;
+        int32_t pCausal = a.causal;
+        float psc = a.scale, pvs = a.vscale;
+        // Exactly the 35-parameter flattened list of vkop_attn_flash_bf16
+        // (cache_scale absent; see attn_decode_f16's comment).
+        void *params[35] = {
+            &pq,    &pk,     &pv,     &pmask,  &pout,   &ppart,  &pHq,
+            &pHkv,  &pL,     &pD,     &pHp,    &pknew,  &pvnew,  &pS,
+            &ppast, &psp,    &pHasMask, &psc,  &pvs,    &pvns,   &pvno,
+            &ppage, &pQrows, &pHasCache, &pQro, &pQho,   &pKro,   &pKho,
+            &pVro,  &pVho,   &pYro,   &pYho,   &pCausal, &pPaged, &pcnt};
+
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
+        auto tl0 = std::chrono::steady_clock::now();
+        int lr = s.launch(fn, gx, 1, 1, bx, 1, 1, smem,
+                          async ? f->stream : nullptr, params, 0);
+        if (lr != 0) {
+            cleanup();
+            if (diag)
+                fprintf(stderr,
+                        "[cuda] attn fallback launch failed %d (smem=%d)\n", lr,
+                        smem);
+            return false;
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending pend;
+            pend.event = ev;
+            for (int i = 0; i < 5; ++i) {
+                pend.imp[i] = imp[i];
+                pend.bufs[i] = bufs[i];
+            }
+            pend.after_ext = after_ext;
+            f->pending.push_back(std::move(pend));
+            if (out_done) *out_done = f->done_sem->getSemaphore();
+            if (out_val) *out_val = next;
+            if (diag) {
+                const double imp_ms =
+                    std::chrono::duration<double, std::milli>(tl0 - ti0)
+                        .count();
+                fprintf(stderr,
+                        "[cuda] attn fallback bf16 Hq=%d qrows=%d L=%d "
+                        "smem=%d: async enqueue import %.3f ms\n",
+                        a.Hq, qrows, a.L, smem, imp_ms);
+            }
+            return true;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double kern =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tl0)
+                    .count();
+            const double imp_ms =
+                std::chrono::duration<double, std::milli>(tl0 - ti0).count();
+            const double flops =
+                4.0 * (double)a.Hq * (double)qrows * (double)a.L * (double)a.D;
+            fprintf(stderr,
+                    "[cuda] attn fallback bf16 Hq=%d qrows=%d L=%d smem=%d: "
+                    "import %.3f ms, kernel %.3f ms %.1f TF/s\n",
+                    a.Hq, qrows, a.L, smem, imp_ms, kern,
+                    flops / kern / 1e9);
+        }
+        release_all();
+        return true;
+    };
+
+    auto host_wait = [&](VkSemaphore after, uint64_t after_val) {
+        if (after != VK_NULL_HANDLE && after_val != 0) {
+            VkSemaphoreWaitInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &after;
+            wi.pValues = &after_val;
+            vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+        }
+    };
+
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0) async = ensure_async(*f, dev, s);
+        }
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
+                    host_wait(after, after_val);
+                    done = false;
+                    return;
+                }
+                host_wait(after, after_val);
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+            });
+    } else {
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+    }
+    return done;
+}
 
 // ---- tcgen05 (Blackwell UMMA) route --------------------------------------
 //

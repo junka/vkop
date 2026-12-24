@@ -528,6 +528,14 @@ class VulkanDevice {
     // when VKOP_CUDA_FALLBACK is set AND the device has the fd extensions, so
     // default runs keep the byte-for-byte allocation they had.
     bool allocate_exportable() const { return m_allocate_exportable_; }
+    // External memory handle type used for exportable buffers: DMA_BUF when
+    // the driver reports exportable support for it (Thor), else OPAQUE_FD
+    // (Ada on b3, whose driver exposes no VK_EXT_external_memory_dma_buf but
+    // does export/import OPAQUE_FD through CUDA VMM). 0 when exportable is off
+    // or neither handle type is exportable.
+    uint32_t external_memory_handle_type() const {
+        return m_external_memory_handle_type_;
+    }
     // VK_EXT_memory_budget enabled on the logical device.
     bool is_support_memory_budget() const { return m_support_memory_budget_; }
     // limits.nonCoherentAtomSize: vkFlush/InvalidateMappedMemoryRanges ranges
@@ -1190,6 +1198,7 @@ class VulkanDevice {
     bool m_external_semaphore_fd_ok = false;
     bool m_support_external_timeline_sem_ = false;
     bool m_allocate_exportable_ = false;
+    uint32_t m_external_memory_handle_type_ = 0;
     uint32_t m_host_import_alignment_ = 4096;
     bool m_support_memory_budget_ = false;
     VkDeviceSize non_coherent_atom_size_ = 256;

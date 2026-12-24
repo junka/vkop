@@ -2351,6 +2351,68 @@ bool VulkanDevice::createLogicalDevice(
         (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
          std::getenv("VKOP_CUDA_TCGEN05") != nullptr ||
          std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr);
+    // Choose the export handle type by what the driver actually reports, not
+    // by the extension list. VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+    // needs VK_EXT_external_memory_dma_buf (absent on Ada/b3: the extension
+    // is not enumerated and vkGetPhysicalDeviceExternalBufferProperties
+    // returns features=0), whereas OPAQUE_FD is always exportable through
+    // VK_KHR_external_memory_fd and libcuda's VMM import accepts it. Probe
+    // DMA_BUF first so Thor keeps its existing handle type; fall back to
+    // OPAQUE_FD only when the driver says DMA_BUF is not exportable.
+    m_external_memory_handle_type_ = 0;
+    if (m_allocate_exportable_) {
+        auto get_buf_props = reinterpret_cast<
+            PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+            VulkanLib::getVulkanLib().get_proc_address(
+                "vkGetPhysicalDeviceExternalBufferProperties"));
+        if (!get_buf_props) {
+            get_buf_props = reinterpret_cast<
+                PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+                VulkanLib::getVulkanLib().get_proc_address(
+                    "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+        }
+        uint32_t dma_ok = 0, opaque_ok = 0;
+        if (get_buf_props) {
+            for (int pass = 0; pass < 2; ++pass) {
+                VkPhysicalDeviceExternalBufferInfo info{};
+                info.sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+                info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                info.handleType =
+                    pass == 0
+                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                VkExternalBufferProperties props{};
+                props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+                get_buf_props(physicalDevice_, &info, &props);
+                const VkExternalMemoryFeatureFlags f =
+                    props.externalMemoryProperties.externalMemoryFeatures;
+                if ((pass == 0 &&
+                     (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0) ||
+                    (pass == 1 &&
+                     (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0))
+                    (pass == 0 ? dma_ok : opaque_ok) = 1;
+            }
+        } else {
+            // Old loader without the query: keep the historical DMA_BUF choice.
+            dma_ok = 1;
+        }
+        m_external_memory_handle_type_ =
+            dma_ok ? (uint32_t)VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                   : opaque_ok
+                         ? (uint32_t)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                         : 0;
+        if (m_external_memory_handle_type_ == 0)
+            m_allocate_exportable_ = false;
+    }
+    LOG_INFO("exportable buffer handle type %s",
+             m_external_memory_handle_type_ ==
+                     (uint32_t)VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                 ? "DMA_BUF"
+                 : m_external_memory_handle_type_ ==
+                           (uint32_t)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                       ? "OPAQUE_FD"
+                       : "none");
     LOG_INFO("timeline semaphore %s supported",
              (m_support_timeline_semaphore_ ? "is" : "not"));
     LOG_INFO("host image copy %s supported",

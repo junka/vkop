@@ -371,6 +371,19 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_CUDA")) {
             cuda_attn_enabled_ = e[0] != '0';
         }
+        // libcuda dbuf fallback for the bf16 cache-less flash. Opt-in:
+        // `cuda_fb=1` or VKOP_ATTN_CUDA_FB=1 turns it on, and the device gate
+        // still needs VKOP_CUDA_FALLBACK + exportable buffers. The b3 A/B
+        // measured it slower than the NVX module end-to-end (per-call import/
+        // handoff), so the default stays on NVX; `cuda_fb=0` or
+        // VKOP_ATTN_CUDA_FB=0 pins NVX for route-pinned A/B.
+        if (attributes.find("cuda_fb") != attributes.end()) {
+            cuda_fb_enabled_ =
+                static_cast<int>(std::stol(attributes.at("cuda_fb"))) != 0;
+        }
+        if (const char *e = getenv("VKOP_ATTN_CUDA_FB")) {
+            cuda_fb_enabled_ = e[0] != '0';
+        }
         if (y_flat_ != 0 && !y_seq_major()) {
             throw std::runtime_error(
                 "Attention: y_flat requires the Y seq_major layout bit");
@@ -386,7 +399,8 @@ class AttentionBuffer : public BufferFactory {
     // recordings with different splits are different kernels to time.
     std::string route_info() const override {
         return std::string(route_tag_) + " splits=" +
-               std::to_string(splits_last_);
+               std::to_string(splits_last_) +
+               (cuda_fb_last_ ? " fb=1" : "");
     }
     // The INSTANCE answer. The only host work execute() does is the ring head
     // readback (a 1-element int32) — and once the dynamic form is live that
@@ -751,6 +765,7 @@ class AttentionBuffer : public BufferFactory {
         // Inputs: 0=Q, 1=K, 2=V, then [cache,] [mask].
         metal_last_ = false;
         cuda_attn_last_ = false;
+        cuda_fb_last_ = false;
         paged_cap_pages_ = 0;
         auto q_shape = inputs[0]->getShape();
         auto k_shape = inputs[1]->getShape();
@@ -2901,9 +2916,21 @@ class AttentionBuffer : public BufferFactory {
         // The capability/shape gate. Only a missing extension / module is
         // latched off for good: a shape or GQA mismatch (heads/kv_heads vs the
         // compiled ATTN_REP) is a property of this call, not of the device.
+        bool nvx_bf16_ok = false;
+        bool fb_ok = false;
         if (bf16_ops) {
-            if (!cuda::attn_bf16_eligible(m_dev_.get(), heads, kv_heads,
-                                          kv_len, head_dim)) {
+            const bool nvx_ok = cuda::attn_bf16_eligible(
+                m_dev_.get(), heads, kv_heads, kv_len, head_dim);
+            nvx_bf16_ok = cuda::attn_flash_bf16_available(m_dev_.get());
+            // The dbuf fallback (libcuda, 69632 B smem) can serve the bf16
+            // cache-less flash even when the NVX bf16 module is absent; shape
+            // gates (D == 128, Hq == Hkv) are shared by both paths.
+            const bool fb_shape = head_dim == 128 && heads == kv_heads &&
+                                  kv_len > 0 && batch == 1 && !has_cache &&
+                                  !fp8_ops && !v_combined_;
+            fb_ok = fb_shape && cuda_fb_enabled_ &&
+                    cuda::attn_bf16_fallback_available(m_dev_.get());
+            if (!nvx_ok && !fb_ok) {
                 if (!m_dev_ || !m_dev_->is_support_cuda_kernel_launch()) {
                     cuda_attn_unavailable_ = true;
                 }
@@ -2916,10 +2943,12 @@ class AttentionBuffer : public BufferFactory {
             }
             return false;
         }
-        // bf16 has only the flash entry (no row kernel in its blob).
+        // bf16 has only the flash entry (no row kernel in its blob). The
+        // libcuda fallback also serves the bf16 flash entry (dbuf kernel).
         const bool use_flash =
             bf16_ops ? (flash_enabled_ &&
-                        cuda::attn_flash_bf16_available(m_dev_.get()))
+                        (cuda::attn_flash_bf16_available(m_dev_.get()) ||
+                         fb_ok))
                      : (seq > 1 && flash_enabled_ &&
                         cuda::attn_flash_available(m_dev_.get()));
         if (bf16_ops && !use_flash) return false;
@@ -3094,6 +3123,15 @@ class AttentionBuffer : public BufferFactory {
             if (!a.mask) return false;
             a.has_mask = 1;
         }
+        // Operand buffers for the libcuda fallback (dmabuf import). Only the
+        // cache-less path can take it; NVX ignores these.
+        if (!has_cache) {
+            a.q_buf = buf(1);
+            a.k_buf = buf(2);
+            a.v_buf = buf(3);
+            a.out_buf = buf(0);
+            if (a.has_mask) a.mask_buf = buf(4);
+        }
         // The split count fills the device; its partials are device-local and
         // sized per (split, hq, qrow).
         const int br = bf16_ops ? cuda::attn_flash_br_bf16()
@@ -3166,7 +3204,23 @@ class AttentionBuffer : public BufferFactory {
         if (pc.paged != 0) {
             m_cmd_->fullMemoryBarrier();
         }
-        if (replay_enabled_ && pc.paged == 0) {
+        // libcuda fallback (dbuf kernel, 69632 B smem) for the bf16 cache-less
+        // flash when splits == 1. Splits > 1 stays on NVX (the dbuf kernel
+        // supports it, but the fallback's import path and shape contract are
+        // kept to the single-split H3/dit form). When the fallback runs it
+        // records nothing into the Vulkan command buffer, so leave the
+        // per-op fingerprint empty (never CACHED; see the comment above).
+        // When the NVX bf16 module is absent the fallback is the ONLY route:
+        // if it declines (or splits > 1, which it does not serve) return false
+        // instead of falling through to a no-op attn_decode_f16.
+        const bool want_fallback = bf16_ops && cuda_fb_enabled_ && a.splits == 1;
+        bool via_fallback = false;
+        if (want_fallback) {
+            via_fallback =
+                cuda::attn_decode_f16_fallback(m_dev_.get(), a, m_cmd_->get());
+        }
+        if (bf16_ops && !nvx_bf16_ok && !via_fallback) return false;
+        if (replay_enabled_ && pc.paged == 0 && !via_fallback) {
             // The CUDA launch bakes every per-round value into its kernel
             // arguments. Fingerprint them exactly so per-op replay only hits
             // when a re-recording would produce the identical launch. A paged
@@ -3205,7 +3259,12 @@ class AttentionBuffer : public BufferFactory {
             fp.cache_scale = a.cache_scale;
             record_fingerprint(&fp, 1, 1, 1, sizeof(fp));
         }
-        cuda::attn_decode_f16(m_dev_.get(), a, m_cmd_->get());
+        if (!via_fallback) {
+            cuda::attn_decode_f16(m_dev_.get(), a, m_cmd_->get());
+        } else {
+            set_did_host_work_last_round(true);
+        }
+        cuda_fb_last_ = via_fallback;
         m_cmd_->fullMemoryBarrier();
         cuda_attn_last_ = true;
         // The CUDA launch bakes this round's numbers; there is no RoundState
@@ -4056,6 +4115,12 @@ class AttentionBuffer : public BufferFactory {
     // means the segment is not round-invariant: the launch bakes kv_len into
     // its argument block, so a replay would read a stale history length.
     bool cuda_attn_last_ = false;
+    // Set when the bf16 cache-less flash ran through the libcuda dbuf fallback
+    // (route_info() marker for A/B logs; route_tag() stays cuda_flash_bf16).
+    bool cuda_fb_last_ = false;
+    // Per-op opt-in of the bf16 dbuf fallback (`cuda_fb=1` or
+    // VKOP_ATTN_CUDA_FB=1) for route-pinned A/B; the device gate still applies.
+    bool cuda_fb_enabled_ = false;
 };
 
 // PIMPL façade. Buffer-only (no image impl), like RMSNorm.

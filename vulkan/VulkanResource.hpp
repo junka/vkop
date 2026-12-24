@@ -115,6 +115,20 @@ class VulkanResource {
         VkMemoryAllocateInfo allocate_info = {};
         allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocate_info.allocationSize = memoryRequirements.size;
+        // CUDA's VMM import maps OPAQUE_FD allocations only at a multiple of
+        // the 2 MiB granularity (cuMemMap(alloc_size) fails with 801 for a
+        // smaller one, and rounding the map size past the allocation also
+        // fails). DMA_BUF imports fine at any size. Round up only when
+        // exporting OPAQUE_FD; other allocations keep their exact size.
+        const uint32_t export_ht = m_vdev_->external_memory_handle_type();
+        const bool export_opaque =
+            export_dmabuf && ext_fd == -1 &&
+            export_ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if (export_opaque) {
+            constexpr VkDeviceSize kGran = 2ull << 20;
+            allocate_info.allocationSize =
+                ((memoryRequirements.size + kGran - 1) / kGran) * kGran;
+        }
         allocate_info.memoryTypeIndex = memory_type_index;
         void *pnext = nullptr;
 #ifdef VK_KHR_external_memory_fd
@@ -124,11 +138,12 @@ class VulkanResource {
         importfdinfo.fd = ext_fd;
         if (ext_fd != -1)
             pnext = &importfdinfo;
-        // The fallback bridge exports this allocation as a dmabuf fd. Dedicated
+        // The fallback bridge exports this allocation as an fd. Dedicated
         // allocation is required for a single-buffer export on most drivers.
         VkExportMemoryAllocateInfo exportinfo = {};
         exportinfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-        exportinfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        exportinfo.handleTypes =
+            static_cast<VkExternalMemoryHandleTypeFlagBits>(export_ht);
         if (export_dmabuf && ext_fd == -1) {
             exportinfo.pNext = pnext;
             pnext = &exportinfo;

@@ -22,17 +22,30 @@
 //      SIMT -DBF16 build). BENCH_ATTN_FP16_COOP8=0 pins arm 0 to the SIMT
 //      tiled kernel too, for the like-for-like kernel A/B. Arm 1's error
 //      column includes the bf16 rounding of its inputs.
+//      BENCH_ATTN_FB="0;1": both arms are the bf16 op on bf16 tensors; arm i
+//      gets the per-op `cuda_fb=<v>` attribute (0 = NVX bf16 module, 1 = the
+//      libcuda dbuf fallback; requires VKOP_CUDA_FALLBACK=1). Implies
+//      BENCH_GRAPH=1 so the fallback side is timed through the graph-mode
+//      foreign_queue_hook (the plain sample loop only submits an empty record
+//      for a fallback arm). BENCH_GRAPH=1 on its own times either arm in graph
+//      mode (timestamps span segments and the CUDA handoff).
+//      VKOP_CUDA_FALLBACK=1 VKOP_ATTN_CUDA_FB=1 also selects graph timing
+//      automatically, so BENCH_ACT_BF16=1 with the fallback enabled measures
+//      the bf16 arm instead of its empty Vulkan record; VKOP_CUDA_FALLBACK
+//      alone does not (attention fallback stays opt-in).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "core/CudaBridge.hpp"
 #include "core/Tensor.hpp"
 #include "include/dev_shaders.hpp"
 #include "include/logger.hpp"
@@ -43,6 +56,7 @@
 #include "vulkan/VulkanDevice.hpp"
 #include "vulkan/VulkanInstance.hpp"
 #include "vulkan/VulkanQueryPool.hpp"
+#include "vulkan/VulkanSemaphore.hpp"
 
 using namespace vkop;
 
@@ -110,6 +124,12 @@ int main(int argc, char **argv) {
     const bool coop_ab = std::getenv("BENCH_COOP8") != nullptr;
     const bool act_bf16 = std::getenv("BENCH_ACT_BF16") != nullptr;
     const char *f16c8 = std::getenv("BENCH_ATTN_FP16_COOP8");
+    const char *fb_ab = std::getenv("BENCH_ATTN_FB");
+    const char *attn_fb_env = std::getenv("VKOP_ATTN_CUDA_FB");
+    const bool attn_fb_on = attn_fb_env != nullptr && attn_fb_env[0] != '0';
+    const bool graph_timing =
+        std::getenv("BENCH_GRAPH") != nullptr || fb_ab != nullptr ||
+        (std::getenv("VKOP_CUDA_FALLBACK") != nullptr && attn_fb_on);
 
     std::vector<Case> cases = {
         // Qwen-Image DiT joint attention: 1024 image + 64 text tokens, the
@@ -223,7 +243,7 @@ int main(int argc, char **argv) {
         const char *bf16_cfg = std::getenv("BENCH_BF16_CFG");
         const bool need_bf =
             act_bf16 || std::getenv("BENCH_BF16_FRAG") != nullptr ||
-            bf16_cfg != nullptr;
+            bf16_cfg != nullptr || fb_ab != nullptr;
         if (need_bf) {
             for (const auto &t : in) {
                 auto src = std::dynamic_pointer_cast<T16>(t);
@@ -253,6 +273,7 @@ int main(int argc, char **argv) {
             std::shared_ptr<T16> out;
             std::unique_ptr<VulkanQueryPool> ts;
             std::shared_ptr<VulkanCommandBuffer> cmd;
+            bool bf_ins = false;
             std::vector<double> ms;
             std::vector<double> wall;
         } arms[2];
@@ -263,10 +284,22 @@ int main(int argc, char **argv) {
             // BENCH_COOP8=1: arm 0 is the SIMT tiled kernel, arm 1 the
             // coopmat one (MoltenVK). Default: row kernel against tiled.
             const bool bf_arm =
-                (act_bf16 && a == 1) ||
+                (act_bf16 && a == 1) || (fb_ab != nullptr) ||
                 (std::getenv("BENCH_BF16_FRAG") != nullptr) ||
                 (bf16_cfg != nullptr);
-            if (act_bf16) {
+            if (fb_ab != nullptr) {
+                // BENCH_ATTN_FB="<arm0>;<arm1>": both arms bf16; each picks
+                // the NVX (0) or libcuda fallback (1) bf16 flash via cuda_fb.
+                std::string cfg(fb_ab);
+                const size_t sep = cfg.find(';');
+                const std::string mine =
+                    a == 0 ? cfg.substr(0, sep)
+                           : (sep == std::string::npos
+                                  ? std::string()
+                                  : cfg.substr(sep + 1));
+                at["flash"] = "1";
+                if (!mine.empty()) at["cuda_fb"] = mine;
+            } else if (act_bf16) {
                 at["flash"] = "1";
                 if (a == 0 && f16c8 != nullptr) at["flash_coop8"] = f16c8;
             } else if (coop_ab) {
@@ -326,12 +359,15 @@ int main(int argc, char **argv) {
             arm.op->set_prof_query(arm.ts->get(), 0);
             std::vector<std::shared_ptr<core::ITensor>> out{arm.out};
             const auto &ins = bf_arm ? in_bf : in;
+            arm.bf_ins = bf_arm;
             arm.op->onExecute(ins, out, 0);
             arm.op->onExecute(ins, out, 0);
-            if (act_bf16 || std::getenv("BENCH_BF16_FRAG") ||
-                bf16_cfg != nullptr) {
-                printf("  arm %d (%s): route %s\n", a, bf_arm ? "bf16" : "fp16",
-                       arm.op->route_tag().c_str());
+            if (act_bf16 || fb_ab != nullptr ||
+                std::getenv("BENCH_BF16_FRAG") || bf16_cfg != nullptr) {
+                printf("  arm %d (%s): route %s (%s)\n", a,
+                       bf_arm ? "bf16" : "fp16",
+                       arm.op->route_tag().c_str(),
+                       arm.op->route_info().c_str());
             }
             arm.cmd = arm.op->get_record();
             if (!arm.cmd) {
@@ -343,26 +379,119 @@ int main(int argc, char **argv) {
             dev->wait_all_done();
         }
         if (!ok) continue;
-        // Warm-up, then interleaved samples.
-        for (int w = 0; w < 2; ++w)
-            for (auto &arm : arms) {
-                arm.cmd->submit(queue);
-                dev->wait_all_done();
-            }
         const double period = dev->getTimestampPeriod() * 1e-6;
-        for (int sidx = 0; sidx < samples; ++sidx) {
-            for (int a = 0; a < 2; ++a) {
-                auto &arm = arms[(sidx & 1) ? 1 - a : a];
-                arm.ts->reset();
-                auto w0 = std::chrono::steady_clock::now();
-                arm.cmd->submit(queue);
+        if (!graph_timing) {
+            // Warm-up, then interleaved samples.
+            for (int w = 0; w < 2; ++w)
+                for (auto &arm : arms) {
+                    arm.cmd->submit(queue);
+                    dev->wait_all_done();
+                }
+            for (int sidx = 0; sidx < samples; ++sidx) {
+                for (int a = 0; a < 2; ++a) {
+                    auto &arm = arms[(sidx & 1) ? 1 - a : a];
+                    arm.ts->reset();
+                    auto w0 = std::chrono::steady_clock::now();
+                    arm.cmd->submit(queue);
+                    dev->wait_all_done();
+                    arm.wall.push_back(
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - w0)
+                            .count());
+                    auto t = arm.ts->getResults();
+                    if (t[1] > t[0])
+                        arm.ms.push_back(static_cast<double>(t[1] - t[0]) *
+                                         period);
+                }
+            }
+        } else {
+            // Graph-mode samples. Each sample records the op into a shared
+            // segment (as Runtime does under VKOP_GRAPH_SUBMIT), with
+            // Operator::set_prof_query writing TOP_OF_PIPE in the first segment
+            // and BOTTOM_OF_PIPE in whatever segment is current after
+            // execute(). For the libcuda fallback, foreign_queue_hook submits
+            // the first segment, runs the CUDA handoff (async timeline
+            // semaphore when available), and opens a second segment that waits
+            // on the CUDA completion signal before its timestamp -- so the
+            // span includes the fallback's CUDA kernel and its per-call import
+            // work. The NVX arm stays in one segment and reports the same
+            // kernel span as the plain path.
+            // Two persistent segments per arm (reused across samples). Both
+            // are replayable so begin() resets them; clearWaits before each.
+            struct GSeg {
+                std::shared_ptr<VulkanCommandBuffer> seg[2];
+            } gs[2];
+            auto run_graph_sample = [&](int ai) {
+                auto &arm = arms[ai];
+                auto &g = gs[ai];
+                if (!g.seg[0]) {
+                    g.seg[0] =
+                        std::make_shared<VulkanCommandBuffer>(cmdpool, 0);
+                    g.seg[0]->set_replayable(true);
+                    g.seg[1] =
+                        std::make_shared<VulkanCommandBuffer>(cmdpool, 0);
+                    g.seg[1]->set_replayable(true);
+                }
+                auto &g0 = g.seg[0];
+                auto &g1 = g.seg[1];
+                g0->clearWaits();
+                g1->clearWaits();
+                g0->begin();
+                bool seg1_open = false;
+                VulkanCommandBuffer::foreign_queue_hook =
+                    [&](const VulkanCommandBuffer::ForeignEncode &encode) {
+                        if (g0->get() != VK_NULL_HANDLE)
+                            g0->end();
+                        const VkSemaphore ssem = g0->getSignalSemaphore();
+                        const uint64_t sval = g0->submit(queue);
+                        VkSemaphore dsem = VK_NULL_HANDLE;
+                        uint64_t dval = 0;
+                        encode(ssem, sval, &dsem, &dval);
+                        g1->begin();
+                        if (dsem != VK_NULL_HANDLE && dval != 0)
+                            g1->addWait(dsem, dval,
+                                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                        seg1_open = true;
+                        arm.op->repoint_graph_cmd(g1);
+                    };
+                arm.op->set_graph_cmd(g0);
+                const auto &ins = arm.bf_ins ? in_bf : in;
+                arm.op->onExecute(ins, {arm.out}, 0);
+                VulkanCommandBuffer::foreign_queue_hook = nullptr;
+                if (seg1_open) {
+                    g1->end();
+                    g1->submit(queue);
+                    g1->clearWaits();
+                } else {
+                    g0->end();
+                    g0->submit(queue);
+                }
                 dev->wait_all_done();
-                arm.wall.push_back(std::chrono::duration<double, std::milli>(
-                                       std::chrono::steady_clock::now() - w0)
-                                       .count());
-                auto t = arm.ts->getResults();
-                if (t[1] > t[0])
-                    arm.ms.push_back(static_cast<double>(t[1] - t[0]) * period);
+                g0->clearWaits();
+                arm.op->set_graph_cmd(nullptr);
+            };
+            // The graph path requires the fallback to finish before the second
+            // segment waits; reclaim any pending import state after each sample
+            // so the CUDA side does not accumulate pending records.
+            for (int w = 0; w < 2; ++w)
+                for (int a = 0; a < 2; ++a)
+                    run_graph_sample(a);
+            for (int sidx = 0; sidx < samples; ++sidx) {
+                for (int a = 0; a < 2; ++a) {
+                    const int ai = (sidx & 1) ? 1 - a : a;
+                    auto &arm = arms[ai];
+                    arm.ts->reset();
+                    auto w0 = std::chrono::steady_clock::now();
+                    run_graph_sample(ai);
+                    arm.wall.push_back(
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - w0)
+                            .count());
+                    auto t = arm.ts->getResults();
+                    if (t[1] > t[0])
+                        arm.ms.push_back(static_cast<double>(t[1] - t[0]) *
+                                         period);
+                }
             }
         }
         // Outputs.
@@ -382,10 +511,12 @@ int main(int argc, char **argv) {
             d_on = std::max(d_on, static_cast<double>(std::fabs(yo[i] - yn[i])));
         // BENCH_NO_REF=1: GPU times only (a 35k-row reference takes minutes).
         if (std::getenv("BENCH_NO_REF")) {
-            printf("%-11s %5d %5d %4d H=%d | arm0 %9.3f ms  arm1 %9.3f ms (median, "
-                   "one dispatch per submit)\n",
+            printf("%-11s %5d %5d %4d H=%d | arm0 %9.3f ms  arm1 %9.3f ms "
+                   "(median, %s) max|d|o-n %8.2e\n",
                    c.name, c.S, c.kv, c.D, c.H, median(arms[0].ms),
-                   median(arms[1].ms));
+                   median(arms[1].ms),
+                   graph_timing ? "graph span" : "one dispatch per submit",
+                   d_on);
             fflush(stdout);
             continue;
         }

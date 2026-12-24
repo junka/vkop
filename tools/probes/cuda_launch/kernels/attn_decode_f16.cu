@@ -1006,6 +1006,23 @@ struct __align__(16) FlashShm {
 __device__ __forceinline__ unsigned fsh_smem_u32(const void *p) {
     return (unsigned)__cvta_generic_to_shared(p);
 }
+#ifdef ATTN_DBUF
+__device__ __forceinline__ void fsh_cp_async16(unsigned dst, const void *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(dst), "l"(src));
+}
+__device__ __forceinline__ void fsh_cp_async16_z(unsigned dst, const void *src,
+                                                 int n) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(src), "r"(n));
+}
+__device__ __forceinline__ void fsh_cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void fsh_cp_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+#endif
 __device__ __forceinline__ void fsh_ldsm_x2(unsigned (&r)[2], unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1])
@@ -1239,11 +1256,34 @@ __device__ __forceinline__ void attn_flash_body(
     // head share the work in disjoint slices; with one tile and one split
     // this collapses to the old tile==0, split==0 owner. Attention reads fresh
     // rows from knew/vnew, so no block depends on this write until next round.
+#ifdef ATTN_DBUF
+    if constexpr (MODE == 3) {
+        // Cache-less bf16 never appends (has_cache is 0), but keeping the
+        // block in the original owner-only loop shape preserves ptxas's
+        // scheduling of the ATTN_DBUF main loop. The generic cooperative call
+        // below changes the prologue enough that ptxas hoists QK HMMAs/loads
+        // differently and loses ~8% (measured tx L20 S=19804: 102.6 vs 111.3
+        // ms). The default (non-ATTN_DBUF) build keeps the shared form.
+        if (sl == 0 && tile == 0 && a.has_cache && a.knew && a.vnew &&
+            a.L > a.kv_past) {
+            const int nfresh = a.L - a.kv_past;
+            for (int i = tid; i < nfresh; i += ATTN_THREADS) {
+                append_fresh_row<MODE>(a, 0, hkv, i);
+                append_fresh_row<MODE>(a, 1, hkv, i);
+            }
+        }
+    } else if (a.has_cache && a.knew && a.vnew && a.L > a.kv_past) {
+        const int nparts = ntiles * a.splits;
+        append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid,
+                                tile + sl * ntiles, nparts);
+    }
+#else
     if (a.has_cache && a.knew && a.vnew && a.L > a.kv_past) {
         const int nparts = ntiles * a.splits;
         append_fresh_rows<MODE>(a, hkv, a.L - a.kv_past, tid,
                                 tile + sl * ntiles, nparts);
     }
+#endif
 
     const unsigned char *qbytes = reinterpret_cast<const unsigned char *>(q_);
     // Load a half2 of Q for pair g (0..BR*REP-1) at dim koff (even). Invalid
@@ -1303,10 +1343,19 @@ __device__ __forceinline__ void attn_flash_body(
 #pragma unroll
         for (int c = 0; c < 4; ++c) acc[nt][c] = 0.f;
 
+#ifdef ATTN_DBUF
+    extern __shared__ __align__(16) unsigned char fsh_dyn[];
+    FlashShm *shm_all = reinterpret_cast<FlashShm *>(fsh_dyn);
+    FlashShm &shm = shm_all[0];
+    const int HW = a.D / 2; // half2 words per row
+    const unsigned kbase = fsh_smem_u32(&shm_all[0].k[0][0]);
+    const unsigned vbase = fsh_smem_u32(&shm_all[0].v[0][0]);
+#else
     __shared__ FlashShm shm;
     const int HW = a.D / 2; // half2 words per row
     const unsigned kbase = fsh_smem_u32(&shm.k[0][0]);
     const unsigned vbase = fsh_smem_u32(&shm.v[0][0]);
+#endif
 
     // Cache-less bf16 K/V rows at the standard strides (H3 self-attention):
     // stage with 16-byte vector loads and one shift for the row offset. The
@@ -1542,10 +1591,61 @@ __device__ __forceinline__ void attn_flash_body(
             }
         }
     };
+#ifdef ATTN_DBUF
+    auto cp_issue = [&](int buf, int tbase) {
+        if constexpr (MODE == 3) {
+            const unsigned kdst =
+                kbase + (unsigned)(buf * (int)sizeof(FlashShm));
+            const unsigned vdst =
+                vbase + (unsigned)(buf * (int)sizeof(FlashShm));
+            const bool full_fresh =
+                tbase >= a.kv_past &&
+                tbase + ATTN_FLASH_BC <= j_end &&
+                tbase + ATTN_FLASH_BC <= a.L;
+            if (full_fresh) {
+                const int rbase = tbase - a.kv_past;
+                const uint4 *kb = kp + (size_t)rbase * krs + sw;
+                const uint4 *vb = vp + (size_t)rbase * vrs + sw;
+#pragma unroll
+                for (int it = 0; it < K_ITERS; ++it) {
+                    const int rr = sr + it * ROWS_PASS;
+                    const unsigned off = (unsigned)rr * ATTN_FLASH_ROW_BYTES +
+                                         (unsigned)sw * 16;
+                    fsh_cp_async16(kdst + off, kb + (size_t)rr * krs);
+                    fsh_cp_async16(vdst + off, vb + (size_t)rr * vrs);
+                }
+            } else {
+#pragma unroll
+                for (int it = 0; it < K_ITERS; ++it) {
+                    const int rr = sr + it * ROWS_PASS;
+                    const int j = tbase + rr;
+                    const bool ok = j < j_end && j < a.L;
+                    const int r = ok ? (j - a.kv_past) : 0;
+                    const uint4 *kb = kp + (size_t)r * krs + sw;
+                    const uint4 *vb = vp + (size_t)r * vrs + sw;
+                    const unsigned off = (unsigned)rr * ATTN_FLASH_ROW_BYTES +
+                                         (unsigned)sw * 16;
+                    fsh_cp_async16_z(kdst + off, kb, ok ? 16 : 0);
+                    fsh_cp_async16_z(vdst + off, vb, ok ? 16 : 0);
+                }
+            }
+            fsh_cp_commit();
+        }
+    };
+    int par = 0;
+#endif
     if (fast_stage) {
+#ifdef ATTN_DBUF
+        if constexpr (MODE == 3) {
+            if (j0 < j_end) cp_issue(0, j0);
+        } else if constexpr (MODE == 0 || MODE == 1 || MODE == 2) {
+            if (j0 < j_end) stage_load(j0);
+        }
+#else
         if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
             if (j0 < j_end) stage_load(j0);
         }
+#endif
     }
 
     // Fast path (all four modes): warps 0-3 (lead) and 4-7 (lag) run their QK
@@ -1561,12 +1661,21 @@ __device__ __forceinline__ void attn_flash_body(
     for (int t0 = j0; t0 < j_end; t0 += ATTN_FLASH_BC) {
         // ---- cooperative K/V tile staging ----
         if (fast_stage) {
+#ifdef ATTN_DBUF
+            if constexpr (MODE == 3) {
+                fsh_cp_wait0();
+                __syncthreads();
+            } else if constexpr (MODE == 0 || MODE == 1 || MODE == 2) {
+                stage_store();
+            }
+#else
             if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
                 // Two passes so all STAGE_ITERS loads are in flight before the
                 // first store; interleaving load/store per chunk serialises
                 // them (measured 46.2 vs 60.5 TF/s on b3 at S=19804).
                 stage_store();
             }
+#endif
         } else {
         const int elems = ATTN_FLASH_BC * HW;
         for (int i = tid; i < elems; i += ATTN_THREADS) {
@@ -1660,9 +1769,17 @@ __device__ __forceinline__ void attn_flash_body(
             shm.v[rr][w] = vb;
         }
         }
+#ifdef ATTN_DBUF
+        if (!(MODE == 3 && fast_stage)) __syncthreads();
+#else
         __syncthreads();
+#endif
         if (qk_stagger && warp >= 4)
             asm volatile("bar.sync 1, 256;" ::: "memory");
+#ifdef ATTN_DBUF
+        const unsigned kbc = kbase + (unsigned)(par * (int)sizeof(FlashShm));
+        const unsigned vbc = vbase + (unsigned)(par * (int)sizeof(FlashShm));
+#endif
 
         // ---- QK^T: scores m16 x BC ----
         float sc[ATTN_FLASH_BC / 8][4];
@@ -1677,7 +1794,12 @@ __device__ __forceinline__ void attn_flash_body(
             for (int j = 0; j < ATTN_FLASH_BC / 8; ++j) {
                 const int row = j * 8 + (lane & 7);
                 const unsigned addr =
-                    kbase + (unsigned)(row * ATTN_FLASH_ROW_BYTES + chunk * 16);
+#ifdef ATTN_DBUF
+                    kbc
+#else
+                    kbase
+#endif
+                    + (unsigned)(row * ATTN_FLASH_ROW_BYTES + chunk * 16);
                 unsigned b[2];
                 fsh_ldsm_x2(b, addr);
                 fsh_mma<MODE>(sc[j], qf[kk], b);
@@ -1695,10 +1817,20 @@ __device__ __forceinline__ void attn_flash_body(
         // PV (~2700 cycles) to complete, and the next iteration's STS is the
         // only consumer.
         if (fast_stage) {
+#ifdef ATTN_DBUF
+            if constexpr (MODE == 3) {
+                const int tn = t0 + ATTN_FLASH_BC;
+                if (tn < j_end) cp_issue(par ^ 1, tn);
+            } else if constexpr (MODE == 0 || MODE == 1 || MODE == 2) {
+                const int tn = t0 + ATTN_FLASH_BC;
+                if (tn < j_end) stage_load(tn);
+            }
+#else
             if constexpr (MODE == 3 || MODE == 0 || MODE == 1 || MODE == 2) {
                 const int tn = t0 + ATTN_FLASH_BC;
                 if (tn < j_end) stage_load(tn);
             }
+#endif
         }
 
         // ---- online softmax in log2 domain ----
@@ -1827,7 +1959,12 @@ __device__ __forceinline__ void attn_flash_body(
             for (int p = 0; p < 8; ++p) {
                 const int group = 2 * p + ((lane >> 4) & 1);
                 const unsigned addr =
-                    vbase + (unsigned)(krow * ATTN_FLASH_ROW_BYTES + group * 16);
+#ifdef ATTN_DBUF
+                    vbc
+#else
+                    vbase
+#endif
+                    + (unsigned)(krow * ATTN_FLASH_ROW_BYTES + group * 16);
                 unsigned r[4];
                 fsh_ldsm_x4_trans(r, addr);
                 const unsigned b0[2] = {r[0], r[1]};
@@ -1836,7 +1973,12 @@ __device__ __forceinline__ void attn_flash_body(
                 fsh_mma<MODE>(acc[2 * p + 1], ap, b1);
             }
         }
+#ifdef ATTN_DBUF
+        if (!(MODE == 3 && fast_stage)) __syncthreads();
+        if (MODE == 3 && fast_stage) par ^= 1;
+#else
         __syncthreads();
+#endif
     }
 
     // ---- store ----
