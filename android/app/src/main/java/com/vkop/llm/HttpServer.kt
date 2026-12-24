@@ -155,8 +155,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         var topP = 1.0f
         var repetitionPenalty = 1.0f
         var stream = false
-        val roles = ArrayList<String>()
-        val texts = ArrayList<String>()
+        val messages = ArrayList<ChatMessage>()
         try {
             val req = JSONObject(body)
             if (req.has("max_tokens")) maxNew = req.optInt("max_tokens", maxNew)
@@ -168,15 +167,13 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
                 repetitionPenalty = req.optDouble("repetition_penalty", 1.0).toFloat()
             }
             stream = req.optBoolean("stream", false)
-            val messages = req.getJSONArray("messages")
-            for (i in 0 until messages.length()) {
-                val m = messages.getJSONObject(i)
+            val arr = req.getJSONArray("messages")
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
                 val role = m.optString("role", "user")
-                val content = contentToText(m.opt("content"))
-                roles.add(role)
-                texts.add(content)
+                messages.add(ChatMessage(role, contentParts(m.opt("content"))))
             }
-            if (roles.isEmpty()) {
+            if (messages.isEmpty()) {
                 sendError(out, 400, "messages must not be empty")
                 return
             }
@@ -189,12 +186,10 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         val id = "chatcmpl-${ids.incrementAndGet()}"
         val created = System.currentTimeMillis() / 1000
         val params = LlmEngine.Params(maxNew, temperature, topK, topP, repetitionPenalty)
-        val roleArr = roles.toTypedArray()
-        val textArr = texts.toTypedArray()
 
         if (!stream) {
             try {
-                val r = engine.generate(roleArr, textArr, params, null)
+                val r = engine.generate(messages, params, null)
                 val msg = JSONObject()
                 msg.put("role", "assistant")
                 msg.put("content", r.text)
@@ -232,7 +227,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         out.flush()
         val clientGone = booleanArrayOf(false)
         try {
-            val r = engine.generate(roleArr, textArr, params) { delta ->
+            val r = engine.generate(messages, params) { delta ->
                 if (!clientGone[0]) {
                     try {
                         val d = JSONObject()
@@ -312,6 +307,47 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
             sb.toString()
         }
         else -> content.toString()
+    }
+
+    /** OpenAI content -> parts: plain string, or [{type:"text"}, {type:"image_url"}] where the url is a data: URL. */
+    private fun contentParts(content: Any?): List<Part> {
+        if (content is JSONArray) {
+            val out = ArrayList<Part>()
+            for (i in 0 until content.length()) {
+                val part = content.opt(i)
+                if (part is JSONObject) {
+                    val type = part.optString("type", "text")
+                    if (type == "text") {
+                        out.add(Part.Text(part.optString("text", "")))
+                    } else if (type == "image_url") {
+                        val url = when (val u = part.opt("image_url")) {
+                            is JSONObject -> u.optString("url", "")
+                            else -> u?.toString() ?: ""
+                        }
+                        val img = dataUrlToPart(url, "image")
+                        if (img != null) out.add(img)
+                    }
+                } else if (part is String) {
+                    out.add(Part.Text(part))
+                }
+            }
+            return if (out.isEmpty()) listOf(Part.Text("")) else out
+        }
+        return listOf(Part.Text(contentToText(content)))
+    }
+
+    private fun dataUrlToPart(url: String, name: String): Part.Image? {
+        if (!url.startsWith("data:")) return null
+        val comma = url.indexOf(',')
+        if (comma < 0) return null
+        val meta = url.substring(5, comma)
+        val mime = meta.substringBefore(';').ifEmpty { "image/png" }
+        val b64 = url.substring(comma + 1)
+        return try {
+            Part.Image(android.util.Base64.decode(b64, android.util.Base64.DEFAULT), mime, name)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }
 
     private fun sendSimple(out: OutputStream, code: Int, reason: String, contentType: String, body: String) {

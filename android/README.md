@@ -65,9 +65,15 @@ adb push llm.vkopbin embed_tokens.bin qwen3_vl.bin \
 
 ## App 怎么用
 
-1. 打开 `vkop LLM`，按界面上的三个路径框确认制品路径，点 **Load model**（首次加载会编译 Vulkan pipeline，需要一段时间；可设 `VK_PIPELINE_CACHE=1` 走 `<model>.pcache`）。
-2. 下方输入框直接聊天（流式输出，**Stop** 中断本轮，**Reset chat** 清空历史与 KV 前缀）。
-3. 需要从局域网调用 HTTP 服务时：把 **HTTP serve host** 改成 `0.0.0.0`（默认 `127.0.0.1`，仅本机），点 **Start serve**。之后：
+界面用 Jetpack Compose 重写，能力和操作对齐桌面 `llm/server/web_ui.html`：
+
+- **对话**：流式输出、`<think>` 思考过程折叠、Markdown 渲染（标题/列表/表格/代码块+复制/链接/引用/删除线）、`<tool_call>` 工具调用块、每条回复的输入/输出 token、TTFT、TPOT、KV 复用/新算、结束原因；`max_tokens` / `temperature` 输入框、发送/停止/清空对话；支持选图（≤8 张 / 32 MB，用 `visual.vkopbin`）。历史按模型原始流回显，保证 KV 前缀逐字节复用。
+- **状态**：引擎统计每 2 秒刷新（`kv_rows / max_kv` 占用条、设备堆/预算或显存、系统内存、KV 前缀命中率、解码速度、token 总计）、TTFT / TPOT 柱状图、模型状态与最近请求表。
+- **设置**：三个制品路径 + 视觉塔开关与路径、`max_kv` / `kv_kind` / `prefill_chunk`、加载/卸载模型，以及本地 HTTP 服务的 host/port 启停。
+
+1. 先在 **设置** 里确认制品路径（默认在 `/storage/emulated/0/Android/data/com.vkop.llm/files/models/`），点 **加载模型**（首次加载会编译 Vulkan pipeline，需要一段时间；可设 `VK_PIPELINE_CACHE=1` 走 `<model>.pcache`）。
+2. 回到 **对话** 输入消息（**停止** 中断本轮，**清空对话** 清空历史与 KV 前缀）。
+3. 需要从局域网调用 HTTP 服务时：在设置里把 host 改成 `0.0.0.0`（默认 `127.0.0.1`，仅本机），点 **启动服务**。之后：
 
 ```sh
 curl http://<手机IP>:8080/v1/chat/completions \
@@ -85,7 +91,8 @@ curl http://<手机IP>:8080/v1/chat/completions \
 ```text
 Kotlin: MainActivity / HttpServer（线程/JSON/HTTP）
   │  LlmEngine（@Synchronized 封装，UTF-8 <-> String）
-  │  NativeLlm（object + @JvmStatic，8 个 external 方法，签名与 vkop_jni.cpp 的 Java_com_vkop_llm_NativeLlm_* 一一对应）
+  │  NativeLlm（object + @JvmStatic，external 方法与 vkop_jni.cpp 的 Java_com_vkop_llm_NativeLlm_* 一一对应；
+  │  消息按「每条消息的 part 区间」传扁平数组，图片字节随同一次 JNI 调用进 native，走 GENM/COUNTM 同款多模态路径）
 C++: android/app/src/main/cpp/vkop_jni.cpp
   └─ InferenceServer / Engine（同 llm_serve）
        ├─ libvkop.a（Vulkan 后端，符号全部 dlopen 运行时解析）
@@ -94,6 +101,7 @@ C++: android/app/src/main/cpp/vkop_jni.cpp
 ```
 
 - 没有 C++ 异常穿出 JNI：失败抛 Java `RuntimeException`，生成中途出错且前缀不可信时与 `llm_serve` 一样调用 `invalidate_prefix_state()`。
+- `nativeStats` 返回与 `llm_serve` STATS 帧同字段的 JSON（KV/显存预算/分页/复用计数/视觉计数），native 在每轮生成、reset、create 后刷新缓存，面板轮询不会卡在生成锁上；`nativeSupportsImages` 对应 READY 的视觉能力位。
 - Kotlin/Java `String` 在 JNI 里按 UTF-16 逐码点转成真正的 UTF-8（`GetStringUTFChars` 的 modified UTF-8 会把 emoji 弄坏）；流式 `DELTA` 以 `byte[]` 回传，Kotlin 侧用 `StandardCharsets.UTF_8` 解码，跨 token 拆开的 codepoint 由 native 的 `emit_delta` 处理。
 - 引擎和 Vulkan 层的 `printf` 日志在首次 JNI 调用时重定向到 logcat（tag `vkop`）：`adb logcat -s vkop`。
 
@@ -103,7 +111,8 @@ C++: android/app/src/main/cpp/vkop_jni.cpp
 | --- | --- |
 | `libvkop.a` / `libvload.a` / `libtokenizer.a`（NDK arm64-v8a、x86_64） | ✅ CMake + Ninja 交叉编译通过 |
 | `libvkop_jni.so`（arm64-v8a、x86_64） | ✅ 链接通过，8 个 JNI 符号导出，仅依赖 libc/libm/libdl/liblog/libandroid |
-| `app-debug.apk`（含 `classes2.dex`、双 ABI `.so`、manifest minSdk 33） | ✅ Gradle `assembleDebug --offline` 通过 |
+| `app-debug.apk`（Compose UI、含 `classes*.dex`、双 ABI `.so`、manifest minSdk 33） | ✅ Gradle `assembleDebug --offline` 通过 |
+| 流式拆分器（think/text/tool_call）与 Markdown 块解析器 | ✅ 主机 Kotlin 单测脚本通过 |
 | 桌面 `llm_serve`（抽取 `InferenceServer` 后） | ✅ 主机编译通过，行为未改 |
 | 真机 / 模拟器运行（Vulkan 设备、加载、生成、HTTP） | ❌ 未在设备上验证（当前环境无 adb 设备） |
 
