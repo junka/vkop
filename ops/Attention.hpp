@@ -824,13 +824,19 @@ class AttentionBuffer : public BufferFactory {
                            : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
 
         if (h3_self_attention_) {
+            // Native [B,H,S,D] or the converter's seq_major [B,S,H,D] form;
+            // a partial mask would mix layouts on one H3 chain, which the
+            // converter never emits and the shape check below assumes away.
             const auto v_shape = inputs[2]->getShape();
-            if (rank3 || seq_major || has_cache || batch <= 0 || heads <= 0 ||
-                seq <= 0 || head_dim != 128 || k_shape != q_shape ||
-                v_shape != q_shape) {
+            const uint32_t bits = seq_bits();
+            const bool h3_seq_major = seq_major && bits == 15u;
+            if (rank3 || (seq_major && !h3_seq_major) || has_cache ||
+                batch <= 0 || heads <= 0 || seq <= 0 || head_dim != 128 ||
+                k_shape != q_shape || v_shape != q_shape) {
                 throw std::runtime_error(
                     "Attention: H3 self-attention requires equal nonempty "
-                    "Q/K/V shapes [B,H,S,128]");
+                    "Q/K/V shapes [B,H,S,128] (or [B,S,H,128] with "
+                    "seq_major=1)");
             }
         }
 

@@ -2059,6 +2059,98 @@ TEST(Bf16ActivationTest, AttentionSeqMajorMatchesHeadsMajor) {
                  S, hm.second.c_str(), tag.c_str(), worst, peak);
 }
 
+// The converter's full H3 fold (h3_attention.py): Q/K scalar scales folded
+// into the Attention `scale` attribute and the Q/K/V/Y head-reorder transposes
+// folded into per-operand seq_major=1. The op now reads/writes [B,S,H,D]
+// instead of [B,H,S,D]; the math is identical, so the same data in the two
+// layouts must give the same answer. B=1 reaches the CUDA bf16 flash route
+// (which must honor the seq_major strides); B=2 takes the Vulkan bf16 coopmat
+// route.
+TEST(Bf16ActivationTest, H3AttentionFoldedSeqMajorMatchesNative) {
+    Env e;
+    const int H = 4, S = 96, D = 128;
+    // The folded scale of H3's two bf16 0.296875 scalars (0x3e98^2).
+    const float h3_scale = 0.296875F * 0.296875F;
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", h3_scale);
+    for (int B : {1, 2}) {
+        const size_t n = static_cast<size_t>(B) * H * S * D;
+        const auto qv = bf16_values(n, 761);
+        const auto kvv = bf16_values(n, 762);
+        const auto vv = bf16_values(n, 763);
+        auto to_seq = [&](const std::vector<float> &src) {
+            std::vector<float> dst(n);
+            for (int b = 0; b < B; ++b)
+                for (int h = 0; h < H; ++h)
+                    for (int s = 0; s < S; ++s)
+                        for (int d = 0; d < D; ++d)
+                            dst[((static_cast<size_t>(b) * S + s) * H + h) * D + d] =
+                                src[((static_cast<size_t>(b) * H + h) * S + s) * D + d];
+            return dst;
+        };
+        auto run = [&](bool seq_major) {
+            const std::vector<int> shape = seq_major
+                                               ? std::vector<int>{B, S, H, D}
+                                               : std::vector<int>{B, H, S, D};
+            auto q = bf16_in(e, shape, seq_major ? to_seq(qv) : qv);
+            auto k = bf16_in(e, shape, seq_major ? to_seq(kvv) : kvv);
+            auto v = bf16_in(e, shape, seq_major ? to_seq(vv) : vv);
+            auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"causal", "0"},
+                    {"h3_self_attention", "1"},
+                    {"seq_major", seq_major ? "1" : "0"}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute({q, k, v}, {y}, 0);
+            submit(e, op.get());
+            return std::make_pair(read_bf16(e, y), op->route_tag());
+        };
+        const auto native = run(false);
+        const auto folded = run(true);
+        double worst = 0.0, peak = 0.0;
+        size_t nonfinite = 0;
+        for (int b = 0; b < B; ++b)
+            for (int h = 0; h < H; ++h)
+                for (int s = 0; s < S; ++s)
+                    for (int d = 0; d < D; ++d) {
+                        const size_t hi =
+                            ((static_cast<size_t>(b) * H + h) * S + s) * D + d;
+                        const size_t si =
+                            ((static_cast<size_t>(b) * S + s) * H + h) * D + d;
+                        const double a = native.first[hi], c = folded.first[si];
+                        peak = std::max(peak, std::fabs(a));
+                        if (!std::isfinite(a) || !std::isfinite(c)) {
+                            ++nonfinite;
+                            continue;
+                        }
+                        worst = std::max(worst, std::fabs(a - c));
+                    }
+        EXPECT_EQ(nonfinite, 0u) << "B=" << B;
+        EXPECT_LT(worst, 0.01 * std::max(1e-3, peak))
+            << "B=" << B << " folded seq_major vs native worst=" << worst;
+        std::fprintf(stderr,
+                     "H3 folded seq_major B=%d routes %s/%s worst=%g peak=%g\n",
+                     B, native.second.c_str(), folded.second.c_str(), worst,
+                     peak);
+    }
+    // A partial seq_major mask mixes layouts on one H3 chain and must be
+    // refused rather than addressed in two orders.
+    {
+        const std::vector<int> shape{1, S, H, D};
+        auto q = bf16_in(e, shape, bf16_values(numel(shape), 764));
+        auto k = bf16_in(e, shape, bf16_values(numel(shape), 765));
+        auto v = bf16_in(e, shape, bf16_values(numel(shape), 766));
+        auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+        Attrs a{{"scale", scale_s},
+                {"causal", "0"},
+                {"h3_self_attention", "1"},
+                {"seq_major", "3"}};
+        auto op = make_op(e, OpType::ATTENTION, 2, a);
+        expect_refused([&] { op->onExecute({q, k, v}, {y}, 0); },
+                       "H3 self-attention");
+    }
+}
+
 // The H3 VAE's attention shape: head_dim 16, 2 heads, bf16. This is the
 // smallest head_dim the SIMT flash kernel serves (flash_route asks for
 // head_dim % 16 == 0) and it is the ONLY shape a measured cos-vs-reference of
