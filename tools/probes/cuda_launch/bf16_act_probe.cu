@@ -217,7 +217,7 @@ static int run_nib(int kind, const char *name, int M, int N, int K) {
     cudaMemset(dC16, 0, (size_t)M * N * 2);
     cudaMemset(dCbf, 0, (size_t)M * N * 2);
     dim3 g(N / BN, (M + BM - 1) / BM, 1);
-    const int sm = 45056;
+    const int sm = 46080;
     using F16Fn = void (*)(const __half *, const unsigned char *, float *,
                            __half *, const unsigned char *, const float *, int,
                            int, int, int, int, int, int);

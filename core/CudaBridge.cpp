@@ -105,7 +105,7 @@ constexpr int kSmemBytesByte = 49152;
 // n-1 stay live at once while the B rings take NVSTAGES slots: (2+1)*8K +
 // 2*2K + 2*8K = 44 KiB. Fits 2 CTAs/SM and stays under the 48 KiB default
 // dynamic shared limit.
-constexpr int kSmemBytesNvfp4 = 45056;
+constexpr int kSmemBytesNvfp4 = 46080;
 // int8 x int8: per stage A plane (128*32) + B plane (128*32) = 8 KiB; 3 stages
 // = 24 KiB, so this arm runs 2 CTAs/SM on a 48 KiB-class device.
 constexpr int kSmemBytesS8x8 = 24576;

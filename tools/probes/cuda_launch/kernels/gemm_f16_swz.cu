@@ -3088,7 +3088,8 @@ vkop_gemm_e5m2_bf16_swz(const __nv_bfloat16 *__restrict__ A,
 //
 // smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB, plus one extra A
 // slot in gemm_nib_body (NA_SLOTS = NVSTAGES + 1, see there), so NVSTAGES=2
-// needs 44 KiB (45056 B, still under the 48 KiB in-command-buffer cap).
+// needs 45 KiB (46080 B: the 44 KiB tiles plus 2 x 512 B staged scale rows,
+// still under the 48 KiB in-command-buffer cap).
 #ifndef NVSTAGES
 #define NVSTAGES 2
 #endif
@@ -3242,9 +3243,9 @@ __device__ __forceinline__ void gemm_nib_body(
     E *sA = reinterpret_cast<E *>(base);
     // One barrier per K stage means dequant(stage n) writes sB[n%2] while
     // compute(stage n-1) still reads sA[(n-1)%3]: the A ring needs a third
-    // slot. 3*8K (A) + 2*2K (Braw) + 2*8K (Bfp16) = 44 KiB, still 2 CTAs/SM on
-    // Ada's 100 KiB SM and under the 48 KiB dynamic-smem cap of the
-    // in-command-buffer launch route (49152 B).
+    // slot. 3*8K (A) + 2*2K (Braw) + 2*8K (Bfp16) + 2*512B (scale row) = 45 KiB
+    // (46080 B), still 2 CTAs/SM on Ada's 100 KiB SM and under the 48 KiB
+    // dynamic-smem cap of the in-command-buffer launch route (49152 B).
     constexpr int NA_SLOTS = NVSTAGES + 1;
     static_assert(NA_SLOTS * SA_STAGE * 2 + NVSTAGES * (SNB_STAGE + SB_STAGE * 2) <=
                       49152,
@@ -3253,6 +3254,16 @@ __device__ __forceinline__ void gemm_nib_body(
         base + (size_t)NA_SLOTS * SA_STAGE * 2);
     E *sB = reinterpret_cast<E *>(
         base + (size_t)NA_SLOTS * SA_STAGE * 2 + (size_t)NVSTAGES * SNB_STAGE);
+    // Group-scale formats stage the per-stage scale row (BN fp32 = 512 B) in
+    // shared memory through the same cp.async group as the weights, so the
+    // dequant reads it with LDS.128 instead of two LDG.128 whose latency sat
+    // on the critical path (ncu long_scoreboard 12.9 %, -8 % when removed).
+    float *sSc = reinterpret_cast<float *>(
+        base + (size_t)NA_SLOTS * SA_STAGE * 2 +
+        (size_t)NVSTAGES * (SNB_STAGE + SB_STAGE * 2));
+    static_assert(NA_SLOTS * SA_STAGE * 2 +
+                      NVSTAGES * (SNB_STAGE + SB_STAGE * 2 + BN * 4) <= 49152,
+                  "scale staging must fit the 48 KiB cap");
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3329,7 +3340,13 @@ __device__ __forceinline__ void gemm_nib_body(
     const int b_col32 = tid % (BN / 32);          // 32-column (16-byte) chunk
     const int b_sstride = ((WARPS * 32) / (BN / 32)) * (BN / 2);
 
-    auto issue = [&](int n, int abuf, int bbuf) {
+    const int grp_G = (group > 0 && group >= BK) ? (group / BK) : 1;
+    // Stage the scale row with cp.async for the competitive geometries: the
+    // FAST dequant path (arming below) has to read it back, and nvfp4's
+    // shortcut body shares this lambda. Bounded by the static_assert above.
+    constexpr bool STAGE_SC = FMT::kScaleElem == 4 && BK == 32 && BN == 128 &&
+                               WARPS == 4;
+    auto issue = [&](int n, int abuf, int bbuf, int sc_grp) {
         const int kt = kt0 + n;
         E *dA = sA + abuf * SA_STAGE;
         unsigned char *dB = sBraw + (size_t)bbuf * SNB_STAGE;
@@ -3354,6 +3371,15 @@ __device__ __forceinline__ void gemm_nib_body(
         for (int i = 0; i < B_ITERS; i++)
             cpa16(dB + b_row0 * (BN / 2) + b_col32 * 16 + i * b_sstride,
                   gB + (size_t)i * ((size_t)((WARPS * 32) / (BN / 32)) * (N / 2)));
+        // Group-scale formats only (kScaleElem == 4, fp32 row per group); the
+        // FAST geometry has BN/4 = 32 16-byte chunks == 32 threads.
+        if constexpr (STAGE_SC) {
+            if (tid < BN / 4) {
+                const float *gs = reinterpret_cast<const float *>(Sc) +
+                                  (size_t)sc_grp * N + bn + tid * 4;
+                cpa16(sSc + (size_t)bbuf * BN + tid * 4, gs);
+            }
+        }
     };
 
     // Dequant one stage's packed nibbles into the swizzled fp16 tile. Each
@@ -3370,7 +3396,6 @@ __device__ __forceinline__ void gemm_nib_body(
     // a ~25-instruction MUFU.RCP chain inside the K loop), and hoist the row
     // stride out. NVFP4 keeps the generic path: its scale block is 16 K rows,
     // shorter than BK, so it can straddle a stage.
-    const int grp_G = (group > 0 && group >= BK) ? (group / BK) : 1;
     int stage_grp = kt0 / grp_G;
     int stage_ph = kt0 - stage_grp * grp_G;
     auto dequant = [&](int n, int buf, int grp_cur) {
@@ -3391,10 +3416,16 @@ __device__ __forceinline__ void gemm_nib_body(
             // and the packed word is one LDS.32.
             const int c = tid % (BN / 8);
             const int r0 = tid / (BN / 8);
-            const size_t sc_off = (size_t)grp_cur * N * FMT::kScaleElem +
-                                  (size_t)(bn + c * 8) * FMT::kScaleElem;
             float s[8];
-            FMT::scale8(scb + sc_off, gscale, s);
+            {
+                const float4 *sp = reinterpret_cast<const float4 *>(
+                    sSc + (size_t)buf * BN + c * 8);
+                const float4 v0 = sp[0], v1 = sp[1];
+                s[0] = v0.x; s[1] = v0.y; s[2] = v0.z; s[3] = v0.w;
+                s[4] = v1.x; s[5] = v1.y; s[6] = v1.z; s[7] = v1.w;
+            }
+            (void)scb;
+            (void)grp_cur;
             const unsigned char *src0 = raw + r0 * (BN / 2) + c * 4;
             E *dst0 = dst + r0 * BN + swz_chunk(c, r0) * 8;
 #pragma unroll
@@ -3426,7 +3457,7 @@ __device__ __forceinline__ void gemm_nib_body(
 
 #pragma unroll
     for (int s = 0; s < NVSTAGES - 1; s++) {
-        if (s < KTP) issue(s, s, s);
+        if (s < KTP) issue(s, s, s, (kt0 + s) / grp_G);
         cpa_commit();
     }
 
@@ -3517,11 +3548,20 @@ __device__ __forceinline__ void gemm_nib_body(
         cpa_wait<0>();          // stage n's copies have landed
         __syncthreads();
         const int nxt = n + 1;
-        if (nxt < KTP) issue(nxt, nxt % NA_SLOTS, nxt % NVSTAGES);
+        if (nxt < KTP)
+            issue(nxt, nxt % NA_SLOTS, nxt % NVSTAGES,
+                  stage_grp + (stage_ph + 1 == grp_G ? 1 : 0));
         cpa_commit();
+        // Run compute(n-1) BEFORE dequant(n): the two touch disjoint buffers
+        // (compute reads sB[(n-1)%2], dequant writes sB[n%2]; A stages are
+        // 3-slot so compute(n-1) and issue(n+1) never alias), and issuing the
+        // tensor-pipe work first lets the dequant's LDS/scale latency hide
+        // behind the MMAs of the same warp instead of running ahead of them.
+        // Measured -6 % wall at 4096^3 / 4096x7168, -3..-4 % at 4096x28672
+        // (both arm orders, interleaved, same SASS instruction counts).
+        if (n > 0) compute((n - 1) % NA_SLOTS, (n - 1) % NVSTAGES);
         dequant(n, n % NVSTAGES, stage_grp);
         if (++stage_ph == grp_G) { stage_ph = 0; ++stage_grp; }
-        if (n > 0) compute((n - 1) % NA_SLOTS, (n - 1) % NVSTAGES);
     }
     if (KTP > 0) {
         __syncthreads();

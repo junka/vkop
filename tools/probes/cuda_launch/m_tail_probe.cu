@@ -203,7 +203,7 @@ static int run_int4(int M, int N, int K) {
     cudaMemcpy(dSc, hSc, (size_t)gsz * N * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(dC, 0, (size_t)M * N * 2);
     dim3 g(N / BN, (M + BM - 1) / BM, 1);
-    vkop_gemm_int4_swz<<<g, WARPS * 32, 45056>>>(
+    vkop_gemm_int4_swz<<<g, WARPS * 32, 46080>>>(
         dA, dB, nullptr, dC, (const unsigned char *)dSc, nullptr, M, N, K, K / BK,
         1, 0, GRP);
     int taked = cudaDeviceSynchronize() != cudaSuccess;

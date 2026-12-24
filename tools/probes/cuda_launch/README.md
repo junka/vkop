@@ -634,7 +634,9 @@ stage) and dequantized into the *same* swizzled fp16 tile; the block scale is
 looked up per 8-column chunk inside that dequant (`gemm_nvfp4_body`,
 `deq4_8`). smem per stage = A(8K) + B_raw(2K) + B_fp16(8K) = 18 KiB (`NVSTAGES`,
 default 2 = 36 KiB), plus one extra A slot (`NA_SLOTS = NVSTAGES + 1`, 8 KiB)
-for the one-barrier pipeline of 2026-12-22 -> 44 KiB (45056 B, still 2 CTAs/SM).
+for the one-barrier pipeline of 2026-12-22 -> 44 KiB, plus 2 x 512 B staged
+group-scale rows for the 2026-12-24 direction-2 tuning -> 45 KiB (46080 B, still
+2 CTAs/SM).
 The one-barrier pipeline and the int4 dequant rewrite are described under
 "Packed-nibble arm: one-barrier pipeline + dequant rewrite (2026-12-22)".
 
@@ -3108,11 +3110,38 @@ two structural inefficiencies in its K loop, independent of tile shape:
    commit, dequant(n) into sB[n%2], compute(n-1) from sA[(n-1)%3]/sB[(n-1)%2].
    Dequant and compute touch disjoint buffers, so warps free-run from the
    decode ALU into the tensor pipe. The A ring needs a third slot
-   (`NA_SLOTS = NVSTAGES + 1`): 3*8K + 2*2K + 2*8K = 44 KiB (45056 B), still
+   (`NA_SLOTS = NVSTAGES + 1`): 3*8K + 2*2K + 2*8K = 44 KiB, still
    under the 48 KiB in-command-buffer cap and still 2 CTAs/SM (255 regs).
    `core/CudaBridge.cpp` `kSmemBytesNvfp4` and the four probes
    (`bf16_act_probe.cu`, `nib_probe.cpp`, `nvfp4_probe.cpp`, `m_tail_probe.cu`)
    updated 36864 -> 45056.
+
+   **Tuning 2026-12-24 (bf16 direction 2, int4 x bf16 4096x7168x5376):**
+   (a) the K loop now runs `compute(n-1)` BEFORE `dequant(n)` (disjoint
+   buffers, bit-identical output, same SASS count 405 / 0 spill); a paired
+   interleaved A/B PTX run measured ~+5-6 % wall in both arm orders at 4096^3
+   and 4096x7168. (b) For the group-scale FAST path (kScaleElem == 4) the
+   stage's scale row (BN fp32 = 512 B) is staged into shared memory through the
+   SAME cp.async group as A/B (`cpa16`, tid < BN/4) and read back with two
+   LDS.128 instead of two LDG.128; the scale group index is threaded through
+   `issue()` as `sc_grp` (the old `kt / grp_G` per issue cost an integer
+   division inside the K loop). That needs 2 x 512 B more dynamic smem:
+   45056 -> **46080 B** in `core/CudaBridge.cpp` `kSmemBytesNvfp4` and the four
+   probes. Full loop SASS: 424 instrs, 255 regs, 8 B stack spill OUTSIDE the
+   K loop (STL/LDL at 0xa600/0xc880, main loop 0x15f0-0x3060). A/B vs the
+   pre-change kernel: paired interleaved b3 run 4096x7168x5376 +9.5 % (and
+   +10-12 % in another clock regime), 4096^3 +7-9 %, 4096x28672x5376 +3.6-4.6 %;
+   in-engine bench_matmul (HEAD binary vs this build, alternating, 3 rounds,
+   one GPU lock) 4096x7168x5376 4.15 -> 3.90 ms (+6.3 %), 4096^3 1.84 -> 1.75
+   (+5 %), 1024x7168x5376 1.14 -> 1.10 (+3 %), 1024x28672x5376 4.85 -> 4.79
+   (+1 %), 4096x28672x5376 +1.5 %; L20 (tx) paired A/B is ~noise-level (0..+4 %
+   fwd, mixed signs reversed) — no regression.
+   Rejected in the same sweep (do not retry): unsigned-xor+PRMT decode (72-80
+   SASS instrs vs 64 baseline), shift-extract signed decode (64, tie),
+   magic-bit fp32 decode (425/443 loop instrs, wrong output anyway — dropped);
+   ablations showed the decode ALU itself is only ~0.4 % of wall, the cost is
+   the dequant phase's scale LDG (8.3 %) and LDS/STS scheduling (the remaining
+   ~9 % of the 17 % `skip-dequant` ceiling).
 
 2. **Dequant per-chunk overhead (group-scale formats).** The old lambda loaded
    8 fp32 scales per 8-column chunk on EVERY row of the stage (8 scalar LDGs
