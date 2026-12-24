@@ -637,6 +637,14 @@ struct DeviceProfile {
     // N<=4096 the GEMV holds through m=8 (2048x2048 m=7/8 ~0.032 vs 0.034),
     // so both gates stay. byte/4-bit arms stay on the GEMV through m=8
     // (int8 2048x12288 m=7 0.066 vs cuda 0.088; int4 0.072 vs 0.091).
+    //
+    // Ada (native-mma16) uses the same 9 / 6 / 4096 triple (b3 2026-12-24,
+    // bench_matmul, gpu-med): dense bf16 and int4/int8/fp8/4-bit weights win
+    // 1.2-8x on cuda_* at M=9..127; dense fp16 wins most shapes at K>=1536
+    // but loses to cm2 on small shapes, so ops/Matmul.hpp try_cuda keeps a
+    // handful of dense-fp16 / int4-bf16 small-shape floors on the Ada row
+    // (M>=128 and VKOP_CUDA_MIN_ROWS overrides are untouched). The m=6..8
+    // wide-N entry wins 1.02-5.8x on every N>=4096 shape measured.
     int cuda_min_rows_wide = 0;
     int cuda_wide_n = 0;
     int cuda_min_rows = 0;

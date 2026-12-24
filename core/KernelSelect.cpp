@@ -242,6 +242,17 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          // ahead of its own contiguous-staging sibling. See
          // DeviceProfile::coop_wide_geo.
          p.coop_wide_geo = 1;
+         // CUDA bridge from the tiled band up (m >= 9), plus the dense
+         // 16-bit wide-N early entry at m >= 6 (N >= 4096). Measured on b3
+         // (Ada, bench_matmul, gpu-med, 2026-12-24; see DeviceProfile for the
+         // tables): dense bf16 and the quantized-weight arms win 1.2-8x on
+         // cuda_* through M=9..127; dense fp16 wins broadly at K>=1536 and
+         // its small-shape losses are gated in try_cuda; the m=6..8 wide-N
+         // entry wins 1.02-5.8x across all measured shapes. M<9 stays on the
+         // decode GEMV band and M>=128 already took the CUDA bridge.
+         p.cuda_min_rows = 9;
+         p.cuda_min_rows_wide = 6;
+         p.cuda_wide_n = 4096;
          return p;
      }()},
     // kNativeUmSint8Mma (NVIDIA Thor GB10B: native iGPU, 59 GB unified, lists

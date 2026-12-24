@@ -6351,6 +6351,97 @@ class MatMulBuffer : public BufferFactory {
             f8x8 && f8x8_enabled && !col_bias_ && n_ops == 3 && has_a_scale_ &&
             scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        // Ada (native-mma16) small-shape floors. The profile row opens the
+        // CUDA bridge from 9 rows (core/KernelSelect.cpp) because dense bf16
+        // and most quantized arms win 1.2-8x there, but a few Vulkan routes
+        // keep a measured band at small M on Ada:
+        //   * dense fp16 (transB=0) loses to cm2 on small K*N: cm2's fixed
+        //     cost is ~2x lower than cp.async's launch + epilogue. b3 sweep
+        //     2026-12-24 (bench_matmul, gpu-med, 239 points at M=9..127):
+        //     forced CUDA wins 161 / loses 78; the clauses below block 70
+        //     losses and 2 wins (1024x4096 m32/m64, 0.90-0.96x), keeping 159
+        //     wins and only 8 ties/1-3% losses.
+        //   * dense fp16 transB=1 loses to coopvec_vmm in its m%32==0 band
+        //     (the shared-matrix VMM beats cp.async up to ~1.8x on small
+        //     squares and up to 1.7x on N=7168-8192 at K>=4096; 105 points:
+        //     79 wins / 26 losses; blocked 22 losses / 2 wins); the floor is
+        //     gated on the coopvec module actually being live, so a device or
+        //     VKOP_NO_COOPVEC run without it keeps the CUDA bridge.
+        //   * int4 bf16 (act_bf16) loses to bf16_w4_coop while K < 1024 on
+        //     narrow N (the KHR bf16 W4 kernel skips CUDA's staging cost; 182
+        //     points: 134 wins / 48 losses; blocked 46 losses / 2 wins, every
+        //     K>=1024 shape measured wins). Gated on bf16_w4_coop being live
+        //     so a build without that module still takes CUDA.
+        //   * nf4 bf16 (act_bf16): the CUDA bf16 nibble arm packs each NF4
+        //     codebook value through bf16 in the dequant stage, and bf16's
+        //     7-bit fraction cannot hold most codebook entries exactly
+        //     (-0.28444138 -> -0.28515625), so the K=5376 sum drifts 0.25% on
+        //     that code (-1536 vs -1528). That is accepted by the 8e-3
+        //     tolerance of Bf16ActivationTest and is already what the M>=128
+        //     band does, but the exact bench_matmul probe flags it; keep the
+        //     newly opened 9..127 band on the shipped tiled route so the band
+        //     stays probe-clean. int4/uint4/byte integer codes are exact.
+        // Only the newly opened rows 9..127 band is gated, only on the
+        // native-mma16 class (ppu-mma16 shares the class but keeps
+        // cuda_min_rows 0, so rows >= min_rows is false for it), and never
+        // when VKOP_CUDA_MIN_ROWS overrides the floor or for the m=6..8
+        // wide-N entry (rows < min_rows).
+        const bool small_rows_band =
+            env_min_rows < 0 && rows >= min_rows && rows < 128 &&
+            prof.device_class == core::DeviceClass::kNativeMma16;
+        const bool dense_fp16_floor =
+            small_rows_band && dense16 && dt == cuda::GemmDType::kF16 &&
+            !transB_ &&
+            ((k <= 896 && n <= 2048) ||
+             (k <= 1024 && (n <= 1024 || (rows < 127 && n < 10240))) ||
+             (k <= 1280 && n <= 1280) ||
+             (k == 1536 && n >= 8960 && rows <= 32) ||
+             (k <= 1536 && n <= 1280 && rows >= 96));
+        const bool transb_fp16_floor =
+            small_rows_band && dense16 && dt == cuda::GemmDType::kF16 &&
+            transB_ && batch == 1 && rows >= core::kCoopvecLXSize &&
+            rows <= 16384 && (rows % core::kCoopvecLXSize) == 0 &&
+            (n % core::kCoopvecMBlk) == 0 && k >= 2 * core::kCoopvecKBlk &&
+            (k % core::kCoopvecKBlk) == 0 &&
+            ((k <= 1024 &&
+              (rows <= 32 || (rows <= 64 && n <= 2048) ||
+               (rows <= 64 && k <= 768 && n <= 4096) || n <= 1024)) ||
+             (k <= 1536 && rows <= 32 && n <= 1024) ||
+             (k >= 4096 && rows <= 64 && n >= 7168 && n <= 8192)) &&
+            m_dev_ != nullptr && !core::matmul_knobs().coopvec_disabled &&
+            m_dev_->device_traits().coopvec_fp16 &&
+            coopvec_vmm_pipeline(core::kCoopvecMBlk) != nullptr;
+        const bool bf16_w4_coop_ready = [&] {
+            if (m_dev_ == nullptr || coop_env_off() ||
+                !m_dev_->is_support_cooperate_matrix()) {
+                return false;
+            }
+            const auto &caps = m_dev_->shader_caps();
+            if (!caps.shader_bfloat16.enabled ||
+                !caps.shader_bfloat16_coopmat.enabled ||
+                !caps.vulkan_memory_model.enabled ||
+                m_dev_->device_traits().subgroup_size != 32 ||
+                !m_dev_->supports_coopmat_bf16_tile(16, 16, 16) ||
+                bf16_w4_coop_state_ < 0) {
+                return false;
+            }
+            return bf16_w4_coop_pipeline_ != nullptr ||
+                   archive_has_spv("buffer_matmul_bf16_w4_coop");
+        }();
+        const bool i4_bf16_floor =
+            small_rows_band && act_bf16 && dt == cuda::GemmDType::kInt4 &&
+            !transB_ && batch == 1 && group_size == 64 && n >= 8 &&
+            (n % 8) == 0 && (k % 64) == 0 && k < 1024 &&
+            (n <= 1024 || (rows <= 64 && n <= 2048) ||
+             (rows <= 16 && n <= 4096)) &&
+            bf16_w4_coop_ready;
+        // nf4 + bf16 activation: the CUDA arm's dequant packs each codebook
+        // entry through bf16 before the MMA, a one-ulp drift the exact
+        // bench probe rejects (int4/uint4/byte codes are integers and stay
+        // exact). Keep only the newly opened band on the tiled route.
+        const bool nf4_bf16_floor =
+            small_rows_band && act_bf16 && dt == cuda::GemmDType::kNf4 &&
+            !transB_ && batch == 1;
         if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok &&
              !f8x8_ok) ||
             (weight_4bit && !nvfp4 && !nib_grp) ||
@@ -6358,7 +6449,8 @@ class MatMulBuffer : public BufferFactory {
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
             gelu_ || batch < 1 ||
             (rows < min_rows && !f8x8_ok && !(dense_wide_entry && dense16)) ||
-            !supported) {
+            dense_fp16_floor || transb_fp16_floor || i4_bf16_floor ||
+            nf4_bf16_floor || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
             // otherwise silent and looks identical to the route never being
             // reached (the shape/feature gates above are numerous).

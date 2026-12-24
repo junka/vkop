@@ -423,6 +423,14 @@ void test_profiles() {
     // with them and 2.9e-03 with the _p16 builds. This number is the only
     // thing that stops the probe selecting a wrong-answer kernel, so pin it.
     CHECK(ada.coop_shared_stride_align == 16);
+    // Ada gets the same CUDA small-M bridge triple as L20 (b3 bench_matmul
+    // sweep 2026-12-24: dense bf16 and int4/int8/fp4 arms win 1.2-8x at
+    // M=9..127; dense fp16 and int4 bf16 small-shape losses are gated in
+    // ops/Matmul.hpp try_cuda; the m=6..8 wide-N entry wins on every N>=4096
+    // shape). ppu-mma16 keeps 0 so it never inherits the bridge.
+    CHECK(ada.cuda_min_rows == 9);
+    CHECK(ada.cuda_min_rows_wide == 6);
+    CHECK(ada.cuda_wide_n == 4096);
     CHECK(std::string(device_class_name(ada.device_class)) ==
           "native-mma16");
 
@@ -519,6 +527,11 @@ void test_profiles() {
     CHECK(ppu.coop_wide_geo == 0);
     CHECK(!ppu.coop_f16_cm2_auto);
     CHECK(!ppu.coop_i8_cm2_auto);
+    // The CUDA small-M bridge is Ada's measurement only; PPU keeps the
+    // shipped 128-row floor.
+    CHECK(ppu.cuda_min_rows == 0);
+    CHECK(ppu.cuda_min_rows_wide == 0);
+    CHECK(ppu.cuda_wide_n == 0);
 }
 
 // The four Qwen3-2B decode GEMMs on the GTX 1070 profile, transB == 0.
@@ -1774,6 +1787,13 @@ void test_l20_routes() {
     CHECK(!native.ksplit512_fp16_wide);
     CHECK(native.cuda_min_rows == 0);
     CHECK(native.cuda_min_rows_wide == 0);
+    CHECK(native.cuda_wide_n == 0);
+    const DeviceProfile &generic_um =
+        device_profile_for(traits_native_um_no_sint8());
+    CHECK(generic_um.device_class == DeviceClass::kGeneric);
+    CHECK(generic_um.cuda_min_rows == 0);
+    CHECK(generic_um.cuda_min_rows_wide == 0);
+    CHECK(generic_um.cuda_wide_n == 0);
 }
 
 void test_device_profile_csv() {
