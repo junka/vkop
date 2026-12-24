@@ -292,6 +292,7 @@ enum class DeviceClass {
     kNativeUmSint8Mma, // native unified-memory iGPU with a SINT8 MMA (Thor)
     kMoltenVkApple,   // Apple GPU behind MoltenVK (M-series, unified memory)
     kNativeL20,       // native discrete, no usable coopmat, 92 SMs (L20 class)
+    kNativeH20,       // native discrete, legacy NV coopmat not auto-used, 78 SMs
     kCount
 };
 
@@ -379,6 +380,43 @@ struct DeviceProfile {
     // Cap q at this inside the floor region (0 = no cap). L20: 16 (the
     // moderate-N optimum measured above; N=16384 q=32 0.0256 vs q=16 0.0243).
     int wide_q_max_mid = 0;
+    // Total workgroups (gx * batch * m) the fp16 / 4-bit WIDE GEMV should
+    // reach at batch*m >= 2 for N <= wide_q_m_floor_n (0 = off; the shipped
+    // default is the built-in 32-blocks-per-row-slice floor). H20 measured
+    // this part's m=2..8 narrow shapes: k/v N=1024 and q/o/down N=2048 are
+    // fastest at 64 total blocks (fp16: m=2 q=4/8/8, m=4 q=8/16/16, m=8
+    // q=8/16/16) and 128 for 4-bit (half the weight bytes, so twice the
+    // blocks): the built-in floor launches 256+ blocks at m=8 and loses
+    // 13-28% (fp16 k/v 14.9 vs 11.6 us, q/o 18.2 vs 15.9, down 40.8 vs
+    // 36.0; int4 k/v 18.9 vs 15.3, q/o 26.5 vs 22.2). The wide-N shapes
+    // (gate_up N=12288, lm_head N=151936) keep the built-in floor, which
+    // lands on their measured q at m=2..8.
+    int wide_q_m_floor_blocks = 0;
+    int wide_q_m_floor_n = 0;
+    // Total-workgroup floor for the 4-bit WIDE GEMV at batch*m >= 2 on the
+    // moderate-N band (wide_q_m_floor_n < N <= this; 0 = off). Same
+    // halt-when-cleared search as wide_q_m_floor_blocks. H20 measured int4
+    // gate_up N=12288 wanting 384 total blocks at every m>=2: m=2 q=8 36.3
+    // vs q=32 37.9; m=4 q=16 52.0 vs q=32 69.5 (-25%); m=8 q=32 89.3;
+    // m=1 keeps the m=1 floor's q=16 (24.5 us). lm_head (N=151936) stays
+    // outside the band (q=256 is best from m=2).
+    int w4_wide_q_m_floor_blocks = 0;
+    int w4_wide_q_m_floor_n = 0;
+    // Total-workgroup floor for the byte WIDE GEMV at every batch*m: q is
+    // halved while UP_DIV(N/16, q) * batch * m < this (0 = off; q floor 4).
+    // H20 (78 SMs) measured int8 gate_up N=12288 wanting 384 total blocks
+    // at every m: m=1 q=4 25.2 vs q=8 28.2; m=2 q=4 34.9 vs q=8 37.5;
+    // m=4 q=8 56.1 vs q=16 63.7; m=8 q=16 99.8 vs q=8 102.6. Narrow shapes
+    // (N<=2048) are already at q=4 and unaffected; lm_head (m=1) lands on
+    // q=16 which ties q=32 (166.9 us).
+    int byte_wide_q_floor_blocks = 0;
+    // Upper bound on the auto-chosen q for the byte WIDE GEMV (0 = no bound).
+    // Separate from quant_wide_q_max because it must not also cap the 4-bit
+    // WIDE kernel: H20 (NVIDIA H20, 78 SMs) measured lm_head (K=2048,
+    // N=151936) best at q=16-32 on the 256-lane byte WIDE GEMV (m=1: q=32
+    // 167.1 vs q=256 393.6; m=8: q=32 1183.8 vs q=256 1236.5), while the
+    // 4-bit lm_head prefers q=256 from m=2 up (m=2 267.9 vs q=64 296.7).
+    int byte_wide_q_max = 0;
     // Byte WIDE GEMV: at batch*m == 1 cap q at 8 for N <= this (0 = off).
     // L20 m=1: N=6144 q=8 0.0153 vs q=16 0.0222; N=8192 q=8 0.0155 vs q=16
     // 0.0222; N=12288 q=8 0.0220 vs q=16 0.0228; N=16384 q=8 0.0217 vs
@@ -394,6 +432,11 @@ struct DeviceProfile {
     // batch*m == 1 (0 = the built-in 32). L20: q=4/8/16 at N=1024/2048/4096
     // (64 blocks) = 0.0085/0.0103/0.0116.
     int ksplit512_floor = 0;
+    // Apply ksplit512_floor for batch*m <= 2, not only batch*m == 1. H20
+    // measured the 64-block floor also optimal at m=2 on the non-WIDE
+    // 512-lane byte kernel (N=2048 q=16 14.6 us vs q=8 13.0 us; N=1024
+    // q=8 10.1 vs q=4 9.8), while leaving the m=1 rule unchanged elsewhere.
+    bool ksplit512_floor_m2 = false;
     // Allow the 512-lane byte WIDE kernel (kKsplitW8Wide512). Default true;
     // L20 turns it off so its byte WIDE shapes keep the 256-lane build (the
     // 512-lane wide build is equal or behind at N>=6144 for its q values).
@@ -402,6 +445,16 @@ struct DeviceProfile {
     // small win (2048x2048 0.0093 vs 0.0097, 2048x12288 0.0204 vs 0.0215,
     // 6144x2048 0.0161 vs 0.0171). Off by default; only wide fp16.
     bool ksplit512_fp16_wide = false;
+    // Allow the 512-lane 4-bit WIDE kernel (kKsplitW4Wide512) for narrow
+    // shapes: N <= w4_wide512_max_n and batch*m <= w4_wide512_max_rows
+    // (0 = off). H20 measured the 512-lane build ahead of the 256-lane one
+    // on the narrow projections at m=1..4: k/v (N=1024) m=1 8.9 vs 9.1,
+    // m=4 q=8 10.5 vs 11.4; q/o (N=2048) m2 q=8 11.6 vs 11.9; down
+    // (K=6144, N=2048) m1 20.2 vs 22.6; at m=8 the 512-lane build needs
+    // q=16 and loses 3-4% on q/o and down (23.0 vs 22.1, 56.0 vs 54.4),
+    // so the gate stops at rows 4. Wide N (gate_up, lm_head) stays 256-lane.
+    int w4_wide512_max_n = 0;
+    int w4_wide512_max_rows = 0;
     // Stage 32 k per step in the 64-row DP4A prefill tile instead of 16. The
     // choice is a device property, not a source constant: 32 halves the
     // barrier count for 4.6 KB more shared (10.1 -> 14.7 KB on that tile).
@@ -426,6 +479,19 @@ struct DeviceProfile {
     // crossover is a different number, and the opt-in VKOP_COOP_I8 still
     // reaches the route there.
     int coop_i8_min_m = 0;
+
+    // Whether the fp16 cooperative-matrix routes may be chosen automatically.
+    // true = the normal smart-selector coalition (KHR or legacy NV backend).
+    // false = opt-in only via VKOP_FORCE_COOP. H20 (device 0x2329) advertises
+    // only the legacy VK_NV_cooperative_matrix extension; the NV fp16 pipeline
+    // builds, but its 16x16x16 tile is far slower than the split-K GEMV and
+    // CUDA bridge on this part: bench_route m=2 gate_up 157.9 us / lm_head
+    // 1648.6 us vs ksplit_wide512 26.2 / 241.8 us, and at m=16 it is 2.8-3.5x
+    // behind the CUDA bridge on every shape (k/v 137.9 vs 39.2 us, gate_up
+    // 163.4 vs 137.9, down 418.5 vs 93.8, lm_head 1710 vs 1436). So the H20
+    // row disables the automatic fp16 coopmat route and leaves the pipeline
+    // reachable only through the explicit VKOP_FORCE_COOP knob.
+    bool coop_fp16_auto = true;
 
     // Required byte alignment of the INT8 coop kernels' SHARED row stride
     // (A_STRIDE / B_STRIDE in shaders/buffer/matmul_coop_i8.comp). 0 = no

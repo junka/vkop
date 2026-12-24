@@ -245,6 +245,24 @@ void fill_preset(const std::string &name, DevicePreset &p) {
         p.traits.shader_float16 = true;
         p.traits.storage_buffer_8bit = true;
         p.traits.integer_dot_product_packed = true;
+    } else if (name == "nvidia-h20") {
+        // NVIDIA H20 (Hopper, 78 SMs, 60 MiB L2, sm_90), observed through
+        // VKOP_DEVCAPS=1 / bench_route on txh20: deviceID 0x2329, driverID 4,
+        // shaderSMCount 78, no VK_KHR_cooperative_matrix (legacy
+        // VK_NV_cooperative_matrix only, and the native-h20 profile disables
+        // automatic fp16 coopmat), integer dot product packed_signed=yes.
+        p.name = "nvidia-h20";
+        p.traits.vendor_id = 0x10DE;
+        p.traits.device_id = 0x2329;
+        p.traits.driver_id = 4;
+        p.traits.sm_count = 78;
+        p.traits.unified_memory = false;
+        p.traits.coopmat = false;
+        p.traits.subgroup_arithmetic = true;
+        p.traits.subgroup_size = 32;
+        p.traits.shader_float16 = true;
+        p.traits.storage_buffer_8bit = true;
+        p.traits.integer_dot_product_packed = true;
     } else if (name == "nvidia-generic") {
         // A discrete NVIDIA part whose coopmat listing we do not assert: the
         // report then shows the non-coop routes, which is the conservative

@@ -13,7 +13,7 @@
 #
 # Value columns: an empty cell keeps the `base` profile's value. `base` is one
 # of generic, moltenvk-amd, moltenvk-intel, moltenvk-apple, native-discrete,
-# native-mma16, native-um-sint8-mma; it defaults to generic. cache_resident_bytes
+# native-mma16, native-um-sint8-mma, native-l20, native-h20; it defaults to generic. cache_resident_bytes
 # accepts a K/M/G suffix (32M = 32 MiB). `class` only changes the device_class
 # label used in logs.
 #

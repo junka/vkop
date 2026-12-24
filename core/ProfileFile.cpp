@@ -192,12 +192,22 @@ const char *const kKnownColumns[] = {
     "wide_q_floor_k",
     "wide_q_floor_n",
     "wide_q_max_mid",
+    "wide_q_m_floor_blocks",
+    "wide_q_m_floor_n",
+    "w4_wide_q_m_floor_blocks",
+    "w4_wide_q_m_floor_n",
+    "byte_wide_q_floor_blocks",
+    "byte_wide_q_max",
+    "w4_wide512_max_n",
+    "w4_wide512_max_rows",
     "byte_wide_q8_max_n",
     "byte_ksplit512_max_n",
     "ksplit512_floor",
+    "ksplit512_floor_m2",
     "ksplit512_w8_wide",
     "ksplit512_fp16_wide",
     "coop_i8_min_m",
+    "coop_fp16_auto",
     "coop_big_geo",
     "coop_wide_geo",
     "coop_shared_stride_align",
@@ -387,6 +397,16 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
             {"wide_q_floor_k", &row.profile.wide_q_floor_k},
             {"wide_q_floor_n", &row.profile.wide_q_floor_n},
             {"wide_q_max_mid", &row.profile.wide_q_max_mid},
+            {"wide_q_m_floor_blocks", &row.profile.wide_q_m_floor_blocks},
+            {"wide_q_m_floor_n", &row.profile.wide_q_m_floor_n},
+            {"w4_wide_q_m_floor_blocks",
+             &row.profile.w4_wide_q_m_floor_blocks},
+            {"w4_wide_q_m_floor_n", &row.profile.w4_wide_q_m_floor_n},
+            {"byte_wide_q_floor_blocks",
+             &row.profile.byte_wide_q_floor_blocks},
+            {"byte_wide_q_max", &row.profile.byte_wide_q_max},
+            {"w4_wide512_max_n", &row.profile.w4_wide512_max_n},
+            {"w4_wide512_max_rows", &row.profile.w4_wide512_max_rows},
             {"byte_wide_q8_max_n", &row.profile.byte_wide_q8_max_n},
             {"byte_ksplit512_max_n", &row.profile.byte_ksplit512_max_n},
             {"ksplit512_floor", &row.profile.ksplit512_floor},
@@ -428,10 +448,13 @@ bool parse_device_profile_csv(const std::string &text, DeviceProfileTable *out,
             }
             row.profile.ksplit512_byte = b;
         }
-        const char *bool_cols[] = {"ksplit512_w8_wide", "ksplit512_fp16_wide"};
+        const char *bool_cols[] = {"ksplit512_w8_wide", "ksplit512_fp16_wide",
+                                   "ksplit512_floor_m2", "coop_fp16_auto"};
         bool *bool_slots[] = {&row.profile.ksplit512_w8_wide,
-                              &row.profile.ksplit512_fp16_wide};
-        for (int i = 0; i < 2; ++i) {
+                              &row.profile.ksplit512_fp16_wide,
+                              &row.profile.ksplit512_floor_m2,
+                              &row.profile.coop_fp16_auto};
+        for (int i = 0; i < 4; ++i) {
             value = cell(bool_cols[i]);
             if (value.empty()) {
                 continue;

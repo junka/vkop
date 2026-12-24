@@ -122,6 +122,27 @@ DeviceTraits traits_l20_nv() {
     return t;
 }
 
+// H20-class: native discrete NVIDIA (device 0x2329), 78 SMs reported through
+// VK_NV_shader_sm_builtins, no KHR cooperative matrix, legacy NV coopmat bits
+// present but not auto-used by the native-h20 row.
+DeviceTraits traits_h20() {
+    DeviceTraits t;
+    t.vendor_id = 0x10de;
+    t.device_id = 0x2329;
+    t.driver_id = 4; // VK_DRIVER_ID_NVIDIA_PROPRIETARY
+    t.sm_count = 78;
+    t.unified_memory = false;
+    return t;
+}
+
+DeviceTraits traits_h20_nv() {
+    DeviceTraits t = traits_h20();
+    t.coopmat_nv = true;
+    t.coopmat_nv_fp16_16x16x16 = true;
+    t.coopmat_nv_sint8_16x16x32 = true;
+    return t;
+}
+
 // A native unified-memory iGPU with coopmat but NO SINT8 tile: must stay
 // kGeneric, i.e. keep the W8A8 route opt-in.
 DeviceTraits traits_native_um_no_sint8() {
@@ -510,6 +531,59 @@ void test_profiles() {
     DeviceClass l20_cls = DeviceClass::kGeneric;
     CHECK(device_class_from_name("native-l20", &l20_cls));
     CHECK(l20_cls == DeviceClass::kNativeL20);
+
+    // H20 (device 0x2329, 78 SMs, 60 MiB L2): native discrete without auto
+    // fp16 coopmat, CUDA bridge from m=9, decode GEMV floor 64.
+    const DeviceTraits h20_traits = traits_h20();
+    const DeviceProfile &h20 = device_profile_for(h20_traits);
+    CHECK(h20.device_class == DeviceClass::kNativeH20);
+    CHECK(h20.name == "native-h20");
+    CHECK(std::string(device_class_name(h20.device_class)) == "native-h20");
+    CHECK(h20.byte_min_m == 9);
+    CHECK(h20.fp16_min_m == 9);
+    CHECK(h20.wide_n == 6144);
+    CHECK(h20.fp16_wide_min_m == 9);
+    CHECK(h20.ks_target_blocks == 156); // 2 x 78 SMs
+    CHECK(h20.ksplit_floor == 64);
+    CHECK(h20.wide_threshold_fp16 == 1024);
+    CHECK(h20.wide_threshold_w4 == 512);
+    CHECK(h20.cache_resident_bytes == (60ull << 20));
+    CHECK(h20.attn_split_target_wgs == 64);
+    CHECK(h20.attn_flash_min_rows == 16);
+    CHECK(h20.attn_gqa_merge);
+    CHECK(h20.dp4a_ktile32);
+    CHECK(h20.wide_q_floor == 64);
+    CHECK(h20.wide_q_min == 4);
+    CHECK(h20.wide_q_floor_k == 8192);
+    CHECK(h20.wide_q_floor_n == 0);
+    CHECK(h20.wide_q_max_mid == 64);
+    CHECK(h20.wide_q_m_floor_blocks == 64);
+    CHECK(h20.wide_q_m_floor_n == 2048);
+    CHECK(h20.w4_wide_q_m_floor_blocks == 384);
+    CHECK(h20.w4_wide_q_m_floor_n == 12288);
+    CHECK(h20.byte_wide_q_floor_blocks == 384);
+    CHECK(h20.byte_wide_q_max == 32);
+    CHECK(h20.byte_ksplit512_max_n == 4096);
+    CHECK(h20.ksplit512_byte);
+    CHECK(!h20.ksplit512_w8_wide);
+    CHECK(h20.ksplit512_floor == 64);
+    CHECK(h20.ksplit512_floor_m2);
+    CHECK(h20.ksplit512_fp16_wide);
+    CHECK(h20.w4_wide512_max_n == 2048);
+    CHECK(h20.w4_wide512_max_rows == 4);
+    CHECK(!h20.coop_fp16_auto);
+    CHECK(h20.cuda_min_rows == 9);
+    CHECK(h20.cuda_min_rows_wide == 0);
+    CHECK(h20.cuda_wide_n == 0);
+    // Device 0x2329 with KHR coopmat still takes native-mma16: the H20 row is
+    // pinned to coopmat=0.
+    DeviceTraits h20_mma = h20_traits;
+    h20_mma.coopmat = true;
+    h20_mma.coopmat_fp16_16x16x16 = true;
+    CHECK(device_profile_for(h20_mma).name == "native-mma16");
+    DeviceClass h20_cls = DeviceClass::kGeneric;
+    CHECK(device_class_from_name("native-h20", &h20_cls));
+    CHECK(h20_cls == DeviceClass::kNativeH20);
 
     // PPU-ZW810E (vendor 0x1ae0): same 16x16x16 tile as Ada, so it needs its
     // own row ahead of native-mma16. PPU prefers 8x2 and loses 1.22-1.29x on
@@ -1796,6 +1870,149 @@ void test_l20_routes() {
     CHECK(generic_um.cuda_wide_n == 0);
 }
 
+// H20 (78 SMs, 60 MiB L2): bench_route 2026-12-24 decode launch and CUDA
+// bridge policy.
+void test_h20_routes() {
+    const DeviceTraits dev = traits_h20();
+    MatmulAvailability av = int8_modules();
+    av.ksplit512 = true;
+    av.w8_wide512 = true;
+
+    // fp16 WIDE uses the 512-lane build from N>=1024. m=1 floor 64 with
+    // q_max_mid=64 and min q 4: q=4 at N=1024/2048, q=16 at N=12288, q=64
+    // at lm_head (best 175.6 vs q=256 225.4).
+    struct F16Row { int k, n, m, q; MatmulRoute route; } f16_rows[] = {
+        {2048, 1024, 1, 4, MatmulRoute::kKsplitWide512},
+        {2048, 2048, 1, 4, MatmulRoute::kKsplitWide512},
+        {2048, 12288, 1, 16, MatmulRoute::kKsplitWide512},
+        {6144, 2048, 1, 4, MatmulRoute::kKsplitWide512},
+        {2048, 151936, 1, 64, MatmulRoute::kKsplitWide512},
+        // m>1 narrow shapes keep the total-workgroup floor (64 at m=2..7,
+        // 128 from m=8), which lowers q vs the built-in 32-block floor.
+        {2048, 1024, 2, 4, MatmulRoute::kKsplitWide512},
+        {2048, 2048, 2, 8, MatmulRoute::kKsplitWide512},
+        {6144, 2048, 2, 8, MatmulRoute::kKsplitWide512},
+        {2048, 1024, 4, 8, MatmulRoute::kKsplitWide512},
+        {2048, 2048, 4, 16, MatmulRoute::kKsplitWide512},
+        {2048, 1024, 8, 8, MatmulRoute::kKsplitWide512},
+        {2048, 2048, 8, 16, MatmulRoute::kKsplitWide512},
+        {6144, 2048, 8, 16, MatmulRoute::kKsplitWide512},
+        // Wide-N shapes keep the built-in 32-block floor.
+        {2048, 12288, 2, 32, MatmulRoute::kKsplitWide512},
+        {2048, 151936, 2, 256, MatmulRoute::kKsplitWide512},
+        {2048, 12288, 8, 32, MatmulRoute::kKsplitWide512},
+    };
+    for (const F16Row &r : f16_rows) {
+        MatmulPlan p = select_matmul(dev, sh(1, r.m, r.k, r.n), fp16_w(), av);
+        check_route(p, r.route, __LINE__);
+        if (p.ksplit_q != r.q) {
+            std::printf("  h20 fp16 K=%d N=%d m=%d: q=%d, want %d\n", r.k, r.n,
+                        r.m, p.ksplit_q, r.q);
+        }
+        CHECK(p.ksplit_q == r.q);
+    }
+
+    // int8: N<=4096 at batch*m<=2 uses the non-WIDE 512-lane kernel with the
+    // 64-block floor at every m; m>=4 and N>=6144 use the 256-lane WIDE build
+    // (q=32 cap on lm_head).
+    struct B8Row { int k, n, m, q; MatmulRoute route; } b8_rows[] = {
+        {2048, 1024, 1, 4, MatmulRoute::kKsplit512},
+        {2048, 2048, 1, 8, MatmulRoute::kKsplit512},
+        {6144, 2048, 1, 8, MatmulRoute::kKsplit512},
+        {2048, 1024, 2, 4, MatmulRoute::kKsplit512},
+        {2048, 2048, 2, 8, MatmulRoute::kKsplit512},
+        {6144, 2048, 2, 8, MatmulRoute::kKsplit512},
+        {2048, 1024, 4, 4, MatmulRoute::kKsplitW8Wide},
+        {2048, 2048, 4, 4, MatmulRoute::kKsplitW8Wide},
+        {2048, 12288, 1, 4, MatmulRoute::kKsplitW8Wide},
+        {2048, 12288, 2, 4, MatmulRoute::kKsplitW8Wide},
+        {2048, 12288, 4, 8, MatmulRoute::kKsplitW8Wide},
+        {2048, 12288, 8, 16, MatmulRoute::kKsplitW8Wide},
+        {2048, 151936, 1, 16, MatmulRoute::kKsplitW8Wide},
+        {2048, 151936, 2, 32, MatmulRoute::kKsplitW8Wide},
+        {2048, 151936, 8, 32, MatmulRoute::kKsplitW8Wide},
+    };
+    for (const B8Row &r : b8_rows) {
+        MatmulPlan bp =
+            select_matmul(dev, sh(1, r.m, r.k, r.n), weight8(), av);
+        check_route(bp, r.route, __LINE__);
+        if (bp.ksplit_q != r.q) {
+            std::printf("  h20 int8 K=%d N=%d m=%d: q=%d, want %d\n", r.k, r.n,
+                        r.m, bp.ksplit_q, r.q);
+        }
+        CHECK(bp.ksplit_q == r.q);
+    }
+
+    // int4: WIDE from N=1024; N<=2048 at batch*m<=4 takes the 512-lane build,
+    // everything else the 256-lane build; lm_head keeps the large q=256 at
+    // m>=2 (byte_wide_q_max does not leak into the 4-bit search).
+    MatmulFeatures w4 = fp16_w();
+    w4.weight = WeightKind::kInt4;
+    w4.group_size = 64;
+    struct W4Row { int k, n, m, q; MatmulRoute route; } w4_rows[] = {
+        {2048, 1024, 1, 4, MatmulRoute::kKsplitW4Wide512},
+        {2048, 2048, 1, 4, MatmulRoute::kKsplitW4Wide512},
+        {6144, 2048, 1, 4, MatmulRoute::kKsplitW4Wide512},
+        {2048, 12288, 1, 16, MatmulRoute::kKsplitW4Wide},
+        {2048, 151936, 1, 64, MatmulRoute::kKsplitW4Wide},
+        {2048, 1024, 2, 4, MatmulRoute::kKsplitW4Wide512},
+        {2048, 2048, 2, 8, MatmulRoute::kKsplitW4Wide512},
+        {6144, 2048, 2, 8, MatmulRoute::kKsplitW4Wide512},
+        {2048, 1024, 4, 8, MatmulRoute::kKsplitW4Wide512},
+        {2048, 2048, 4, 16, MatmulRoute::kKsplitW4Wide512},
+        {6144, 2048, 4, 16, MatmulRoute::kKsplitW4Wide512},
+        {2048, 1024, 8, 8, MatmulRoute::kKsplitW4Wide},
+        {2048, 2048, 8, 16, MatmulRoute::kKsplitW4Wide},
+        {2048, 12288, 2, 8, MatmulRoute::kKsplitW4Wide},
+        {2048, 12288, 4, 16, MatmulRoute::kKsplitW4Wide},
+        {2048, 12288, 8, 32, MatmulRoute::kKsplitW4Wide},
+        {2048, 151936, 2, 256, MatmulRoute::kKsplitW4Wide},
+        {2048, 151936, 4, 256, MatmulRoute::kKsplitW4Wide},
+    };
+    for (const W4Row &r : w4_rows) {
+        MatmulPlan wp = select_matmul(dev, sh(1, r.m, r.k, r.n), w4, av);
+        check_route(wp, r.route, __LINE__);
+        if (wp.ksplit_q != r.q) {
+            std::printf("  h20 int4 K=%d N=%d m=%d: q=%d, want %d\n", r.k, r.n,
+                        r.m, wp.ksplit_q, r.q);
+        }
+        CHECK(wp.ksplit_q == r.q);
+    }
+    // 4-bit with the 512-lane knob on takes the W4 WIDE 512 route, never the
+    // non-WIDE ksplit512 (whose -DKSPLIT512 main returns without writing for
+    // uPC.w4 != 0).
+    MatmulKnobs k512;
+    k512.ksplit512_enabled = true;
+    CHECK_ROUTE(select_matmul(dev, sh(1, 1, 2048, 2048), w4, av, k512),
+                kKsplitW4Wide512);
+    MatmulKnobs wide_off;
+    wide_off.ksplit512_enabled = true;
+    wide_off.wide_force = -1;
+    const MatmulPlan woff =
+        select_matmul(dev, sh(1, 1, 2048, 2048), w4, av, wide_off);
+    CHECK(woff.route != MatmulRoute::kKsplit512);
+
+    // NV coopmat pipeline present on the H20 driver is NOT auto-selected
+    // (bench_route m=2 gate_up 157.9 us vs GEMV 26.2 us; m=16 coopmat 138-1710
+    // us vs CUDA 39-1437 us). VKOP_FORCE_COOP still reaches it.
+    const DeviceTraits nv = traits_h20_nv();
+    const MatmulAvailability cav = coop_modules();
+    MatmulPlan cp = select_matmul(nv, sh(1, 32, 2048, 2048), fp16_w(), cav);
+    CHECK(cp.route != MatmulRoute::kCoopmat);
+    MatmulKnobs force;
+    force.force_coop = true;
+    cp = select_matmul(nv, sh(1, 32, 2048, 2048), fp16_w(), cav, force);
+    CHECK_ROUTE(cp, kCoopmat);
+
+    // CUDA bridge owns m>=9 via cuda_min_rows (the selector still produces
+    // the Vulkan fallback there); m=8 stays on the GEMV because the wide
+    // CUDA early entry is off.
+    CHECK_ROUTE(select_matmul(dev, sh(1, 8, 2048, 2048), fp16_w(), av),
+                kKsplitWide512);
+    CHECK_ROUTE(select_matmul(dev, sh(1, 9, 2048, 2048), fp16_w(), av),
+                kTiledKs);
+}
+
 void test_device_profile_csv() {
     // CSV rows are consulted before the built-in table, in file order.
     const char *csv =
@@ -1863,25 +2080,40 @@ void test_device_profile_csv() {
     DeviceProfileTable tuned;
     CHECK(parse_device_profile_csv(
         "name,base,driver,vendor_id,wide_q_floor,wide_q_min,wide_q_floor_k,"
-        "wide_q_floor_n,wide_q_max_mid,byte_wide_q8_max_n,"
+        "wide_q_floor_n,wide_q_max_mid,wide_q_m_floor_blocks,"
+        "wide_q_m_floor_n,w4_wide_q_m_floor_blocks,"
+        "w4_wide_q_m_floor_n,byte_wide_q_floor_blocks,byte_wide_q_max,"
+        "w4_wide512_max_n,w4_wide512_max_rows,byte_wide_q8_max_n,"
         "byte_ksplit512_max_n,ksplit512_floor,ksplit512_w8_wide,"
-        "ksplit512_fp16_wide,cuda_min_rows,cuda_min_rows_wide,cuda_wide_n\n"
-        "tuned,native-l20,native,0x7777,64,8,4096,16384,16,16384,4096,64,"
-        "0,1,9,6,4096\n",
+        "ksplit512_fp16_wide,ksplit512_floor_m2,coop_fp16_auto,"
+        "cuda_min_rows,cuda_min_rows_wide,cuda_wide_n\n"
+        "tuned,native-h20,native,0x7777,64,4,8192,0,64,64,2048,384,12288,"
+        "384,32,2048,4,16384,"
+        "4096,64,0,1,1,0,9,6,4096\n",
         &tuned, &err));
     CHECK(tuned.rows.size() == 1);
     if (tuned.rows.size() == 1) {
         const DeviceProfile &tp = tuned.rows[0].profile;
         CHECK(tp.wide_q_floor == 64);
-        CHECK(tp.wide_q_min == 8);
-        CHECK(tp.wide_q_floor_k == 4096);
-        CHECK(tp.wide_q_floor_n == 16384);
-        CHECK(tp.wide_q_max_mid == 16);
+        CHECK(tp.wide_q_min == 4);
+        CHECK(tp.wide_q_floor_k == 8192);
+        CHECK(tp.wide_q_floor_n == 0);
+        CHECK(tp.wide_q_max_mid == 64);
+        CHECK(tp.wide_q_m_floor_blocks == 64);
+        CHECK(tp.wide_q_m_floor_n == 2048);
+        CHECK(tp.w4_wide_q_m_floor_blocks == 384);
+        CHECK(tp.w4_wide_q_m_floor_n == 12288);
+        CHECK(tp.byte_wide_q_floor_blocks == 384);
+        CHECK(tp.byte_wide_q_max == 32);
+        CHECK(tp.w4_wide512_max_n == 2048);
+        CHECK(tp.w4_wide512_max_rows == 4);
         CHECK(tp.byte_wide_q8_max_n == 16384);
         CHECK(tp.byte_ksplit512_max_n == 4096);
         CHECK(tp.ksplit512_floor == 64);
         CHECK(!tp.ksplit512_w8_wide);
         CHECK(tp.ksplit512_fp16_wide);
+        CHECK(tp.ksplit512_floor_m2);
+        CHECK(!tp.coop_fp16_auto);
         CHECK(tp.cuda_min_rows == 9);
         CHECK(tp.cuda_min_rows_wide == 6);
         CHECK(tp.cuda_wide_n == 4096);
@@ -1892,6 +2124,10 @@ void test_device_profile_csv() {
         CHECK(!parse_device_profile_csv(
             "name,base,driver,vendor_id,ksplit512_fp16_wide\n"
             "tuned,native-l20,native,0x7777,yes-please\n",
+            &bad_tbl, &bad_why));
+        CHECK(!parse_device_profile_csv(
+            "name,base,driver,vendor_id,coop_fp16_auto\n"
+            "tuned,native-h20,native,0x7777,maybe\n",
             &bad_tbl, &bad_why));
     }
 
@@ -2137,6 +2373,7 @@ int main() {
     test_mvk_amd_decode();
     test_native_mma16_decode();
     test_l20_routes();
+    test_h20_routes();
     test_coop_i8_auto_route();
     test_coop_shared_stride();
     test_coopmat_i8_cm2_route();

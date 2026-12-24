@@ -562,7 +562,14 @@ class MatMulBuffer : public BufferFactory {
         // extensions are exposed (newer NVIDIA drivers).
         const bool nv_coop = !dev->is_support_cooperate_matrix() &&
                              dev->is_support_nv_coopmat();
-        if (fp16_ != 0 && !coop_pipeline_ && !coop_disabled &&
+        // A class whose NV fp16 coopmat tile measured behind the GEMV/CUDA
+        // cascade (H20) keeps the route opt-in only: skip the eager build
+        // unless VKOP_FORCE_COOP asks for it. The selector applies the same
+        // policy through DeviceProfile::coop_fp16_auto.
+        const bool fp16_coop_wanted =
+            core::device_profile_for(dev->device_traits()).coop_fp16_auto ||
+            core::matmul_knobs().force_coop;
+        if (fp16_ != 0 && !coop_pipeline_ && !coop_disabled && fp16_coop_wanted &&
             // Skip the eager build on devices whose coopmat support is
             // nominal only: MoltenVK advertises the feature bool but reports
             // 0 supported stages (see VulkanDevice's feature gate), and its

@@ -286,6 +286,37 @@ DEVICES = {
                   "(shared 49152, invocations 1024, driverID 4, no KHR "
                   "coopmat) + L20 published 2.52 GHz / 96 MiB L2 / 864 GB/s",
     },
+    "nvidia-h20": {
+        # NVIDIA H20 (Hopper, 78 SMs, 60 MiB L2, sm_90). Observed on txh20:
+        # VK_NV_shader_sm_builtins shaderSMCount 78, deviceID 0x2329, driverID
+        # 4, no KHR cooperative_matrix (legacy NV only; native-h20 profile
+        # turns automatic fp16 coopmat off). CUDA device query: 78 SMs, 1.98
+        # GHz boost clock, L2 62,914,560 bytes, 6,144-bit HBM3 at 2.619 GHz
+        # (~4.0 TB/s theoretical, ~3.6 TB/s achieved in bench_route GEMV).
+        "name": "NVIDIA H20 (Hopper, 78 SM)",
+        "vendor_id": 0x10DE,
+        "sm": 78,
+        "cores_per_sm": 128,
+        "clock_ghz": 1.98,
+        "subgroup_size": 32,
+        "max_invocations_per_wg": 1024,
+        "shared_per_sm": 48 * 1024,
+        "shared_per_wg": 48 * 1024,
+        "reg_file_bytes_per_sm": 64 * 1024 * 4,
+        "reg_granule_regs": 256,
+        "threads_per_sm": 1536,
+        "eu_per_sm": 0,
+        "threads_per_eu": 0,
+        "grf_bytes": 0,
+        "bandwidth_gbs": 3600.0,
+        "l2_bytes": 60 * 1024 * 1024,
+        "flops_fp32": 2 * 78 * 128 * 1.98e9,
+        "flops_fp16": 2 * 78 * 128 * 1.98e9 * 2,
+        "flops_int8": 2 * 78 * 128 * 1.98e9 * 4,
+        "source": "VKOP_DEVCAPS=1 / bench_route on txh20 (device 0x2329, "
+                  "driverID 4, 78 SMs, no KHR coopmat) + CUDA device query "
+                  "(L2 60 MiB, clock 1.98 GHz) + H20 published HBM3 bandwidth",
+    },
     "nvidia-generic": {
         "name": "Generic native NVIDIA dGPU (no coopmat assumed)",
         "vendor_id": 0x10DE,

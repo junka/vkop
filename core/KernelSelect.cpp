@@ -422,6 +422,68 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          p.cuda_wide_n = 4096;
          return p;
      }()},
+    // kNativeH20 (NVIDIA H20, 78 SMs, 60 MiB L2, sm_90): native discrete,
+    // legacy VK_NV_cooperative_matrix only (no KHR), device 0x2329. The
+    // driver builds NV fp16 coopmat pipelines, but on this part the 16x16x16
+    // tile is much slower than the split-K GEMV / CUDA bridge; bench_route
+    // (2026-12-24) m=2 gate_up 157.9 us / lm_head 1648.6 us vs ksplit_wide512
+    // 26.2 / 241.8 us, and m=16 k/v 137.9 / gate_up 163.4 / down 418.5 /
+    // lm_head 1710 us vs CUDA bridge 39.2 / 137.9 / 93.8 / 1436 us.  So this
+    // row turns the automatic fp16 coopmat path off (coop_fp16_auto=false,
+    // opt-in via VKOP_FORCE_COOP) and starts the CUDA bridge at m=9.
+    //
+    // Decode GEMV launch (bench_route, GPU-med, 2026-12-24):
+    //   fp16 m=1: k/v N=1024 best q=4 8.6 us (wide512), q/o N=2048 q=4 9.6,
+    //     gate_up N=12288 q=16 20.9, down K=6144 N=2048 q=4 15.4, lm_head
+    //     q=64 175.6.  q/o q=8 was 10.1, q=16 12.7; q=4 needs the 64-block
+    //     floor with min q 4.  The m=1 floor is wide_q_floor=64, max 64,
+    //     floor_k 8192 (covers down K=6144) and no N limit (so lm_head gets
+    //     q=64); wide_q_min=4 keeps the 512-lane kernel at q=4 on N=1024-2048.
+    //   int8 m=1-8: 512-lane non-WIDE wins N<=4096 at batch*m<=2 (k/v
+    //     8.2/9.8 us, q/o 10.6/13.0, down 20.2/25.4); 256-lane WIDE wins
+    //     gate_up (q=8 28.3/37.5/56.1/102.6 vs 101.6 auto) and lm_head
+    //     (q=32 167.1/318.5/617/1183.8 vs q=256 393.6).
+    //   int4: wide_threshold_w4=512 so N=1024 takes the 4-bit WIDE GEMV
+    //     (k/v 9.0 vs plain ksplit 25.3, -64%); the shared wide q search
+    //     gives q=4/4/16/4/64 (k/v/q-o/gate_up/down/lm_head) at m=1.
+    // CUDA bridge: m>=9 uses cuda_f16_sk / cuda_s8_sk / cuda_int4_sk
+    // (m=9/16 fp16 39/39/138/94/1437 us, int8 49/50/159/112/1616, int4
+    // 49/50/170/118/1738); at m=8 the GEMV still beats it on every shape,
+    // so the dense wide-N early entry stays off.
+    {{DriverKind::kOther, 0x10de, 0x2329, /*unified_memory=*/0,
+      /*coopmat=*/0},
+     [] {
+         DeviceProfile p = make_profile(DeviceClass::kNativeH20, "native-h20",
+                                        9, 9, 6144, 9, 9, 156, 64, 512);
+         p.attn_split_target_wgs = 64;
+         p.attn_flash_min_rows = 16;
+         p.attn_gqa_merge = true;
+         p.dp4a_ktile32 = true;
+         p.cache_resident_bytes = 60ull << 20;
+         p.wide_threshold_fp16 = 1024;
+         p.wide_q_floor = 64;
+         p.wide_q_min = 4;
+         p.wide_q_floor_k = 8192;
+         p.wide_q_floor_n = 0;
+         p.wide_q_max_mid = 64;
+         p.wide_q_m_floor_blocks = 64;
+         p.wide_q_m_floor_n = 2048;
+         p.w4_wide_q_m_floor_blocks = 384;
+         p.w4_wide_q_m_floor_n = 12288;
+         p.byte_wide_q_floor_blocks = 384;
+         p.byte_wide_q_max = 32;
+         p.byte_ksplit512_max_n = 4096;
+         p.ksplit512_byte = true;
+         p.ksplit512_w8_wide = false;
+         p.ksplit512_floor = 64;
+         p.ksplit512_floor_m2 = true;
+         p.ksplit512_fp16_wide = true;
+         p.w4_wide512_max_n = 2048;
+         p.w4_wide512_max_rows = 4;
+         p.coop_fp16_auto = false;
+         p.cuda_min_rows = 9;
+         return p;
+     }()},
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
      [] {
          DeviceProfile p = make_profile(DeviceClass::kNativeDiscrete,
@@ -484,6 +546,9 @@ struct Ctx {
     bool ks512 = false;
     bool ks512_w8_wide = false;
     bool ks512_fp16_wide = false;
+    // True when a 4-bit weight should take the 512-lane WIDE build (narrow
+    // band profile gate or the VKOP_KSPLIT512 knob).
+    bool ks512_w4_wide = false;
     int tiled_min_m = 0;
     int ks_n = 0;
     // Profile value unless a knob overrides it; resolved once in make_ctx so
@@ -699,6 +764,14 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
     c.ks512_fp16_wide =
         !kn.ksplit512_disabled && !c.weight_byte && !c.weight_4bit &&
         (kn.ksplit512_enabled || prof.ksplit512_fp16_wide);
+    // 4-bit may also use the 512-lane WIDE build, but only on the narrow
+    // band the profile measured (DeviceProfile::w4_wide512_max_n/-rows) or
+    // under the explicit VKOP_KSPLIT512 knob.
+    c.ks512_w4_wide =
+        !kn.ksplit512_disabled && c.weight_4bit &&
+        (kn.ksplit512_enabled ||
+         (prof.w4_wide512_max_n > 0 && s.n <= prof.w4_wide512_max_n &&
+          s.batch * s.m <= prof.w4_wide512_max_rows));
     return c;
 }
 
@@ -1098,6 +1171,9 @@ bool coopmat_fp8_applies(const Ctx &c) {
 bool coopmat_gate(const Ctx &c) {
     // Opt-in bypass for PoC — forces coopmat regardless of shape thresholds.
     if (c.kn->force_coop) return true;
+    // A class whose NV coopmat tile measured behind the GEMV/CUDA cascade
+    // (H20) keeps the route opt-in only. See DeviceProfile::coop_fp16_auto.
+    if (!c.prof->coop_fp16_auto) return false;
     // The 128x128 fp16 SIMT tile vs cooperative matrices, re-measured after
     // the coopMatLoad stride fix (see matmul_coop16.comp): the tile only wins
     // where coopmat would have SPLIT K, and loses badly everywhere else.
@@ -1460,11 +1536,15 @@ bool ksplit_w4_wide_applies(const Ctx &c) {
 // q=64 / 68 blocks is 13% slower and q=256 / 9 blocks is 50% slower. 512 lanes
 // lifts that constraint rather than moving along it.
 bool ksplit_w4_wide512_applies(const Ctx &c) {
-    return ksplit_w4_wide_applies(c) && c.ks512 && c.av->ksplit512;
+    return ksplit_w4_wide_applies(c) && c.ks512_w4_wide && c.av->ksplit512;
 }
 
 bool ksplit_512_applies(const Ctx &c) {
-    return c.ksplit_ok && c.ks512 && c.av->ksplit512;
+    // The -DKSPLIT512 kernel returns immediately for uPC.w4 != 0 (its host
+    // module is for non-w4 ksplit dispatches only), so a 4-bit weight on this
+    // route would silently leave the output untouched. 512-lane 4-bit has its
+    // own WIDE row (kKsplitW4Wide512) above; never fall through to here.
+    return c.ksplit_ok && c.ks512 && c.av->ksplit512 && !c.weight_4bit;
 }
 
 bool ksplit_applies(const Ctx &c) { return c.ksplit_ok; }
@@ -1740,7 +1820,9 @@ void q_plain(Ctx &c) {
     }
     // The 512-lane build may carry a higher m=1 block floor (DeviceProfile).
     int floor = 32;
-    if (c.ks512 && c.av->ksplit512 && c.s->batch * c.s->m == 1 &&
+    if (c.ks512 && c.av->ksplit512 &&
+        (c.s->batch * c.s->m == 1 ||
+         (c.prof->ksplit512_floor_m2 && c.s->batch * c.s->m <= 2)) &&
         c.prof->ksplit512_floor > 0) {
         floor = c.prof->ksplit512_floor;
     }
@@ -1768,7 +1850,41 @@ void q_fp16_wide(Ctx &c) {
             p.wide_q_floor > 0 && c.s->batch * c.s->m == 1 &&
             (p.wide_q_floor_k <= 0 || c.s->k <= p.wide_q_floor_k) &&
             (p.wide_q_floor_n <= 0 || c.s->n <= p.wide_q_floor_n);
-        if (mid_floor) {
+        const bool m_floor =
+            p.wide_q_m_floor_blocks > 0 && c.s->batch * c.s->m > 1 &&
+            (p.wide_q_m_floor_n <= 0 || c.s->n <= p.wide_q_m_floor_n);
+        const bool w4_mid_floor =
+            c.weight_4bit && p.w4_wide_q_m_floor_blocks > 0 &&
+            c.s->batch * c.s->m > 1 &&
+            (p.w4_wide_q_m_floor_n <= 0 || c.s->n <= p.w4_wide_q_m_floor_n);
+        if (m_floor) {
+            // Total workgroups at m >= 2 (DeviceProfile::wide_q_m_floor_blocks).
+            // H20: fp16 wants 64 blocks at m=2..7 and 128 at m>=8 (each extra
+            // row re-reads the weight); 4-bit carries half the bytes and
+            // measured 128 blocks already from m=2.
+            const long rows = static_cast<long>(c.s->batch) * c.s->m;
+            long target = static_cast<long>(p.wide_q_m_floor_blocks);
+            if (c.ks512_w4_wide) {
+                // The 512-lane 4-bit build wants the fp16-sized target
+                // (64 total blocks): q=4/8/16 at N=1024/2048 for m=1..4.
+            } else if (c.weight_4bit || rows >= 8) {
+                target *= 2;
+            }
+            while (q > 4 &&
+                   static_cast<long>(up_div(c.s->n / 8, q)) * rows < target) {
+                q /= 2;
+            }
+        } else if (w4_mid_floor) {
+            // Moderate-N 4-bit total-workgroup floor (see DeviceProfile::
+            // w4_wide_q_m_floor_blocks).
+            const long rows = static_cast<long>(c.s->batch) * c.s->m;
+            const long target =
+                static_cast<long>(p.w4_wide_q_m_floor_blocks);
+            while (q > 4 &&
+                   static_cast<long>(up_div(c.s->n / 8, q)) * rows < target) {
+                q /= 2;
+            }
+        } else if (mid_floor) {
             if (p.wide_q_max_mid > 0) {
                 q = std::min(q, p.wide_q_max_mid);
             }
@@ -1793,13 +1909,26 @@ void q_byte_wide(Ctx &c) {
         // 16 columns per lane, so the byte WIDE block count is UP_DIV(n/16, q)
         // and the profile's floor (8) is the only constraint.
         q = 256;
-        while (q > 4 && up_div(c.s->n / 16, q) < c.ksplit_floor) {
-            q /= 2;
+        const DeviceProfile &p = *c.prof;
+        // A profile-level total-workgroup floor supersedes the per-row-slice
+        // ksplit_floor search: at large batch*m the per-row floor saturates
+        // early and launches too few workgroups for the part (see
+        // DeviceProfile::byte_wide_q_floor_blocks).
+        const long rows = static_cast<long>(c.s->batch) * c.s->m;
+        if (p.byte_wide_q_floor_blocks > 0) {
+            while (q > 4 &&
+                   static_cast<long>(up_div(c.s->n / 16, q)) * rows <
+                       p.byte_wide_q_floor_blocks) {
+                q /= 2;
+            }
+        } else {
+            while (q > 4 && up_div(c.s->n / 16, q) < c.ksplit_floor) {
+                q /= 2;
+            }
         }
         // Moderate-N shapes want more blocks than the floor's q gives on a
         // many-SM part (DeviceProfile::byte_wide_q8_max_n). Only lowers q,
         // never raises a narrow shape's q=4 (N=1024 q=4 0.0115 vs q=8 0.0152).
-        const DeviceProfile &p = *c.prof;
         if (p.byte_wide_q8_max_n > 0 && c.s->batch * c.s->m == 1 &&
             c.s->n <= p.byte_wide_q8_max_n && q > 8) {
             q = 8;
@@ -1812,6 +1941,12 @@ void q_byte_wide(Ctx &c) {
         }
         if (p.quant_wide_q_max > 0) {
             q = std::min(q, p.quant_wide_q_max);
+        }
+        // Separate byte-only cap (see DeviceProfile::byte_wide_q_max): the
+        // 256-lane byte WIDE GEMV on a many-SM part wants many blocks per
+        // slice, while the 4-bit sibling prefers the larger q at lm_head.
+        if (p.byte_wide_q_max > 0) {
+            q = std::min(q, p.byte_wide_q_max);
         }
     }
     c.q = q;
@@ -2261,6 +2396,8 @@ const char *device_class_name(DeviceClass cls) {
         return "moltenvk-apple";
     case DeviceClass::kNativeL20:
         return "native-l20";
+    case DeviceClass::kNativeH20:
+        return "native-h20";
     case DeviceClass::kGeneric:
     default:
         return "generic";
