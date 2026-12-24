@@ -567,6 +567,79 @@ TEST(Bf16DataMoveTest, RotaryReadsRank4SeqMajorFromTheTableRowCount) {
            "(relL2 " << std::sqrt(diff / base) << ")";
 }
 
+TEST(Bf16DataMoveTest, RotaryFusedNormPartialSeqMajor) {
+    // fuse_partial_rope_norm's output: one RMSNorm+partial-RoPE dispatch over
+    // a rank-4 seq-major [B,S,H,128] X, rotating the first 96 dims and passing
+    // the last 32 through (normalized). Expected value: normalize over 128,
+    // round to bf16, then half-split rope over [0,96) with the table's 96-wide
+    // rows; output keeps the [B,S,H,128] layout.
+    Env e;
+    const int B = 2, S = 7, H = 5, D = 128, rd = 96;
+    const std::vector<int> shape = {B, S, H, D};
+    const size_t n = numel(shape);
+    const auto xv = vals(n, 31, 2.0F);
+    std::vector<float> wv(D);
+    for (int d = 0; d < D; ++d)
+        wv[d] = bf16_to_float(float_to_bf16(0.5F + 0.02F * d));
+    std::vector<float> cs, sn;
+    rope_table(S, rd, 5, cs, sn, /*round_bf16=*/true);
+    if (B > 1) {
+        std::vector<float> cs_b = cs, sn_b = sn;
+        for (int b = 1; b < B; ++b) {
+            cs_b.insert(cs_b.end(), cs.begin(), cs.end());
+            sn_b.insert(sn_b.end(), sn.begin(), sn.end());
+        }
+        cs.swap(cs_b);
+        sn.swap(sn_b);
+    }
+    // Host reference: RMSNorm -> bf16 -> rope [B,S,H,D].
+    std::vector<float> normed(n);
+    const float eps = 1e-6F;
+    for (int b = 0; b < B; ++b)
+        for (int s = 0; s < S; ++s)
+            for (int h = 0; h < H; ++h) {
+                const size_t base =
+                    ((static_cast<size_t>(b) * S + s) * H + h) * D;
+                float ss = 0.0F;
+                for (int d = 0; d < D; ++d) ss += xv[base + d] * xv[base + d];
+                const float inv = 1.0F / std::sqrt(ss / D + eps);
+                for (int d = 0; d < D; ++d)
+                    normed[base + d] = bf16_to_float(float_to_bf16(
+                        xv[base + d] * inv * wv[d]));
+            }
+    const auto ref_bhsd = host_rope(normed, cs, sn, B, H, S, D, rd,
+                                    /*untransposed=*/true);
+    // host_rope emits [B,H,S,D]; place it back into [B,S,H,D].
+    std::vector<double> ref(n);
+    for (int b = 0; b < B; ++b)
+        for (int h = 0; h < H; ++h)
+            for (int s = 0; s < S; ++s)
+                for (int d = 0; d < D; ++d)
+                    ref[((static_cast<size_t>(b) * S + s) * H + h) * D + d] =
+                        ref_bhsd[((static_cast<size_t>(b) * H + h) * S + s) *
+                                     D + d];
+    auto x = bf16_in(e, shape, xv);
+    auto ct = bf16_in(e, {B, 1, S, rd}, cs);
+    auto st = bf16_in(e, {B, 1, S, rd}, sn);
+    auto w = bf16_in(e, {D}, wv);
+    auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+    Attrs attrs{{"norm_eps", std::to_string(eps)}, {"seq_major", "1"}};
+    auto op = make_op(e, OpType::ROTARY_EMBEDDING, 2, attrs);
+    op->onExecute({x, ct, st, w}, {y}, 0);
+    submit(e, op.get());
+    const auto got = read_bf16(e, y);
+    ASSERT_EQ(got.size(), ref.size());
+    int bad = 0;
+    double worst = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = std::fabs(got[i] - ref[i]);
+        worst = std::max(worst, d);
+        if (!(d <= 4.0e-3 * std::fabs(ref[i]) + 4.0e-3)) ++bad;
+    }
+    EXPECT_EQ(bad, 0) << "fused norm partial seq_major, worst " << worst
+                      << " of " << ref.size();
+}
+
 TEST(Bf16DataMoveTest, RotaryRefusesAnFp16TableBesideBf16X) {
     // The 16-bit table form is X's own format, so an fp16 table beside bf16 X
     // has no reader; an fp32 one does (cs_fp32) and is admitted above.

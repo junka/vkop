@@ -1805,3 +1805,199 @@ class NormFusionPasses:
         del dag_model.nodes[re_node.name]
         dag_model.nodes[fused.name] = fused
         return True
+
+    @staticmethod
+    def match_partial_rope_norm(dag_model):
+        """Fold an H3-style partial RoPE slice around RMSNorm + RotaryEmbedding.
+
+        MiniMax-H3 applies RoPE to the first 96 of the 128 head dims as:
+            n = RMSNorm(x)                      [B, S, H, 128]
+            y = Concat(RotaryEmbedding(n[..., :96], cos96, sin96), n[..., 96:])
+        The kernel already supports this as a layout-preserving partial rotary
+        (rotary_dim from the cos/sin row width, plus the fused norm and the
+        seq-leading rank-4 decode). The fold removes the two Slices and the
+        Concat and points X at the RMSNorm's [B,S,H,128] input; the single
+        RotaryEmbedding writes the same [B,S,H,128] tensor the Concat did.
+        """
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        graph_outputs = {o.get("name") for o in getattr(dag_model, "outputs", [])}
+
+        def single_read(name, node=None):
+            cs = consumers.get(name, [])
+            if len(cs) != 1:
+                return None
+            if node is not None and cs[0][0] is not node:
+                return None
+            return cs[0][0]
+
+        def span(node, rank):
+            """(start, end, axis, step) of a Slice, or None."""
+            if (node is None or node.op_type != "Slice"
+                    or len(node.inputs) < 4 or len(node.outputs) != 1):
+                return None
+            vals = FusionOptimizer._const_scalar_ints(dag_model, producer,
+                                                      node, [1, 2, 3])
+            if vals is None:
+                return None
+            step = 1
+            if len(node.inputs) >= 5 and node.inputs[4]["name"]:
+                st = FusionOptimizer._const_scalar_ints(dag_model, producer,
+                                                        node, [4])
+                if st is None:
+                    return None
+                step = st[0]
+            start, end, ax = vals
+            if ax < 0:
+                ax += rank
+            return start, end, ax, step
+
+        matches = []
+        for cat in list(dag_model.nodes.values()):
+            if cat.op_type != "Concat" or len(cat.inputs) != 2:
+                continue
+            axis = int(cat.attributes.get("axis", 0))
+            if axis not in (-1, 3):
+                continue
+            if any(o["name"] in graph_outputs for o in cat.inputs):
+                continue
+            rot_in, tail_in = cat.inputs
+            re_node = producer.get(rot_in["name"])
+            tail = producer.get(tail_in["name"])
+            if (re_node is None or re_node.op_type != "RotaryEmbedding"
+                    or len(re_node.inputs) != 3 or len(re_node.outputs) != 1
+                    or tail is None or tail.op_type != "Slice"):
+                continue
+            if single_read(re_node.outputs[0]["name"]) is not cat:
+                continue
+            if single_read(tail.outputs[0]["name"]) is not cat:
+                continue
+            if set(re_node.attributes) - {"seq_major"}:
+                continue
+            # The RE input is the rotating slice of the RMSNorm output.
+            rot_sl = producer.get(re_node.inputs[0]["name"])
+            if rot_sl is None or rot_sl.op_type != "Slice":
+                continue
+            if single_read(rot_sl.outputs[0]["name"]) is not re_node:
+                continue
+            norm_out = rot_sl.inputs[0]
+            if tail.inputs[0]["name"] != norm_out["name"]:
+                continue
+            rn = producer.get(norm_out["name"])
+            if (rn is None or rn.op_type != "RMSNorm" or len(rn.inputs) != 2
+                    or len(rn.outputs) != 1):
+                continue
+            if rn.attributes.get("residual", 0) not in (0, "0", False, None):
+                continue
+            if rn.attributes.get("axis", -1) not in (-1, "-1"):
+                continue
+            if norm_out["name"] in graph_outputs:
+                continue
+            if set(consumers.get(norm_out["name"], [])) != {(rot_sl, 0),
+                                                             (tail, 0)}:
+                continue
+            x = rn.inputs[0]
+            xs = list(x.get("shape") or [])
+            if (len(xs) != 4 or not isinstance(xs[-1], int) or xs[-1] <= 0):
+                continue
+            D = xs[-1]
+            rs = span(rot_sl, 4)
+            ts = span(tail, 4)
+            if rs is None or ts is None:
+                continue
+            r0, r1, rax, rstep = rs
+            t0, t1, tax, tstep = ts
+            if rax != 3 or tax != 3 or rstep != 1 or tstep != 1:
+                continue
+            if not (r0 == 0 and 0 < r1 < D and t0 == r1):
+                continue
+            if t1 != D and t1 < (1 << 62):
+                continue
+            rd = r1
+            cs = list(re_node.inputs[1].get("shape") or [])
+            sn = list(re_node.inputs[2].get("shape") or [])
+            if (len(cs) != 4 or len(sn) != 4 or cs[3] != rd or sn[3] != rd):
+                continue
+            # The kernel indexes cos/sin as a flat (b*seq+s)*rd table, so only
+            # their total row count (B*S) matters; the batch/seq/1 dims may sit
+            # in any order ([B,1,S,rd] or [1,S,1,rd]).
+            def known_lead(shape):
+                p = 1
+                for d in shape:
+                    if isinstance(d, int) and d > 0:
+                        p *= d
+                return p
+
+            if (known_lead(cs[:3]) != known_lead(xs[:2])
+                    or known_lead(sn[:3]) != known_lead(xs[:2])):
+                continue
+            # The RMSNorm must be fusable (one initializer weight of head_dim
+            # in X's dtype, not deferred).
+            wname = rn.inputs[1]["name"]
+            if wname in getattr(dag_model, "deferred_weights", {}) or {}:
+                continue
+            init = dag_model.initializers.get(wname)
+            if init is None:
+                continue
+            if list(init.dims) != [D]:
+                continue
+            xdt = x.get("dtype")
+            if xdt is not None:
+                # Converter DAGs carry the ONNX elem_type int; a graph rebuilt
+                # from a .vkopbin carries the canonical dtype name. Accept
+                # either spelling.
+                _dt_names = {16: "bfloat16", 10: "float16", 1: "float32",
+                             2: "uint8", 3: "int8", 6: "int32", 7: "int64"}
+                try:
+                    xcode = int(xdt)
+                except (TypeError, ValueError):
+                    xcode = next((k for k, v in _dt_names.items()
+                                  if v == xdt), -1)
+                if xcode >= 0 and int(init.data_type) != xcode:
+                    continue
+            eps = rn.attributes.get("eps", 1e-6)
+            try:
+                eps = float(eps)
+            except (TypeError, ValueError):
+                continue
+            matches.append({
+                "concat": cat, "rotary": re_node, "rmsnorm": rn,
+                "x": x, "weight": rn.inputs[1], "eps": eps,
+                "dead": [rot_sl, tail],
+            })
+        if matches:
+            print(f"[fuse_partial_rope_norm] {len(matches)} partial-RoPE "
+                  f"slice pair(s)")
+        return matches
+
+    @staticmethod
+    def fold_partial_rope_norm(dag_model, match) -> bool:
+        cat = match["concat"]
+        if cat.name not in dag_model.nodes or (
+                match["rotary"].name not in dag_model.nodes):
+            return False
+        re_node = match["rotary"]
+        new_attrs = dict(re_node.attributes)
+        new_attrs["norm_eps"] = match["eps"]
+        # X is the RMSNorm's [B,S,H,D] input, the same rank-4 seq-major
+        # layout the op writes back; declare it explicitly so a static square
+        # shape (S == H) cannot fall back to the [B,H,S,D] row decode.
+        new_attrs["seq_major"] = 1
+        new_inputs = [match["x"]] + list(re_node.inputs[1:3]) + [
+            match["weight"]]
+        fused = Node(
+            op_type="RotaryEmbedding",
+            name=re_node.name,
+            attributes=new_attrs,
+            inputs=new_inputs,
+            outputs=cat.outputs[:],
+        )
+        for rn in (match["rmsnorm"],):
+            dag_model.nodes.pop(rn.name, None)
+        dag_model.nodes.pop(re_node.name, None)
+        dag_model.nodes.pop(cat.name, None)
+        for n in match["dead"]:
+            dag_model.nodes.pop(n.name, None)
+        dag_model.nodes[fused.name] = fused
+        dag_model.build_dependencies()
+        return True

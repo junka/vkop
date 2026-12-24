@@ -808,6 +808,18 @@ class _Lowerer:
         xs = _tshape(x_td)
         combined = attrs.get("input_combined")
         comb_dim = None
+        # Layout-preserving rank-4 [B,S,H,D] (fuse_partial_rope_norm): seq
+        # leads, so transpose to [B,H,S,D], rotate, and transpose back.
+        out_layout_sm = bool(int(attrs.get("seq_major", 0) or 0)) and \
+            combined is None and int(attrs.get("input_component", -1)) < 0
+        if out_layout_sm:
+            if xs is None or len(xs) != 4:
+                raise LoweringError("seq_major RotaryEmbedding needs a "
+                                    "rank-4 [B,S,H,D] input")
+            x = self.emit("Transpose", [x], perm=[0, 2, 1, 3])
+            x_td = {"name": x, "shape": [xs[0], xs[2], xs[1], xs[3]],
+                    "dtype": x_td.get("dtype")}
+            xs = x_td["shape"]
         if combined is not None:
             if xs is None or len(xs) != 3:
                 raise LoweringError(
@@ -871,9 +883,12 @@ class _Lowerer:
         out = _tname(node.outputs[0])
         y = self.emit("Add", [self.emit("Mul", [xr, cos]),
                               self.emit("Mul", [rot, sin])],
-                      None if partial else out)
+                      None if (partial or out_layout_sm) else out)
         if partial:
-            self.emit("Concat", [y, self.slice_(x, rd, hd, -1)], out, axis=-1)
+            y = self.emit("Concat", [y, self.slice_(x, rd, hd, -1)],
+                          None if out_layout_sm else out, axis=-1)
+        if out_layout_sm:
+            self.emit("Transpose", [y], out, perm=[0, 2, 1, 3])
 
     def _repeat_kv(self, t, heads, kv_heads):
         """[B,Hkv,S,D] -> [B,H,S,D], head h reading kv head h // rep."""

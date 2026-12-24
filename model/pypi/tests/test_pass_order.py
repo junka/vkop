@@ -97,6 +97,9 @@ DEPENDENCIES = [
      "RE's X must already be the untransposed tensor when the norm is folded"),
     ("fuse_rmsnorm_into_rotary", "fuse_qkv_components",
      "the qkv component fold rewrites RE's input[0] after the norm is folded"),
+    ("fuse_rmsnorm_into_rotary", "fuse_partial_rope_norm",
+     "the direct norm->RE fold must see a direct pair before the partial "
+     "slice form is tried"),
     ("fuse_rmsnorm_into_rotary", "fuse_parallel_qkv_components",
      "the parallel qkv component fold needs RE already carrying its norm"),
     ("fuse_qkv_components", "fuse_parallel_qkv_components",

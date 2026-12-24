@@ -2386,6 +2386,25 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # H3 partial RoPE: Concat(RotaryEmbedding(Slice(norm(x), 0, .96)),
+        # Slice(norm(x), 96, end)) where norm is the same qk RMSNorm. Fold the
+        # two Slices + Concat + RMSNorm into one RotaryEmbedding over the
+        # [B,S,H,D] input: rotary.comp already supports partial rotary
+        # (cos/sin row width < head_dim) plus the fused norm and the rank-4
+        # seq-leading decode. Runs after fuse_rmsnorm_into_rotary (76): the
+        # qk norm here feeds slices, not RE directly, so the two match
+        # disjoint shapes. Before fuse_attention_seq_major so the folded RE
+        # output is what the Attention seq_major fold sees.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_partial_rope_norm",
+                FusionOptimizer.match_partial_rope_norm,
+                FusionOptimizer.fold_partial_rope_norm,
+                priority=75,
+                tier=PassTier.NORM_ROPE,
+            )
+        )
+
         # Generic Unsqueeze elimination: skip single-axis Unsqueeze nodes
         # whose consumers are all the same op type (Concat, Expand, Cast, ...).
         # A size-1 axis is a linear-layout no-op — downstream ops read the

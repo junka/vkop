@@ -141,6 +141,14 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         if (attributes.find("norm_eps") != attributes.end()) {
             norm_eps_ = std::stof(attributes.at("norm_eps"));
         }
+        // seq_major: explicit rank-4 [B, S, H, D] layout for X (output keeps
+        // the same order). Absent = the historical heuristic from the cos/sin
+        // row count; set by fuse_partial_rope_norm so a square static shape
+        // (S == H) cannot fall back to the native [B,H,S,D] reading.
+        if (attributes.find("seq_major") != attributes.end()) {
+            seq_major_ =
+                static_cast<int>(std::stol(attributes.at("seq_major"))) != 0;
+        }
         // input_combined: rank-3 combined component read. The attribute is the
         // list [offset, heads, head_dim, row_stride] (element offset of the
         // component within each C_total row, its head count and head dim, and
@@ -328,7 +336,8 @@ class RotaryEmbeddingBuffer : public BufferFactory {
         // shader's seq_major branch computes s = row / heads, which is exactly
         // the position in a [B, S, H, D] layout.
         const bool untransposed = input_combined_ ? false : input_untransposed_;
-        if (seq_leading && input_component_ < 0 && !input_combined_)
+        if ((seq_leading || seq_major_) && input_component_ < 0 &&
+            !input_combined_)
             std::swap(seq, num_heads);
         // Rank 3 with seq leading is the vision encoder's form; rank-4
         // seq-leading uses the same decode (see above).
@@ -338,7 +347,7 @@ class RotaryEmbeddingBuffer : public BufferFactory {
                 : (input_component_ >= 0 ||
                    (xshape.size() == 3 && !untransposed &&
                     cs_rows == xshape[0]) ||
-                   seq_leading);
+                   seq_leading || seq_major_);
         // Output layout is [B, num_heads, seq, head_dim] (the transposed layout
         // downstream MatMul Q@K^T / Concat K-cache expect). When X is
         // untransposed ([B, seq, num_heads, head_dim]), the OUTPUT shape is the
@@ -481,6 +490,9 @@ class RotaryEmbeddingBuffer : public BufferFactory {
     // -1 (default) reads the whole [seq, heads, dim] tensor. Set by the
     // converter's fuse_qkv_components.
     int input_component_ = -1;
+    // Explicit rank-4 [B,S,H,D] layout (attribute seq_major): 0 = derive from
+    // the cos/sin row count; 1 = always the seq-leading decode/output order.
+    bool seq_major_ = false;
     // RMSNorm epsilon for the fused-norm mode (attribute norm_eps).
     float norm_eps_ = 1e-6f;
     // Rank-3 combined component read (fuse_parallel_qkv_components):
