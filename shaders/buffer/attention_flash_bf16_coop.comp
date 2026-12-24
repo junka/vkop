@@ -134,7 +134,23 @@ layout(set = 0, binding = 3) readonly buffer V4 {
 #include "../common/bf16.comp"
 #include "../common/attn_softmax.comp"
 #define BR ATTN_BR   // query rows per workgroup (NSUB subgroups x 16)
-#define BC 32        // KV positions per tile
+// KV positions per tile. 32 is the shipped tile; 64 doubles the staged K/V
+// rows per tile so the two per-tile barriers are paid once per 64 positions
+// instead of per 32, while the compute below still walks the tile in 32-column
+// sub-steps (same live fragment set as BC=32, so no extra register pressure).
+// Only the in-fragment softmax build has the shared-memory pool for BC=64:
+// 2*64*17 + NSUB*64 uvec4 = 38912 B at BR=64 (43008 B at BR=128), inside the
+// 48 KiB workgroup limit. The shared-softmax path is BC=32 only.
+#ifndef ATTN_BC
+#define ATTN_BC 32
+#endif
+#if (ATTN_BC != 32) && (ATTN_BC != 64)
+#error "ATTN_BC must be 32 or 64"
+#endif
+#if (ATTN_BC == 64) && !defined(ATTN_FRAG_SOFTMAX)
+#error "ATTN_BC=64 requires ATTN_FRAG_SOFTMAX (shared path is BC=32 only)"
+#endif
+#define BC ATTN_BC   // KV positions per tile
 #define STR 17       // uvec4 per staged row: 128 bf16 + 1 uvec4 pad
 // The pad is a bank-conflict break, not data: coopMatLoad walks a column of the
 // [32][STR] tile with stride STR uvec4, and at STR=16 (256 B) every row lands
@@ -382,6 +398,95 @@ void main() {
         }
         barrier();
 
+#if ATTN_BC == 64
+        // ---- BC=64: two 32-column sub-steps over the staged tile ----
+        // The K/V tile staged above holds 64 positions; each sub-step runs the
+        // exact BC=32 compute on 32 of them (same live fragment set as BC=32,
+        // no extra register pressure), with the K/V stage offsets shifted by
+        // si*32 rows. The win is paying the two per-tile barriers once per 64
+        // positions instead of once per 32.
+        [[unroll]] for (int si = 0; si < 2; ++si) {
+            const int t1 = t0 + si * 32;
+            if (t1 >= t_end) break;
+            const int KO = K_O + si * 32 * STR;
+            const int VO = V_O + si * 32 * STR;
+            ACC s0 = ACC(0.0); ACC s1 = ACC(0.0);
+#define QK64(i) if (i < nd) { \
+            FRB ka; FRB kb; \
+            coopMatLoad(ka, sPool, uint(KO + 0 * STR + i * 2), uint(STR), \
+                        gl_CooperativeMatrixLayoutColumnMajor); \
+            coopMatLoad(kb, sPool, uint(KO + 16 * STR + i * 2), uint(STR), \
+                        gl_CooperativeMatrixLayoutColumnMajor); \
+            s0 = coopMatMulAdd(q##i, ka, s0); \
+            s1 = coopMatMulAdd(q##i, kb, s1); }
+            FOR8(QK64)
+            FRA p0f; FRA p1f;
+            {
+                ACC m_in0;
+                const bool plain = g_frag_has_mask == 0 &&
+                                   g_frag_causal == 0 &&
+                                   t1 + 32 <= g_frag_kv;
+                g_frag_col0 = t1;
+                if (plain)
+                    coopMatPerElementEXT(m_in0, s0, attn_frag_score_plain);
+                else
+                    coopMatPerElementEXT(m_in0, s0, attn_frag_score);
+                ACC tilemax = ACC(0.0);
+                coopMatReduceEXT(tilemax, m_in0,
+                                 gl_CooperativeMatrixReduceRowEXT,
+                                 attn_frag_max);
+                ACC m_in1;
+                g_frag_col0 = t1 + 16;
+                if (plain)
+                    coopMatPerElementEXT(m_in1, s1, attn_frag_score_plain);
+                else
+                    coopMatPerElementEXT(m_in1, s1, attn_frag_score);
+                ACC tmax1 = ACC(0.0);
+                coopMatReduceEXT(tmax1, m_in1,
+                                 gl_CooperativeMatrixReduceRowEXT,
+                                 attn_frag_max);
+                coopMatPerElementEXT(tilemax, tilemax, attn_frag_max2, tmax1);
+                ACC old = m_ref_f;
+                coopMatPerElementEXT(m_ref_f, old, attn_frag_lazy_max,
+                                     tilemax);
+                ACC alpha;
+                coopMatPerElementEXT(alpha, old, attn_frag_exp2sub, m_ref_f);
+                coopMatPerElementEXT(l_f, l_f, attn_frag_mul, alpha);
+#define RESCF64(i) if (i < nd) { \
+                ACC t; coopMatPerElementEXT(t, o##i, attn_frag_mul, alpha); \
+                o##i = t; }
+                FOR8(RESCF64)
+                ACC p_acc0; ACC p_acc1;
+                coopMatPerElementEXT(p_acc0, m_in0, attn_frag_exp2sub,
+                                     m_ref_f);
+                coopMatPerElementEXT(p_acc1, m_in1, attn_frag_exp2sub,
+                                     m_ref_f);
+                p0f = FRA(p_acc0);
+                p1f = FRA(p_acc1);
+                ACC rp0 = ACC(p0f);
+                coopMatReduceEXT(rp0, rp0,
+                                 gl_CooperativeMatrixReduceRowEXT,
+                                 attn_frag_sum);
+                ACC rp1 = ACC(p1f);
+                coopMatReduceEXT(rp1, rp1,
+                                 gl_CooperativeMatrixReduceRowEXT,
+                                 attn_frag_sum);
+                coopMatPerElementEXT(l_f, l_f, attn_frag_add, rp0);
+                coopMatPerElementEXT(l_f, l_f, attn_frag_add, rp1);
+            }
+            FRA p0 = p0f;
+            FRA p1 = p1f;
+#define PV64(i) if (i < nd) { \
+            FRB v0; FRB v1; \
+            coopMatLoad(v0, sPool, uint(VO + 0 * STR + i * 2), uint(STR), \
+                        gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(v1, sPool, uint(VO + 16 * STR + i * 2), uint(STR), \
+                        gl_CooperativeMatrixLayoutRowMajor); \
+            o##i = coopMatMulAdd(p0, v0, o##i); \
+            o##i = coopMatMulAdd(p1, v1, o##i); }
+            FOR8(PV64)
+        }
+#else
         // ---- S = Q . K^T : columns 0..15 (s0) and 16..31 (s1) ----
         ACC s0 = ACC(0.0); ACC s1 = ACC(0.0);
 #define QK(i) if (i < nd) { \
@@ -602,6 +707,7 @@ void main() {
         o##i = coopMatMulAdd(p0, v0, o##i); \
         o##i = coopMatMulAdd(p1, v1, o##i); }
         FOR8(PV)
+#endif  // ATTN_BC == 64
     }
 
     // ---- row sums and the Y store ----

@@ -2595,6 +2595,74 @@ TEST(Bf16ActivationTest, H3AttentionBf16FragMatchesShared) {
     }
 }
 
+// The BC=64 KV tile (bf16_bc=64, -DATTN_BC=64): the same fragment kernel
+// walks each staged 64-position tile in two 32-column sub-steps, so the output
+// must be BIT-IDENTICAL to the shipped BC=32 build (same arithmetic, only the
+// barrier/staging granularity changes), with route tag "flash_bf16_frag_bc64".
+// Masked and causal forms go through the same sub-step path.
+TEST(Bf16ActivationTest, H3AttentionBf16Bc64MatchesBc32) {
+    Env e;
+    const auto &caps = e.dev->shader_caps();
+    const bool coop_ok =
+        e.dev->is_support_cooperate_matrix() &&
+        caps.shader_bfloat16.enabled && caps.shader_bfloat16_coopmat.enabled &&
+        caps.vulkan_memory_model.enabled &&
+        e.dev->device_traits().subgroup_size == 32 &&
+        e.dev->supports_coopmat_bf16_tile(16, 16, 16);
+    const bool frag_ok = coop_ok && e.dev->device_traits().coopmat1_fragments;
+    const int H = 16, S = 320, D = 128;
+    const std::vector<int> shape{1, H, S, D};
+    const size_t n = static_cast<size_t>(H) * S * D;
+    auto qv = bf16_values(n, 701);
+    auto kv = bf16_values(n, 702);
+    auto vv = bf16_values(n, 703);
+    auto mask = attn_mask(S, S, /*neg_inf_row=*/true);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    char scale_s[32];
+    std::snprintf(scale_s, sizeof(scale_s), "%.9g", scale);
+    struct Case {
+        const char *why;
+        bool masked;
+        bool causal;
+    } cases[] = {
+        {"unmasked", false, false},
+        {"additive mask", true, false},
+        {"causal attribute", false, true},
+    };
+    for (const Case &c : cases) {
+        auto run = [&](const char *bc) {
+            std::vector<std::shared_ptr<ITensor>> ins{
+                bf16_in(e, shape, qv), bf16_in(e, shape, kv),
+                bf16_in(e, shape, vv)};
+            if (c.masked) ins.push_back(bf16_in(e, {1, 1, S, S}, mask));
+            auto y = out<uint16_t>(e, shape, ElemKind::kBFloat16);
+            Attrs a{{"scale", scale_s},
+                    {"num_heads", std::to_string(H)},
+                    {"num_kv_heads", std::to_string(H)},
+                    {"causal", c.causal ? "1" : "0"},
+                    {"flash", "1"},
+                    {"flash_min_rows", "1"},
+                    {"flash_min_wgs", "1"},
+                    {"bf16_coop", "1"},
+                    {"bf16_frag", "1"},
+                    {"bf16_frag_shape_gate", "0"},
+                    {"bf16_bc", bc}};
+            auto op = make_op(e, OpType::ATTENTION, 2, a);
+            op->onExecute(ins, {y}, 0);
+            submit(e, op.get());
+            return std::make_pair(read_bf16(e, y), op->route_tag());
+        };
+        const auto ref = run("32");
+        const auto got = run("64");
+        if (frag_ok) {
+            EXPECT_EQ(ref.second, std::string("flash_bf16_frag")) << c.why;
+            EXPECT_EQ(got.second, std::string("flash_bf16_frag_bc64")) << c.why;
+        }
+        EXPECT_EQ(ref.first, got.first)
+            << c.why << ": BC=64 must be bit-identical to BC=32";
+    }
+}
+
 TEST(Bf16ActivationTest, H3AttentionRejectsMismatchedDynamicShapes) {
     Env e;
     auto q = bf16_in(e, {1, 2, 4, 128}, bf16_values(2 * 4 * 128, 211));

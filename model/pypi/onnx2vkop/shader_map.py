@@ -705,6 +705,10 @@ _SECONDARY: Dict[tuple, List[str]] = {
         "buffer_attention_flash_bf16_coop_frag",
         "buffer_attention_flash_bf16_coop_frag_br128",
         "buffer_attention_flash_bf16_coop_frag_br256",
+        # BC=64 KV tile of the fragment build (-DATTN_BC=64); opt-in via
+        # bf16_bc / VKOP_ATTN_BF16_BC.
+        "buffer_attention_flash_bf16_coop_frag_bc64",
+        "buffer_attention_flash_bf16_coop_frag_br128_bc64",
     ],
     ("FusedElemwise", "buffer"): [
         "buffer_fused_elemwise_bda",
@@ -942,6 +946,8 @@ BF16_FRAG_KEYS: tuple = (
     "buffer_attention_flash_bf16_coop_frag",
     "buffer_attention_flash_bf16_coop_frag_br128",
     "buffer_attention_flash_bf16_coop_frag_br256",
+    "buffer_attention_flash_bf16_coop_frag_bc64",
+    "buffer_attention_flash_bf16_coop_frag_br128_bc64",
 )
 # Legacy GL_NV_cooperative_matrix builds of the fp16/int8 MatMul coop tiles
 # (-DCOOP_NV, CMake gate VKOP_GLSLC_HAS_NV_COOP). A separate conditional group

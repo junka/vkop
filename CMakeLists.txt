@@ -1321,6 +1321,21 @@ if(_bf16_coop_result EQUAL 0 AND EXISTS ${_bf16_coop_probe})
                             buffer/attention_flash_bf16_coop
                             --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
                             -DATTN_BR=256)
+        # BC=64 KV tile of the fragment build: the tile stages 64 K/V rows and
+        # runs the BC=32 compute as two 32-column sub-steps (same live
+        # fragments, half the per-tile barriers). Only the fragment build has
+        # the shared-memory budget: pool is 2*64*17 + NSUB*64 uvec4 (38912 B
+        # at BR=64, 43008 B at BR=128), inside 48 KiB; the shared-softmax path
+        # is BC=32 only. Opt-in via bf16_bc=64 / VKOP_ATTN_BF16_BC=64; a
+        # missing key falls back to BC=32.
+        vkop_shader_variant(buffer_attention_flash_bf16_coop_frag_bc64
+                            buffer/attention_flash_bf16_coop
+                            --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
+                            -DATTN_BC=64)
+        vkop_shader_variant(buffer_attention_flash_bf16_coop_frag_br128_bc64
+                            buffer/attention_flash_bf16_coop
+                            --target-env=vulkan1.3 -O -DATTN_FRAG_SOFTMAX
+                            -DATTN_BR=128 -DATTN_BC=64)
     else()
         message(STATUS "glslc cannot emit GL_EXT_cooperative_matrix_maintenance1: "
                        "the in-fragment softmax Attention build is NOT made "

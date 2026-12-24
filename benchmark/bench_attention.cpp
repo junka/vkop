@@ -336,10 +336,17 @@ int main(int argc, char **argv) {
                     size_t comma = mine.find(',');
                     if (!mine.empty()) {
                         at["bf16_br"] = mine.substr(0, comma);
+                        std::string rest =
+                            comma == std::string::npos
+                                ? std::string()
+                                : mine.substr(comma + 1);
+                        size_t comma2 = rest.find(',');
                         at["bf16_frag"] =
                             comma == std::string::npos
                                 ? "0"
-                                : mine.substr(comma + 1);
+                                : rest.substr(0, comma2);
+                        if (comma2 != std::string::npos)
+                            at["bf16_bc"] = rest.substr(comma2 + 1);
                         at["bf16_frag_shape_gate"] = "0";
                     }
                 }
