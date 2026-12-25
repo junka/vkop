@@ -21,6 +21,15 @@
 // have stored), and s is also written to binding 4. Both passes recompute s
 // from x and r with the same rounding, so pass 2 never reads binding 4 back.
 //
+// adaln != 0 (AdaLN modulation, ops/RMSNorm.hpp): the output is
+//   out = y * (1 + scale) + shift
+// where scale and shift are row `idx_mod[row]` of the rank-2 table
+// uTableMod at column offsets scale_off / shift_off. residual == 2 turns the
+// residual add into s = x + gate * sub, gate being row idx_gate[row] of
+// uTableGate at gate_off and sub the tensor bound where r would be. The intermediate y is rounded to the storage dtype before the
+// modulation, matching the separate RMSNorm -> FusedElemwise chain bit for
+// bit. Those four extra inputs are only bound when adaln != 0.
+//
 // fp32 build: data words are float bits in uint slots. fp16 build (-DFP16):
 // data words are packed half2 (two fp16 per uint); each thread unpacks to
 // fp32 for the reduce and the normalize pass, repacking on store. One writer
@@ -31,6 +40,9 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #ifdef BDA
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer DataBuf {
     uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer IdxBuf {
+    ivec2 data[];
 };
 #endif
 
@@ -50,21 +62,53 @@ layout(set = 0, binding = 3) readonly buffer Residual {
 layout(set = 0, binding = 4) buffer Sum {
     uint data[];
 } uSum;
+layout(set = 0, binding = 5) readonly buffer TableMod {
+    uint data[];
+} uTableMod;
+layout(set = 0, binding = 6) readonly buffer ModIdx {
+    ivec2 data[];
+} uModIdx;
+layout(set = 0, binding = 7) readonly buffer TableGate {
+    uint data[];
+} uTableGate;
+layout(set = 0, binding = 8) readonly buffer GateIdx {
+    ivec2 data[];
+} uGateIdx;
 #endif
 
 layout(push_constant) uniform PC_RMSN {
     float eps;
     int inner_size;   // elements normalized together (head_dim)
     int outer_size;   // independent normalization slices
-    int residual;     // 1: normalize x + r and store it to uSum
+    // 0 = plain, 1 = fused residual (x + r), 2 = residual with gate:
+    // r = gate * sub, gate from uTableGate / uGateIdx.
+    int residual;
 #ifdef BDA
-    // Matches ops::RMSNormBdaPC: 16-byte scalar prefix, then the five
-    // 64-bit addresses (out, x, weight, residual, sum).
+    // Matches ops::RMSNormBdaPC: the 16-byte scalar prefix and the five
+    // 64-bit addresses (out, x, weight, residual, sum) keep their pre-AdaLN
+    // offsets; the AdaLN scalars and four addresses follow.
     DataBuf uOutput;
     DataBuf uInput;
     DataBuf uWeight;
     DataBuf uResidual;
     DataBuf uSum;
+#endif
+    int adaln;        // 1: modulate the output from uTableMod
+    int shift_off;    // element column offset of shift in a uTableMod row
+    int scale_off;    // element column offset of scale in a uTableMod row
+    int gate_off;     // element column offset of gate in a uTableGate row
+    int mod_stride;   // elements per row of uTableMod
+    int mod_rows;     // rows of uTableMod
+    int gate_stride;  // elements per row of uTableGate
+    int gate_rows;    // rows of uTableGate
+    int mod_idx_n;    // number of elements in uModIdx (row = wg % mod_idx_n)
+    int gate_idx_n;   // number of elements in uGateIdx (row = wg % gate_idx_n)
+#ifdef BDA
+    // std430 pads to 8 bytes before the addresses below (offset 96).
+    DataBuf uTableMod;
+    IdxBuf uModIdx;
+    DataBuf uTableGate;
+    IdxBuf uGateIdx;
 #endif
 } uRMSN;
 
@@ -76,6 +120,10 @@ layout(push_constant) uniform PC_RMSN {
 #define uWeight uRMSN.uWeight
 #define uResidual uRMSN.uResidual
 #define uSum uRMSN.uSum
+#define uTableMod uRMSN.uTableMod
+#define uModIdx uRMSN.uModIdx
+#define uTableGate uRMSN.uTableGate
+#define uGateIdx uRMSN.uGateIdx
 #endif
 
 shared float s_sumsq_rows8[256];
@@ -108,12 +156,33 @@ uint pack2(float lo, float hi) {
 #endif
 
 // Word i of the normalized input: x, or s = x + r rounded to the storage
-// type (the fused residual). Identical in both passes, so pass 2 recomputes
-// rather than reading back what pass 1 stored.
-uint in_word(int i) {
+// type (the fused residual). With residual == 2, r is gate * sub (both rounded
+// like the separate Mul and Add would have stored them), `col` being this
+// word's column within the slice. Identical in both passes, so pass 2
+// recomputes rather than reading back what pass 1 stored.
+uint in_word(int i, int col, int gate_row, bool gate_ok) {
     uint w = uInput.data[i];
     if (uRMSN.residual == 0) return w;
     uint r = uResidual.data[i];
+    if (uRMSN.residual == 2) {
+#ifdef FP16
+        uint gword = gate_ok
+            ? uTableGate.data[gate_row * (uRMSN.gate_stride >> 1) +
+                              (uRMSN.gate_off >> 1) + col]
+            : 0u;
+        float ga = unpack_lo(gword);
+        float gb = unpack_hi(gword);
+        float sa = unpack_lo(r);
+        float sb = unpack_hi(r);
+        r = pack2(ga * sa, gb * sb);
+#else
+        float g = gate_ok
+            ? uintBitsToFloat(uTableGate.data[gate_row * uRMSN.gate_stride +
+                                               uRMSN.gate_off + col])
+            : 0.0f;
+        r = floatBitsToUint(g * uintBitsToFloat(r));
+#endif
+    }
 #ifdef FP16
     return pack2(unpack_lo(w) + unpack_lo(r), unpack_hi(w) + unpack_hi(r));
 #else
@@ -142,6 +211,25 @@ void main() {
 
     int base = int(wg) * uRMSN.inner_size;
 
+    // AdaLN modulation rows (one table row per normalization slice). Only
+    // the non-short path supports adaln (ops/RMSNorm.hpp refuses otherwise).
+    int mod_row = 0;
+    int gate_row = 0;
+    bool mod_ok = false;
+    bool gate_ok = false;
+    if (!short_rows && uRMSN.adaln != 0) {
+        int r = uModIdx.data[int(wg) % uRMSN.mod_idx_n].x;
+        if (r < 0) r += uRMSN.mod_rows;
+        mod_ok = (r >= 0 && r < uRMSN.mod_rows);
+        mod_row = mod_ok ? r : 0;
+        if (uRMSN.residual == 2) {
+            int g = uGateIdx.data[int(wg) % uRMSN.gate_idx_n].x;
+            if (g < 0) g += uRMSN.gate_rows;
+            gate_ok = (g >= 0 && g < uRMSN.gate_rows);
+            gate_row = gate_ok ? g : 0;
+        }
+    }
+
     // ---- pass 1: sum(x^2) over the slice ----
     float lsq = 0.0f;
 #ifdef FP16
@@ -152,7 +240,7 @@ void main() {
     int nwords = row_live ? (uRMSN.inner_size + 1) / 2 : 0;
     int slice_end = int(wg) * uRMSN.inner_size + uRMSN.inner_size;
     for (int w = int(lid); w < nwords; w += int(stride)) {
-        uint word = in_word(base/2 + w);
+        uint word = in_word(base/2 + w, w, gate_row, gate_ok);
         if (uRMSN.residual != 0) uSum.data[base/2 + w] = word;
         float a = unpack_lo(word);
         float b = unpack_hi(word);
@@ -165,7 +253,7 @@ void main() {
     }
 #else
     for (int i = int(lid); row_live && i < uRMSN.inner_size; i += int(stride)) {
-        uint word = in_word(base + i);
+        uint word = in_word(base + i, i, gate_row, gate_ok);
         if (uRMSN.residual != 0) uSum.data[base + i] = word;
         float x = uintBitsToFloat(word);
         lsq += x * x;
@@ -215,10 +303,13 @@ void main() {
     float rms = total_sq / float(uRMSN.inner_size);
     float inv_rms = inversesqrt(rms + uRMSN.eps);
 
-    // ---- pass 2: out = x * inv_rms * weight ----
+    // ---- pass 2: out = x * inv_rms * weight [* (1 + scale) + shift] ----
 #ifdef FP16
+    const int mw2 = uRMSN.mod_stride >> 1;
+    const int so2 = uRMSN.scale_off >> 1;
+    const int ho2 = uRMSN.shift_off >> 1;
     for (int w = int(lid); w < nwords; w += int(stride)) {
-        uint xword = in_word(base/2 + w);
+        uint xword = in_word(base/2 + w, w, gate_row, gate_ok);
         float xa = unpack_lo(xword);
         float xb = unpack_hi(xword);
         // Weight is also packed half2 (1-D over inner_size, word-indexed).
@@ -227,6 +318,17 @@ void main() {
         float wb = unpack_hi(wword);
         float oa = xa * inv_rms * wa;
         float ob = xb * inv_rms * wb;
+        if (uRMSN.adaln != 0) {
+            // The unfused chain stores the norm, then a FusedElemwise reads
+            // that rounded value: round before modulating so both agree.
+            uint yword = pack2(oa, ob);
+            oa = unpack_lo(yword);
+            ob = unpack_hi(yword);
+            uint sword = mod_ok ? uTableMod.data[mod_row * mw2 + so2 + w] : 0u;
+            uint hword = mod_ok ? uTableMod.data[mod_row * mw2 + ho2 + w] : 0u;
+            oa = oa * (1.0 + unpack_lo(sword)) + unpack_lo(hword);
+            ob = ob * (1.0 + unpack_hi(sword)) + unpack_hi(hword);
+        }
         // Mask the padding half of the last word when inner_size is odd.
         if (base + w*2 + 1 >= slice_end) {
             ob = 0.0f;
@@ -235,9 +337,21 @@ void main() {
     }
 #else
     for (int i = int(lid); i < uRMSN.inner_size; i += int(stride)) {
-        float x = uintBitsToFloat(in_word(base + i));
+        float x = uintBitsToFloat(in_word(base + i, i, gate_row, gate_ok));
         float wt = uintBitsToFloat(uWeight.data[i]);
-        uOutput.data[base + i] = floatBitsToUint(x * inv_rms * wt);
+        float o = x * inv_rms * wt;
+        if (uRMSN.adaln != 0) {
+            uint sw = mod_ok
+                ? uTableMod.data[mod_row * uRMSN.mod_stride +
+                                 uRMSN.scale_off + i]
+                : 0u;
+            uint hw = mod_ok
+                ? uTableMod.data[mod_row * uRMSN.mod_stride +
+                                 uRMSN.shift_off + i]
+                : 0u;
+            o = o * (1.0 + uintBitsToFloat(sw)) + uintBitsToFloat(hw);
+        }
+        uOutput.data[base + i] = floatBitsToUint(o);
     }
 #endif
 }

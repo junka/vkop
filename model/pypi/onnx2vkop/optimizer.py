@@ -2766,6 +2766,26 @@ class FusionOptimizer(LayoutFusionPasses, ConvFusionPasses,
             )
         )
 
+        # AdaLN modulation into RMSNorm (DiT blocks: MiniMax-H3): the chain
+        #   RMSNorm(x, w) -> FusedElemwise(y * (1 + gather(scale)) +
+        #                                  gather(shift))
+        # where each gather is Gather(axis 0)(Slice(last axis)(table, s, e),
+        # idx), and the residual path Mul(gather(gate), sublayer_out) feeding
+        # RMSNorm(residual=1), fold into ONE RMSNorm (ops/RMSNorm.hpp,
+        # adaln=1[, gate=1]). The [S, H] modulation tensors are never
+        # materialized: the kernel reads the few table rows the index selects.
+        # POST_ELEMWISE because the modulate chain only becomes one
+        # FusedElemwise once fuse_elemwise_chain (60) has run.
+        optimizer.register_pass(
+            PatternBasedFusionPass(
+                "fuse_adaln_rmsnorm",
+                FusionOptimizer.match_fuse_adaln_rmsnorm,
+                FusionOptimizer.fold_fuse_adaln_rmsnorm,
+                priority=56,
+                tier=PassTier.POST_ELEMWISE,
+            )
+        )
+
         # Post-norm residual folding. Needs a single-consumer Add (see the
         # matcher); it is a no-op on pre-norm graphs, which is most of them.
         optimizer.register_pass(

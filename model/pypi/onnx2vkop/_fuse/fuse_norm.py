@@ -974,6 +974,343 @@ class NormFusionPasses:
         dag_model.nodes[fused.name] = fused
         return True
 
+    # ---- AdaLN modulation into RMSNorm (DiT blocks) ----
+    # Folds
+    #     y = RMSNorm(x, w)
+    #     out = y * (1 + scale[row]) + shift[row]
+    # where scale / shift are `Gather(axis=0)(Slice(last axis)(table, s, e),
+    # idx)` rows of a modulation table, and (for the residual path)
+    #     r = gate[row] * sublayer_out
+    #     s = x + r ; y = RMSNorm(s, w)
+    # into ONE RMSNorm with adaln=1 (and gate=1). ops/RMSNorm.hpp reads the
+    # table rows by index itself, so the [S, H] scale/shift/gate tensors are
+    # never materialized. MiniMax-H3: 112 RMSNorms (50 blocks x 2 + norm_out +
+    # refiner), each saving 2-3 gathers of 816 MB and a FusedElemwise/Mul over
+    # them. Runs after fuse_elemwise_chain (60, POST_ELEMWISE tier) so the
+    # modulate chain is one FusedElemwise.
+
+    _ADALN_DTYPE_BY_NAME = {
+        "float32": TensorProto.FLOAT, "float16": TensorProto.FLOAT16,
+        "bfloat16": TensorProto.BFLOAT16, "float64": TensorProto.DOUBLE,
+        "int64": TensorProto.INT64, "int32": TensorProto.INT32,
+    }
+
+    @staticmethod
+    def _adaln_elem_type(dtype):
+        if isinstance(dtype, int):
+            return dtype
+        if isinstance(dtype, str):
+            return FusionOptimizer._ADALN_DTYPE_BY_NAME.get(dtype)
+        return None
+
+    @staticmethod
+    def _adaln_fe_program(fe, y_name):
+        """(scale_name, shift_name) when `fe` computes y * (1 + scale) + shift.
+
+        Evaluates the register program symbolically: three ops, ADD with the
+        scalar 1.0, MUL with the RMSNorm output, ADD with the shift leaf. Both
+        operand orders are accepted.
+        """
+        ops = fe.attributes.get("ops")
+        scalars = fe.attributes.get("scalars")
+        if not ops or len(ops) != 12 or not scalars or len(scalars) != 1:
+            return None
+        try:
+            if float(scalars[0]) != 1.0:
+                return None
+        except (TypeError, ValueError):
+            return None
+        names = [e.get("name") for e in fe.inputs]
+        if len(names) != 4 or y_name not in names:
+            return None
+        y_idx = names.index(y_name)
+        regs = {k: ("in", k) for k in range(len(names))}
+
+        def operand(code):
+            try:
+                c = int(code)
+            except (TypeError, ValueError):
+                return None
+            if c >= 100:
+                return ("scalar", c - 100)
+            return regs.get(c)
+
+        try:
+            words = [tuple(int(v) for v in ops[i:i + 4])
+                     for i in range(0, 12, 4)]
+        except (TypeError, ValueError):
+            return None
+        op, dst, a, b = words[0]
+        ta, tb = operand(a), operand(b)
+        if op != 1 or ta is None or tb is None:
+            return None
+        if not ((ta[0] == "scalar" and tb[0] == "in") or
+                (tb[0] == "scalar" and ta[0] == "in")):
+            return None
+        if (ta[0] == "scalar" and ta[1] != 0) or \
+                (tb[0] == "scalar" and tb[1] != 0):
+            return None
+        one_plus = ("add", ta, tb)
+        regs[dst] = one_plus
+        op, dst2, a, b = words[1]
+        ta, tb = operand(a), operand(b)
+        if op != 3 or ta is None or tb is None:
+            return None
+        if ta == one_plus and tb == ("in", y_idx):
+            pass
+        elif tb == one_plus and ta == ("in", y_idx):
+            pass
+        else:
+            return None
+        prod = ("mul", ("in", y_idx), one_plus)
+        regs[dst2] = prod
+        op, dst, a, b = words[2]
+        ta, tb = operand(a), operand(b)
+        if op != 1 or dst != 0 or ta is None or tb is None:
+            return None
+        if ta == prod and tb[0] == "in":
+            shift_tok = tb
+        elif tb == prod and ta[0] == "in":
+            shift_tok = ta
+        else:
+            return None
+        scale_tok = one_plus[1] if one_plus[1][0] == "in" else one_plus[2]
+        if scale_tok[1] == shift_tok[1]:
+            return None
+        return names[scale_tok[1]], names[shift_tok[1]]
+
+    @staticmethod
+    def _adaln_slice_gather(dag_model, producer, prods, consumers, gnode,
+                            inner):
+        """Decode `Gather(axis=0)(Slice(last axis)(table, s, e), idx)`.
+
+        Returns {gather, slice, table, idx, start, stride} or None. The slice
+        width must equal `inner`, the RMSNorm's normalized width, so the fused
+        kernel reads exactly the columns the gathered tensor carried.
+        """
+        if gnode is None or gnode.op_type != "Gather" or \
+                len(gnode.inputs) != 2 or len(gnode.outputs) != 1:
+            return None
+        try:
+            axis = int(gnode.attributes.get("axis", 0))
+        except (TypeError, ValueError):
+            return None
+        if axis != 0 or not gnode.inputs[1].get("name"):
+            return None
+        idx_name = gnode.inputs[1]["name"]
+        if FusionOptimizer._adaln_elem_type(
+                FusionOptimizer._tensor_dtype(dag_model, idx_name)) != \
+                TensorProto.INT64:
+            return None
+        ishape = FusionOptimizer.tensor_shape(dag_model, prods,
+                                              gnode.inputs[1])
+        if ishape is not None and len(ishape) != 1:
+            return None
+        sl = producer.get(gnode.inputs[0]["name"])
+        if sl is None or sl.op_type != "Slice" or len(sl.outputs) != 1:
+            return None
+        if len(sl.inputs) < 3 or len(sl.inputs) > 5:
+            return None
+        if FusionOptimizer.single_consumer(
+                dag_model, consumers, sl.outputs[0]["name"]) is not gnode:
+            return None
+        if len(sl.inputs) >= 5 and sl.inputs[4].get("name"):
+            st = FusionOptimizer._const_scalar_ints(dag_model, producer, sl,
+                                                    [4])
+            if st is None or st[0] != 1:
+                return None
+        se = FusionOptimizer._const_scalar_ints(dag_model, producer, sl, [1, 2])
+        if se is None:
+            return None
+        start, end = se
+        if len(sl.inputs) >= 4 and sl.inputs[3].get("name"):
+            ax = FusionOptimizer._const_scalar_ints(dag_model, producer, sl,
+                                                    [3])
+            if ax is None or len(ax) != 1:
+                return None
+            a = ax[0]
+            if a < 0:
+                a += 2
+            if a != 1:
+                return None
+        else:
+            return None
+        data = sl.inputs[0]
+        dshape = FusionOptimizer.tensor_shape(dag_model, prods, data)
+        if not dshape or len(dshape) != 2:
+            return None
+        stride = dshape[1]
+        if not isinstance(stride, int) or stride <= 0:
+            return None
+        if start < 0 or end <= start or end > stride or \
+                end - start != inner:
+            return None
+        return {"gather": gnode, "slice": sl, "table": data,
+                "idx": gnode.inputs[1], "start": start, "stride": stride}
+
+    @staticmethod
+    def match_fuse_adaln_rmsnorm(dag_model):
+        producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
+            dag_model)
+        prods = FusionOptimizer.producer_of(dag_model)
+        matches = []
+        for rn in list(dag_model.nodes.values()):
+            if rn.op_type != "RMSNorm" or rn.attributes.get("adaln"):
+                continue
+            if not rn.outputs or len(rn.inputs) < 2:
+                continue
+            try:
+                residual = int(rn.attributes.get("residual", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if residual not in (0, 1):
+                continue
+            if residual and (len(rn.inputs) < 3 or len(rn.outputs) < 2):
+                continue
+            if not residual and len(rn.inputs) != 2:
+                continue
+            yname = rn.outputs[0]["name"]
+            yshape = FusionOptimizer.tensor_shape(dag_model, prods,
+                                                  rn.outputs[0])
+            if not yshape:
+                continue
+            rank = len(yshape)
+            try:
+                axis = int(rn.attributes.get("axis", -1))
+            except (TypeError, ValueError):
+                continue
+            if axis < 0:
+                axis += rank
+            if axis != rank - 1:
+                continue
+            inner = yshape[-1]
+            # ops/RMSNorm.hpp's AdaLN path is the inner_size > 256 (non-short
+            # row) mode.
+            if not isinstance(inner, int) or inner <= 256:
+                continue
+            fe = FusionOptimizer.single_consumer(dag_model, consumers, yname)
+            if fe is None or fe.op_type != "FusedElemwise" or \
+                    len(fe.inputs) != 4 or len(fe.outputs) != 1:
+                continue
+            leaves = FusionOptimizer._adaln_fe_program(fe, yname)
+            if leaves is None:
+                continue
+            scale_name, shift_name = leaves
+            if FusionOptimizer.single_consumer(
+                    dag_model, consumers, scale_name) is not fe or \
+                    FusionOptimizer.single_consumer(
+                        dag_model, consumers, shift_name) is not fe:
+                continue
+            scale = FusionOptimizer._adaln_slice_gather(
+                dag_model, producer, prods, consumers,
+                producer.get(scale_name), inner)
+            if scale is None:
+                continue
+            shift = FusionOptimizer._adaln_slice_gather(
+                dag_model, producer, prods, consumers,
+                producer.get(shift_name), inner)
+            if shift is None or scale["slice"] is shift["slice"]:
+                continue
+            xdtype = FusionOptimizer._adaln_elem_type(
+                FusionOptimizer._tensor_dtype(dag_model, rn.inputs[0]["name"]))
+            tdtype = FusionOptimizer._adaln_elem_type(
+                FusionOptimizer._tensor_dtype(dag_model,
+                                              scale["table"]["name"]))
+            if xdtype is not None and tdtype is not None and \
+                    xdtype != tdtype:
+                continue
+            if tdtype is not None and tdtype not in (
+                    TensorProto.FLOAT, TensorProto.FLOAT16,
+                    TensorProto.BFLOAT16):
+                continue
+
+            gate = None
+            sub = rn.inputs[2] if residual else None
+            mul = None
+            if residual:
+                rnode = producer.get(rn.inputs[2]["name"])
+                if rnode is not None and rnode.op_type == "Mul" and \
+                        len(rnode.inputs) == 2 and len(rnode.outputs) == 1 and \
+                        FusionOptimizer.single_consumer(
+                            dag_model, consumers,
+                            rnode.outputs[0]["name"]) is rn:
+                    cand = None
+                    other = None
+                    for i, e in enumerate(rnode.inputs):
+                        g = FusionOptimizer._adaln_slice_gather(
+                            dag_model, producer, prods, consumers,
+                            producer.get(e["name"]), inner)
+                        if g is not None:
+                            cand = g
+                            other = rnode.inputs[1 - i]
+                            break
+                    if cand is not None and \
+                            FusionOptimizer.single_consumer(
+                                dag_model, consumers,
+                                cand["gather"].outputs[0]["name"]) is rnode:
+                        gdtype = FusionOptimizer._adaln_elem_type(
+                            FusionOptimizer._tensor_dtype(
+                                dag_model, cand["table"]["name"]))
+                        if (gdtype is None or gdtype in (
+                                TensorProto.FLOAT, TensorProto.FLOAT16,
+                                TensorProto.BFLOAT16)) and \
+                                (xdtype is None or gdtype is None or
+                                 gdtype == xdtype):
+                            gate = cand
+                            sub = other
+                            mul = rnode
+            matches.append({
+                "rmsnorm": rn, "fe": fe, "scale": scale, "shift": shift,
+                "gate": gate, "mul": mul, "sub": sub,
+                "residual": residual, "inner": inner,
+            })
+        if matches:
+            print(f"[fuse_adaln_rmsnorm] {len(matches)} modulated RMSNorm "
+                  f"chain(s) ({sum(1 for m in matches if m['gate'])} with a "
+                  f"gated residual)")
+        return matches
+
+    @staticmethod
+    def fold_fuse_adaln_rmsnorm(dag_model, match) -> bool:
+        rn, fe = match["rmsnorm"], match["fe"]
+        scale, shift = match["scale"], match["shift"]
+        gate, mul = match["gate"], match["mul"]
+        if rn.name not in dag_model.nodes or fe.name not in dag_model.nodes:
+            return False
+        attrs = dict(rn.attributes)
+        attrs["adaln"] = 1
+        attrs["shift_off"] = int(shift["start"])
+        attrs["scale_off"] = int(scale["start"])
+        if gate is not None:
+            attrs["gate"] = 1
+            attrs["gate_off"] = int(gate["start"])
+        inputs = [rn.inputs[0], rn.inputs[1]]
+        if match["residual"]:
+            inputs.append(match["sub"] if gate is not None else rn.inputs[2])
+        inputs += [scale["table"], scale["idx"]]
+        if gate is not None:
+            inputs += [gate["table"], gate["idx"]]
+        outputs = [fe.outputs[0]]
+        if match["residual"]:
+            outputs += list(rn.outputs[1:])
+        fused = Node(
+            op_type="RMSNorm",
+            name=rn.name,
+            attributes=attrs,
+            inputs=inputs,
+            outputs=outputs,
+        )
+        dead = [fe, scale["gather"], scale["slice"],
+                shift["gather"], shift["slice"]]
+        if gate is not None:
+            dead += [gate["gather"], gate["slice"], mul]
+        del dag_model.nodes[rn.name]
+        for n in dead:
+            if n is not None:
+                dag_model.nodes.pop(n.name, None)
+        dag_model.nodes[fused.name] = fused
+        return True
+
     @staticmethod
     def match_decomposed_layernorm(dag_model):
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(

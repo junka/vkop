@@ -399,6 +399,115 @@ TEST(Bf16ActivationTest, RMSNormMatchesFp32) {
         << "RMSNorm bf16 worst " << worst;
 }
 
+// AdaLN modulation (converter pass fuse_adaln_rmsnorm, ops/RMSNorm.hpp):
+// out = round(round(x*inv_rms*w) * (1 + scale[row]) + shift[row]); the gate
+// mode takes the sublayer output in place of r and forms round(gate*sub)
+// before the residual add. Both roundings match the unfused chain's stored
+// tensors (RMSNorm -> FusedElemwise; Gather(gate) -> Mul -> Add).
+TEST(Bf16ActivationTest, RMSNormAdaLnMatchesFp32) {
+    Env e;
+    const int rows = 4, d = 528; // inner > 256: the non-short-row AdaLN path
+    const int stride = 6 * d, T = 3;
+    auto i64 = [&](const std::vector<int64_t> &v) {
+        auto t = std::make_shared<Tensor<int64_t>>(
+            std::vector<int>{static_cast<int>(v.size())});
+        t->fillToCPU(v);
+        auto keep = t->data();
+        t->as_storage_buffer(e.dev);
+        t->copyToGPU(e.cmdpool, keep.data());
+        return t;
+    };
+    auto xv = bf16_values(rows * d, 41);
+    auto wv = bf16_values(d, 42);
+    auto tv = bf16_values(T * stride, 43);
+    auto subv = bf16_values(rows * d, 44);
+    auto x = bf16_in(e, {rows, d}, xv);
+    auto w = bf16_in(e, {d}, wv);
+    auto table = bf16_in(e, {T, stride}, tv);
+    auto sub = bf16_in(e, {rows, d}, subv);
+    std::vector<int64_t> iv;
+    for (int r = 0; r < rows; ++r) iv.push_back((r + 1) % T);
+    auto idx = i64(iv);
+    const long shift_off = 0, scale_off = d, gate_off = 2 * d;
+    std::vector<float> got_bf;
+    {
+        // Plain modulated norm: out = y * (1 + scale) + shift.
+        auto y = out<uint16_t>(e, {rows, d}, ElemKind::kBFloat16);
+        auto op = make_op(e, OpType::RMSNORM, 2,
+                          {{"eps", "1e-6"}, {"axis", "-1"},
+                           {"adaln", "1"},
+                           {"shift_off", std::to_string(shift_off)},
+                           {"scale_off", std::to_string(scale_off)}});
+        op->onExecute({x, w, table, idx}, {y}, 0);
+        submit(e, op.get());
+        got_bf = read_bf16(e, y);
+        std::vector<double> ref(rows * d);
+        for (int r = 0; r < rows; ++r) {
+            double ss = 0;
+            for (int i = 0; i < d; ++i) ss += double(xv[r * d + i]) * xv[r * d + i];
+            const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+            const int tr = static_cast<int>(iv[r]);
+            for (int i = 0; i < d; ++i) {
+                double yv = xv[r * d + i] * inv * wv[i];
+                // round y to bf16 like the unfused chain stored it
+                yv = bf16_to_float(float_to_bf16(static_cast<float>(yv)));
+                const double sc = tv[tr * stride + scale_off + i];
+                const double sh = tv[tr * stride + shift_off + i];
+                ref[r * d + i] = yv * (1.0 + sc) + sh;
+            }
+        }
+        double worst = 0;
+        EXPECT_EQ(count_bad(got_bf, ref, 1.2e-2, 2e-3, &worst), 0)
+            << "RMSNorm adaln bf16 worst " << worst;
+    }
+    {
+        // Gated residual norm: s = x + gate * sub, out = norm(s) modulated.
+        auto y = out<uint16_t>(e, {rows, d}, ElemKind::kBFloat16);
+        auto s = out<uint16_t>(e, {rows, d}, ElemKind::kBFloat16);
+        auto op = make_op(e, OpType::RMSNORM, 2,
+                          {{"eps", "1e-6"}, {"axis", "-1"},
+                           {"residual", "1"}, {"adaln", "1"}, {"gate", "1"},
+                           {"shift_off", std::to_string(shift_off)},
+                           {"scale_off", std::to_string(scale_off)},
+                           {"gate_off", std::to_string(gate_off)}});
+        op->onExecute({x, w, sub, table, idx, table, idx}, {y, s}, 0);
+        submit(e, op.get());
+        got_bf = read_bf16(e, y);
+        auto got_s = read_bf16(e, s);
+        std::vector<double> ref(rows * d), ref_s(rows * d);
+        for (int r = 0; r < rows; ++r) {
+            const int tr = static_cast<int>(iv[r]);
+            double ss = 0;
+            for (int i = 0; i < d; ++i) {
+                // r = round(gate * sub); s = round(x + r)
+                const double g = tv[tr * stride + gate_off + i];
+                const float prod = static_cast<float>(g * subv[r * d + i]);
+                const double rv = bf16_to_float(float_to_bf16(prod));
+                const float sum = static_cast<float>(xv[r * d + i] + rv);
+                const double sv = bf16_to_float(float_to_bf16(sum));
+                ref_s[r * d + i] = sv;
+                ss += sv * sv;
+            }
+            const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+            for (int i = 0; i < d; ++i) {
+                double yv = ref_s[r * d + i] * inv * wv[i];
+                yv = bf16_to_float(float_to_bf16(static_cast<float>(yv)));
+                const double sc = tv[tr * stride + scale_off + i];
+                const double sh = tv[tr * stride + shift_off + i];
+                ref[r * d + i] = yv * (1.0 + sc) + sh;
+            }
+        }
+        double worst = 0;
+        // s is the residual the NEXT norm reads: exact rounding only (the
+        // kernel and the reference round the same fp32 product and sum).
+        EXPECT_EQ(count_bad(got_s, ref_s, 0.0, 0.0, &worst), 0)
+            << "RMSNorm gate residual s not exact, worst " << worst;
+        worst = 0;
+        EXPECT_EQ(count_bad(got_bf, ref, 1.5e-2, 2e-3, &worst), 0)
+            << "RMSNorm gate residual mod bf16 worst " << worst;
+    }
+}
+
 TEST(Bf16ActivationTest, SoftmaxMatchesFp32) {
     Env e;
     struct Case {

@@ -1472,6 +1472,75 @@ TEST(BufferRankTest, RMSNormResidual) {
     EXPECT_TRUE(brt_rmsnorm_residual_case<float>({2, 3, 64}, false, 1e-5f));
 }
 
+// RMSNorm adaln=1 / gate=1 (converter pass fuse_adaln_rmsnorm): out =
+// round(round(x*inv_rms*w) * (1 + scale[row]) + shift[row]); gate=1 makes the
+// residual slot a sublayer output: r = round(gate * sub), s = round(x + r).
+// fp32 here (the bf16 cases are in Bf16ActivationTest).
+TEST(BufferRankTest, RMSNormAdaLn) {
+    Dev d;
+    const int rows = 3, H = 512;  // inner > 256: the AdaLN path
+    const int stride = 6 * H, T = 2;
+    auto x = torch::randn({rows, H});
+    auto w = torch::randn({H});
+    auto table = torch::randn({T, stride});
+    auto sub = torch::randn({rows, H}) * 3;
+    std::vector<int64_t> idx_v = {1, 0, 1};
+    auto idx = brt_make_i64(idx_v, {rows});
+
+    auto xi = std::make_shared<Tensor<float>>(std::vector<int>{rows, H});
+    brt_fill(xi, x); brt_upload(xi, d);
+    auto wi = std::make_shared<Tensor<float>>(std::vector<int>{H});
+    brt_fill(wi, w); brt_upload(wi, d);
+    auto ti = std::make_shared<Tensor<float>>(
+        std::vector<int>{T, stride});
+    brt_fill(ti, table); brt_upload(ti, d);
+    auto si = std::make_shared<Tensor<float>>(std::vector<int>{rows, H});
+    brt_fill(si, sub); brt_upload(si, d);
+    brt_upload_i64(idx, d);
+
+    auto scale = table.index_select(0, torch::tensor(idx_v)).narrow(1, H, H);
+    auto shift = table.index_select(0, torch::tensor(idx_v)).narrow(1, 0, H);
+    auto gate = table.index_select(0, torch::tensor(idx_v)).narrow(1, 2 * H, H);
+    auto y0 = x * torch::rsqrt(x.pow(2).mean(-1, true) + 1e-6f) * w;
+    auto ref0 = y0 * (1 + scale) + shift;
+    {
+        auto out0 = brt_make_out<float>({rows, H}, d);
+        auto op = brt_make_op(vkop::ops::OpType::RMSNORM, false,
+                              {{"eps", "1e-6"}, {"axis", "-1"},
+                               {"adaln", "1"},
+                               {"shift_off", "0"},
+                               {"scale_off", std::to_string(H)}},
+                              d);
+        ASSERT_TRUE(op);
+        op->onExecute({xi, wi, ti, idx}, {out0}, 0);
+        brt_run_op(op.get(), d);
+        out0->copyToCPU(d.cmdpool);
+        EXPECT_TRUE(brt_close_to_torch(out0, ref0, 1e-4f, 1e-4f));
+    }
+    {
+        auto s_ref = x + gate * sub;
+        auto y1 = s_ref * torch::rsqrt(s_ref.pow(2).mean(-1, true) + 1e-6f) * w;
+        auto ref1 = y1 * (1 + scale) + shift;
+        auto out0 = brt_make_out<float>({rows, H}, d);
+        auto out1 = brt_make_out<float>({rows, H}, d);
+        auto op = brt_make_op(vkop::ops::OpType::RMSNORM, false,
+                              {{"eps", "1e-6"}, {"axis", "-1"},
+                               {"residual", "1"}, {"adaln", "1"},
+                               {"gate", "1"},
+                               {"shift_off", "0"},
+                               {"scale_off", std::to_string(H)},
+                               {"gate_off", std::to_string(2 * H)}},
+                              d);
+        ASSERT_TRUE(op);
+        op->onExecute({xi, wi, si, ti, idx, ti, idx}, {out0, out1}, 0);
+        brt_run_op(op.get(), d);
+        out0->copyToCPU(d.cmdpool);
+        out1->copyToCPU(d.cmdpool);
+        EXPECT_TRUE(brt_close_to_torch(out1, s_ref, 1e-5f, 1e-5f));
+        EXPECT_TRUE(brt_close_to_torch(out0, ref1, 1e-4f, 1e-4f));
+    }
+}
+
 // =========================================================================
 // MatMul transB — fold Transpose(last-2-swap) into MatMul's B input. The
 // shader reads B[j*K+k] instead of B[k*N+j]. Verified by: MatMul(A, B^T) with

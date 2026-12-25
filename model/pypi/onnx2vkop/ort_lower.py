@@ -713,11 +713,43 @@ class _Lowerer:
 
     def _lower_RMSNorm(self, node, attrs):
         x, w = _tname(node.inputs[0]), _tname(node.inputs[1])
-        if attrs.get("residual"):
+        adaln = bool(int(attrs.get("adaln", 0) or 0))
+        residual = int(attrs.get("residual", 0) or 0)
+        gate = bool(int(attrs.get("gate", 0) or 0))
+        ins = [_tname(t) for t in node.inputs]
+        # AdaLN operand slots (ops/RMSNorm.hpp): a plain norm's table is
+        # input 2 with its index at 3; a residual norm's is 3 with its index
+        # at 4, followed by the optional gate table/index at 5/6.
+        mod_i = 3 if residual else 2
+        mod_idx = ins[mod_i + 1] if adaln else None
+
+        def row_gather(tbl, idx, off):
+            # Row idx[row] of `tbl` at columns [off, off + inner): the fused
+            # kernel's addressing (ops/RMSNorm.hpp).
+            xs = _tshape(node.inputs[0])
+            inner = int(xs[-1]) if xs and len(xs) and \
+                isinstance(xs[-1], (int, np.integer)) and xs[-1] > 0 else None
+            if inner is None:
+                raise LoweringError(
+                    "RMSNorm adaln: input last dim is not static")
+            # Slice hands back an empty name when start == 0 (whole axis):
+            # name a fresh tensor so the Gather has something to read.
+            part = self.slice_(tbl, int(off), int(off) + inner, axis=-1)
+            if not (isinstance(part, str) and part):
+                raise LoweringError("RMSNorm adaln: row slice emitted no "
+                                    "output name")
+            return self.emit("Gather", [part, idx], axis=0)
+
+        if residual:
+            r = ins[2]
+            if gate:
+                # The residual slot holds the sublayer output; the gate row
+                # multiplies it (rounded to the storage dtype, like the Mul).
+                g = row_gather(ins[5], ins[6], attrs.get("gate_off", 0))
+                r = self.emit("Mul", [ins[2], g])
             # fuse_residual_rmsnorm: inputs [a, weight, b], outputs
             # [RMSNorm(a + b), a + b] -- the sum keeps the folded Add's name.
-            x = self.emit("Add", [x, _tname(node.inputs[2])],
-                          _tname(node.outputs[1]))
+            x = self.emit("Add", [x, r], _tname(node.outputs[1]))
         eps = float(attrs.get("eps", 1e-6))
         axis = attrs.get("axis", -1)
         axes = list(axis) if isinstance(axis, (list, tuple)) else [int(axis)]
@@ -726,7 +758,18 @@ class _Lowerer:
         rstd = self.emit("Reciprocal", [self.emit("Sqrt", [
             self.emit("Add", [ms, self.f32(eps)])])])
         y = self.emit("Mul", [x, rstd])
-        self.emit("Mul", [y, w], _tname(node.outputs[0]), name=node.name)
+        if adaln:
+            y = self.emit("Mul", [y, w])
+            scale = row_gather(ins[mod_i], mod_idx,
+                               attrs.get("scale_off", 0))
+            shift = row_gather(ins[mod_i], mod_idx,
+                               attrs.get("shift_off", 0))
+            one = self.f32(1.0)
+            self.emit("Add", [self.emit("Mul", [y, self.emit(
+                "Add", [one, scale])]), shift],
+                _tname(node.outputs[0]), name=node.name)
+        else:
+            self.emit("Mul", [y, w], _tname(node.outputs[0]), name=node.name)
 
     def _lower_LayerNormalization(self, node, attrs):
         ins = [dict(i) for i in node.inputs]
