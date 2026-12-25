@@ -3302,15 +3302,21 @@ TEST(MatMulTest, CudaBridgeWgmmaGates) {
     EXPECT_FALSE(gemm_wgmma_eligible(0, 8, 8));
     EXPECT_FALSE(gemm_wgmma_eligible(8, 0, 8));
     EXPECT_FALSE(gemm_wgmma_eligible(8, 8, 0));
-    // Tiles: 64x64 for M<=64; 64x128 for mid M on wide N; 128x128 for M>384.
+    // Tiles: wave-cost model fitted on H20 (see gemm_wgmma_tile). 64x64 on
+    // small/narrow waves and large M with moderate N; 64x128 on narrow waves
+    // with wide N (64x15104: 42.8 vs 51.1 us); 128x128 on wide N at larger M.
     EXPECT_EQ(gemm_wgmma_tile(16, 2048, 2048), 0);
-    EXPECT_EQ(gemm_wgmma_tile(64, 151936, 2048), 0);
+    EXPECT_EQ(gemm_wgmma_tile(64, 151936, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_tile(64, 65536, 2048), 1); // model tie -> larger tile
+    EXPECT_EQ(gemm_wgmma_tile(64, 15104, 2048), 1);
     EXPECT_EQ(gemm_wgmma_tile(128, 4096, 4096), 0);
     EXPECT_EQ(gemm_wgmma_tile(192, 12288, 2048), 1);
-    EXPECT_EQ(gemm_wgmma_tile(256, 151936, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_tile(256, 151936, 2048), 2);
+    EXPECT_EQ(gemm_wgmma_tile(256, 12288, 2048), 1);
     EXPECT_EQ(gemm_wgmma_tile(384, 2048, 2048), 0);
-    EXPECT_EQ(gemm_wgmma_tile(512, 4096, 4096), 2);
+    EXPECT_EQ(gemm_wgmma_tile(512, 4096, 4096), 0);
     EXPECT_EQ(gemm_wgmma_tile(4096, 151936, 2048), 2);
+    EXPECT_EQ(gemm_wgmma_tile(4096, 4096, 4096), 0);
     // Smem must cover the kernel's kSmemFor: 3 stages + epilogue + 4 KiB.
     EXPECT_GE(gemm_wgmma_smem(0), 3 * (64 * 64 + 64 * 64) * 2 + 64 * 64 * 2);
     EXPECT_GE(gemm_wgmma_smem(1), 3 * (64 * 64 + 128 * 64) * 2 + 2 * 64 * 64 * 2);
@@ -3319,9 +3325,9 @@ TEST(MatMulTest, CudaBridgeWgmmaGates) {
     // Persistent grid is capped by occupancy (3/2/1 CTAs per SM) and by tiles.
     EXPECT_EQ(gemm_wgmma_grid(1, 8, 8, 78), 1);
     EXPECT_EQ(gemm_wgmma_grid(16, 2048, 2048, 78), 32);
-    EXPECT_EQ(gemm_wgmma_grid(64, 151936, 2048, 78), 234);
-    EXPECT_EQ(gemm_wgmma_grid(256, 151936, 2048, 78), 156);
-    EXPECT_EQ(gemm_wgmma_grid(4096, 4096, 4096, 78), 78);
+    EXPECT_EQ(gemm_wgmma_grid(64, 151936, 2048, 78), 156);
+    EXPECT_EQ(gemm_wgmma_grid(256, 151936, 2048, 78), 78);
+    EXPECT_EQ(gemm_wgmma_grid(4096, 4096, 4096, 78), 234);
     EXPECT_EQ(gemm_wgmma_threads(0), 160);
     EXPECT_EQ(gemm_wgmma_threads(1), 160);
     EXPECT_EQ(gemm_wgmma_threads(2), 288);

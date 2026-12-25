@@ -1501,15 +1501,17 @@ struct Fallback {
     void *wg_module = nullptr;
     void *wg_fn[2][2][3] = {}; // [bf16][transb][tile 0=64x64 1=64x128 2=128x128]
     // Small-M transposed entries (C^T = B^T A^T, m64n{MP}k16) keyed
-    // [bf16][transb][MP 8/16/32] and the fp32 plane -> 16-bit C reduce
-    // kernels [f16, bf16]. Same module; null when the cubin lacks them.
+    // [bf16][transb][MP 8/16/32]. Same module; null when the cubin lacks them.
     void *sm_fn[2][2][3] = {};
-    void *sm_red[2] = {};
-    // CUDA-side fp32 [M][N] accumulation plane for the small-M split-K path
-    // (ks > 1). Grow-only; the reduce kernel zeroes it after each launch so it
-    // stays clean at rest and needs no per-launch clear.
+    // CUDA-side fp32 [M][N] accumulation plane and per-output-tile arrival
+    // counters (uint32) for the small-M split-K path (ks > 1). Grow-only; the
+    // last split of each tile converts the tile to 16-bit C and zeroes both
+    // the tile and its counter in the same launch, so both stay clean at rest
+    // and need no per-launch clear.
     unsigned long long plane_va = 0;
     size_t plane_bytes = 0;
+    unsigned long long counter_va = 0;
+    size_t counter_bytes = 0;
     // bf16 cache-less flash dbuf module (ATTN_DBUF=1: cp.async double-buffered
     // K/V + 4/4 warp stagger, 69632 B dynamic smem). Loaded from the embedded
     // dbuf CUBIN when its arch matches, else PTX; optional -- a build without
@@ -2310,9 +2312,8 @@ Fallback *fallback_for(VulkanDevice *dev) {
                                                   f.wg_module,
                                                   kNames[bf][tb][ti]) != 0)
                             f.wg_fn[bf][tb][ti] = nullptr;
-            // Small-M transposed entries + their split-K reduce kernels. An
-            // older cubin without them leaves the table null and the small-M
-            // route declines to the main tiles.
+            // Small-M transposed entries. An older cubin without them leaves
+            // the table null and the small-M route declines to the main tiles.
             static const char *kSmNames[2][2][3] = {
                 {{"vkop_wgmma_sm_f16_8", "vkop_wgmma_sm_f16_16",
                   "vkop_wgmma_sm_f16_32"},
@@ -2329,12 +2330,6 @@ Fallback *fallback_for(VulkanDevice *dev) {
                                                   f.wg_module,
                                                   kSmNames[bf][tb][mi]) != 0)
                             f.sm_fn[bf][tb][mi] = nullptr;
-            static const char *kRedNames[2] = {"vkop_wgmma_sm_reduce_f16",
-                                               "vkop_wgmma_sm_reduce_bf16"};
-            for (int i = 0; i < 2; ++i)
-                if (s.module_get_function(&f.sm_red[i], f.wg_module,
-                                          kRedNames[i]) != 0)
-                    f.sm_red[i] = nullptr;
         }
     }
     // bf16 cache-less flash dbuf module: OPTIONAL and independent of the GEMM
@@ -3085,8 +3080,9 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g) {
 //   * Three main tiles (64x64 / 64x128 / 128x128) picked by gemm_wgmma_tile,
 //     plus small-M transposed tiles (C^T = B^T A^T, m64n{MP}k16, MP 8/16/32)
 //     for gemm_wgmma_small shapes. The small-M tile takes split-K (KS 1..8):
-//     KS>1 atomicAdds fp32 partials into a bridge-owned CUDA plane and a
-//     reduce kernel converts it to 16-bit C and zeroes it again.
+//     KS>1 atomicAdds fp32 partials into a bridge-owned CUDA plane, and the
+//     last split of each output tile converts its tile to 16-bit C and zeroes
+//     the tile and its arrival counter (single launch; no reduce kernel).
 //   * The kernel's TMA maps clamp at M/N/K bounds (no tail): the map dims are
 //     the EXACT logical extents, boxes are the tile extents.
 //   * Tensor maps (main): A [K,M] box {64,BM}; B [N][K] [K,N] box {64,BN} or
@@ -3110,8 +3106,8 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
         return false;
     CudaShim &s = cuda_shim();
     // Small-M transposed tile vs the main 64/128-row tiles. The small-M route
-    // takes split-K; a split needs the CUDA-side accumulation plane and the
-    // reduce kernel. If the small entries are absent from the cubin (older
+    // takes split-K; a split needs the CUDA-side accumulation plane and
+    // arrival counters. If the small entries are absent from the cubin (older
     // blob) a ks==1 shape falls through to the main tile, a split-K shape
     // declines.
     const int tb_idx = g.trans_b ? 1 : 0;
@@ -3122,14 +3118,15 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
         mpidx = mp == 8 ? 0 : (mp == 16 ? 1 : 2);
         if (!f->sm_fn[bf ? 1 : 0][tb_idx][mpidx] ||
             (g.ks > 1 &&
-             (!f->sm_red[bf ? 1 : 0] || !s.mem_alloc || !s.memset_d8 ||
-              !s.mem_free))) {
+             (!s.mem_alloc || !s.memset_d8 || !s.mem_free))) {
             if (g.ks == 1)
                 small = false;
             else
                 return false;
         }
     }
+    int sm_count = 0;
+    s.get_attr(&sm_count, 16 /*MULTIPROCESSOR_COUNT*/, 0);
     int tile = 0;
     void *fn = nullptr;
     if (small) {
@@ -3137,7 +3134,7 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
     } else {
         if (g.ks != 1)
             return false;
-        tile = gemm_wgmma_tile(g.M, g.N, g.K);
+        tile = gemm_wgmma_tile(g.M, g.N, g.K, sm_count);
         fn = f->wg_fn[bf ? 1 : 0][tb_idx][tile];
         if (!fn)
             return false;
@@ -3279,53 +3276,66 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
         s.func_set_attr(fn, 8 /*MAX_DYNAMIC_SHARED_SIZE_BYTES*/, smem);
         int M = g.M, N = g.N, K = g.K, sm = smem;
         int KS = small ? (g.ks < 1 ? 1 : g.ks) : 1;
-        // Small-M split-K plane: a persistent CUDA-side fp32 [M][N] buffer
-        // (grown on demand; the reduce kernel zeroes it after each launch, so
-        // it is always clean when the next launch starts). The memset below
-        // runs on the NULL stream and blocks the host until it completes; it
-        // only ever runs on (re)allocation. Growing while an async launch may
-        // still be reading the old plane drains the stream first.
-        unsigned long long plane = 0;
-        bool reduce = small && KS > 1;
-        if (reduce) {
+        // Small-M split-K plane and arrival counters: persistent CUDA-side
+        // buffers (grown on demand). The last split of each output tile
+        // converts the tile from the fp32 plane to 16-bit C and zeroes the
+        // tile and its counter in the same launch, so both are always clean
+        // when the next launch starts. The memset below runs on the NULL
+        // stream and blocks the host until it completes; it only ever runs on
+        // (re)allocation. Growing while an async launch may still be reading
+        // the old buffers drains the stream first.
+        unsigned long long plane = 0, counter = 0;
+        bool split = small && KS > 1;
+        if (split) {
             const size_t need = (size_t)g.M * (size_t)g.N * sizeof(float);
-            if (f->plane_bytes < need) {
+            const size_t gM = (size_t)((g.M + mp - 1) / mp);
+            const size_t gN = (size_t)((g.N + 63) / 64);
+            const size_t need_c = gM * gN * sizeof(unsigned int);
+            const bool grow_p = f->plane_bytes < need;
+            const bool grow_c = f->counter_bytes < need_c;
+            if (grow_p || grow_c) {
                 if (async && s.stream_synchronize)
                     s.stream_synchronize(f->stream);
                 else
                     s.ctx_synchronize();
-                if (f->plane_va) {
-                    if (s.mem_free)
-                        s.mem_free(f->plane_va);
-                    f->plane_va = 0;
-                    f->plane_bytes = 0;
-                }
-                unsigned long long pva = 0;
-                if (s.mem_alloc(&pva, need) != 0 || !pva ||
-                    s.memset_d8(pva, 0, need) != 0) {
-                    if (pva && s.mem_free)
-                        s.mem_free(pva);
+                auto alloc_zero = [&](size_t bytes, unsigned long long *dst,
+                                      size_t *dst_bytes) -> bool {
+                    unsigned long long va = 0;
+                    if (s.mem_alloc(&va, bytes) != 0 || !va ||
+                        s.memset_d8(va, 0, bytes) != 0) {
+                        if (va && s.mem_free)
+                            s.mem_free(va);
+                        return false;
+                    }
+                    if (*dst && s.mem_free)
+                        s.mem_free(*dst);
+                    *dst = va;
+                    *dst_bytes = bytes;
+                    return true;
+                };
+                if ((grow_c && !alloc_zero(need_c, &f->counter_va,
+                                           &f->counter_bytes)) ||
+                    (grow_p && !alloc_zero(need, &f->plane_va,
+                                           &f->plane_bytes))) {
                     cleanup();
                     return false;
                 }
                 // Ensure the zeroing is complete before any stream uses it.
                 s.ctx_synchronize();
-                f->plane_va = pva;
-                f->plane_bytes = need;
             }
             plane = f->plane_va;
+            counter = f->counter_va;
         }
         unsigned long long pcb = pc, pch = pc;
         void *params_main[] = {(void *)&ta, (void *)&tb, (void *)&td,
                                (void *)&M,  (void *)&N,  (void *)&K,
                                (void *)&sm};
-        void *params_small[] = {(void *)&ta,   (void *)&tb,   (void *)&td,
-                                (void *)&plane, (void *)&pcb, (void *)&pch,
-                                (void *)&M,    (void *)&N,    (void *)&K,
-                                (void *)&KS,   (void *)&sm};
+        void *params_small[] = {(void *)&ta,      (void *)&tb,   (void *)&td,
+                                (void *)&plane,   (void *)&counter,
+                                (void *)&pcb,     (void *)&pch,
+                                (void *)&M,       (void *)&N,    (void *)&K,
+                                (void *)&KS,      (void *)&sm};
         void **params = small ? params_small : params_main;
-        int sm_count = 0;
-        s.get_attr(&sm_count, 16 /*MULTIPROCESSOR_COUNT*/, 0);
         int grid, gy = 1, gz = 1;
         if (small) {
             if (KS > 1) {
@@ -3369,37 +3379,6 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
                         "mp=%d grid=%dx%dx%d smem=%d)\n",
                         lr, tile, (int)small, mp, grid, gy, gz, smem);
             return false;
-        }
-        if (reduce) {
-            // Same stream as the GEMM: implicitly ordered behind it. Writes
-            // 16-bit C and zeroes the plane for the next launch.
-            const long long total = (long long)M * (long long)N;
-            int rb = total < 256 ? (int)(((total + 31) / 32) * 32) : 256;
-            if (rb < 32)
-                rb = 32;
-            int rg = (int)((total + rb - 1) / rb);
-            if (rg > 512)
-                rg = 512;
-            unsigned long long cptr = pc;
-            void *rparams[] = {(void *)&plane, (void *)&cptr, (void *)&M,
-                               (void *)&N};
-            int rr = s.launch(f->sm_red[bf ? 1 : 0], (unsigned)rg, 1, 1,
-                              (unsigned)rb, 1, 1, 0,
-                              async ? f->stream : nullptr, rparams, nullptr);
-            if (rr != 0) {
-                // The GEMM may already have accumulated into the plane: drain
-                // and clear it so the next split-K launch starts clean.
-                if (async && s.stream_synchronize)
-                    s.stream_synchronize(f->stream);
-                else
-                    s.ctx_synchronize();
-                s.memset_d8(f->plane_va, 0, f->plane_bytes);
-                cleanup();
-                if (diag)
-                    fprintf(stderr, "[cuda] wgmma reduce launch failed %d\n",
-                            rr);
-                return false;
-            }
         }
         if (async) {
             enqueued = true;

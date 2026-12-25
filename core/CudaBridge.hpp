@@ -252,25 +252,70 @@ inline bool gemm_wgmma_eligible(int M, int N, int K) {
     return (N % 8) == 0 && (K % 8) == 0;
 }
 
-// Tile choice, fitted on H20 (bench of the probe tiles, in-process sweeps):
-//   tile 0  64x64    occ 3 CTAs/SM (234 blocks on 78 SMs): wins small M
-//                   (M<=64 is 25-35% faster than 64x128: more blocks fill the
-//                   device and the tiny A tile) and stays the pick through
-//                   M=384 for N<8192 (twice the tiles of 64x128).
-//   tile 1  64x128   occ 2 CTAs/SM (156 blocks): the mid-M, wide-N pick
-//                   (M=128..384, N>=8192: M=256 N=151936 1236 vs 1288 us,
-//                   M=192 N=12288 81 vs 91 us).
-//   tile 2  128x128  occ 1 CTA/SM (78 blocks): large M (M>384), where the 2x
-//                   lower A traffic wins (M=4096 N=151936 19.2 vs 21.0 ms).
-inline int gemm_wgmma_tile(int M, int N, int K) {
-    (void)K;
+// Tile choice: a small wave-cost model fitted on H20 over 46 shapes
+// (M=64..4096, N=1024..151936, K=2048..6144; 3 probe tiles benchmarked each).
+// The persistent kernel caps its grid at 78 * occ blocks (3/2/1 CTAs/SM), so
+// each tile's cost is dominated by the number of waves ceil(ntiles / cap),
+// the active CTAs per SM in the tail wave, and a per-tile epilogue term; the
+// model reproduces 42/47 measured winners at 2.4% mean error (the current
+// regression rule lost 267% over the same set, e.g. 64x18944 tile64 54.6 vs
+// 64x128 42.9 us and 4096^3 tile128 1061 vs tile64 1002 us).
+//   tile 0  64x64    occ 3 CTAs/SM (234 blocks): full-wave rate 1.78 TF/s/SM,
+//                    tail-wave rate 1.24 (single-CTA) / 1.78 (2-CTA). Best
+//                    when its extra waves are nearly empty, and on large M
+//                    with moderate N (4096^3 137.2 TF/s vs 129.6 for 128x128).
+//   tile 1  64x128   occ 2 CTAs/SM (156 blocks): 1.54 (1-CTA) / 1.76 TF/s/SM.
+//                    Wins narrow waves with wide N (64x15104 42.8 vs 51.1 us;
+//                    M=128..384 N=151936).
+//   tile 2  128x128  occ 1 CTA/SM (78 blocks): 1.77 TF/s/SM. Wins large M with
+//                    wide N (4096x151936 18.7 vs 20.5 ms; 1024x151936 4.68 vs
+//                    5.11 ms).
+// The rates and grid cap are per SM (fitted on the 78-SM H20); pass the
+// device's SM count so the wave model scales to other Hopper parts.
+inline int gemm_wgmma_tile(int M, int N, int K, int sm = 78) {
     if (M <= 0 || N <= 0)
         return 0;
-    if (M <= 64)
-        return 0;
-    if (M <= 384)
-        return (N >= 8192 && M >= 160) ? 1 : 0;
-    return 2;
+    static const int kBM[3] = {64, 64, 128};
+    static const int kBN[3] = {64, 128, 128};
+    static const int kOcc[3] = {3, 2, 1};
+    // Per-CTA rate at c active CTAs per SM (TF/s); entries past occ unused.
+    static const double kRate[3][3] = {
+        {1.23961, 1.78097, 1.78961}, {1.54481, 1.75905, 0.0}, {1.77443, 0, 0}};
+    // Per-tile epilogue overhead (us) and fixed launch/latency term (us).
+    static const double kEpi[3] = {0.62359, 0.55650, 0.74897};
+    const double kLat = 2.39085;
+    const int sms = sm > 0 ? sm : 78;
+    // Iterate from the largest tile down and keep only strict improvements:
+    // exact/near model ties (64x151936, 64x65536) then go to the larger
+    // tile, which measured faster on the wide-N tie (309 vs 316 us).
+    int best = 2;
+    double best_us = 0.0;
+    bool have = false;
+    for (int ti = 2; ti >= 0; --ti) {
+        const int bm = kBM[ti], bn = kBN[ti], occ = kOcc[ti];
+        const long long gM = (M + bm - 1) / bm;
+        const long long gN = (N + bn - 1) / bn;
+        const long long nt = gM * gN;
+        const long long cap = (long long)sms * occ;
+        const long long nb = nt < cap ? nt : cap;
+        const long long q = nt / nb, r = nt % nb;
+        const int cb = (int)((nb + sms - 1) / sms);
+        const int e = r > 0 ? (int)((r + sms - 1) / sms) : 0;
+        if (e > cb)
+            continue;
+        const double wt = 2.0 * bm * bn * (double)K * 1e-12; // TFLOP
+        double us = kLat + kEpi[ti] * (double)(q * cb + e);
+        if (q > 0)
+            us += (double)(q * cb) * wt * 1e6 / kRate[ti][cb - 1];
+        if (e > 0)
+            us += (double)e * wt * 1e6 / kRate[ti][e - 1];
+        if (!have || us < best_us * (1.0 - 1e-4)) {
+            have = true;
+            best_us = us;
+            best = ti;
+        }
+    }
+    return best;
 }
 
 // Dynamic shared bytes of each tile (must match gemm_wgmma.cu's kSmemFor):
@@ -290,7 +335,7 @@ inline int gemm_wgmma_threads(int tile) {
     return (tile == 2 ? 2 : 1) * 128 + 32;
 }
 inline int gemm_wgmma_grid(int M, int N, int K, int sm) {
-    const int tile = gemm_wgmma_tile(M, N, K);
+    const int tile = gemm_wgmma_tile(M, N, K, sm);
     const int bm = tile == 2 ? 128 : 64;
     const int bn = tile == 0 ? 64 : 128;
     const int ntiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);

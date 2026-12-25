@@ -32,9 +32,10 @@
 // tiles pad M=9..32 2-7x and stream B at ~30-70 TF/s; a shape C^T = B^T A^T with
 // the N tile as wgmma's 64 rows and the M tile as its MP columns (m64n{MP}k16)
 // reads B once per 64 N columns with no M padding. MP is 8, 16 or 32; KS>1
-// splits accumulate into an fp32 plane with atomicAdd and a separate tiny
-// reduce kernel writes the 16-bit C and zeroes the plane (no serial counter
-// chain -- on 16x1024x2048 KS=4 7.6 us vs 11.9 us serial).
+// splits accumulate into an fp32 plane with atomicAdd. Each output tile has an
+// arrival counter: the last split to arrive converts that tile to 16-bit C and
+// zeroes it, so the split-K path is a single launch (no serial counter spin on
+// the splits that run first).
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda/atomic>
@@ -543,8 +544,9 @@ VKOP_WGMMA_SMALL_DEF(64, bf16)
 template <int MP, bool TRANSP, bool BF>
 __device__ __forceinline__ void wgmma_small_body(
     const CUtensorMap &tA, const CUtensorMap &tB, const CUtensorMap &tD,
-    float *__restrict__ Plane, __nv_bfloat16 *__restrict__ Cb,
-    __half *__restrict__ Ch, int M, int N, int K, int KS, int smem_size) {
+    float *__restrict__ Plane, unsigned int *__restrict__ Counter,
+    __nv_bfloat16 *__restrict__ Cb, __half *__restrict__ Ch, int M, int N,
+    int K, int KS, int smem_size) {
     using E = typename std::conditional<BF, __nv_bfloat16, __half>::type;
     // 4 stages + 1 KiB alignment slack: 5 CTAs/SM for MP<=16 on H20 (measured
     // fastest for the transposed tiles; 3 stages drops 12% on wide N, 5 stages
@@ -570,6 +572,7 @@ __device__ __forceinline__ void wgmma_small_body(
 
     __shared__ __align__(8) uint64_t full_bar[kSmStages];
     __shared__ __align__(8) uint64_t empty_bar[kSmStages];
+    __shared__ int last_flag;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -721,24 +724,24 @@ __device__ __forceinline__ void wgmma_small_body(
         // Write accumulator into epi[MP][64] (row = M local, col = N local).
         const int ar = tm * MP;
         const int bc = tn * 64;
-        asm volatile("bar.sync 1, 128;\n" ::: "memory");
-        for (int g = 0; g < MP / 8; ++g) {
-            int ml = 2 * m0 + 8 * g;
-            const float v0 = acc[4 * g + 0], v1 = acc[4 * g + 1];
-            const float v2 = acc[4 * g + 2], v3 = acc[4 * g + 3];
-            if constexpr (BF) {
-                epi[ml * 64 + t_row0] = __float2bfloat16(v0);
-                epi[(ml + 1) * 64 + t_row0] = __float2bfloat16(v1);
-                epi[ml * 64 + t_row0 + 8] = __float2bfloat16(v2);
-                epi[(ml + 1) * 64 + t_row0 + 8] = __float2bfloat16(v3);
-            } else {
-                epi[ml * 64 + t_row0] = __float2half(v0);
-                epi[(ml + 1) * 64 + t_row0] = __float2half(v1);
-                epi[ml * 64 + t_row0 + 8] = __float2half(v2);
-                epi[(ml + 1) * 64 + t_row0 + 8] = __float2half(v3);
-            }
-        }
         if (KS_ == 1) {
+            asm volatile("bar.sync 1, 128;\n" ::: "memory");
+            for (int g = 0; g < MP / 8; ++g) {
+                int ml = 2 * m0 + 8 * g;
+                const float v0 = acc[4 * g + 0], v1 = acc[4 * g + 1];
+                const float v2 = acc[4 * g + 2], v3 = acc[4 * g + 3];
+                if constexpr (BF) {
+                    epi[ml * 64 + t_row0] = __float2bfloat16(v0);
+                    epi[(ml + 1) * 64 + t_row0] = __float2bfloat16(v1);
+                    epi[ml * 64 + t_row0 + 8] = __float2bfloat16(v2);
+                    epi[(ml + 1) * 64 + t_row0 + 8] = __float2bfloat16(v3);
+                } else {
+                    epi[ml * 64 + t_row0] = __float2half(v0);
+                    epi[(ml + 1) * 64 + t_row0] = __float2half(v1);
+                    epi[ml * 64 + t_row0 + 8] = __float2half(v2);
+                    epi[(ml + 1) * 64 + t_row0 + 8] = __float2half(v3);
+                }
+            }
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             asm volatile("bar.sync 1, 128;\n" ::: "memory");
             if (tid == 0) {
@@ -749,9 +752,10 @@ __device__ __forceinline__ void wgmma_small_body(
             asm volatile("bar.sync 1, 128;\n" ::: "memory");
         } else {
             // Split-K partial: atomicAdd the fp32 accumulators into the plane.
-            // A separate reduce kernel (below) converts plane -> 16-bit C and
-            // zeroes the plane for the next launch, so the splits never
-            // serialize on a counter.
+            // Each output tile has an arrival counter; the last split converts
+            // its tile from the fp32 plane to 16-bit C and zeroes the tile
+            // (and the counter), so the plane is clean again for the next
+            // launch without a second reduce kernel.
             for (int g = 0; g < MP / 8; ++g) {
                 const int ml = 2 * m0 + 8 * g;
                 const int r0 = ar + ml, r1 = ar + ml + 1;
@@ -767,22 +771,80 @@ __device__ __forceinline__ void wgmma_small_body(
                 if (r1 < M && c1_ < N)
                     atomicAdd(&Plane[(size_t)r1 * N + c1_], v3);
             }
+            __threadfence();
+            asm volatile("bar.sync 1, 128;\n" ::: "memory");
+            if (tid == 0) {
+                const unsigned old = atomicAdd(&Counter[tl0], 1u);
+                last_flag = (old == (unsigned)(KS_ - 1)) ? 1 : 0;
+            }
+            asm volatile("bar.sync 1, 128;\n" ::: "memory");
+            if (last_flag) {
+                __threadfence();
+                // Plane channel: 4 cols per thread (float4). N % 8 == 0 and
+                // C/D are imported at allocation roots, so Plane rows and C
+                // rows are 16-byte aligned at every col multiple of 4.
+                constexpr int kVec = MP * 16; // MP*64 / 4
+                for (int vi = tid; vi < kVec; vi += 128) {
+                    const int lr = vi >> 4, lc = (vi & 15) << 2;
+                    const int rr = ar + lr;
+                    if (rr >= M)
+                        continue;
+                    const int cc = bc + lc;
+                    if (cc + 3 < N) {
+                        const size_t off = (size_t)rr * N + cc;
+                        const float4 v = __ldcg(
+                            reinterpret_cast<const float4 *>(&Plane[off]));
+                        *reinterpret_cast<float4 *>(&Plane[off]) =
+                            make_float4(0.f, 0.f, 0.f, 0.f);
+                        if constexpr (BF) {
+                            __nv_bfloat162 h0 =
+                                __floats2bfloat162_rn(v.x, v.y);
+                            __nv_bfloat162 h1 =
+                                __floats2bfloat162_rn(v.z, v.w);
+                            uint2 u;
+                            u.x = *reinterpret_cast<unsigned *>(&h0);
+                            u.y = *reinterpret_cast<unsigned *>(&h1);
+                            *reinterpret_cast<uint2 *>(&Cb[off]) = u;
+                        } else {
+                            __half2 h0 = __floats2half2_rn(v.x, v.y);
+                            __half2 h1 = __floats2half2_rn(v.z, v.w);
+                            uint2 u;
+                            u.x = *reinterpret_cast<unsigned *>(&h0);
+                            u.y = *reinterpret_cast<unsigned *>(&h1);
+                            *reinterpret_cast<uint2 *>(&Ch[off]) = u;
+                        }
+                    } else {
+                        for (int k = 0; k < 4 && cc + k < N; ++k) {
+                            const size_t off = (size_t)rr * N + cc + k;
+                            const float v = __ldcg(&Plane[off]);
+                            Plane[off] = 0.f;
+                            if constexpr (BF)
+                                Cb[off] = __float2bfloat16(v);
+                            else
+                                Ch[off] = __float2half(v);
+                        }
+                    }
+                }
+                asm volatile("bar.sync 1, 128;\n" ::: "memory");
+                if (tid == 0)
+                    atomicExch(&Counter[tl0], 0u);
+            }
         }
     }
 }
 
 // Entry points: one per (dtype, B layout, MP). Same signature shape as the
-// main entries plus a Plane pointer for the KS>1 atomic split path (unused
-// when KS==1) and the raw C pointers the reduce kernel writes through.
+// main entries plus the split-K fp32 plane and its per-output-tile arrival
+// counters (unused when KS==1) and the raw C pointers the last split writes.
 #define VKOP_WGMMA_SMALL_ENTRY(NAME, MP, TRANSP, BF)                          \
     extern "C" __global__ void __launch_bounds__(160)                         \
         NAME(const __grid_constant__ CUtensorMap tA,                          \
              const __grid_constant__ CUtensorMap tB,                          \
              const __grid_constant__ CUtensorMap tD, float *Plane,            \
-             __nv_bfloat16 *Cb, __half *Ch, int M, int N, int K, int KS,      \
-             int smem_size) {                                                 \
-        wgmma_small_body<MP, TRANSP, BF>(tA, tB, tD, Plane, Cb, Ch, M, N, K,  \
-                                         KS, smem_size);                      \
+             unsigned int *Counter, __nv_bfloat16 *Cb, __half *Ch, int M,     \
+             int N, int K, int KS, int smem_size) {                           \
+        wgmma_small_body<MP, TRANSP, BF>(tA, tB, tD, Plane, Counter, Cb, Ch,  \
+                                         M, N, K, KS, smem_size);             \
     }
 #define VKOP_WGMMA_SMALL_MP(MP)                                               \
     VKOP_WGMMA_SMALL_ENTRY(vkop_wgmma_sm_f16_##MP, MP, false, false)          \
@@ -794,35 +856,6 @@ VKOP_WGMMA_SMALL_MP(16)
 VKOP_WGMMA_SMALL_MP(32)
 #undef VKOP_WGMMA_SMALL_MP
 #undef VKOP_WGMMA_SMALL_ENTRY
-
-// fp32 plane -> 16-bit C and zero the plane for the next launch. One launch
-// after the split-K GEMM on the same stream (implicitly ordered).
-template <bool BF>
-__device__ __forceinline__ void wgmma_small_reduce_body(
-    float *__restrict__ Plane, __nv_bfloat16 *__restrict__ Cb,
-    __half *__restrict__ Ch, int M, int N) {
-    using E = typename std::conditional<BF, __nv_bfloat16, __half>::type;
-    E *C = BF ? reinterpret_cast<E *>(Cb) : reinterpret_cast<E *>(Ch);
-    const size_t total = (size_t)M * N;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (size_t)gridDim.x * blockDim.x) {
-        float v = Plane[i];
-        Plane[i] = 0.f;
-        if constexpr (BF)
-            C[i] = __float2bfloat16(v);
-        else
-            C[i] = __float2half(v);
-    }
-}
-extern "C" __global__ void vkop_wgmma_sm_reduce_f16(float *Plane, __half *C,
-                                                    int M, int N) {
-    wgmma_small_reduce_body<false>(Plane, nullptr, C, M, N);
-}
-extern "C" __global__ void vkop_wgmma_sm_reduce_bf16(float *Plane,
-                                                     __nv_bfloat16 *C, int M,
-                                                     int N) {
-    wgmma_small_reduce_body<true>(Plane, C, nullptr, M, N);
-}
 
 #else
 // Non-sm_90a builds (or host pass) get an empty translation unit: no cubin is
