@@ -3466,7 +3466,10 @@ __device__ __forceinline__ void gemm_nib_body(
     const int a_row0 = tid / (BK / 8);
     const int a_chunk = tid % (BK / 8);
     const int a_c8 = a_chunk * 8;
-    const int a_sc = swz_chunk(a_chunk, a_row0) * 8;
+    // Same 16-bit swizzle as gemm16_body (swz_a16/swz_b16, fragment key
+    // lane&7): the old swz_chunk keyed on row&3 collided 2-way on every
+    // ldmatrix (ncu: 21.7M/44.7M shared-ld wavefronts were bank conflicts).
+    const int a_sc = swz_a16(a_chunk, a_row0) * 8;
     const int a_sbase = a_row0 * BK + a_sc;
     const int a_sstride = ((WARPS * 32) / (BK / 8)) * BK;
     const size_t a_gstride = (size_t)((WARPS * 32) / (BK / 8)) * K;
@@ -3568,7 +3571,7 @@ __device__ __forceinline__ void gemm_nib_body(
             (void)scb;
             (void)grp_cur;
             const unsigned char *src0 = raw + r0 * (BN / 2) + c * 4;
-            E *dst0 = dst + r0 * BN + swz_chunk(c, r0) * 8;
+            E *dst0 = dst + r0 * BN + swz_b16(c, r0) * 8;
 #pragma unroll
             for (int i = 0; i < D_ITERS; i++) {
                 const unsigned pk = *reinterpret_cast<const unsigned *>(
@@ -3590,7 +3593,7 @@ __device__ __forceinline__ void gemm_nib_body(
                 (size_t)grp * N * FMT::kScaleElem + (size_t)col * FMT::kScaleElem;
             float s[8];
             FMT::scale8(scb + sc_off, gscale, s);
-            const int c2 = swz_chunk(c, r);
+            const int c2 = swz_b16(c, r);
             *reinterpret_cast<uint4 *>(dst + r * BN + c2 * 8) =
                 deq_nib8<FMT, E>(src, s);
         }
@@ -3602,18 +3605,18 @@ __device__ __forceinline__ void gemm_nib_body(
         cpa_commit();
     }
 
-    const int a3 = (lane & 15) & 3;
+    const int a3 = (lane & 15) & 7;
     unsigned rowA[MT];
 #pragma unroll
     for (int mt = 0; mt < MT; mt++)
         rowA[mt] = (unsigned)(wm * WTM + mt * 16 + (lane & 15)) * BK;
     const unsigned colAbase = (unsigned)(lane >> 4);
-    const int b3 = (lane & 15) & 3;
+    const int b3 = (lane & 15) & 7;
     unsigned colB[NT];
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
         int chunk = wn * (WTN / 8) + nt;
-        colB[nt] = (unsigned)swz_chunk(chunk, b3) * 8;
+        colB[nt] = (unsigned)swz_b16(chunk, b3) * 8;
     }
     const unsigned rowB0 = (unsigned)(lane & 15) * BN;
 
@@ -3623,7 +3626,7 @@ __device__ __forceinline__ void gemm_nib_body(
         unsigned a[2][MT][4], b[2][NT][2];
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
-            unsigned sc = swz_chunk((int)colAbase + 0, a3) * 8;
+            unsigned sc = swz_a16((int)colAbase + 0, a3) * 8;
             ldsm_x4(a[0][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
         }
 #pragma unroll
@@ -3648,7 +3651,7 @@ __device__ __forceinline__ void gemm_nib_body(
                 const int k1 = k16 + 1;
 #pragma unroll
                 for (int mt = 0; mt < MT; mt++) {
-                    unsigned sc = swz_chunk((int)colAbase + 2 * k1, a3) * 8;
+                    unsigned sc = swz_a16((int)colAbase + 2 * k1, a3) * 8;
                     ldsm_x4(a[nxt][mt], smem_u32(sA) + oA + rowA[mt] * 2 + sc * 2);
                 }
 #pragma unroll
