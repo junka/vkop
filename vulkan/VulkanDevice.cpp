@@ -2301,6 +2301,7 @@ bool VulkanDevice::createLogicalDevice(
     if (m_support_external_fd_ && m_support_timeline_semaphore_ &&
         (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
          std::getenv("VKOP_CUDA_TCGEN05") != nullptr ||
+         std::getenv("VKOP_CUDA_WGMMA") != nullptr ||
          std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr)) {
         auto get_props = reinterpret_cast<
             PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
@@ -2340,16 +2341,17 @@ bool VulkanDevice::createLogicalDevice(
     // exportable allocation itself costs a plain Vulkan route (the fallback
     // otherwise conflates that with the dmabuf-import read penalty).
     //
-    // VKOP_CUDA_TCGEN05 belongs in this list for the same reason
-    // VKOP_CUDA_FALLBACK does: the tcgen05 route imports A/B/D by dmabuf and
-    // declines when allocate_exportable() is false. Leaving it out made
-    // VKOP_CUDA_TCGEN05 a switch that could not turn the route on by itself --
-    // it silently required a second env var, exactly the hidden-dependency trap
-    // the route's own gate comment warns about.
+    // VKOP_CUDA_TCGEN05 and VKOP_CUDA_WGMMA belong in this list for the same
+    // reason VKOP_CUDA_FALLBACK does: those routes import A/B/D by dmabuf and
+    // decline when allocate_exportable() is false. Leaving them out made each
+    // a switch that could not turn the route on by itself -- it silently
+    // required a second env var, exactly the hidden-dependency trap the
+    // route's own gate comment warns about.
     m_allocate_exportable_ =
         m_support_external_fd_ &&
         (std::getenv("VKOP_CUDA_FALLBACK") != nullptr ||
          std::getenv("VKOP_CUDA_TCGEN05") != nullptr ||
+         std::getenv("VKOP_CUDA_WGMMA") != nullptr ||
          std::getenv("VKOP_CUDA_EXPORTABLE") != nullptr);
     // Choose the export handle type by what the driver actually reports, not
     // by the extension list. VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT

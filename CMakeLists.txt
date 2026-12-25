@@ -3061,6 +3061,64 @@ if(VKOP_CUDA_BRIDGE)
         message(STATUS "tcgen05 GEMM: not built (set "
                        "VKOP_CUDA_ARCH_TCGEN05=sm_101a to enable)")
     endif()
+    # sm_90a TMA + wgmma fp16/bf16 GEMM (gemm_wgmma.cu): a CUBIN for a Hopper
+    # target, like the tcgen05 arm above. wgmma is architecture-specific (the
+    # 'a' suffix), and -arch=sm_90a alone emits the generic .target sm_90 image
+    # that ptxas rejects for wgmma.fence; -gencode arch=compute_90a,code=sm_90a
+    # is the accepted spelling. VKOP_CUDA_ARCH_WGMMA must name sm_90a; when it
+    # is unset nothing is built and VKOP_CUDA_WGMMA_CUBIN_H stays undefined, so
+    # CudaBridge compiles its stubs and the route is never offered. The runtime
+    # half of the gate is an exact cc 9.0 match + VKOP_CUDA_WGMMA.
+    if(VKOP_CUDA_ARCH_WGMMA)
+        set(VKOP_CUDA_WGMMA_CUBIN
+            ${CMAKE_CURRENT_BINARY_DIR}/gemm_wgmma.cubin)
+        set(VKOP_CUDA_WGMMA_CUBIN_H
+            ${CMAKE_CURRENT_BINARY_DIR}/gemm_wgmma_cubin.h)
+        set(VKOP_CUDA_WGMMA_SRC
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/gemm_wgmma.cu)
+        string(REGEX MATCH "sm_([0-9]+)" _wgmma_arch_m ${VKOP_CUDA_ARCH_WGMMA})
+        if(NOT _wgmma_arch_m)
+            message(FATAL_ERROR
+                "VKOP_CUDA_ARCH_WGMMA ('${VKOP_CUDA_ARCH_WGMMA}') is not "
+                "an sm_<digits> target.")
+        endif()
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_WGMMA_CUBIN}
+            COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17
+                    -gencode arch=compute_${CMAKE_MATCH_1}a,code=sm_${CMAKE_MATCH_1}a
+                    ${VKOP_CUDA_INCLUDE_FLAGS}
+                    -o ${VKOP_CUDA_WGMMA_CUBIN} ${VKOP_CUDA_WGMMA_SRC}
+            DEPENDS ${VKOP_CUDA_WGMMA_SRC}
+            COMMENT "Compiling the wgmma GEMM to SASS (${VKOP_CUDA_ARCH_WGMMA})"
+        )
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_WGMMA_CUBIN_H}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+                    --input ${VKOP_CUDA_WGMMA_CUBIN}
+                    --output ${VKOP_CUDA_WGMMA_CUBIN_H}
+                    --array kWgmmaCubin
+                    --size kWgmmaCubinSize
+            DEPENDS ${VKOP_CUDA_WGMMA_CUBIN}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+            COMMENT "Embedding the wgmma CUBIN as a C header"
+        )
+        add_custom_target(cuda_wgmma DEPENDS ${VKOP_CUDA_WGMMA_CUBIN_H})
+        add_dependencies(vkop cuda_wgmma)
+        # Exact-arch gate: sm_90a code is specific to cc 9.0 (not 9.x family).
+        math(EXPR VKOP_CUDA_WGMMA_CC "${CMAKE_MATCH_1} / 10")
+        math(EXPR VKOP_CUDA_WGMMA_CC_MINOR "${CMAKE_MATCH_1} % 10")
+        target_compile_definitions(vkop PRIVATE
+            "VKOP_CUDA_WGMMA_CUBIN_H=\"${VKOP_CUDA_WGMMA_CUBIN_H}\""
+            VKOP_CUDA_WGMMA_CC=${VKOP_CUDA_WGMMA_CC}
+            VKOP_CUDA_WGMMA_CC_MINOR=${VKOP_CUDA_WGMMA_CC_MINOR})
+        message(STATUS "wgmma GEMM: SASS for ${VKOP_CUDA_ARCH_WGMMA}"
+                       " (gate: cc ${VKOP_CUDA_WGMMA_CC}."
+                       "${VKOP_CUDA_WGMMA_CC_MINOR} exactly)")
+    else()
+        message(STATUS "wgmma GEMM: not built (set "
+                       "VKOP_CUDA_ARCH_WGMMA=sm_90a to enable)")
+    endif()
     target_include_directories(vkop PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     # PUBLIC, not PRIVATE: ops/Matmul.hpp switches on VKOP_CUDA_BRIDGE to pick
     # CudaBridge.hpp's real declarations over its inline stubs, and every

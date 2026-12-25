@@ -6496,8 +6496,24 @@ class MatMulBuffer : public BufferFactory {
         // is the small-grid band -- the byte arm already uses split-K there.
         // Keep the one shape that gained (an M tail stays ks=1 for this arm:
         // unmeasured, and the one-shape rule was fitted without one).
+        // The sm_90a wgmma route (dense 16-bit) accepts shapes the cp.async
+        // tile cannot (any M, N%8, K%8) and is chosen before the split-K plan;
+        // when it will run the cp.async eligibility check is irrelevant. Small
+        // M shapes take the transposed small-M tile, which has its own split-K
+        // schedule (gemm_wgmma_small_ks: 1/4/8) accumulating into a bridge-
+        // owned CUDA fp32 plane; larger shapes use the main tiles (ks == 1).
+        const bool wgmma_ok =
+            dense16 && !col_bias_ && !swiglu_ && n_ops == 2 &&
+            cuda::gemm_wgmma_eligible(rows, n, k) &&
+            cuda::wgmma_available(m_dev_.get());
+        const bool wgmma_small_ok =
+            wgmma_ok && cuda::gemm_wgmma_small(rows, n, k);
         const bool m_tail = (rows % 128) != 0;
-        if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
+        if (wgmma_small_ok) {
+            ks = cuda::gemm_wgmma_small_ks(rows, n, k);
+        } else if (wgmma_ok) {
+            // ks stays 1: the main wgmma tiles have no split-K.
+        } else if (s8x8_ok && !m_tail && blocks1 == 2 && (k / 128) % 2 == 0) ks = 2;
         // fp8 x fp8 runs the 4-warp 128x64 kernel at 2 CTAs/SM and has its own
         // wave-cost fit (T uses N/64 tiles and both arms' BK=64 K tile);
         // the f16 model is fitted for the 128x128 dense bytes.
@@ -6505,7 +6521,8 @@ class MatMulBuffer : public BufferFactory {
             ks = cuda::gemm_f8x8_split_k(rows, n, k, transB_, cuda_sm);
         else if (!s8x8_ok)
             ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots_env, cuda_sm);
-        if (!cuda::gemm_f16_eligible(rows, n, k, ks, f8x8_ok ? 64 : 128))
+        if (!wgmma_ok &&
+            !cuda::gemm_f16_eligible(rows, n, k, ks, f8x8_ok ? 64 : 128))
             return false;
 
         cuda::GemmF16 g;
@@ -6638,7 +6655,7 @@ class MatMulBuffer : public BufferFactory {
             if (!g.scale) return false;
         }
 
-        if (ks > 1) {
+        if (ks > 1 && !wgmma_small_ok) {
             // Fused split-K (single launch): `ws` starts with one uint32
             // counter per output tile, ceil(M/128)*(N/128) words, which each
             // split's epilogue bumps and its last split resets to 0, so a
@@ -6651,6 +6668,8 @@ class MatMulBuffer : public BufferFactory {
             // See gemm_f16_ws_bytes in CudaBridge.hpp. Must be DEVICE-LOCAL
             // (the kernel spins on acquire loads of the counters). Grow-only
             // across rounds; only a new allocation needs a synchronous zero.
+            // (The small-M wgmma split-K keeps its accumulation plane on the
+            // CUDA side, so it needs no Vulkan workspace.)
             const bool quantized = !dense16;
             const size_t ws_bytes = cuda::gemm_f16_ws_bytes(
                 rows, n, ks, quantized, f8x8_ok ? 64 : 128,
@@ -6708,8 +6727,34 @@ class MatMulBuffer : public BufferFactory {
             via_tcgen05 = cuda::gemm_tcgen05(dev, g);
             g.a_buf = g.b_buf = g.c_buf = nullptr;
         }
+        // sm_90a TMA+wgmma (Hopper) next: dense 16-bit, either B layout, any M,
+        // N/K multiples of 8. Main tiles are ks==1; the small-M transposed tile
+        // takes its own split-K (ks 1..8, accumulated in the bridge's CUDA
+        // fp32 plane). It runs on the same libcuda context and handoff as
+        // tcgen05 and covers the small-M and large-M shapes at cuBLAS-level
+        // throughput (the cp.async kernel is ~2x slower on H20).
+        bool via_wgmma = false;
+        if (!via_tcgen05 && wgmma_ok) {
+            g.a_buf = a;
+            g.b_buf = b;
+            g.c_buf = c;
+            via_wgmma = cuda::gemm_wgmma(dev, g);
+            g.a_buf = g.b_buf = g.c_buf = nullptr;
+            // The shape passed gemm_wgmma_eligible but not necessarily the
+            // cp.async tile's stricter N%128/K%32: if the wgmma launch declined
+            // (e.g. module load or map encode failure) do not fall through to
+            // a kernel that cannot address it -- let the caller pick Vulkan.
+            if (!via_wgmma && !cuda::gemm_f16_eligible(rows, n, k, 1, 128))
+                return false;
+            if (!via_wgmma && wgmma_small_ok) {
+                // Small-M split-K had no Vulkan workspace; drop to ks == 1
+                // for the cp.async route (which also has no small-M tile).
+                ks = 1;
+                g.ks = 1;
+            }
+        }
         bool via_fallback = false;
-        if (!via_tcgen05 && ks == 1 && dense16 &&
+        if (!via_tcgen05 && !via_wgmma && ks == 1 && dense16 &&
             cuda::fallback_available(dev)) {
             g.a_buf = a;
             g.b_buf = b;
@@ -6717,7 +6762,7 @@ class MatMulBuffer : public BufferFactory {
             via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/2);
             g.a_buf = g.b_buf = g.c_buf = nullptr;
         }
-        if (!via_fallback && !via_tcgen05) {
+        if (!via_fallback && !via_tcgen05 && !via_wgmma) {
             cuda::gemm_f16(dev, g, cmd);
             // The kernel reads A/B and writes C through raw BDA inside the op's
             // own recording, so the surrounding dispatches see it as one more
@@ -6747,6 +6792,9 @@ class MatMulBuffer : public BufferFactory {
         char tag[32];
         if (via_tcgen05)
             snprintf(tag, sizeof(tag), "%s_tc", base);
+        else if (via_wgmma)
+            snprintf(tag, sizeof(tag), wgmma_small_ok ? "%s_wgs" : "%s_wg",
+                     base);
         else if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
         else if (tb_ok || (f8x8 && transB_))

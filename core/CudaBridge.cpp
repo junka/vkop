@@ -79,6 +79,12 @@
 #ifdef VKOP_CUDA_TCGEN05_CUBIN_H
 #include VKOP_CUDA_TCGEN05_CUBIN_H
 #endif
+// The sm_90a TMA + wgmma blob, when this build produced one (CUBIN, arch-locked
+// to cc 9.0 like tcgen05; wgmma is architecture-specific). Absent unless CMake
+// was given VKOP_CUDA_ARCH_WGMMA=sm_90a.
+#ifdef VKOP_CUDA_WGMMA_CUBIN_H
+#include VKOP_CUDA_WGMMA_CUBIN_H
+#endif
 
 namespace vkop {
 namespace cuda {
@@ -248,6 +254,15 @@ const void *tcgen05_cubin_data() { return kTcgen05Cubin; }
 #else
 bool tcgen05_blob_present() { return false; }
 const void *tcgen05_cubin_data() { return nullptr; }
+#endif
+
+// The wgmma SASS blob accessor (same optional pattern as tcgen05 above).
+#ifdef VKOP_CUDA_WGMMA_CUBIN_H
+bool wgmma_blob_present() { return kWgmmaCubinSize > 0; }
+const void *wgmma_cubin_data() { return kWgmmaCubin; }
+#else
+bool wgmma_blob_present() { return false; }
+const void *wgmma_cubin_data() { return nullptr; }
 #endif
 
 // Opt-in, and off by default: the identity-layout, single-stage TMA kernel is
@@ -1176,6 +1191,13 @@ struct CudaShim {
     int (*mem_unmap)(unsigned long long, unsigned long long) = nullptr;
     int (*mem_release)(unsigned long long) = nullptr;
     int (*address_free)(unsigned long long, unsigned long long) = nullptr;
+    // Plain CUDA allocation for the small-M wgmma split-K accumulation plane
+    // (the kernel atomicAdds fp32 into it and its reduce pass zeroes it again
+    // after converting to C). Optional: only the small-M split-K arm needs
+    // them; a driver without cuMemAlloc simply declines split-K there.
+    int (*mem_alloc)(unsigned long long *, size_t) = nullptr;
+    int (*mem_free)(unsigned long long) = nullptr;
+    int (*memset_d8)(unsigned long long, unsigned char, size_t) = nullptr;
 
     template <class T> void get(void *lib, T &fn, const char *name) {
         fn = reinterpret_cast<T>(dlsym(lib, name));
@@ -1317,6 +1339,19 @@ CudaShim &cuda_shim() {
         s->get(lib, s->mem_unmap, "cuMemUnmap");
         s->get(lib, s->mem_release, "cuMemRelease");
         s->get(lib, s->address_free, "cuMemAddressFree");
+        // Optional, like launch_ex: only the small-M wgmma split-K plane
+        // allocates CUDA-side memory; a miss leaves those pointers null and
+        // the split-K arm declines (ks==1 small-M and every other route are
+        // unaffected).
+        s->get_opt(lib, s->mem_alloc, "cuMemAlloc_v2");
+        if (!s->mem_alloc)
+            s->get_opt(lib, s->mem_alloc, "cuMemAlloc");
+        s->get_opt(lib, s->mem_free, "cuMemFree_v2");
+        if (!s->mem_free)
+            s->get_opt(lib, s->mem_free, "cuMemFree");
+        s->get_opt(lib, s->memset_d8, "cuMemsetD8_v2");
+        if (!s->memset_d8)
+            s->get_opt(lib, s->memset_d8, "cuMemsetD8");
         return s;
     }();
     return *sh;
@@ -1433,6 +1468,20 @@ struct Fallback {
     void *tc_module = nullptr;
     void *tc_f16 = nullptr;
     void *tc_bf16 = nullptr;
+    // sm_90a TMA + wgmma module (fp16/bf16, [K][N] and [N][K], 3 tiles).
+    // Optional like tcgen05: null when the build embedded no sm_90a cubin.
+    void *wg_module = nullptr;
+    void *wg_fn[2][2][3] = {}; // [bf16][transb][tile 0=64x64 1=64x128 2=128x128]
+    // Small-M transposed entries (C^T = B^T A^T, m64n{MP}k16) keyed
+    // [bf16][transb][MP 8/16/32] and the fp32 plane -> 16-bit C reduce
+    // kernels [f16, bf16]. Same module; null when the cubin lacks them.
+    void *sm_fn[2][2][3] = {};
+    void *sm_red[2] = {};
+    // CUDA-side fp32 [M][N] accumulation plane for the small-M split-K path
+    // (ks > 1). Grow-only; the reduce kernel zeroes it after each launch so it
+    // stays clean at rest and needs no per-launch clear.
+    unsigned long long plane_va = 0;
+    size_t plane_bytes = 0;
     // bf16 cache-less flash dbuf module (ATTN_DBUF=1: cp.async double-buffered
     // K/V + 4/4 warp stagger, 69632 B dynamic smem). Loaded from the embedded
     // dbuf CUBIN when its arch matches, else PTX; optional -- a build without
@@ -1723,6 +1772,64 @@ bool tcgen05_available(VulkanDevice *dev) {
 // gemm_tcgen05_eligible and tcgen05_l2_swizzle are inline in the header: they
 // are pure arithmetic, and keeping them there means one definition for every
 // build (see the comment at their definitions).
+
+bool wgmma_available(VulkanDevice *dev) {
+    // Opt-in like tcgen05, and for the same reason: a new kernel whose shape
+    // range is narrow and whose cuBLAS-level speed advantage is measured on
+    // Hopper only. VKOP_CUDA_WGMMA=0/absent leaves every other route untouched
+    // and never touches libcuda for this arm.
+    static const bool want = [] {
+        const char *e = std::getenv("VKOP_CUDA_WGMMA");
+        return e && e[0] != '0';
+    }();
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!want)
+        return false;
+#ifdef VKOP_CUDA_WGMMA_CUBIN_H
+    if (!dev || !dev->is_support_cuda_kernel_launch()) {
+        if (diag)
+            fprintf(stderr, "[cuda] wgmma decline: dev=%d cuda_kernel_launch=%d\n",
+                    dev != nullptr,
+                    dev ? (int)dev->is_support_cuda_kernel_launch() : -1);
+        return false;
+    }
+    TmaShim &s = tma_shim();
+    // Exact arch match: wgmma is sm_90a-only ('a' drops the family
+    // compatibility plain sm_90 keeps). Ampere/Ada/Blackwell fail here.
+#ifndef VKOP_CUDA_WGMMA_CC
+#error "VKOP_CUDA_WGMMA_CUBIN_H is defined without VKOP_CUDA_WGMMA_CC"
+#endif
+    if (!s.ok || s.cc_major != VKOP_CUDA_WGMMA_CC ||
+        s.cc_minor != VKOP_CUDA_WGMMA_CC_MINOR) {
+        if (diag)
+            fprintf(stderr, "[cuda] wgmma decline: shim=%d cc=%d.%d want=%d.%d\n",
+                    (int)s.ok, s.cc_major, s.cc_minor, VKOP_CUDA_WGMMA_CC,
+                    VKOP_CUDA_WGMMA_CC_MINOR);
+        return false;
+    }
+    // Same libcuda launch path as tcgen05 (smem > 48 KiB needs a libcuda
+    // context, and dmabuf import needs exportable allocations). Deliberately
+    // not gated on VKOP_CUDA_FALLBACK: VKOP_CUDA_WGMMA is its own opt-in.
+    CudaShim &cs = cuda_shim();
+    if (!dev->is_support_external_fd() || !dev->allocate_exportable() ||
+        !cs.ok || !cs.launch_ex || !cs.get_attr || !cs.encode) {
+        if (diag)
+            fprintf(stderr,
+                    "[cuda] wgmma decline: ext_fd=%d exportable=%d shim=%d "
+                    "launch_ex=%d get_attr=%d encode=%d\n",
+                    dev->is_support_external_fd(), dev->allocate_exportable(),
+                    (int)cs.ok, (int)(cs.launch_ex != nullptr),
+                    (int)(cs.get_attr != nullptr), (int)(cs.encode != nullptr));
+        return false;
+    }
+    return true;
+#else
+    (void)dev;
+    if (diag)
+        fprintf(stderr, "[cuda] wgmma decline: no cubin in this build\n");
+    return false;
+#endif
+}
 
 void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     Module *m = module_for(dev);
@@ -2144,6 +2251,54 @@ Fallback *fallback_for(VulkanDevice *dev) {
             // fp16-only (Elm = half_t). bf16 has no entry yet, so it stays
             // null and tc_handle() declines it below.
             f.tc_bf16 = nullptr;
+        }
+    }
+    // wgmma module: OPTIONAL like tcgen05 above. 12 entry points, one per
+    // (dtype, B layout, tile). Any failure leaves the table null and the route
+    // declines; the cp.async fallback and every other arm are unaffected.
+    if (wgmma_blob_present()) {
+        if (s.module_load_data(&f.wg_module, wgmma_cubin_data()) == 0) {
+            static const char *kNames[2][2][3] = {
+                {{"vkop_wgmma_f16_64", "vkop_wgmma_f16_64x128",
+                  "vkop_wgmma_f16_128"},
+                 {"vkop_wgmma_f16_tb_64", "vkop_wgmma_f16_tb_64x128",
+                  "vkop_wgmma_f16_tb_128"}},
+                {{"vkop_wgmma_bf16_64", "vkop_wgmma_bf16_64x128",
+                  "vkop_wgmma_bf16_128"},
+                 {"vkop_wgmma_bf16_tb_64", "vkop_wgmma_bf16_tb_64x128",
+                  "vkop_wgmma_bf16_tb_128"}}};
+            for (int bf = 0; bf < 2; ++bf)
+                for (int tb = 0; tb < 2; ++tb)
+                    for (int ti = 0; ti < 3; ++ti)
+                        if (s.module_get_function(&f.wg_fn[bf][tb][ti],
+                                                  f.wg_module,
+                                                  kNames[bf][tb][ti]) != 0)
+                            f.wg_fn[bf][tb][ti] = nullptr;
+            // Small-M transposed entries + their split-K reduce kernels. An
+            // older cubin without them leaves the table null and the small-M
+            // route declines to the main tiles.
+            static const char *kSmNames[2][2][3] = {
+                {{"vkop_wgmma_sm_f16_8", "vkop_wgmma_sm_f16_16",
+                  "vkop_wgmma_sm_f16_32"},
+                 {"vkop_wgmma_sm_f16_tb_8", "vkop_wgmma_sm_f16_tb_16",
+                  "vkop_wgmma_sm_f16_tb_32"}},
+                {{"vkop_wgmma_sm_bf16_8", "vkop_wgmma_sm_bf16_16",
+                  "vkop_wgmma_sm_bf16_32"},
+                 {"vkop_wgmma_sm_bf16_tb_8", "vkop_wgmma_sm_bf16_tb_16",
+                  "vkop_wgmma_sm_bf16_tb_32"}}};
+            for (int bf = 0; bf < 2; ++bf)
+                for (int tb = 0; tb < 2; ++tb)
+                    for (int mi = 0; mi < 3; ++mi)
+                        if (s.module_get_function(&f.sm_fn[bf][tb][mi],
+                                                  f.wg_module,
+                                                  kSmNames[bf][tb][mi]) != 0)
+                            f.sm_fn[bf][tb][mi] = nullptr;
+            static const char *kRedNames[2] = {"vkop_wgmma_sm_reduce_f16",
+                                               "vkop_wgmma_sm_reduce_bf16"};
+            for (int i = 0; i < 2; ++i)
+                if (s.module_get_function(&f.sm_red[i], f.wg_module,
+                                          kRedNames[i]) != 0)
+                    f.sm_red[i] = nullptr;
         }
     }
     // bf16 cache-less flash dbuf module: OPTIONAL and independent of the GEMM
@@ -2873,6 +3028,435 @@ bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g) {
                     // The hook already overwrote graph_prev_sem with what we
                     // return, so the closed segment must be ordered on the
                     // host before recording continues.
+                    host_wait(after, after_val);
+                    done = false;
+                    return;
+                }
+                host_wait(after, after_val);
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+            });
+    } else {
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+    }
+    return done;
+}
+
+// ---- sm_90a TMA + wgmma (Hopper) route ------------------------------------
+//
+// Same libcuda context and dmabuf-import / async handoff contract as
+// gemm_tcgen05 above. Differences:
+//   * B may be [K][N] or [N][K]; the cubin has entries for both layouts.
+//   * Three main tiles (64x64 / 64x128 / 128x128) picked by gemm_wgmma_tile,
+//     plus small-M transposed tiles (C^T = B^T A^T, m64n{MP}k16, MP 8/16/32)
+//     for gemm_wgmma_small shapes. The small-M tile takes split-K (KS 1..8):
+//     KS>1 atomicAdds fp32 partials into a bridge-owned CUDA plane and a
+//     reduce kernel converts it to 16-bit C and zeroes it again.
+//   * The kernel's TMA maps clamp at M/N/K bounds (no tail): the map dims are
+//     the EXACT logical extents, boxes are the tile extents.
+//   * Tensor maps (main): A [K,M] box {64,BM}; B [N][K] [K,N] box {64,BN} or
+//     B [K][N] [N,K] box {64,64} (N-major chunks); D [N,M] box {64,64}
+//     SWIZZLE_NONE. Small-M: A [K,M] box {64,MP}; B box {64,64} either layout;
+//     D [N,M] box {64,MP} (the transposed output tile). Data type FLOAT16=6 /
+//     BFLOAT16=9, SWIZZLE_128B=3.
+bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!wgmma_available(dev))
+        return false;
+    const bool bf = g.dtype == GemmDType::kBF16;
+    if (g.dtype != GemmDType::kF16 && g.dtype != GemmDType::kBF16)
+        return false;
+    if (!gemm_wgmma_eligible(g.M, g.N, g.K))
+        return false;
+    if (!g.a_buf || !g.b_buf || !g.c_buf)
+        return false;
+    Fallback *f = fallback_for(dev);
+    if (!f)
+        return false;
+    CudaShim &s = cuda_shim();
+    // Small-M transposed tile vs the main 64/128-row tiles. The small-M route
+    // takes split-K; a split needs the CUDA-side accumulation plane and the
+    // reduce kernel. If the small entries are absent from the cubin (older
+    // blob) a ks==1 shape falls through to the main tile, a split-K shape
+    // declines.
+    const int tb_idx = g.trans_b ? 1 : 0;
+    bool small = gemm_wgmma_small(g.M, g.N, g.K) && g.ks >= 1 && g.ks <= 8;
+    int mp = 0, mpidx = -1;
+    if (small) {
+        mp = gemm_wgmma_small_mp(g.M);
+        mpidx = mp == 8 ? 0 : (mp == 16 ? 1 : 2);
+        if (!f->sm_fn[bf ? 1 : 0][tb_idx][mpidx] ||
+            (g.ks > 1 &&
+             (!f->sm_red[bf ? 1 : 0] || !s.mem_alloc || !s.memset_d8 ||
+              !s.mem_free))) {
+            if (g.ks == 1)
+                small = false;
+            else
+                return false;
+        }
+    }
+    int tile = 0;
+    void *fn = nullptr;
+    if (small) {
+        fn = f->sm_fn[bf ? 1 : 0][tb_idx][mpidx];
+    } else {
+        if (g.ks != 1)
+            return false;
+        tile = gemm_wgmma_tile(g.M, g.N, g.K);
+        fn = f->wg_fn[bf ? 1 : 0][tb_idx][tile];
+        if (!fn)
+            return false;
+    }
+    const int BM = tile == 2 ? 128 : 64;
+    const int BN = tile == 0 ? 64 : 128;
+    const int smem = small ? gemm_wgmma_small_smem(mp) : gemm_wgmma_smem(tile);
+    const int threads = small ? 160 : gemm_wgmma_threads(tile);
+
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (s.ctx_set_current(f->ctx) != 0)
+            return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
+        auto ti0 = std::chrono::steady_clock::now();
+        // Import operands zero-copy. A view's offset is added to the imported
+        // root pointer (dmabuf_fd exports the root allocation).
+        Imported ia, ib, ic;
+        unsigned long long pa = 0, pb = 0, pc = 0;
+        auto import_one = [&](const std::shared_ptr<VulkanBuffer> &b,
+                              unsigned long long bytes, Imported *out,
+                              unsigned long long *ptr) -> bool {
+            if (!b) return false;
+            const int fd = b->getMemoryFd();
+            if (fd < 0) return false;
+            auto root = b;
+            while (root->parent()) root = root->parent();
+            const unsigned long long full = (unsigned long long)root->getSize();
+            const unsigned long long off = (unsigned long long)b->abs_offset();
+            const bool ok = cuda_import_fd(fd, full, out, s);
+            close(fd);
+            if (!ok) return false;
+            *ptr = out->devptr + off;
+            (void)bytes;
+            return true;
+        };
+        // The B import size differs by layout: [N][K] vs [K][N] are the same
+        // element count, so one expression covers both.
+        bool ok = import_one(g.a_buf, (unsigned long long)(size_t)g.M * g.K * 2,
+                             &ia, &pa) &&
+                  import_one(g.b_buf, (unsigned long long)(size_t)g.K * g.N * 2,
+                             &ib, &pb) &&
+                  import_one(g.c_buf, (unsigned long long)(size_t)g.M * g.N * 2,
+                             &ic, &pc);
+        if (!ok) {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+            return false;
+        }
+        auto release_all = [&]() {
+            cuda_release(ia, s);
+            cuda_release(ib, s);
+            cuda_release(ic, s);
+        };
+        CuTensorMap ta{}, tb{}, td{};
+        unsigned st[2] = {1, 1};
+        bool enc_ok = false;
+        if (s.encode) {
+            const int type = bf ? 9 : 6;
+            // The A map's inner box is the M tile: BM (64/128) on the main
+            // tiles, MP (8/16/32) on the small-M transposed tile. D's box is
+            // {N:64, M:MBox}.
+            const unsigned mbox = small ? (unsigned)mp : (unsigned)BM;
+            unsigned long long ga[2] = {(unsigned long long)g.K,
+                                        (unsigned long long)g.M};
+            unsigned long long sa[1] = {(unsigned long long)g.K * 2};
+            unsigned ba[2] = {64u, mbox};
+            unsigned long long gd[2] = {(unsigned long long)g.N,
+                                        (unsigned long long)g.M};
+            unsigned long long sd[1] = {(unsigned long long)g.N * 2};
+            unsigned bd[2] = {64u, small ? mbox : 64u};
+            bool b_ok;
+            if (g.trans_b) {
+                // B [N][K] K-major: box {K:64, N:BN} (main) / {K:64, N:64}
+                // (small; the wgmma A operand is one 64-row N chunk).
+                unsigned long long gb[2] = {(unsigned long long)g.K,
+                                            (unsigned long long)g.N};
+                unsigned long long sb[1] = {(unsigned long long)g.K * 2};
+                unsigned bb[2] = {64u, small ? 64u : (unsigned)BN};
+                b_ok = s.encode(&tb, type, 2, (void *)pb, gb, sb, bb, st, 0,
+                                3, 2, 0) == 0;
+            } else {
+                // B [K][N] N-major: box {N:64, K:64} loaded per 64-col chunk.
+                unsigned long long gb[2] = {(unsigned long long)g.N,
+                                            (unsigned long long)g.K};
+                unsigned long long sb[1] = {(unsigned long long)g.N * 2};
+                unsigned bb[2] = {64u, 64u};
+                b_ok = s.encode(&tb, type, 2, (void *)pb, gb, sb, bb, st, 0,
+                                3, 2, 0) == 0;
+            }
+            enc_ok = s.encode(&ta, type, 2, (void *)pa, ga, sa, ba, st, 0, 3,
+                              2, 0) == 0 &&
+                     b_ok &&
+                     s.encode(&td, type, 2, (void *)pc, gd, sd, bd, st, 0, 0,
+                              2, 0) == 0;
+        }
+        if (!enc_ok) {
+            release_all();
+            if (diag)
+                fprintf(stderr,
+                        "[cuda] wgmma decline: tensor-map encode failed\n");
+            return false;
+        }
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0)
+                        close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+        s.func_set_attr(fn, 8 /*MAX_DYNAMIC_SHARED_SIZE_BYTES*/, smem);
+        int M = g.M, N = g.N, K = g.K, sm = smem;
+        int KS = small ? (g.ks < 1 ? 1 : g.ks) : 1;
+        // Small-M split-K plane: a persistent CUDA-side fp32 [M][N] buffer
+        // (grown on demand; the reduce kernel zeroes it after each launch, so
+        // it is always clean when the next launch starts). The memset below
+        // runs on the NULL stream and blocks the host until it completes; it
+        // only ever runs on (re)allocation. Growing while an async launch may
+        // still be reading the old plane drains the stream first.
+        unsigned long long plane = 0;
+        bool reduce = small && KS > 1;
+        if (reduce) {
+            const size_t need = (size_t)g.M * (size_t)g.N * sizeof(float);
+            if (f->plane_bytes < need) {
+                if (async && s.stream_synchronize)
+                    s.stream_synchronize(f->stream);
+                else
+                    s.ctx_synchronize();
+                if (f->plane_va) {
+                    if (s.mem_free)
+                        s.mem_free(f->plane_va);
+                    f->plane_va = 0;
+                    f->plane_bytes = 0;
+                }
+                unsigned long long pva = 0;
+                if (s.mem_alloc(&pva, need) != 0 || !pva ||
+                    s.memset_d8(pva, 0, need) != 0) {
+                    if (pva && s.mem_free)
+                        s.mem_free(pva);
+                    cleanup();
+                    return false;
+                }
+                // Ensure the zeroing is complete before any stream uses it.
+                s.ctx_synchronize();
+                f->plane_va = pva;
+                f->plane_bytes = need;
+            }
+            plane = f->plane_va;
+        }
+        unsigned long long pcb = pc, pch = pc;
+        void *params_main[] = {(void *)&ta, (void *)&tb, (void *)&td,
+                               (void *)&M,  (void *)&N,  (void *)&K,
+                               (void *)&sm};
+        void *params_small[] = {(void *)&ta,   (void *)&tb,   (void *)&td,
+                                (void *)&plane, (void *)&pcb, (void *)&pch,
+                                (void *)&M,    (void *)&N,    (void *)&K,
+                                (void *)&KS,   (void *)&sm};
+        void **params = small ? params_small : params_main;
+        int sm_count = 0;
+        s.get_attr(&sm_count, 16 /*MULTIPROCESSOR_COUNT*/, 0);
+        int grid, gy = 1, gz = 1;
+        if (small) {
+            if (KS > 1) {
+                grid = (g.N + 63) / 64;
+                gy = (g.M + mp - 1) / mp;
+                gz = KS;
+            } else {
+                const int ntiles = gemm_wgmma_small_tiles(g.M, g.N, mp);
+                const int cap = (sm_count > 0 ? sm_count : 78) *
+                                gemm_wgmma_small_occ(mp);
+                grid = ntiles < cap ? ntiles : cap;
+            }
+        } else {
+            grid = gemm_wgmma_grid(g.M, g.N, g.K, sm_count);
+        }
+        CuLaunchConfig cfg{};
+        cfg.gridDimX = (unsigned)grid;
+        cfg.gridDimY = (unsigned)gy;
+        cfg.gridDimZ = (unsigned)gz;
+        cfg.blockDimX = (unsigned)threads;
+        cfg.blockDimY = 1;
+        cfg.blockDimZ = 1;
+        cfg.sharedMemBytes = (unsigned)smem;
+        cfg.hStream = async ? f->stream : nullptr;
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
+        auto tl0 = std::chrono::steady_clock::now();
+        if (async)
+            enqueued = true;
+        int lr = s.launch_ex(&cfg, fn, params, nullptr);
+        if (lr != 0) {
+            cleanup();
+            if (diag)
+                fprintf(stderr,
+                        "[cuda] wgmma launch failed %d (tile=%d small=%d "
+                        "mp=%d grid=%dx%dx%d smem=%d)\n",
+                        lr, tile, (int)small, mp, grid, gy, gz, smem);
+            return false;
+        }
+        if (reduce) {
+            // Same stream as the GEMM: implicitly ordered behind it. Writes
+            // 16-bit C and zeroes the plane for the next launch.
+            const long long total = (long long)M * (long long)N;
+            int rb = total < 256 ? (int)(((total + 31) / 32) * 32) : 256;
+            if (rb < 32)
+                rb = 32;
+            int rg = (int)((total + rb - 1) / rb);
+            if (rg > 512)
+                rg = 512;
+            unsigned long long cptr = pc;
+            void *rparams[] = {(void *)&plane, (void *)&cptr, (void *)&M,
+                               (void *)&N};
+            int rr = s.launch(f->sm_red[bf ? 1 : 0], (unsigned)rg, 1, 1,
+                              (unsigned)rb, 1, 1, 0,
+                              async ? f->stream : nullptr, rparams, nullptr);
+            if (rr != 0) {
+                // The GEMM may already have accumulated into the plane: drain
+                // and clear it so the next split-K launch starts clean.
+                if (async && s.stream_synchronize)
+                    s.stream_synchronize(f->stream);
+                else
+                    s.ctx_synchronize();
+                s.memset_d8(f->plane_va, 0, f->plane_bytes);
+                cleanup();
+                if (diag)
+                    fprintf(stderr, "[cuda] wgmma reduce launch failed %d\n",
+                            rr);
+                return false;
+            }
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending p;
+            p.event = ev;
+            p.imp[0] = ia;
+            p.imp[1] = ib;
+            p.imp[2] = ic;
+            p.after_ext = after_ext;
+            p.bufs[0] = g.a_buf;
+            p.bufs[1] = g.b_buf;
+            p.bufs[2] = g.c_buf;
+            f->pending.push_back(std::move(p));
+            if (out_done)
+                *out_done = f->done_sem->getSemaphore();
+            if (out_val)
+                *out_val = next;
+            if (diag) {
+                const double imp = std::chrono::duration<double, std::milli>(
+                                       tl0 - ti0)
+                                       .count();
+                fprintf(stderr,
+                        "[cuda] wgmma M=%d N=%d K=%d tb=%d bf=%d tile=%d "
+                        "small=%d mp=%d ks=%d grid=%dx%dx%d: async enqueue "
+                        "import %.3f ms\n",
+                        g.M, g.N, g.K, (int)g.trans_b, (int)bf, tile,
+                        (int)small, mp, KS, grid, gy, gz, imp);
+            }
+            return true;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double kern = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - tl0)
+                                    .count();
+            const double imp = std::chrono::duration<double, std::milli>(
+                                   tl0 - ti0)
+                                   .count();
+            const double tf = 2.0 * g.M * g.N * g.K / kern / 1e9;
+            fprintf(stderr,
+                    "[cuda] wgmma M=%d N=%d K=%d tb=%d bf=%d tile=%d small=%d "
+                    "mp=%d ks=%d grid=%dx%dx%d: import %.3f ms, kernel %.3f ms "
+                    "%.1f TF/s\n",
+                    g.M, g.N, g.K, (int)g.trans_b, (int)bf, tile, (int)small,
+                    mp, KS, grid, gy, gz, imp, kern, tf);
+        }
+        release_all();
+        return true;
+    };
+
+    auto host_wait = [&](VkSemaphore after, uint64_t after_val) {
+        if (after != VK_NULL_HANDLE && after_val != 0) {
+            VkSemaphoreWaitInfo wi{};
+            wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &after;
+            wi.pValues = &after_val;
+            vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+        }
+    };
+
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0)
+                async = ensure_async(*f, dev, s);
+        }
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
                     host_wait(after, after_val);
                     done = false;
                     return;

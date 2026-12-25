@@ -3287,6 +3287,97 @@ TEST(MatMulTest, CudaBridgeGeometryGate) {
 // things whose drift is invisible: the eligibility gate disagreeing with the
 // kernel would skip tiles (wrong answer, no error), and the swizzle disagreeing
 // with the kernel's own divisibility guard only costs throughput.
+// The sm_90a TMA + wgmma route's pure gates: eligibility (TMA strides only
+// require 8-element alignment; no tile-multiple M/N/K tail), tile choice and
+// launch geometry. Drift here would either refuse eligible shapes or launch a
+// tile whose dynamic smem the kernel refuses.
+TEST(MatMulTest, CudaBridgeWgmmaGates) {
+    using namespace vkop::cuda;
+    EXPECT_TRUE(gemm_wgmma_eligible(1, 8, 8));
+    EXPECT_TRUE(gemm_wgmma_eligible(17, 200, 80));
+    EXPECT_TRUE(gemm_wgmma_eligible(128, 4096, 4096));
+    EXPECT_TRUE(gemm_wgmma_eligible(4096, 151936, 2048));
+    EXPECT_FALSE(gemm_wgmma_eligible(9, 8, 12));   // K % 8 != 0
+    EXPECT_FALSE(gemm_wgmma_eligible(8, 10, 8));   // N % 8 != 0
+    EXPECT_FALSE(gemm_wgmma_eligible(0, 8, 8));
+    EXPECT_FALSE(gemm_wgmma_eligible(8, 0, 8));
+    EXPECT_FALSE(gemm_wgmma_eligible(8, 8, 0));
+    // Tiles: 64x64 for M<=64; 64x128 for mid M on wide N; 128x128 for M>384.
+    EXPECT_EQ(gemm_wgmma_tile(16, 2048, 2048), 0);
+    EXPECT_EQ(gemm_wgmma_tile(64, 151936, 2048), 0);
+    EXPECT_EQ(gemm_wgmma_tile(128, 4096, 4096), 0);
+    EXPECT_EQ(gemm_wgmma_tile(192, 12288, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_tile(256, 151936, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_tile(384, 2048, 2048), 0);
+    EXPECT_EQ(gemm_wgmma_tile(512, 4096, 4096), 2);
+    EXPECT_EQ(gemm_wgmma_tile(4096, 151936, 2048), 2);
+    // Smem must cover the kernel's kSmemFor: 3 stages + epilogue + 4 KiB.
+    EXPECT_GE(gemm_wgmma_smem(0), 3 * (64 * 64 + 64 * 64) * 2 + 64 * 64 * 2);
+    EXPECT_GE(gemm_wgmma_smem(1), 3 * (64 * 64 + 128 * 64) * 2 + 2 * 64 * 64 * 2);
+    EXPECT_GE(gemm_wgmma_smem(2),
+              3 * (128 * 64 + 128 * 64) * 2 + 4 * 64 * 64 * 2);
+    // Persistent grid is capped by occupancy (3/2/1 CTAs per SM) and by tiles.
+    EXPECT_EQ(gemm_wgmma_grid(1, 8, 8, 78), 1);
+    EXPECT_EQ(gemm_wgmma_grid(16, 2048, 2048, 78), 32);
+    EXPECT_EQ(gemm_wgmma_grid(64, 151936, 2048, 78), 234);
+    EXPECT_EQ(gemm_wgmma_grid(256, 151936, 2048, 78), 156);
+    EXPECT_EQ(gemm_wgmma_grid(4096, 4096, 4096, 78), 78);
+    EXPECT_EQ(gemm_wgmma_threads(0), 160);
+    EXPECT_EQ(gemm_wgmma_threads(1), 160);
+    EXPECT_EQ(gemm_wgmma_threads(2), 288);
+    // No bridge here means the entry points decline; nothing throws.
+    EXPECT_FALSE(wgmma_available(nullptr));
+    EXPECT_FALSE(gemm_wgmma(nullptr, GemmF16{}));
+}
+
+// Small-M transposed tile gates: the shape rule (M<=32 always, M 33..64 only
+// narrow N with K>=2048), MP by M, and the atomic-plane split-K schedule.
+// These must agree with gemm_wgmma.cu's entries (MP 8/16/32) and smem.
+TEST(MatMulTest, CudaBridgeWgmmaSmallGates) {
+    using namespace vkop::cuda;
+    // M<=32 wins every shape; M 33..64 only narrow N with K>=2048.
+    EXPECT_TRUE(gemm_wgmma_small(9, 1024, 2048));
+    EXPECT_TRUE(gemm_wgmma_small(16, 151936, 2048));
+    EXPECT_TRUE(gemm_wgmma_small(32, 4096, 4096));
+    EXPECT_TRUE(gemm_wgmma_small(48, 1024, 2048));
+    EXPECT_TRUE(gemm_wgmma_small(64, 2048, 6144));
+    EXPECT_FALSE(gemm_wgmma_small(64, 8192, 2048));
+    EXPECT_FALSE(gemm_wgmma_small(48, 2048, 1024));
+    EXPECT_FALSE(gemm_wgmma_small(65, 1024, 2048));
+    EXPECT_FALSE(gemm_wgmma_small(16, 1024, 0));
+    // MP: 8 / 16 / 32 by M.
+    EXPECT_EQ(gemm_wgmma_small_mp(1), 8);
+    EXPECT_EQ(gemm_wgmma_small_mp(8), 8);
+    EXPECT_EQ(gemm_wgmma_small_mp(9), 16);
+    EXPECT_EQ(gemm_wgmma_small_mp(16), 16);
+    EXPECT_EQ(gemm_wgmma_small_mp(17), 32);
+    EXPECT_EQ(gemm_wgmma_small_mp(64), 32);
+    // Split-K schedule fitted on the atomic-plane sweep.
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 8192, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 151936, 2048), 1);
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 4096, 4096), 4);
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 1024, 2048), 8);
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 2048, 6144), 8);
+    EXPECT_EQ(gemm_wgmma_small_ks(48, 2048, 6144), 4);
+    EXPECT_EQ(gemm_wgmma_small_ks(64, 1024, 2048), 8);
+    // Clamped to >= 4 K stages (BK=64) per split and <= 8.
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 1024, 512), 2); // 8 chunks -> ks 2
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 1024, 128), 1); // 2 chunks -> ks 1
+    EXPECT_EQ(gemm_wgmma_small_ks(16, 1024, 64), 1);
+    // Smem covers 4 stages + epilogue + 1 KiB; occupancy table 5/5/4.
+    for (int mp : {8, 16, 32}) {
+        EXPECT_GE(gemm_wgmma_small_smem(mp),
+                  4 * (64 * 64 + mp * 64) * 2 + mp * 64 * 2);
+    }
+    EXPECT_EQ(gemm_wgmma_small_occ(8), 5);
+    EXPECT_EQ(gemm_wgmma_small_occ(16), 5);
+    EXPECT_EQ(gemm_wgmma_small_occ(32), 4);
+    // Output tiles: 64 N cols x MP M rows.
+    EXPECT_EQ(gemm_wgmma_small_tiles(16, 1024, 16), 16);
+    EXPECT_EQ(gemm_wgmma_small_tiles(16, 1024, 8), 32);
+    EXPECT_EQ(gemm_wgmma_small_tiles(48, 1024, 32), 32);
+}
+
 TEST(MatMulTest, CudaBridgeTcgen05Gates) {
     using vkop::cuda::gemm_tcgen05_eligible;
     // 256x256 output tile, 64-deep K stage, no tail path, no split-K.

@@ -231,6 +231,148 @@ inline int tcgen05_l2_swizzle(int M, int N, int K) {
     return -(W < gN ? W : gN); // tall grid: N-band
 }
 
+// ---- sm_90a TMA + wgmma route (Hopper) ------------------------------------
+// Shapes the wgmma kernel takes: persistent tiles 64x64, 64x128 or 128x128
+// with a 64-deep K stage. TMA clamps the tensor maps at the exact M/N/K bounds
+// (OOB loads fill zero, OOB stores are dropped), so the kernel has no tail path
+// and only the row strides have to satisfy TMA's 16-byte alignment:
+//   K % 8 == 0  (A [M][K] stride K*2, and B [N][K] when transB=1)
+//   N % 8 == 0  (B [K][N] stride N*2, and D [M][N] stride N*2)
+// M has no constraint (validated 1/3/9/17/129 rows: TMA boxes beyond M are
+// clamped on both the loads and the stores).
+inline bool gemm_wgmma_eligible(int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0)
+        return false;
+    return (N % 8) == 0 && (K % 8) == 0;
+}
+
+// Tile choice, fitted on H20 (bench of the probe tiles, in-process sweeps):
+//   tile 0  64x64    occ 3 CTAs/SM (234 blocks on 78 SMs): wins small M
+//                   (M<=64 is 25-35% faster than 64x128: more blocks fill the
+//                   device and the tiny A tile) and stays the pick through
+//                   M=384 for N<8192 (twice the tiles of 64x128).
+//   tile 1  64x128   occ 2 CTAs/SM (156 blocks): the mid-M, wide-N pick
+//                   (M=128..384, N>=8192: M=256 N=151936 1236 vs 1288 us,
+//                   M=192 N=12288 81 vs 91 us).
+//   tile 2  128x128  occ 1 CTA/SM (78 blocks): large M (M>384), where the 2x
+//                   lower A traffic wins (M=4096 N=151936 19.2 vs 21.0 ms).
+inline int gemm_wgmma_tile(int M, int N, int K) {
+    (void)K;
+    if (M <= 0 || N <= 0)
+        return 0;
+    if (M <= 64)
+        return 0;
+    if (M <= 384)
+        return (N >= 8192 && M >= 160) ? 1 : 0;
+    return 2;
+}
+
+// Dynamic shared bytes of each tile (must match gemm_wgmma.cu's kSmemFor):
+//   3 stages * (BM*64 + BN*64) * 2  +  WG * (BN/64) * 64*64*2  +  4096 slack.
+inline int gemm_wgmma_smem(int tile) {
+    if (tile == 2)
+        return 3 * (128 * 64 + 128 * 64) * 2 + 2 * 2 * 64 * 64 * 2 + 4096;
+    if (tile == 1)
+        return 3 * (64 * 64 + 128 * 64) * 2 + 1 * 2 * 64 * 64 * 2 + 4096;
+    return 3 * (64 * 64 + 64 * 64) * 2 + 1 * 1 * 64 * 64 * 2 + 4096;
+}
+
+// Launch geometry of a tile: threads and block cap for `sm` SMs (occupancy
+// measured on H20: 3/2/1 CTAs per SM for 64x64 / 64x128 / 128x128). The
+// persistent kernel loops over tiles, so the grid is min(ntiles, cap).
+inline int gemm_wgmma_threads(int tile) {
+    return (tile == 2 ? 2 : 1) * 128 + 32;
+}
+inline int gemm_wgmma_grid(int M, int N, int K, int sm) {
+    const int tile = gemm_wgmma_tile(M, N, K);
+    const int bm = tile == 2 ? 128 : 64;
+    const int bn = tile == 0 ? 64 : 128;
+    const int ntiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+    const int occ = tile == 2 ? 1 : (tile == 1 ? 2 : 3);
+    const int cap = (sm > 0 ? sm : 78) * occ;
+    return ntiles < cap ? ntiles : cap;
+}
+
+// ---- small-M transposed tiles (gemm_wgmma_small below) --------------------
+// On H20 the main 64-row wgmma tiles pad M=9..32 by 2-7x and stream B from
+// HBM at 30-70 TF/s. The small-M route instead computes C^T = B^T A^T with
+// wgmma m64n{MP}k16: the 64-ROW dimension is the N tile (B is the wgmma A
+// operand) and MP (8, 16 or 32) is the M tile. That reads B once per 64 N
+// columns with no M padding: M=16 N=12288 K=2048 18.1 vs 32.9 us (main
+// 64x64), M=16 N=151936 K=2048 192 vs 324 us. KS>1 accumulates each split's
+// fp32 accumulators into an fp32 plane with atomicAdd and a reduce kernel
+// writes the 16-bit C and zeroes the plane (no serial counter chain; measured
+// 16x1024x2048 KS=4 7.6 us vs 11.9 us serial; cuBLAS 5.7 us).
+//
+// Shape rule fitted on H20 sweeps (M=9..64, N=1024..151936, K=2048..6144):
+//   * M <= 32: the transposed tile wins every measured shape (incl. narrow N
+//     and wide lm_head).
+//   * M 33..64: only narrow N (<=2048) with K >= 2048 measured ahead
+//     (48x1024x2048 9.8 vs 15.8; 64x2048x6144 22.7 vs 41.8 us); wide N stays
+//     on the main tiles (64x4064x2048 main 15.3 vs trans 15.3; N=8192 main
+//     wins).
+inline bool gemm_wgmma_small(int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0)
+        return false;
+    if (M > 64)
+        return false;
+    if (M <= 32)
+        return true;
+    return N <= 2048 && K >= 2048;
+}
+
+// MP (the wgmma n dimension = the M tile): 8 for M<=8, 16 for M<=16, else 32.
+inline int gemm_wgmma_small_mp(int M) {
+    if (M <= 8)
+        return 8;
+    if (M <= 16)
+        return 16;
+    return 32;
+}
+
+// K splits of a small-M shape, fitted on the atomic-plane sweep (per shape
+// best of KS 1/2/4/8; see the measured table in the kernel comments):
+//   N >= 8192                       ks=1 (grid already fills the SMs)
+//   N  4096                         ks=4 (16x4096x4096 13.3 vs 21.8)
+//   N <= 2048, K >= 6144, M > 32    ks=4 (48x2048x6144 22.0 vs 24.1)
+//   N <= 2048 otherwise             ks=8 (16x1024x2048 6.6 vs 12.1;
+//                                     16x2048x6144 11.0 vs 31.1)
+// Clamped to >= 4 K stages (BK=64) per split and <= 8.
+inline int gemm_wgmma_small_ks(int M, int N, int K) {
+    int ks;
+    if (N >= 8192)
+        ks = 1;
+    else if (N >= 4096)
+        ks = 4;
+    else if (K >= 6144 && M > 32)
+        ks = 4;
+    else
+        ks = 8;
+    const int chunks = (K + 63) / 64;
+    if (ks > chunks / 4)
+        ks = chunks / 4;
+    if (ks < 1)
+        ks = 1;
+    if (ks > 8)
+        ks = 8;
+    return ks;
+}
+
+// Dynamic shared bytes of the small-M kernel (gemm_wgmma.cu wgmma_small_body
+// kSmemFor): 4 stages * (64*64 + MP*64) * 2 + epilogue MP*64*2 + 1 KiB slack.
+inline int gemm_wgmma_small_smem(int mp) {
+    return 4 * (64 * 64 + mp * 64) * 2 + mp * 64 * 2 + 1024;
+}
+
+// CTAs/SM of the small-M kernel measured on H20 (smem 44.0/44.0/54.3 KiB for
+// MP 8/16/32 -> 5/5/4).
+inline int gemm_wgmma_small_occ(int mp) { return mp <= 16 ? 5 : 4; }
+
+// Output tiles (64 N columns x MP M rows) of a small-M shape.
+inline int gemm_wgmma_small_tiles(int M, int N, int mp) {
+    return ((N + 63) / 64) * ((M + mp - 1) / mp);
+}
+
 // Cluster count for the tcgen05 launch. One cluster is a 2-SM pair, so
 // nsm/2 is the ceiling (7 on Thor's 14 SMs). The persistent kernel walks its
 // tiles round-robin over `nclusters`, so the count is both an occupancy and an
@@ -639,6 +781,23 @@ bool tcgen05_available(VulkanDevice *dev);
 // off, or the shape does not tile.
 bool gemm_tcgen05(VulkanDevice *dev, const GemmF16 &g);
 
+// Whether the sm_90a (Hopper) TMA + wgmma GEMM may run here: the build must
+// have embedded an sm_90a CUBIN (VKOP_CUDA_ARCH_WGMMA=sm_90a), libcuda must
+// report exactly cc 9.0 (wgmma is architecture-specific: the 'a' suffix), the
+// device must expose dmabuf-exportable allocations and the libcuda launch/
+// tensor-map entry points, and VKOP_CUDA_WGMMA must be set (opt-in, like
+// tcgen05).
+bool wgmma_available(VulkanDevice *dev);
+// Runs the dense 16-bit GEMM (fp16 or bf16, B [K][N] or [N][K]) on the
+// libcuda context through the embedded wgmma cubin, with the same
+// foreign_queue_hook / async timeline handoff as gemm_tcgen05. For shapes
+// where gemm_wgmma_small is true the transposed small-M tile runs and g.ks
+// (1..8, gemm_wgmma_small_ks) selects an atomic fp32-plane split-K: bridge
+// context plane, reduce kernel on the same stream. Otherwise the main tiles
+// (64x64 / 64x128 / 128x128, picked by gemm_wgmma_tile) run and ks must be 1.
+// Returns false (leaving the caller's route untouched) on any decline.
+bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g);
+
 
 // Shapes the fp16 swizzled GEMM takes. Both tiles are 128x128 and the K stage
 // is 32, so N % 128 == 0 and K % 32 == 0; M may leave a remainder (the kernel
@@ -807,6 +966,8 @@ inline void reclaim_async(VulkanDevice *, bool = false) {}
 // inline above for every build.
 inline bool tcgen05_available(VulkanDevice *) { return false; }
 inline bool gemm_tcgen05(VulkanDevice *, const GemmF16 &) { return false; }
+inline bool wgmma_available(VulkanDevice *) { return false; }
+inline bool gemm_wgmma(VulkanDevice *, const GemmF16 &) { return false; }
 #endif
 
 } // namespace cuda
