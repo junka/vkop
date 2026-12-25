@@ -54,8 +54,10 @@ from __future__ import annotations
 
 import os
 
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from h3_export_common import (
     export_graph,
@@ -66,6 +68,62 @@ from h3_export_common import (
 )
 
 MODALITY_NUM = 3  # video=0, text=1, audio=2 (MINIMAX_H3_MODALITY_NUM)
+
+
+# ---------------------------------------------------------------------------
+# SwiGLU interleave (--swiglu-interleave)
+# ---------------------------------------------------------------------------
+# The diffusers `SwiGLU` chunk-splits its projection in half:
+#     hidden_states, gate = self.proj(x).chunk(2, dim=-1)
+#     return hidden_states * silu(gate)
+# so the checkpoint's `proj` rows are [up (first half); gate (second half)].
+# vkop's MatMul swiglu=1 epilogue reads octets g0..g3 u0..u3 (gate four
+# columns, then the same four up columns), so the exporter stores the weight
+# rows in that order and writes the forward as the matching
+# reshape/select/silu/mul tail that `fuse_swiglu_interleaved` folds into the
+# fc1 GEMM. Both halves are permuted together: row order of the [2F, K]
+# checkpoint weight becomes [g0..g3 u0..u3] per octet.
+
+class InterleavedSwiGLU(nn.Module):
+    """`SwiGLU` forward in the layout the vkop epilogue folds."""
+
+    def __init__(self, proj, activation):
+        super().__init__()
+        self.proj = proj
+        self.activation = activation
+
+    def forward(self, hidden_states):
+        h = self.proj(hidden_states)
+        # out_features, not h.shape[-1]: the final reshape must read the
+        # input's shape (Shape(x)), never Shape(h) -- that would give the
+        # MatMul output a second consumer and block fuse_swiglu_interleaved.
+        f = self.proj.out_features // 2
+        h4 = h.reshape(-1, f // 4, 2, 4)
+        y = F.silu(h4[:, :, 0]) * h4[:, :, 1]
+        return y.reshape(*hidden_states.shape[:-1], f)
+
+
+def swiglu_perm(f: int) -> np.ndarray:
+    """Row order for diffusers' [up; gate] proj weight -> vkop octets."""
+    j = np.arange(f // 4)[:, None] * 4 + np.arange(4)[None, :]
+    return np.concatenate([j + f, j], axis=1).reshape(-1)
+
+
+def patch_swiglu_interleaved(module: nn.Module) -> int:
+    """Replace every diffusers `SwiGLU` in place with `InterleavedSwiGLU`."""
+    try:
+        from diffusers.models.activations import SwiGLU
+    except Exception:
+        return 0
+    count = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, SwiGLU):
+            setattr(module, name,
+                    InterleavedSwiGLU(child.proj, child.activation))
+            count += 1
+        else:
+            count += patch_swiglu_interleaved(child)
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +468,11 @@ def run(args) -> int:
 
     model = build_model(cfg, device=device, tiny=args.tiny)
     patch_rmsnorm(model)
+    swiglu_interleave = bool(getattr(args, "swiglu_interleave", 1))
+    if swiglu_interleave:
+        n_swiglu = patch_swiglu_interleaved(model)
+        print(f"[swiglu] {n_swiglu} SwiGLU module(s) rewritten to the "
+              "interleaved gate/up layout")
     if device.type == "meta":
         n = meta_safe_buffers(model)   # rope.inv_freq -> a splicable parameter
         print(f"[meta] {n} computed buffer(s) promoted to graph inputs")
@@ -425,11 +488,26 @@ def run(args) -> int:
     if getattr(args, "stream", False):
         # Real weights, bounded memory: the model is already on meta, so the
         # splice supplies every byte and nothing is materialized here.
+        transforms = {}
+        if swiglu_interleave:
+            # The checkpoint stores each ff.net.0.proj weight as diffusers
+            # [up; gate]; permute its rows to the octet layout the folded
+            # SwiGLU epilogue reads. Keyed by CHECKPOINT tensor names: the
+            # splice strips the wrapper's `model.` prefix before matching.
+            f = int(cfg["ffn_dim"])
+            perm = swiglu_perm(f)
+            for name, _mod in model.named_modules():
+                if isinstance(_mod, InterleavedSwiGLU):
+                    n = f"{name}.proj.weight"
+                    transforms[n] = lambda w, p=perm: w[p]
+            print(f"[swiglu] {len(transforms)} fc1 weight(s) permuted to "
+                  "interleaved gate/up rows")
         export_streaming_real(
             wrapper, dummies, names, outs,
             dynamic_axes(with_audio=with_audio),
             model_dir=args.model, component="transformer", out_path=out,
             ckpt_prefix="model.", rope_theta=float(cfg["rope_theta"]),
+            transforms=transforms,
         )
         if args.no_convert:
             print("[stream] --no-convert: skipping onnx2vkop")

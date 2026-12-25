@@ -351,7 +351,7 @@ def test_matmul_with_a_quantized_weight_is_an_island():
     assert m.nodes["mm"].outputs[0]["dtype"] == F
 
 
-@pytest.mark.parametrize("fmt", ["fp8", "nvfp4", "nf4"])
+@pytest.mark.parametrize("fmt", ["fp8", "nvfp4"])
 def test_matmul_with_a_non_int8_quantized_weight_is_an_island(fmt):
     m = build([node("MatMul", "mm", ["x", "w"], ["y"])],
               inputs=["x"], outputs=["y"], initializers={"w": W})
@@ -360,11 +360,12 @@ def test_matmul_with_a_non_int8_quantized_weight_is_an_island(fmt):
     assert m.nodes["mm"].outputs[0]["dtype"] == F
 
 
-@pytest.mark.parametrize("fmt", ["int8", "int4"])
+@pytest.mark.parametrize("fmt", ["int8", "int4", "nf4"])
 def test_matmul_with_an_int8_or_int4_weight_goes_bf16(fmt):
     """matmul.comp's _bf16 module decodes a byte B to fp32 and applies the
-    fp32 per-column scale (Bf16ActivationTest.MatMulInt8WeightMatchesFp32),
-    so a plain -q int8 MatMul stays in the bf16 domain."""
+    fp32 per-column scale (Bf16ActivationTest.MatMulInt8WeightMatchesFp32 /
+    MatMulInt4WeightMatchesFp32 / MatMulNf4WeightMatchesFp32), so a plain -q
+    int8/int4/nf4 MatMul stays in the bf16 domain."""
     m = build([node("MatMul", "mm", ["x", "w"], ["y"])],
               inputs=["x"], outputs=["y"], initializers={"w": W})
     s = bf16(m, skip_weights={"w"}, quantized={"w": fmt})
@@ -379,6 +380,27 @@ def test_int8_matmul_folds_stay_islands(attr):
     m = build([node("MatMul", "mm", ["x", "w"], ["y"], **{attr: 1})],
               inputs=["x"], outputs=["y"], initializers={"w": W})
     s = bf16(m, skip_weights={"w"}, quantized={"w": "int8"})
+    assert "quantized" in s["blockers"]["mm"]
+
+
+@pytest.mark.parametrize("fmt", ["int4", "nf4"])
+def test_4bit_swiglu_matmul_goes_bf16(fmt):
+    """The 4-bit swiglu fold has a bf16 kernel on every route family
+    (Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}SwiGLUMatchesFp32), and the
+    MiniMax-H3 fc1 nodes are int4 [A, W, scale] with swiglu=1: keep them in
+    the bf16 domain so the CUDA nibble arm's swiglu epilogue can serve them."""
+    m = build([node("MatMul", "mm", ["x", "w", "s"], ["y"], swiglu=1)],
+              inputs=["x"], outputs=["y"], initializers={"w": W, "s": B})
+    s = bf16(m, skip_weights={"w"}, quantized={"w": fmt})
+    assert "mm" not in s["blockers"]
+    assert dtype_of(m, "y") == _BFLOAT16
+
+
+@pytest.mark.parametrize("attr", ["epi_bias", "attn_softmax"])
+def test_4bit_other_folds_stay_islands(attr):
+    m = build([node("MatMul", "mm", ["x", "w"], ["y"], **{attr: 1})],
+              inputs=["x"], outputs=["y"], initializers={"w": W})
+    s = bf16(m, skip_weights={"w"}, quantized={"w": "int4"})
     assert "quantized" in s["blockers"]["mm"]
 
 

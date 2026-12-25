@@ -6449,12 +6449,25 @@ class MatMulBuffer : public BufferFactory {
         const bool nf4_bf16_floor =
             small_rows_band && act_bf16 && dt == cuda::GemmDType::kNf4 &&
             !transB_ && batch == 1;
+        // A SwiGLU-folded 4-bit MatMul ([A_bf16, W_int4, group_scale] with the
+        // gate/up octets in B) has its own nibble entry whose epilogue applies
+        // silu(g)*u and writes the folded [M, N/2] output; every other swiglu
+        // node still has no CUDA epilogue and declines to the Vulkan route.
+        // VKOP_CUDA_SWIGLU=0 keeps the Vulkan swiglu route for A/B runs.
+        static const bool swiglu_cuda_enabled = [] {
+            const char *e = std::getenv("VKOP_CUDA_SWIGLU");
+            return !(e && std::atoi(e) == 0);
+        }();
+        const bool swiglu_ok =
+            swiglu_ && swiglu_cuda_enabled && nib_ok &&
+            dt == cuda::GemmDType::kInt4 && act_bf16 && !transB_ &&
+            cuda::gemm_swiglu_available(m_dev_.get(), dt, act_bf16);
         if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok &&
              !f8x8_ok) ||
             (weight_4bit && !nvfp4 && !nib_grp) ||
             (transB_ && !tb_ok && !s8x8_ok && !f8x8_ok) || rank_b != 2 ||
-            epi_bias_ || down_act_ || attn_softmax_ || col_bias_ || swiglu_ ||
-            gelu_ || batch < 1 ||
+            epi_bias_ || down_act_ || attn_softmax_ || col_bias_ ||
+            (swiglu_ && !swiglu_ok) || gelu_ || batch < 1 ||
             (rows < min_rows && !f8x8_ok && !(dense_wide_entry && dense16)) ||
             dense_fp16_floor || transb_fp16_floor || i4_bf16_floor ||
             nf4_bf16_floor || !supported) {
@@ -6536,6 +6549,7 @@ class MatMulBuffer : public BufferFactory {
         // 16-bit pair already carries the type in `dtype` (kBF16), so the flag
         // is meaningless there and stays false.
         g.act_bf16 = act_bf16 && !dense16 && !s8x8 && !f8x8;
+        g.swiglu = swiglu_ok;
         // B is the checkpoint's [N, K]. The dense 16-bit pair reads it through
         // the kernel's [N][K] staging walk (trans_b); int8 x int8 needs the
         // same layout and always takes it, so its handle is picked by the dtype
@@ -6797,6 +6811,9 @@ class MatMulBuffer : public BufferFactory {
                      base);
         else if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
+        else if (g.swiglu)
+            snprintf(tag, sizeof(tag), "%s_sw%s", base,
+                     ks > 1 ? "_sk" : "");
         else if (tb_ok || (f8x8 && transB_))
             snprintf(tag, sizeof(tag), ks > 1 ? "%s_tb_sk" : "%s_tb", base);
         else

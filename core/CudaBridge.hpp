@@ -144,6 +144,12 @@ struct GemmF16 {
     // (512x32768, 128 MB: the [N][K] walk issues 64 B per row instead of
     // 256 B). The byte / nibble / NVFP4 arms have no [N][K] staging.
     bool trans_b = false;
+    // SwiGLU gate/up epilogue: B's 2*N columns are gate/up octets g0..g3
+    // u0..u3 (the converter's MatMul swiglu=1 layout) and C is the folded
+    // [M][N/2] result with silu(g)*u applied in the store. Only the group
+    // nibble formats (int4/uint4/nf4) have a swiglu entry; the launch N stays
+    // the pre-fold width and the grid walks N/128 tiles.
+    bool swiglu = false;
     // The VulkanBuffer each address came from, for the libcuda fallback: it
     // needs the buffer to export a dmabuf fd (the raw address is enough for
     // the NVX/NV route). Null on that route; set by the caller when it may
@@ -808,6 +814,9 @@ bool gemm_wgmma(VulkanDevice *dev, const GemmF16 &g);
 // read-add and store both mask rows against rows_left. `tile_n` is the
 // kernel's N tile (128 for every arm except fp8 x fp8's 128x64).
 bool gemm_f16_eligible(int M, int N, int K, int ks, int tile_n = 128);
+// Whether this build's embedded PTX carries the 4-bit SwiGLU epilogue entry
+// for this dtype/activation width (optional, like the transB siblings).
+bool gemm_swiglu_available(VulkanDevice *dev, GemmDType dt, bool act_bf16);
 // Whether the fp8 x fp8 GEMM entries ([K][N] and [N][K], E4M3 and E5M2) are
 // present in this build's embedded PTX on this device. Older blobs lack them.
 bool gemm_fp8x8_available(VulkanDevice *dev);
@@ -934,6 +943,9 @@ void reclaim_async(VulkanDevice *dev, bool drain = false);
 #else
 inline bool supported(VulkanDevice *) { return false; }
 inline bool gemm_f16_eligible(int, int, int, int, int = 128) { return false; }
+inline bool gemm_swiglu_available(VulkanDevice *, GemmDType, bool) {
+    return false;
+}
 inline bool gemm_fp8x8_available(VulkanDevice *) { return false; }
 inline void gemm_f16(VulkanDevice *, const GemmF16 &, VkCommandBuffer) {}
 // The decode-attention kernel is likewise absent without the bridge. Its gates

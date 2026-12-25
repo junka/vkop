@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "core/Bf16Gate.hpp"
+#include "core/CudaBridge.hpp"
 #include "core/DType.hpp"
 #include "core/KernelSelect.hpp"
 #include "core/runtime.hpp"
@@ -1072,6 +1073,100 @@ TEST(Bf16ActivationTest, MatMulNf4SwigluMatchesFp32) {
 
 TEST(Bf16ActivationTest, MatMulUint4SwigluMatchesFp32) {
     run_bf16_w4_swiglu(ElemKind::kUint4, "uint4");
+}
+
+// The CUDA bridge's 4-bit SwiGLU epilogue (vkop_gemm_int4_bf16_swiglu_swz):
+// a large m reaches the cp.async nibble kernel, whose store applies
+// silu(g)*u on the gate/up octets and writes the folded [m, N/2] output.
+// The kernel's split-K path keeps accumulating the full product plane and
+// applies the activation once in the last split.
+TEST(Bf16ActivationTest, MatMulInt4SwigluCudaRoute) {
+    Env e;
+    if (!vkop::cuda::gemm_swiglu_available(e.dev.get(),
+                                           vkop::cuda::GemmDType::kInt4,
+                                           /*act_bf16=*/true)) {
+        GTEST_SKIP() << "CUDA 4-bit swiglu entry not available";
+    }
+    struct Case {
+        int m, k, nup;
+        const char *why;
+    } cases[] = {{256, 512, 256, "cuda nibble swiglu"},
+                 {20, 1024, 128, "cuda nibble swiglu small M"}};
+    const int group = 64;
+    for (const Case &c : cases) {
+        const int n = 2 * c.nup, ng = c.k / group;
+        auto av = bf16_values(static_cast<size_t>(c.m) * c.k, 291 + c.m);
+        std::vector<int> code(static_cast<size_t>(c.k) * n);
+        uint32_t st = 5321u + static_cast<uint32_t>(n);
+        for (auto &v : code) {
+            st = st * 1664525u + 1013904223u;
+            v = static_cast<int>(st >> 24) % 16;
+        }
+        std::vector<float> sc(static_cast<size_t>(ng) * n);
+        for (size_t i = 0; i < sc.size(); ++i)
+            sc[i] = 2e-3F * std::pow(10.0F, float(i % 11) / 10.0F);
+        auto dequant = [&](int q) {
+            return float(q >= 8 ? q - 16 : q);
+        };
+        std::vector<float> bv(code.size());
+        for (int kk = 0; kk < c.k; ++kk)
+            for (int j = 0; j < n; ++j) {
+                const size_t i = static_cast<size_t>(kk) * n + j;
+                bv[i] = dequant(code[i]) * sc[static_cast<size_t>(kk / group) * n + j];
+            }
+        std::vector<int8_t> bytes(code.size() / 2);
+        for (size_t i = 0; i < code.size(); i += 2)
+            bytes[i / 2] = static_cast<int8_t>((code[i] & 0xF) | ((code[i + 1] & 0xF) << 4));
+        auto a = half_in(e, true, {c.m, c.k}, av);
+        auto w = std::make_shared<Tensor<int8_t>>(std::vector<int>{c.k, n});
+        w->set_elem_kind(ElemKind::kInt4);
+        w->set_payload_bytes(static_cast<int>(bytes.size()));
+        w->fillToCPU(bytes);
+        w->as_storage_buffer(e.dev);
+        w->copyToGPU(e.cmdpool);
+        auto s = std::make_shared<Tensor<float>>(std::vector<int>{ng * n});
+        s->fillToCPU(sc);
+        s->as_storage_buffer(e.dev);
+        s->copyToGPU(e.cmdpool);
+        auto y = out<uint16_t>(e, {c.m, c.nup}, ElemKind::kBFloat16);
+        auto op = make_op(e, OpType::MATMUL, 2, {{"transB", "0"}, {"swiglu", "1"}});
+        op->onExecute({a, w, s}, {y}, 0);
+        submit(e, op.get());
+        const auto got = read_half(e, true, y);
+        std::vector<double> ref, mag;
+        mm_ref(1, 1, c.m, c.k, n, false, av, bv, &ref, &mag);
+        std::vector<double> h(static_cast<size_t>(c.m) * c.nup);
+        for (int i = 0; i < c.m; ++i)
+            for (int j = 0; j < c.nup; ++j) {
+                const int oct = j / 4, q = j % 4;
+                // The unfused H3 graph writes the fc1 product as bf16 and the
+                // FusedElemwise reads the bf16 gate/up; the CUDA epilogue
+                // rounds both the same way before silu.
+                double g = ref[static_cast<size_t>(i) * n + oct * 8 + q];
+                double u = ref[static_cast<size_t>(i) * n + oct * 8 + 4 + q];
+                g = static_cast<double>(vkop::core::bf16_to_float(
+                    static_cast<uint16_t>(vkop::core::float_to_bf16(
+                        static_cast<float>(g)))));
+                u = static_cast<double>(vkop::core::bf16_to_float(
+                    static_cast<uint16_t>(vkop::core::float_to_bf16(
+                        static_cast<float>(u)))));
+                h[static_cast<size_t>(i) * c.nup + j] = g / (1.0 + std::exp(-g)) * u;
+            }
+        double worst = 0;
+        // Round the reference's final result to bf16 as well (the output
+        // type): the remaining difference is the last-bit rounding of the
+        // bf16 store plus fp32 vs double exp.
+        for (double &v : h)
+            v = static_cast<double>(bf16_to_float(float_to_bf16(
+                static_cast<float>(v))));
+        EXPECT_EQ(count_bad(got, h, 2.5e-2, 0.05, &worst), 0)
+            << c.why << " (route " << op->route_tag() << ") worst " << worst;
+        EXPECT_EQ(op->route_tag().rfind("cuda_int4_sw", 0), 0)
+            << c.why << ": expected the CUDA swiglu route, got "
+            << op->route_tag();
+        LOG_INFO("bf16 x int4 SwiGLU CUDA %s: route %s, worst %g", c.why,
+                 op->route_tag().c_str(), worst);
+    }
 }
 
 // MatMul(x [rows, 256], H) with hadamard=256 (the converter's tag for a B

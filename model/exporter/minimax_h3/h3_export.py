@@ -120,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "parameters are whatever nn.Linear initialized -- the "
                         "structure is right but the bytes are not the model's. "
                         "Requires --model.")
+    p.add_argument("--swiglu-interleave", type=int, default=1,
+                   help="transformer: store each SwiGLU fc1 weight with "
+                        "gate/up rows interleaved four at a time so the "
+                        "converter folds SwiGLU into the fc1 MatMul "
+                        "(swiglu=1); 0 keeps the plain layout")
     return p
 
 

@@ -396,9 +396,12 @@ class MatMulEpilogueFusionPasses:
                 continue
             # The weight may still sit behind its Transpose here (folded at a
             # lower priority); N comes from the product's shape, and
-            # _validate_folded_weights checks the final B.
+            # _validate_folded_weights checks the final B. The product may be
+            # rank 2 [M, 2F] or rank 3 [B, S, 2F] (the diffusers H3 MLP on a
+            # packed sequence is rank 3).
             od = list(mm.outputs[0].get("shape") or [])
-            if len(od) != 2 or not isinstance(od[-1], int) or od[-1] <= 0:
+            if (len(od) not in (2, 3) or not isinstance(od[-1], int)
+                    or od[-1] <= 0):
                 continue
             n2 = int(od[-1])
             if n2 % 16 != 0:
@@ -470,7 +473,11 @@ class MatMulEpilogueFusionPasses:
             if r2 is None or r2.op_type != "Reshape":
                 continue
             d2 = dims(r2.outputs[0])
-            if len(d2) != 2 or d2[1] * 2 != n2:
+            # [M, F] or the rank-3 [B, S, F] form the diffusers H3 MLP emits
+            # (its reshape target is computed from Shape(x) rather than a
+            # constant -1, so the shape-inference dims are normally symbolic).
+            if (len(d2) not in (2, 3) or not isinstance(d2[-1], int)
+                    or d2[-1] * 2 != n2):
                 continue
             matches.append({"mm": mm, "r1": r1, "gate": gate, "up": up,
                             "sig": sig, "m1": m1, "m2": m2, "r2": r2,

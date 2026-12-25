@@ -1232,6 +1232,121 @@ __device__ __forceinline__ void store_epi(OUT *__restrict__ C, int N, int bm,
 #endif
 }
 
+// SwiGLU gate/up epilogue: the input weight has N_in columns laid out as
+// octets g0..g3 u0..u3 (the converter's MatMul swiglu=1 layout); the output
+// has N_out = N_in/2 columns. In the mma fragment each lane holds two
+// adjacent columns (tig*2, tig*2+1) of an 8-column octet: lanes tig=0,1 are
+// the gate half, tig=2,3 the up half. A xor-2 shuffle pairs them, and the
+// gate lanes write silu(g)*u for the four output columns of the octet. Writes
+// go through the same row-padded smem scratch + coalesced uint4 stream as
+// store_epi (smaller: half the output width).
+template <typename OUT>
+__device__ __forceinline__ void store_epi_swiglu(OUT *__restrict__ C, int Nout,
+                                                 int bm, int bn, int wm, int wn,
+                                                 __half *smem,
+                                                 const float (&acc)[MT][NT][4],
+                                                 int rows_valid) {
+    constexpr int ST = BN / 2 + 8;
+    OUT *sc = reinterpret_cast<OUT *>(smem);
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    __syncthreads();
+    auto f2o = [](float v) -> OUT {
+        if constexpr (std::is_same<OUT, __half>::value)
+            return __float2half(v);
+        else
+            return __float2bfloat16(v);
+    };
+    // Match the unfused chain's value: the fc1 MatMul output is bf16 (H3's
+    // `--act bf16`), so both g and u are rounded to the activation type before
+    // the silu/mul activation reads them -- exactly what matmul_lowbit_tile /
+    // matmul_lowbit_coop's round_act do. (The swiglu_pack fallback skips the
+    // rounding; the CUDA epilogue follows the unfused graph, not the fallback.)
+    auto round_act = [](float v) -> float {
+        if constexpr (std::is_same<OUT, __half>::value)
+            return __half2float(__float2half_rn(v));
+        else
+            return __bfloat162float(__float2bfloat16(v));
+    };
+    // Precise expf (not __expf): the unfused FusedElemwise SILU and the
+    // Vulkan swiglu epilogues use exp().
+    auto silu = [](float g) { return g / (1.0f + expf(-g)); };
+#if EPI_SPLIT == 1
+    constexpr int CHUNKS = BN / 16;            // 8 output elements per chunk
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            const int lr = wm * WTM + mt * 16 + gid;
+            // Output column of this lane's first output (gate lanes only).
+            const int lc = (wn * WTN + nt * 8) / 2 + tig * 2;
+            const float g0 = acc[mt][nt][0], g1 = acc[mt][nt][1];
+            const float g2 = acc[mt][nt][2], g3 = acc[mt][nt][3];
+            const float u0 = __shfl_xor_sync(0xffffffffu, g0, 2);
+            const float u1 = __shfl_xor_sync(0xffffffffu, g1, 2);
+            const float u2 = __shfl_xor_sync(0xffffffffu, g2, 2);
+            const float u3 = __shfl_xor_sync(0xffffffffu, g3, 2);
+            if (tig < 2) {
+                sc[(size_t)lr * ST + lc] = f2o(silu(round_act(g0)) * round_act(u0));
+                sc[(size_t)lr * ST + lc + 1] = f2o(silu(round_act(g1)) * round_act(u1));
+                sc[(size_t)(lr + 8) * ST + lc] = f2o(silu(round_act(g2)) * round_act(u2));
+                sc[(size_t)(lr + 8) * ST + lc + 1] = f2o(silu(round_act(g3)) * round_act(u3));
+            }
+        }
+    __syncthreads();
+    const int total = rows_valid * CHUNKS;
+    for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
+        const int r = ci / CHUNKS;
+        const int c8 = (ci % CHUNKS) * 8;
+        __stcs(reinterpret_cast<uint4 *>(C + (size_t)(bm + r) * Nout +
+                                         (bn / 2 + c8)),
+               *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
+    }
+#else
+    constexpr int CHUNKS = BN / 16;
+#pragma unroll
+    for (int band = 0; band < EPI_SPLIT; band++) {
+        __syncthreads();
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++)
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                const int lr = wm * WTM + mt * 16 + gid;
+                if (lr / EPI_ROWS != band)
+                    continue;
+                const int lc = (wn * WTN + nt * 8) / 2 + tig * 2;
+                const float g0 = acc[mt][nt][0], g1 = acc[mt][nt][1];
+                const float g2 = acc[mt][nt][2], g3 = acc[mt][nt][3];
+                const float u0 = __shfl_xor_sync(0xffffffffu, g0, 2);
+                const float u1 = __shfl_xor_sync(0xffffffffu, g1, 2);
+                const float u2 = __shfl_xor_sync(0xffffffffu, g2, 2);
+                const float u3 = __shfl_xor_sync(0xffffffffu, g3, 2);
+                const int rr = lr - band * EPI_ROWS;
+                if (tig < 2) {
+                    sc[(size_t)rr * ST + lc] = f2o(silu(round_act(g0)) * round_act(u0));
+                    sc[(size_t)rr * ST + lc + 1] = f2o(silu(round_act(g1)) * round_act(u1));
+                    sc[(size_t)(rr + 8) * ST + lc] = f2o(silu(round_act(g2)) * round_act(u2));
+                    sc[(size_t)(rr + 8) * ST + lc + 1] = f2o(silu(round_act(g3)) * round_act(u3));
+                }
+            }
+        __syncthreads();
+        const int row_lo = band * EPI_ROWS;
+        const int row_hi = row_lo + EPI_ROWS;
+        const int valid_hi = rows_valid < row_hi ? rows_valid : row_hi;
+        const int total = (valid_hi - row_lo) * CHUNKS;
+        for (int ci = threadIdx.x; ci < total; ci += WARPS * 32) {
+            const int r = ci / CHUNKS;
+            const int c8 = (ci % CHUNKS) * 8;
+            __stcs(reinterpret_cast<uint4 *>(C +
+                                             (size_t)(bm + row_lo + r) * Nout +
+                                             (bn / 2 + c8)),
+                   *reinterpret_cast<const uint4 *>(sc + (size_t)r * ST + c8));
+        }
+    }
+#endif
+}
+
 // ---- in-kernel split-K (fused, single launch) -----------------------------
 //
 // KS > 1 no longer writes fp32 partials for a second reduce launch. Instead
@@ -3253,7 +3368,12 @@ __device__ __forceinline__ uint4 deq_nib8_u32(unsigned pk,
 // Same 128x128 CTA / 64x64 warp tile as gemm16_body, but B is a packed-nibble
 // weight [K][N/2]. FMT picks the decode and the scale layout; Gs is the
 // per-tensor factor (NVFP4 only; ignored by the group-scale formats).
-template <class FMT, typename E = __half>
+// SWIGLU=true: B's 2*N_out columns are gate/up octets g0..g3 u0..u3 (the
+// converter's MatMul swiglu=1 layout) and C is the folded [M][N_out] result
+// with silu(g)*u applied by the epilogue (store_epi_swiglu). Split-K keeps
+// accumulating the full [M][N] product in its fp32 plane and applies the
+// activation once in the last split's epilogue.
+template <class FMT, typename E = __half, bool SWIGLU = false>
 __device__ __forceinline__ void gemm_nib_body(
     const E *__restrict__ A, const unsigned char *__restrict__ Bn,
     float *__restrict__ Ws, E *__restrict__ C,
@@ -3592,7 +3712,12 @@ __device__ __forceinline__ void gemm_nib_body(
     // No scale in the epilogue: the block scale already multiplied the weight
     // in the dequant, and the per-tensor factor rode along with it.
     if (KS == 1) {
-        store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr, rows_left);
+        if constexpr (SWIGLU)
+            store_epi_swiglu<E>(C, N / 2, bm, bn, wm, wn, smem_raw, acc,
+                                rows_left);
+        else
+            store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
+                         rows_left);
         return;
     }
     {
@@ -3607,8 +3732,12 @@ __device__ __forceinline__ void gemm_nib_body(
         if (z == KS - 1) {
             splitk_plane_read_add<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
                                           rows_left, acc);
-            store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
-                         rows_left);
+            if constexpr (SWIGLU)
+                store_epi_swiglu<E>(C, N / 2, bm, bn, wm, wn, smem_raw, acc,
+                                    rows_left);
+            else
+                store_epi<E>(C, N, bm, bn, wm, wn, smem_raw, acc, nullptr,
+                             rows_left);
         } else {
             splitk_plane_accumulate<MT, NT>(W, N, bm, bn, wm, wn, gid, tig,
                                             rows_left, z, acc);
@@ -3639,6 +3768,31 @@ vkop_gemm_nvfp4_bf16_swz(const __nv_bfloat16 *__restrict__ A,
                     const float *__restrict__ Gs, int M, int N, int K, int KTP,
                     int KS, int l2swiz, int group) {
     gemm_nib_body<FmtNvfp4, __nv_bfloat16>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+// SwiGLU epilogue siblings: same arg list, N is the PRE-fold width (2*N_up)
+// and C is the folded [M][N/2] output. B is the interleaved [K, N/2] nibble
+// payload and Sc the matching [K/group, N] fp32 group table. Only the group
+// formats (int4/uint4/nf4) have a swiglu fold; the bf16 actuator is the
+// MiniMax-H3 --act bf16 path.
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_int4_bf16_swiglu_swz(const __nv_bfloat16 *__restrict__ A,
+                   const unsigned char *__restrict__ Bn,
+                   float *__restrict__ Ws, __nv_bfloat16 *__restrict__ C,
+                   const unsigned char *__restrict__ Sc,
+                   const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                   int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtInt4, __nv_bfloat16, true>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
+}
+
+extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)
+vkop_gemm_int4_swiglu_swz(const __half *__restrict__ A,
+                   const unsigned char *__restrict__ Bn,
+                   float *__restrict__ Ws, __half *__restrict__ C,
+                   const unsigned char *__restrict__ Sc,
+                   const float *__restrict__ Gs, int M, int N, int K, int KTP,
+                   int KS, int l2swiz, int group) {
+    gemm_nib_body<FmtInt4, __half, true>(A, Bn, Ws, C, Sc, Gs, M, N, K, KTP, KS, l2swiz, group);
 }
 
 extern "C" __global__ void __launch_bounds__(WARPS * 32, MINBLK)

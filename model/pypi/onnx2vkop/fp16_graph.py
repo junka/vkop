@@ -86,12 +86,19 @@ _INT32 = onnx.TensorProto.INT32
 _INT64 = onnx.TensorProto.INT64
 _INT8 = onnx.TensorProto.INT8
 _INT4 = onnx.TensorProto.INT4
+_UINT4 = onnx.TensorProto.UINT4
 _FLOAT4E2M1 = onnx.TensorProto.FLOAT4E2M1
 _FLOAT8E4M3FN = onnx.TensorProto.FLOAT8E4M3FN
 # -q formats whose plain weight-only MatMul has a bf16-activation kernel
 # (matmul.comp's _bf16 module decodes the payload to fp32 itself):
-# Bf16ActivationTest.MatMulInt8WeightMatchesFp32 / MatMulInt4WeightMatchesFp32.
+# Bf16ActivationTest.MatMul{Int8,Int4,Uint4,Nf4}WeightMatchesFp32.
 _BF16_QUANT_FORMATS = {"int8": _INT8, "int4": _INT4}
+# The 4-bit payloads the bf16 domain admits beside an activation: int4 and
+# uint4 (and nf4, declared NF4 as a UINT4 payload with a vkop_dtype tag, or
+# UINT4 storage straight from a streamed entry). Bf16Gate::bf16_int8_weight_slot
+# accepts kInt8/kInt4/kUint4/kNF4, and the matmul.comp _bf16 module decodes
+# all of them to fp32 (Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}WeightMatchesFp32).
+_BF16_4BIT_ELEMS = (_INT4, _UINT4)
 
 # Element-type SPELLINGS a tensor entry may carry where the parser recorded a
 # string instead of an ONNX elem_type integer: a graph I/O dtype is always a
@@ -122,6 +129,12 @@ def _elem_of(dtype):
 # beside a bf16 activation (Bf16ActivationTest covers the plain product only).
 _BF16_INT8_UNVERIFIED_ATTRS = ("swiglu", "gelu", "epi_bias",
                                "attn_softmax", "down_act")
+# The 4-bit (int4/uint4/nf4) sibling of the list above: swiglu IS verified
+# (Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}SwiGLUMatchesFp32) on the Vulkan
+# routes and in the CUDA bridge's bf16 nibble arm, and the swiglu MatMuls are
+# plain [A, W, scale] nodes (no col_bias). The epilogues that have no bf16
+# path stay out.
+_BF16_4BIT_UNVERIFIED_ATTRS = ("gelu", "epi_bias", "attn_softmax", "down_act")
 
 
 def _set(v):
@@ -424,22 +437,42 @@ class GraphFp16:
 
     @staticmethod
     def _bf16_int8_matmul_slots(node, decls, quantized):
-        """Input slots of a plain int8 weight-only MatMul that may hold a
-        non-bf16 operand under --act bf16: the int8 B (1) and, once the
-        quantizer has added it, its fp32 per-column scale (2). Empty for any
-        other node. The weight is recognised either by the -q format the
-        caller recorded or, after quantization, by its INT8 declaration."""
+        """Input slots of a plain int8/4-bit weight-only MatMul that may hold
+        a non-bf16 operand under --act bf16: the weight B (1) and, once the
+        quantizer has added it, its fp32 dequant scale (2) or col_bias slots
+        (bias at 2, scale at 3). Empty for any other node. The weight is
+        recognised either by the -q format the caller recorded or, after
+        quantization, by its payload declaration."""
         if node.op_type != "MatMul" or len(node.inputs) < 2:
-            return ()
-        if _int8_folded(node):
             return ()
         wname = node.inputs[1].get("name")
         fmt = quantized.get(wname) if isinstance(quantized, dict) else None
         wd = decls.get(wname) or {}
+        w_elem = wd.get("elem")
+        # A 4-bit weight (int4/uint4/nf4): the plain product and the swiglu
+        # fold stay in the bf16 domain ([A, W, scale]; the swiglu=1 MatMuls
+        # carry no col_bias). The col_bias form ([A, W, bias fp32, scale])
+        # is shared with int8 and is handled by the common path below; the
+        # other folds still have no bf16 4-bit path.
+        four_bit = (w_elem in _BF16_4BIT_ELEMS or fmt in ("int4", "nf4"))
+        if (w_elem != _FLOAT4E2M1 and four_bit
+                and not _set(node.attributes.get("col_bias"))):
+            if any(_set(node.attributes.get(a))
+                   for a in _BF16_4BIT_UNVERIFIED_ATTRS):
+                return ()
+            if len(node.inputs) == 2:
+                return (1,)
+            if len(node.inputs) == 3:
+                sd = decls.get(node.inputs[2].get("name")) or {}
+                if sd.get("elem") == _FLOAT:
+                    return (1, 2)
+            return ()
+        if _int8_folded(node):
+            return ()
         # An imported NVFP4 weight (PreQuantizedWeights' fold of the two-level
         # DequantizeLinear chain): [A, W e2m1, block scale e4m3, global fp32].
         # Bf16ActivationTest.MatMulNvfp4WeightMatchesFp32.
-        if wd.get("elem") == _FLOAT4E2M1:
+        if w_elem == _FLOAT4E2M1:
             if len(node.inputs) != 4:
                 return ()
             sd = decls.get(node.inputs[2].get("name")) or {}
@@ -447,8 +480,9 @@ class GraphFp16:
             if sd.get("elem") == _FLOAT8E4M3FN and gd.get("elem") == _FLOAT:
                 return (1, 2, 3)
             return ()
-        if fmt not in _BF16_QUANT_FORMATS and \
-                wd.get("elem") not in _BF16_QUANT_FORMATS.values():
+        if (fmt not in _BF16_QUANT_FORMATS and
+                w_elem not in tuple(_BF16_QUANT_FORMATS.values())
+                + _BF16_4BIT_ELEMS):
             return ()
         if len(node.inputs) == 2:
             return (1,)
@@ -484,10 +518,24 @@ class GraphFp16:
                 # quantized format has no bf16-activation kernel.
                 fmt = quantized.get(wname) if isinstance(quantized, dict) \
                     else None
-                folded = _int8_folded(node)
-                if fmt not in _BF16_QUANT_FORMATS or folded:
-                    return ("MatMul: a quantized weight has no bf16-"
-                            "activation kernel")
+                wd = decls.get(wname) or {}
+                # A 4-bit weight (int4/nf4/uint4): the plain product and the
+                # swiglu fold have a bf16 kernel (matmul.comp's _bf16 module
+                # and the CUDA bridge's bf16 nibble arm;
+                # Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}{,SwiGLU}MatchesFp32).
+                # Other epilogues stay islands.
+                four_bit = (fmt in ("int4", "nf4")
+                            or wd.get("elem") in _BF16_4BIT_ELEMS)
+                if four_bit:
+                    if any(_set(node.attributes.get(a))
+                           for a in _BF16_4BIT_UNVERIFIED_ATTRS):
+                        return ("MatMul: a quantized weight has no bf16-"
+                                "activation kernel")
+                else:
+                    folded = _int8_folded(node)
+                    if fmt not in _BF16_QUANT_FORMATS or folded:
+                        return ("MatMul: a quantized weight has no bf16-"
+                                "activation kernel")
         int8_slots = GraphFp16._bf16_int8_matmul_slots(node, decls, quantized)
         for i, entry in enumerate(list(node.inputs) + list(node.outputs)):
             if i in int8_slots:
@@ -1573,7 +1621,8 @@ class GraphFp16:
                       if node.op_type == "MatMul" and len(node.inputs) > 1
                       else None)
             int8_w = (len(node.inputs) == 3
-                      and w_elem in _BF16_QUANT_FORMATS.values())
+                      and w_elem in tuple(_BF16_QUANT_FORMATS.values())
+                      + _BF16_4BIT_ELEMS)
             # `col_bias` marks a MatMul whose bias (input 2, plus the optional
             # per-column scale at input 3) the kernel adds in its epilogue, and
             # core/Bf16Gate.cpp always reads those two at fp32 -- the exemption

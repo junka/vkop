@@ -449,6 +449,10 @@ struct Module {
     // a blob from before the bf16 quantized arms leaves them null, and the
     // caller then keeps the route it has.
     VkCudaFunctionNV qbf_nv[kNQ] = {};
+    // SwiGLU epilogue entries for the group nibble formats (fp16, bf16).
+    // Optional: a blob from before them leaves the slots null and the
+    // swiglu MatMuls keep their Vulkan route.
+    VkCudaFunctionNV swiglu_nv[2] = {};
     VkCudaFunctionNV tb_nv[2] = {};
     VkCudaFunctionNV s8x8_nv = VK_NULL_HANDLE;
     // fp8 x fp8: [K][N] / [N][K] x e4m3 / e5m2, optional like s8x8.
@@ -460,6 +464,7 @@ struct Module {
     VkCudaFunctionNV red_nv[2] = {};
     VkCuFunctionNVX gemm_nvx[kNFn] = {};
     VkCuFunctionNVX qbf_nvx[kNQ] = {};
+    VkCuFunctionNVX swiglu_nvx[2] = {};
     VkCuFunctionNVX tb_nvx[2] = {};
     VkCuFunctionNVX s8x8_nvx = VK_NULL_HANDLE;
     VkCuFunctionNVX f8x8_nvx[2][2] = {};
@@ -630,6 +635,17 @@ struct Module {
         }
         return nvx ? reinterpret_cast<const void *>(gemm_nvx[dtype_idx(dt)])
                    : reinterpret_cast<const void *>(gemm_nv[dtype_idx(dt)]);
+    }
+    // SwiGLU epilogue entry for the group nibble formats (kInt4/kUint4/kNf4),
+    // fp16 or bf16 activation. Null when this blob has none.
+    const void *swiglu_handle(GemmDType dt, bool act_bf16) const {
+        const int i = act_bf16 ? 1 : 0;
+        if (dt == GemmDType::kInt4)
+            return nvx ? reinterpret_cast<const void *>(swiglu_nvx[i])
+                       : reinterpret_cast<const void *>(swiglu_nv[i]);
+        // uint4/nf4 have no swiglu entry yet: decline so the node keeps its
+        // Vulkan route rather than silently running a plain product.
+        return nullptr;
     }
     // The reduce writes the output in the same element type as the main
     // kernel: bf16 for the dense bf16 dtype and for the quantized arms' bf16
@@ -979,6 +995,13 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
                 if (!make_fn(kQbf[q], &m.qbf_nvx[q], true))
                     m.qbf_nvx[q] = VK_NULL_HANDLE;
         }
+        // SwiGLU epilogue entries (int4, fp16/bf16). Optional like the
+        // bf16 quantized arms: an older blob leaves them null and the swiglu
+        // MatMuls keep their Vulkan route.
+        if (!make_fn("vkop_gemm_int4_swiglu_swz", &m.swiglu_nvx[0], true))
+            m.swiglu_nvx[0] = VK_NULL_HANDLE;
+        if (!make_fn("vkop_gemm_int4_bf16_swiglu_swz", &m.swiglu_nvx[1], true))
+            m.swiglu_nvx[1] = VK_NULL_HANDLE;
         m.ok = true;
         // Second module: the TMA kernel. Only on an explicit request, only
         // when this build's TMA PTX carries entries (sm_90+ target), and only
@@ -1104,6 +1127,11 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
             if (!make_fn(kQbf[q], &m.qbf_nv[q], true))
                 m.qbf_nv[q] = VK_NULL_HANDLE;
     }
+    // SwiGLU epilogue entries -- optional, see the NVX branch above.
+    if (!make_fn("vkop_gemm_int4_swiglu_swz", &m.swiglu_nv[0], true))
+        m.swiglu_nv[0] = VK_NULL_HANDLE;
+    if (!make_fn("vkop_gemm_int4_bf16_swiglu_swz", &m.swiglu_nv[1], true))
+        m.swiglu_nv[1] = VK_NULL_HANDLE;
     m.ok = true;
     // No TMA module on the NV (x86 discrete) path. A TMA descriptor is built
     // from a *CUDA* virtual address; on the UMA Tegra/NVX side a Vulkan BDA is
@@ -1646,6 +1674,13 @@ bool supported(VulkanDevice *dev) {
     return module_for(dev)->ok;
 }
 
+bool gemm_swiglu_available(VulkanDevice *dev, GemmDType dt, bool act_bf16) {
+    if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
+    Module *m = module_for(dev);
+    if (!m->ok) return false;
+    return m->swiglu_handle(dt, act_bf16) != nullptr;
+}
+
 bool gemm_fp8x8_available(VulkanDevice *dev) {
     if (!dev || !dev->is_support_cuda_kernel_launch()) return false;
     Module *m = module_for(dev);
@@ -1846,8 +1881,9 @@ void gemm_f16(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer cmd) {
     // absent (an older embedded PTX), fall back to the 128x64 kernel with the
     // matching grid/smem.
     bool want64 = f8x8 && gemm_f8x8_use64(g.M, g.N, g.K);
-    const void *fn =
-        m->gemm_handle(g.dtype, g.trans_b, g.act_bf16, want64);
+    const void *fn = g.swiglu ? m->swiglu_handle(g.dtype, g.act_bf16)
+                              : m->gemm_handle(g.dtype, g.trans_b,
+                                               g.act_bf16, want64);
     // Older embedded PTX lacks the *_64_swz entries; gemm_handle already fell
     // back to the 128x64 entry in that case, so the launch must use 128x64
     // grid/smem too.
