@@ -1,13 +1,19 @@
 /* Copyright (c) 2026 junka. All Rights Reserved. */
-// Prints what the MatMul selector sees on THIS device: the DeviceTraits it
-// derives, the DeviceProfile row it lands on, and the route it picks for a set
-// of shapes. This is the "is the device profile right?" check -- selection is a
-// pure function of (traits, availability, shape), so printing all of them makes
-// a wrong row (an iGPU falling into the generic or discrete row) visible
-// immediately instead of only as a slow model.
+// device-profile: what the MatMul selector sees on THIS device
 //
-//   ./device_profile_probe              # traits + the built-in shape sweep
-//   ./device_profile_probe K N m [K N m ...]
+// Migrated to the tools/probes dispatcher (see matmul_ada_probe.cpp for the
+// pattern): run_device_profile() keeps the original main() body verbatim --
+// own device open, own env-free selection path, no teardown workaround --
+// and the file now registers itself with the probes dispatcher.
+//
+// Prints the DeviceTraits it derives, the DeviceProfile row it lands on, and
+// the route it picks for a set of shapes. This is the "is the device profile
+// right?" check -- selection is a pure function of (traits, availability,
+// shape), so printing all of them makes a wrong row (an iGPU falling into the
+// generic or discrete row) visible immediately instead of only as a slow model.
+//
+//   probes device-profile              # traits + the built-in shape sweep
+//   probes device-profile K N m [K N m ...]
 //
 // Needs Vulkan only. Nothing here builds a pipeline: MatmulAvailability is
 // filled the way ops/MatMul fills it for a build that carries every module,
@@ -23,7 +29,13 @@
 #include "vulkan/VulkanDevice.hpp"
 #include "vulkan/VulkanInstance.hpp"
 
-int main(int argc, char **argv) {
+#include "probe_common.hpp"
+
+namespace vkop {
+namespace probes {
+namespace device_profile {
+
+int run_device_profile(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     auto devices = vkop::VulkanInstance::getVulkanInstance().getPhysicalDevices();
     if (devices.empty()) {
@@ -89,6 +101,7 @@ int main(int argc, char **argv) {
         {"prefill fp16", 4096, 4096, 1024, vkop::core::WeightKind::kFp16},
         {"prefill int8", 4096, 4096, 256, vkop::core::WeightKind::kInt8},
     };
+    // argv[0] is the probe's own name; the K N m triples start at argv[1].
     for (int i = 1; i + 2 < argc; i += 3)
         shapes.push_back({"argv", std::atoi(argv[i]), std::atoi(argv[i + 1]),
                           std::atoi(argv[i + 2]),
@@ -111,3 +124,11 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
+
+REGISTER_PROBE("device-profile",
+               "DeviceTraits / DeviceProfile row / MatMul route selection",
+               nullptr, run_device_profile);
+
+} // namespace device_profile
+} // namespace probes
+} // namespace vkop

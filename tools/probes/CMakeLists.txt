@@ -36,6 +36,8 @@ set(PROBE_SOURCES
     matmul_w8a8_probe.cpp
     matmul_ada_probe.cpp
     matmul_route_probe.cpp
+    device_profile_probe.cpp
+    rule_dims_equiv.cpp
     descriptor_buffer_probe.cpp
     coopvec_probe.cpp
     # Migrated from tests/ once the dispatcher grew an argv passthrough: these
