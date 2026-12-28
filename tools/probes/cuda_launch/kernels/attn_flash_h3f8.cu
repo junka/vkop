@@ -49,9 +49,15 @@
 // conflicts), tile t+1's copies are issued right after tile t's QK and
 // overlap its softmax+PV; the P x448 grid is folded into the exp2 exponent
 // (exp2(x - m + log2(448))), so l and osum cancel the factor at the final
-// normalization. Same-process interleaved A/B on b3 block 0: 0.971x swizzle,
-// 0.890x cp.async double buffer, 0.99x PS fold, ~0.85x cumulative vs the
-// first version; fp8-vs-bf16 relL2 0.89% (block 0), 2.3-2.6% (later blocks).
+// normalization. Full tiles skip the per-column L mask (only the final
+// partial tile masks), the osum rescale folds the V tile-scale factor into a
+// single multiply (fa = al * sv_run/svtile), and the per-nt P store addresses
+// are hoisted out of the loop. Same-process interleaved A/B on b3 block 0:
+// 0.971x swizzle, 0.890x cp.async double buffer, 0.99x PS fold, 0.978x
+// no-mask full path, 0.983x hoisted P addresses (~0.81x cumulative vs the
+// first version); fp8-vs-bf16 relL2 0.89% (block 0), 2.3-2.6% (later blocks).
+// Ablation (relative to the full tile loop): softmax ~43%, QK ~21%, PV ~20%,
+// staging ~14% -- the kernel is latency-bound, not tensor-pipe-bound.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -303,13 +309,7 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         cp_wait0();
         __syncthreads();
         const float svtile = sVs[buf];
-        if (sv_run > 0.f) {
-            const float f=sv_run/svtile;
-            if (f!=1.0f) {
-#pragma unroll
-                for(int n=0;n<16;++n){ osum[n][0]*=f; osum[n][1]*=f; osum[n][2]*=f; osum[n][3]*=f; }
-            }
-        }
+        const float svf = (sv_run > 0.f) ? (sv_run / svtile) : 1.0f;
         sv_run = svtile;
 
         // QK: group the ldsm per kc then the mma (ILP)
@@ -332,19 +332,33 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         }
         // Prefetch next tile into the other buffer now (overlaps softmax+PV).
         if (t0 + BC < L) stage(t0 + BC, buf ^ 1);
-        // softmax
+        // softmax: full tiles skip the L mask entirely (only the last partial
+        // tile masks columns); the per-nt square-bracket mask costs 21 ISETP +
+        // 32 FSEL per tile on the critical path.
         const float sqk0=sq0*scl2e, sqk1=sq1*scl2e;
         float mx0=MINIT,mx1=MINIT;
+        if (t0 + BC <= L) {
 #pragma unroll
-        for(int nt=0;nt<8;++nt){
-            const int jc=nt*8+2*tig;
-            const float k0=ks[jc], k1=ks[jc+1];
-            const float a0=(jc<L)?sc[nt][0]*sqk0*k0:-INFINITY;
-            const float a1=(jc+1<L)?sc[nt][1]*sqk0*k1:-INFINITY;
-            const float b0=(jc<L)?sc[nt][2]*sqk1*k0:-INFINITY;
-            const float b1=(jc+1<L)?sc[nt][3]*sqk1*k1:-INFINITY;
-            sc[nt][0]=a0;sc[nt][1]=a1;sc[nt][2]=b0;sc[nt][3]=b1;
-            mx0=fmaxf(mx0,fmaxf(a0,a1)); mx1=fmaxf(mx1,fmaxf(b0,b1));
+            for(int nt=0;nt<8;++nt){
+                const int jc=nt*8+2*tig;
+                const float k0=ks[jc], k1=ks[jc+1];
+                const float a0=sc[nt][0]*sqk0*k0, a1=sc[nt][1]*sqk0*k1;
+                const float b0=sc[nt][2]*sqk1*k0, b1=sc[nt][3]*sqk1*k1;
+                sc[nt][0]=a0;sc[nt][1]=a1;sc[nt][2]=b0;sc[nt][3]=b1;
+                mx0=fmaxf(mx0,fmaxf(a0,a1)); mx1=fmaxf(mx1,fmaxf(b0,b1));
+            }
+        } else {
+#pragma unroll
+            for(int nt=0;nt<8;++nt){
+                const int jc=nt*8+2*tig;
+                const float k0=ks[jc], k1=ks[jc+1];
+                const float a0=(jc<L)?sc[nt][0]*sqk0*k0:-INFINITY;
+                const float a1=(jc+1<L)?sc[nt][1]*sqk0*k1:-INFINITY;
+                const float b0=(jc<L)?sc[nt][2]*sqk1*k0:-INFINITY;
+                const float b1=(jc+1<L)?sc[nt][3]*sqk1*k1:-INFINITY;
+                sc[nt][0]=a0;sc[nt][1]=a1;sc[nt][2]=b0;sc[nt][3]=b1;
+                mx0=fmaxf(mx0,fmaxf(a0,a1)); mx1=fmaxf(mx1,fmaxf(b0,b1));
+            }
         }
         mx0=qmax(mx0); mx1=qmax(mx1);
         const float mn0=fmaxf(m0,mx0), mn1=fmaxf(m1,mx1);
@@ -354,20 +368,30 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         // normalization (inv = sv_run / l) and the 32 FMULs disappear.
         float ls0=0,ls1=0;
         const float pm0=mn0-LOG2PS, pm1=mn1-LOG2PS;
+        // P store addresses: swz2(row,kh) = 2*row + (kh ^ ((row>>2)&1)), and
+        // (gid+8)>>2&1 == gid>>2&1, so the two rows' base offsets are
+        // precomputed once for kh=0/1; per nt the address is base + qc*512 +
+        // (nt&1)*8 (jc = nt*8+2*tig -> kh = (nt>>1)&1, qc = nt>>2, cc = (nt&1)*8+2*tig).
+        const int xg = (gid>>2)&1;
+        unsigned char *pb0[2], *pb1[2];
+        pb0[0] = sP + (2*gid     + (0^xg))*16 + 2*tig;
+        pb0[1] = sP + (2*gid     + (1^xg))*16 + 2*tig;
+        pb1[0] = sP + (2*gid + 16 + (0^xg))*16 + 2*tig;
+        pb1[1] = sP + (2*gid + 16 + (1^xg))*16 + 2*tig;
 #pragma unroll
         for(int nt=0;nt<8;++nt){
-            const int jc=nt*8+2*tig;
             const float p00=e2(sc[nt][0]-pm0), p01=e2(sc[nt][1]-pm0);
             const float p10=e2(sc[nt][2]-pm1), p11=e2(sc[nt][3]-pm1);
             ls0+=p00+p01; ls1+=p10+p11;
-            const int qc = jc >> 5, kh = (jc >> 4) & 1, cc = jc & 15;
-            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid, kh))*16) + cc) = c2(p00, p01);
-            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid+8, kh))*16) + cc) = c2(p10, p11);
+            const int qc = nt >> 2, kh = (nt >> 1) & 1, cco = (nt & 1) * 8;
+            *reinterpret_cast<unsigned short*>(pb0[kh] + qc*512 + cco) = c2(p00, p01);
+            *reinterpret_cast<unsigned short*>(pb1[kh] + qc*512 + cco) = c2(p10, p11);
         }
         ls0=qsum(ls0); ls1=qsum(ls1);
         l0=l0*al0+ls0; l1=l1*al1+ls1; m0=mn0; m1=mn1;
+        const float fa0=al0*svf, fa1=al1*svf;
 #pragma unroll
-        for(int n=0;n<16;++n){ osum[n][0]*=al0; osum[n][1]*=al0; osum[n][2]*=al1; osum[n][3]*=al1; }
+        for(int n=0;n<16;++n){ osum[n][0]*=fa0; osum[n][1]*=fa0; osum[n][2]*=fa1; osum[n][3]*=fa1; }
         __syncwarp();
         // PV
         unsigned pa[2][4];
