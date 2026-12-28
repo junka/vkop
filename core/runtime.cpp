@@ -533,6 +533,7 @@ void Runtime::LoadModel() {
     // Reset what the previous load took: a Runtime may load twice (a model
     // swap), and a stale list would make the skip set look bigger than it is.
     unloaded_taken_.clear();
+    run_static_tables_valid_ = false;
     // Comma-separated: one dump pass per name, so a whole chain can be
     // captured in a single run instead of one 45 s round each.
     if (const char *dm = std::getenv("VKOP_DUMP_NODE")) {
@@ -2248,10 +2249,8 @@ void Runtime::LoadModel() {
                          "off the half-staging tile routes",
                          n.inputs[1].name.c_str(), n.name.c_str());
                 op->setAttribute(attrs);
-                node_attrs_.push_back(std::move(attrs));
             } else {
                 op->setAttribute(n.attributes);
-                node_attrs_.push_back(n.attributes);
             }
 
             level_node_indices_[level_idx].push_back(global_node_index++);
@@ -2876,10 +2875,124 @@ void Runtime::apply_alap_levels() {
     for (auto &l : out)
         if (!l.empty()) packed.push_back(std::move(l));
     level_node_indices_ = std::move(packed);
+    run_static_tables_valid_ = false;
     std::fprintf(stderr, "[activation-reuse] ALAP moved %zu of %zu nodes, "
                          "%zu -> %zu levels\n",
                  moved, n, nl, level_node_indices_.size());
 }
+
+// Build the per-graph static tables Run() reads every round but whose inputs
+// only change when the graph itself changes (LoadModel, RegisterPostProcess,
+// apply_alap_levels). Keeping them off the per-round path matters for LLM
+// decode, where Run() is called once per token.
+void Runtime::ensure_run_static_tables() {
+    if (run_static_tables_valid_) return;
+    run_static_tables_valid_ = true;
+
+    // Per node / input: recorded logical view application mode.
+    std::unordered_set<const ITensor *> init_ptrs;
+    init_ptrs.reserve(initializers_.size());
+    for (const auto &kv : initializers_) {
+        if (kv.second) init_ptrs.insert(kv.second.get());
+    }
+    node_input_view_mode_.assign(node_input_shapes_.size(), {});
+    for (size_t ni = 0; ni < node_input_shapes_.size(); ++ni) {
+        const auto &shapes = node_input_shapes_[ni];
+        auto &modes = node_input_view_mode_[ni];
+        modes.assign(shapes.size(), 0);
+        const bool have_ins = ni < node_input_tensors_.size();
+        for (size_t k = 0; k < shapes.size(); ++k) {
+            if (!have_ins || k >= node_input_tensors_[ni].size() ||
+                !node_input_tensors_[ni][k]) {
+                continue;
+            }
+            if (shapes[k].empty()) {
+                // Empty recorded shape = scalar; only an initializer is
+                // reshaped to rank 0 (a node output [] means unknown).
+                if (init_ptrs.count(node_input_tensors_[ni][k].get()))
+                    modes[k] = 2;
+                continue;
+            }
+            if (std::find(shapes[k].begin(), shapes[k].end(), -1) ==
+                shapes[k].end())
+                modes[k] = 1;
+        }
+    }
+
+    // Activation pool: tensor -> stable id (node index * 16 + output index),
+    // excluding graph inputs/outputs.
+    {
+        std::unordered_set<const ITensor *> io;
+        for (const auto &e : inputs_) io.insert(e.second.get());
+        for (const auto &e : outputs_) io.insert(e.second.get());
+        for (const auto &e : real_outputs_) io.insert(e.second.get());
+        act_pool_ids_.clear();
+        for (size_t ni = 0; ni < node_output_tensors_.size(); ++ni) {
+            for (size_t k = 0; k < node_output_tensors_[ni].size(); ++k) {
+                const ITensor *t = node_output_tensors_[ni][k].get();
+                if (t && !io.count(t))
+                    act_pool_ids_.emplace(t, static_cast<int>(ni * 16 + k));
+            }
+        }
+    }
+
+    // Activation reuse retirement schedule: a tensor produced by exactly one
+    // node and last read at level L is offered for retirement at level L.
+    {
+        struct Lifetime {
+            std::shared_ptr<ITensor> tensor;
+            size_t last_level = 0;
+            size_t producers = 0;
+        };
+        std::unordered_set<const ITensor *> pinned;
+        for (const auto &entry : inputs_) pinned.insert(entry.second.get());
+        for (const auto &entry : initializers_) pinned.insert(entry.second.get());
+        for (const auto &entry : outputs_) pinned.insert(entry.second.get());
+        for (const auto &entry : real_outputs_) pinned.insert(entry.second.get());
+
+        std::unordered_map<const ITensor *, Lifetime> lifetimes;
+        for (size_t li = 0; li < level_node_indices_.size(); ++li) {
+            for (size_t ni : level_node_indices_[li]) {
+                for (const auto &tensor : node_output_tensors_[ni]) {
+                    if (!tensor || pinned.count(tensor.get())) continue;
+                    auto &life = lifetimes[tensor.get()];
+                    life.tensor = tensor;
+                    life.last_level = li;
+                    ++life.producers;
+                }
+            }
+        }
+        for (size_t li = 0; li < level_node_indices_.size(); ++li) {
+            for (size_t ni : level_node_indices_[li]) {
+                for (const auto &tensor : node_input_tensors_[ni]) {
+                    if (!tensor) continue;
+                    auto it = lifetimes.find(tensor.get());
+                    if (it != lifetimes.end()) {
+                        it->second.last_level =
+                            std::max(it->second.last_level, li);
+                    }
+                }
+            }
+        }
+        retire_at_level_.assign(level_node_indices_.size(), {});
+        for (const auto &entry : lifetimes) {
+            const auto &life = entry.second;
+            const auto &tensor = life.tensor;
+            if (life.producers != 1 ||
+                life.last_level >= retire_at_level_.size() ||
+                (tensor->dtype() != typeid(float) &&
+                 tensor->dtype() != typeid(uint16_t)) ||
+                tensor->is_read_only_leaf() || tensor->get_prealloc_keep() ||
+                tensor->ref_cnt() == std::numeric_limits<uint16_t>::max() ||
+                tensor->get_host_authoritative() ||
+                tensor->get_host_copy_valid()) {
+                continue;
+            }
+            retire_at_level_[life.last_level].push_back(tensor);
+        }
+    }
+}
+
 
 std::unordered_map<std::string, size_t>
 Runtime::initializer_first_read_levels() {
@@ -3799,23 +3912,8 @@ double Runtime::Run() {
         activation_reuse ? activation_buffer_pool_.get() : nullptr);
     if (activation_reuse) {
         activation_buffer_pool_->set_device(m_cmdpool_->getVulkanDevice());
-        {
-            // Graph inputs/outputs stay out of the plan: an output is read by
-            // the host after the round, and a view of it would keep the
-            // arena alive into the next plan's allocation.
-            std::unordered_set<const ITensor *> io;
-            for (const auto &e : inputs_) io.insert(e.second.get());
-            for (const auto &e : outputs_) io.insert(e.second.get());
-            for (const auto &e : real_outputs_) io.insert(e.second.get());
-            std::unordered_map<const void *, int> ids;
-            for (size_t ni = 0; ni < node_output_tensors_.size(); ++ni)
-                for (size_t k = 0; k < node_output_tensors_[ni].size(); ++k) {
-                    const ITensor *t = node_output_tensors_[ni][k].get();
-                    if (t && !io.count(t))
-                        ids.emplace(t, static_cast<int>(ni * 16 + k));
-                }
-            activation_buffer_pool_->set_ids(std::move(ids));
-        }
+        ensure_run_static_tables();
+        activation_buffer_pool_->set_ids(&act_pool_ids_);
         // A recorded plan is reused across processes when VKOP_REUSE_PLAN_DIR
         // names a directory: keyed by the graph size and the input shapes,
         // and checked acquire by acquire anyway (a mismatch drops it).
@@ -3840,6 +3938,7 @@ double Runtime::Run() {
     pipeline_prof_set_phase("run");
     ds_prof_set_phase("run");
     if (activation_reuse && !alap_applied_) apply_alap_levels();
+    ensure_run_static_tables();
     // Resolve this round's dead-output declaration into a level count. Done
     // first, before any scheduler state is touched, and the declaration is
     // consumed here so it applies to exactly one Run(). With no declaration
@@ -3865,59 +3964,7 @@ double Runtime::Run() {
     // hole would shift every later ordinal, and the consequence is the
     // corruption documented in the segment-split block below.
     const size_t n_levels = live_levels_;
-    std::vector<std::vector<std::shared_ptr<ITensor>>> retire_at_level;
-    if (activation_reuse) {
-        struct Lifetime {
-            std::shared_ptr<ITensor> tensor;
-            size_t last_level = 0;
-            size_t producers = 0;
-        };
-        std::unordered_set<const ITensor *> pinned;
-        for (const auto &entry : inputs_) pinned.insert(entry.second.get());
-        for (const auto &entry : initializers_) pinned.insert(entry.second.get());
-        for (const auto &entry : outputs_) pinned.insert(entry.second.get());
-        for (const auto &entry : real_outputs_) pinned.insert(entry.second.get());
-
-        std::unordered_map<const ITensor *, Lifetime> lifetimes;
-        for (size_t li = 0; li < level_node_indices_.size(); ++li) {
-            for (size_t ni : level_node_indices_[li]) {
-                for (const auto &tensor : node_output_tensors_[ni]) {
-                    if (!tensor || pinned.count(tensor.get())) continue;
-                    auto &life = lifetimes[tensor.get()];
-                    life.tensor = tensor;
-                    life.last_level = li;
-                    ++life.producers;
-                }
-            }
-        }
-        for (size_t li = 0; li < level_node_indices_.size(); ++li) {
-            for (size_t ni : level_node_indices_[li]) {
-                for (const auto &tensor : node_input_tensors_[ni]) {
-                    if (!tensor) continue;
-                    auto it = lifetimes.find(tensor.get());
-                    if (it != lifetimes.end()) {
-                        it->second.last_level =
-                            std::max(it->second.last_level, li);
-                    }
-                }
-            }
-        }
-        retire_at_level.resize(n_levels);
-        for (const auto &entry : lifetimes) {
-            const auto &life = entry.second;
-            const auto &tensor = life.tensor;
-            if (life.producers != 1 || life.last_level >= n_levels ||
-                (tensor->dtype() != typeid(float) &&
-                 tensor->dtype() != typeid(uint16_t)) ||
-                tensor->is_read_only_leaf() || tensor->get_prealloc_keep() ||
-                tensor->ref_cnt() == std::numeric_limits<uint16_t>::max() ||
-                tensor->get_host_authoritative() ||
-                tensor->get_host_copy_valid()) {
-                continue;
-            }
-            retire_at_level[life.last_level].push_back(tensor);
-        }
-    }
+    const auto &retire_at_level = retire_at_level_;
     // One [dswrite] line per dispatch round, on whichever path Run() returns
     // through: the guard spans the whole round, so its percentages line up with
     // the round time the driver reports. Prints nothing when the gate is off.
@@ -4015,21 +4062,6 @@ double Runtime::Run() {
                          static_cast<uint32_t>(node_ops_.size()) * 2);
     }
 
-    // Set of initializer tensor pointers, used by the execute-time
-    // reshape_view guard to distinguish a true scalar Constant (an
-    // initializer whose ONNX shape was () but whose vkopbin dims_=[1] due to
-    // dag.py's np.atleast_1d materialization) from a node-output tensor whose
-    // recorded shape is [] merely because the converter had no shape info.
-    // Only the former should be reshaped to rank-0: Gather uses the index
-    // tensor's rank to compute its output rank, so a scalar index must stay
-    // scalar (rank N-1 output). Reshaping a 1-element node output to scalar
-    // would crash int64 Concat (in_shape[axis_] on an empty shape).
-    std::unordered_set<core::ITensor *> init_ptrs;
-    init_ptrs.reserve(initializers_.size());
-    for (const auto &kv : initializers_) {
-        init_ptrs.insert(kv.second.get());
-    }
-
     // Apply node_idx's recorded logical view to each of its input tensors
     // right before it records. reshape_view is a pure metadata reset (guards
     // on equal element count), so one tensor shared by consumers with
@@ -4047,20 +4079,18 @@ double Runtime::Run() {
     //     resolve) is skipped: the live tensor already holds the concrete
     //     runtime shape (ResizeInput, or the producing op), and a -1 in dims_
     //     would make size_ negative. 0 means genuinely empty and IS applied.
+    // The per-input decision (view vs scalar-initializer vs skip) is
+    // precomputed in ensure_run_static_tables(): the loop below never touches
+    // initializers_ or scans shapes for -1.
     auto apply_recorded_input_views = [&](size_t node_idx) {
+        if (node_idx >= node_input_view_mode_.size()) return;
+        const auto &modes = node_input_view_mode_[node_idx];
         const auto &shapes = node_input_shapes_[node_idx];
         const auto &ins = node_input_tensors_[node_idx];
-        for (size_t k = 0; k < ins.size() && k < shapes.size(); ++k) {
-            if (!ins[k])
-                continue;
-            if (shapes[k].empty()) {
-                if (init_ptrs.count(ins[k].get()))
-                    ins[k]->reshape_view(shapes[k]);
-                continue;
-            }
-            if (std::find(shapes[k].begin(), shapes[k].end(), -1) ==
-                shapes[k].end())
-                ins[k]->reshape_view(shapes[k]);
+        for (size_t k = 0; k < modes.size() && k < ins.size(); ++k) {
+            if (modes[k] == 0 || !ins[k]) continue;
+            if (modes[k] == 2 && !shapes[k].empty()) continue;
+            ins[k]->reshape_view(shapes[k]);
         }
     };
 
@@ -4899,10 +4929,9 @@ double Runtime::Run() {
     //
     // Buffer identity still has to hold, so a node whose bindings moved since
     // the last recording invalidates its segment.
+    const bool seg_log = std::getenv("VKOP_SEGMENT_REPLAY_LOG") != nullptr;
     if (graph_mode && seg_replay) {
         segment_replay_round_++;
-        const bool seg_log =
-            std::getenv("VKOP_SEGMENT_REPLAY_LOG") != nullptr;
         // Segments follow the OP GRAPH's levels, one level each.
         //
         // A segment is replayable only while every op inside it is, and the
@@ -5311,7 +5340,7 @@ double Runtime::Run() {
                                     (uint64_t)v->getSize());
                                 if (bound.count(key) == 0) {
                                     bindings_ok = false;
-                                    if (std::getenv("VKOP_SEGMENT_REPLAY_LOG"))
+                                    if (seg_log)
                                         fprintf(stderr,
                                                 "[seg-replay] seg %zu: record "
                                                 "(binding moved: %s %s%d)\n",
@@ -6260,7 +6289,6 @@ void Runtime::RegisterPostProcess(
         post_input_vd.push_back(true);
     }
     node_ops_.push_back(std::move(op));
-    node_attrs_.push_back(attributes);
     node_input_tensors_.push_back(std::move(inputs));
     node_output_tensors_.push_back(std::move(outputs));
     node_input_shapes_.push_back(std::move(post_input_shapes));
@@ -6288,6 +6316,7 @@ void Runtime::RegisterPostProcess(
         real_outputs_["post_" + convert_optype_to_string(ops) +
                       std::to_string(i)] = outputs[i];
     }
+    run_static_tables_valid_ = false;
 }
 
 // Phase 4-r2 shape-chain host-ification: evaluate a Reshape's parsed

@@ -2114,11 +2114,12 @@ const MatmulRule kMatmulRules[] = {
 // --------------------------------------------------------------------------
 
 static int sm_estimate(const DeviceTraits &t) {
-    // Env override wins.
-    if (const char *e = std::getenv("VKOP_SM_ESTIMATE")) {
-        int v = std::atoi(e);
-        if (v > 0) return v;
-    }
+    // Env override wins. Cached: select_matmul() runs on every MatMul record.
+    static const int env_sm = [] {
+        const char *e = std::getenv("VKOP_SM_ESTIMATE");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (env_sm > 0) return env_sm;
     // A driver-reported SM count (VK_NV_shader_sm_builtins) beats the vendor
     // guess: b3 48, L20 92, Thor 20 -- the table below only knows one Ada-like
     // number per vendor.

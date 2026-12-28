@@ -1024,6 +1024,14 @@ struct MatmulShape {
     // Up-projection width, i.e. the down fold's contraction. Only read when the
     // down_act feature is set; -1 means "not a fold".
     int n_up = -1;
+    bool operator==(const MatmulShape &o) const {
+        return batch == o.batch &&
+               m == o.m &&
+               k == o.k &&
+               n == o.n &&
+               n_up == o.n_up;
+    }
+    bool operator!=(const MatmulShape &o) const { return !(*this == o); }
 };
 
 struct MatmulFeatures {
@@ -1081,6 +1089,21 @@ struct MatmulFeatures {
     // fits the shape, the plan is whatever the full table picks, and the op
     // refuses it by name.
     bool act_bf16 = false;
+    bool operator==(const MatmulFeatures &o) const {
+        return fp16 == o.fp16 &&
+               transB == o.transB &&
+               weight == o.weight &&
+               a_int8 == o.a_int8 &&
+               a_fp8 == o.a_fp8 &&
+               group_size == o.group_size &&
+               epi_bias == o.epi_bias &&
+               attn_softmax == o.attn_softmax &&
+               down_act == o.down_act &&
+               swiglu == o.swiglu &&
+               bf16_wide == o.bf16_wide &&
+               act_bf16 == o.act_bf16;
+    }
+    bool operator!=(const MatmulFeatures &o) const { return !(*this == o); }
 };
 
 // The routes a bf16 activation may take (see MatmulFeatures::act_bf16). The
@@ -1162,6 +1185,31 @@ struct MatmulAvailability {
     // can carry one key and not the other. The kernel is otherwise identical,
     // so the two share every shape gate.
     bool coopmat2_f16 = false;
+    bool operator==(const MatmulAvailability &o) const {
+        return coopmat == o.coopmat &&
+               coop_bm == o.coop_bm &&
+               coop_bn == o.coop_bn &&
+               coop_self_pack == o.coop_self_pack &&
+               coopmat_i8 == o.coopmat_i8 &&
+               coopmat_fp8 == o.coopmat_fp8 &&
+               ksplit512 == o.ksplit512 &&
+               w8_wide == o.w8_wide &&
+               w8_wide512 == o.w8_wide512 &&
+               w4_wide == o.w4_wide &&
+               w8a8_dp4a == o.w8a8_dp4a &&
+               w8a8_dp4a_tiled == o.w8a8_dp4a_tiled &&
+               w8a8_dp4a_tiled2 == o.w8a8_dp4a_tiled2 &&
+               w8a8_dp4a_tiled32 == o.w8a8_dp4a_tiled32 &&
+               tile_ks_split == o.tile_ks_split &&
+               tile_ks_fold == o.tile_ks_fold &&
+               down_act == o.down_act &&
+               coopvec_vmm == o.coopvec_vmm &&
+               coopvec_swiglu == o.coopvec_swiglu &&
+               coopvec_w8a8 == o.coopvec_w8a8 &&
+               coopmat2_i8 == o.coopmat2_i8 &&
+               coopmat2_f16 == o.coopmat2_f16;
+    }
+    bool operator!=(const MatmulAvailability &o) const { return !(*this == o); }
 };
 
 // Env-backed tuning knobs, resolved once. Defaults are the shipped values; see
@@ -1250,6 +1298,30 @@ struct MatmulKnobs {
     // knobs (not a getenv inside select_matmul) so the selector stays pure and
     // a test can pin it by value, like every other switch here.
     bool trace = false;
+    bool operator==(const MatmulKnobs &o) const {
+        return ksplit_floor == o.ksplit_floor &&
+               ksplit_q == o.ksplit_q &&
+               wide_force == o.wide_force &&
+               wide_threshold_fp16 == o.wide_threshold_fp16 &&
+               wide_threshold_byte == o.wide_threshold_byte &&
+               wide_threshold_w4 == o.wide_threshold_w4 &&
+               ksplit512_enabled == o.ksplit512_enabled &&
+               ksplit512_disabled == o.ksplit512_disabled &&
+               dp4a_enabled == o.dp4a_enabled &&
+               dp4a_tile2 == o.dp4a_tile2 &&
+               ks_n_pin == o.ks_n_pin &&
+               ks_target_pin == o.ks_target_pin &&
+               tile_disabled == o.tile_disabled &&
+               coop_disabled == o.coop_disabled &&
+               coop_i8_enabled == o.coop_i8_enabled &&
+               force_coop == o.force_coop &&
+               coopvec_disabled == o.coopvec_disabled &&
+               cm2_enabled == o.cm2_enabled &&
+               cm2_auto_disabled == o.cm2_auto_disabled &&
+               coop_split == o.coop_split &&
+               trace == o.trace;
+    }
+    bool operator!=(const MatmulKnobs &o) const { return !(*this == o); }
 };
 
 // Should the cm2 fp16 route be OFFERED (probed, built, selectable)? Two ways

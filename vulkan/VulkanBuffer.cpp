@@ -275,6 +275,7 @@ VulkanBuffer::~VulkanBuffer() {
         // block itself belongs to the caller and outlives this object.
         if (ext_buffer_ != VK_NULL_HANDLE) {
             vkDestroyBuffer(m_vdev_->getLogicalDevice(), ext_buffer_, nullptr);
+            invalidate_buffer_address_cache();
         }
         if (ext_memory_ != VK_NULL_HANDLE) {
             vkFreeMemory(m_vdev_->getLogicalDevice(), ext_memory_, nullptr);
@@ -287,9 +288,11 @@ VulkanBuffer::~VulkanBuffer() {
 #ifndef USE_VMA
     if (m_buffer_ != VK_NULL_HANDLE) {
         vkDestroyBuffer(m_vdev_->getLogicalDevice(), m_buffer_, nullptr);
+        invalidate_buffer_address_cache();
     }
 #else
     m_vdev_->getVMA()->destroyBuffer(&m_vma_buffer_);
+    invalidate_buffer_address_cache();
 #endif
 }
 

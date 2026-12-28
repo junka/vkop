@@ -205,7 +205,6 @@ class Runtime {
     // Tensor pointers for each node's inputs and outputs
     std::vector<std::unique_ptr<vkop::ops::Operator>> node_ops_;
     std::vector<std::vector<int>> node_dependency_indices_;
-    std::vector<std::unordered_map<std::string, std::string>> node_attrs_;
     std::vector<std::vector<std::shared_ptr<ITensor>>> node_input_tensors_;
     std::vector<std::vector<std::shared_ptr<ITensor>>> node_output_tensors_;
     // VKOP_ACTIVATION_REUSE owns its buffers per Runtime, not per device.
@@ -330,6 +329,22 @@ class Runtime {
     // output from the first level to its block. VKOP_REUSE_ALAP=0 keeps ASAP.
     void apply_alap_levels();
     bool alap_applied_ = false;
+    // Lazily built per graph-shape static tables for Run() (rebuilt only when
+    // the graph it was built from changes: LoadModel / RegisterPostProcess /
+    // apply_alap_levels). See ensure_run_static_tables().
+    void ensure_run_static_tables();
+    bool run_static_tables_valid_ = false;
+    // Per node, per input: the recorded logical view application mode
+    // (0 = no-op, 1 = apply, 2 = apply only when the tensor is an initializer).
+    // Precomputed once from node_input_shapes_ and initializers_ so the
+    // per-level/per-node reshape pre-pass skips the per-Run init_ptrs set and
+    // the per-call -1 scan.
+    std::vector<std::vector<uint8_t>> node_input_view_mode_;
+    // Tensor -> stable id (node index * 16 + output index) for the activation
+    // buffer pool's plan, excluding graph inputs/outputs.
+    std::unordered_map<const void *, int> act_pool_ids_;
+    // Per level: node outputs that may be retired at the end of that level.
+    std::vector<std::vector<std::shared_ptr<ITensor>>> retire_at_level_;
     bool seg_replay_rounds_valid_ = false;
     // 本轮每 segment 是 hit (true) 还是 miss/重录 (false). Run() 开头填,
     // 末尾 reset 循环据此决定是保留 buffer 内容还是 reset.

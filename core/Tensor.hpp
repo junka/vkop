@@ -298,6 +298,7 @@ class alignas(128) ITensor {
         size_t size() const { return n; }
         bool empty() const { return n == 0; }
         int operator[](size_t i) const { return p[i]; }
+        int front() const { return p[0]; }
         int back() const { return p[n - 1]; }
         const int *begin() const { return p; }
         const int *end() const { return p + n; }
@@ -420,6 +421,18 @@ class alignas(128) ITensor {
                          shape_to_string(dims_, n_dims_).c_str(),
                          shape_to_string(shape).c_str(),
                          static_cast<long long>(ne_new));
+        }
+        // No-op view (the common case: the same recorded shape is re-applied
+        // every round): skip the rank check and the dims_ copy.
+        if (shape.size() == n_dims_) {
+            bool same = true;
+            for (size_t i = 0; i < shape.size(); ++i) {
+                if (dims_[i] != static_cast<int>(shape[i])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
         }
         check_rank(shape.size());
         memset(dims_, 0, sizeof(dims_));
@@ -2774,7 +2787,28 @@ static_assert(sizeof(Tensor<uint16_t>) == 128,
 template <typename T>
 inline std::shared_ptr<Tensor<T>>
 as_tensor(const std::shared_ptr<ITensor> &ptr) {
+    // Every concrete tensor in the codebase is Tensor<T>, and Tensor<T>::dtype()
+    // is typeid(T): the virtual call is a cheaper discriminator than a full
+    // dynamic_pointer_cast (RTTI walk + shared_ptr copy), and it is exact for
+    // the only subclass that exists. Keep dynamic_pointer_cast for the miss
+    // path so a future non-Tensor subclass still resolves correctly.
+    if (!ptr) return nullptr;
+    if (ptr->dtype() == typeid(T)) {
+        return std::static_pointer_cast<Tensor<T>>(ptr);
+    }
     return std::dynamic_pointer_cast<Tensor<T>>(ptr);
+}
+
+// Non-owning view of the same lookup for short-lived hot-path uses that bind
+// or read the tensor right away (no shared_ptr refcount traffic). Null on a
+// type mismatch, like as_tensor().
+template <typename T>
+inline Tensor<T> *as_tensor_ptr(const ITensor *ptr) {
+    if (!ptr) return nullptr;
+    if (ptr->dtype() == typeid(T)) {
+        return static_cast<Tensor<T> *>(const_cast<ITensor *>(ptr));
+    }
+    return dynamic_cast<Tensor<T> *>(const_cast<ITensor *>(ptr));
 }
 
 } // namespace core

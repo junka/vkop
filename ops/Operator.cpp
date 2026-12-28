@@ -295,7 +295,15 @@ bool Operator::fill_bda_table() {
     if (n == 0 || !bda_table_buf_ || !m_cmd_) {
         return false;
     }
-    std::vector<VkDeviceAddress> addrs(n, 0);
+    // Stack scratch: no op declares more than a handful of slots (Attention's
+    // 10 is the largest). Larger tables fall back to a heap vector.
+    VkDeviceAddress stack_addrs[16];
+    std::vector<VkDeviceAddress> heap_addrs;
+    VkDeviceAddress *addrs = stack_addrs;
+    if (n > 16) {
+        heap_addrs.resize(n);
+        addrs = heap_addrs.data();
+    }
     for (size_t i = 0; i < n; ++i) {
         if (i >= objs_.size() || !objs_[i]) {
             return false;
@@ -313,7 +321,7 @@ bool Operator::fill_bda_table() {
     // dispatch's read.
     const VkDeviceSize bytes = n * sizeof(VkDeviceAddress);
     bda_table_buf_->readBarrier(m_cmd_->get(), bytes, 0);
-    bda_table_buf_->updateBuffer(m_cmd_->get(), addrs.data(), bytes);
+    bda_table_buf_->updateBuffer(m_cmd_->get(), addrs, bytes);
     return true;
 }
 
@@ -392,7 +400,13 @@ bool Operator::fill_bda_table_module(
     if (!m.table || m.ds == VK_NULL_HANDLE || m.slots == 0 || !m_cmd_) {
         return false;
     }
-    std::vector<VkDeviceAddress> addrs(m.slots, 0);
+    VkDeviceAddress stack_addrs[16];
+    std::vector<VkDeviceAddress> heap_addrs;
+    VkDeviceAddress *addrs = stack_addrs;
+    if (m.slots > 16) {
+        heap_addrs.resize(m.slots);
+        addrs = heap_addrs.data();
+    }
     for (size_t i = 0; i < m.slots; ++i) {
         if (i >= bufs.size() || !bufs[i]) {
             return false;
@@ -407,7 +421,7 @@ bool Operator::fill_bda_table_module(
     // Pre-set SHADER_READ so updateBuffer's restore barrier is a real
     // TRANSFER_WRITE -> SHADER_READ visibility edge (see fill_bda_table).
     m.table->readBarrier(m_cmd_->get(), bytes, 0);
-    m.table->updateBuffer(m_cmd_->get(), addrs.data(), bytes);
+    m.table->updateBuffer(m_cmd_->get(), addrs, bytes);
     return true;
 }
 

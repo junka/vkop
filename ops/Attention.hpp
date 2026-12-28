@@ -120,13 +120,22 @@ class AttentionBuffer : public BufferFactory {
     // BDA address table slots:
     //   0=Y, 1=Q, 2=K_new, 3=V_new, 4=mask, 5=KV_pool/cache_in,
     //   6=PageTable, 7=RoundState, 8=Partials, 9=cache_out.
-    // The table is DEVICE_LOCAL and filled once per recording/binding change
-    // (fill_bda_table compares against the last written addresses).
+    // The table is DEVICE_LOCAL and rewritten by fill_bda_table() on every
+    // dispatch: the recorded vkCmdUpdateBuffer must be present in whichever
+    // command buffer carries the dispatch (a replayed segment is never
+    // re-entered through execute()).
     size_t bda_address_table_slots() const override { return 10; }
     bool supports_bda_variant() const override { return true; }
 
     void setAttribute(const std::unordered_map<std::string, std::string>
                           &attributes) override {
+        // Attributes can change route gates (gqa_merge, bf16_br/bc, has_cache),
+        // so drop the per-instance archive/capability memos.
+        gqa_pair_caps_ = 0;
+        bf16_key_br256_ = 0;
+        bf16_key_br128_frag_ = 0;
+        bf16_key_br128_frag_bc64_ = 0;
+        bf16_key_br128_shared_ = 0;
         if (attributes.find("scale") != attributes.end()) {
             scale_ = std::stof(attributes.at("scale"));
         }
@@ -471,8 +480,9 @@ class AttentionBuffer : public BufferFactory {
         if (inputs.size() < 4 || !inputs[1] || !inputs[3]) {
             return false;
         }
-        const auto k_shape = inputs[1]->getShape();
-        const auto c_shape = inputs[3]->getShape();
+        const auto k_shape = inputs[1]->dims();
+        const auto c_shape = inputs[3]->dims();
+        const auto q_shape = inputs[0]->dims();
         if (c_shape.size() != 5) {
             return false;
         }
@@ -488,18 +498,16 @@ class AttentionBuffer : public BufferFactory {
             return false;
         }
         const int heads =
-            rank3 ? dim(inputs[0]->getShape(), 1)
-                  : (q_sm ? dim(inputs[0]->getShape(), 2)
-                          : dim(inputs[0]->getShape(), 1));
+            rank3 ? dim(q_shape, 1)
+                  : (q_sm ? dim(q_shape, 2) : dim(q_shape, 1));
         const int seq =
-            rank3 ? dim(inputs[0]->getShape(), 0)
-                  : (q_sm ? dim(inputs[0]->getShape(), 1)
-                          : dim(inputs[0]->getShape(), 2));
-        const int head_dim = dim(k_shape, k_shape.size() - 1);
+            rank3 ? dim(q_shape, 0)
+                  : (q_sm ? dim(q_shape, 1) : dim(q_shape, 2));
+        const int head_dim = dim(k_shape, static_cast<int>(k_shape.size()) - 1);
         const int kv_heads =
             rank3 ? dim(k_shape, 1)
                   : (k_sm ? dim(k_shape, 2) : dim(k_shape, 1));
-        const int batch = rank3 ? 1 : dim(inputs[0]->getShape(), 0);
+        const int batch = rank3 ? 1 : dim(q_shape, 0);
         if (batch <= 0 || heads <= 0 || seq <= 0 || kv_heads <= 0 ||
             head_dim <= 0) {
             return false;
@@ -587,7 +595,7 @@ class AttentionBuffer : public BufferFactory {
                 if (!pres) return;
                 if (pres->num_elements() != cache_slots(outputs[1], p_shape)) {
                     pres->resize(p_shape);
-                } else if (pres->getShape() != p_shape) {
+                } else if (!out_shape_matches(*pres, p_shape)) {
                     pres->reshape_view(p_shape);
                 }
             });
@@ -613,6 +621,20 @@ class AttentionBuffer : public BufferFactory {
     // (B, H, S, D) -> a 4-element shape check helper.
     static int dim(const std::vector<int> &s, int i) {
         return (i >= 0 && i < static_cast<int>(s.size())) ? s[i] : 1;
+    }
+    static int dim(const core::ITensor::DimsView &s, int i) {
+        return (i >= 0 && i < static_cast<int>(s.size()))
+                   ? s[static_cast<size_t>(i)]
+                   : 1;
+    }
+    // Shape equality against a std::vector without allocating a tensor view.
+    static bool out_shape_matches(const core::ITensor &t,
+                                  const std::vector<int> &want) {
+        const auto d = t.dims();
+        if (d.size() != want.size()) return false;
+        for (size_t i = 0; i < d.size(); ++i)
+            if (d[i] != want[i]) return false;
+        return true;
     }
 
     // The logical shape y_flat asks Y to declare: [B,S,H*D] or [S,H*D].
@@ -640,7 +662,7 @@ class AttentionBuffer : public BufferFactory {
             if (!out) return;
             if (out->num_elements() != total_elems(ys)) {
                 out->resize(ys);
-            } else if (out->getShape() != ys) {
+            } else if (!out_shape_matches(*out, ys)) {
                 out->reshape_view(ys);
             }
         });
@@ -665,8 +687,8 @@ class AttentionBuffer : public BufferFactory {
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) {
         if (inputs.size() < 3 || !inputs[0] || !inputs[1]) return false;
-        const auto q_shape = inputs[0]->getShape();
-        const auto k_shape = inputs[1]->getShape();
+        const auto q_shape = inputs[0]->dims();
+        const auto k_shape = inputs[1]->dims();
         const bool rank3 = q_shape.size() == 3;
         const bool q_sm = q_seq_major();
         const bool k_sm = k_seq_major();
@@ -681,7 +703,7 @@ class AttentionBuffer : public BufferFactory {
         const int kv_len = rank3 ? dim(k_shape, 0)
                                  : (k_sm ? dim(k_shape, 1) : dim(k_shape, 2));
         if (heads <= 0 || seq <= 0 || batch <= 0 || kv_len <= 0) return false;
-        const int head_dim = dim(q_shape, q_shape.size() - 1);
+        const int head_dim = dim(q_shape, static_cast<int>(q_shape.size()) - 1);
         if (!publish_flat_y(outputs, batch, seq, heads, head_dim)) {
             return false;
         }
@@ -784,8 +806,8 @@ class AttentionBuffer : public BufferFactory {
         cuda_attn_last_ = false;
         cuda_fb_last_ = false;
         paged_cap_pages_ = 0;
-        auto q_shape = inputs[0]->getShape();
-        auto k_shape = inputs[1]->getShape();
+        const auto q_shape = inputs[0]->dims();
+        const auto k_shape = inputs[1]->dims();
         const bool has_cache = has_cache_ != 0;
         // Per-operand layout (seq_layout.comp): each tensor's bit says its
         // [B,S,H,D] vs native [B,H,S,D]. `seq_major` below is "any operand is
@@ -836,6 +858,16 @@ class AttentionBuffer : public BufferFactory {
             throw std::runtime_error(
                 "Attention: K must have the same rank as Q");
         }
+        // Q/K/V shape equality (only read by the h3_self_attention check
+        // below): compare the view directly, no per-call vector.
+        auto same_shape = [](const core::ITensor::DimsView &a,
+                             const core::ITensor::DimsView &b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
+        };
         if (rank3 && !k_sm) {
             throw std::runtime_error(
                 "Attention: a rank-3 K needs its seq_major layout bit");
@@ -848,7 +880,7 @@ class AttentionBuffer : public BufferFactory {
                           : (q_sm ? dim(q_shape, 2) : dim(q_shape, 1));
         int seq = rank3 ? dim(q_shape, 0)
                         : (q_sm ? dim(q_shape, 1) : dim(q_shape, 2));
-        int head_dim = dim(q_shape, q_shape.size() - 1);
+        int head_dim = dim(q_shape, static_cast<int>(q_shape.size()) - 1);
         int kv_heads = rank3 ? dim(k_shape, 1)
                              : (k_sm ? dim(k_shape, 2) : dim(k_shape, 1));
         // Fresh rows: S with a cache, kv without.
@@ -859,12 +891,13 @@ class AttentionBuffer : public BufferFactory {
             // Native [B,H,S,D] or the converter's seq_major [B,S,H,D] form;
             // a partial mask would mix layouts on one H3 chain, which the
             // converter never emits and the shape check below assumes away.
-            const auto v_shape = inputs[2]->getShape();
+            const auto v_shape = inputs[2]->dims();
             const uint32_t bits = seq_bits();
             const bool h3_seq_major = seq_major && bits == 15u;
             if (rank3 || (seq_major && !h3_seq_major) || has_cache ||
                 batch <= 0 || heads <= 0 || seq <= 0 || head_dim != 128 ||
-                k_shape != q_shape || v_shape != q_shape) {
+                !same_shape(k_shape, q_shape) ||
+                !same_shape(v_shape, q_shape)) {
                 throw std::runtime_error(
                     "Attention: H3 self-attention requires equal nonempty "
                     "Q/K/V shapes [B,H,S,128] (or [B,S,H,128] with "
@@ -909,7 +942,7 @@ class AttentionBuffer : public BufferFactory {
                 throw std::runtime_error(
                     "Attention: v_combined requires the V seq_major layout bit");
             }
-            const auto v_shape = inputs[2]->getShape();
+            const auto v_shape = inputs[2]->dims();
             if (v_shape.size() != 3) {
                 throw std::runtime_error(
                     "Attention: v_combined needs a rank-3 [B,S,C_total] V");
@@ -953,7 +986,7 @@ class AttentionBuffer : public BufferFactory {
                     "Attention: v_component requires the seq_major, no-cache "
                     "form");
             }
-            const auto v_shape = inputs[2]->getShape();
+            const auto v_shape = inputs[2]->dims();
             if (v_shape.size() != 4) {
                 throw std::runtime_error(
                     "Attention: v_component needs a rank-4 [S,C,Hkv,D] V");
@@ -979,7 +1012,7 @@ class AttentionBuffer : public BufferFactory {
                 throw std::runtime_error(
                     "Attention: has_cache is set but input 3 is not bound");
             }
-            auto c_shape = inputs[3]->getShape();
+            const auto c_shape = inputs[3]->dims();
             if (c_shape.size() != 5 || dim(c_shape, 0) != 1 ||
                 dim(c_shape, 1) != 2) {
                 throw std::runtime_error(
@@ -1082,7 +1115,7 @@ class AttentionBuffer : public BufferFactory {
                                 static_cast<size_t>(seq) *
                                 static_cast<size_t>(kv_len);
             const size_t got =
-                static_cast<size_t>(total_elems(inputs[mask_idx]->getShape()));
+                static_cast<size_t>(total_elems(inputs[mask_idx]->dims()));
             if (got != want) {
                 throw std::runtime_error(
                     std::string("Attention: the additive bias must be the flat "
@@ -1348,7 +1381,7 @@ class AttentionBuffer : public BufferFactory {
         if (byte_ops) {
             auto output = core::as_tensor<uint16_t>(outputs[0]);
             if (output->num_elements() != total_elems(y_shape) ||
-                (y_relayout && output->getShape() != y_shape)) {
+                (y_relayout && !out_shape_matches(*output, y_shape))) {
                 output->resize(y_shape);
             }
             bind_ssbo<uint16_t>(outputs[0], /*is_output=*/true); // 0
@@ -1429,7 +1462,7 @@ class AttentionBuffer : public BufferFactory {
             using T = decltype(type_tag);
             auto output = core::as_tensor<T>(outputs[0]);
             if (output->num_elements() != total_elems(y_shape) ||
-                (y_relayout && output->getShape() != y_shape)) {
+                (y_relayout && !out_shape_matches(*output, y_shape))) {
                 output->resize(y_shape);
             }
             bind_ssbo<T>(outputs[0], /*is_output=*/true); // binding 0
@@ -1891,16 +1924,26 @@ class AttentionBuffer : public BufferFactory {
         if (flash_bf16_br_ <= kFlashRows) return kFlashRows;
         if (!bf16_coop_device_ok()) return kFlashRows;
         const bool frag_dev = bf16_frag_device_ok() && flash_bf16_frag_;
+        auto has_key = [this](const char *key, int8_t &memo) {
+            if (memo == 0) {
+                memo = archive_has_spv(key) ? 1 : -1;
+            }
+            return memo > 0;
+        };
         if (flash_bf16_br_ >= 256 && frag_dev && bf16_br_reject_ != 256 &&
-            archive_has_spv("buffer_attention_flash_bf16_coop_frag_br256")) {
+            has_key("buffer_attention_flash_bf16_coop_frag_br256",
+                    bf16_key_br256_)) {
             return 256;
         }
         if (flash_bf16_br_ >= 128 && bf16_br_reject_ != 128 &&
             ((frag_dev &&
-              (archive_has_spv("buffer_attention_flash_bf16_coop_frag_br128") ||
+              (has_key("buffer_attention_flash_bf16_coop_frag_br128",
+                       bf16_key_br128_frag_) ||
                (flash_bf16_bc_ == 64 &&
-                archive_has_spv("buffer_attention_flash_bf16_coop_frag_br128_bc64")))) ||
-             archive_has_spv("buffer_attention_flash_bf16_coop_br128"))) {
+                has_key("buffer_attention_flash_bf16_coop_frag_br128_bc64",
+                        bf16_key_br128_frag_bc64_)))) ||
+             has_key("buffer_attention_flash_bf16_coop_br128",
+                     bf16_key_br128_shared_))) {
             return 128;
         }
         return kFlashRows;
@@ -3396,8 +3439,8 @@ class AttentionBuffer : public BufferFactory {
             pc->v_step_extra != 0 || objs_.size() < 6) {
             return false;
         }
-        const int64_t ke = total_elems(K->getShape());
-        const int64_t ve = total_elems(V->getShape());
+        const int64_t ke = total_elems(K->dims());
+        const int64_t ve = total_elems(V->dims());
         if (ke % 8 != 0 || ve % 8 != 0) return false;
         if (!kv16_pipe_) {
             if (!archive_has_spv("buffer_attention_kv_f16")) {
@@ -3432,10 +3475,9 @@ class AttentionBuffer : public BufferFactory {
             std::static_pointer_cast<VulkanResource>(kv16_buf_);
         const std::shared_ptr<VulkanResource> src[2] = {objs_[2], objs_[3]};
         for (int t = 0; t < 2; ++t) {
-            std::vector<VkWriteDescriptorSet> w(2);
+            VkWriteDescriptorSet w[2] = {};
             const std::shared_ptr<VulkanResource> res[2] = {scratch, src[t]};
             for (int i = 0; i < 2; ++i) {
-                w[i] = {};
                 w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w[i].dstSet = kv16_ds_[m_id_][t];
                 w[i].dstBinding = static_cast<uint32_t>(i);
@@ -3444,7 +3486,7 @@ class AttentionBuffer : public BufferFactory {
                 w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
                     res[i]->getDescriptorInfo());
             }
-            kv16_pipe_->updateDescriptorSets(w);
+            kv16_pipe_->updateDescriptorSets(w, 2);
         }
         // Earlier users of the shared scratch (another Attention in this
         // recording) are done reading it; then clear, convert, and publish.
@@ -3540,24 +3582,23 @@ class AttentionBuffer : public BufferFactory {
     // profile's decision + an archive that actually carries the _gqa key (a
     // model converted before it existed keeps the plain module).
     bool gqa_pair_ok() const {
-        if (!gqa_merge_ || fp16_ != 1 || m_dev_ == nullptr) return false;
-        if (!core::device_profile_for(m_dev_->device_traits()).attn_gqa_merge) {
-            return false;
-        }
-        const std::string base = "buffer_attention_split_fp16";
-        if (m_dev_->supportsSubgroupArithmetic()) {
-            try {
-                if (resolve_spv(base + "_sg_gqa").first != nullptr) {
-                    return true;
-                }
-            } catch (const std::exception &) {
+        // Memoized: static per op/device/archive once attributes are set.
+        // Uses archive_has_spv (no throw) so an archive without the _gqa keys
+        // costs one lookup, not a constructed-and-caught exception per call.
+        if (gqa_pair_caps_ != 0) return gqa_pair_caps_ > 0;
+        bool ok = false;
+        if (gqa_merge_ && fp16_ == 1 && m_dev_ != nullptr &&
+            m_dev_->device_profile().attn_gqa_merge) {
+            const std::string base = "buffer_attention_split_fp16";
+            if (m_dev_->supportsSubgroupArithmetic() &&
+                archive_has_spv(base + "_sg_gqa")) {
+                ok = true;
+            } else {
+                ok = archive_has_spv(base + "_gqa");
             }
         }
-        try {
-            return resolve_spv(base + "_gqa").first != nullptr;
-        } catch (const std::exception &) {
-            return false;
-        }
+        gqa_pair_caps_ = ok ? 1 : -1;
+        return ok;
     }
 
     VulkanPipeline *split_pipeline() {
@@ -3698,7 +3739,6 @@ class AttentionBuffer : public BufferFactory {
         for (size_t i = old_pages; i < page_table_.size(); ++i)
             page_table_[i] = static_cast<uint32_t>(i);
         state_max_pages_ = max_pages;
-        bda_addrs_valid_ = false;
         return true;
     }
 
@@ -3835,8 +3875,8 @@ class AttentionBuffer : public BufferFactory {
             return as_vk_buffer(objs_[i]);
         };
         const size_t map[10] = {0, 1, 2, 3, 4, 5, 9, 7, 8, 6};
-        std::vector<VkDeviceAddress> addrs(bda_address_table_slots(), 0);
-        for (size_t i = 0; i < addrs.size(); ++i) {
+        VkDeviceAddress addrs[10] = {};
+        for (size_t i = 0; i < 10; ++i) {
             auto buf = buf_at(map[i]);
             if (!buf || !buf->hasDeviceAddress()) return false;
             addrs[i] = buf->getDeviceAddress();
@@ -3845,12 +3885,9 @@ class AttentionBuffer : public BufferFactory {
         // only replayed (never re-entered through execute), so a replay round
         // does not rewrite the table; a freshly recorded command buffer must
         // carry the update even when the addresses happen to be unchanged.
-        const VkDeviceSize bytes =
-            addrs.size() * sizeof(VkDeviceAddress);
+        const VkDeviceSize bytes = 10 * sizeof(VkDeviceAddress);
         bda_table_buf_->readBarrier(m_cmd_->get(), bytes, 0);
-        bda_table_buf_->updateBuffer(m_cmd_->get(), addrs.data(), bytes);
-        bda_addrs_ = addrs;
-        bda_addrs_valid_ = true;
+        bda_table_buf_->updateBuffer(m_cmd_->get(), addrs, bytes);
         return true;
     }
 
@@ -3952,8 +3989,6 @@ class AttentionBuffer : public BufferFactory {
     size_t state_bytes_ = 80;
     int state_max_pages_ = 0;
     std::vector<uint32_t> page_table_;
-    std::vector<VkDeviceAddress> bda_addrs_;
-    bool bda_addrs_valid_ = false;
     // True once the static-state path has actually dispatched once.
     bool dyn_live_ = false;
     // Whether THIS execute() published state this round.
@@ -4046,6 +4081,13 @@ class AttentionBuffer : public BufferFactory {
     // Per-instance memo of bf16_frag_device_ok() (the maintenance1 fragment
     // build's gate): 0 unknown, 1 yes, -1 no.
     mutable int bf16_frag_caps_ = 0;
+    // Per-instance memo of gqa_pair_ok(): 0 unknown, 1 yes, -1 no.
+    mutable int gqa_pair_caps_ = 0;
+    // Per-instance memo of the bf16 BR archive-key probes (0 unknown, 1/-1).
+    mutable int8_t bf16_key_br256_ = 0;
+    mutable int8_t bf16_key_br128_frag_ = 0;
+    mutable int8_t bf16_key_br128_frag_bc64_ = 0;
+    mutable int8_t bf16_key_br128_shared_ = 0;
     // The resolved module is the fragment build (buffer_attention_flash_bf16_
     // coop_frag, -DATTN_FRAG_SOFTMAX). Only affects the route tag, so an A/B
     // can tell the two apart in bench_route's route column.
@@ -4140,16 +4182,12 @@ class AttentionBuffer : public BufferFactory {
 
     int flash_min_rows() const {
         if (flash_min_rows_ > 0) return flash_min_rows_;
-        const int p = m_dev_ ? core::device_profile_for(m_dev_->device_traits())
-                                   .attn_flash_min_rows
-                             : 0;
+        const int p = m_dev_ ? m_dev_->device_profile().attn_flash_min_rows : 0;
         return p > 0 ? p : 48;
     }
     int split_target_wgs() const {
         if (split_target_wgs_ > 0) return split_target_wgs_;
-        const int p = m_dev_ ? core::device_profile_for(m_dev_->device_traits())
-                                   .attn_split_target_wgs
-                             : 0;
+        const int p = m_dev_ ? m_dev_->device_profile().attn_split_target_wgs : 0;
         return p > 0 ? p : 512;
     }
     // present aliased the cache on the last execute(); with split_last_ that

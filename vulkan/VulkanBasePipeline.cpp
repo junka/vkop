@@ -391,24 +391,29 @@ void VulkanBasePipeline::freeDescriptorSets(VkDescriptorSet ds) {
 
 void VulkanBasePipeline::updateDescriptorSets(
     const std::vector<VkWriteDescriptorSet> &writes) {
+    updateDescriptorSets(writes.data(), writes.size());
+}
+
+void VulkanBasePipeline::updateDescriptorSets(
+    const VkWriteDescriptorSet *writes, size_t count) {
     if (descriptor_buffer_) {
         // The descriptor-buffer equivalent of vkUpdateDescriptorSets is a
         // host memcpy per binding (vkGetDescriptorEXT writes the same bytes a
         // set would hold), which is the point of the extension: no driver
         // call, no pool, no set object.
         const uint64_t t_prof0 = ds_prof_now();
-        for (const auto &write : writes) {
-            writeDescriptorBuffer(write);
+        for (size_t i = 0; i < count; ++i) {
+            writeDescriptorBuffer(writes[i]);
         }
         ds_prof_record("update", ds_prof_now() - t_prof0,
-                       static_cast<uint32_t>(writes.size()));
+                       static_cast<uint32_t>(count));
         return;
     }
     const uint64_t t_prof0 = ds_prof_now();
-    vkUpdateDescriptorSets(m_device_, static_cast<uint32_t>(writes.size()),
-                           writes.data(), 0, nullptr);
+    vkUpdateDescriptorSets(m_device_, static_cast<uint32_t>(count), writes, 0,
+                           nullptr);
     ds_prof_record("update", ds_prof_now() - t_prof0,
-                   static_cast<uint32_t>(writes.size()));
+                   static_cast<uint32_t>(count));
 }
 
 VkDeviceSize
@@ -457,12 +462,22 @@ void VulkanBasePipeline::writeDescriptorBuffer(
             throw std::runtime_error(
                 "descriptor buffer: buffer descriptor without pBufferInfo");
         }
-        VkBufferDeviceAddressInfo bda_info{};
-        bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        bda_info.buffer = write.pBufferInfo->buffer;
-        address_info.address =
-            descriptor_buffer_->getBufferAddress(m_device_, &bda_info) +
-            write.pBufferInfo->offset;
+        // getBufferAddressCached memoizes VkBuffer -> address per thread (the
+        // mapping is constant while the handle lives; destroys bump a
+        // process-wide generation that clears the table). The driver call per
+        // binding per dispatch showed up in the record-time profile.
+        VkDeviceAddress base_addr = 0;
+        if (vdev_ && vdev_->is_support_buffer_device_address()) {
+            base_addr =
+                vdev_->getBufferDeviceAddressCached(write.pBufferInfo->buffer);
+        } else {
+            VkBufferDeviceAddressInfo bda_info{};
+            bda_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            bda_info.buffer = write.pBufferInfo->buffer;
+            base_addr = descriptor_buffer_->getBufferAddress(m_device_,
+                                                              &bda_info);
+        }
+        address_info.address = base_addr + write.pBufferInfo->offset;
         // VkDescriptorAddressInfoEXT has no VK_WHOLE_SIZE form; descriptor
         // writes here always carry the resource's actual range.
         address_info.range = write.pBufferInfo->range;

@@ -68,9 +68,9 @@ class ActivationBufferPool {
         }
         // Stable id of the requesting tensor (node output), -1 if unknown.
         int id = -1;
-        if (owner) {
-            auto it = ids_.find(owner);
-            if (it != ids_.end()) id = it->second;
+        if (owner && ids_ptr_) {
+            auto it = ids_ptr_->find(owner);
+            if (it != ids_ptr_->end()) id = it->second;
         }
         bool grow = false;
         if (planned_ && id >= 0) {
@@ -104,8 +104,18 @@ class ActivationBufferPool {
         }
         return buf;
     }
-    // Runtime: tensor -> stable id (node index * 16 + output index).
-    void set_ids(std::unordered_map<const void *, int> ids) { ids_ = std::move(ids); }
+    // Runtime: tensor -> stable id (node index * 16 + output index). The
+    // Runtime's table is static for a loaded graph and outlives this pool
+    // instance, so the pool borrows it instead of copying the map each round.
+    void set_ids(const std::unordered_map<const void *, int> *ids) {
+        ids_ptr_ = ids;
+    }
+
+    // Ownership overload for callers that build a table per round (tests).
+    void set_ids(std::unordered_map<const void *, int> ids) {
+        ids_owned_ = std::move(ids);
+        ids_ptr_ = &ids_owned_;
+    }
 
     // Runtime: the level now being recorded (lifetimes for the plan).
     void set_level(size_t level) { level_ = level; }
@@ -707,7 +717,8 @@ class ActivationBufferPool {
            plan_misses_ = 0;
     bool grew_ = false;
     bool pending_build_ = false;
-    std::unordered_map<const void *, int> ids_;
+    const std::unordered_map<const void *, int> *ids_ptr_ = nullptr;
+    std::unordered_map<const void *, int> ids_owned_;
     std::unordered_map<int, std::vector<size_t>> plan_by_id_;
     std::unordered_map<int, size_t> cursor_;
     std::vector<Rec> recs_;

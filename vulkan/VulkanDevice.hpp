@@ -25,6 +25,12 @@ namespace vkop {
 
 class DescriptorBufferPool;
 
+// Drop every thread's VkBuffer -> device address cache. Called from the
+// VulkanBuffer destroy paths: a freed VkBuffer handle can be reissued by a
+// later vkCreateBuffer with a different address, so a cached entry must not
+// outlive its handle.
+void invalidate_buffer_address_cache();
+
 constexpr int kInflight = 2;
 class VulkanQueue {
   public:
@@ -572,6 +578,12 @@ class VulkanDevice {
     // caller that can run on a non-BDA device must gate on
     // is_support_buffer_device_address() and keep the descriptor path.
     VkDeviceAddress getBufferDeviceAddress(VkBuffer buffer) const;
+    // Memoized VkBuffer -> address (thread-local table, dropped en masse when
+    // any buffer handle is destroyed -- a recycled VkBuffer can get a
+    // different address). The descriptor-buffer write path binds every
+    // operand by VkBuffer each dispatch; re-querying the driver per binding
+    // showed up in record-time profiles.
+    VkDeviceAddress getBufferDeviceAddressCached(VkBuffer buffer) const;
     bool is_support_timeline_semaphore() const {
         return m_support_timeline_semaphore_;
     }
@@ -681,6 +693,12 @@ class VulkanDevice {
     // buffer limits. Filled once in the constructor, after the logical device
     // has settled every capability flag — do not query this per dispatch.
     const core::DeviceTraits &device_traits() const { return device_traits_; }
+    // The resolved kernel-selection profile for this device (core/KernelSelect
+    // device_profile_for()), resolved once in the constructor. Ops read this
+    // instead of re-walking the CSV/built-in match tables on every dispatch.
+    const core::DeviceProfile &device_profile() const {
+        return *device_profile_;
+    }
     // Shader-level capability probe results, final once the logical device
     // exists. VKOP_DEVCAPS=1 prints the whole matrix (see
     // dumpShaderCapabilities).
@@ -1242,6 +1260,9 @@ class VulkanDevice {
     // Cached DeviceTraits for core/KernelSelect (filled after the logical
     // device exists, see the constructor).
     core::DeviceTraits device_traits_;
+    // Resolved profile row for device_traits_, cached at the same point. The
+    // table may be a CSV override; refreshed only by construction.
+    const core::DeviceProfile *device_profile_ = nullptr;
     ShaderCapabilities shader_caps_;
     bool m_support_descriptor_update_after_bind_ = false;
     // Per-type UPDATE_AFTER_BIND capability, gated so a layout only sets the

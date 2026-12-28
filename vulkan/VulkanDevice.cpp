@@ -5,6 +5,7 @@
 #include "vulkan/VulkanLib.hpp"
 #include "vulkan/vulkan_cm2_compat.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -354,6 +355,7 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice physicalDevice)
     device_traits_ = core::device_traits_from(*this);
     const core::DeviceProfile &profile =
         core::device_profile_for(device_traits_);
+    device_profile_ = &profile;
     // NDEBUG compiles LOG_INFO away, which leaves `profile` unused.
     (void)profile;
     LOG_INFO("MatMul profile: %s (byte_min_m=%d fp16_min_m=%d wide_n=%d "
@@ -2702,6 +2704,46 @@ VkDeviceAddress VulkanDevice::getBufferDeviceAddress(VkBuffer buffer) const {
     info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     info.buffer = buffer;
     return get_buffer_device_address_fn_(logicalDevice_, &info);
+}
+
+// ---- VkBuffer -> device address cache -------------------------------------
+// A buffer's device address is constant for its lifetime, but the Vulkan
+// handle is NOT: destroying a buffer frees its handle value, and a later
+// vkCreateBuffer can hand the same value back with a different address.
+// A process-wide generation counter bumped on every destroy invalidates all
+// thread-local tables lazily (a table whose generation is stale is cleared on
+// its next lookup), so a recycled handle can never return a stale address.
+namespace {
+std::atomic<uint64_t> g_buffer_destroy_generation{0};
+
+struct BdaCache {
+    uint64_t generation = 0;
+    std::unordered_map<VkBuffer, VkDeviceAddress> map;
+};
+BdaCache &bda_cache() {
+    static thread_local BdaCache c;
+    return c;
+}
+} // namespace
+
+void invalidate_buffer_address_cache() {
+    g_buffer_destroy_generation.fetch_add(1, std::memory_order_release);
+}
+
+VkDeviceAddress
+VulkanDevice::getBufferDeviceAddressCached(VkBuffer buffer) const {
+    auto &c = bda_cache();
+    const uint64_t gen =
+        g_buffer_destroy_generation.load(std::memory_order_acquire);
+    if (c.generation != gen) {
+        c.map.clear();
+        c.generation = gen;
+    }
+    auto it = c.map.find(buffer);
+    if (it != c.map.end()) return it->second;
+    const VkDeviceAddress addr = getBufferDeviceAddress(buffer);
+    c.map.emplace(buffer, addr);
+    return addr;
 }
 
 void VulkanDevice::initDescriptorBuffer() {

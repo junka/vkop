@@ -58,6 +58,10 @@ class VulkanBasePipeline {
     VkDescriptorSet allocDescriptorSets();
     void freeDescriptorSets(VkDescriptorSet ds);
     void updateDescriptorSets(const std::vector<VkWriteDescriptorSet> &writes);
+    // Raw-array overload for hot paths that build a handful of VkWriteDescriptorSet
+    // on the stack (avoids a std::vector allocation per dispatch).
+    void updateDescriptorSets(const VkWriteDescriptorSet *writes,
+                              size_t count);
 
     // Descriptor-buffer accessors for VulkanCommandBuffer::bind(). In
     // descriptor-set mode usesDescriptorBuffer() is false and these are unused.

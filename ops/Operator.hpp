@@ -937,8 +937,12 @@ class Operator {
             return false;
         }
         for (const auto &o : objs_) {
-            auto buf = as_vk_buffer(o);
-            if (buf && buf->getSize() > limit) {
+            if (!o || o->getResourceType() != ResourceType::VK_BUFFER)
+                continue;
+            // VulkanBuffer has no subclasses, so the tag identifies it; use a
+            // raw cast (no shared_ptr refcount traffic on the dispatch path).
+            const auto *buf = static_cast<const VulkanBuffer *>(o.get());
+            if (buf->getSize() > limit) {
                 return true;
             }
         }
@@ -946,8 +950,9 @@ class Operator {
     }
     // Build the BDA pipeline on demand when a descriptor binding would be
     // illegal (oversized buffer). Runs at record time, before the dispatch.
-    void ensure_bda_for_large_buffers() {
-        if (bda_ready() || !bound_buffer_exceeds_descriptor_limit()) {
+    // `large` is the caller's already-computed bound_buffer_exceeds_descriptor_limit().
+    void ensure_bda_for_large_buffers(bool large) {
+        if (bda_ready() || !large) {
             return;
         }
         if (!m_dev_ || !m_dev_->is_support_buffer_device_address()) {
@@ -1124,12 +1129,13 @@ class Operator {
         // A buffer past maxStorageBufferRange cannot be bound through a
         // descriptor at all: build the BDA module lazily even without
         // VKOP_BDA=1 (it is the only legal path for such a dispatch).
-        ensure_bda_for_large_buffers();
+        const bool large = bound_buffer_exceeds_descriptor_limit();
+        ensure_bda_for_large_buffers(large);
         // Generic table path: same PC as the descriptor build.
         if (bda_submit_table(ptr, pc_size_, width, height, layers)) {
             return;
         }
-        if (bound_buffer_exceeds_descriptor_limit()) {
+        if (large) {
             throw std::runtime_error(
                 "vkop: " + (name_.empty() ? std::string("operator")
                                           : name_) +
@@ -1194,11 +1200,12 @@ class Operator {
                        int layers) {
         // The table is per-op, not per-pass: multi-pass kernels refill objs_
         // before each call, so the table reflects the pass being recorded.
-        ensure_bda_for_large_buffers();
+        const bool large = bound_buffer_exceeds_descriptor_limit();
+        ensure_bda_for_large_buffers(large);
         if (bda_submit_table(ptr, pc_size_, width, height, layers)) {
             return;
         }
-        if (bound_buffer_exceeds_descriptor_limit()) {
+        if (large) {
             throw std::runtime_error(
                 "vkop: " + (name_.empty() ? std::string("operator")
                                           : name_) +

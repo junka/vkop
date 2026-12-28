@@ -339,6 +339,17 @@ static_assert(sizeof(MatMulDownActBdaArgs) == 112,
 
 } // namespace matmul
 
+// Shape equality without allocating a std::vector for either side.
+static inline bool dims_equal(const core::ITensor *a, const core::ITensor *b) {
+    if (!a || !b) return a == b;
+    const auto da = a->dims();
+    const auto db = b->dims();
+    if (da.size() != db.size()) return false;
+    for (size_t i = 0; i < da.size(); ++i)
+        if (da[i] != db[i]) return false;
+    return true;
+}
+
 // The coopvec VMM tile ladder on the op side. MatmulPlan::coopvec_mblk carries
 // the M_BLK the selector chose (core::coopvec_mblk_rung, from the device
 // profile's thresholds); these map it to the op's three pipeline rungs. Keeping
@@ -1065,8 +1076,8 @@ class MatMulBuffer : public BufferFactory {
         // a zero product ([M, 0] x [0, N] = zeros [M, N]), so this tests the M
         // and N axes alone and leaves that case to the normal ladder.
         if (inputs.size() > 1 && inputs[0] && inputs[1]) {
-            const auto a_dims = inputs[0]->getShape();
-            const auto b_dims = inputs[1]->getShape();
+            const auto a_dims = inputs[0]->dims();
+            const auto b_dims = inputs[1]->dims();
             // M is A's CONTRACTED-adjacent axis (the last one before K), N is
             // B's last axis (or first under transB).
             const int a_m = a_dims.size() < 2 ? 0 : a_dims[a_dims.size() - 2];
@@ -1083,7 +1094,10 @@ class MatMulBuffer : public BufferFactory {
                     std::vector<int> shape(a_dims.begin(), a_dims.end() - 1);
                     shape.back() = transB_ ? b_dims.front() : b_dims.back();
                     if (swiglu_) shape.back() /= 2;
-                    if (outputs[0]->getShape() != shape) {
+                    const auto o_dims = outputs[0]->dims();
+                    const bool same_shape = o_dims.size() == shape.size() &&
+                        std::equal(o_dims.begin(), o_dims.end(), shape.begin());
+                    if (!same_shape) {
                         dispatch_by_dtype(outputs[0]->dtype(), [&](auto dummy) {
                             using T = decltype(dummy);
                             auto o = core::as_tensor<T>(outputs[0]);
@@ -1197,7 +1211,7 @@ class MatMulBuffer : public BufferFactory {
         const bool a_fallback_ok =
             a_int8_raw && inputs.size() == 4 && inputs[3] != nullptr &&
             core::is_float_elem(inputs[3]->elem_kind()) &&
-            inputs[3]->getShape() == inputs[0]->getShape();
+            dims_equal(inputs[3].get(), inputs[0].get());
         // Which input the kernels bind as A this round. Stays 0 (the int8 one)
         // while DP4A is reachable; see the fallback switch after selection.
         int a_index = 0;
@@ -1210,8 +1224,7 @@ class MatMulBuffer : public BufferFactory {
         // written, and the symptom was a silent slide onto the fp32 tile.
         const bool any_int8_route = (core::matmul_knobs().dp4a_enabled ||
                                      core::cm2_i8_route_offered(
-                                         core::device_profile_for(
-                                             m_dev_->device_traits()),
+                                         m_dev_->device_profile(),
                                          core::matmul_knobs())) &&
                                     weight_int8;
         if (a_int8_raw && a_fallback_ok && !any_int8_route) {
@@ -1398,8 +1411,8 @@ class MatMulBuffer : public BufferFactory {
                     core::elem_name(inputs[2]->elem_kind()));
             }
         }
-        auto shape_a = inputs[a_index]->getShape();
-        auto shape_b = inputs[1]->getShape();
+        const auto shape_a = inputs[a_index]->dims();
+        const auto shape_b = inputs[1]->dims();
         const int rank_a = static_cast<int>(shape_a.size());
         const int rank_b = static_cast<int>(shape_b.size());
 
@@ -1411,14 +1424,22 @@ class MatMulBuffer : public BufferFactory {
         // as zeros. The kernels only ever see a flat [batch, M, K] x [batch, K,
         // N], so the promotion is pure metadata and M=1 / N=1 are already
         // first-class (the ksplit GEMV and the reduce path both handle them).
-        std::vector<int> a_eff = shape_a;
-        std::vector<int> b_eff = shape_b;
-        if (rank_a < 2)
-            a_eff = rank_a == 1 ? std::vector<int>{1, shape_a[0]}
-                                : std::vector<int>{1, 1};
-        if (rank_b < 2)
-            b_eff = rank_b == 1 ? std::vector<int>{shape_b[0], 1}
-                                : std::vector<int>{1, 1};
+        // Promoted operands: stack arrays keep this allocation-free (rank
+        // <= kMaxDims = 16). Every kernel sees [batch, M, K] x [batch, K, N].
+        int a_eff_buf[core::ITensor::kMaxDims];
+        int b_eff_buf[core::ITensor::kMaxDims];
+        core::ITensor::DimsView a_eff = shape_a;
+        core::ITensor::DimsView b_eff = shape_b;
+        if (rank_a < 2) {
+            a_eff_buf[0] = 1;
+            a_eff_buf[1] = rank_a == 1 ? shape_a[0] : 1;
+            a_eff = {a_eff_buf, 2};
+        }
+        if (rank_b < 2) {
+            b_eff_buf[0] = rank_b == 1 ? shape_b[0] : 1;
+            b_eff_buf[1] = 1;
+            b_eff = {b_eff_buf, 2};
+        }
         const int ra = static_cast<int>(a_eff.size());
         const int rb = static_cast<int>(b_eff.size());
 
@@ -1468,8 +1489,8 @@ class MatMulBuffer : public BufferFactory {
         // per-axis max (ONNX broadcast: a dim of 1 matches the other's value).
         // Built left-to-right by indexing from the front of each operand's
         // leading dims.
-        std::vector<int> lead_shape;
-        lead_shape.reserve(lead);
+        int lead_buf[core::ITensor::kMaxDims];
+        core::ITensor::DimsView lead_shape{lead_buf, 0};
         // Grouped leading-axis detection (repeat_kv elimination): after the
         // converter folds the Expand(Unsqueeze(KV)) broadcast into this MatMul,
         // exactly one leading axis of A is `rep` consecutive copies of B's
@@ -1503,7 +1524,7 @@ class MatMulBuffer : public BufferFactory {
             }
             int dmax = std::max(da, db);
             batch *= dmax;
-            lead_shape.push_back(dmax);
+            lead_buf[lead_shape.n++] = dmax;
         }
         if (grouped_axis >= 0) {
             rep = a_dim / b_dim;
@@ -1536,9 +1557,13 @@ class MatMulBuffer : public BufferFactory {
         // ONNX drops the output dim contributed by a rank-1 operand; when both
         // are rank-1 the result is a scalar (kept as a 1-element vector, the
         // form the converter materializes scalars in).
-        std::vector<int> out_shape = lead_shape;
-        if (rank_a >= 2)
-            out_shape.push_back(m);
+        // Output logical shape: leading dims + M + N (promoted operands drop
+        // their 1-D axis), so leaves can be at most kMaxDims. Reshape/resize
+        // below take a std::vector, so materialise it once here.
+        std::vector<int> out_shape;
+        out_shape.reserve(lead_shape.size() + 2);
+        for (size_t li = 0; li < lead_shape.size(); ++li)
+            out_shape.push_back(lead_shape[static_cast<size_t>(li)]);
         // The SwiGLU gate/up fold's B is the interleaved [K, 2*N_up] weight.
         // Two weight forms carry it:
         //   float  -- [x, W], the original shape;
@@ -1853,8 +1878,8 @@ class MatMulBuffer : public BufferFactory {
             // shape[rank - 2] returns the band count (N_up/8, i.e. 768) for the
             // 3-D form and silently shrank the fold's contraction to the first
             // 768 K. Wd is [N_up, N] either way, so its row count is N_up.
-            const auto &gated_shape = inputs[2]->getShape();
-            const auto &wd_shape = inputs[1]->getShape();
+            const auto &gated_shape = inputs[2]->dims();
+            const auto &wd_shape = inputs[1]->dims();
             down_k_out = gated_shape.size() >= 2
                              ? static_cast<int>(gated_shape[0])
                              : 0;
@@ -2019,16 +2044,14 @@ class MatMulBuffer : public BufferFactory {
         // fp16 arm below -- this flag is what makes the module get probed and
         // built, so a selector-only gate would look for a missing pipeline.
         sel_av.coopmat2_i8 = core::cm2_i8_route_offered(
-            core::device_profile_for(m_dev_->device_traits()),
-            core::matmul_knobs());
+            m_dev_->device_profile(), core::matmul_knobs());
         // The fp16 route is also offered by a class's DeviceProfile, once that
         // class has measured it. It has to be asked HERE as well as in the
         // selector: this flag is what makes ops/MatMul probe and build the
         // module, so a selector-only gate would look for a pipeline that was
         // never created.
         sel_av.coopmat2_f16 = core::cm2_f16_route_offered(
-            core::device_profile_for(m_dev_->device_traits()),
-            core::matmul_knobs());
+            m_dev_->device_profile(), core::matmul_knobs());
 
         // Process-wide: the env knobs are resolved once, by core/KernelSelect.
         const core::MatmulKnobs &sel_knobs = core::matmul_knobs();
@@ -2044,8 +2067,8 @@ class MatMulBuffer : public BufferFactory {
         VulkanPipeline *sel_cm2_i8 = nullptr;
         VulkanPipeline *sel_cm2_f16 = nullptr;
 
-        core::MatmulPlan plan = core::select_matmul(
-            m_dev_->device_traits(), sel_shape, sel_feat, sel_av, sel_knobs);
+        core::MatmulPlan plan = select_with_cache(sel_shape, sel_feat, sel_av,
+                                                  sel_knobs);
         for (int attempt = 0; attempt < 8; ++attempt) {
             bool retry = false;
             switch (plan.route) {
@@ -2291,8 +2314,7 @@ class MatMulBuffer : public BufferFactory {
             if (!retry) {
                 break;
             }
-            plan = core::select_matmul(m_dev_->device_traits(), sel_shape,
-                                       sel_feat, sel_av, sel_knobs);
+            plan = select_with_cache(sel_shape, sel_feat, sel_av, sel_knobs);
         }
         // An fp8 A has exactly one route (kCoopmatFp8). If selection did not
         // pick it -- the device lacks the fp8 MMA, N is not a multiple of 8, the
@@ -3097,9 +3119,14 @@ class MatMulBuffer : public BufferFactory {
             // VKOP_FORCE_BM / VKOP_FORCE_BN override for isolated variant
             // validation — takes priority over both the default pick and
             // MatmulPlan::bm/bn.
-            int force_bm = 0, force_bn = 0;
-            if (const char *env = std::getenv("VKOP_FORCE_BM")) force_bm = std::atoi(env);
-            if (const char *env = std::getenv("VKOP_FORCE_BN")) force_bn = std::atoi(env);
+            static const int force_bm = [] {
+                const char *env = std::getenv("VKOP_FORCE_BM");
+                return env ? std::atoi(env) : 0;
+            }();
+            static const int force_bn = [] {
+                const char *env = std::getenv("VKOP_FORCE_BN");
+                return env ? std::atoi(env) : 0;
+            }();
             int want_bm = force_bm > 0 ? force_bm : plan.bm;
             int want_bn = force_bn > 0 ? force_bn : plan.bn;
             bool no_pack = coop_no_pack_pass_;
@@ -3110,7 +3137,8 @@ class MatMulBuffer : public BufferFactory {
             // so the chosen pipeline stays consistent with its geometry.
             // -----------------------------------------------------------
             bool force_key_hit = false;
-            const char *force_key = std::getenv("VKOP_FORCE_SPVKEY");
+            static const char *const force_key =
+                std::getenv("VKOP_FORCE_SPVKEY");
             if (force_key && force_key[0] != 0) {
                 // primary pipeline
                 if (coop_pipeline_ &&
@@ -3535,10 +3563,11 @@ class MatMulBuffer : public BufferFactory {
                 // exactly: 1250 rows at n_up=6144 needs 10 chunks of 128, and
                 // 1250/32 = 40 chunks exhausted the pool.
                 int da_rows = 128; // 128 rows -> ~63 MB at n_up=6144
-                if (const char *e = std::getenv("VKOP_DA_MAX_ROWS")) {
-                    const int v = std::atoi(e);
-                    if (v > 0) da_rows = v;
-                }
+                static const int da_rows_env = [] {
+                    const char *e = std::getenv("VKOP_DA_MAX_ROWS");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if (da_rows_env > 0) da_rows = da_rows_env;
                 const int total_rows = batch * m;
                 constexpr int kDaMaxChunks = 16;
                 while (da_rows < total_rows &&
@@ -4395,8 +4424,7 @@ class MatMulBuffer : public BufferFactory {
         const bool fp8 = kind == 2;
         first_key_out = nullptr;
         std::unique_ptr<VulkanPipeline> first;
-        const core::DeviceProfile &prof =
-            core::device_profile_for(m_dev_->device_traits());
+        const core::DeviceProfile &prof = m_dev_->device_profile();
         // A coop int8 module specialized for this device's shared row strides.
         // The values are the profile's, rounded up as coop_stride_for says; both
         // come out of the tile geometry the module entry already carries (A rows
@@ -4412,7 +4440,9 @@ class MatMulBuffer : public BufferFactory {
             // when forcing SINT8 skip UINT8 modules. Only relevant inside the
             // SINT8→SINT32/UINT8→UINT32 probe loop — the fp16 loop below has
             // its own shape gating and should not see this env var at all.
-            const char *force_i8 = sint8 ? std::getenv("VKOP_FORCE_I8_UINT8") : nullptr;
+            static const char *const force_i8_env =
+                std::getenv("VKOP_FORCE_I8_UINT8");
+            const char *force_i8 = sint8 ? force_i8_env : nullptr;
             if (force_i8 && force_i8[0] == '1' && !m.uint8) continue;
             if (force_i8 && force_i8[0] != '1' && m.uint8) continue;
             bool listed = false;
@@ -4464,13 +4494,15 @@ class MatMulBuffer : public BufferFactory {
             // It is skipped instead only when the profile's alignment needs a
             // pad this build's tile cannot hold (> A_PAD_MAX/B_PAD_MAX).
             const int need = prof.coop_shared_stride_align;
+            static const bool stride_log =
+                std::getenv("VKOP_COOP_STRIDE_LOG") != nullptr;
             std::vector<int32_t> spec_vals;
             if (listed && m.stride_runtime) {
                 if (!i8_spec(m, &spec_vals)) {
                     // An alignment wider than the over-allocated tile: this
                     // build cannot serve it. Not observed (0 and 16 are the
                     // measured values); fail closed to the next module.
-                    if (std::getenv("VKOP_COOP_STRIDE_LOG")) {
+                    if (stride_log) {
                         std::fprintf(stderr,
                                      "[coopmat] %s: device needs a %d B row "
                                      "stride, beyond this build's padding\n",
@@ -4480,7 +4512,7 @@ class MatMulBuffer : public BufferFactory {
                 }
             } else if (listed && need > 0 && m.shared_stride_bytes > 0 &&
                        (m.shared_stride_bytes % need) != 0) {
-                if (std::getenv("VKOP_COOP_STRIDE_LOG")) {
+                if (stride_log) {
                     std::fprintf(stderr,
                                  "[coopmat] %s: shared stride %d B is not a "
                                  "multiple of this device's %d B, skipping "
@@ -4499,7 +4531,8 @@ class MatMulBuffer : public BufferFactory {
             // control build at all, so an unscoped keep-if-equal test would drop
             // whole families rather than pick between two forms of one module.
             if (listed && sint8) {
-                const bool want_p16 = std::getenv("VKOP_COOP_FORCE_P16") != nullptr;
+                static const bool want_p16 =
+                    std::getenv("VKOP_COOP_FORCE_P16") != nullptr;
                 // Keep the entry whose stride family matches the request:
                 // want_p16 keeps `_p16` (stride_runtime false), and the default
                 // keeps the runtime-stride build (true). This was inverted --
@@ -5014,8 +5047,7 @@ class MatMulBuffer : public BufferFactory {
         // itself is unchanged -- a shape the preferred tile does not fit still
         // falls through to the narrower ones.
         const bool prefer_big =
-            !big_off &&
-            core::device_profile_for(m_dev_->device_traits()).coop_big_geo != 0;
+            !big_off && m_dev_->device_profile().coop_big_geo != 0;
         // 128x256 (4x4i): the widest footprint, and on Ada the fastest by
         // 1.36-1.55x. Tried first when the class asks for it. It needs the
         // same two-workgroup occupancy floor as 4x2 -- its 256-wide output
@@ -5026,8 +5058,7 @@ class MatMulBuffer : public BufferFactory {
             return v != nullptr && v[0] == '0';
         }();
         const bool prefer_wide4 =
-            !wide4_off &&
-            core::device_profile_for(m_dev_->device_traits()).coop_wide_geo != 0;
+            !wide4_off && m_dev_->device_profile().coop_wide_geo != 0;
         if (prefer_wide4 && m >= wide4.bm &&
             waves(wide4) >= kBigMinWaves &&
             coop_geo_pipeline(wide4) != nullptr) {
@@ -5855,20 +5886,60 @@ class MatMulBuffer : public BufferFactory {
         return slot.get();
     }
 
+    // Per-instance memo for core::select_matmul(). Every call walks the rule
+    // table and coopmat_select_smart() allocates candidate vectors; on the
+    // repeat-record path (a MatMul that re-records each round) the inputs are
+    // identical round after round, including the optimistic-then-withdrawn
+    // availability bits, so a tiny keyed cache skips the walk. A few entries
+    // cover the optimistic and withdrawn-availability passes of one shape.
+    struct PlanCacheEntry {
+        core::MatmulShape shape;
+        core::MatmulFeatures feat;
+        core::MatmulAvailability av;
+        core::MatmulKnobs knobs;
+        core::MatmulPlan plan;
+    };
+    std::vector<PlanCacheEntry> plan_cache_;
+    core::MatmulPlan select_with_cache(const core::MatmulShape &shape,
+                                       const core::MatmulFeatures &feat,
+                                       const core::MatmulAvailability &av,
+                                       const core::MatmulKnobs &knobs) {
+        for (const auto &e : plan_cache_) {
+            if (e.shape == shape && e.feat == feat && e.av == av &&
+                e.knobs == knobs) {
+                return e.plan;
+            }
+        }
+        core::MatmulPlan p =
+            core::select_matmul(m_dev_->device_traits(), shape, feat, av, knobs);
+        if (plan_cache_.size() >= 4) plan_cache_.erase(plan_cache_.begin());
+        plan_cache_.push_back({shape, feat, av, knobs, p});
+        return p;
+    }
+
     // Record which kernel route the current execute() took. The tag is the
     // plan's, never a literal: core/KernelSelect decided the route and the
     // dispatch below only executes it, so the readout cannot drift from the
-    // table. Cheap either way -- one snprintf per recording, not per round: on
-    // a CACHED replay round execute() is skipped and the member still holds the
-    // recording round's value for Runtime to read back.
+    // table. Stored in a fixed buffer: the tag is short and a per-call
+    // std::string copy showed up on the per-round record path.
+    void set_route_tag(const char *tag) {
+        if (!tag) tag = "";
+        // Long tags (lowbit_coop64_m32_ks_swiglu, ksplit_w8wide512) can be
+        // synthesised into a caller's stack buffer, so copy them into the
+        // member buffer instead of keeping the pointer. Short literal tags
+        // are copied too: 16-byte memcpy is cheaper than deciding lifetime.
+        std::strncpy(route_tag_buf_, tag, sizeof(route_tag_buf_) - 1);
+        route_tag_buf_[sizeof(route_tag_buf_) - 1] = '\0';
+        route_tag_ = route_tag_buf_;
+        route_snap_tag_ = route_tag_buf_;
+    }
     void set_route(const char *tag, int batch, int m, int n, int k, int rep) {
-        route_tag_ = tag;
         // Snapshot only; route_info() formats on demand (this runs on every
         // record of every MatMul, the string is read only by
         // VKOP_MATMUL_ROUTE and tests).
         route_snap_ = {batch, m, n, k, rep, m_id_, route_q_, route_wide_,
                        transB_, true};
-        route_snap_tag_ = route_tag_;
+        set_route_tag(tag);
         route_override_.clear();
     }
 
@@ -5889,8 +5960,9 @@ class MatMulBuffer : public BufferFactory {
         // and the byte 512-lane non-WIDE build pack 8/8/4 per block column
         // (see the dispatch switch: kKsplitWide* is UP_DIV(n/8, q), the plain
         // GEMV is UP_DIV(n/4, q)).
-        const bool byte_wide = route_snap_tag_ == "ksplit_w8wide" ||
-                               route_snap_tag_ == "ksplit_w8wide512";
+        const bool byte_wide =
+            std::strcmp(route_snap_tag_, "ksplit_w8wide") == 0 ||
+            std::strcmp(route_snap_tag_, "ksplit_w8wide512") == 0;
         const int per_block_cols = byte_wide ? 16 : (r.wide ? 8 : 4);
         const int gx =
             r.q > 0
@@ -5900,7 +5972,7 @@ class MatMulBuffer : public BufferFactory {
         snprintf(buf, sizeof(buf),
                  "%s batch=%d m=%d n=%d k=%d transB=%d rep=%d mid=%d q=%d "
                  "wide=%d gx=%d gy=%d",
-                 route_snap_tag_.c_str(), batch, m, n, k, r.transB ? 1 : 0,
+                 route_snap_tag_, batch, m, n, k, r.transB ? 1 : 0,
                  rep, r.mid, r.q, r.wide ? 1 : 0, gx, batch * m);
         return buf;
     }
@@ -6093,9 +6165,8 @@ class MatMulBuffer : public BufferFactory {
         objs_.emplace_back(out_buf);
         objs_.emplace_back(in_buf);
         VkDescriptorSet ds = hadamard_ds_[m_id_];
-        std::vector<VkWriteDescriptorSet> w(2);
+        VkWriteDescriptorSet w[2] = {};
         for (int i = 0; i < 2; ++i) {
-            w[i] = {};
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = ds;
             w[i].dstBinding = static_cast<uint32_t>(i);
@@ -6104,14 +6175,14 @@ class MatMulBuffer : public BufferFactory {
             w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
                 objs_[i]->getDescriptorInfo());
         }
-        hadamard_pipe_->updateDescriptorSets(w);
+        hadamard_pipe_->updateDescriptorSets(w, 2);
         m_cmd_->bind(*hadamard_pipe_, ds);
         hadamard_pc_ = {static_cast<int>(total / 256), a_bf16 ? 1 : 0, 0, 0};
         m_cmd_->push_constants(*hadamard_pipe_, sizeof(HadamardPC),
                                &hadamard_pc_);
         dispatch_and_record(UP_DIV(hadamard_pc_.rows, 4), 1, 1, &hadamard_pc_,
                             sizeof(HadamardPC));
-        route_tag_ = "hadamard";
+        set_route_tag("hadamard");
         return true;
     }
 
@@ -6137,8 +6208,7 @@ class MatMulBuffer : public BufferFactory {
             const char *e = std::getenv("VKOP_CUDA_MIN_ROWS");
             return e ? std::atoi(e) : -1;
         }();
-        const core::DeviceProfile &prof =
-            core::device_profile_for(m_dev_->device_traits());
+        const core::DeviceProfile &prof = m_dev_->device_profile();
         int min_rows = env_min_rows;
         if (min_rows < 0) {
             min_rows = prof.cuda_min_rows > 0 ? prof.cuda_min_rows : 128;
@@ -6198,7 +6268,7 @@ class MatMulBuffer : public BufferFactory {
         const bool s8x8_trailing_a =
             inputs.size() == 4 && inputs[3] != nullptr &&
             core::is_float_elem(inputs[3]->elem_kind()) &&
-            inputs[3]->getShape() == inputs[0]->getShape();
+            dims_equal(inputs[3].get(), inputs[0].get());
         const bool s8x8_arity_ok = n_ops == 3 || s8x8_trailing_a;
         // The dtype the bridge will run, from the operand kinds:
         //   * 16-bit dense: A, B and the output are the SAME 16-bit type
@@ -7074,8 +7144,8 @@ class MatMulBuffer : public BufferFactory {
             throw std::runtime_error(what + ": swiglu / col_bias need a 16-bit "
                                             "activation");
         }
-        const auto shape_a = inputs[0]->getShape();
-        const auto shape_b = inputs[1]->getShape();
+        const auto shape_a = inputs[0]->dims();
+        const auto shape_b = inputs[1]->dims();
         if (shape_b.size() != 2 || shape_a.empty()) {
             throw std::runtime_error(what + ": W must be a 2-D [K, N] weight");
         }
@@ -7653,7 +7723,7 @@ class MatMulBuffer : public BufferFactory {
         }
         swiglu_scratch_->shaderWriteBarrier(m_cmd_->get());
         VkDescriptorSet ds = swiglu_pack_ds_[m_id_];
-        std::vector<VkWriteDescriptorSet> w(3);
+        VkWriteDescriptorSet w[3] = {};
         // binding 2: the column bias, or the scratch again (unread).
         const std::shared_ptr<VulkanResource> res[3] = {
             swiglu_out_, swiglu_scratch_,
@@ -7661,7 +7731,6 @@ class MatMulBuffer : public BufferFactory {
                          : std::static_pointer_cast<VulkanResource>(
                                swiglu_scratch_)};
         for (int i = 0; i < 3; ++i) {
-            w[i] = {};
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = ds;
             w[i].dstBinding = static_cast<uint32_t>(i);
@@ -7670,7 +7739,7 @@ class MatMulBuffer : public BufferFactory {
             w[i].pBufferInfo = std::get<VkDescriptorBufferInfo *>(
                 res[i]->getDescriptorInfo());
         }
-        swiglu_pack_pipe_->updateDescriptorSets(w);
+        swiglu_pack_pipe_->updateDescriptorSets(w, 3);
         m_cmd_->bind(*swiglu_pack_pipe_, ds);
         // pad0 is the shader's bf16 flag: a bf16 activation's product (and
         // so the folded output) is bf16.
@@ -8166,12 +8235,15 @@ class MatMulBuffer : public BufferFactory {
     // them). Cached as a member, not printed, because execute() is skipped on a
     // CACHED replay round: Runtime reads these back per round behind
     // VKOP_MATMUL_ROUTE. See Operator::route_tag.
-    std::string route_tag_;
+    // Most tags are static literals (a const char* pointing at one);
+    // synthesised tags live in route_tag_buf_ (see set_route_tag()).
+    const char *route_tag_ = "";
+    char route_tag_buf_[64] = {};
     struct RouteSnap {
         int batch = 0, m = 0, n = 0, k = 0, rep = 0, mid = 0, q = 0;
         bool wide = false, transB = false, valid = false;
     } route_snap_;
-    std::string route_snap_tag_;
+    const char *route_snap_tag_ = "";
     std::string route_override_;  // coopmat route: full dispatch context
 
     // BDA address table (one storage descriptor). Stable across rounds; its

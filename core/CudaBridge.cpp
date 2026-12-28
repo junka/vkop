@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -678,6 +679,19 @@ std::mutex &cache_mu() {
     return *m;
 }
 
+// Per-thread last successful lookup: module_for() is called on every MatMul
+// and Attention execute through supported()/attn_*_eligible(), and taking the
+// global cache mutex each time showed up in per-round profiles. Module
+// objects live for the process lifetime, so a cached pointer never dangles.
+struct ModuleLookupCache {
+    VkDevice vk = VK_NULL_HANDLE;
+    Module *mod = nullptr;
+};
+ModuleLookupCache &module_lookup_cache() {
+    static thread_local ModuleLookupCache c;
+    return c;
+}
+
 // Load the decode-attention module and its two entries. Kept out of the GEMM's
 // module on purpose: the entry points are unrelated, and a GEMM PTX rebuilt for
 // a different arch should not decide whether attention runs. Returns false (and
@@ -879,7 +893,9 @@ bool load_attn_bf16_module_nvx(VkDevice vk, Module &m,
     return true;
 }
 
-Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice();
+// One-time module builder; module_for() wraps it with the per-thread cache.
+Module *build_module_for(VulkanDevice *dev) {
+    VkDevice vk = dev->getLogicalDevice();
     std::lock_guard<std::mutex> lk(cache_mu());
     auto &slot = cache()[vk];
     if (slot)
@@ -1139,6 +1155,15 @@ Module *module_for(VulkanDevice *dev) {    VkDevice vk = dev->getLogicalDevice()
     // address is a separate space and an encode against it could silently
     // produce a wrong descriptor. The NV path keeps the cp.async kernel only.
     return &m;
+}
+
+Module *module_for(VulkanDevice *dev) {
+    VkDevice vk = dev->getLogicalDevice();
+    auto &c = module_lookup_cache();
+    if (c.vk == vk && c.mod) return c.mod;
+    Module *m = build_module_for(dev);
+    if (m) c = {vk, m};
+    return m;
 }
 
 // ---- libcuda fallback (last resort) ---------------------------------------
@@ -1554,6 +1579,11 @@ std::mutex &fallback_mu() {
     static auto *m = new std::mutex();
     return *m;
 }
+
+// Set once any Fallback becomes ready. reclaim_async() is called on every
+// graph level (and every round end); when no libcuda fallback was ever
+// created (every non-fallback run), skip the global mutex + map lookup.
+std::atomic<bool> g_fallback_created{false};
 
 // Free every pending record whose completion event has fired. The CUDA
 // context must be current. Called under f.mu before every launch and after
@@ -2361,6 +2391,7 @@ Fallback *fallback_for(VulkanDevice *dev) {
                     f.attn_fn ? (f.attn_cubin ? "cubin" : "ptx") : "absent");
     }
     f.ready = true;
+    g_fallback_created.store(true, std::memory_order_release);
     return &f;
 }
 
@@ -3724,6 +3755,11 @@ bool gemm_f16_fallback(VulkanDevice *dev, const GemmF16 &g, VkCommandBuffer,
 
 void reclaim_async(VulkanDevice *dev, bool drain) {
     if (!dev)
+        return;
+    // Fast path: no fallback was ever built in this process (the common
+    // case), so there is nothing to reclaim and no lock to take. This runs
+    // once per graph level on the LLM decode path.
+    if (!g_fallback_created.load(std::memory_order_acquire))
         return;
     Fallback *f = nullptr;
     {

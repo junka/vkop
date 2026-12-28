@@ -731,10 +731,12 @@ class Conv2dBuffer : public BufferFactory {
         //
         // VKOP_CONV_ELEM_ONLY=1 pins the element path so the two can be A/B'd
         // on one shape (benchmark/bench_conv_int8.cpp drives it).
+        static const bool conv_elem_only =
+            std::getenv("VKOP_CONV_ELEM_ONLY") != nullptr;
         const bool row_blocked = pad_mode_ == 0 && kernel_w == 3 &&
                                  stride_w == 1 && dil_w == 1 &&
                                  out_width >= conv2d::CONV_OW_BLOCK &&
-                                 !std::getenv("VKOP_CONV_ELEM_ONLY");
+                                 !conv_elem_only;
         const int ow_blk = row_blocked ? conv2d::CONV_OW_BLOCK : 1;
 
         // Implicit-GEMM route (conv_igemm3 / conv_igemm1 in
@@ -751,6 +753,8 @@ class Conv2dBuffer : public BufferFactory {
         // CONV_IGEMM_MIN_OC output channels also stay direct: a 64/128-row tile
         // would be mostly idle (the VAE's 144->4 conv_out ran 4.4x slower on
         // it). VKOP_CONV_NO_IGEMM=1 pins the direct kernels for A/B runs.
+        static const bool conv_no_igemm =
+            std::getenv("VKOP_CONV_NO_IGEMM") != nullptr;
         const std::type_info &act_t =
             fp16_ != 0 ? typeid(uint16_t) : typeid(float);
         const bool ig_ok =
@@ -762,7 +766,7 @@ class Conv2dBuffer : public BufferFactory {
             pad_d == 0 && out_height > 0 && out_width > 0 &&
             out_depth >= conv2d::CONV_IGEMM_MIN_OC &&
             (fp16_ == 0 || depth % 2 == 0) &&
-            !std::getenv("VKOP_CONV_NO_IGEMM");
+            !conv_no_igemm;
         const bool fp16_even_w =
             fp16_ == 0 || (in_width % 2 == 0 && out_width % 2 == 0);
         const bool fp16_even_p =
@@ -782,8 +786,9 @@ class Conv2dBuffer : public BufferFactory {
             // VKOP_CONV_IGEMM_M128=1 pins the 128x128 tile for A/B runs.
             const int rem = out_depth % 128;
             const bool small_map = out_height * out_width < 512;
-            if ((!small_map || (rem != 0 && rem <= 64)) &&
-                !std::getenv("VKOP_CONV_IGEMM_M128")) {
+            static const bool conv_igemm_m128 =
+                std::getenv("VKOP_CONV_IGEMM_M128") != nullptr;
+            if ((!small_map || (rem != 0 && rem <= 64)) && !conv_igemm_m128) {
                 ig_tm = 64;
                 ig_tn = 256;
             }
@@ -1139,8 +1144,11 @@ class Conv2dBuffer : public BufferFactory {
         static const char *const kKeys[3] = {"buffer_conv_coop8",
                                              "buffer_conv_coop8_p128",
                                              "buffer_conv_coop8_p64"};
-        const char *env = std::getenv("VKOP_CONV_COOP8");
-        if ((env && std::atoi(env) == 0) ||
+        static const bool conv_coop8_off = [] {
+            const char *env = std::getenv("VKOP_CONV_COOP8");
+            return env && std::atoi(env) == 0;
+        }();
+        if (conv_coop8_off ||
             !core::device_supports_apple_coop8(m_dev_->device_traits())) {
             return nullptr;
         }

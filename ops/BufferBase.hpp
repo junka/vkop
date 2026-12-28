@@ -745,7 +745,13 @@ class BufferFactory : public Operator {
     template <typename T>
     std::shared_ptr<VulkanBuffer>
     bind_ssbo(const std::shared_ptr<core::ITensor> &t, bool is_output) {
-        auto tensor = core::as_tensor<T>(t);
+        // Non-owning lookup: the tensor outlives the call (objs_ keeps the
+        // resulting VulkanBuffer), so the shared_ptr copy in as_tensor() is
+        // pure refcount traffic on the per-dispatch path. Callers dispatch by
+        // dtype, so the type always matches; a mismatch is a bug, and must not
+        // silently drop an objs_ entry (binding indices would shift).
+        auto *tensor = core::as_tensor_ptr<T>(t.get());
+        assert(tensor != nullptr);
         auto buf =
             tensor->as_storage_buffer(m_dev_, is_output ? m_cmd_ : nullptr);
         objs_.emplace_back(buf);
