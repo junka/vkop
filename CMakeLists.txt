@@ -2980,6 +2980,103 @@ if(VKOP_CUDA_BRIDGE)
     endif()
     math(EXPR VKOP_CUDA_ATTN_BF16_CC "${CMAKE_MATCH_1} / 10")
     math(EXPR VKOP_CUDA_ATTN_BF16_CC_MINOR "${CMAKE_MATCH_1} % 10")
+    # H3 fp8 (E4M3) self-attention: three entries in one source
+    # (kernels/attn_flash_h3f8.cu) -- row-quantize Q/K, tile-transposed
+    # quantize V, and the m16n8k32 e4m3 attention. Its own PTX+CUBIN (the
+    # source has no relation to attn_decode_f16.cu's flash body). Consumed
+    # only by the libcuda fallback (VKOP_CUDA_FALLBACK), like the dbuf arm:
+    # the attention entry needs three launches in order on ONE stream.
+    #
+    # The E4M3 instructions need nvcc >= 12.8 for sm_89: the 12.0 ptxas
+    # rejects cvt.e4m3x2 / mma.e4m3 with "requires .target sm_90 or higher",
+    # while a newer toolkit publicises the same PTX for sm_89. Probe the
+    # toolchain with a tiny kernel; when it cannot assemble the blob, leave
+    # VKOP_CUDA_ATTN_H3F8_*_H undefined so CudaBridge compiles its stubs and
+    # the route is never offered (the device/route gate then declines).
+    set(_h3f8_probe_src ${CMAKE_CURRENT_BINARY_DIR}/h3f8_probe.cu)
+    set(_h3f8_probe_out ${CMAKE_CURRENT_BINARY_DIR}/h3f8_probe.cubin)
+    file(WRITE ${_h3f8_probe_src} "
+#include <stdint.h>
+__global__ void h3f8_probe(uint32_t *o, float a, float b) {
+    uint16_t h;
+    asm(\"{cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;}\" : \"=h\"(h) : \"f\"(a), \"f\"(b));
+    uint32_t x = h | ((uint32_t)h << 16);
+    float d[4] = {0, 0, 0, 0};
+    asm(\"mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\"
+        : \"+f\"(d[0]), \"+f\"(d[1]), \"+f\"(d[2]), \"+f\"(d[3])
+        : \"r\"(x), \"r\"(x), \"r\"(x), \"r\"(x), \"r\"(x), \"r\"(x));
+    o[0] = (uint32_t)d[0];
+}
+")
+    file(REMOVE ${_h3f8_probe_out})
+    execute_process(
+        COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                ${VKOP_CUDA_INCLUDE_FLAGS}
+                -o ${_h3f8_probe_out} ${_h3f8_probe_src}
+        RESULT_VARIABLE _h3f8_probe_rc OUTPUT_QUIET ERROR_QUIET)
+    if(_h3f8_probe_rc EQUAL 0 AND EXISTS ${_h3f8_probe_out})
+        set(VKOP_CUDA_H3F8_AVAILABLE TRUE)
+    else()
+        set(VKOP_CUDA_H3F8_AVAILABLE FALSE)
+        message(STATUS "H3 fp8 attention: not built (${VKOP_NVCC_EXECUTABLE} "
+                       "cannot assemble E4M3 MMA for ${VKOP_CUDA_ARCH})")
+    endif()
+    file(REMOVE ${_h3f8_probe_src} ${_h3f8_probe_out})
+    if(VKOP_CUDA_H3F8_AVAILABLE)
+        set(VKOP_CUDA_ATTN_H3F8_SRC
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/cuda_launch/kernels/attn_flash_h3f8.cu)
+        set(VKOP_CUDA_ATTN_H3F8_PTX ${CMAKE_CURRENT_BINARY_DIR}/attn_h3f8.ptx)
+        set(VKOP_CUDA_ATTN_H3F8_PTX_H
+            ${CMAKE_CURRENT_BINARY_DIR}/attn_h3f8_ptx.h)
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_ATTN_H3F8_PTX}
+            COMMAND ${VKOP_NVCC_EXECUTABLE} -ptx -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                    ${VKOP_CUDA_INCLUDE_FLAGS}
+                    -o ${VKOP_CUDA_ATTN_H3F8_PTX} ${VKOP_CUDA_ATTN_H3F8_SRC}
+            DEPENDS ${VKOP_CUDA_ATTN_H3F8_SRC}
+            COMMENT "Compiling the CUDA H3 fp8 attention kernel to PTX (${VKOP_CUDA_ARCH})"
+        )
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_ATTN_H3F8_PTX_H}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+                    --input ${VKOP_CUDA_ATTN_H3F8_PTX}
+                    --output ${VKOP_CUDA_ATTN_H3F8_PTX_H}
+                    --array kAttnH3F8Ptx
+            DEPENDS ${VKOP_CUDA_ATTN_H3F8_PTX}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/ptx_to_header.py
+            COMMENT "Embedding the H3 fp8 attention PTX as a C header"
+        )
+        list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_H3F8_PTX_H})
+        set(VKOP_CUDA_ATTN_H3F8_CUBIN
+            ${CMAKE_CURRENT_BINARY_DIR}/attn_h3f8.cubin)
+        set(VKOP_CUDA_ATTN_H3F8_CUBIN_H
+            ${CMAKE_CURRENT_BINARY_DIR}/attn_h3f8_cubin.h)
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_ATTN_H3F8_CUBIN}
+            COMMAND ${VKOP_NVCC_EXECUTABLE} -cubin -std=c++17 -arch=${VKOP_CUDA_ARCH}
+                    ${VKOP_CUDA_INCLUDE_FLAGS}
+                    -o ${VKOP_CUDA_ATTN_H3F8_CUBIN} ${VKOP_CUDA_ATTN_H3F8_SRC}
+            DEPENDS ${VKOP_CUDA_ATTN_H3F8_SRC}
+            COMMENT "Compiling the CUDA H3 fp8 attention kernel to SASS (${VKOP_CUDA_ARCH})"
+        )
+        add_custom_command(
+            OUTPUT ${VKOP_CUDA_ATTN_H3F8_CUBIN_H}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+                    --input ${VKOP_CUDA_ATTN_H3F8_CUBIN}
+                    --output ${VKOP_CUDA_ATTN_H3F8_CUBIN_H}
+                    --array kAttnH3F8Cubin
+                    --size kAttnH3F8CubinSize
+            DEPENDS ${VKOP_CUDA_ATTN_H3F8_CUBIN}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tools/cubin_to_header.py
+            COMMENT "Embedding the H3 fp8 attention CUBIN as a C header"
+        )
+        list(APPEND VKOP_CUDA_PTX_HEADERS ${VKOP_CUDA_ATTN_H3F8_CUBIN_H})
+        add_custom_target(cuda_attn_h3f8
+                          DEPENDS ${VKOP_CUDA_ATTN_H3F8_PTX_H}
+                                  ${VKOP_CUDA_ATTN_H3F8_CUBIN_H})
+    endif()
     add_custom_target(cuda_attn_ptx
                       DEPENDS ${VKOP_CUDA_ATTN_PTX_H} ${VKOP_CUDA_ATTN_BF16_PTX_H}
                               ${VKOP_CUDA_ATTN_BF16_CUBIN_H}
@@ -3147,6 +3244,11 @@ if(VKOP_CUDA_BRIDGE)
         "VKOP_CUDA_ATTN_BF16_DBUF_CUBIN_H=\"${VKOP_CUDA_ATTN_BF16_DBUF_CUBIN_H}\""
         VKOP_CUDA_ATTN_BF16_CC=${VKOP_CUDA_ATTN_BF16_CC}
         VKOP_CUDA_ATTN_BF16_CC_MINOR=${VKOP_CUDA_ATTN_BF16_CC_MINOR})
+    if(VKOP_CUDA_H3F8_AVAILABLE)
+        target_compile_definitions(vkop PRIVATE
+            "VKOP_CUDA_ATTN_H3F8_PTX_H=\"${VKOP_CUDA_ATTN_H3F8_PTX_H}\""
+            "VKOP_CUDA_ATTN_H3F8_CUBIN_H=\"${VKOP_CUDA_ATTN_H3F8_CUBIN_H}\"")
+    endif()
     # The same rep the PTX was built with. CudaBridge's eligibility gate reads
     # it, so the two can never disagree (a mismatch would address the wrong
     # query head, silently).
@@ -3157,6 +3259,9 @@ if(VKOP_CUDA_BRIDGE)
     add_dependencies(vkop cuda_gemm_ptx)
     if(VKOP_CUDA_ATTN_PTX_H)
         add_dependencies(vkop cuda_attn_ptx)
+    endif()
+    if(VKOP_CUDA_H3F8_AVAILABLE)
+        add_dependencies(vkop cuda_attn_h3f8)
     endif()
 endif()
 if(MSVC)

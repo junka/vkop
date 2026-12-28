@@ -410,6 +410,45 @@ class AttentionBuffer : public BufferFactory {
         if (const char *e = getenv("VKOP_ATTN_CUDA_FB")) {
             cuda_fb_enabled_ = e[0] != '0';
         }
+        // H3 fp8 (E4M3) self-attention quantization contract, emitted by the
+        // converter only when the quantization scheme asked for it. This is
+        // the ONLY place the fp8 attention route may be selected: an invalid
+        // value is rejected here, an absent attribute never routes to it.
+        //   attn_quant="fp8row448"  per-row Q/K scales, P on a fixed x448 grid
+        //   attn_rot="wht128"       optional normalized WHT of Q/K rows
+        if (attributes.find("attn_quant") != attributes.end()) {
+            const std::string &v = attributes.at("attn_quant");
+            if (v == "fp8row448") {
+                attn_quant_ = 1;
+            } else if (v == "off" || v == "0") {
+                attn_quant_ = 0;
+            } else {
+                throw std::runtime_error(
+                    "Attention: attn_quant='" + v +
+                    "' is not a known quantization contract (expected "
+                    "fp8row448)");
+            }
+        }
+        if (attributes.find("attn_rot") != attributes.end()) {
+            const std::string &v = attributes.at("attn_rot");
+            if (v == "wht128") {
+                attn_rot_ = 1;
+            } else if (v == "off" || v == "0") {
+                attn_rot_ = 0;
+            } else {
+                throw std::runtime_error(
+                    "Attention: attn_rot='" + v +
+                    "' is not a known rotation (expected wht128)");
+            }
+        }
+        if (attn_rot_ && !attn_quant_) {
+            throw std::runtime_error(
+                "Attention: attn_rot requires attn_quant");
+        }
+        if (const char *e = getenv("VKOP_ATTN_QUANT")) {
+            // A/B escape hatch: 0 forces the plain bf16 route off the fp8 one.
+            if (e[0] == '0') attn_quant_ = 0;
+        }
         if (y_flat_ != 0 && !y_seq_major()) {
             throw std::runtime_error(
                 "Attention: y_flat requires the Y seq_major layout bit");
@@ -1476,6 +1515,18 @@ class AttentionBuffer : public BufferFactory {
             }
 
             if (!has_cache) {
+                // H3 fp8 self-attention contract (attn_quant attribute):
+                // three ordered launches on the libcuda fallback stream. When
+                // the attribute is set an ineligible call throws (fail
+                // closed), so this must run before try_cuda_decode.
+                if (try_cuda_h3f8(outputs, rank3, seq_major, has_cache,
+                                  has_mask, v_comp_count, batch, heads,
+                                  kv_heads, seq, kv_len, head_dim, kv_past,
+                                  fp16_ == 2 &&
+                                      inputs[0]->elem_kind() ==
+                                          core::ElemKind::kBFloat16)) {
+                    return;
+                }
                 // Cache-less CUDA row/flash (-fp16 operands; the fp8 operand
                 // set was already offered the CUDA path in the byte branch).
                 // Only bindings 0..4 exist here, which is all try_cuda_decode
@@ -2916,6 +2967,127 @@ class AttentionBuffer : public BufferFactory {
         return true;
     }
 
+    // ---- H3 fp8 (E4M3) self-attention route ----
+    // Contract (converter attribute attn_quant="fp8row448"): only the cache-less
+    // bf16 self-attention shape is admitted, and when the attribute is set a
+    // call that does not qualify THROWS rather than silently running bf16 --
+    // the model's numerics were decided for the E4M3 arithmetic.
+    //
+    // The route is three ordered launches on the libcuda fallback stream
+    // (quant Q/K rows, quant V tile-transposed, attention). Scratch buffers
+    // live on this op; the layout is the kernel's private contract
+    // (see kernels/attn_flash_h3f8.cu): qb/kb [S][H][D] bytes, vtb
+    // [H][D][S_stride], sq/sk [S][H] f32, svt [ceil(S/64)][H] f32.
+    bool try_cuda_h3f8(const std::vector<std::shared_ptr<core::ITensor>> &outputs,
+                       bool rank3, bool seq_major, bool has_cache,
+                       bool has_mask, int v_comp_count, int batch, int heads,
+                       int kv_heads, int seq, int kv_len, int head_dim,
+                       int kv_past, bool bf16_ops) {
+        (void)outputs;
+        (void)has_mask;
+        if (!attn_quant_) return false;
+        // Fail-closed contract gate.
+        const auto fail = [&](const char *why) {
+            throw std::runtime_error(
+                std::string("Attention: attn_quant=fp8row448 requires ") + why);
+        };
+        if (!bf16_ops) fail("bf16 Q/K/V (fp16 operands are a different route)");
+        if (has_cache) fail("no KV cache");
+        if (rank3 || !seq_major) fail("seq_major rank-4 [1,S,H,D] operands");
+        if (seq != kv_len || kv_past != 0) fail("kv_len == seq (cache-less)");
+        if (batch != 1) fail("batch 1");
+        if (heads != kv_heads) fail("MHA (Hq == Hkv)");
+        if (head_dim != 128) fail("head_dim 128");
+        if (v_comp_count != 0 || v_combined_) fail("plain V operand");
+        if (causal_ != 0 || mask_causal_ != 0)
+            fail("a non-causal mask-free call (causal / mask_causal set)");
+        // No extra cuda_fb gate: the quantization contract itself is the
+        // opt-in, and attn_h3f8_available() checks VKOP_CUDA_FALLBACK +
+        // exportable allocations + the embedded blob.
+        if (!cuda::attn_h3f8_available(m_dev_.get()))
+            fail("a device with VKOP_CUDA_FALLBACK, exportable allocations and "
+                 "the embedded h3f8 blob");
+        if (seq <= 0 || heads <= 0) fail("positive seq/heads");
+        // Scratch buffers: shared by every Attention op of the process (they
+        // are serialized by the full barriers between levels, so one set
+        // covers all 52 H3 blocks; per-op copies were 52 x 1.7 GB).
+        struct Shared {
+            std::weak_ptr<VulkanBuffer> qb, kb, vtb, sq, sk, svt;
+            int s = 0;
+        };
+        static Shared shared;
+        const int S_stride = ((seq + 15) / 16) * 16;
+        const int ntiles = (seq + 63) / 64;
+        const size_t bytes_nd = (size_t)seq * heads * head_dim;
+        const size_t bytes_v = (size_t)heads * head_dim * S_stride;
+        const size_t bytes_s = (size_t)seq * heads * sizeof(float);
+        const size_t bytes_svt = (size_t)ntiles * heads * sizeof(float);
+        if (shared.s < seq || shared.qb.expired()) {
+            const VkBufferUsageFlags u = STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            auto alloc = [&](size_t n) {
+                return std::make_shared<VulkanBuffer>(
+                    m_dev_, n, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            };
+            // Strong refs live in the op members; the static table only
+            // holds weak refs (a weak_ptr assigned from a temporary would
+            // expire at once).
+            h3f8_qb_ = alloc(bytes_nd);
+            h3f8_kb_ = alloc(bytes_nd);
+            h3f8_vtb_ = alloc(bytes_v);
+            h3f8_sq_ = alloc(bytes_s);
+            h3f8_sk_ = alloc(bytes_s);
+            h3f8_svt_ = alloc(bytes_svt);
+            shared.qb = h3f8_qb_;
+            shared.kb = h3f8_kb_;
+            shared.vtb = h3f8_vtb_;
+            shared.sq = h3f8_sq_;
+            shared.sk = h3f8_sk_;
+            shared.svt = h3f8_svt_;
+            shared.s = seq;
+        } else {
+            h3f8_qb_ = shared.qb.lock();
+            h3f8_kb_ = shared.kb.lock();
+            h3f8_vtb_ = shared.vtb.lock();
+            h3f8_sq_ = shared.sq.lock();
+            h3f8_sk_ = shared.sk.lock();
+            h3f8_svt_ = shared.svt.lock();
+        }
+        if (!h3f8_qb_ || !h3f8_kb_ || !h3f8_vtb_ || !h3f8_sq_ || !h3f8_sk_ ||
+            !h3f8_svt_)
+            fail("shared scratch buffers");
+        auto buf = [&](int i) -> std::shared_ptr<VulkanBuffer> {
+            if (i < 0 || static_cast<size_t>(i) >= objs_.size() || !objs_[i])
+                return nullptr;
+            return std::dynamic_pointer_cast<VulkanBuffer>(objs_[i]);
+        };
+        cuda::AttnH3F8 a{};
+        a.q_buf = buf(1); a.k_buf = buf(2); a.v_buf = buf(3); a.out_buf = buf(0);
+        if (!a.q_buf || !a.k_buf || !a.v_buf || !a.out_buf)
+            fail("bound Q/K/V/Y buffers");
+        a.qb_buf = h3f8_qb_; a.kb_buf = h3f8_kb_; a.vtb_buf = h3f8_vtb_;
+        a.sq_buf = h3f8_sq_; a.sk_buf = h3f8_sk_; a.svt_buf = h3f8_svt_;
+        a.H = heads; a.S = seq; a.S_stride = S_stride;
+        a.scale = scale_;
+        a.rot = attn_rot_;
+        // The attention launch bakes this round's shape; mark the op as
+        // per-round host work so segment replay re-records (same contract as
+        // the other CUDA decode routes).
+        cuda_attn_last_ = true;
+        cuda_fb_last_ = true;
+        dyn_live_ = false;
+        dyn_this_round_ = false;
+        route_tag_ = attn_rot_ ? "cuda_flash_h3f8_rot" : "cuda_flash_h3f8";
+        if (!cuda::attn_h3f8_fallback(m_dev_.get(), a, m_cmd_->get())) {
+            throw std::runtime_error(
+                "Attention: attn_quant=fp8row448: the h3f8 fallback launch "
+                "failed");
+        }
+        set_did_host_work_last_round(true);
+        m_cmd_->fullMemoryBarrier();
+        splits_last_ = 0;
+        return true;
+    }
+
     // ---- decode attention through VK_NV_cuda_kernel_launch ----
     // q_len == 1 over a long history is a GEMV whose whole cost is streaming K
     // and V, and the Vulkan row kernel spends that budget at 50-91 GB/s against
@@ -4218,6 +4390,19 @@ class AttentionBuffer : public BufferFactory {
     // Per-op opt-in of the bf16 dbuf fallback (`cuda_fb=1` or
     // VKOP_ATTN_CUDA_FB=1) for route-pinned A/B; the device gate still applies.
     bool cuda_fb_enabled_ = false;
+    // H3 fp8 self-attention contract (attributes attn_quant / attn_rot).
+    // attn_quant_ == 1 selects the three-launch E4M3 route; unlike the flag
+    // attributes above this is a quantization CONTRACT: when set, an
+    // ineligible call must throw rather than fall back to bf16 (the model was
+    // converted for the fp8 arithmetic).
+    int attn_quant_ = 0;
+    int attn_rot_ = 0;
+    // Scratch buffers for the fp8 route (device-local). The byte layouts are
+    // the kernel's private contract; the pool itself is shared process-wide
+    // (static weak-ref cache in try_cuda_h3f8) and owned by the ops holding
+    // the strong refs.
+    std::shared_ptr<VulkanBuffer> h3f8_qb_, h3f8_kb_, h3f8_vtb_;
+    std::shared_ptr<VulkanBuffer> h3f8_sq_, h3f8_sk_, h3f8_svt_;
 };
 
 // PIMPL façade. Buffer-only (no image impl), like RMSNorm.

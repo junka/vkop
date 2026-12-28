@@ -441,6 +441,25 @@ Examples:
              "row (a multiple of 32); from a GPTQ checkpoint of the same bits "
              "and group the checkpoint's own codes and table are kept.")
     parser.add_argument(
+        "--attn-quant", choices=("fp8row448",), default=None,
+        help="Quantization contract for H3 self-attention (the Attention node "
+             "must carry h3_self_attention=1). fp8row448: Q/K/V on E4M3 with "
+             "per-row Q/K scales and per-64-row-tile V scales, P on a fixed "
+             "x448 grid, QK^T and PV on the fp8 tensor pipe (mma.m16n8k32). "
+             "The runtime arm is a non-generic CUDA path selected ONLY by the "
+             "attribute this writes (attn_quant=fp8row448); it requires bf16 "
+             "Q/K/V, MHA, cache-less, mask-free, head_dim 128. Fail-closed: "
+             "every Attention node in the graph must be eligible H3 "
+             "self-attention. Measured: fp8 attention 0.90x the bf16 flash "
+             "time, fp8-vs-bf16 output relL2 ~0.9% (block 0) to ~2.5%.")
+    parser.add_argument(
+        "--attn-rot", choices=("wht128",), default=None,
+        help="Optional Q/K rotation for --attn-quant: wht128 applies a "
+             "normalized 128-point Walsh-Hadamard rotation to every Q/K row "
+             "before quantizing (score unchanged; spreads the RoPE-channel "
+             "outliers of the last H3 blocks over all 128 dims). Writes "
+             "attn_rot=wht128; requires --attn-quant.")
+    parser.add_argument(
         "--keep-bf16", action="store_true",
         help="Keep a bfloat16 source weight as bfloat16 instead of "
              "normalizing it to float16, where the runtime reads bf16: a "
@@ -1000,7 +1019,8 @@ def main():
                          exclude_scopes, exclude_downstream_of, w8a8,
                          keep_bf16, emit_ort_onnx, ort_keep_dtype,
                          act="fp16", target_backend="auto",
-                         awq_calib_percentile=None):
+                         awq_calib_percentile=None, attn_quant=None,
+                         attn_rot=None):
                 self.quant = quant
                 self.unify = unify
                 self.rgba = rgba
@@ -1024,6 +1044,8 @@ def main():
                 # how --half-precision bf16 produced a float16 artifact.
                 self.act = act
                 self.target_backend = target_backend
+                self.attn_quant = attn_quant
+                self.attn_rot = attn_rot
 
         converter.apply_optimizations(
             dag_model, Args(args.quant, args.unify, args.rgba, args.group_size,
@@ -1035,7 +1057,8 @@ def main():
                             args.ort_keep_dtype,
                             args.act,
                             getattr(args, "target_backend", "auto"),
-                            args.awq_stats_percentile))
+                            args.awq_stats_percentile,
+                            args.attn_quant, args.attn_rot))
 
         # Post-hoc RegisterPostProcess ops are not graph nodes, so fusion can
         # neither create nor remove them: the extra census is set after the

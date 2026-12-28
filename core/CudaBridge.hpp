@@ -944,6 +944,45 @@ void attn_decode_f16(VulkanDevice *dev, const AttnDecodeF16 &a,
 bool attn_decode_f16_fallback(VulkanDevice *dev, const AttnDecodeF16 &a,
                               VkCommandBuffer cmd);
 
+// ---- H3 fp8 (E4M3) self-attention route -----------------------------------
+// Three ordered launches on the libcuda fallback context's stream (the only
+// path that can run one launch after another in order: two CUDA launches in
+// one Vulkan command buffer are not ordered by vkCmdPipelineBarrier):
+//   1. row-wise E4M3 quantize of Q and K into byte scratch buffers (one
+//      absmax/448 scale per (row, head));
+//   2. tile-transposed E4M3 quantize of V into [H][D][S_stride] bytes (one
+//      scale per (head, 64-row tile));
+//   3. the m16n8k32 e4m3 flash attention over the byte buffers.
+// Shapes: batch 1, MHA (Hq == Hkv), cache-less, mask-free, D == 128, bf16
+// Q/K/V/Y in the seq-major [S, H, D] layout. `rot` enables the normalized
+// Walsh-Hadamard rotation of Q/K rows before quantizing.
+struct AttnH3F8 {
+    // Operand buffers (bf16 [S][H][D]) and the bf16 output [S][H][D].
+    std::shared_ptr<VulkanBuffer> q_buf, k_buf, v_buf, out_buf;
+    // Scratch buffers (device-local):
+    //   qb   [S][H][D] bytes       row-quantized Q
+    //   kb   [S][H][D] bytes       row-quantized K
+    //   vtb  [H][D][S_stride] bytes tile-transposed, tile-quantized V
+    //   sq   [S][H] f32            Q row scales
+    //   sk   [S][H] f32            K row scales
+    //   svt  [ceil(S/64)][H] f32   V tile scales
+    std::shared_ptr<VulkanBuffer> qb_buf, kb_buf, vtb_buf, sq_buf, sk_buf,
+        svt_buf;
+    int H = 0;              // heads (Hq == Hkv)
+    int S = 0;              // query rows == KV rows
+    int S_stride = 0;       // vtb row stride in bytes (S rounded up to 16)
+    float scale = 0.f;      // 1/sqrt(head_dim)
+    int rot = 0;            // Walsh-Hadamard rotation of Q/K rows
+};
+
+// Hardware/device gate: requires VKOP_CUDA_FALLBACK, exportable buffers and
+// the embedded h3f8 blob.
+bool attn_h3f8_available(VulkanDevice *dev);
+// Runs the three launches in order on the fallback stream. Tile geometry the
+// host must agree with: BR = 128 query rows per CTA, 8 warps, BC = 64 KV rows,
+// D = 128. Returns false on unsupported device/env.
+bool attn_h3f8_fallback(VulkanDevice *dev, const AttnH3F8 &a, VkCommandBuffer cmd);
+
 // The libcuda fallback (last resort). When VKOP_CUDA_FALLBACK is set, the
 // GEMM can run on a real libcuda context instead of the NVX/NV in-command-
 // buffer launch: the operands' dmabuf fds are imported into CUDA (zero-copy),
@@ -1013,6 +1052,9 @@ inline void attn_decode_f16(VulkanDevice *, const AttnDecodeF16 &,
                             VkCommandBuffer) {}
 inline bool attn_decode_f16_fallback(VulkanDevice *, const AttnDecodeF16 &,
                                      VkCommandBuffer) { return false; }
+inline bool attn_h3f8_available(VulkanDevice *) { return false; }
+inline bool attn_h3f8_fallback(VulkanDevice *, const AttnH3F8 &,
+                               VkCommandBuffer) { return false; }
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }

@@ -1720,6 +1720,16 @@ class ModelConverter:
             # widen Q/K/V back to a float type -- see the fold's gates.
             I8AttentionFold.fold(dag_model)
 
+        # H3 fp8 self-attention contract (--attn-quant / --attn-rot): a
+        # NON-GENERIC runtime arm (ops/Attention.hpp try_cuda_h3f8) selected
+        # ONLY by the attribute this pass writes. Fail-closed: every Attention
+        # node must be an eligible H3 self-attention. Runs after all fusion
+        # (so the h3_self_attention node exists) and before RGBA/Unifier.
+        if getattr(args, "attn_quant", None):
+            from .attn_quant import apply as apply_attn_quant
+            apply_attn_quant(dag_model, args.attn_quant,
+                             getattr(args, "attn_rot", "") or "")
+
         if getattr(args, "rgba", False):
             RGBAConverter.convert(dag_model)
 

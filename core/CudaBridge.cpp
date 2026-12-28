@@ -72,6 +72,17 @@
 #include VKOP_CUDA_ATTN_BF16_DBUF_CUBIN_H
 #define VKOP_HAVE_ATTN_BF16_DBUF_CUBIN 1
 #endif
+// H3 fp8 (E4M3) self-attention: three entries in one PTX/CUBIN pair (row
+// quantize Q/K, tile-transposed quantize V, m16n8k32 e4m3 attention). Only
+// the libcuda fallback launches it (three ordered launches on one stream).
+#ifdef VKOP_CUDA_ATTN_H3F8_PTX_H
+#include VKOP_CUDA_ATTN_H3F8_PTX_H
+#define VKOP_HAVE_ATTN_H3F8_PTX 1
+#endif
+#ifdef VKOP_CUDA_ATTN_H3F8_CUBIN_H
+#include VKOP_CUDA_ATTN_H3F8_CUBIN_H
+#define VKOP_HAVE_ATTN_H3F8_CUBIN 1
+#endif
 // The tcgen05 (Blackwell UMMA) blob, when this build produced one. It is a
 // CUBIN, not PTX: the driver's PTX JIT rejects tcgen05 instructions, so the SASS
 // must be precompiled for the target arch. Absent on any build whose CMake arch
@@ -224,6 +235,29 @@ bool attn_bf16_dbuf_cubin_present() { return kAttnFlashBf16DbufCubinSize > 0; }
 const void *attn_bf16_dbuf_cubin_data() { return nullptr; }
 size_t attn_bf16_dbuf_cubin_size() { return 0; }
 bool attn_bf16_dbuf_cubin_present() { return false; }
+#endif
+// H3 fp8 attention blob (kernels/attn_flash_h3f8.cu): one PTX and one CUBIN;
+// the cubin is preferred when its arch matches, else the PTX is JIT'd.
+#if defined(VKOP_HAVE_ATTN_H3F8_PTX)
+const char *attn_h3f8_ptx_text() {
+    return reinterpret_cast<const char *>(kAttnH3F8Ptx);
+}
+bool attn_h3f8_ptx_present() {
+    const char *s = attn_h3f8_ptx_text();
+    return s && std::strstr(s, "vkop_attn_flash_h3f8") != nullptr;
+}
+#else
+const char *attn_h3f8_ptx_text() { return nullptr; }
+bool attn_h3f8_ptx_present() { return false; }
+#endif
+#if defined(VKOP_HAVE_ATTN_H3F8_CUBIN)
+const void *attn_h3f8_cubin_data() { return kAttnH3F8Cubin; }
+[[maybe_unused]] size_t attn_h3f8_cubin_size() { return kAttnH3F8CubinSize; }
+bool attn_h3f8_cubin_present() { return kAttnH3F8CubinSize > 0; }
+#else
+const void *attn_h3f8_cubin_data() { return nullptr; }
+[[maybe_unused]] size_t attn_h3f8_cubin_size() { return 0; }
+bool attn_h3f8_cubin_present() { return false; }
 #endif
 
 // The GQA group size the embedded PTX was compiled for (CMake passes
@@ -1544,6 +1578,13 @@ struct Fallback {
     void *attn_module = nullptr;
     void *attn_fn = nullptr;
     bool attn_cubin = false;
+    // H3 fp8 attention module (three entries: row-quant Q/K, tile-transposed
+    // quant V, m16n8k32 e4m3 attention). Optional like the dbuf module.
+    void *h3f8_module = nullptr;
+    void *h3f8_qrows = nullptr;
+    void *h3f8_qvtile = nullptr;
+    void *h3f8_attn = nullptr;
+    bool h3f8_cubin = false;
 
     // ---- async handoff state (see gemm_tcgen05) -------------------------
     // A dedicated non-blocking CUDA stream, plus a bridge-owned exportable
@@ -1562,11 +1603,13 @@ struct Fallback {
     // activation pool may otherwise hand a freed buffer to a later level).
     struct Pending {
         void *event = nullptr;
-        // Five operands: GEMM/tcgen05 use 0..2 (A, B, C); attention uses
-        // 0..4 (Q, out, mask, knew, vnew), unused slots default-empty.
-        Imported imp[5];
+        // Operands: GEMM/tcgen05 use 0..2 (A, B, C); bf16 attention uses 0..4
+        // (Q, out, mask, knew, vnew); h3f8 attention uses 0..11 (Q, K, V, out,
+        // qb, kb, vtb, sq, sk, svt, scratch_q, scratch_v), unused slots
+        // default-empty.
+        Imported imp[12];
         void *after_ext = nullptr;
-        std::shared_ptr<VulkanBuffer> bufs[5];
+        std::shared_ptr<VulkanBuffer> bufs[12];
     };
     std::vector<Pending> pending;
     std::mutex mu;
@@ -2390,6 +2433,38 @@ Fallback *fallback_for(VulkanDevice *dev) {
             fprintf(stderr, "[cuda] fallback attn module: %s\n",
                     f.attn_fn ? (f.attn_cubin ? "cubin" : "ptx") : "absent");
     }
+    // H3 fp8 attention module (row-quant Q/K, tile-transposed quant V, flash
+    // attention on m16n8k32 e4m3). Optional; CUBIN when arch matches else PTX.
+    if (attn_h3f8_cubin_present() || attn_h3f8_ptx_present()) {
+        const bool want_cubin =
+            attn_h3f8_cubin_present() && attn_bf16_cubin_matches();
+        if (want_cubin &&
+            s.module_load_data(&f.h3f8_module, attn_h3f8_cubin_data()) == 0) {
+            f.h3f8_cubin = true;
+        } else if (attn_h3f8_ptx_present() &&
+                   s.module_load_data(&f.h3f8_module,
+                                      (const void *)attn_h3f8_ptx_text()) == 0) {
+            f.h3f8_cubin = false;
+        } else {
+            f.h3f8_module = nullptr;
+        }
+        if (f.h3f8_module) {
+            if (s.module_get_function(&f.h3f8_qrows, f.h3f8_module,
+                                      "vkop_attn_h3f8_quant_rows") != 0)
+                f.h3f8_qrows = nullptr;
+            if (s.module_get_function(&f.h3f8_qvtile, f.h3f8_module,
+                                      "vkop_attn_h3f8_quant_v_tile") != 0)
+                f.h3f8_qvtile = nullptr;
+            if (s.module_get_function(&f.h3f8_attn, f.h3f8_module,
+                                      "vkop_attn_flash_h3f8") != 0)
+                f.h3f8_attn = nullptr;
+        }
+        if (diag)
+            fprintf(stderr, "[cuda] fallback h3f8 module: %s (%d/%d/%d)\n",
+                    f.h3f8_module ? (f.h3f8_cubin ? "cubin" : "ptx") : "absent",
+                    f.h3f8_qrows != nullptr, f.h3f8_qvtile != nullptr,
+                    f.h3f8_attn != nullptr);
+    }
     f.ready = true;
     g_fallback_created.store(true, std::memory_order_release);
     return &f;
@@ -2727,6 +2802,257 @@ bool attn_decode_f16_fallback(VulkanDevice *dev, const AttnDecodeF16 &a,
                     return;
                 }
                 host_wait(after, after_val);
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+            });
+    } else {
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+    }
+    return done;
+}
+
+// ---- H3 fp8 self-attention: three ordered launches on the fallback stream ---
+namespace {
+// Host constants that must match attn_flash_h3f8.cu.
+constexpr int kH3F8Br = 128;
+constexpr int kH3F8Bc = 64;
+constexpr int kH3F8Threads = 256;
+constexpr int kH3F8Shm = 25360; // H3F8_SHM_BYTES (SK+SV+SP+SQS+SKS+SVS)
+constexpr int kH3F8QuantThreads = 256;
+} // namespace
+
+bool attn_h3f8_available(VulkanDevice *dev) {
+    if (!fallback_available(dev)) return false;
+    if (!attn_h3f8_cubin_present() && !attn_h3f8_ptx_present()) return false;
+    Fallback *f = fallback_for(dev);
+    return f && f->h3f8_qrows && f->h3f8_qvtile && f->h3f8_attn;
+}
+
+bool attn_h3f8_fallback(VulkanDevice *dev, const AttnH3F8 &a,
+                        VkCommandBuffer) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!fallback_available(dev)) return false;
+    if (a.H <= 0 || a.S <= 0 || a.S_stride <= 0 || a.rot < 0) return false;
+    if (!a.q_buf || !a.k_buf || !a.v_buf || !a.out_buf || !a.qb_buf ||
+        !a.kb_buf || !a.vtb_buf || !a.sq_buf || !a.sk_buf || !a.svt_buf)
+        return false;
+    Fallback *f = fallback_for(dev);
+    if (!f || !f->h3f8_qrows || !f->h3f8_qvtile || !f->h3f8_attn) return false;
+    CudaShim &s = cuda_shim();
+    const int H = a.H, S = a.S;
+    const int ntiles = (S + kH3F8Bc - 1) / kH3F8Bc;
+
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (s.ctx_set_current(f->ctx) != 0) return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
+        auto ti0 = std::chrono::steady_clock::now();
+
+        // Import the ten buffers: 0 Q, 1 K, 2 V, 3 out, 4 qb, 5 kb, 6 vtb,
+        // 7 sq, 8 sk, 9 svt.
+        Imported imp[10];
+        unsigned long long p[10] = {0};
+        bool present[10] = {false};
+        const std::shared_ptr<VulkanBuffer> bufs[10] = {
+            a.q_buf,   a.k_buf,   a.v_buf,   a.out_buf, a.qb_buf,
+            a.kb_buf,  a.vtb_buf, a.sq_buf,  a.sk_buf,  a.svt_buf};
+        bool ok = true;
+        for (int i = 0; i < 10; ++i) {
+            if (!import_attn_buf(bufs[i], &p[i], &imp[i], s, &present[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (int i = 0; i < 10; ++i) cuda_release(imp[i], s);
+            if (diag)
+                fprintf(stderr, "[cuda] h3f8 decline: dmabuf import\n");
+            return false;
+        }
+        auto release_all = [&]() {
+            for (int i = 0; i < 10; ++i) cuda_release(imp[i], s);
+        };
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0) close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+        void *stream = async ? f->stream : nullptr;
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
+
+        // ---- 1a. quantize Q rows ----
+        {
+            uint64_t psrc = p[0], pdst = p[4], psc = p[7];
+            int32_t pS = S, pH = H, prot = a.rot;
+            void *params[] = {&psrc, &pdst, &psc, &pS, &pH, &prot};
+            int lr = s.launch(f->h3f8_qrows, (uint32_t)S, (uint32_t)H, 1, 32,
+                              1, 1, 0, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] h3f8 qrows(Q) launch %d\n", lr);
+                return false;
+            }
+        }
+        // ---- 1b. quantize K rows ----
+        {
+            uint64_t psrc = p[1], pdst = p[5], psc = p[8];
+            int32_t pS = S, pH = H, prot = a.rot;
+            void *params[] = {&psrc, &pdst, &psc, &pS, &pH, &prot};
+            int lr = s.launch(f->h3f8_qrows, (uint32_t)S, (uint32_t)H, 1, 32,
+                              1, 1, 0, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] h3f8 qrows(K) launch %d\n", lr);
+                return false;
+            }
+        }
+        // ---- 2. quantize V tile-transposed ----
+        {
+            uint64_t psrc = p[2], pdst = p[6], psvt = p[9];
+            int32_t pS = S, pH = H, pstr = a.S_stride;
+            void *params[] = {&psrc, &pdst, &psvt, &pS, &pH, &pstr};
+            int lr = s.launch(f->h3f8_qvtile, (uint32_t)ntiles, (uint32_t)H, 1,
+                              kH3F8QuantThreads, 1, 1, 0, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] h3f8 qvtile launch %d\n", lr);
+                return false;
+            }
+        }
+        // ---- 3. attention ----
+        {
+            uint64_t pq = p[4], pk = p[5], pv = p[6], pout = p[3];
+            uint64_t psq = p[7], psk = p[8], psvt = p[9];
+            int32_t pH = H, pL = S, pqr = S, pstr = a.S_stride;
+            float psc = a.scale;
+            void *params[] = {&pq,   &pk,   &pv,  &psq, &psk, &psvt,
+                              &pout, &pH,   &pL,  &pqr, &pstr, &psc};
+            const int grid = H * ((S + kH3F8Br - 1) / kH3F8Br);
+            int lr = s.launch(f->h3f8_attn, (uint32_t)grid, 1, 1, kH3F8Threads,
+                              1, 1, kH3F8Shm, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] h3f8 attn launch %d\n", lr);
+                return false;
+            }
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending pend;
+            pend.event = ev;
+            for (int i = 0; i < 10; ++i) {
+                pend.imp[i] = imp[i];
+                pend.bufs[i] = bufs[i];
+            }
+            pend.after_ext = after_ext;
+            f->pending.push_back(std::move(pend));
+            if (out_done) *out_done = f->done_sem->getSemaphore();
+            if (out_val) *out_val = next;
+            if (diag) {
+                const double imp_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - ti0)
+                                          .count();
+                fprintf(stderr,
+                        "[cuda] h3f8 H=%d S=%d rot=%d: async enqueue import "
+                        "%.3f ms\n", H, S, a.rot, imp_ms);
+            }
+            return true;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - ti0)
+                                  .count();
+            fprintf(stderr, "[cuda] h3f8 H=%d S=%d rot=%d: %.3f ms\n", H, S,
+                    a.rot, ms);
+        }
+        release_all();
+        return true;
+    };
+
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0) async = ensure_async(*f, dev, s);
+        }
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
+                    // Fall back to a synchronous run: wait for the Vulkan side
+                    // first, then complete the CUDA work before returning.
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+                    done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+                    return;
+                }
+                if (after != VK_NULL_HANDLE && after_val != 0) {
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+                }
                 done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
             });
     } else {
