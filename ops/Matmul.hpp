@@ -1564,6 +1564,8 @@ class MatMulBuffer : public BufferFactory {
         out_shape.reserve(lead_shape.size() + 2);
         for (size_t li = 0; li < lead_shape.size(); ++li)
             out_shape.push_back(lead_shape[static_cast<size_t>(li)]);
+        if (rank_a >= 2)
+            out_shape.push_back(m);
         // The SwiGLU gate/up fold's B is the interleaved [K, 2*N_up] weight.
         // Two weight forms carry it:
         //   float  -- [x, W], the original shape;
