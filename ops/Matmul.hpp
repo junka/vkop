@@ -528,6 +528,173 @@ class MatMulBuffer : public BufferFactory {
         update_after_bind_ = true;
     }
 
+    // ---- Per-round hot state --------------------------------------------
+    // execute()/set_route() touch these on every recorded round, whereas the
+    // probed pipeline/descriptor tables and geometry arrays at the tail are
+    // reached only on a cold route build or a route change. Declared first
+    // after the base so the per-round fields occupy one small contiguous span
+    // instead of straddling the cold members (the base Operator is 520 bytes,
+    // so this starts at the beginning of the second cache line).
+    struct RouteSnap {
+        int batch = 0, m = 0, n = 0, k = 0, rep = 0, mid = 0, q = 0;
+        bool wide = false, transB = false, valid = false;
+    };
+    // Per-instance memo for core::select_matmul(). Every call walks the rule
+    // table and coopmat_select_smart() allocates candidate vectors; on the
+    // repeat-record path (a MatMul that re-records each round) the inputs are
+    // identical round after round, including the optimistic-then-withdrawn
+    // availability bits, so a tiny keyed cache skips the walk. A few entries
+    // cover the optimistic and withdrawn-availability passes of one shape.
+    struct PlanCacheEntry {
+        core::MatmulShape shape;
+        core::MatmulFeatures feat;
+        core::MatmulAvailability av;
+        core::MatmulKnobs knobs;
+        core::MatmulPlan plan;
+    };
+    matmul::GpuMatMulParam para_;
+    std::vector<PlanCacheEntry> plan_cache_;
+    std::shared_ptr<VulkanBuffer> scratch_;
+    size_t scratch_bytes_ = 0;
+    bool scratch_is_level_lease_ = false;
+    // SwiGLU-fold scratch: the split-K GEMV's fp32 partials. One 64x64-word
+    // slot per (batch, output tile, K slice).
+    std::shared_ptr<VulkanBuffer> scratch_da_;
+    size_t scratch_da_bytes_ = 0;
+    // The down fold's K cut: 2*da_ks_n_ (lo, hi) pairs tiling [0, K_out). The
+    // deposit blocks find their own slice from gid.z and the fold pass reduces
+    // exactly those slices, so both take the cut from one host-built table.
+    // It is a pure function of K_out, which is what lets the record path
+    // compare against da_words_hdr_ and skip the rewrite on every later round
+    // (a replay round re-runs the recorded dispatches without re-entering this
+    // path, so the header has to survive in the buffer).
+    int da_ks_n_ = 0;
+    std::vector<uint32_t> da_words_hdr_;
+    // CUDA bridge split-K counters: one uint32 per 128x128 output tile
+    // (ceil(M/128)*(N/128) words), zeroed once at allocation and reset by the
+    // kernel's last split after each launch. A dedicated DEVICE-LOCAL buffer
+    // (the kernel spins on acquire loads). Grow-only across rounds.
+    std::shared_ptr<VulkanBuffer> cuda_ws_;
+    size_t cuda_ws_bytes_ = 0;
+    // Tile-split-K's own K range for THIS dispatch, staged into the scratch
+    // header (words 1..3) instead of a push constant: four more ints at the PC
+    // tail push sizeof past 128 bytes and collapse the push range (see the
+    // assignment site). ks_n <= 1 is the unsplit form.
+    int ks_n_ = 0;
+    int ks_k0_ = 0;
+    int ks_kstop_ = 0;
+    // The cut: 2*ks_n_ even-odd pairs (lo, hi) tiling [0, K), written to the
+    // scratch header at ks_table_off_ so the deposit pass can find its slice
+    // from gid.z. Shape-derived, so a replay round stages the same table an
+    // execute round did.
+    std::vector<int> ks_slices_;
+    size_t ks_table_off_ = 4;
+    // The scratch words 0..ks_table_off_ as last staged. A cached replay round
+    // re-runs the recorded dispatches without re-entering the record path, so
+    // the header must survive in the buffer; comparing against this shadow
+    // keeps the rewrite off the steady-state path.
+    std::vector<uint32_t> ks_words_;
+    // SwiGLU gate/up fold state (see the swiglu attribute and execute()).
+    int gelu_ = 0;
+    float gelu_c0_ = 0.0f;
+    float gelu_c1_ = 0.0f;
+    int swiglu_rows_ = 0;
+    int swiglu_nup_ = 0;
+    int swiglu_gelu_ = 0;
+    int hadamard_ = 0;
+    // Split-K GEMV geometry, mirrored from the plan so set_route can report
+    // the launch dimensions (q, wide, and the grid they produce).
+    int route_q_ = 0;
+    // Attention QK^T epilogue (folded from a FusedElemwise by the converter):
+    // epi_scale_ multiplies every output element, epi_bias_ flags that a bias
+    // tensor is appended as inputs[2] and bound at binding 6.
+    float epi_scale_ = 1.0f;
+    // Per-tensor activation scale of the int8 A tensor consumed by the DP4A
+    // route (converter-set "a_scale"; 1.0 for every other route).
+    float a_scale_ = 1.0f;
+    bool swiglu_ = false;
+    bool col_bias_ = false;
+    bool swiglu_pack_ = false;
+    bool swiglu_coop8_ = false;
+    // The generic coopmat route applies silu(g)*u inside its own fp32->half2
+    // pack pass (matmul_pack.comp's swiglu mode) instead of a follow-up
+    // dispatch: it already writes [rows, 2*n_up] fp32 to the flat scratch.
+    bool swiglu_in_pack_ = false;
+    bool down_act_ = false;
+    // Node attribute bf16_wide: the bf16 B holds |w| > 65504 (or inf/NaN).
+    bool bf16_wide_ = false;
+    bool transB_ = false; // B laid out as [batch, N, K] (folded Transpose)
+    bool epi_bias_ = false;
+    // Whether the attribute was present at all. The value alone cannot tell: a
+    // graph whose activation absmax happens to be exactly 1.0 sets a_scale=1,
+    // and that node is still an int8 A the fold produced.
+    bool has_a_scale_ = false;
+    // Plan B: fuse the trailing Softmax into this MatMul (online softmax in the
+    // kernel). Set by the converter via the "attn_softmax" attribute.
+    bool attn_softmax_ = false;
+    bool route_wide_ = false;
+    std::shared_ptr<VulkanBuffer> swiglu_scratch_;
+    // col_bias: the fp32 [N] bias the pack pass adds (null: none).
+    std::shared_ptr<VulkanBuffer> swiglu_bias_;
+    VkDeviceSize swiglu_scratch_bytes_ = 0;
+    std::shared_ptr<VulkanResource> swiglu_out_;
+    // Which kernel route the last execute() actually dispatched, and the shape
+    // contract it was picked from. Filled at every dispatch site below (the
+    // ksplit sub-routes are decided mid-branch, so a top-level flag cannot name
+    // them). Cached as a member, not printed, because execute() is skipped on a
+    // CACHED replay round: Runtime reads these back per round behind
+    // VKOP_MATMUL_ROUTE. See Operator::route_tag.
+    // Most tags are static literals (a const char* pointing at one);
+    // synthesised tags live in route_tag_buf_ (see set_route_tag()).
+    const char *route_tag_ = "";
+    char route_tag_buf_[64] = {};
+    RouteSnap route_snap_;
+    const char *route_snap_tag_ = "";
+    std::string route_override_;  // coopmat route: full dispatch context
+    // Descriptor writes rebuilt for each dispatch (pack / coop / fused routes).
+    std::vector<VkWriteDescriptorSet> ds_writes_;
+    // coop_pipeline_ runs the fp16 cooperative-matrix kernel (fp16-in, fp32
+    // accumulate -> flat scratch). pack_pipeline_ runs the half2 pack pass.
+    // ds_writes_/fillDescriptorWrites fill either pipeline's descriptor set
+    // from the same objs_ vector.
+    std::unique_ptr<VulkanPipeline> coop_pipeline_;
+    VkDescriptorSet coop_ds_[vkop::kInflight] = {nullptr};
+    // Workgroup output footprint of the probed coopmat tile (bm = 2*cm,
+    // bn = 4*cn): 16x32 for ARL's 8x8x16, 32x64 for Ada's 16x16x16, 32x32 for
+    // the 16x8 tiles. Set when coop_pipeline_ is built; the dispatch grid
+    // divides M/N by these.
+    int coop_bm_ = 16;
+    int coop_bn_ = 32;
+    // The probed coopmat kernel writes half2 directly to output (no scratch).
+    // Matmul_coop.comp's DEFAULT and SPLITK_INWG builds do this; coop16.comp
+    // and SPLITK_DEPOSIT/FOLD write fp32 to scratch and need a pack pass.
+    bool coop_no_pack_pass_ = false;
+    // The probed tile is 16x16x16, the only one with the wider ACC builds in
+    // coop_geos_ (they are extra accumulators over one tile, not extra tiles).
+    bool coop_acc_geo_ = false;
+    // coop_i8_pipeline_ runs the W8A8 SINT8 cooperative-matrix kernel (int8
+    // weight x runtime-quantized int8 activation -> flat fp32 scratch). Built
+    // only for a tile the device lists; the grid divides M/N by its footprint.
+    std::unique_ptr<VulkanPipeline> coop_i8_pipeline_;
+    VkDescriptorSet coop_i8_ds_[vkop::kInflight] = {nullptr};
+    int coop_i8_bm_ = 16;
+    int coop_i8_bn_ = 32;
+    // coop_fp8_pipeline_ runs the fp8a8 cooperative-matrix kernel (fp8 weight x
+    // GRAPH-PROVIDED fp8 activation -> flat fp32 scratch). Same descriptor
+    // layout and pack tail as the int8 sibling; what differs is the operand
+    // element type and the fp32 accumulator.
+    std::unique_ptr<VulkanPipeline> coop_fp8_pipeline_;
+    VkDescriptorSet coop_fp8_ds_[vkop::kInflight] = {nullptr};
+    int coop_fp8_bm_ = 32;
+    int coop_fp8_bn_ = 64;
+    std::unique_ptr<VulkanPipeline> pack_pipeline_;
+    std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
+#ifdef VK_EXT_device_generated_commands
+    // Destroyed before pack_bda_pipeline_ (declared after it).
+    std::unique_ptr<DgcSubmitter> pack_dgc_submitter_;
+#endif
+    VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};
+
     void release_recorded_bindings(
         std::vector<std::shared_ptr<VulkanResource>> &keep_alive) override {
         BufferFactory::release_recorded_bindings(keep_alive);
@@ -5888,20 +6055,6 @@ class MatMulBuffer : public BufferFactory {
         return slot.get();
     }
 
-    // Per-instance memo for core::select_matmul(). Every call walks the rule
-    // table and coopmat_select_smart() allocates candidate vectors; on the
-    // repeat-record path (a MatMul that re-records each round) the inputs are
-    // identical round after round, including the optimistic-then-withdrawn
-    // availability bits, so a tiny keyed cache skips the walk. A few entries
-    // cover the optimistic and withdrawn-availability passes of one shape.
-    struct PlanCacheEntry {
-        core::MatmulShape shape;
-        core::MatmulFeatures feat;
-        core::MatmulAvailability av;
-        core::MatmulKnobs knobs;
-        core::MatmulPlan plan;
-    };
-    std::vector<PlanCacheEntry> plan_cache_;
     core::MatmulPlan select_with_cache(const core::MatmulShape &shape,
                                        const core::MatmulFeatures &feat,
                                        const core::MatmulAvailability &av,
@@ -7852,53 +8005,6 @@ class MatMulBuffer : public BufferFactory {
         }
     }
 
-    matmul::GpuMatMulParam para_;
-    std::shared_ptr<VulkanBuffer> scratch_;
-    bool scratch_is_level_lease_ = false;
-    // SwiGLU-fold scratch: the split-K GEMV's fp32 partials. One 64x64-word
-    // slot per (batch, output tile, K slice).
-    std::shared_ptr<VulkanBuffer> scratch_da_;
-    size_t scratch_da_bytes_ = 0;
-    // The down fold's K cut: 2*da_ks_n_ (lo, hi) pairs tiling [0, K_out). The
-    // deposit blocks find their own slice from gid.z and the fold pass reduces
-    // exactly those slices, so both take the cut from one host-built table.
-    // It is a pure function of K_out, which is what lets the record path
-    // compare against da_words_hdr_ and skip the rewrite on every later round
-    // (a replay round re-runs the recorded dispatches without re-entering this
-    // path, so the header has to survive in the buffer).
-    int da_ks_n_ = 0;
-    std::vector<uint32_t> da_words_hdr_;
-    size_t scratch_bytes_ = 0;
-    // CUDA bridge split-K counters: one uint32 per 128x128 output tile
-    // (ceil(M/128)*(N/128) words), zeroed once at allocation and reset by the
-    // kernel's last split after each launch. A dedicated DEVICE-LOCAL buffer
-    // (the kernel spins on acquire loads). Grow-only across rounds.
-    std::shared_ptr<VulkanBuffer> cuda_ws_;
-    size_t cuda_ws_bytes_ = 0;
-    // Tile-split-K's own K range for THIS dispatch, staged into the scratch
-    // header (words 1..3) instead of a push constant: four more ints at the PC
-    // tail push sizeof past 128 bytes and collapse the push range (see the
-    // assignment site). ks_n <= 1 is the unsplit form.
-    int ks_n_ = 0;
-    int ks_k0_ = 0;
-    int ks_kstop_ = 0;
-    // The cut: 2*ks_n_ even-odd pairs (lo, hi) tiling [0, K), written to the
-    // scratch header at ks_table_off_ so the deposit pass can find its slice
-    // from gid.z. Shape-derived, so a replay round stages the same table an
-    // execute round did.
-    std::vector<int> ks_slices_;
-    size_t ks_table_off_ = 4;
-    // The scratch words 0..ks_table_off_ as last staged. A cached replay round
-    // re-runs the recorded dispatches without re-entering the record path, so
-    // the header must survive in the buffer; comparing against this shadow
-    // keeps the rewrite off the steady-state path.
-    std::vector<uint32_t> ks_words_;
-    // coop_pipeline_ runs the fp16 cooperative-matrix kernel (fp16-in, fp32
-    // accumulate -> flat scratch). pack_pipeline_ runs the half2 pack pass.
-    // ds_writes_/fillDescriptorWrites fill either pipeline's descriptor set
-    // from the same objs_ vector.
-    std::unique_ptr<VulkanPipeline> coop_pipeline_;
-    VkDescriptorSet coop_ds_[vkop::kInflight] = {nullptr};
     std::unique_ptr<VulkanPipeline> bf16_w4_coop_pipeline_;
     VkDescriptorSet bf16_w4_coop_ds_[vkop::kInflight] = {};
     int bf16_w4_coop_state_ = 0;
@@ -7906,26 +8012,6 @@ class MatMulBuffer : public BufferFactory {
     // not tried, 1 = built, -1 = unavailable (not MoltenVK, disabled, no
     // archive bytes, or the driver refused the pipeline).
     std::unique_ptr<VulkanPipeline> coop8_pipeline_;
-    // SwiGLU gate/up fold state (see the swiglu attribute and execute()).
-    bool swiglu_ = false;
-    bool col_bias_ = false;
-    int gelu_ = 0;
-    float gelu_c0_ = 0.0f;
-    float gelu_c1_ = 0.0f;
-    bool swiglu_pack_ = false;
-    bool swiglu_coop8_ = false;
-    // The generic coopmat route applies silu(g)*u inside its own fp32->half2
-    // pack pass (matmul_pack.comp's swiglu mode) instead of a follow-up
-    // dispatch: it already writes [rows, 2*n_up] fp32 to the flat scratch.
-    bool swiglu_in_pack_ = false;
-    int swiglu_rows_ = 0;
-    int swiglu_nup_ = 0;
-    std::shared_ptr<VulkanBuffer> swiglu_scratch_;
-    // col_bias: the fp32 [N] bias the pack pass adds (null: none).
-    std::shared_ptr<VulkanBuffer> swiglu_bias_;
-    VkDeviceSize swiglu_scratch_bytes_ = 0;
-    std::shared_ptr<VulkanResource> swiglu_out_;
-    int swiglu_gelu_ = 0;
     static uint32_t float_bits(float x) {
         uint32_t u;
         std::memcpy(&u, &x, sizeof(u));
@@ -7969,7 +8055,6 @@ class MatMulBuffer : public BufferFactory {
     LowbitSplitPC lowbit_tile_pc_{};
     LowbitSplitPC lowbit_tile_red_pc_{};
     VkDescriptorSet lowbit_tile_red_ds_[3][2][2][vkop::kInflight] = {};
-    int hadamard_ = 0;
     bool hadamard_unavailable_ = false;
     std::unique_ptr<VulkanPipeline> hadamard_pipe_;
     VkDescriptorSet hadamard_ds_[vkop::kInflight] = {nullptr};
@@ -7979,12 +8064,6 @@ class MatMulBuffer : public BufferFactory {
     VkDescriptorSet coop8_ds_[vkop::kInflight] = {nullptr};
     int coop8_state_ = 0;
     size_t coop8_nbind_ = 0;
-    // Workgroup output footprint of the probed coopmat tile (bm = 2*cm,
-    // bn = 4*cn): 16x32 for ARL's 8x8x16, 32x64 for Ada's 16x16x16, 32x32 for
-    // the 16x8 tiles. Set when coop_pipeline_ is built; the dispatch grid
-    // divides M/N by these.
-    int coop_bm_ = 16;
-    int coop_bn_ = 32;
     // Archive key of the primary fp16 coopmat pipeline (e.g.
     // "buffer_matmul_coop" or "buffer_matmul_coop16"). Populated by
     // build_coop_pipeline so VKOP_FORCE_SPVKEY can match it.
@@ -8008,13 +8087,6 @@ class MatMulBuffer : public BufferFactory {
     };
     std::vector<CoopAltVariant> coop_fp16_alts_;
     std::vector<std::unique_ptr<VulkanPipeline>> coop_fp16_alts_owner_;
-    // The probed coopmat kernel writes half2 directly to output (no scratch).
-    // Matmul_coop.comp's DEFAULT and SPLITK_INWG builds do this; coop16.comp
-    // and SPLITK_DEPOSIT/FOLD write fp32 to scratch and need a pack pass.
-    bool coop_no_pack_pass_ = false;
-    // The probed tile is 16x16x16, the only one with the wider ACC builds in
-    // coop_geos_ (they are extra accumulators over one tile, not extra tiles).
-    bool coop_acc_geo_ = false;
     // Large 16x16x16 geometries, see coop_geo_pipeline. kCoopMinWaves and
     // kWideMinWaves are the workgroup counts below which a bigger footprint
     // loses more to the idle tail than it gains in traffic; kWideN is the
@@ -8036,23 +8108,8 @@ class MatMulBuffer : public BufferFactory {
     // FLOP takes over.
     static constexpr int kCoopAltMaxM = 128;
     static constexpr int kCoopAltMaxN = 2048;
-    // coop_i8_pipeline_ runs the W8A8 SINT8 cooperative-matrix kernel (int8
-    // weight x runtime-quantized int8 activation -> flat fp32 scratch). Built
-    // only for a tile the device lists; the grid divides M/N by its footprint.
-    std::unique_ptr<VulkanPipeline> coop_i8_pipeline_;
-    VkDescriptorSet coop_i8_ds_[vkop::kInflight] = {nullptr};
-    int coop_i8_bm_ = 16;
-    int coop_i8_bn_ = 32;
-    // coop_fp8_pipeline_ runs the fp8a8 cooperative-matrix kernel (fp8 weight x
-    // GRAPH-PROVIDED fp8 activation -> flat fp32 scratch). Same descriptor
-    // layout and pack tail as the int8 sibling; what differs is the operand
-    // element type and the fp32 accumulator. coop_fp8_e5m2_ records which
-    // format the probed key stages so the dispatch can refuse a mismatched
-    // node instead of re-encoding bytes.
-    std::unique_ptr<VulkanPipeline> coop_fp8_pipeline_;
-    VkDescriptorSet coop_fp8_ds_[vkop::kInflight] = {nullptr};
-    int coop_fp8_bm_ = 32;
-    int coop_fp8_bn_ = 64;
+    // coop_fp8_e5m2_ records which format the probed key stages so the
+    // dispatch can refuse a mismatched node instead of re-encoding bytes.
     bool coop_fp8_e5m2_ = false;
     // The OTHER format's module, when the device listed both tiles. The kernel
     // fixes its operand type at build time, so E4M3 and E5M2 are separate
@@ -8091,13 +8148,6 @@ class MatMulBuffer : public BufferFactory {
     std::unique_ptr<VulkanPipeline> coopvec_w8a8_pipeline_[3][2];
     VkDescriptorSet coopvec_w8a8_ds_[3][2][vkop::kInflight] = {{{nullptr}}};
     int coopvec_w8a8_state_[3][2] = {{0, 0}, {0, 0}, {0, 0}};
-    std::unique_ptr<VulkanPipeline> pack_pipeline_;
-    std::unique_ptr<VulkanPipeline> pack_bda_pipeline_;
-#ifdef VK_EXT_device_generated_commands
-    // Destroyed before pack_bda_pipeline_ (declared after it).
-    std::unique_ptr<DgcSubmitter> pack_dgc_submitter_;
-#endif
-    VkDescriptorSet pack_ds_[vkop::kInflight] = {nullptr};
     // The int8/fp8 weight-only WIDE GEMV module (buffer_matmul_w8_wide_fp16,
     // a second build of buffer/matmul.comp whose entry reaches only that
     // kernel) and its descriptor sets. Built on first use, see
@@ -8207,46 +8257,6 @@ class MatMulBuffer : public BufferFactory {
     std::vector<std::shared_ptr<VulkanResource>> down_act_chunk_views_;
     // The pipeline the chunk sets were allocated from (see above).
     VulkanPipeline *down_act_chunk_ds_pipe_ = nullptr;
-    bool down_act_ = false;
-    // Node attribute bf16_wide: the bf16 B holds |w| > 65504 (or inf/NaN).
-    bool bf16_wide_ = false;
-    std::vector<VkWriteDescriptorSet> ds_writes_;
-    bool transB_ = false; // B laid out as [batch, N, K] (folded Transpose)
-    // Split-K GEMV geometry, mirrored from the plan so set_route can report
-    // the launch dimensions (q, wide, and the grid they produce).
-    int route_q_ = 0;
-    bool route_wide_ = false;
-    // Attention QK^T epilogue (folded from a FusedElemwise by the converter):
-    // epi_scale_ multiplies every output element, epi_bias_ flags that a bias
-    // tensor is appended as inputs[2] and bound at binding 6.
-    float epi_scale_ = 1.0f;
-    bool epi_bias_ = false;
-    // Per-tensor activation scale of the int8 A tensor consumed by the DP4A
-    // route (converter-set "a_scale"; 1.0 for every other route).
-    float a_scale_ = 1.0f;
-    // Whether the attribute was present at all. The value alone cannot tell: a
-    // graph whose activation absmax happens to be exactly 1.0 sets a_scale=1,
-    // and that node is still an int8 A the fold produced.
-    bool has_a_scale_ = false;
-    // Plan B: fuse the trailing Softmax into this MatMul (online softmax in the
-    // kernel). Set by the converter via the "attn_softmax" attribute.
-    bool attn_softmax_ = false;
-    // Which kernel route the last execute() actually dispatched, and the shape
-    // contract it was picked from. Filled at every dispatch site below (the
-    // ksplit sub-routes are decided mid-branch, so a top-level flag cannot name
-    // them). Cached as a member, not printed, because execute() is skipped on a
-    // CACHED replay round: Runtime reads these back per round behind
-    // VKOP_MATMUL_ROUTE. See Operator::route_tag.
-    // Most tags are static literals (a const char* pointing at one);
-    // synthesised tags live in route_tag_buf_ (see set_route_tag()).
-    const char *route_tag_ = "";
-    char route_tag_buf_[64] = {};
-    struct RouteSnap {
-        int batch = 0, m = 0, n = 0, k = 0, rep = 0, mid = 0, q = 0;
-        bool wide = false, transB = false, valid = false;
-    } route_snap_;
-    const char *route_snap_tag_ = "";
-    std::string route_override_;  // coopmat route: full dispatch context
 
     // BDA address table (one storage descriptor). Stable across rounds; its
     // 80 bytes are rewritten per recording with the data buffers' addresses.
