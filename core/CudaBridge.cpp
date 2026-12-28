@@ -2458,6 +2458,11 @@ Fallback *fallback_for(VulkanDevice *dev) {
             if (s.module_get_function(&f.h3f8_attn, f.h3f8_module,
                                       "vkop_attn_flash_h3f8") != 0)
                 f.h3f8_attn = nullptr;
+            // The double-buffered kernel needs 58376 B of dynamic shared
+            // memory, over the 49152 B default cap; raise the ceiling up
+            // front (CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8).
+            if (f.h3f8_attn && s.func_set_attr)
+                s.func_set_attr(f.h3f8_attn, 8, 58376);
         }
         if (diag)
             fprintf(stderr, "[cuda] fallback h3f8 module: %s (%d/%d/%d)\n",
@@ -2816,7 +2821,7 @@ namespace {
 constexpr int kH3F8Br = 128;
 constexpr int kH3F8Bc = 64;
 constexpr int kH3F8Threads = 256;
-constexpr int kH3F8Shm = 25360; // H3F8_SHM_BYTES (SK+SV+SP+SQS+SKS+SVS)
+constexpr int kH3F8Shm = 58376; // H3F8_SHM_BYTES (sQ + 2 KV buffers + sP + scales)
 constexpr int kH3F8QuantThreads = 256;
 } // namespace
 

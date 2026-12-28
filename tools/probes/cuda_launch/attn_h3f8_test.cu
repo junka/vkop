@@ -15,7 +15,9 @@
 //     attn_h3f8_test.cu -o attn_h3f8_test
 // Usage: attn_h3f8_test CAPDIR NODE   (reads <NODE>_in{0,1,2}.bin, bf16)
 // Result on b3, block 0 (S=75904, H=56, D=128): fp8 1946 ms vs bf16 2156 ms
-// (0.903x), fp8-vs-bf16 relL2 0.89%.
+// (0.903x), fp8-vs-bf16 relL2 0.89%. With the swizzle + cp.async double
+// buffer + PS fold (~0.85x cumulative) the standalone harness reports fp8
+// ~1730 ms vs bf16 ~2700-3000 ms (box clock drift; compare the ratio).
 // Interleaved A/B: preq5 fp8 attention vs shipped bf16 flash kernel on the
 // captured H3 block tensors. Same process, alternating launches, median of 9.
 #include <cstdio>
@@ -58,6 +60,7 @@ int main(int argc,char**argv){
     CK(cudaDeviceSynchronize());
     const float scale=1.0f/sqrtf(128.0f);
     const int ntiles=(S+BR-1)/BR;
+    CK(cudaFuncSetAttribute(vkop_attn_flash_h3f8, cudaFuncAttributeMaxDynamicSharedMemorySize, SHM));
     auto launch_f8=[&](){ vkop_attn_flash_h3f8<<<dim3(H*ntiles),TH,SHM>>>(qb,kb,vtb,sq,sk,svtile,out_f8,H,S,S,S_stride,scale); CK(cudaGetLastError());};
     auto launch_bf=[&](){
         vkop_attn_flash_bf16<<<dim3(H*ntiles),ATTN_WARPS*32>>>(

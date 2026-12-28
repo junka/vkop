@@ -41,11 +41,17 @@
 // zero bank conflicts.
 //
 // Geometry: CTA = 128 query rows (8 warps x 16), BC = 64 KV rows per tile,
-// D = 128 fixed, shared ~25 KiB.
+// D = 128 fixed, shared 58376 B (sQ 16 KiB + two KV double buffers 32 KiB +
+// sP 16 KiB + scales).
 //
-// Seamlessly comparably: same-shape interleaved A/B against the shipped bf16
-// flash kernel on the captured block-0 tensors: fp8 1962 ms vs bf16 2172 ms
-// (0.903x), fp8-vs-bf16 relL2 0.89%.
+// Pipeline: K/V tiles are staged with cp.async into a double buffer (XOR
+// swizzled: swk/swvt -- the linear plane layout had 4-way shared-store bank
+// conflicts), tile t+1's copies are issued right after tile t's QK and
+// overlap its softmax+PV; the P x448 grid is folded into the exp2 exponent
+// (exp2(x - m + log2(448))), so l and osum cancel the factor at the final
+// normalization. Same-process interleaved A/B on b3 block 0: 0.971x swizzle,
+// 0.890x cp.async double buffer, 0.99x PS fold, ~0.85x cumulative vs the
+// first version; fp8-vs-bf16 relL2 0.89% (block 0), 2.3-2.6% (later blocks).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -56,6 +62,7 @@
 #define W 8
 #define TH (W*32)
 #define PS 448.0f
+#define LOG2PS 8.807354922057604f
 #define L2E 1.4426950408889634f
 #define MINIT (-3.402823466e38f)
 
@@ -78,20 +85,44 @@ __device__ __forceinline__ unsigned smem_u32(const void*p){return (unsigned)__cv
 // half of rows 4..7 is XORed, spreading an 8-row ldsm over 8 distinct 4-bank
 // groups (F8_PLANE2 from the fp8 GEMM).
 __device__ __forceinline__ int swz2(int row, int kh) { return (row*2) + (kh ^ ((row>>2)&1)); }
+// XOR swizzle for the K/Q and Vt staging planes: 8 (K/Q) or 4 (Vt) 16B chunks
+// per row, chunk = row*W + (col ^ (row&7)) (K/Q) / col ^ ((row>>1)&3) (Vt).
+// With the old linear layout the kc stride (128 chunks) was 0 mod 8, so the
+// 4 kc values of one row all hit the same bank group: 4-way shared-store bank
+// conflicts on every staging store (ncu: 10.66e9 conflicts). Under the XOR
+// swizzle every row covers all 8 bank groups and every ldsm 8-lane group is
+// conflict-free too.
+__device__ __forceinline__ int swk(int row, int col) { return row*8 + (col ^ (row&7)); }
+__device__ __forceinline__ int swvt(int dim, int col) { return dim*4 + (col ^ ((dim>>1)&3)); }
 
-// planes: sK [kc(4)][row(64)][32B] (offset (kc*128+row*2+kh)*16),
-//         sVt [qc(2)][dim(128)][32B] (offset (qc*256+dim*2+kh)*16),
-//         sP/warp [qc(2)][row(16)][32B] (offset (qc*32+row*2+kh)*16),
-//         sQ [kc(4)][row(128)][32B] (reuses sK+sVt).
-constexpr int SK = 0;
-constexpr int SV = SK + BC*D;
-constexpr int SP = SV + D*BC;
+// planes: sQ [kc(4)][row(128)][32B] (offsets swk(r, kc*2+kh)*16),
+//         sKV[2] double buffer of {sK [row(64)][8 chunks], sVt [dim(128)][4 chunks]}
+//         (K plane BC*D bytes, V plane D*BC bytes, 16 KiB per buffer),
+//         sP/warp [qc(2)][row(16)][32B],
+//         sQs/sKs/sVs scales.
+// Double buffering lets the cp.async stage of tile t+1 overlap the whole
+// compute of tile t and removes one __syncthreads per tile (the cp.async wait
+// orders the next buffer's writes against the reading warps).
+constexpr int SKP = BC*D;        // K plane bytes per buffer
+constexpr int SVP = D*BC;        // V plane bytes per buffer
+constexpr int SQBUF = BR*D;      // Q plane bytes (own region: sQ is read by QK every tile)
+constexpr int SKV = SQBUF;       // two KV buffers start after sQ
+constexpr int SP = SKV + 2*(SKP+SVP);
 constexpr int SQS = SP + W*16*BC;
 constexpr int SKS = SQS + BR*4;
-constexpr int SVS = SKS + BC*4;
-constexpr int SHM = SVS + 16;
-constexpr int SQ = SK;
-static_assert(BR*D == BC*D*2, "Q plane == K+V");
+constexpr int SVS = SKS + 2*BC*4;
+[[maybe_unused]] constexpr int SHM = SVS + 2*4;
+constexpr int SQ = 0;
+static_assert(SQBUF == BR*D, "Q plane");
+
+// 16B cp.async with zero-fill predicate: pred ? copy : store 16 zero bytes.
+__device__ __forceinline__ void cp16z(void *dst, const void *src, bool pred) {
+    unsigned d = smem_u32(dst);
+    const int n = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(d), "l"(src), "r"(n) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
 extern "C" __global__ void vkop_attn_h3f8_quant_rows(const __nv_bfloat16 *src, unsigned char *dst, float *scale,
                            int S, int H, int rot) {
@@ -201,7 +232,7 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
     const int tid=threadIdx.x, warp=tid>>5, lane=tid&31, gid=lane>>2, tig=lane&3;
     const int ntiles=(qrows+BR-1)/BR, h=blockIdx.x/ntiles, tile=blockIdx.x-h*ntiles;
     const int row0=tile*BR;
-    unsigned char *sK=shm+SK, *sVt=shm+SV, *sP=shm+SP+warp*16*BC;
+    unsigned char *sKv=shm+SKV, *sP=shm+SP+warp*16*BC;
     float *sQs=(float*)(shm+SQS), *sKs=(float*)(shm+SKS), *sVs=(float*)(shm+SVS);
     const unsigned char *qp = qb + (size_t)row0*H*D + (size_t)h*D;
     const unsigned char *kp = kb + (size_t)h*D;
@@ -212,7 +243,7 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         const int r=it/8, c=it%8, kc=c/2, kh=c%2;
         uint4 v=make_uint4(0,0,0,0);
         if (row0+r<qrows) v=__ldg(reinterpret_cast<const uint4*>(qp + (size_t)r*H*D + c*16));
-        *reinterpret_cast<uint4*>(shm + SQ + (kc*256 + swz2(r,kh))*16) = v;
+        *reinterpret_cast<uint4*>(shm + SQ + swk(r, kc*2+kh)*16) = v;
     }
     for (int r=tid; r<BR; r+=TH) sQs[r] = (row0+r<qrows) ? sq[(size_t)(row0+r)*H + h] : 1.0f;
     __syncthreads();
@@ -221,7 +252,7 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         const int kh = lane>>4, row = warp*16 + (lane&15);
 #pragma unroll
         for (int kc=0; kc<4; ++kc)
-            ldsm_x4(qf[kc], smem_u32(shm + SQ + (kc*256 + swz2(row,kh))*16));
+            ldsm_x4(qf[kc], smem_u32(shm + SQ + swk(row, kc*2+kh)*16));
     }
     const float sq0 = sQs[warp*16+gid], sq1 = sQs[warp*16+gid+8];
     __syncthreads();
@@ -239,26 +270,39 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
     // V: chunk index it -> dim = it/4, c16 = it%4 (kv chunk)
     const int vd0 = tid / 4, vc0 = tid % 4;
     const int vd1 = (tid+TH) / 4, vc1 = (tid+TH) % 4;
-    auto ld_kv = [&](int tbase, uint4 &kA, uint4 &kB, uint4 &vA, uint4 &vB) {
+    // cp.async stage of the tile at tbase into KV buffer `buf` (K plane + V
+    // plane + K scales in registers + V tile scale). One group per tile, so
+    // inside the loop wait_group 1 consumes the previous tile's group while
+    // the next tile's group stays in flight; the trailing group is drained
+    // with wait_group 0 after the loop.
+    auto stage = [&](int tbase, int buf) {
+        unsigned char *bK = sKv + buf*(SKP+SVP);
+        unsigned char *bV = bK + SKP;
         const int j0 = tbase + kr0, j1 = tbase + kr1;
-        kA = (j0 < L) ? __ldg(reinterpret_cast<const uint4*>(kp + (size_t)j0*H*D + (tid%8)*16)) : make_uint4(0,0,0,0);
-        kB = (j1 < L) ? __ldg(reinterpret_cast<const uint4*>(kp + (size_t)j1*H*D + ((tid+TH)%8)*16)) : make_uint4(0,0,0,0);
-        vA = (tbase + vc0*16 < L) ? __ldg(reinterpret_cast<const uint4*>(vtp + (size_t)vd0*S_stride + tbase + vc0*16)) : make_uint4(0,0,0,0);
-        vB = (tbase + vc1*16 < L) ? __ldg(reinterpret_cast<const uint4*>(vtp + (size_t)vd1*S_stride + tbase + vc1*16)) : make_uint4(0,0,0,0);
+        cp16z(bK + swk(kr0, kc0*2+kh0)*16, kp + (size_t)j0*H*D + (tid%8)*16, j0 < L);
+        cp16z(bK + swk(kr1, kc1*2+kh1)*16, kp + (size_t)j1*H*D + ((tid+TH)%8)*16, j1 < L);
+        cp16z(bV + swvt(vd0, vc0)*16, vtp + (size_t)vd0*S_stride + tbase + vc0*16, tbase + vc0*16 < L);
+        cp16z(bV + swvt(vd1, vc1)*16, vtp + (size_t)vd1*S_stride + tbase + vc1*16, tbase + vc1*16 < L);
+        cp_commit();
+        // scale rows: 64 threads load into the double-buffered sKs; sVs likewise
+        if (tid < BC) {
+            const int j = tbase + tid;
+            sKs[buf*BC + tid] = (j < L) ? __ldg(sk + (size_t)j*H + h) : 1.0f;
+        }
+        if (tid == 0) sVs[buf] = __ldg(svt + (size_t)(tbase/BC)*H + h);
     };
-    uint4 pKA, pKB, pVA, pVB;
-    ld_kv(0, pKA, pKB, pVA, pVB);
+    stage(0, 0);
 
-    for (int t0=0; t0<L; t0+=BC) {
-        // store prefetched K and V into plane layouts
-        *reinterpret_cast<uint4*>(sK + (kc0*128 + swz2(kr0,kh0))*16) = pKA;
-        *reinterpret_cast<uint4*>(sK + (kc1*128 + swz2(kr1,kh1))*16) = pKB;
-        *reinterpret_cast<uint4*>(sVt + ((vc0/2)*256 + swz2(vd0, vc0%2))*16) = pVA;
-        *reinterpret_cast<uint4*>(sVt + ((vc1/2)*256 + swz2(vd1, vc1%2))*16) = pVB;
-        for (int r=tid; r<BC; r+=TH) sKs[r] = (t0+r<L) ? sk[(size_t)(t0+r)*H + h] : 1.0f;
-        if (tid==0) sVs[0] = svt[(size_t)(t0/BC)*H + h];
+    for (int t0=0, buf=0; t0<L; t0+=BC, buf^=1) {
+        const unsigned char *bK = sKv + buf*(SKP+SVP);
+        const unsigned char *bV = bK + SKP;
+        const float *ks = sKs + buf*BC;
+        // Wait for this tile's cp.async group (only one in flight: the
+        // prefetch of tile t+1 is issued later in this iteration, after QK);
+        // the barrier publishes the cp.async and plain scale stores.
+        cp_wait0();
         __syncthreads();
-        const float svtile = sVs[0];
+        const float svtile = sVs[buf];
         if (sv_run > 0.f) {
             const float f=sv_run/svtile;
             if (f!=1.0f) {
@@ -268,12 +312,10 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         }
         sv_run = svtile;
 
-        // QK: group the 8 ldsm per kc then the 8 mma (ILP)
+        // QK: group the ldsm per kc then the mma (ILP)
         float sc[8][4];
 #pragma unroll
         for(int j=0;j<8;++j) for(int c=0;c<4;++c) sc[j][c]=0.f;
-        // B fragment pairs: one ldsm_x4 reads n8 groups 2p and 2p+1
-        // (lanes 0-7/8-15 -> group 2p kh0/kh1; lanes 16-23/24-31 -> 2p+1).
         const int bkh = (lane>>3)&1, brow = lane&7, bgrp = (lane>>4)&1;
 #pragma unroll
         for (int kc=0;kc<4;++kc) {
@@ -281,21 +323,22 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
             for (int p=0;p<4;++p) {
                 const int row = (2*p + bgrp)*8 + brow;
                 unsigned bb[4];
-                ldsm_x4(bb, smem_u32(sK + (kc*128 + swz2(row,bkh))*16));
+                ldsm_x4(bb, smem_u32(bK + swk(row, kc*2+bkh)*16));
                 const unsigned b0[2] = {bb[0], bb[1]};
                 const unsigned b1[2] = {bb[2], bb[3]};
                 mma(sc[2*p], qf[kc], b0);
                 mma(sc[2*p+1], qf[kc], b1);
             }
         }
-        if (t0 + BC < L) ld_kv(t0 + BC, pKA, pKB, pVA, pVB);
+        // Prefetch next tile into the other buffer now (overlaps softmax+PV).
+        if (t0 + BC < L) stage(t0 + BC, buf ^ 1);
         // softmax
         const float sqk0=sq0*scl2e, sqk1=sq1*scl2e;
         float mx0=MINIT,mx1=MINIT;
 #pragma unroll
         for(int nt=0;nt<8;++nt){
             const int jc=nt*8+2*tig;
-            const float k0=sKs[jc], k1=sKs[jc+1];
+            const float k0=ks[jc], k1=ks[jc+1];
             const float a0=(jc<L)?sc[nt][0]*sqk0*k0:-INFINITY;
             const float a1=(jc+1<L)?sc[nt][1]*sqk0*k1:-INFINITY;
             const float b0=(jc<L)?sc[nt][2]*sqk1*k0:-INFINITY;
@@ -306,16 +349,20 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         mx0=qmax(mx0); mx1=qmax(mx1);
         const float mn0=fmaxf(m0,mx0), mn1=fmaxf(m1,mx1);
         const float al0=e2(m0-mn0), al1=e2(m1-mn1);
+        // P = exp2(x - mn + log2(PS)) carries the x448 grid inside the exp2
+        // constant: l and osum both carry PS, so it cancels at the final
+        // normalization (inv = sv_run / l) and the 32 FMULs disappear.
         float ls0=0,ls1=0;
+        const float pm0=mn0-LOG2PS, pm1=mn1-LOG2PS;
 #pragma unroll
         for(int nt=0;nt<8;++nt){
             const int jc=nt*8+2*tig;
-            const float p00=e2(sc[nt][0]-mn0), p01=e2(sc[nt][1]-mn0);
-            const float p10=e2(sc[nt][2]-mn1), p11=e2(sc[nt][3]-mn1);
+            const float p00=e2(sc[nt][0]-pm0), p01=e2(sc[nt][1]-pm0);
+            const float p10=e2(sc[nt][2]-pm1), p11=e2(sc[nt][3]-pm1);
             ls0+=p00+p01; ls1+=p10+p11;
             const int qc = jc >> 5, kh = (jc >> 4) & 1, cc = jc & 15;
-            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid, kh))*16) + cc) = c2(p00*PS, p01*PS);
-            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid+8, kh))*16) + cc) = c2(p10*PS, p11*PS);
+            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid, kh))*16) + cc) = c2(p00, p01);
+            *reinterpret_cast<unsigned short*>(sP + ((qc*32 + swz2(gid+8, kh))*16) + cc) = c2(p10, p11);
         }
         ls0=qsum(ls0); ls1=qsum(ls1);
         l0=l0*al0+ls0; l1=l1*al1+ls1; m0=mn0; m1=mn1;
@@ -335,8 +382,8 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
         for(int p=0;p<8;++p){
             const int dim = (2*p + vgrp)*8 + vdim;
             unsigned bq[2][4];
-            ldsm_x4(bq[0], smem_u32(sVt + ((0*256 + swz2(dim, vkh))*16)));
-            ldsm_x4(bq[1], smem_u32(sVt + ((1*256 + swz2(dim, vkh))*16)));
+            ldsm_x4(bq[0], smem_u32(bV + swvt(dim, vkh)*16));
+            ldsm_x4(bq[1], smem_u32(bV + swvt(dim, 2+vkh)*16));
 #pragma unroll
             for (int g=0;g<2;++g) {
                 const unsigned b0[2] = {bq[0][2*g], bq[0][2*g+1]};
@@ -348,9 +395,8 @@ vkop_attn_flash_h3f8(const unsigned char *qb, const unsigned char *kb, const uns
                 osum[nn][0]+=acc[0];osum[nn][1]+=acc[1];osum[nn][2]+=acc[2];osum[nn][3]+=acc[3];
             }
         }
-        __syncthreads();
     }
-    const float inv0=sv_run/(PS*(l0+1e-30f)), inv1=sv_run/(PS*(l1+1e-30f));
+    const float inv0=sv_run/(l0+1e-30f), inv1=sv_run/(l1+1e-30f);
     const int qs0=row0+warp*16+gid, qs1=qs0+8;
     if (qs0<qrows){
         __nv_bfloat16 *o = out + ((size_t)qs0*H + h)*D;
