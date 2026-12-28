@@ -72,6 +72,7 @@
 #include <string>
 #include <vector>
 
+#include "core/CudaBridge.hpp"
 #include "core/KernelSelect.hpp"
 #include "core/Tensor.hpp"
 #include "include/dev_shaders.hpp"
@@ -576,8 +577,16 @@ struct Candidate {
     std::string tag;
     double err = 0.0;
     bool wrong = false;
+    // Libcuda foreign-queue route (`cuda_*_wg`/`_wgs`/`_tc`/`_fb`): the op runs
+    // through VulkanCommandBuffer::foreign_queue_hook, so it must be timed in
+    // graph mode (re-recorded per sample, segments chained through timeline
+    // semaphores) -- a plain recorded chain only contains an empty timestamp
+    // pair. See run_graph_sample.
+    bool foreign = false;
     int chain = 0;
     std::shared_ptr<VulkanCommandBuffer> cmd;
+    std::vector<std::shared_ptr<VulkanCommandBuffer>> graph_segs;
+    int graph_chain = 0;
     std::unique_ptr<VulkanQueryPool> ts;
     std::vector<double> samples_ms;             // per-dispatch
 };
@@ -647,7 +656,93 @@ std::string route_short(const std::string &info) {
     return out;
 }
 
+// Route tags whose work runs on the libcuda stream through foreign_queue_hook
+// rather than being recorded into the Vulkan command buffer: wgmma (`_wg` /
+// `_wgs`), tcgen05 (`_tc`) and the cp.async fallback (`_fb`). The plain chain
+// path cannot time them -- onExecute completes the CUDA launch during
+// recording and the replayed command buffer has no work in it.
+bool is_foreign_tag(const std::string &tag) {
+    auto ends = [&](const char *suf) {
+        const size_t n = std::strlen(suf);
+        return tag.size() >= n &&
+               tag.compare(tag.size() - n, n, suf) == 0;
+    };
+    return ends("_wg") || ends("_wgs") || ends("_tc") || ends("_fb");
+}
+
 using Inputs = std::vector<std::vector<std::shared_ptr<core::ITensor>>>;
+
+// One graph-mode sample of a foreign-route candidate: record `chain`
+// dispatches into segments split by foreign_queue_hook (mirroring
+// Runtime::Run()'s graph submit: close+submit the open segment, call
+// encode(after, after_val, &done_sem, &done_val), open a fresh segment that
+// waits on the returned timeline and repoint the current op at it). Timestamps
+// span the first segment's start to the last segment's end, so the host-side
+// import/enqueue gap between segments (which the next segment waits on) is
+// included. Re-recorded every sample because a foreign op is host work.
+double run_graph_sample(Candidate &c, int chain, const Inputs &ins,
+                        const std::shared_ptr<VulkanQueue> &queue,
+                        const std::shared_ptr<VulkanCommandPool> &pool,
+                        const std::shared_ptr<VulkanDevice> &dev) {
+    if (!c.ts) c.ts = std::make_unique<VulkanQueryPool>(dev->getLogicalDevice(), 2);
+    while (static_cast<int>(c.graph_segs.size()) < chain + 1) {
+        auto seg = std::make_shared<VulkanCommandBuffer>(pool, 0);
+        seg->set_replayable(true);
+        c.graph_segs.push_back(seg);
+    }
+    auto &segs = c.graph_segs;
+    int si = 0;
+    ops::Operator *cur_op = nullptr;
+    segs[0]->clearWaits();
+    segs[0]->begin();
+    c.ts->begin(segs[0]->get());
+    if (c.knobs) core::set_matmul_knobs_override(c.knobs.get());
+    VulkanCommandBuffer::foreign_queue_hook =
+        [&](const VulkanCommandBuffer::ForeignEncode &encode) {
+            auto &cur = segs[si];
+            cur->end();
+            const VkSemaphore after = cur->getSignalSemaphore();
+            const uint64_t after_val = cur->submit(queue);
+            VkSemaphore done_sem = VK_NULL_HANDLE;
+            uint64_t done_val = 0;
+            encode(after, after_val, &done_sem, &done_val);
+            ++si;
+            auto &nxt = segs[si];
+            nxt->clearWaits();
+            nxt->begin();
+            if (done_sem != VK_NULL_HANDLE && done_val != 0)
+                nxt->addWait(done_sem, done_val,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            if (cur_op) cur_op->repoint_graph_cmd(nxt);
+        };
+    try {
+        for (int i = 0; i < chain; ++i) {
+            auto &op = c.ops[i % c.ops.size()];
+            cur_op = op.get();
+            op->set_graph_cmd(segs[si]);
+            op->onExecute(ins[i % c.ops.size()], c.outs[i % c.ops.size()], 0);
+            op->set_graph_cmd(nullptr);
+            cur_op = nullptr;
+            segs[si]->pipelineBarrier();
+        }
+    } catch (...) {
+        VulkanCommandBuffer::foreign_queue_hook = nullptr;
+        if (c.knobs) core::set_matmul_knobs_override(nullptr);
+        throw;
+    }
+    if (c.knobs) core::set_matmul_knobs_override(nullptr);
+    VulkanCommandBuffer::foreign_queue_hook = nullptr;
+    auto &last = segs[si];
+    c.ts->end(last->get());
+    last->end();
+    last->submit(queue);
+    dev->wait_all_done();
+    cuda::reclaim_async(dev.get(), true);
+    auto tk = c.ts->getResults();
+    if (tk.size() < 2 || tk[1] <= tk[0]) return 0.0;
+    return static_cast<double>(tk[1] - tk[0]) *
+           static_cast<double>(dev->getTimestampPeriod()) * 1e-6 / chain;
+}
 
 // Size every candidate's chain from a warm estimate, then sample all of them
 // round-robin (odd rounds reversed). Round -1 is discarded: whoever goes first
@@ -661,6 +756,19 @@ void measure(const std::vector<Candidate *> &cands, int rounds, double target_ms
              const std::shared_ptr<VulkanDevice> &dev) {
     for (auto *cp : cands) {
         auto &c = *cp;
+        if (c.foreign) {
+            for (int w = 0; w < 3; ++w)
+                run_graph_sample(c, 16, ins, queue, pool, dev); // clock up
+            double est = 0.0;
+            for (int w = 0; w < 2; ++w)
+                est = std::max(est, run_graph_sample(c, 16, ins, queue, pool, dev));
+            const int chain = std::clamp(
+                static_cast<int>(std::ceil(target_ms / std::max(est, 1e-3))),
+                16, 4096);
+            c.graph_chain = chain;
+            run_graph_sample(c, chain, ins, queue, pool, dev); // warm long once
+            continue;
+        }
         record_chain(c, 16, ins, pool, dev);
         for (int w = 0; w < 3; ++w) run_chain(c, queue, dev); // clock up
         double est = 0.0;
@@ -674,7 +782,10 @@ void measure(const std::vector<Candidate *> &cands, int rounds, double target_ms
     for (int r = -1; r < rounds; ++r) {
         for (size_t i = 0; i < cands.size(); ++i) {
             auto &c = *cands[(r & 1) ? cands.size() - 1 - i : i];
-            const double ms = run_chain(c, queue, dev);
+            const double ms =
+                c.foreign ? run_graph_sample(c, c.graph_chain, ins, queue, pool,
+                                             dev)
+                          : run_chain(c, queue, dev);
             if (ms > 0 && r >= 0) c.samples_ms.push_back(ms);
         }
     }
@@ -1160,6 +1271,7 @@ int run_attention(const Args &args, std::shared_ptr<VulkanDevice> dev,
             }
             c.route = c.ops[0]->route_info();
             c.tag = route_tag_of(c.route);
+            c.foreign = is_foreign_tag(c.tag);
             const std::string key = route_short(c.route);
             if (seen.count(key)) {
                 cands[seen[key]].knobs_desc += " | " + c.knobs_desc;
@@ -1467,6 +1579,7 @@ int main(int argc, char **argv) {
             run_chain(c, queue, dev);
             c.route = c.ops[0]->route_info();
             c.tag = route_tag_of(c.route);
+            c.foreign = is_foreign_tag(c.tag);
             const std::string key = route_short(c.route);
             if (seen.count(key)) {
                 cands[seen[key]].knobs_desc += " | " + c.knobs_desc;
