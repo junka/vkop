@@ -467,6 +467,59 @@ void dump_node_tensors(
         }
     }
 }
+
+// VKOP_ATTN_CAPTURE: raw bytes of an Attention node's Q/K/V inputs and Y
+// output, one .bin per tensor plus a one-line "[attncap] name tag dims" on
+// stdout. Diagnostic only; a file that already exists is skipped so the first
+// round's bytes win (the inputs move every denoising step).
+void capture_attn_tensors(
+    const std::string &dir, const std::string &node_name,
+    const std::vector<std::shared_ptr<core::ITensor>> &ins,
+    const std::vector<std::shared_ptr<core::ITensor>> &outs,
+    const std::shared_ptr<VulkanCommandPool> &cmdpool) {
+    if (dir.empty() || ins.size() < 3) return;
+    static bool made_dir = false;
+    if (!made_dir) {
+        std::string cmd = "mkdir -p '" + dir + "'";
+        (void)!std::system(cmd.c_str());
+        made_dir = true;
+    }
+    auto one = [&](const std::shared_ptr<core::ITensor> &t, const char *tag,
+                   size_t k) {
+        if (!t) return;
+        if (t->elem_kind() != core::ElemKind::kBFloat16) return;
+        auto g = core::as_tensor<uint16_t>(t);
+        if (!g) return;
+        const std::string path =
+            dir + "/" + node_name + "_" + tag + std::to_string(k) + ".bin";
+        {
+            std::ifstream ex(path, std::ios::binary);
+            if (ex.good()) return;
+        }
+        g->copyToCPU(cmdpool);
+        const auto &d = g->data();
+        std::ofstream os(path, std::ios::binary);
+        if (os) {
+            os.write(reinterpret_cast<const char *>(d.data()),
+                     static_cast<std::streamsize>(d.size() * sizeof(uint16_t)));
+        }
+        std::string shape;
+        for (int dim : t->getShape()) {
+            if (!shape.empty()) shape += "x";
+            shape += std::to_string(dim);
+        }
+        std::printf("[attncap] %s %s%zu shape=%s bytes=%zu\n",
+                    node_name.c_str(), tag, k, shape.c_str(),
+                    d.size() * sizeof(uint16_t));
+        // copyToCPU toCPU()s the tensor (converted_=false); restore the
+        // GPU-resident flag and release the host copy so the next round does
+        // not re-upload or keep 1 GiB per tensor of host RAM.
+        g->toGPU();
+        std::vector<uint16_t>().swap(g->data());
+    };
+    for (size_t k = 0; k < 3; ++k) one(ins[k], "in", k);
+    one(outs.empty() ? nullptr : outs[0], "out", 0);
+}
 } // namespace
 
 // The *_sg build of a primary key. Norm/softmax/attention compile a second
@@ -541,6 +594,16 @@ void Runtime::LoadModel() {
         std::stringstream ss(all);
         while (std::getline(ss, one, ',')) {
             if (!one.empty()) dump_matches_.push_back(one);
+        }
+    }
+    if (const char *cd = std::getenv("VKOP_ATTN_CAPTURE")) {
+        attn_capture_dir_ = cd;
+    }
+    if (const char *cn = std::getenv("VKOP_ATTN_CAPTURE_NODES")) {
+        std::string all(cn), one;
+        std::stringstream ss(all);
+        while (std::getline(ss, one, ',')) {
+            if (!one.empty()) attn_capture_names_.push_back(one);
         }
     }
     const bool pprof = pipeline_prof_enabled();
@@ -5521,6 +5584,23 @@ double Runtime::Run() {
                 dump_node_tensors(nd_name + " OUT",
                                   node_output_tensors_[node_idx], m_cmdpool_);
                 std::fflush(stdout);
+            }
+            if (!attn_capture_dir_.empty() && !attn_capture_names_.empty() &&
+                node_ops_[node_idx]->get_type() == vkop::ops::OpType::ATTENTION) {
+                bool want = false;
+                for (const auto &pat : attn_capture_names_) {
+                    if (nd_name.find(pat) != std::string::npos) {
+                        want = true;
+                        break;
+                    }
+                }
+                if (want) {
+                    capture_attn_tensors(attn_capture_dir_, nd_name,
+                                         node_input_tensors_[node_idx],
+                                         node_output_tensors_[node_idx],
+                                         m_cmdpool_);
+                    std::fflush(stdout);
+                }
             }
             // Re-ask AFTER execute: an op like Transpose decides per round.
             if (op_writes_output()) {

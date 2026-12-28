@@ -138,6 +138,14 @@ class Runtime {
     // means the per-node stats are off and the level loop pays nothing.
     std::vector<std::string> dump_matches_;
 
+    // VKOP_ATTN_CAPTURE=<dir> + VKOP_ATTN_CAPTURE_NODES=<substr>[,<substr>...]:
+    // diagnostic only. Writes the raw 16-bit bytes of a matched Attention
+    // node's Q/K/V inputs and Y output (one file per tensor, skipped if the
+    // file already exists so the first round wins) for offline numerics work.
+    // Empty dir means off.
+    std::string attn_capture_dir_;
+    std::vector<std::string> attn_capture_names_;
+
     std::vector<std::vector<size_t>> level_node_indices_;
 
     // Optional per-level seam (set_level_hook). Empty for every driver that
