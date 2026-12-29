@@ -1,0 +1,1509 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vkop 推理可视化</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f6f7f9; --surface-1: #ffffff; --surface-2: #f0f2f5;
+    --border: #e2e5ea; --grid: #e4e7ec;
+    --text-primary: #191919; --text-secondary: #5f6368; --text-muted: #8b8f96;
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+    --series-4: #d48806; --series-5: #d9578b; --series-6: #008a17;
+    --series-7: #6a4ce2; --series-8: #ec4647;
+    --good: #0aac23; --warning: #b7791f; --critical: #dc3c3d;
+    --seq-lo: #cce3fd; --seq-hi: #0e3d7e;
+    --heat-0: #cce3fd; --heat-1: #84b9f3; --heat-2: #338ced; --heat-3: #1b64be; --heat-4: #0e3d7e;
+    --div-neg: #ec4647; --div-mid: #efefef; --div-pos: #257de0;
+    --stage-norm: #e8ecf2; --stage-compute: #dce9fb; --stage-attn: #fde6d6;
+    --shadow: 0 1px 2px rgba(16,24,40,.06);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --surface-0: #111214; --surface-1: #191919; --surface-2: #222426;
+      --border: #2c2f33; --grid: #2c2f33;
+      --text-primary: #efefef; --text-secondary: #9c9c9c; --text-muted: #7a7e85;
+      --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+      --series-4: #d28e05; --series-5: #e24d8b; --series-6: #0aac23;
+      --series-7: #9887ef; --series-8: #eb6263;
+      --good: #0aac23; --warning: #d28e05; --critical: #eb6263;
+      --seq-lo: #0e3d7e; --seq-hi: #84b9f3;
+      --heat-0: #0e3d7e; --heat-1: #1b64be; --heat-2: #338ced; --heat-3: #84b9f3; --heat-4: #cce3fd;
+      --div-neg: #eb6263; --div-mid: #383838; --div-pos: #338ced;
+      --stage-norm: #26292c; --stage-compute: #1c2f4a; --stage-attn: #3d2a20;
+      --shadow: 0 1px 2px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface-0: #111214; --surface-1: #191919; --surface-2: #222426;
+    --border: #2c2f33; --grid: #2c2f33;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --text-muted: #7a7e85;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --series-4: #d28e05; --series-5: #e24d8b; --series-6: #0aac23;
+    --series-7: #9887ef; --series-8: #eb6263;
+    --good: #0aac23; --warning: #d28e05; --critical: #eb6263;
+    --seq-lo: #0e3d7e; --seq-hi: #84b9f3;
+    --heat-0: #0e3d7e; --heat-1: #1b64be; --heat-2: #338ced; --heat-3: #84b9f3; --heat-4: #cce3fd;
+    --div-neg: #eb6263; --div-mid: #383838; --div-pos: #338ced;
+    --stage-norm: #26292c; --stage-compute: #1c2f4a; --stage-attn: #3d2a20;
+    --shadow: 0 1px 2px rgba(0,0,0,.35);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface-0); color: var(--text-primary);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px;
+           background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 20; }
+  h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 650; }
+  .pill { border: 1px solid var(--border); background: var(--surface-2); border-radius: 999px;
+          padding: 2px 10px; font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+  .pill b { color: var(--text-primary); font-weight: 600; }
+  .spacer { flex: 1; }
+  select, input[type=number], button { font: inherit; color: var(--text-primary); background: var(--surface-1);
+          border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
+  button { cursor: pointer; }
+  button:hover { background: var(--surface-2); }
+  button.primary { background: var(--series-1); color: #fff; border-color: transparent; }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.active { outline: 2px solid var(--series-1); }
+  .tabs { display: flex; gap: 4px; padding: 8px 16px 0; flex-wrap: wrap; }
+  .tab { border: 1px solid var(--border); border-bottom: none; border-radius: 8px 8px 0 0;
+         background: var(--surface-2); color: var(--text-secondary); padding: 6px 14px; }
+  .tab.active { background: var(--surface-1); color: var(--text-primary); font-weight: 600; }
+  main { padding: 0 16px 28px; }
+  .pane { display: flex; flex-direction: column; gap: 12px; }
+  .pane[hidden] { display: none; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+          padding: 12px 14px; box-shadow: var(--shadow); min-width: 0; }
+  .card h2 { font-size: 13px; margin: 0 0 8px; color: var(--text-secondary); font-weight: 650; letter-spacing: .02em; }
+  .card h3 { font-size: 12px; margin: 12px 0 6px; color: var(--text-secondary); font-weight: 600; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 0; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .kpi { background: var(--surface-2); border-radius: 8px; padding: 8px 10px; }
+  .kpi .k { font-size: 11px; color: var(--text-secondary); }
+  .kpi .v { font-size: 22px; font-weight: 650; margin-top: 2px; }
+  .kpi .s { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--text-muted); }
+  .small { font-size: 12px; }
+  .num { font-variant-numeric: tabular-nums; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--text-secondary); font-weight: 600; background: var(--surface-2); position: sticky; top: 0; }
+  tr:hover td { background: var(--surface-2); }
+  .tree { display: grid; grid-template-columns: 1.1fr 1fr; gap: 12px; align-items: start; }
+  @media (max-width: 1000px) { .tree { grid-template-columns: 1fr; } }
+  .layer-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 4px; }
+  .lcard { border: 1px solid var(--border); border-radius: 6px; padding: 4px; cursor: pointer;
+           background: var(--surface-1); min-height: 46px; position: relative; overflow: hidden; }
+  .lcard:hover { border-color: var(--series-1); }
+  .lcard.sel { outline: 2px solid var(--series-1); }
+  .lcard .nm { font-size: 10px; color: var(--text-secondary); display: flex; justify-content: space-between; }
+  .lcard .mb { height: 8px; background: var(--surface-2); border-radius: 4px; overflow: hidden; margin-top: 4px; }
+  .lcard .mb i { display: block; height: 100%; background: var(--series-1); border-radius: 4px; }
+  .lcard .ms { font-size: 10px; color: var(--text-muted); margin-top: 2px; }
+  .lcard.hot { background: color-mix(in srgb, var(--series-2) 10%, var(--surface-1)); }
+  .lcard.now { border-color: var(--series-2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--series-2) 35%, transparent); }
+  .stage-bar { display: flex; height: 12px; gap: 2px; margin-top: 4px; }
+  .stage-bar i { display: block; height: 100%; border-radius: 3px; min-width: 1px; }
+  .stage-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11px; color: var(--text-secondary); }
+  .stage-legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+  .chart-wrap { position: relative; }
+  svg text { font-size: 11px; fill: var(--text-secondary); }
+  svg .axis { stroke: var(--border); stroke-width: 1; }
+  svg .gridline { stroke: var(--grid); stroke-width: 1; }
+  .tooltip { position: absolute; pointer-events: none; background: var(--surface-1);
+             border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px;
+             box-shadow: var(--shadow); z-index: 30; max-width: 320px; white-space: pre-wrap; display: none; }
+  .swatches { display: flex; gap: 4px; align-items: center; }
+  .swatch { width: 16px; height: 16px; border-radius: 3px; border: 1px solid var(--border); cursor: pointer; }
+  .heat { display: grid; gap: 0; border: 1px solid var(--border); image-rendering: pixelated; width: max-content; }
+  .heat i { display: block; width: 10px; height: 10px; }
+  .heat.attn i { width: 8px; height: 8px; }
+  .heat-scale { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
+  .grad { width: 120px; height: 10px; border-radius: 2px; border: 1px solid var(--border); }
+  .kv-bar { display: flex; gap: 2px; align-items: flex-end; height: 60px; }
+  .kv-bar i { flex: 1; border-radius: 2px 2px 0 0; min-width: 2px; }
+  .step-strip { display: flex; gap: 2px; flex-wrap: wrap; }
+  .step-strip button { padding: 2px 5px; font-size: 10px; min-width: 26px; font-variant-numeric: tabular-nums; }
+  .step-strip button.cur { background: var(--series-2); color: #fff; border-color: transparent; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .controls label { font-size: 12px; color: var(--text-secondary); display: inline-flex; align-items: center; gap: 4px; }
+  details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); }
+  .badge.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); }
+  .badge.err { color: var(--critical); border-color: color-mix(in srgb, var(--critical) 50%, var(--border)); }
+  .badge.ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 50%, var(--border)); }
+  .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  .media-grid figure { margin: 0; }
+  .media-grid img, .media-grid video { max-width: 100%; border-radius: 6px; display: block; }
+  .media-grid figcaption { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
+  .node-list { max-height: 520px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .node-list tr.now td { background: color-mix(in srgb, var(--series-2) 16%, transparent); }
+  .flex-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .banner { font-size: 12px; padding: 6px 10px; border-radius: 6px; background: var(--surface-2);
+            color: var(--text-secondary); border: 1px solid var(--border); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>vkop 推理可视化</h1>
+  <label class="small muted">场景
+    <select id="bundle-select"></select>
+  </label>
+  <span class="pill">模型 <b id="hdr-model">—</b></span>
+  <span class="pill">设备 <b id="hdr-device">—</b></span>
+  <span class="pill">来源 <b id="hdr-source">—</b></span>
+  <span class="spacer"></span>
+  <span class="pill" id="live-pill" title="离线回放 + 预留实时接口（/api/live）"><span class="sw" style="background:var(--text-muted)"></span> 离线</span>
+  <button id="theme-toggle" title="切换浅色/深色">主题</button>
+</header>
+
+<div class="tabs" role="tablist">
+  <button class="tab active" data-tab="overview">总览</button>
+  <button class="tab" data-tab="replay">执行回放</button>
+  <button class="tab" data-tab="timeline">性能时间线</button>
+  <button class="tab" data-tab="detail">图层细节 · 中间张量</button>
+  <button class="tab" data-tab="kv">KV / Attention</button>
+</div>
+
+<main>
+  <div class="banner" id="banner"></div>
+
+  <!-- ============================ OVERVIEW ============================ -->
+  <section class="pane" id="pane-overview">
+    <div class="card">
+      <h2>整体指标</h2>
+      <div class="kpis" id="kpis"></div>
+    </div>
+    <div class="row">
+      <div class="card grow" style="flex:1.4">
+        <div class="flex-between"><h2>执行结构：层 / 块</h2><span class="small muted" id="struct-hint"></span></div>
+        <div id="overview-struct"></div>
+      </div>
+      <div class="card grow">
+        <h2>按算子类型的耗时占比</h2>
+        <div class="chart-wrap"><div id="ov-op-chart"></div><div class="tooltip" id="ov-op-tip"></div></div>
+        <div class="table-view hidden" id="ov-op-table"></div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="card grow">
+        <h2 id="ov-curve-title">残差流 / 曲线</h2>
+        <div class="chart-wrap"><div id="ov-curve"></div><div class="tooltip" id="ov-curve-tip"></div></div>
+        <div class="table-view hidden" id="ov-curve-table"></div>
+      </div>
+      <div class="card grow">
+        <h2 id="ov-loop-title">循环过程</h2>
+        <div class="chart-wrap"><div id="ov-loop"></div><div class="tooltip" id="ov-loop-tip"></div></div>
+        <div class="table-view hidden" id="ov-loop-table"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ REPLAY ============================ -->
+  <section class="pane" id="pane-replay" hidden>
+    <div class="card">
+      <div class="flex-between">
+        <h2 id="replay-title">执行过程回放</h2>
+        <div class="controls">
+          <button id="rp-prev" title="上一阶段">◀</button>
+          <button id="rp-play" class="primary">播放</button>
+          <button id="rp-next" title="下一阶段">▶</button>
+          <label>速度
+            <select id="rp-speed">
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="5">5×</option>
+              <option value="10">10×</option>
+            </select>
+          </label>
+          <label><input type="checkbox" id="rp-loop" checked> 循环</label>
+          <label><input type="checkbox" id="rp-follow" checked> 跟随当前节点</label>
+        </div>
+      </div>
+      <div class="controls" style="margin-top:8px">
+        <span class="small muted">阶段</span>
+        <div class="step-strip" id="rp-phases"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div class="kpi grow"><div class="k">当前阶段</div><div class="v" style="font-size:16px" id="rp-phase-label">—</div>
+          <div class="s" id="rp-phase-sub"></div></div>
+        <div class="kpi grow"><div class="k">当前节点 / 层</div><div class="v" style="font-size:16px" id="rp-node">—</div>
+          <div class="s" id="rp-node-sub"></div></div>
+        <div class="kpi grow"><div class="k">输出 Token</div><div class="v" style="font-size:16px" id="rp-token">—</div>
+          <div class="s" id="rp-token-sub"></div></div>
+        <div class="kpi grow"><div class="k">KV 长度</div><div class="v" style="font-size:16px" id="rp-kv">—</div>
+          <div class="s" id="rp-kv-sub"></div></div>
+      </div>
+      <div class="stage-legend" id="rp-legend" style="margin-top:10px"></div>
+      <div class="layer-grid" id="rp-grid" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:10px">
+        <div class="card grow" style="box-shadow:none;border-color:var(--border)">
+          <h2>当前层 / 块内节点（按执行顺序）</h2>
+          <div class="node-list" id="rp-nodes"></div>
+        </div>
+        <div class="card grow" style="box-shadow:none;border-color:var(--border);flex:0 0 320px">
+          <h2>当前节点</h2>
+          <div id="rp-detail"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ TIMELINE ============================ -->
+  <section class="pane" id="pane-timeline" hidden>
+    <div class="card">
+      <div class="flex-between"><h2 id="tl-title">性能时间线</h2>
+        <button id="tl-table-toggle">表格视图</button></div>
+      <div class="chart-wrap"><div id="tl-chart"></div><div class="tooltip" id="tl-tip"></div></div>
+      <div class="table-view hidden" id="tl-table" style="max-height:420px;overflow:auto"></div>
+    </div>
+    <div class="row">
+      <div class="card grow">
+        <h2>阶段耗时（当前阶段）</h2>
+        <div id="tl-stages" class="small"></div>
+      </div>
+      <div class="card grow">
+        <h2>热点算子 Top</h2>
+        <div id="tl-hot" class="small"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ DETAIL ============================ -->
+  <section class="pane" id="pane-detail" hidden>
+    <div class="card">
+      <div class="flex-between">
+        <h2 id="dt-title">图层细节</h2>
+        <div class="controls">
+          <label>阶段 <select id="dt-phase"></select></label>
+          <label>筛选 <input id="dt-filter" placeholder="名称 / 算子" style="width:140px"></label>
+        </div>
+      </div>
+      <div class="tree" style="margin-top:8px">
+        <div>
+          <div class="layer-grid" id="dt-grid"></div>
+        </div>
+        <div>
+          <h2 id="dt-group-title">选择一个层 / 块</h2>
+          <div id="dt-stages"></div>
+          <h3>该层节点</h3>
+          <div class="node-list" id="dt-nodes"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card" id="dt-tensor-card">
+      <h2>中间张量 / 图像</h2>
+      <div id="dt-tensors"></div>
+    </div>
+  </section>
+
+  <!-- ============================ KV / ATTENTION ============================ -->
+  <section class="pane" id="pane-kv" hidden>
+    <div class="card" id="kv-llm-card">
+      <div class="flex-between">
+        <h2>KV Cache 与 Attention 可视化</h2>
+        <div class="controls">
+          <label id="kv-step-wrap">Token 步 <select id="kv-step"></select></label>
+          <label id="kv-layer-wrap">层 <select id="kv-layer"></select></label>
+          <label id="kv-head-wrap">Head <select id="kv-head"></select></label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="card grow" style="box-shadow:none">
+          <h2 id="kv-attn-title">Attention Map</h2>
+          <div class="controls" style="margin-bottom:6px">
+            <div class="swatches" id="kv-src"></div>
+            <span class="heat-scale"><span>0</span><span class="grad" id="kv-grad"></span><span id="kv-grad-max">1</span></span>
+          </div>
+          <div id="kv-heat"></div>
+          <div class="small muted" id="kv-heat-note" style="margin-top:6px"></div>
+        </div>
+        <div class="card grow" style="box-shadow:none;flex:0 0 360px">
+          <h2>KV Cache 长度与逐 token RMS</h2>
+          <div class="chart-wrap"><div id="kv-chart"></div><div class="tooltip" id="kv-tip"></div></div>
+          <div class="small muted" id="kv-note" style="margin-top:6px"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card" id="kv-dit-card" hidden>
+      <h2>DiT 注意力 / 中间结果</h2>
+      <div id="kv-dit-body" class="media-grid"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs, ...kids) => {
+  const e = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) { if (k == null) continue; e.append(k.nodeType ? k : document.createTextNode(String(k))); }
+  return e;
+};
+const NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs, ...kids) => {
+  const e = document.createElementNS(NS, tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  for (const k of kids) { if (k == null) continue; e.append(k.nodeType ? k : document.createTextNode(String(k))); }
+  return e;
+};
+const fmtMs = (v) => v == null ? "—" : (v >= 1000 ? (v/1000).toFixed(2)+" s" : v.toFixed(1)+" ms");
+const fmtNum = (v, d=2) => v == null || !isFinite(v) ? "—" : Number(v).toLocaleString("en-US", {maximumFractionDigits: d});
+const pct = (a, b) => (b > 0 ? (100 * a / b).toFixed(1) + "%" : "—");
+
+const CSS = () => getComputedStyle(document.documentElement);
+const colorVar = (name) => CSS().getPropertyValue(name).trim() || "#888";
+const SERIES = ["--series-1", "--series-2", "--series-3", "--series-4", "--series-5", "--series-6", "--series-7", "--series-8"];
+const seriesColor = (i) => colorVar(SERIES[i % SERIES.length]);
+
+const STAGE_PALETTE = {
+  llm: {
+    norm_in: "--series-7", qkv: "--series-1", rope: "--series-3", attention: "--series-2",
+    o_proj: "--series-4", norm_post: "--series-6", mlp_gate_up: "--series-5",
+    mlp_down: "--series-8", deepstack: "--series-3", other: "--text-muted"
+  },
+  dit: {
+    norm: "--series-7", qkv: "--series-1", rope: "--series-3", attention: "--series-2",
+    o_proj: "--series-4", ffn_norm: "--series-6", ffn_gate_up: "--series-5",
+    ffn_down: "--series-8", other: "--text-muted"
+  }
+};
+const stageColor = (kind, key) => colorVar((STAGE_PALETTE[kind] || {})[key] || "--text-muted");
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+const S = {
+  bundles: [], bundle: null, manifest: null, kind: "llm",
+  graph: null, plan: null, phases: [], phaseIdx: 0,
+  reference: null, attRef: null, attVkopPre: null, kv: null, curves: null,
+  steps: null, memory: null,
+  dtPhase: 0, dtGroup: 0, dtFilter: "",
+  kvStep: 0, kvLayer: 0, kvHead: 0, kvSrc: "ref", kvKind: "prefill",
+  replay: { playing: false, t: 0, speed: 1, raf: 0, last: 0, nodeIdx: 0, ticks: [] },
+  lastNode: null
+};
+
+const httpGet = async (url, json=true) => {
+  const r = await fetch(url, {cache: "no-store"});
+  if (!r.ok) throw new Error(url + " → HTTP " + r.status);
+  return json ? r.json() : r.text();
+};
+
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
+async function init() {
+  const params = new URLSearchParams(location.search);
+  const wantTab = params.get("tab");
+  const wantBundle = params.get("bundle");
+  const info = await httpGet("/api/bundles");
+  S.bundles = info.bundles || [];
+  const sel = $("bundle-select");
+  sel.innerHTML = "";
+  for (const b of S.bundles) {
+    sel.append(el("option", {value: b.id}, `${b.title} (${b.kind})`));
+  }
+  if (!S.bundles.length) {
+    $("banner").textContent = "没有找到离线包：请先运行 tools/inference_viz/build_bundle.py 生成 bundles/<id>/。";
+    return;
+  }
+  sel.addEventListener("change", () => loadBundle(sel.value));
+  const firstId = wantBundle && S.bundles.some((b) => b.id === wantBundle) ? wantBundle : S.bundles[0].id;
+  sel.value = firstId;
+  await loadBundle(firstId);
+  if (wantTab && document.querySelector(`.tab[data-tab="${wantTab}"]`)) switchTab(wantTab);
+  if (params.get("kvstep") != null) S.kvStep = parseInt(params.get("kvstep"), 10) || 0;
+  if (params.get("kvlayer") != null) S.kvLayer = parseInt(params.get("kvlayer"), 10) || 0;
+  if (params.get("kvhead") != null) S.kvHead = parseInt(params.get("kvhead"), 10) || 0;
+  if (params.get("dtgroup") != null) S.dtGroup = parseInt(params.get("dtgroup"), 10) || 0;
+  if (params.get("phase") != null) { S.phaseIdx = parseInt(params.get("phase"), 10) || 0; S.dtPhase = S.phaseIdx; }
+  renderTab(wantTab || "overview");
+  // replay can start automatically with ?autoplay=1
+  if (params.get("autoplay") === "1" && wantTab === "replay") playReplay();
+  // live probe: reserved endpoint (204 means no source attached)
+  try {
+    const r = await fetch("/api/live", {cache: "no-store"});
+    if (r.status === 200) {
+      $("live-pill").innerHTML = '<span class="sw" style="background:var(--good)"></span> 实时';
+    }
+  } catch (_) {}
+}
+
+async function loadBundle(id) {
+  const base = "/bundles/" + id + "/";
+  stopReplay();
+  S.bundle = id;
+  S.manifest = await httpGet(base + "manifest.json");
+  const m = S.manifest;
+  S.kind = m.kind || "llm";
+  const files = m.files || {};
+  const [graph, phases, reference, attRef, attVkopPre, kv, curves, steps, memory] = await Promise.all([
+    httpGet(base + (files.graph || "graph.json")),
+    files.phases ? httpGet(base + files.phases) : Promise.resolve(null),
+    files.reference ? httpGet(base + files.reference) : Promise.resolve(null),
+    files.attention ? httpGet(base + files.attention) : Promise.resolve(null),
+    files.attention_vkop ? httpGet(base + files.attention_vkop) : Promise.resolve(null),
+    files.kv ? httpGet(base + files.kv) : Promise.resolve(null),
+    files.curves ? httpGet(base + files.curves) : Promise.resolve(null),
+    files.steps ? httpGet(base + files.steps) : Promise.resolve(null),
+    files.memory ? httpGet(base + files.memory) : Promise.resolve(null),
+  ]);
+  S.graph = graph; S.plan = graph.plan;
+  S.phases = phases ? phases.phases : (steps ? [steps.profile] : []);
+  S.reference = reference; S.attRef = attRef; S.attVkopPre = attVkopPre;
+  S.kv = kv; S.curves = curves; S.steps = steps; S.memory = memory;
+  if (steps && steps.summary) S.phases = [steps.profile];
+  S.base = base;
+  S.phaseIdx = 0; S.dtPhase = 0; S.dtGroup = 0; S.kvStep = 0; S.kvLayer = 0; S.kvHead = 0;
+  $("hdr-model").textContent = (m.title || id).split("·")[0].trim();
+  $("hdr-device").textContent = m.device || "—";
+  $("hdr-source").textContent = S.kind === "llm" ? "LLM graph" : "DiT graph";
+  $("banner").textContent = m.description || "";
+  renderAll();
+}
+
+// ---------------------------------------------------------------------------
+// Generic SVG charts
+// ---------------------------------------------------------------------------
+function makeSVG(w, h) {
+  const svg = svgEl("svg", {viewBox: `0 0 ${w} ${h}`, width: "100%", height: h, "font-size": 11});
+  return svg;
+}
+
+function attachTip(wrap, tipId, target) {
+  const tip = $(tipId);
+  target.addEventListener("mousemove", (ev) => {
+    const wrapRect = target.closest(".chart-wrap").getBoundingClientRect();
+    tip.innerHTML = target.dataset.tip || "";
+    tip.style.display = "block";
+    let x = ev.clientX - wrapRect.left + 12, y = ev.clientY - wrapRect.top + 10;
+    if (x + 260 > wrapRect.width) x = Math.max(4, x - 280);
+    tip.style.left = x + "px"; tip.style.top = y + "px";
+  });
+  target.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+}
+
+// Horizontal ranked bar chart (single hue; labels in text ink)
+function drawRankedBars(container, items, opts = {}) {
+  const box = typeof container === "string" ? $(container) : container; if (!box) return null; box.innerHTML = "";
+  const max = Math.max(1e-9, ...items.map((d) => d.ms));
+  const labelW = opts.labelW || 110, w = opts.width || 420, rowH = 22;
+  const h = 24 + items.length * rowH;
+  const svg = makeSVG(w, h);
+  const plotW = w - labelW - 70;
+  items.forEach((d, i) => {
+    const y = 20 + i * rowH;
+    svg.append(svgEl("text", {x: labelW - 6, y: y + 11, "text-anchor": "end", "font-size": 11}, d.label));
+    svg.append(svgEl("rect", {x: labelW, y: y + 2, width: plotW, height: 12, rx: 3, fill: colorVar("--surface-2")}));
+    const bw = Math.max(2, plotW * d.ms / max);
+    const rect = svgEl("rect", {x: labelW, y: y + 2, width: bw, height: 12, rx: 3,
+      fill: d.color || seriesColor(0), style: "cursor:default"});
+    rect.dataset.tip = JSON.stringify(d, null, 0);
+    svg.append(rect);
+    svg.append(svgEl("text", {x: labelW + plotW + 6, y: y + 11, "font-size": 11, "class": "num"},
+      (opts.fmt || fmtMs)(d.ms)));
+  });
+  box.append(svg);
+  attachTip(box, opts.tip || "ov-op-tip", svg);
+  return svg;
+}
+
+// Stacked bar chart over groups (horizontal bars, one row per group)
+function drawStackedGroupBars(container, groups, values, order, colors, opts = {}) {
+  // values: array[group][stageIndex], colors: stage -> css color
+  const box = typeof container === "string" ? $(container) : container; if (!box) return null; box.innerHTML = "";
+  const n = groups.length;
+  const labelW = opts.labelW || 62, w = opts.width || 760;
+  const rowH = opts.rowH || Math.max(6, Math.min(18, Math.floor((opts.height || 300) / Math.max(1, n)) - 2));
+  const gap = 2, plotW = w - labelW - 64;
+  const totals = values.map((r) => r.reduce((a, b) => a + b, 0));
+  const max = Math.max(1e-9, ...totals);
+  const h = 22 + n * (rowH + gap);
+  const svg = makeSVG(w, h);
+  // gridlines
+  for (let k = 0; k <= 4; k++) {
+    const x = labelW + plotW * k / 4;
+    svg.append(svgEl("line", {x1: x, y1: 16, x2: x, y2: h - 4, "class": "gridline"}));
+    svg.append(svgEl("text", {x, y: 12, "text-anchor": "middle", "font-size": 10}, (opts.fmt || fmtMs)(max * k / 4)));
+  }
+  const stepLabel = opts.labelEvery || Math.ceil(n / 16);
+  groups.forEach((g, gi) => {
+    const y = 20 + gi * (rowH + gap);
+    if (gi % stepLabel === 0 || opts.allLabels) {
+      svg.append(svgEl("text", {x: labelW - 6, y: y + rowH * 0.75, "text-anchor": "end", "font-size": 10}, g.key || g.label));
+    }
+    let x = labelW;
+    let sum = 0;
+    const row = values[gi];
+    for (let si = 0; si < row.length; si++) {
+      const v = row[si];
+      sum += v;
+      if (v <= 0) continue;
+      const bw = Math.max(0.5, plotW * v / max);
+      const r = svgEl("rect", {x, y: y + 1, width: Math.max(0.5, bw - 1), height: rowH - 2, rx: 2,
+        fill: (typeof colors === "function" ? colors(order[si] || "other") : colors[order[si] || "other"] || "#999")});
+      r.dataset.tip = `${g.label}\n${(opts.stageLabels || {})[order[si]] || order[si]}: ${fmtMs(v)}\n层合计: ${fmtMs(sum)}`;
+      svg.append(r);
+      x += bw;
+    }
+    svg.append(svgEl("text", {x: labelW + plotW + 5, y: y + rowH * 0.75, "font-size": 10, "class": "num"}, (opts.fmt || fmtMs)(sum)));
+  });
+  box.append(svg);
+  attachTip(box, opts.tip || "tl-tip", svg);
+  return svg;
+}
+
+// Compact group strip: one cell per layer/block, sequential blue by total ms
+function drawGroupStrip(container, groups, totals, opts = {}) {
+  const box = typeof container === "string" ? $(container) : container; if (!box) return null;
+  box.innerHTML = "";
+  const w = opts.width || 560, cellH = opts.cellH || 24, gap = 3;
+  const cols = groups.length;
+  const cellW = Math.max(4, (w - 8 - gap * (cols - 1)) / cols);
+  const h = cellH + 34;
+  const max = Math.max(1e-9, ...totals);
+  const tpl = heatTemplate(5);
+  const svg = makeSVG(w, h);
+  groups.forEach((g, i) => {
+    const v = totals[i] || 0;
+    const x = 4 + i * (cellW + gap);
+    const r = svgEl("rect", {x, y: 8, width: cellW, height: cellH, rx: 3,
+      fill: seqColor(v, tpl, 0, max), style: "cursor:pointer"});
+    r.dataset.tip = `${g.label}\n合计 ${fmtMs(v)}`;
+    r.addEventListener("click", () => { S.dtGroup = i; S.dtPhase = S.kind === "dit" ? 0 : S.dtPhase; switchTab("detail"); });
+    svg.append(r);
+    const step = opts.labelEvery || Math.max(1, Math.ceil(cols / 8));
+    if (i % step === 0 || i === cols - 1) {
+      svg.append(svgEl("text", {x: x + cellW / 2, y: 8 + cellH + 14, "text-anchor": "middle", "font-size": 10}, g.key));
+    }
+  });
+  box.append(svg);
+  attachTip(box, opts.tip || "ov-op-tip", svg);
+  return svg;
+}
+
+// Multi-series line chart
+function drawLineChart(container, series, opts = {}) {
+  const box = typeof container === "string" ? $(container) : container; if (!box) return null; box.innerHTML = "";
+  const w = opts.width || 560, h = opts.height || 200;
+  const hasLabels = series.length > 1 && series.length <= 4 && opts.endLabels !== false;
+  const padL = 48, padR = hasLabels ? 62 : 16, padT = 14, padB = 28;
+  const svg = makeSVG(w, h);
+  const xs = opts.x || series[0].data.map((_, i) => i);
+  const n = xs.length;
+  const allY = series.flatMap((s) => s.data.filter((v) => v != null));
+  let yMin = opts.yMin != null ? opts.yMin : Math.min(...allY);
+  let yMax = opts.yMax != null ? opts.yMax : Math.max(...allY);
+  if (yMax === yMin) { yMax += 1; yMin -= 1; }
+  if (opts.logY) { yMin = Math.max(1e-3, yMin); }
+  const tx = (i) => padL + (w - padL - padR) * (n <= 1 ? 0.5 : i / (n - 1));
+  const ty = (v) => opts.logY
+    ? padT + (h - padT - padB) * (1 - (Math.log10(Math.max(v, yMin)) - Math.log10(yMin)) / (Math.log10(yMax) - Math.log10(yMin)))
+    : padT + (h - padT - padB) * (1 - (v - yMin) / (yMax - yMin));
+  // grid
+  const ticks = 4;
+  for (let k = 0; k <= ticks; k++) {
+    const v = opts.logY ? yMin * Math.pow(yMax / yMin, k / ticks) : yMin + (yMax - yMin) * k / ticks;
+    const y = ty(v);
+    svg.append(svgEl("line", {x1: padL, y1: y, x2: w - padR, y2: y, "class": "gridline"}));
+    svg.append(svgEl("text", {x: padL - 5, y: y + 3, "text-anchor": "end", "font-size": 10, "class": "num"},
+      opts.logY ? (v >= 10 ? v.toFixed(0) : v.toFixed(2)) : (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2))));
+  }
+  // x ticks
+  const xticks = Math.min(8, n);
+  for (let k = 0; k < xticks; k++) {
+    const i = Math.round((n - 1) * k / Math.max(1, xticks - 1));
+    svg.append(svgEl("text", {x: tx(i), y: h - 8, "text-anchor": "middle", "font-size": 10}, opts.xLabel ? opts.xLabel(xs[i], i) : xs[i]));
+  }
+  svg.append(svgEl("line", {x1: padL, y1: h - padB, x2: w - padR, y2: h - padB, "class": "axis"}));
+  // series
+  series.forEach((s, si) => {
+    const col = s.color || seriesColor(si);
+    const pts = s.data.map((v, i) => v == null ? null : `${tx(i)},${ty(v)}`).filter(Boolean).join(" ");
+    svg.append(svgEl("polyline", {points: pts, fill: "none", stroke: col, "stroke-width": 2,
+      "stroke-linejoin": "round", "stroke-linecap": "round", "stroke-dasharray": s.dash || null}));
+    s.data.forEach((v, i) => {
+      if (v == null) return;
+      const c = opts.hit ? el("span") : null;
+      const dot = svgEl("circle", {cx: tx(i), cy: ty(v), r: opts.pointR || 2.6, fill: col});
+      const hit = svgEl("circle", {cx: tx(i), cy: ty(v), r: 11, fill: "transparent", style: "cursor:crosshair"});
+      hit.dataset.tip = `${s.name}\n${opts.xLabel ? opts.xLabel(xs[i], i) : "x=" + xs[i]}: ${v.toFixed ? v.toFixed(3) : v}`;
+      svg.append(hit); svg.append(dot);
+    });
+  });
+  // direct end labels (for <= 4 series)
+  if (series.length > 1 && series.length <= 4) {
+    const ends = series.map((s) => {
+      const last = [...s.data.keys()].reverse().find((i) => s.data[i] != null);
+      return last == null ? null : {i: last, v: s.data[last], y: ty(s.data[last]), name: s.name, color: s.color};
+    }).filter(Boolean).sort((a, b) => a.y - b.y);
+    let lastY = -99;
+    for (const e of ends) {
+      let y = e.y;
+      if (y - lastY < 12) y = lastY + 12;
+      lastY = y;
+      svg.append(svgEl("text", {x: w - padR + 4, y: y + 3, "font-size": 10, fill: e.color, "font-weight": 600}, e.name));
+    }
+  }
+  box.append(svg);
+  attachTip(box, opts.tip || "ov-curve-tip", svg);
+  return svg;
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+function renderOverview() {
+  const m = S.manifest, g = S.graph, plan = S.plan;
+  const kpis = $("kpis"); kpis.innerHTML = "";
+  const addKpi = (k, v, s) => kpis.append(el("div", {class: "kpi"}, el("div", {class: "k"}, k), el("div", {class: "v"}, v), s ? el("div", {class: "s"}, s) : null));
+  if (S.kind === "llm") {
+    const pre = S.phases.find((p) => p.kind === "prefill");
+    const dec = S.phases.filter((p) => p.kind === "decode");
+    const preMs = pre ? pre.ms : null;
+    const decMed = dec.length ? [...dec.map((p) => p.ms)].sort((a, b) => a - b)[Math.floor(dec.length / 2)] : null;
+    const promptTok = pre ? (pre.kv_len || 0) : 0;
+    addKpi("Prefill", pre ? fmtMs(pre.ms) : "—", pre ? `${promptTok} tokens · ${(promptTok / (pre.ms / 1000)).toFixed(1)} tok/s` : "");
+    addKpi("Decode 中位", decMed != null ? fmtMs(decMed) : "—", dec.length ? `${dec.length} 步 · ${(1000 / decMed).toFixed(1)} tok/s` : "");
+    addKpi("生成 token", dec.length ? (dec.length + 1) : 0, S.reference ? `HF 参考: “${(S.reference.text || "").slice(0, 18)}…”` : "");
+    addKpi("图规模", fmtNum(g.summary.num_nodes), `${fmtNum(g.summary.num_concurrent_levels)} levels · ${Object.keys(g.summary.op_type_counts || {}).length} 种算子`);
+    const decTotal = dec.reduce((a, p) => a + p.ms, 0);
+    addKpi("总注册时间", fmtMs(preMs + decTotal), `prefill ${pct(preMs, preMs + decTotal)} / decode ${pct(decTotal, preMs + decTotal)}`);
+    if (S.reference && S.reference.vkop_prefill_topk && S.reference.topks) {
+      const a = S.reference.vkop_prefill_topk[0], b = S.reference.topks[0];
+      addKpi("Prefill top-1", `vkop: ${a.text}`, `HF: ${b.texts ? b.texts[0] : b.ids[0]}`);
+    }
+  } else {
+    const st = S.steps.summary, prof = S.steps.profile;
+    const ms = st.steps.map((s) => s.ms);
+    addKpi("去噪步数", st.steps.length, st.geometry ? `text=${st.geometry.text} · video=${st.geometry.video} · seq=${st.geometry.seq}` : "");
+    addKpi("单步中位", fmtMs(st.step_ms_median), `首步 ${fmtMs(st.step_ms_first)} · 稳态 ${fmtMs(st.step_ms_steady)}`);
+    addKpi("累计执行", fmtMs(ms.reduce((a, b) => a + b, 0)), `VAE decode ${fmtMs(st.vae_run_ms)}`);
+    addKpi("图规模", fmtNum(g.summary.num_nodes), `${fmtNum(g.summary.num_concurrent_levels)} levels · ${plan.groups.length} 分组`);
+    if (prof) {
+      const top = prof.op_totals[0];
+      addKpi("主导算子", top ? top.type : "—", top ? `${fmtMs(top.ms)} (${pct(top.ms, prof.total_ms)}) · 单步 profile ${fmtMs(prof.total_ms)}` : "");
+    }
+    if (st.frames) addKpi("输出", `${st.frames} 帧`, st.video_stats ? `video mean ${st.video_stats.mean}` : "");
+  }
+
+  // Structure overview: group bar chart (per-group total time) or static sizes
+  const struct = $("overview-struct"); struct.innerHTML = "";
+  if (S.kind === "llm" && S.phases.length) {
+    // overall phase timeline
+    const chart = S.phases;
+    const chartDiv = el("div");
+    struct.append(el("div", {class: "small muted", style: "margin-bottom:6px"},
+      "每层耗时（当前阶段，按算子 types 堆叠）+ 下方阶段条：Prefill 与各 decode 步。"));
+    const timeline = el("div", {class: "step-strip", style: "margin-bottom:10px"});
+    chart.forEach((p, i) => {
+      const sum = p.kind === "prefill" ? p.ms : p.ms;
+      const bar = el("button", {title: `${p.label} · ${fmtMs(p.ms)}`, onclick: () => { S.phaseIdx = i; renderOverview(); renderReplay(); }},
+        `${p.kind === "prefill" ? "P" : p.index} ${Math.round(p.ms)}ms`);
+      if (i === S.phaseIdx) bar.classList.add("cur");
+      timeline.append(bar);
+    });
+    struct.append(timeline);
+    const lg = el("div", {class: "stage-legend", style: "margin-bottom:6px"}, ...plan.stage_order.map((sk) =>
+      el("span", null, el("i", {class: "sw", style: `background:${stageColor(S.kind, sk)}`}), plan.stage_labels[sk] || sk)));
+    struct.append(lg);
+    const groupsDiv = el("div", {id: "ov-group-bars"});
+    struct.append(groupsDiv);
+    drawGroupStack(groupsDiv, S.phases[S.phaseIdx] || S.phases[0], {width: 560, labelW: 52, height: 320, rowH: 9});
+  } else if (S.kind === "dit" && S.steps && S.steps.profile) {
+    const prof = S.steps.profile, plan = S.plan;
+    const totals = prof.groups_ms || [];
+    const stripDiv = el("div");
+    struct.append(el("div", {class: "small muted", style: "margin-bottom:6px"},
+      "每个 DiT block 单步 GPU 耗时热图（1080p profile，深色=耗时更高）。点击格子查看该 block 的节点与阶段；「执行回放」可逐块播放。"));
+    struct.append(stripDiv);
+    drawGroupStrip(stripDiv, plan.groups, totals, {width: 560, cellH: 26, labelEvery: 4});
+   
+    const lg = el("div", {class: "stage-legend", style: "margin-top:6px"}, ...plan.stage_order.map((sk) =>
+      el("span", null, el("i", {class: "sw", style: `background:${stageColor(S.kind, sk)}`}), plan.stage_labels[sk] || sk)));
+    struct.append(lg);
+    const blocksOnly = plan.groups.map((g, i) => ({g, i})).filter(({g}) => /^B\d+$/.test(g.key));
+    const top = blocksOnly.slice().sort((a, b) => (totals[b.i] || 0) - (totals[a.i] || 0)).slice(0, 3);
+    struct.append(el("div", {class: "small muted", style: "margin-top:6px"},
+      `最慢 block: ${top.map((t) => t.g.label + " " + fmtMs(totals[t.i] || 0)).join(" · ")}；Attention 占单步 ${pct(prof.op_totals[0].ms, prof.total_ms)}。`));
+  } else {
+    struct.append(el("div", {class: "small muted"}, "该 bundle 没有可用的阶段耗时。"));
+  }
+
+  // Op type share (ranked bars)
+  const refPhase = S.phases[S.phaseIdx] || S.phases[0];
+  if (refPhase && refPhase.op_totals) {
+    const items = refPhase.op_totals.slice(0, 8).map((o) => ({label: o.type, ms: o.ms, pct: refPhase.groups_ms ? pct(o.ms, refPhase.total_ms) : ""}));
+    drawRankedBars("ov-op-chart", items, {width: 420, labelW: 100, tip: "ov-op-tip"});
+    const tbl = $("ov-op-table"); tbl.innerHTML = "";
+    tbl.append(el("table", null, el("thead", null, el("tr", null, el("th", null, "算子"), el("th", null, "耗时"), el("th", null, "占比"))),
+      el("tbody", null, ...items.map((d) => el("tr", null, el("td", null, d.label), el("td", {class: "num"}, fmtMs(d.ms)), el("td", {class: "num"}, d.pct))))));
+  }
+
+  // Curves
+  const curveDiv = $("ov-curve"), title = $("ov-curve-title");
+  if (S.kind === "llm" && S.curves) {
+    title.textContent = "残差流 RMS（vkop vs HF 参考）· 对数纵轴";
+    const vk = S.curves.residual.vkop, hf = S.curves.residual.hf;
+    drawLineChart(curveDiv, [
+      {name: "vkop", data: vk, color: seriesColor(0)},
+      {name: "HF", data: hf, color: seriesColor(1), dash: "4 3"},
+    ], {logY: true, width: 560, height: 210, tip: "ov-curve-tip", xLabel: (x) => "L" + x});
+    const tbl = $("ov-curve-table"); tbl.innerHTML = "";
+    tbl.append(el("table", null, el("thead", null, el("tr", null, el("th", null, "层"), el("th", null, "vkop RMS"), el("th", null, "HF RMS"))),
+      el("tbody", null, ...vk.map((v, i) => el("tr", null, el("td", null, "L" + i), el("td", {class: "num"}, v.toFixed(4)), el("td", {class: "num"}, hf[i] != null ? hf[i].toFixed(4) : "—"))))));
+    $("ov-curve-table").classList.add("hidden");
+  } else if (S.kind === "dit" && S.steps) {
+    title.textContent = "去噪循环：每步耗时与 sigma 调度";
+    const st = S.steps.summary.steps;
+    drawLineChart(curveDiv, [
+      {name: "step ms", data: st.map((s) => s.ms), color: seriesColor(0)},
+    ], {width: 560, height: 210, tip: "ov-curve-tip", xLabel: (x) => "step " + x});
+    $("ov-curve-table").innerHTML = "";
+  } else {
+    title.textContent = "残差流 / 曲线";
+    curveDiv.innerHTML = '<div class="small muted">此 bundle 没有曲线数据。</div>';
+  }
+
+  // Loop chart
+  const loopDiv = $("ov-loop"), loopTitle = $("ov-loop-title"), loopTip = "ov-loop-tip";
+  if (S.kind === "dit" && S.steps) {
+    loopTitle.textContent = "Sigma 与输出样本统计（50 步）";
+    const st = S.steps.summary.steps;
+    drawLineChart(loopDiv, [
+      {name: "sigma", data: st.map((s) => s.sigma_after), color: seriesColor(2)},
+      {name: "sample rms≈", data: S.steps.sample_curve.map((s) => Math.abs(s.mean)), color: seriesColor(3)},
+    ], {width: 560, height: 210, tip: loopTip, xLabel: (x) => "step " + x});
+    const tbl = $("ov-loop-table"); tbl.innerHTML = "";
+    tbl.append(el("table", null, el("thead", null, el("tr", null, el("th", null, "step"), el("th", null, "t"), el("th", null, "sigma→"), el("th", null, "ms"), el("th", null, "min"), el("th", null, "max"), el("th", null, "mean"))),
+      el("tbody", null, ...st.map((s) => el("tr", null, el("td", null, s.step), el("td", {class: "num"}, s.t.toFixed(4)), el("td", {class: "num"}, s.sigma_after.toFixed(4)), el("td", {class: "num"}, s.ms.toFixed(1)), el("td", null, s.sample ? s.sample.min : "—"), el("td", null, s.sample ? s.sample.max : "—"), el("td", null, s.sample ? s.sample.mean : "—"))))));
+    $("ov-loop-table").classList.add("hidden");
+  } else if (S.kind === "llm" && S.reference) {
+    loopTitle.textContent = "Token 生成序列与每步耗时";
+    const st = S.reference.steps || [];
+    drawLineChart(loopDiv, [
+      {name: "decode ms", data: S.phases.filter((p) => p.kind === "decode").map((p) => p.ms), color: seriesColor(0)},
+    ], {width: 560, height: 210, tip: loopTip, xLabel: (x) => "r" + (x + 1)});
+    const tbl = $("ov-loop-table"); tbl.innerHTML = "";
+    tbl.append(el("table", null, el("thead", null, el("tr", null, el("th", null, "token"), el("th", null, "text"), el("th", null, "HF ?"))),
+      el("tbody", null, ...(S.reference.tokens || []).map((t, i) => el("tr", null, el("td", {class: "num"}, t), el("td", null, (S.reference.token_texts || [])[i] || ""), el("td", null, i === 0 ? "prefill" : "decode"))))));
+    $("ov-loop-table").classList.add("hidden");
+  } else {
+    loopTitle.textContent = "循环过程";
+    loopDiv.innerHTML = '<div class="small muted">此 bundle 没有循环数据。</div>';
+  }
+}
+
+function drawGroupStack(container, phase, opts = {}) {
+  if (!phase || !phase.groups_ms) { container.innerHTML = '<div class="small muted">没有分组耗时。</div>'; return; }
+  const plan = S.plan;
+  const colors = {};
+  for (const s of plan.stage_order) colors[s] = stageColor(S.kind, s);
+  drawStackedGroupBars(container, plan.groups, phase.stages_ms, plan.stage_order, colors, {
+    width: opts.width || 560, labelW: opts.labelW || 46, tip: opts.tip || "ov-op-tip",
+    stageLabels: plan.stage_labels, labelEvery: opts.labelEvery || 1, height: opts.height
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------
+function phaseNodes(p) {
+  // nodes with ms > 0 or all nodes of the graph in execution (level) order
+  return S.graph.nodes.slice().sort((a, b) => (a.level || 0) - (b.level || 0));
+}
+
+function buildPhaseTicks(phase) {
+  // Weighted timeline by per-node ms (min 0.05 so zero-cost nodes still advance)
+  const nodes = phaseNodes(phase);
+  const ticks = [];
+  let total = 0;
+  nodes.forEach((n, i) => {
+    const ms = n.ms != null ? (S.kind === "llm" ? (phase.node_ms ? phase.node_ms[i] : n.ms) : n.ms) : (phase.node_ms ? phase.node_ms[i] : 0);
+    const w = Math.max(0.02, ms || 0);
+    total += w;
+    ticks.push({nodeIdx: i, name: n.name, op: n.op_type, group: n.group, stage: n.stage, ms: ms || 0, start: total - w, end: total});
+  });
+  // also level order index (nodes are indexed in graph order, which matches level order)
+  return {ticks, total};
+}
+
+function renderReplay() {
+  const p = S.phases[S.phaseIdx] || S.phases[0];
+  if (!p) return;
+  const plan = S.plan;
+  const phaseTitle = $("replay-title");
+  phaseTitle.textContent = S.kind === "llm" ? "执行过程回放 · Prefill / Decode" : "执行过程回放 · 去噪单步（分层扫描）";
+  // phase strip
+  const strip = $("rp-phases"); strip.innerHTML = "";
+  S.phases.forEach((pp, i) => {
+    const label = pp.kind === "prefill" ? `P ${(pp.ms || 0).toFixed(0)}ms`
+      : (pp.kind === "decode" ? `${pp.index} ${(pp.ms || 0).toFixed(0)}ms` : (pp.label || pp.id || "step"));
+    const b = el("button", {onclick: () => { S.phaseIdx = i; renderReplay(); renderOverview(); }}, label);
+    b.title = `${pp.label || pp.id} · ${fmtMs(pp.ms != null ? pp.ms : pp.total_ms)}`;
+    if (i === S.phaseIdx) b.classList.add("cur");
+    strip.append(b);
+  });
+  // legend
+  const lg = $("rp-legend"); lg.innerHTML = "";
+  for (const s of plan.stage_order) {
+    lg.append(el("span", null, el("i", {class: "sw", style: `background:${stageColor(S.kind, s)}`}), plan.stage_labels[s] || s));
+  }
+  // token / kv info
+  const ph = S.phases[S.phaseIdx];
+  $("rp-phase-label").textContent = ph.label;
+  $("rp-phase-sub").textContent = `${fmtMs(ph.ms != null ? ph.ms : ph.total_ms)} · 节点耗时合计 ${fmtMs(ph.total_ms)}${ph.kind === "prefill" ? "" : ph.kind === "decode" ? ` · past_len=${ph.past_len ?? "—"}` : ""}${ph.kind === "denoise_step" ? " · 1080p profile 单步" : ""}`;
+  const tokEl = $("rp-token"), tokSub = $("rp-token-sub");
+  if (S.kind === "llm") {
+    const refTok = ph.ref_text || null;
+    if (ph.kind === "prefill") {
+      tokEl.textContent = ph.log_text ? `“${ph.log_text}”` : "—";
+      tokSub.textContent = `vkop 首个 token${refTok ? " · HF 参考: “" + refTok + "”" : ""}`;
+    } else {
+      tokEl.textContent = ph.log_text ? `“${ph.log_text}”` : "—";
+      tokSub.textContent = `vkop #${ph.token ?? "?"}${refTok ? " · HF 参考: “" + refTok + "”" : ""}`;
+    }
+    $("rp-kv").textContent = ph.kv_len ?? "—";
+    $("rp-kv-sub").textContent = ph.kind === "prefill" ? "prefill 写入 KV 行数" : `KV 总行数（past ${ph.past_len ?? "—"} + 1）`;
+  } else {
+    const st = S.steps && S.steps.summary;
+    tokEl.textContent = st ? `${st.steps.length} steps` : "—";
+    tokSub.textContent = st ? `单步中位 ${fmtMs(st.step_ms_median)}` : "";
+    $("rp-kv").textContent = st && st.geometry ? st.geometry.seq : "—";
+    $("rp-kv-sub").textContent = st && st.geometry ? `packed seq · video=${st.geometry.video}` : "";
+  }
+  // grid
+  buildReplayGrid(ph);
+  // node table & detail initial
+  S.replay.t = 0; S.replay.nodeIdx = 0;
+  updateReplayNode(ph, 0);
+}
+
+function buildReplayGrid(ph) {
+  const plan = S.plan, grid = $("rp-grid");
+  grid.innerHTML = "";
+  const nodeSeen = new Set();
+  let maxGroupMs = 1e-9;
+  (ph.groups_ms || []).forEach((v) => { if (v > maxGroupMs) maxGroupMs = v; });
+  plan.groups.forEach((g, gi) => {
+    const card = el("div", {class: "lcard", "data-g": gi, title: `${g.label}\n耗时 ${fmtMs((ph.groups_ms || [])[gi] || 0)}`});
+    const ms = (ph.groups_ms || [])[gi] || 0;
+    const nm = el("div", {class: "nm"}, el("span", null, g.key), el("span", {class: "num"}, ms ? ms.toFixed(1) : "0"));
+    const bar = el("div", {class: "mb"}, el("i", {style: `width:${Math.max(2, 100 * ms / maxGroupMs)}%`}));
+    // stage bar
+    const sb = el("div", {class: "stage-bar"});
+    const row = (ph.stages_ms || [])[gi] || [];
+    const rowSum = row.reduce((a, b) => a + b, 0) || 1;
+    row.forEach((v, si) => { if (v > 0) sb.append(el("i", {style: `width:${100 * v / rowSum}%;background:${stageColor(S.kind, plan.stage_order[si])}`, title: `${plan.stage_labels[plan.stage_order[si]]}: ${fmtMs(v)}`})); });
+    card.append(nm, bar, sb);
+    card.addEventListener("click", () => { S.dtGroup = gi; switchTab("detail"); });
+    grid.append(card);
+  });
+  if (S.kind === "dit" && S.phases.length === 1) {
+    // add step players for 50 steps? handled in timeline tab
+  }
+}
+
+function nodeGroupMs(ph, i) {
+  const n = S.graph.nodes[i];
+  return (ph.node_ms && ph.node_ms[i] != null) ? ph.node_ms[i] : (n.ms || 0);
+}
+
+function updateReplayNode(ph, nodeIdx) {
+  const plan = S.plan;
+  const nodes = phaseNodes(ph);
+  // map original node index -> sorted index (nodes sorted by level; graph order is already level-ish)
+  const totalW = S.replay._total || (S.replay._total = buildPhaseTicks(ph).total);
+  S.replay.nodeIdx = Math.max(0, Math.min(nodes.length - 1, nodeIdx));
+  const n = nodes[S.replay.nodeIdx];
+  // find original graph index (phase.node_ms aligned to S.graph.nodes)
+  const origIdx = S.graph.nodes.indexOf(n);
+  const ms = nodeGroupMs(ph, origIdx);
+  // highlight grid card for group
+  document.querySelectorAll("#rp-grid .lcard").forEach((c) => c.classList.remove("now"));
+  const gcard = document.querySelector(`#rp-grid .lcard[data-g="${n.group}"]`);
+  if (gcard) gcard.classList.add("now");
+  $("rp-node").textContent = `${n.name.split("/").pop()}`;
+  $("rp-node-sub").textContent = `${plan.groups[n.group] ? plan.groups[n.group].label : ""} · ${n.op_type} · L${n.level} · ${fmtMs(ms)}`;
+  // detail
+  const d = $("rp-detail"); d.innerHTML = "";
+  d.append(el("div", {class: "mono", style: "font-size:12px;word-break:break-all;margin-bottom:6px"}, n.name));
+  d.append(el("div", {class: "small"}, el("span", {class: "badge"}, n.op_type), " ", el("span", {class: "badge"}, S.plan.groups[n.group] ? S.plan.groups[n.group].label : ""),
+    " ", el("span", {class: "badge"}, (S.plan.stage_labels || {})[n.stage] || n.stage)));
+  const tbl = el("table", {style: "margin-top:8px"});
+  const tb = el("tbody");
+  const row = (a, b) => tb.append(el("tr", null, el("td", {class: "muted"}, a), el("td", {class: "mono"}, b)));
+  row("GPU 耗时", fmtMs(ms));
+  row("阶段占比", ph.total_ms ? pct(ms, ph.total_ms) : "—");
+  if (n.inputs && n.inputs.length) row("输入", n.inputs.map((x) => `${x.name} [${x.dims.join("×")}] ${x.dtype}`).join("\n"));
+  if (n.outputs && n.outputs.length) row("输出", n.outputs.map((x) => `${x.name} [${x.dims.join("×")}]`).join("\n"));
+  if (n.attributes && Object.keys(n.attributes).length) row("属性", Object.entries(n.attributes).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(" "));
+  if (n.dependencies && n.dependencies.length) row("依赖", n.dependencies.slice(0, 6).join(", "));
+  tbl.append(tb); d.append(tbl);
+  // node table of current group
+  const list = $("rp-nodes");
+  const gNodes = S.graph.nodes.map((nn, i) => ({nn, i})).filter(({nn}) => nn.group === n.group)
+    .sort((a, b) => (a.nn.level - b.nn.level));
+  list.innerHTML = "";
+  const table = el("table");
+  table.append(el("thead", null, el("tr", null, el("th", null, "L"), el("th", null, "算子"), el("th", null, "节点"), el("th", null, "阶段"), el("th", null, "ms"))));
+  const body = el("tbody");
+  for (const {nn, i} of gNodes) {
+    const tr = el("tr", {style: "cursor:pointer", onclick: () => { S.replay.t = 0; S.replay.nodeIdx = nodes.indexOf(nn); pauseReplay(); updateReplayNode(ph, S.replay.nodeIdx); }});
+    if (origIdx === i) tr.className = "now";
+    tr.append(el("td", {class: "num"}, nn.level), el("td", null, nn.op_type), el("td", {class: "mono"}, nn.name),
+      el("td", null, (plan.stage_labels || {})[nn.stage] || nn.stage), el("td", {class: "num"}, fmtMs(nodeGroupMs(ph, i))));
+    body.append(tr);
+  }
+  table.append(body); list.append(table);
+  if ($("rp-follow").checked && origIdx !== S.lastNode) {
+    S.lastNode = origIdx;
+    const cur = list.querySelector("tr.now");
+    if (cur) cur.scrollIntoView({block: "nearest"});
+  }
+}
+
+function playReplay() {
+  const ph = S.phases[S.phaseIdx];
+  if (!ph) return;
+  if (S.replay.playing) { pauseReplay(); return; }
+  S.replay.playing = true;
+  $("rp-play").textContent = "暂停";
+  S.replay.t = S.replay.t || 0;
+  S.replay.last = performance.now();
+  const total = buildPhaseTicks(ph);
+  S.replay._total = total.total;
+  const stepOnce = (now) => {
+    if (!S.replay.playing) return;
+    const dt = Math.min(100, now - S.replay.last);
+    S.replay.last = now;
+    const speed = parseFloat($("rp-speed").value) * 1;
+    // real elapsed 1x = phase wall time scaled to feel watchable: use 12s per phase at 1x,
+    // mapping actual phase time proportionally to node ms weights
+    const wallMs = 5000; // 1x replay duration per phase
+    S.replay.t += dt * speed;
+    if (S.replay.t >= wallMs) {
+      if ($("rp-loop").checked) S.replay.t = 0;
+      else { pauseReplay(); return; }
+    }
+    const frac = S.replay.t / wallMs;
+    const nodes = phaseNodes(ph);
+    const target = Math.min(nodes.length - 1, Math.floor(frac * (nodes.length - 1)));
+    if (target !== S.replay.nodeIdx) updateReplayNode(ph, target);
+    S.replay.raf = requestAnimationFrame(stepOnce);
+  };
+  S.replay.raf = requestAnimationFrame(stepOnce);
+}
+function pauseReplay() { S.replay.playing = false; $("rp-play").textContent = "播放"; cancelAnimationFrame(S.replay.raf); }
+function stopReplay() { pauseReplay(); S.replay.t = 0; S.replay.nodeIdx = 0; }
+
+// ---------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------
+function renderTimeline() {
+  if (S.kind === "llm") {
+    $("tl-title").textContent = "性能时间线 · 每阶段 GPU 耗时（Prefill / Decode）";
+    const phases = S.phases;
+    const chart = $("tl-chart"); chart.innerHTML = "";
+    const w = 760, h = 220, padL = 52, padR = 16, padT = 12, padB = 40;
+    const max = Math.max(1, ...phases.map((p) => p.ms));
+    const svg = makeSVG(w, h);
+    for (let k = 0; k <= 4; k++) {
+      const y = padT + (h - padT - padB) * (1 - k / 4);
+      svg.append(svgEl("line", {x1: padL, y1: y, x2: w - padR, y2: y, "class": "gridline"}));
+      svg.append(svgEl("text", {x: padL - 6, y: y + 3, "text-anchor": "end", "font-size": 10}, fmtMs(max * k / 4)));
+    }
+    const bw = Math.min(46, (w - padL - padR) / phases.length * 0.62);
+    const step = (w - padL - padR) / phases.length;
+    phases.forEach((p, i) => {
+      const x = padL + i * step + (step - bw) / 2;
+      const bh = (h - padT - padB) * p.ms / max;
+      const bar = svgEl("rect", {x, y: h - padB - bh, width: bw, height: Math.max(1, bh), rx: 3,
+        fill: p.kind === "prefill" ? seriesColor(1) : seriesColor(0)});
+      bar.dataset.tip = `${p.label}\nGPU ${fmtMs(p.ms)} · wall ${fmtMs(p.wall_ms)}\nKV ${p.kv_len ?? "—"} tokens\nop: ${(p.op_totals || []).slice(0, 3).map((o) => o.type + " " + fmtMs(o.ms)).join(", ")}`;
+      svg.append(bar);
+      svg.append(svgEl("text", {x: x + bw / 2, y: h - padB + 14, "text-anchor": "middle", "font-size": 10},
+        p.kind === "prefill" ? "P" : "r" + p.index));
+      svg.append(svgEl("text", {x: x + bw / 2, y: h - padB - bh - 4, "text-anchor": "middle", "font-size": 9, "class": "num"},
+        p.ms.toFixed(0)));
+    });
+    svg.append(svgEl("line", {x1: padL, y1: h - padB, x2: w - padR, y2: h - padB, "class": "axis"}));
+    svg.append(svgEl("text", {x: padL + 4, y: h - 4, "font-size": 10, fill: seriesColor(1)}, "■ Prefill"));
+    svg.append(svgEl("text", {x: padL + 74, y: h - 4, "font-size": 10, fill: seriesColor(0)}, "■ Decode step"));
+    chart.append(svg);
+    attachTip(chart, "tl-tip", svg);
+    // table view
+    const tv = $("tl-table"); tv.innerHTML = "";
+    tv.append(el("table", null,
+      el("thead", null, el("tr", null, ...["阶段", "GPU ms", "wall ms", "KV len", "合计 ms", "Top ops"].map((x) => el("th", null, x)))),
+      el("tbody", null, ...phases.map((p) => el("tr", null, el("td", null, p.label), el("td", {class: "num"}, p.ms.toFixed(1)),
+        el("td", {class: "num"}, p.wall_ms.toFixed(1)), el("td", {class: "num"}, p.kv_len ?? "—"), el("td", {class: "num"}, p.total_ms.toFixed(1)),
+        el("td", null, (p.op_totals || []).slice(0, 4).map((o) => `${o.type} ${o.ms.toFixed(1)}`).join(" · ")))))));
+  } else {
+    $("tl-title").textContent = "性能时间线 · 50 步去噪耗时（768p log）";
+    const st = S.steps.summary.steps;
+    const chart = $("tl-chart"); chart.innerHTML = "";
+    const w = 760, h = 220, padL = 56, padR = 16, padT = 12, padB = 40;
+    const max = Math.max(...st.map((s) => s.ms)), min = Math.min(...st.map((s) => s.ms));
+    const svg = makeSVG(w, h);
+    for (let k = 0; k <= 4; k++) {
+      const v = min + (max - min) * k / 4;
+      const y = padT + (h - padT - padB) * (1 - k / 4);
+      svg.append(svgEl("line", {x1: padL, y1: y, x2: w - padR, y2: y, "class": "gridline"}));
+      svg.append(svgEl("text", {x: padL - 6, y: y + 3, "text-anchor": "end", "font-size": 10}, v.toFixed(0)));
+    }
+    const step = (w - padL - padR) / st.length;
+    const bw = Math.max(2, step * 0.62);
+    st.forEach((s, i) => {
+      const x = padL + i * step + (step - bw) / 2;
+      const bh = (h - padT - padB) * (s.ms - min + (max - min) * 0.06) / ((max - min) * 1.06 + 1e-9);
+      const bar = svgEl("rect", {x, y: h - padB - bh, width: bw, height: Math.max(1, bh), rx: 2,
+        fill: seriesColor(0)});
+      bar.dataset.tip = `step ${s.step}/${s.steps}\nt=${s.t.toFixed(4)} sigma→${s.sigma_after.toFixed(4)}\n${fmtMs(s.ms)}` + (s.sample ? `\nsample mean ${s.sample.mean}` : "");
+      svg.append(bar);
+    });
+    svg.append(svgEl("line", {x1: padL, y1: h - padB, x2: w - padR, y2: h - padB, "class": "axis"}));
+    for (const t of [1, 10, 20, 30, 40, 50]) {
+      const i = Math.min(st.length - 1, t - 1);
+      svg.append(svgEl("text", {x: padL + i * step + step / 2, y: h - padB + 14, "text-anchor": "middle", "font-size": 10}, t));
+    }
+    chart.append(svg);
+    attachTip(chart, "tl-tip", svg);
+    const tv = $("tl-table"); tv.innerHTML = "";
+    const ditRows = st.map((s) => {
+      const tds = [s.step, s.t.toFixed(4), s.sigma_before.toFixed(4), s.sigma_after.toFixed(4), s.ms.toFixed(1),
+        s.sample ? s.sample.min : "—", s.sample ? s.sample.max : "—", s.sample ? s.sample.mean : "—"];
+      return el("tr", null, ...tds.map((v) => el("td", {class: "num"}, v)));
+    });
+    const ditHead = el("thead", null, el("tr", null, ...["step", "t", "sigma 前", "sigma 后", "ms", "sample min", "max", "mean"].map((x) => el("th", null, x))));
+    tv.append(el("table", null, ditHead, el("tbody", null, ...ditRows)));
+  }
+  // stage/hot panels for current phase
+  const phase = S.kind === "dit" ? (S.steps.profile || S.phases[0]) : (S.phases[S.phaseIdx] || S.phases[0]);
+  const stagesBox = $("tl-stages"); stagesBox.innerHTML = "";
+  if (phase && phase.stages_ms) {
+    const plan = S.plan;
+    const sum = plan.groups.reduce((acc, g, gi) => {
+      const row = phase.stages_ms[gi] || [];
+      row.forEach((v, si) => { acc[si] = (acc[si] || 0) + v; });
+      return acc;
+    }, []);
+    const total = sum.reduce((a, b) => a + b, 0) || 1;
+    const items = plan.stage_order.map((s, i) => ({label: plan.stage_labels[s] || s, ms: sum[i] || 0, pct: pct(sum[i] || 0, total), key: s}))
+      .filter((d) => d.ms > 0).sort((a, b) => b.ms - a.ms);
+    stagesBox.append(el("div", {class: "stage-legend", style: "margin-bottom:8px"}, ...items.map((d) =>
+      el("span", null, el("i", {class: "sw", style: `background:${stageColor(S.kind, d.key)}`}), `${d.label} ${d.pct}`))));
+    drawRankedBars("tl-stages", items.map((d) => ({label: d.label, ms: d.ms, color: stageColor(S.kind, d.key)})), {width: 400, labelW: 120, tip: "tl-tip"});
+  }
+  const hot = $("tl-hot"); hot.innerHTML = "";
+  if (phase && phase.op_totals) {
+    drawRankedBars("tl-hot", phase.op_totals.slice(0, 8).map((o) => ({label: o.type, ms: o.ms})), {width: 400, labelW: 110, tip: "tl-tip"});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Detail pane: layer tree + node list + intermediate tensors / media
+// ---------------------------------------------------------------------------
+function renderDetail() {
+  const plan = S.plan;
+  // phase selector
+  const sel = $("dt-phase"); sel.innerHTML = "";
+  S.phases.forEach((p, i) => sel.append(el("option", {value: i}, p.label || p.id)));
+  sel.value = S.dtPhase;
+  sel.onchange = () => { S.dtPhase = parseInt(sel.value, 10); renderDetail(); };
+  const ph = S.phases[S.dtPhase];
+  $("dt-phase").parentElement.style.display = S.phases.length > 1 ? "" : "none";
+  // grid
+  const grid = $("dt-grid"); grid.innerHTML = "";
+  let maxMs = 1e-9;
+  (ph.groups_ms || []).forEach((v) => maxMs = Math.max(maxMs, v));
+  plan.groups.forEach((g, gi) => {
+    const ms = (ph.groups_ms || [])[gi] || 0;
+    const card = el("div", {class: "lcard" + (gi === S.dtGroup ? " sel" : "") + (ms > maxMs * 0.5 ? " hot" : "")});
+    const nm = el("div", {class: "nm"}, el("span", null, g.key), el("span", {class: "num"}, ms.toFixed(1)));
+    const bar = el("div", {class: "mb"}, el("i", {style: `width:${Math.max(2, 100 * ms / maxMs)}%`}));
+    const sb = el("div", {class: "stage-bar"});
+    const row = (ph.stages_ms || [])[gi] || [];
+    const rowSum = row.reduce((a, b) => a + b, 0) || 1;
+    row.forEach((v, si) => { if (v > 0) sb.append(el("i", {style: `width:${100 * v / rowSum}%;background:${stageColor(S.kind, plan.stage_order[si])}`, title: `${plan.stage_labels[plan.stage_order[si]]}: ${fmtMs(v)}`})); });
+    card.append(nm, bar, sb);
+    card.addEventListener("click", () => { S.dtGroup = gi; renderDetail(); });
+    grid.append(card);
+  });
+  // group detail
+  const g = plan.groups[S.dtGroup] || plan.groups[0];
+  $("dt-group-title").textContent = `${g ? g.label : ""} · levels ${g ? g.start_level : "?"}–${g ? g.end_level : "?"}`;
+  const stDiv = $("dt-stages"); stDiv.innerHTML = "";
+  if (g && ph.stages_ms) {
+    const row = ph.stages_ms[S.dtGroup] || [];
+    const items = plan.stage_order.map((s, si) => ({label: plan.stage_labels[s] || s, ms: row[si] || 0, color: stageColor(S.kind, s), key: s}))
+      .filter((d) => d.ms > 0);
+    if (items.length) drawRankedBars("dt-stages", items, {width: 480, labelW: 130, tip: "ov-op-tip"});
+    else stDiv.append(el("div", {class: "small muted"}, "该组没有耗时数据。"));
+  }
+  // node table
+  const flt = $("dt-filter").value.trim().toLowerCase();
+  const list = $("dt-nodes"); list.innerHTML = "";
+  const rows = S.graph.nodes.map((n, i) => ({n, i})).filter(({n}) => n.group === S.dtGroup)
+    .filter(({n}) => !flt || n.name.toLowerCase().includes(flt) || n.op_type.toLowerCase().includes(flt))
+    .sort((a, b) => a.n.level - b.n.level);
+  const table = el("table");
+  table.append(el("thead", null, el("tr", null, ...["L", "算子", "节点", "阶段", "ms", "占比", "输入形状"].map((x) => el("th", null, x)))));
+  const body = el("tbody");
+  for (const {n, i} of rows) {
+    const ms = (ph.node_ms && ph.node_ms[i] != null) ? ph.node_ms[i] : (n.ms || 0);
+    const tr = el("tr", null,
+      el("td", {class: "num"}, n.level), el("td", null, n.op_type), el("td", {class: "mono"}, n.name),
+      el("td", null, (plan.stage_labels || {})[n.stage] || n.stage), el("td", {class: "num"}, fmtMs(ms)),
+      el("td", {class: "num"}, ph.total_ms ? pct(ms, ph.total_ms) : "—"),
+      el("td", {class: "mono" , style: "max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"},
+        (n.inputs || []).slice(0, 2).map((x) => `[${x.dims.join("×")}] ${x.dtype}`).join("  ")));
+    tr.title = (n.inputs || []).map((x) => `${x.name} [${x.dims.join("×")}] ${x.dtype}`).join("\n");
+    body.append(tr);
+  }
+  table.append(body); list.append(table);
+  if (!rows.length) list.append(el("div", {class: "small muted", style: "padding:10px"}, "没有匹配的节点。"));
+  renderTensorCard();
+}
+
+function renderTensorCard() {
+  const card = $("dt-tensor-card"), box = $("dt-tensors");
+  box.innerHTML = "";
+  const m = S.manifest, media = m.media || {};
+  if (S.kind === "llm") {
+    // attention heatmap for selected layer (prefill)
+    if (S.attRef && S.attVkopPre) {
+      const wrap = el("div", {class: "row"});
+      const mk = (title, att, layer) => {
+        const div = el("div", {class: "card grow", style: "box-shadow:none"});
+        div.append(el("h2", null, title));
+        const map = att[layer] || att[0];
+        const hm = el("div", {class: "heat attn", style: `grid-template-columns:repeat(${map[0].length},8px)`});
+        map[0].forEach((row) => row.forEach((v) => {
+          hm.append(el("i", {style: `background:${seqColor(v, heatTemplate(5))}`, title: v.toFixed(3)}));
+        }));
+        div.append(hm);
+        div.append(el("div", {class: "small muted", style: "margin-top:4px"},
+          `层 ${layer} · head 0 · 行=query token，列=key token（因果下三角）· 末行 max ${Math.max(...map[0].map((r) => Math.max(...r))).toFixed(2)}`));
+        div.append(el("div", {class: "small muted"}, `查询行 argmax: ${map[0].map((r) => r.indexOf(Math.max(...r))).join(" ")}`));
+        return div;
+      };
+      const layer = S.kvLayer || 0;
+      wrap.append(mk("vkop 计算（QKᵀ·scale + bias softmax）", S.attVkopPre.att_pre, layer));
+      if (S.attRef.att_pre) wrap.append(mk("HF eager 参考", S.attRef.att_pre, layer));
+      box.append(wrap);
+    }
+    if (S.curves) {
+      box.append(el("h3", null, "各层 Q/K/V RMS 与 Attention 熵（vkop vs HF）"));
+      const div = el("div", {class: "row"});
+      const c1 = el("div", {class: "grow"});
+      drawLineChart(c1, [
+        {name: "Q vkop", data: S.curves.qkv.map((x) => x.q_rms), color: seriesColor(0)},
+        {name: "K vkop", data: S.curves.qkv.map((x) => x.k_rms), color: seriesColor(1)},
+        {name: "V vkop", data: S.curves.qkv.map((x) => x.v_rms), color: seriesColor(2)},
+      ], {width: 360, height: 180, tip: "ov-curve-tip", xLabel: (x) => "L" + x});
+      const c2 = el("div", {class: "grow"});
+      drawLineChart(c2, [
+        {name: "vkop", data: S.curves.attn_entropy.vkop, color: seriesColor(0)},
+        {name: "HF", data: S.curves.attn_entropy.hf, color: seriesColor(1), dash: "4 3"},
+      ], {width: 360, height: 180, tip: "ov-curve-tip", xLabel: (x) => "L" + x});
+      div.append(c1, c2); box.append(div);
+    }
+    if (S.reference) {
+      box.append(el("h3", null, "Token / Top-K 分布（vkop vs HF 参考）"));
+      const tbl = el("table");
+      tbl.append(el("thead", null, el("tr", null, ...["步", "vkop 输出文字", "vkop top-5", "HF 参考输出", "HF top-5"].map((x) => el("th", null, x)))));
+      const tb = el("tbody");
+      const topStr = (arr) => arr ? arr.slice(0, 5).map((t) => `${t.text != null ? t.text : t.id}(${t.val.toFixed(1)})`).join(" · ") : "";
+      const refSteps = [S.reference.topks[0], ...S.reference.topks.slice(1)];
+      const phases = S.phases;
+      phases.forEach((p, i) => {
+        const vt = p.kind === "prefill" ? S.reference.vkop_prefill_topk : (S.reference.vkop_decode_topk && S.reference.vkop_decode_topk[Math.max(0, p.index - 1)]);
+        const ht = p.kind === "prefill" ? S.reference.topks[0] : S.reference.topks[Math.max(1, p.index)];
+        const refText = p.kind === "prefill" ? (S.reference.token_texts || [""])[0] : ((S.reference.token_texts || [])[Math.max(1, p.index)] || "");
+        tb.append(el("tr", null,
+          el("td", null, p.kind === "prefill" ? "prefill" : "r" + p.index),
+          el("td", null, p.log_text || ""),
+          el("td", {class: "small"}, topStr(vt)),
+          el("td", null, refText || ""),
+          el("td", {class: "small"}, ht ? (ht.texts || ht.ids).slice(0, 5).map((t, j) => `${t}(${ht.vals[j].toFixed(1)})`).join(" · ") : "")));
+      });
+      tbl.append(tb); box.append(tbl);
+    }
+    if (!box.children.length) box.append(el("div", {class: "small muted"}, "该 LLM bundle 没有中间张量数据（可用 --profile / HF hook 补充）。"));
+  } else {
+    // DiT: media grid + latent
+    const grid = el("div", {class: "media-grid"});
+    const addFig = (src, cap, tag = "img") => {
+      if (!src) return;
+      const fig = el("figure");
+      if (tag === "video") {
+        const v = el("video", {controls: true, playsinline: true, loop: true, muted: false});
+        v.src = S.base + src; fig.append(v);
+      } else if (tag === "audio") {
+        const a = el("audio", {controls: true}); a.src = S.base + src; fig.append(a);
+      } else {
+        fig.append(el("img", {src: S.base + src, alt: cap, loading: "lazy"}));
+      }
+      fig.append(el("figcaption", null, cap));
+      grid.append(fig);
+    };
+    addFig(media.step_small_0, "小分辨率去噪过程（step 0 预览）");
+    addFig(media.step_small_7, "小分辨率去噪过程（step 7 预览）");
+    addFig(media.latent_sample, "512×336 最终 latent 通道均值（48×84 上采样）");
+    addFig(media.frame_768, "768p 输出帧 0（1344×768）");
+    addFig(media.frame_768_last, "768p 输出帧 3");
+    addFig(media.frame_1080, "1080p 输出帧 0（1920×1088）");
+    addFig(media.contact_1080, "1080p 5s contact sheet");
+    addFig(media.video_4fps, "768p 输出视频（4fps）", "video");
+    addFig(media.video_audio, "带音频视频（768p）", "video");
+    addFig(media.audio, "音频波形（wav）", "audio");
+    box.append(grid);
+    if (S.memory) {
+      box.append(el("h3", null, `显存占用（MiB，峰值 ${S.memory.peak_mib} MiB）`));
+      drawLineChart(el("div", {id: "dt-mem"}), [{name: "MiB", data: S.memory.points.map((p) => p[1]), color: seriesColor(0)}],
+        {width: 720, height: 180, tip: "ov-curve-tip", xLabel: (x, i) => "t" + i});
+      box.append(box.lastChild);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// KV / Attention pane
+// ---------------------------------------------------------------------------
+function seqColor(v, tpl, lo = 0, hi = 1) {
+  // sequential one-hue ramp: interpolate template colors (css vars) between lo..hi
+  const x = Math.max(0, Math.min(1, (v - lo) / (hi - lo || 1)));
+  const cols = tpl.map((c) => hexColor(c));
+  const pos = x * (cols.length - 1);
+  const i0 = Math.floor(pos), i1 = Math.min(cols.length - 1, i0 + 1), f = pos - i0;
+  const a = cols[i0], b = cols[i1];
+  const mix = (k) => Math.round(a[k] + (b[k] - a[k]) * f);
+  return `rgb(${mix(0)},${mix(1)},${mix(2)})`;
+}
+function heatTemplate(n) {
+  // uses the sequential ramp CSS vars --heat-0..--heat-4
+  return ["--heat-0", "--heat-1", "--heat-2", "--heat-3", "--heat-4"].map((v) => colorVar(v));
+}
+const _hexCache = {};
+function hexColor(c) {
+  if (_hexCache[c]) return _hexCache[c];
+  let s = c.trim();
+  if (s.startsWith("#")) {
+    if (s.length === 4) s = "#" + s.slice(1).split("").map((x) => x + x).join("");
+    return (_hexCache[c] = [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)]);
+  }
+  const m = s.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+  if (m) return (_hexCache[c] = [parseInt(m[1]), parseInt(m[2]), parseInt(m[3])]);
+  return (_hexCache[c] = [128, 128, 128]);
+}
+
+function renderKV() {
+  const isLLM = S.kind === "llm";
+  $("kv-llm-card").hidden = !isLLM || !S.attRef;
+  $("kv-dit-card").hidden = isLLM;
+  if (!isLLM) {
+    const box = $("kv-dit-body"); box.innerHTML = "";
+    box.append(el("div", {class: "small muted"},
+      "DiT 的 Attention（52 个 H3_Attention 节点，causal=0）在 1080p profile 中占 83.7% 单步 GPU 时间；" +
+      "此 bundle 未捕获 Q/K 张量。切到「执行回放」可看每个 block 的注意力节点耗时。"));
+    const media = S.manifest.media || {};
+    for (const [k, v] of Object.entries(media)) {
+      if (!/\.(jpg|png)$/.test(v)) continue;
+      const fig = el("figure");
+      fig.append(el("img", {src: S.base + v, loading: "lazy"}));
+      fig.append(el("figcaption", null, k));
+      box.append(fig);
+    }
+    return;
+  }
+  // controls
+  const stepSel = $("kv-step"), layerSel = $("kv-layer"), headSel = $("kv-head");
+  const haveRef = !!S.attRef;
+  // options: prefill + decode steps 0..7
+  const steps = [{key: "prefill", label: "Prefill (L=15)"}];
+  for (let i = 0; i < 8; i++) steps.push({key: "d" + i, label: `Decode 步 ${i + 1} (KV=${16 + i})`});
+  stepSel.innerHTML = "";
+  steps.forEach((s, i) => stepSel.append(el("option", {value: i}, s.label)));
+  stepSel.value = S.kvStep;
+  stepSel.onchange = () => { S.kvStep = parseInt(stepSel.value, 10); S.kvKind = steps[S.kvStep].key; renderKV(); };
+  S.kvKind = steps[S.kvStep].key;
+  layerSel.innerHTML = "";
+  for (let i = 0; i < 28; i++) layerSel.append(el("option", {value: i}, "Layer " + i));
+  layerSel.value = S.kvLayer;
+  layerSel.onchange = () => { S.kvLayer = parseInt(layerSel.value, 10); renderKV(); };
+  headSel.innerHTML = "";
+  for (let i = 0; i < 16; i++) headSel.append(el("option", {value: i}, "Head " + i + (i < 8 ? " (K/V)" : "")));
+  headSel.value = S.kvHead;
+  headSel.onchange = () => { S.kvHead = parseInt(headSel.value, 10); renderKV(); };
+  // source toggles
+  const srcWrap = $("kv-src"); srcWrap.innerHTML = "";
+  const isPre = S.kvKind === "prefill";
+  const srcOpts = [{key: "ref", label: "HF 参考"}];
+  if (isPre && S.attVkopPre) srcOpts.push({key: "vkop", label: "vkop 计算"});
+  srcOpts.forEach((o) => {
+    const b = el("button", {class: S.kvSrc === o.key ? "active" : ""}, o.label);
+    b.onclick = () => { S.kvSrc = o.key; renderKV(); };
+    srcWrap.append(b);
+  });
+  $("kv-step-wrap").classList.toggle("hidden", !isPre && !haveRef);
+
+  // heatmap
+  const heat = $("kv-heat"); heat.innerHTML = "";
+  let map = null, desc = "";
+  if (S.kvSrc === "vkop" && S.attVkopPre) {
+    map = S.attVkopPre.att_pre[S.kvLayer];
+    desc = "vkop: 使用 runtime dump 的 Q/K 张量与 attention_bias 重新计算 softmax(QKᵀ/√d + bias)";
+  } else if (S.attRef) {
+    let arr = null;
+    if (isPre) {
+      arr = S.attRef.att_pre || S.attRef.prefill || S.attRef.att_prefill || null;
+      if (!arr) {
+        // standalone attention_ref.json stores decode steps as d0..d7; prefill lives in attention_vkop_pre.json's source if present
+        // Try keys: "prefill" is absent in the built bundle, so derive from attVkopPre only if requested src=vkop
+      }
+      desc = "HF eager 参考（prefill, causal mask）";
+    } else {
+      const key = "d" + (S.kvStep - 1);
+      arr = S.attRef[key] || S.attRef["att_" + key];
+      desc = "HF eager 参考（decode 步 " + S.kvStep + "）";
+    }
+    if (arr) {
+      map = arr[S.kvLayer];
+      // decode attention is stored as [heads][L] (one query row); prefill as
+      // [heads][L][L]. Normalise to [heads][rows][cols].
+      if (map && map.length && Array.isArray(map[0]) && typeof map[0][0] === "number") map = map.map((h) => [h]);
+      desc += `, KV=${map && map[0] && map[0][0] ? map[0][0].length : "?"}`;
+    } else desc = "没有该步的 attention 数据";
+  }
+  const layer = map ? map[Math.min(S.kvHead, map.length - 1)] : null;
+  const L = layer && layer[0] ? layer[0].length : 0;
+  $("kv-attn-title").textContent = `Attention Map · ${desc}${layer ? " · Layer " + S.kvLayer + " · Head " + S.kvHead : ""}`;
+  if (layer && L) {
+    // aggregate max for color scale
+    let mx = 1e-9;
+    layer.forEach((r) => r.forEach((v) => { if (v > mx) mx = v; }));
+    const cell = isPre ? 8 : Math.max(6, Math.min(14, Math.floor(480 / L)));
+    const hm = el("div", {class: "heat attn", style: `grid-template-columns:repeat(${L},${cell}px)`});
+    const tpl = heatTemplate(5);
+    layer.forEach((r, ri) => r.forEach((v, ci) => {
+      const mn = Math.min(...r);
+      const i = el("i", {style: `width:${cell}px;height:${cell}px;background:${seqColor(v, tpl, mn, mx === mn ? mn + 1 : mx)}`});
+      i.title = `query ${ri} → key ${ci}: ${v.toFixed(4)}`;
+      hm.append(i);
+    }));
+    heat.append(hm);
+    $("kv-grad").style.background = `linear-gradient(90deg, ${tpl.map((c) => c).join(",")})`;
+    $("kv-grad-max").textContent = mx.toFixed(2);
+    $("kv-heat-note").textContent = `行 = query，列 = key；色阶按当前 head 的最小/最大概率归一化（序列 0 → ${mx.toFixed(3)}）。` +
+      (isPre && S.kvSrc === "vkop" ? " 与 HF 的余弦相关系数约 0.96（层 0），综合 0.40–0.57（数值偏差是本地制品的已知问题）。" : "");
+    if (!isPre && layer && layer[0]) {
+      const row = layer[0];
+      const top = row.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, 6);
+      $("kv-heat-note").textContent += `  本步 top-6 注意位置（token 索引:概率）: ` + top.map(([v, i]) => `${i}:${v.toFixed(2)}`).join("  ");
+    }
+  } else {
+    heat.append(el("div", {class: "small muted"}, "没有可显示的 attention 数据。"));
+  }
+
+  // KV chart: length + RMS per token
+  const chartDiv = $("kv-chart");
+  if (S.kv) {
+    const stepKey = isPre ? "pre_krms" : "pre_krms";
+    // layernorm of KV length: use pre_krms[28][23] etc; show KV rows and per-token K/V RMS for the chosen layer from prefill/pre
+    chartDiv.innerHTML = "";
+    if (isPre) {
+      const kr = (S.kv.pre_krms || [])[S.kvLayer] || [], vr = (S.kv.pre_vrms || [])[S.kvLayer] || [];
+      drawLineChart(chartDiv, [
+        {name: "K RMS", data: kr, color: seriesColor(0)},
+        {name: "V RMS", data: vr, color: seriesColor(1)},
+      ], {width: 340, height: 170, tip: "kv-tip", xLabel: (x) => x});
+      $("kv-note").textContent = `Prefill 后 KV cache 每行（token 位置）的 RMS（Layer ${S.kvLayer}，${kr.length} 行含 decode 新增，前 15 行为 prefill）。`;
+    } else {
+      const arr = (S.kv.dec_krms || [])[Math.max(0, S.kvStep - 1)] || [];
+      const arrV = (S.kv.dec_vrms || [])[Math.max(0, S.kvStep - 1)] || [];
+      drawLineChart(chartDiv, [
+        {name: "K RMS", data: arr, color: seriesColor(0)},
+        {name: "V RMS", data: arrV, color: seriesColor(1)},
+      ], {width: 340, height: 170, tip: "kv-tip", xLabel: (x) => "L" + x});
+      $("kv-note").textContent = `Decode 步 ${S.kvStep}: 每层新写入 token 的 K/V RMS（${arr.length} 层）。`;
+    }
+    // KV growth mini bars across phases
+    if (S.phases.length && S.kind === "llm") {
+      const kvWrap = el("div", {style: "display:flex;gap:2px;align-items:flex-end;height:46px;margin:6px 0"});
+      const maxKv = Math.max(1, ...S.phases.map((p) => p.kv_len || 0));
+      S.phases.forEach((p, i) => {
+        const b = el("div", {style: `flex:1;height:${Math.max(4, 100 * (p.kv_len || 0) / maxKv)}%;background:${i === (S.kvKind === "prefill" ? 0 : S.kvStep) ? colorVar("--series-2") : colorVar("--series-1")};border-radius:2px 2px 0 0;cursor:pointer`});
+        b.title = `${p.label} · KV ${p.kv_len ?? "—"}`;
+        b.onclick = () => { S.kvStep = i; renderKV(); };
+        kvWrap.append(b);
+      });
+      chartDiv.prepend(kvWrap);
+      chartDiv.prepend(el("div", {class: "small muted"}, `KV 长度随阶段增长（最大 ${maxKv} 行；点击柱切步）`));
+    }
+    if (S.phases.length) {
+      const p = S.kvKind === "prefill" ? S.phases[0] : S.phases.find((x) => x.kind === "decode" && x.index === S.kvStep);
+      if (p) $("kv-note").textContent += `  当前阶段 KV len = ${p.kv_len ?? "—"}（past_len=${p.past_len ?? "—"}）+ 1 · phase ${fmtMs(p.ms)}`;
+    }
+  } else {
+    chartDiv.innerHTML = '<div class="small muted">此 bundle 没有 KV 数据。</div>';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs / theme / resize
+// ---------------------------------------------------------------------------
+function switchTab(name) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".pane").forEach((p) => p.hidden = p.id !== "pane-" + name);
+  renderTab(name);
+}
+function renderTab(name) {
+  if (name === "overview") renderOverview();
+  else if (name === "replay") renderReplay();
+  else if (name === "timeline") renderTimeline();
+  else if (name === "detail") renderDetail();
+  else if (name === "kv") renderKV();
+}
+function renderAll() { renderTab("overview"); }
+
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchTab(t.dataset.tab)));
+$("theme-toggle").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme === "dark" || (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  root.dataset.theme = dark ? "light" : "dark";
+  renderAll();
+});
+$("rp-prev").addEventListener("click", () => { pauseReplay(); S.replay.nodeIdx = Math.max(0, S.replay.nodeIdx - 1); updateReplayNode(S.phases[S.phaseIdx], S.replay.nodeIdx); });
+$("rp-next").addEventListener("click", () => { pauseReplay(); S.replay.nodeIdx += 1; updateReplayNode(S.phases[S.phaseIdx], S.replay.nodeIdx); });
+$("rp-play").addEventListener("click", playReplay);
+$("rp-speed").addEventListener("change", () => {});
+$("dt-filter").addEventListener("input", () => { setTimeout(renderDetail, 150); });
+$("tl-table-toggle").addEventListener("click", () => {
+  const t = $("tl-table"); t.classList.toggle("hidden");
+  $("tl-table-toggle").textContent = t.classList.contains("hidden") ? "表格视图" : "隐藏表格";
+});
+init().catch((e) => { $("banner").textContent = "加载失败: " + e.message + " " + (e.stack||"").replace(/\n/g," | "); console.error(e); });
+</script>
+</body>
+</html>
