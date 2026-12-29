@@ -2612,14 +2612,19 @@ void VulkanDevice::initBufferDeviceAddress() {
         return;
     }
     // The core symbol is the 1.2 entry point; a 1.1 driver with only
-    // VK_KHR_buffer_device_address exports the KHR alias instead. Neither is
-    // in VulkanLib's assert-all list, so a missing one is a normal fallback.
-    auto &lib = VulkanLib::getVulkanLib();
+    // VK_KHR_buffer_device_address exports the KHR alias instead. Device-level
+    // commands must be queried through vkGetDeviceProcAddr: on Android 13's
+    // libvulkan.so the global dlsym entry point is a trampoline whose device
+    // dispatch slot (offset 0x508) is not populated until the device proc
+    // addr has resolved it, so calling the dlsym pointer SIGSEGVs at pc 0.
+    auto load = [this](const char *name) {
+        return vkGetDeviceProcAddr(logicalDevice_, name);
+    };
     auto fn = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
-        lib.get_proc_address("vkGetBufferDeviceAddress"));
+        load("vkGetBufferDeviceAddress"));
     if (!fn) {
         fn = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
-            lib.get_proc_address("vkGetBufferDeviceAddressKHR"));
+            load("vkGetBufferDeviceAddressKHR"));
     }
     if (!fn) {
         m_support_buffer_device_address_ = false;

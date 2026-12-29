@@ -98,7 +98,7 @@ class AppState(private val app: Context) {
     var tokPath by mutableStateOf(prefs.getString("tokenizer", File(modelsDir, "qwen3_vl.bin").absolutePath)!!)
     var visualPath by mutableStateOf(prefs.getString("visual", File(modelsDir, "visual.vkopbin").absolutePath)!!)
     var useVisual by mutableStateOf(prefs.getBoolean("useVisual", false))
-    var maxKvText by mutableStateOf(prefs.getString("maxKv", "auto")!!)
+    var maxKvText by mutableStateOf(prefs.getString("maxKv", "4096")!!)
     var kvKind by mutableStateOf(prefs.getString("kvKind", "auto")!!)
     var prefillChunk by mutableStateOf(prefs.getInt("prefillChunk", 512))
 
@@ -169,13 +169,18 @@ class AppState(private val app: Context) {
         val m = modelPath; val e = embedPath; val t = tokPath
         val v = if (useVisual) visualPath else ""
         val maxKvArg = maxKvText.trim().toIntOrNull() ?: 0
+        // "auto" on Android: the native 30%-of-heap rule picks ~20k rows
+        // (~2.35 GB of fp16 KV) on an 8 GB phone, which OOMs together with
+        // the 1.6 GB weights + 594 MB embed table. Cap the auto budget so a
+        // 4096-row window (~470 MB) is chosen unless overridden explicitly.
+        val kvBudget = if (maxKvArg <= 0) 512.0 else 0.0
         val chunk = prefillChunk
         val kind = kvKind
         worker.execute {
             try {
                 val eng = LlmEngine(
                     m, e, t, maxKv = maxKvArg, prefillChunk = chunk,
-                    contextLength = 0, kvBudgetMb = 0.0, kvKind = kind,
+                    contextLength = 0, kvBudgetMb = kvBudget, kvKind = kind,
                     kvWarm = "", kvDump = "", repetitionPenalty = 1.0f,
                     seed = 0, sampleTopK = 64, visualPath = v,
                 )

@@ -297,9 +297,13 @@ void VulkanBasePipeline::createDescriptorPool(bool update_after_bind) {
     descriptor_pool_create_info.poolSizeCount =
         static_cast<uint32_t>(pool_sizes.size());
     descriptor_pool_create_info.pPoolSizes = pool_sizes.data();
-    if (vkCreateDescriptorPool(m_device_, &descriptor_pool_create_info, nullptr,
-                               &m_descriptorPool_) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create descriptor pool!");
+    const VkResult pool_ret = vkCreateDescriptorPool(
+        m_device_, &descriptor_pool_create_info, nullptr, &m_descriptorPool_);
+    if (pool_ret != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create descriptor pool! vkret=" +
+                                 std::to_string(static_cast<int>(pool_ret)) +
+                                 " maxSets=" +
+                                 std::to_string(descriptor_pool_create_info.maxSets));
     }
 }
 
