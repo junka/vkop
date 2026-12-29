@@ -121,6 +121,11 @@
     border: 1px solid var(--border); border-radius: 7px; padding: 5px 11px;
   }
   header button:hover, .btn:hover { background: var(--surface-2); }
+  #theme-toggle {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 28px; padding: 0;
+  }
+  #theme-toggle svg { width: 15px; height: 15px; display: block; }
   .btn.primary {
     background: var(--series-1); color: #fff; border-color: transparent;
   }
@@ -269,12 +274,53 @@
     background: var(--surface-2); color: var(--text-primary);
     border: 1px solid var(--border); border-radius: 6px;
   }
+  .composer select {
+    font: inherit; font-size: 12.5px; padding: 3px 6px;
+    background: var(--surface-2); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 6px;
+  }
   .composer .spacer { flex: 1; }
   .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
   .file-btn {
     cursor: pointer; user-select: none;
   }
   .file-btn input[type="file"] { display: none; }
+  .attach-wrap { position: relative; display: inline-flex; }
+  .attach-wrap input[type="file"] { display: none; }
+  #attach-btn {
+    width: 28px; height: 28px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 18px; line-height: 1; border-radius: 50%;
+  }
+  #attach-menu {
+    position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 30;
+    min-width: 118px; padding: 4px;
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 9px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  }
+  #attach-menu[hidden] { display: none; }
+  #attach-menu .menu-item {
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    border: none; background: transparent; color: var(--text-primary);
+    font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+    padding: 6px 10px; border-radius: 6px;
+  }
+  #attach-menu .menu-item:hover { background: var(--surface-2); }
+  .att-file {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 8px; font-size: 12px;
+    color: var(--text-primary); max-width: 280px; flex: none;
+  }
+  .att-file .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+  .att-file .sz { color: var(--text-muted); font-size: 10.5px; }
+  .att-file button {
+    border: none; background: transparent; cursor: pointer; padding: 0 2px;
+    color: var(--text-muted); font-size: 14px; line-height: 16px;
+  }
+  .att-file button:hover { color: var(--text-primary); }
+  .msg-files { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+  .msg.user .msg-files { justify-content: flex-end; }
   .attachments {
     display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;
   }
@@ -485,7 +531,13 @@
   <span class="pill" id="hdr-img-pill" style="display:none">视觉 <b id="hdr-img">—</b></span>
   <span class="pill" id="hdr-gen-pill" style="display:none">生成 <b id="hdr-gen">—</b></span>
   <span class="spacer"></span>
-  <button id="theme-toggle" title="切换浅色/深色">主题</button>
+  <button id="theme-toggle" title="切换到深色" aria-label="切换到深色">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="4"/>
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+    </svg>
+  </button>
 </header>
 
 <main>
@@ -503,19 +555,35 @@
     </div>
     <div class="composer" id="composer">
       <div class="attachments" id="attachments"></div>
-      <textarea id="prompt" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可粘贴或拖入图片"></textarea>
+      <textarea id="prompt" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可粘贴或拖入图片/文件"></textarea>
       <div class="row">
-        <label class="btn file-btn" id="attach-btn" title="添加图片（也可直接粘贴或拖入）">
-          图片<input id="image-file" type="file" accept="image/*" multiple>
+        <span class="attach-wrap" id="attach-wrap">
+          <button class="btn" id="attach-btn" type="button" title="添加图片、文件或文件夹">+</button>
+          <div id="attach-menu" hidden>
+            <button type="button" class="menu-item" id="menu-image">图片</button>
+            <button type="button" class="menu-item" id="menu-file">文件</button>
+            <button type="button" class="menu-item" id="menu-dir">文件夹</button>
+          </div>
+          <input id="image-file" type="file" accept="image/*" multiple>
+          <input id="file-file" type="file" multiple>
+          <input id="dir-file" type="file" webkitdirectory multiple>
+        </span>
+        <span class="k" title="服务端 --max-output 决定单次回复的生成上限">max_tokens <b id="max-tokens">—</b></span>
+        <label>思考强度
+          <select id="think-level" title="越靠右，模型写出的推理过程越长">
+            <option value="0">关闭</option>
+            <option value="1">低</option>
+            <option value="2" selected>中</option>
+            <option value="3">高</option>
+            <option value="4">最高</option>
+          </select>
         </label>
-        <label>max_tokens <input id="max-tokens" type="number" min="1" max="32768" value="512"><span id="max-tokens-hint" class="k"></span></label>
-        <label>temperature <input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="默认"></label>
         <span class="spacer"></span>
         <button class="btn" id="clear-chat">清空对话</button>
         <button class="btn primary" id="send">发送</button>
         <button class="btn" id="stop" disabled>停止</button>
       </div>
-      <div class="hint">输入 token / 输出 token、首字延迟与解码速度在每条回复下方；右侧面板实时显示 KV 占用、显存、前缀缓存命中。图片需服务端启用视觉塔（--visual），上限 8 张 / 32 MB。</div>
+      <div class="hint">输入 token / 输出 token、首字延迟与解码速度在每条回复下方；右侧面板实时显示 KV 占用、显存、前缀缓存命中。图片需服务端启用视觉塔（--visual），上限 8 张 / 32 MB；文件/文件夹以文本形式加入消息（单文件 ≤ 256 KB）。</div>
     </div>
     </div>
 
@@ -667,18 +735,35 @@
 
   // ------------------------------------------------------------------ theme
   var root = document.documentElement;
+  var SUN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  var MOON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  function effectiveTheme() {
+    var cur = root.getAttribute("data-theme");
+    if (cur) return cur;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  function syncThemeIcon() {
+    var dark = effectiveTheme() === "dark";
+    var btn = $("theme-toggle");
+    btn.innerHTML = dark ? MOON_SVG : SUN_SVG;
+    var label = dark ? "切换到浅色" : "切换到深色";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
   try {
     var saved = localStorage.getItem("vkop-theme");
     if (saved) root.setAttribute("data-theme", saved);
   } catch (e) { /* private mode */ }
+  syncThemeIcon();
+  if (window.matchMedia) {
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) mq.addEventListener("change", syncThemeIcon);
+  }
   $("theme-toggle").addEventListener("click", function () {
-    var cur = root.getAttribute("data-theme");
-    if (!cur) {
-      cur = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    }
-    var next = cur === "dark" ? "light" : "dark";
+    var next = effectiveTheme() === "dark" ? "light" : "dark";
     root.setAttribute("data-theme", next);
     try { localStorage.setItem("vkop-theme", next); } catch (e) {}
+    syncThemeIcon();
     redrawCharts(lastStatus);
   });
 
@@ -694,7 +779,13 @@
   var imageSupported = false;
   var MAX_IMAGES = 8;
   var MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+  // Text files / folders the user attaches (read in the browser, folded into
+  // the user message as text so no server-side workspace is required).
+  var MAX_FILE_BYTES = 256 * 1024;
+  var MAX_FILES = 32;
+  var MAX_FILES_TOTAL_BYTES = 512 * 1024;
   var pendingImages = [];   // [{dataUrl, mediaType, dataB64, bytes, name}]
+  var pendingFiles = [];    // [{name, bytes, text}]  name is the relative path
 
   function scrollToBottom() {
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -705,7 +796,7 @@
     if (e && e.parentNode) e.parentNode.removeChild(e);
   }
 
-  function addUserMessage(text, images) {
+  function addUserMessage(text, images, files) {
     clearEmptyState();
     var wrap = el("div", "msg user");
     var bubble = el("div", "bubble");
@@ -718,6 +809,14 @@
         imgs.appendChild(img);
       });
       bubble.appendChild(imgs);
+    }
+    if (files && files.length) {
+      var box = el("div", "msg-files");
+      files.forEach(function (f) {
+        box.appendChild(el("span", "att-file",
+          f.name + " · " + fmtBytes(f.bytes)));
+      });
+      bubble.appendChild(box);
     }
     if (text) {
       var txt = el("div", null, text);
@@ -776,7 +875,22 @@
       chip.appendChild(el("div", "sz", fmtBytes(im.bytes)));
       box.appendChild(chip);
     });
-    $("attach-btn").style.display = imageSupported ? "" : "none";
+    pendingFiles.forEach(function (f, idx) {
+      var chip = el("div", "att-file");
+      var nm = el("span", "name", f.name);
+      nm.title = f.name;
+      chip.appendChild(nm);
+      chip.appendChild(el("span", "sz", fmtBytes(f.bytes)));
+      var rm = el("button", null, "×");
+      rm.type = "button";
+      rm.title = "移除";
+      rm.addEventListener("click", function () {
+        pendingFiles.splice(idx, 1);
+        renderAttachments();
+      });
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
   }
 
   function addFiles(files) {
@@ -801,9 +915,97 @@
     });
   }
 
-  $("image-file").addEventListener("change", function () {
-    addFiles(this.files);
-    this.value = "";   // allow picking the same file again
+  // ---- text file / folder attachments ----
+  // Read in the browser and prepend to the user message as text blocks the
+  // model can read; only UTF-8-looking files are accepted and each is bounded
+  // so a stray binary or huge log cannot blow up the prompt or the KV window.
+  function readTextFile(file, relName) {
+    return new Promise(function (resolve, reject) {
+      if (file.size > MAX_FILE_BYTES) {
+        reject(new Error("文件过大: " + relName + " " + fmtBytes(file.size) +
+                         "（上限 " + fmtBytes(MAX_FILE_BYTES) + "）"));
+        return;
+      }
+      var rd = new FileReader();
+      rd.onerror = function () { reject(new Error("读取失败: " + relName)); };
+      rd.onload = function () {
+        var text = String(rd.result || "");
+        if (text.indexOf("\u0000") >= 0) {
+          reject(new Error("跳过二进制文件: " + relName));
+          return;
+        }
+        resolve({name: relName, bytes: file.size, text: text});
+      };
+      rd.readAsText(file);
+    });
+  }
+
+  function addTextFiles(files) {
+    files = Array.prototype.slice.call(files || []);
+    if (!files.length) return;
+    if (pendingFiles.length + files.length > MAX_FILES) {
+      alert("一次最多 " + MAX_FILES + " 个文件");
+      files = files.slice(0, Math.max(0, MAX_FILES - pendingFiles.length));
+    }
+    var total = pendingFiles.reduce(function (s, f) { return s + f.bytes; }, 0);
+    Promise.all(files.map(function (f) {
+      var rel = f.webkitRelativePath || f.name || "file";
+      return readTextFile(f, rel).catch(function (e) {
+        alert(e.message || String(e));
+        return null;
+      });
+    })).then(function (list) {
+      list.forEach(function (f) {
+        if (!f) return;
+        if (total + f.bytes > MAX_FILES_TOTAL_BYTES) {
+          alert("附件总大小超过 " + fmtBytes(MAX_FILES_TOTAL_BYTES) + "，已跳过 " + f.name);
+          return;
+        }
+        total += f.bytes;
+        pendingFiles.push(f);
+      });
+      renderAttachments();
+    });
+  }
+
+  function fileInputConnect(id, isImage) {
+    var input = $(id);
+    input.addEventListener("change", function () {
+      if (isImage) addFiles(this.files);
+      else addTextFiles(this.files);
+      this.value = "";   // allow picking the same file again
+    });
+  }
+  fileInputConnect("image-file", true);
+  fileInputConnect("file-file", false);
+  fileInputConnect("dir-file", false);
+
+  var attachMenu = $("attach-menu");
+  function closeAttachMenu() { attachMenu.hidden = true; }
+  $("attach-btn").addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    attachMenu.hidden = !attachMenu.hidden;
+  });
+  $("menu-image").addEventListener("click", function () {
+    closeAttachMenu();
+    $("image-file").click();
+  });
+  $("menu-file").addEventListener("click", function () {
+    closeAttachMenu();
+    $("file-file").click();
+  });
+  $("menu-dir").addEventListener("click", function () {
+    closeAttachMenu();
+    $("dir-file").click();
+  });
+  document.addEventListener("click", function (ev) {
+    if (!attachMenu.hidden && !attachMenu.contains(ev.target) &&
+        ev.target !== $("attach-btn")) {
+      closeAttachMenu();
+    }
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && !attachMenu.hidden) closeAttachMenu();
   });
   promptEl.addEventListener("paste", function (ev) {
     var items = ev.clipboardData && ev.clipboardData.items;
@@ -822,7 +1024,6 @@
   });
   var composerEl = $("composer");
   composerEl.addEventListener("dragover", function (ev) {
-    if (!imageSupported) return;
     if (ev.dataTransfer && Array.prototype.indexOf.call(
           ev.dataTransfer.types || [], "Files") >= 0) {
       ev.preventDefault();
@@ -835,10 +1036,15 @@
   composerEl.addEventListener("drop", function (ev) {
     composerEl.classList.remove("dragover");
     var files = ev.dataTransfer && ev.dataTransfer.files;
-    if (files && files.length) {
-      ev.preventDefault();
-      addFiles(files);
+    if (!files || !files.length) return;
+    ev.preventDefault();
+    var imgs = [], texts = [];
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].type && files[i].type.indexOf("image/") === 0) imgs.push(files[i]);
+      else texts.push(files[i]);
     }
+    if (imgs.length) addFiles(imgs);
+    if (texts.length) addTextFiles(texts);
   });
 
   // ------------------------------------------------------------------ markdown
@@ -1332,15 +1538,24 @@
     if (generating) return;
     var text = promptEl.value.trim();
     var images = pendingImages.slice();
-    if (!text && !images.length) return;
+    var files = pendingFiles.slice();
+    if (!text && !images.length && !files.length) return;
     if (images.length && !imageSupported) {
       alert("当前服务端没有启用视觉塔（启动时加 --visual）");
       return;
     }
     promptEl.value = "";
     pendingImages = [];
+    pendingFiles = [];
     renderAttachments();
-    addUserMessage(text, images);
+    addUserMessage(text, images, files);
+    // Files are folded into the user turn as text so the model sees their
+    // path and contents; images stay Anthropic image blocks.
+    var fileText = files.map(function (f) {
+      return "### 文件: " + f.name + "\n```\n" + f.text.replace(/\s+$/, "") +
+        "\n```";
+    }).join("\n\n");
+    var promptText = fileText ? (text ? fileText + "\n\n" + text : fileText) : text;
     // History keeps Anthropic-shaped content blocks when images are present;
     // text-only turns stay a plain string (what Claude Code and the tests
     // already send).
@@ -1350,21 +1565,24 @@
                                         media_type: im.mediaType,
                                         data: im.dataB64}};
       });
-      if (text) content.push({type: "text", text: text});
+      if (promptText) content.push({type: "text", text: promptText});
       history.push({role: "user", content: content});
     } else {
-      history.push({role: "user", content: text});
+      history.push({role: "user", content: promptText});
     }
 
-    var maxTokens = parseInt($("max-tokens").value, 10) || 512;
-    var tempRaw = $("temperature").value;
+    // The output cap is the server's --max-output, not a client choice. Send
+    // it once the status snapshot has told us what it is; before that omit
+    // the field so the server falls back to its own default.
+    var maxTokens = parseInt($("max-tokens").textContent, 10) || 0;
+    var thinkLevel = parseInt($("think-level").value, 10) || 0;
     var body = {
       model: $("hdr-model").textContent || "vkop",
-      max_tokens: maxTokens,
       messages: history.slice(),
-      stream: true
+      stream: true,
+      thinking_level: thinkLevel
     };
-    if (tempRaw !== "") body.temperature = Number(tempRaw);
+    if (maxTokens > 0) body.max_tokens = maxTokens;
 
     var shell = addAssistantShell();
     setGenerating(true);
@@ -1496,9 +1714,6 @@
     }
   }
 
-  $("max-tokens").addEventListener("input", function () {
-    this.dataset.touched = "1";
-  });
   sendBtn.addEventListener("click", sendMessage);
   promptEl.addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1513,6 +1728,7 @@
     if (generating) return;
     history = [];
     pendingImages = [];
+    pendingFiles = [];
     renderAttachments();
     messagesEl.innerHTML = "";
     var empty = el("div", "empty");
@@ -1812,18 +2028,10 @@
     var model = st.model || {};
     $("hdr-model").textContent = model.id || "—";
     $("hdr-ctx").textContent = fmtNum(model.max_kv || 0) + " tok";
-    // The server clamps every request to model.max_output; mirror that in
-    // the composer so the user sees (and can pick) the real ceiling.
+    // The server clamps every request to model.max_output; this is a read-out
+    // of that ceiling, not a client-side setting.
     var cap = model.max_output || 0;
-    var mt = $("max-tokens");
-    if (cap > 0) {
-      if (!mt.dataset.touched) {
-        mt.max = String(cap);
-        mt.value = String(cap);
-      }
-      mt.title = "服务端上限 --max-output " + cap;
-      $("max-tokens-hint").textContent = "服务端上限 " + cap;
-    }
+    $("max-tokens").textContent = cap > 0 ? String(cap) : "—";
     if (s.device_name) {
       $("hdr-device-pill").style.display = "";
       $("hdr-device").textContent = s.device_name;

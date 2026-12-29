@@ -155,6 +155,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         var topP = 1.0f
         var repetitionPenalty = 1.0f
         var stream = false
+        var thinkLevel: Int? = null
         val messages = ArrayList<ChatMessage>()
         try {
             val req = JSONObject(body)
@@ -166,6 +167,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
             if (req.has("repetition_penalty")) {
                 repetitionPenalty = req.optDouble("repetition_penalty", 1.0).toFloat()
             }
+            if (req.has("thinking_level")) thinkLevel = req.optInt("thinking_level", 2)
             stream = req.optBoolean("stream", false)
             val arr = req.getJSONArray("messages")
             for (i in 0 until arr.length()) {
@@ -186,10 +188,11 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         val id = "chatcmpl-${ids.incrementAndGet()}"
         val created = System.currentTimeMillis() / 1000
         val params = LlmEngine.Params(maxNew, temperature, topK, topP, repetitionPenalty)
+        val prompt = if (thinkLevel != null) withThinkDirective(messages, thinkLevel) else messages
 
         if (!stream) {
             try {
-                val r = engine.generate(messages, params, null)
+                val r = engine.generate(prompt, params, null)
                 val msg = JSONObject()
                 msg.put("role", "assistant")
                 msg.put("content", r.text)
@@ -227,7 +230,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
         out.flush()
         val clientGone = booleanArrayOf(false)
         try {
-            val r = engine.generate(messages, params) { delta ->
+            val r = engine.generate(prompt, params) { delta ->
                 if (!clientGone[0]) {
                     try {
                         val d = JSONObject()

@@ -68,6 +68,31 @@ _LT, _GT = chr(60), chr(62)
 THINK_OPEN = _LT + "think" + _GT
 THINK_CLOSE = _LT + "/think" + _GT
 
+# Web UI's 思考强度: fixed 5 levels, appended to the system prompt as a
+# reasoning-depth directive. The 30B instruct model has no native thinking
+# toggle (its chat template ignores enable_thinking and it does not emit
+# <think> blocks itself), so the level steers how much the model writes.
+THINK_LEVELS = (
+    "直接给出最终答案，不要展开推理。",
+    "简要思考后作答，只写出关键步骤。",
+    "先分析问题，再分步骤作答。",
+    "请仔细思考并分步推理，给出完整清晰的推理过程和答案。",
+    "请非常深入地思考，从多个角度反复验证，写出详尽的推理过程和最终答案。",
+)
+
+
+def _think_directive(req):
+    """thinking_level (0..4) -> a system-prompt directive, or '' when absent."""
+    v = req.get("thinking_level")
+    if v is None:
+        return ""
+    try:
+        level = int(v)
+    except (TypeError, ValueError):
+        return ""
+    level = max(0, min(level, len(THINK_LEVELS) - 1))
+    return THINK_LEVELS[level]
+
 # Client telemetry lines that ride inside the system prompt. Claude Code sends
 # its build identity as the FIRST system block:
 #
@@ -628,6 +653,7 @@ def to_backend_messages(req, allow_images=False):
                if m.get("role") == "system"]
     parts = [_text_of(req.get("system"))] + hoisted
     parts.append(_tools_preamble(req.get("tools")))
+    parts.append(_think_directive(req))
     # Client build telemetry rides in the system text and changes on every
     # Claude Code upgrade; left as-is it invalidates the KV prefix ~22 tokens
     # in and costs a full cold prefill. See _stabilise_telemetry.
@@ -1566,6 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
                      {"context_window": self.backend.max_kv,
                       "max_output_tokens": self.max_output,
                       "sampling_defaults": sp or "greedy",
+                      "thinking_levels": ["off", "low", "medium", "high", "max"],
                       **({"max_images": MAX_IMAGES_PER_REQUEST,
                           "image_max_bytes": MAX_IMAGE_BYTES}
                          if getattr(self.backend, "images", False) else {})})]
@@ -1890,7 +1917,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _messages_locked(self, req, stream, msg_id, t0):
         model = req.get("model") or self.default_model
-        max_tokens = int(req.get("max_tokens") or 1024)
+        max_tokens = int(req.get("max_tokens") or self.max_output)
         stop_sequences = req.get("stop_sequences") or []
         try:
             msgs, max_tokens, trimmed = self._prepare(req, max_tokens)

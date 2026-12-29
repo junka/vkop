@@ -16,6 +16,33 @@ import kotlin.math.max
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
+/** 思考强度：5 个固定档位，映射成 system prompt 末尾的一句推理深度指令。
+ *  与桌面 llm/server/anthropic_server.py 的 THINK_LEVELS 保持一致。 */
+object ThinkLevels {
+    val labels = listOf("关闭", "低", "中", "高", "最高")
+    private val directives = listOf(
+        "直接给出最终答案，不要展开推理。",
+        "简要思考后作答，只写出关键步骤。",
+        "先分析问题，再分步骤作答。",
+        "请仔细思考并分步推理，给出完整清晰的推理过程和答案。",
+        "请非常深入地思考，从多个角度反复验证，写出详尽的推理过程和最终答案。",
+    )
+    fun label(level: Int): String = labels[level.coerceIn(0, labels.size - 1)]
+    fun directive(level: Int): String = directives[level.coerceIn(0, directives.size - 1)]
+}
+
+/** Prepend the thinking directive to a message list. If the history already
+ *  starts with a system turn the directive is appended to it (the chat
+ *  template only renders messages[0] as the system prompt). */
+fun withThinkDirective(messages: List<ChatMessage>, level: Int): List<ChatMessage> {
+    val d = ThinkLevels.directive(level)
+    if (messages.isNotEmpty() && messages[0].role == "system") {
+        val head = messages[0]
+        return listOf(ChatMessage.text("system", head.text + "\n\n" + d)) + messages.drop(1)
+    }
+    return listOf(ChatMessage.text("system", d)) + messages
+}
+
 /** One completed or in-flight request, shown in the dashboard table. */
 data class RequestRow(
     val at: Long,
@@ -97,7 +124,7 @@ class AppState(private val app: Context) {
     var generating by mutableStateOf(false)
     var prompt by mutableStateOf("")
     var maxTokensText by mutableStateOf(prefs.getString("maxTokens", "512")!!)
-    var temperatureText by mutableStateOf(prefs.getString("temperature", "")!!)
+    var thinkLevel by mutableStateOf(prefs.getInt("thinkLevel", 2))
     var maxOutputCap by mutableStateOf(1024)
     val pendingImages = mutableStateListOf<PendingImage>()
 
@@ -125,7 +152,7 @@ class AppState(private val app: Context) {
             .putBoolean("useVisual", useVisual)
             .putString("maxKv", maxKvText).putString("kvKind", kvKind)
             .putInt("prefillChunk", prefillChunk)
-            .putString("maxTokens", maxTokensText).putString("temperature", temperatureText)
+            .putString("maxTokens", maxTokensText).putInt("thinkLevel", thinkLevel)
             .apply()
     }
 
@@ -282,9 +309,8 @@ class AppState(private val app: Context) {
 
         generating = true
         val maxTokens = (maxTokensText.trim().toIntOrNull() ?: 512).coerceIn(1, max(1, maxOutputCap))
-        val temp = temperatureText.trim().toFloatOrNull() ?: 0.7f
-        val params = LlmEngine.Params(maxTokens, temp, 0, 0.95f, 1.0f)
-        val histSnapshot = history.toList()
+        val params = LlmEngine.Params(maxTokens, 0f, 0, 0.95f, 1.0f)
+        val histSnapshot = withThinkDirective(history.toList(), thinkLevel)
         val t0 = System.nanoTime()
         var firstAt: Long? = null
         var lastAt: Long? = null

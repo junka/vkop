@@ -67,7 +67,7 @@ adb push llm.vkopbin embed_tokens.bin qwen3_vl.bin \
 
 界面用 Jetpack Compose 重写，能力和操作对齐桌面 `llm/server/web_ui.html`：
 
-- **对话**：流式输出、`<think>` 思考过程折叠、Markdown 渲染（标题/列表/表格/代码块+复制/链接/引用/删除线）、`<tool_call>` 工具调用块、每条回复的输入/输出 token、TTFT、TPOT、KV 复用/新算、结束原因；`max_tokens` / `temperature` 输入框、发送/停止/清空对话；支持选图（≤8 张 / 32 MB，用 `visual.vkopbin`）。历史按模型原始流回显，保证 KV 前缀逐字节复用。
+- **对话**：流式输出、`<think>` 思考过程折叠、Markdown 渲染（标题/列表/表格/代码块+复制/链接/引用/删除线）、`<tool_call>` 工具调用块、每条回复的输入/输出 token、TTFT、TPOT、KV 复用/新算、结束原因；`max_tokens` 输入框与「思考强度」下拉（关闭/低/中/高/最高，映射成 system prompt 末尾的推理深度指令，与桌面 `web_ui.html` 一致）、发送/停止/清空对话；支持选图（≤8 张 / 32 MB，用 `visual.vkopbin`）。历史按模型原始流回显，保证 KV 前缀逐字节复用。
 - **状态**：引擎统计每 2 秒刷新（`kv_rows / max_kv` 占用条、设备堆/预算或显存、系统内存、KV 前缀命中率、解码速度、token 总计）、TTFT / TPOT 柱状图、模型状态与最近请求表。
 - **设置**：三个制品路径 + 视觉塔开关与路径、`max_kv` / `kv_kind` / `prefill_chunk`、加载/卸载模型，以及本地 HTTP 服务的 host/port 启停。
 
@@ -82,7 +82,7 @@ curl http://<手机IP>:8080/v1/chat/completions \
 ```
 
 接口与 `llm/server/anthropic_server.py` 的 OpenAI-compatible 子集对齐：
-- `POST /v1/chat/completions`：`messages`、`max_tokens`（或 `max_completion_tokens`）、`temperature`、`top_k`、`top_p`、`repetition_penalty`、`stream`（SSE，`data: {...}\n\n` 与 `data: [DONE]`）；非流式返回 `chat.completion` + `usage`。
+- `POST /v1/chat/completions`：`messages`、`max_tokens`（或 `max_completion_tokens`）、`temperature`、`thinking_level`（0–4，可选，追加 system 推理深度指令，同 `web_ui.html`）、`top_k`、`top_p`、`repetition_penalty`、`stream`（SSE，`data: {...}\n\n` 与 `data: [DONE]`）；非流式返回 `chat.completion` + `usage`。
 - `GET /v1/models`、`GET /health`（返回设备名与 KV 窗口）。
 - 同一时刻只处理一个生成（引擎单线程 + `synchronized`，HTTP 请求与 UI 共用同一引擎）。
 

@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -229,7 +231,7 @@ private fun Composer(state: AppState, colors: VkopColors, onAttach: () -> Unit) 
             }
             ParamField("max_tokens", state.maxTokensText, 64, colors) { state.maxTokensText = it }
             Text("上限 ${state.maxOutputCap}", fontSize = 11.sp, color = colors.textMuted)
-            ParamField("temperature", state.temperatureText, 58, colors) { state.temperatureText = it }
+            ThinkLevelPicker(state, colors)
             TextButton(onClick = { state.clearChat() }, enabled = !state.generating,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
                 Text("清空对话", fontSize = 12.5.sp, color = colors.textSecondary)
@@ -245,6 +247,30 @@ private fun Composer(state: AppState, colors: VkopColors, onAttach: () -> Unit) 
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 modifier = Modifier.height(34.dp)) {
                 Text("停止", fontSize = 12.5.sp, color = colors.textSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThinkLevelPicker(state: AppState, colors: VkopColors) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Row(Modifier.height(34.dp).clip(RoundedCornerShape(6.dp)).background(colors.surface2)
+                .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                .clickable { open = true }.padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+            Text("思考强度 ${ThinkLevels.label(state.thinkLevel)} ▾",
+                fontSize = 12.sp, color = colors.textPrimary)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            ThinkLevels.labels.forEachIndexed { i, name ->
+                DropdownMenuItem(text = { Text(name, fontSize = 12.5.sp) },
+                    onClick = {
+                        state.thinkLevel = i
+                        state.persistence()
+                        open = false
+                    })
             }
         }
     }
