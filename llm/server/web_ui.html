@@ -781,6 +781,21 @@
 
   // ------------------------------------------------------------------ chat
   var history = [];       // [{role, content: string | blocks}]
+  // Fixed system prompt injected into every request (the server merges it
+  // with its thinking-level directive and template preamble). Kept short: the
+  // sliding-window reserve below leaves room for it. The language rule is the
+  // last line on purpose: the model weights the tail of the system prompt
+  // most, and the 30B instruct model drifts into English mid-answer without
+  // it (formulas, code and long reasoning are the usual triggers).
+  var SYSTEM_PROMPT = "你是一个乐于助人的 AI 助手。\n" +
+    "语言规则：用户用中文提问时，最终回复必须全程使用简体中文；" +
+    "只允许代码、命令行、专有名词和变量名保留原文。不要在中途切换语言。";
+  // Appended to every user turn when the user wrote in Chinese, right before
+  // generation — the strongest place for the language constraint.
+  var ZH_REPLY_SUFFIX = "\n\n（请全程用简体中文回答，不要在回答过程中切换语言。）";
+  function hasCjk(s) {
+    return /[\u4e00-\u9fff]/.test(s || "");
+  }
   var generating = false;
   var abortController = null;
 
@@ -832,7 +847,9 @@
   // Cheap upper bound (1 UTF-8 byte >= 1 BPE token), same constants as the
   // server's token_upper_bound: fixed template + per-turn overhead + bytes.
   function historyUpperBound(msgs) {
-    var n = 128;
+    // Include the fixed system prompt bytes; the server appends its thinking
+    // directive and template preamble on top (covered by the send reserve).
+    var n = 128 + new TextEncoder().encode(SYSTEM_PROMPT).length;
     for (var i = 0; i < msgs.length; i++) {
       n += 16 + new TextEncoder().encode(msgTextOf(msgs[i])).length + 9;
     }
@@ -1666,6 +1683,7 @@
         headers: {"content-type": "application/json"},
         body: JSON.stringify({
           model: $("hdr-model").textContent || "vkop",
+          system: SYSTEM_PROMPT,
           messages: messages
         })
       });
@@ -1709,6 +1727,12 @@
         "\n```";
     }).join("\n\n");
     var promptText = fileText ? (text ? fileText + "\n\n" + text : fileText) : text;
+    // If the user wrote Chinese (or attached Chinese files), repeat the
+    // language rule at the very end of the turn so it sits next to the
+    // generation point.
+    if (hasCjk(text) || (files.length && hasCjk(promptText))) {
+      promptText = promptText + ZH_REPLY_SUFFIX;
+    }
 
     // Single-message input limit: one message may use at most
     // max_kv - max_output tokens. Checked before the composer is consumed, so
@@ -1759,11 +1783,11 @@
     // Sliding window: the whole request must fit max_kv - max_output. The
     // single message already passed its own check above, so after dropping
     // the oldest rounds something always remains. The reserve leaves room for
-    // the server-side system directive and template overhead our byte bound
+    // the server-side thinking directive and template overhead our byte bound
     // does not see.
     var trimmedCount = 0;
     if (maxKvLimit > 0) {
-      var reserve = 128;
+      var reserve = 256;
       var histBudget = Math.max(1, maxKvLimit - maxOutputLimit - reserve);
       var removedHistory = dropOldHistory(histBudget);
       if (removedHistory > 0) {
@@ -1781,6 +1805,7 @@
     var thinkLevel = parseInt($("think-level").value, 10) || 0;
     var body = {
       model: $("hdr-model").textContent || "vkop",
+      system: SYSTEM_PROMPT,
       messages: history.slice(),
       stream: true,
       thinking_level: thinkLevel

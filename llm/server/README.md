@@ -126,7 +126,22 @@ CLAUDE_CODE_MAX_OUTPUT_TOKENS=256 CLAUDE_CONFIG_DIR=/tmp/cccfg claude
 ```
 
 窗口不够时服务端会先把 `max_tokens` 截到剩余空间，再按轮次从最旧的历史开始裁剪；
-真正装不下的 prompt 才报 `context_overflow`。
+真正装不下的 prompt 才报错（HTTP 层把引擎的 `context_overflow` 改写成 Claude Code
+能识别的 `prompt is too long: N tokens > M maximum`，触发它的 reactive compact）。
+
+### 与 Claude Code 的其它兼容点
+
+- **`/context`**：不需要后端改动。CC 发的是 `POST /v1/messages/count_tokens?beta=true`
+  （带 system / tools），服务端用真实 tokenizer 计数并返回 `{input_tokens}`，实测能正确
+  显示 `11.4k / 57.3k (20%)` 的分项用量。
+- **`/compact` / auto-compact**：CC 自己发一个带 "CRITICAL: Respond with TEXT ONLY /
+  detailed summary of the conversation" 的普通请求；服务端识别后放宽输出上限到
+  `min(请求值, max_kv − prompt − 1)` 且不裁旧轮次（见 `_prepare_compact`）。
+- **`HEAD /api/hello`**：CC 首次请求前的探测，返回 200（之前 404）。
+- **`/v1/models`**：条目同时带 Anthropic Models API 的 `max_input_tokens`（= KV 窗口）
+  和 `max_tokens`（= 输出上限），另保留原有的 `vkop.context_window` / `max_output_tokens`。
+  CC 的 gateway 模型发现（`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`）会过滤掉
+  名字不以 `claude` 开头的模型，所以用自定义名字时仍需 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`。
 
 ## KV cache 精度（fp8 e4m3）
 

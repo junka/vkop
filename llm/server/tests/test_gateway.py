@@ -321,10 +321,49 @@ def test_compact_output_cap():
         s.shutdown()
 
 
+def test_cc_compat():
+    """Claude Code compatibility points: HEAD /api/hello, the engine's
+    context_overflow wording (reactive compact matches "prompt is too long"),
+    and the Anthropic-shaped model fields."""
+    llm = FakeLLM(max_kv=4096)
+    srv = serve(llm, max_output=512)
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+    c.request("HEAD", "/api/hello")
+    r = c.getresponse()
+    r.read()
+    check("HEAD /api/hello -> 200", r.status == 200, r.status)
+    code, body = get(srv, "/v1/models")
+    d = body["data"][0]
+    check("models carry Anthropic-shaped limits",
+          d.get("max_input_tokens") == 4096 and d.get("max_tokens") == 512, d)
+    h = m.Handler.__new__(m.Handler)
+    msg = h._overflow_message(RuntimeError(
+        "context_overflow: prompt is 60009 tokens, which fills the 57344-row "
+        "KV window; raise --max-kv or shorten the conversation"))
+    check("context_overflow maps to CC's prompt-too-long wording",
+          msg == "prompt is too long: 60009 tokens > 57344 maximum", msg)
+    check("unrelated errors pass through unchanged",
+          h._overflow_message(RuntimeError("other failure")) == "other failure")
+
+    class OverflowLLM(FakeLLM):
+        def generate(self, msgs, max_new, rid="0", sample=None):
+            raise RuntimeError("context_overflow: prompt is 5000 tokens, "
+                               "which fills the 4096-row KV window")
+    llm2 = OverflowLLM(max_kv=4096)
+    srv2 = serve(llm2, max_output=512)
+    code, body = post(srv2, "/v1/messages", REQ)
+    err = json.loads(body).get("error", {})
+    check("overflow error body says prompt is too long",
+          code == 500 and "prompt is too long" in err.get("message", ""), body)
+    srv.shutdown()
+    srv2.shutdown()
+
+
 for fn in (test_count_skipped_when_bound_fits, test_upper_bound_is_an_upper_bound,
            test_trim_does_not_double_count_max_tokens,
            test_stream_keepalive_while_queued, test_models_and_sampling_defaults,
-           test_compact_output_cap, test_video_limits_configurable):
+           test_compact_output_cap, test_cc_compat,
+           test_video_limits_configurable):
     fn()
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

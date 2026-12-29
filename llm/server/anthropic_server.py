@@ -1596,12 +1596,18 @@ class Handler(BaseHTTPRequestHandler):
 
         def entry(mid, name, caps, limits):
             st = status.get(name, {})
-            return {"id": mid, "type": "model", "object": "model",
-                    "display_name": mid, "created_at": _STARTED_AT,
-                    "capabilities": caps,
-                    "vkop": {**limits,
-                             **{k: st[k] for k in ("resident", "busy", "waiting")
-                                if k in st}}}
+            out = {"id": mid, "type": "model", "object": "model",
+                   "display_name": mid, "created_at": _STARTED_AT,
+                   "capabilities": caps,
+                   "vkop": {**limits,
+                            **{k: st[k] for k in ("resident", "busy", "waiting")
+                               if k in st}}}
+            # Anthropic Models API names, for clients that read the standard
+            # shape (max_input_tokens = context window, max_tokens = output).
+            if "context_window" in limits:
+                out["max_input_tokens"] = limits["context_window"]
+                out["max_tokens"] = limits.get("max_output_tokens", 0)
+            return out
 
         sp = {k: v for k, v in self.sampling.items() if v is not None}
         caps = ["messages", "streaming", "tools", "count_tokens"]
@@ -1699,6 +1705,24 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"type": "error",
                           "error": {"type": err_type, "message": message}})
 
+    @staticmethod
+    def _overflow_message(e):
+        """Engine `context_overflow: ...` -> the shape Claude Code recognises.
+
+        CC's reactive compact watches the error text for "prompt is too long"
+        (optionally followed by `\\d+ tokens > \\d+`); an unrecognised message
+        just fails the turn.  Re-word it so CC can compact and retry.
+        """
+        msg = str(e)
+        if not msg.startswith("context_overflow"):
+            return msg
+        # "context_overflow: prompt is 60009 tokens, which fills the 57344-row KV window; ..."
+        import re as _re
+        mm = _re.search(r"prompt is (\d+) tokens.*?(\d+)-row KV window", msg)
+        if mm:
+            return f"prompt is too long: {mm.group(1)} tokens > {mm.group(2)} maximum"
+        return "prompt is too long"
+
     def _read_json(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
@@ -1716,7 +1740,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         code = 200 if self._path_only() in (
-            "/health", "/healthz", "/", "/ui", "/web", "/api/status") else 404
+            "/health", "/healthz", "/", "/ui", "/web", "/api/status",
+            "/api/hello") else 404
         self.send_response(code)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -2076,7 +2101,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 writer.event("error", {"type": "error",
                                        "error": {"type": "api_error",
-                                                 "message": str(e)}})
+                                                 "message": self._overflow_message(e)}})
             except OSError:
                 pass
         finally:
@@ -2137,7 +2162,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._log_req(msg_id, False, t0, t_first, input_tokens, out_tokens,
                           None, trimmed, error=str(e), t_last=t_last)
-            self._error(500, "api_error", str(e))
+            self._error(500, "api_error", self._overflow_message(e))
             return
 
         writer.finish(reason, out_tokens)
