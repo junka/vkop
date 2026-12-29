@@ -159,6 +159,14 @@
     flex: 1; overflow-y: auto; padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
+  #chat-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #jump-bottom {
+    position: absolute; right: 18px; bottom: 12px; z-index: 20;
+    display: none; font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    background: var(--surface-1); border: 1px solid var(--border);
+    color: var(--text-secondary); box-shadow: var(--shadow); cursor: pointer;
+  }
+  #jump-bottom:hover { color: var(--text-primary); }
   .empty {
     margin: auto; text-align: center; color: var(--text-muted); padding: 40px 20px;
   }
@@ -547,11 +555,14 @@
       <button class="tab" id="tab-gen" role="tab" aria-selected="false" hidden>生成</button>
     </div>
     <div class="tab-pane" id="pane-chat">
+    <div id="chat-wrap">
     <div id="messages">
       <div class="empty" id="empty-state">
         <h2>vkop 本地对话</h2>
         <div>消息通过 <code>/v1/messages</code> 流式返回，支持思考过程。</div>
       </div>
+    </div>
+    <button id="jump-bottom" type="button" title="滚动到最新消息">↓ 最新</button>
     </div>
     <div class="composer" id="composer">
       <div class="attachments" id="attachments"></div>
@@ -569,6 +580,7 @@
           <input id="dir-file" type="file" webkitdirectory multiple>
         </span>
         <span class="k" title="服务端 --max-output 决定单次回复的生成上限">max_tokens <b id="max-tokens">—</b></span>
+        <span class="k" title="单次输入上限 = 上下文窗口 − 输出上限；超长的消息在发送前就会被拦下">输入上限 <b id="input-limit">—</b></span>
         <label>思考强度
           <select id="think-level" title="越靠右，模型写出的推理过程越长">
             <option value="0">关闭</option>
@@ -786,10 +798,103 @@
   var MAX_FILES_TOTAL_BYTES = 512 * 1024;
   var pendingImages = [];   // [{dataUrl, mediaType, dataB64, bytes, name}]
   var pendingFiles = [];    // [{name, bytes, text}]  name is the relative path
+  // Live limits from /api/status: the KV window and the output cap. One user
+  // message may use at most (max_kv - max_output) tokens, checked before send
+  // with /v1/messages/count_tokens.
+  var maxKvLimit = 0;
+  var maxOutputLimit = 0;
+  var checkingInput = false;
 
-  function scrollToBottom() {
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+  // ---- sliding window over the chat history ----
+  // The server (trim_to_window) would drop the oldest rounds itself, silently
+  // and only after the request arrives. The web UI does the same cut here,
+  // before sending: the oldest user+assistant pairs are removed until the
+  // whole request fits, and the bubble is removed from the panel with a
+  // notice so the user sees which turns are no longer in context. The pair
+  // rule matches the server's: never start on an assistant turn.
+  var trimmedNoticeEl = null;
+  function msgTextOf(m) {
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content.map(function (b) {
+        if (!b) return "";
+        if (b.type === "text") return b.text || "";
+        if (b.type === "thinking") return b.thinking || "";
+        return "";
+      }).join("");
+    }
+    return "";
   }
+  function msgHasImage(m) {
+    return Array.isArray(m.content) &&
+      m.content.some(function (b) { return b && b.type === "image"; });
+  }
+  // Cheap upper bound (1 UTF-8 byte >= 1 BPE token), same constants as the
+  // server's token_upper_bound: fixed template + per-turn overhead + bytes.
+  function historyUpperBound(msgs) {
+    var n = 128;
+    for (var i = 0; i < msgs.length; i++) {
+      n += 16 + new TextEncoder().encode(msgTextOf(msgs[i])).length + 9;
+    }
+    return n;
+  }
+  // Drop the oldest rounds from `history` until the upper bound fits `budget`.
+  // Returns how many messages were removed (0 when nothing needed to go).
+  function dropOldHistory(budget) {
+    var removed = 0;
+    if (budget <= 0) return 0;
+    while (history.length > 2 && historyUpperBound(history) > budget) {
+      // Prefer removing a user+assistant pair so the history still starts on
+      // a user turn (the server refuses / reorganises otherwise).
+      var cut = 1;
+      if (history[0].role === "user" && history.length > 1 &&
+          history[1].role === "assistant") {
+        cut = 2;
+      }
+      history.splice(0, cut);
+      removed += cut;
+    }
+    return removed;
+  }
+  function showTrimmedNotice(removed) {
+    if (trimmedNoticeEl) trimmedNoticeEl.remove();
+    clearEmptyState();
+    var box = el("div", "msg assistant");
+    var bubble = el("div", "bubble",
+      "已超出上下文窗口，最早的 " + removed + " 条消息已从本次请求中裁掉（仅保留最近对话）。" +
+      "点「清空对话」可重新开始。");
+    bubble.style.color = "var(--text-secondary)";
+    bubble.style.fontSize = "12px";
+    box.appendChild(bubble);
+    messagesEl.appendChild(box);
+    trimmedNoticeEl = box;
+    scrollToBottom();
+  }
+
+  // ---- auto-scroll: stick to the bottom only while the user is already
+  // there. Once they scroll up to read earlier messages, new content must
+  // not yank them back down; a "↓ 最新" button appears and jumps back.
+  var stickToBottom = true;
+  var SCROLL_STICK_PX = 48;
+  function isNearBottom() {
+    return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight <= SCROLL_STICK_PX;
+  }
+  function updateJumpButton() {
+    $("jump-bottom").style.display = isNearBottom() ? "none" : "";
+  }
+  function scrollToBottom(force) {
+    if (!force && !stickToBottom) return;
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateJumpButton();
+  }
+  messagesEl.addEventListener("scroll", function () {
+    stickToBottom = isNearBottom();
+    updateJumpButton();
+  });
+  $("jump-bottom").addEventListener("click", function () {
+    stickToBottom = true;
+    scrollToBottom(true);
+  });
 
   function clearEmptyState() {
     var e = $("empty-state");
@@ -824,7 +929,10 @@
     }
     wrap.appendChild(bubble);
     messagesEl.appendChild(wrap);
-    scrollToBottom();
+    // A new user message always comes with the user's own send: follow it
+    // even if they had scrolled up to read.
+    stickToBottom = true;
+    scrollToBottom(true);
   }
 
   // ---- image attachments (file picker, paste, drag & drop) ----
@@ -1534,8 +1642,58 @@
     }
   }
 
+  async function countInputTokens(promptText, images) {
+    // Count the message exactly as it will be sent, using the server's own
+    // tokenizer (POST /v1/messages/count_tokens, host-only COUNT round trip).
+    var content;
+    if (images.length) {
+      content = images.map(function (im) {
+        return {type: "image", source: {type: "base64",
+                                        media_type: im.mediaType,
+                                        data: im.dataB64}};
+      });
+      if (promptText) content.push({type: "text", text: promptText});
+    } else {
+      content = promptText;
+    }
+    return countMessagesTokens([{role: "user", content: content}]);
+  }
+
+  async function countMessagesTokens(messages) {
+    try {
+      var resp = await fetch("/v1/messages/count_tokens", {
+        method: "POST",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify({
+          model: $("hdr-model").textContent || "vkop",
+          messages: messages
+        })
+      });
+      if (!resp.ok) return null;
+      var data = await resp.json();
+      return typeof data.input_tokens === "number" ? data.input_tokens : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Remove the oldest `count` chat bubbles from the panel (skipping the trim
+  // notice). Called after dropOldHistory() so the visible transcript matches
+  // what is actually sent to the model.
+  function removeOldBubbles(count) {
+    var removed = 0;
+    var nodes = Array.prototype.slice.call(messagesEl.children);
+    for (var i = 0; i < nodes.length && removed < count; i++) {
+      var n = nodes[i];
+      if (!n.classList || !n.classList.contains("msg")) continue;
+      if (n === trimmedNoticeEl) continue;
+      n.remove();
+      removed++;
+    }
+  }
+
   async function sendMessage() {
-    if (generating) return;
+    if (generating || checkingInput) return;
     var text = promptEl.value.trim();
     var images = pendingImages.slice();
     var files = pendingFiles.slice();
@@ -1544,11 +1702,6 @@
       alert("当前服务端没有启用视觉塔（启动时加 --visual）");
       return;
     }
-    promptEl.value = "";
-    pendingImages = [];
-    pendingFiles = [];
-    renderAttachments();
-    addUserMessage(text, images, files);
     // Files are folded into the user turn as text so the model sees their
     // path and contents; images stay Anthropic image blocks.
     var fileText = files.map(function (f) {
@@ -1556,9 +1709,40 @@
         "\n```";
     }).join("\n\n");
     var promptText = fileText ? (text ? fileText + "\n\n" + text : fileText) : text;
+
+    // Single-message input limit: one message may use at most
+    // max_kv - max_output tokens. Checked before the composer is consumed, so
+    // an over-long message stays in the box for editing. A byte-level BPE
+    // token is at least one byte, so byte length <= budget already fits; only
+    // longer messages (or ones carrying images) pay the exact COUNT.
+    if (maxKvLimit > 0) {
+      var budget = Math.max(0, maxKvLimit - maxOutputLimit);
+      var estBytes = new TextEncoder().encode(promptText).length;
+      if (budget <= 0 || estBytes > budget || images.length) {
+        checkingInput = true;
+        var n = null;
+        try {
+          n = await countInputTokens(promptText, images);
+        } finally {
+          checkingInput = false;
+        }
+        if (n !== null && (budget <= 0 || n > budget)) {
+          alert("输入过长：这条消息约 " + n + " tokens，超过单次输入上限 " +
+                budget + "（上下文 " + maxKvLimit + " − 输出上限 " +
+                maxOutputLimit + "）。请缩短消息或减少附件。");
+          return;
+        }
+      }
+    }
+
+    promptEl.value = "";
+    pendingImages = [];
+    pendingFiles = [];
+    renderAttachments();
     // History keeps Anthropic-shaped content blocks when images are present;
     // text-only turns stay a plain string (what Claude Code and the tests
     // already send).
+    var userMsg;
     if (images.length) {
       var content = images.map(function (im) {
         return {type: "image", source: {type: "base64",
@@ -1566,10 +1750,29 @@
                                         data: im.dataB64}};
       });
       if (promptText) content.push({type: "text", text: promptText});
-      history.push({role: "user", content: content});
+      userMsg = {role: "user", content: content};
     } else {
-      history.push({role: "user", content: promptText});
+      userMsg = {role: "user", content: promptText};
     }
+    history.push(userMsg);
+
+    // Sliding window: the whole request must fit max_kv - max_output. The
+    // single message already passed its own check above, so after dropping
+    // the oldest rounds something always remains. The reserve leaves room for
+    // the server-side system directive and template overhead our byte bound
+    // does not see.
+    var trimmedCount = 0;
+    if (maxKvLimit > 0) {
+      var reserve = 128;
+      var histBudget = Math.max(1, maxKvLimit - maxOutputLimit - reserve);
+      var removedHistory = dropOldHistory(histBudget);
+      if (removedHistory > 0) {
+        trimmedCount = removedHistory;
+        removeOldBubbles(removedHistory);
+      }
+      if (trimmedCount > 0) showTrimmedNotice(trimmedCount);
+    }
+    addUserMessage(text, images, files);
 
     // The output cap is the server's --max-output, not a client choice. Send
     // it once the status snapshot has told us what it is; before that omit
@@ -1729,6 +1932,7 @@
     history = [];
     pendingImages = [];
     pendingFiles = [];
+    trimmedNoticeEl = null;
     renderAttachments();
     messagesEl.innerHTML = "";
     var empty = el("div", "empty");
@@ -1737,8 +1941,9 @@
     var d = el("div", null, "消息通过 /v1/messages 流式返回，支持思考过程。");
     empty.appendChild(h); empty.appendChild(d);
     messagesEl.appendChild(empty);
+    stickToBottom = true;
+    updateJumpButton();
   });
-
   // ------------------------------------------------------------------ dashboard
   var lastStatus = null;
   var tooltip = $("tooltip");
@@ -2032,6 +2237,13 @@
     // of that ceiling, not a client-side setting.
     var cap = model.max_output || 0;
     $("max-tokens").textContent = cap > 0 ? String(cap) : "—";
+    // The same ceiling applies to one user message: the server trims old
+    // rounds but a single message bigger than max_kv - max_output would leave
+    // nothing to generate into. Send-time checks use these too.
+    maxKvLimit = model.max_kv || 0;
+    maxOutputLimit = cap;
+    var inCap = Math.max(0, maxKvLimit - maxOutputLimit);
+    $("input-limit").textContent = inCap > 0 ? fmtNum(inCap) : "—";
     if (s.device_name) {
       $("hdr-device-pill").style.display = "";
       $("hdr-device").textContent = s.device_name;

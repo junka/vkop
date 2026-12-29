@@ -45,6 +45,7 @@ class FakeLLM:
         self.max_kv = max_kv
         self.counts = 0
         self.samples = []
+        self.max_news = []
 
     def count(self, msgs, rid="0"):
         self.counts += 1
@@ -52,6 +53,7 @@ class FakeLLM:
 
     def generate(self, msgs, max_new, rid="0", sample=None):
         self.samples.append(sample)
+        self.max_news.append(max_new)
         yield ("tokens_in", 12)
         for piece in ("Hello", " world"):
             yield ("delta", piece)
@@ -122,6 +124,30 @@ def test_upper_bound_is_an_upper_bound():
               m.token_upper_bound(msgs) >= tokens + 2)
     check("CJK counts bytes, not characters",
           m.token_upper_bound([("user", "中文")]) >= 6)
+
+
+def test_trim_does_not_double_count_max_tokens():
+    """trim_to_window compares `prompt + max_tokens <= budget`, so the budget
+    is the whole KV window. Sizing it as `max_kv - max_tokens` subtracted the
+    output reserve twice and dropped the oldest round a full max_tokens early.
+    """
+    llm = FakeLLM(max_kv=4096)
+    srv = serve(llm, max_output=1024)
+    h = m.Handler.__new__(m.Handler)
+    h.backend = llm
+    h.max_output = 1024
+    # ~2400 tokens by the character heuristic beside 1024 output tokens: fits
+    # the 4096 window (2400 + 1024 <= 4096) but not the old double-subtracted
+    # budget (2400 + 1024 > 4096 - 1024).
+    req = {"messages": [
+        {"role": "user", "content": "word " * 1440},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "again"},
+    ]}
+    out, max_tokens, trimmed = h._prepare(req, 1024)
+    check("full window budget keeps the old rounds when they fit",
+          not trimmed and len(out) == 3, (trimmed, len(out)))
+    srv.shutdown()
 
 
 def test_stream_keepalive_while_queued():
@@ -228,9 +254,77 @@ def test_video_limits_configurable():
         check("max_steps enforced", True)
 
 
+def test_compact_output_cap():
+    # A normal request asking for 32000 is still clamped to --max-output.
+    llm = FakeLLM(max_kv=57344)
+    srv = serve(llm, max_output=512)
+    post(srv, "/v1/messages", dict(REQ, max_tokens=32000))
+    check("normal request clamped to max_output",
+          llm.max_news[-1] == 512, llm.max_news)
+    # A compact request is not clamped, but bounded by the room the prompt
+    # leaves: max_kv - prompt_tokens - 1.
+    compact = dict(REQ, max_tokens=32000, messages=[
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": [
+            {"type": "text",
+             "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. "
+                     "Produce a detailed summary of the conversation."}]},
+    ])
+    llm2 = FakeLLM(max_kv=2048)
+    srv2 = serve(llm2, max_output=512)
+    post(srv2, "/v1/messages", compact)
+    prompt = sum(len(t) for _, t in
+                 m.to_backend_messages(compact)) // 4 + 8
+    check("compact request exceeds max_output",
+          llm2.max_news[-1] > 512, llm2.max_news)
+    check("compact request bounded by max_kv - prompt - 1",
+          llm2.max_news[-1] == 2048 - prompt - 1,
+          (llm2.max_news, prompt))
+    check("compact detection works for block-list content",
+          m._is_compact_request(compact))
+    check("normal request is not compact", not m._is_compact_request(REQ))
+    # Prompt + 1024 > max_kv but prompt alone fits: keep every turn and shrink
+    # the output cap instead of trimming the history being summarized.
+    big = dict(compact, messages=[
+        {"role": "user", "content": "a" * 4000},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "detailed summary of the conversation"},
+    ])
+    llm3 = FakeLLM(max_kv=2000)
+    srv3 = serve(llm3, max_output=512)
+    h = m.Handler.__new__(m.Handler)
+    h.backend, h.max_output = llm3, 512
+    out, max_tokens, trimmed = h._prepare(big, 32000)
+    big_prompt = sum(len(t) for _, t in m.to_backend_messages(big)) // 4 + 8
+    check("large compact prompt keeps all turns",
+          not trimmed and len(out) == 3, (trimmed, len(out)))
+    check("large compact prompt gets a positive bounded cap",
+          0 < max_tokens < 1024 and max_tokens == 2000 - big_prompt - 1,
+          (max_tokens, big_prompt))
+    check("the large compact prompt would not fit a full 1024 reserve",
+          big_prompt + 1024 > 2000, big_prompt)
+    # Sanity: a normal request over budget still trims old rounds.
+    over = {"messages": [
+        {"role": "user", "content": "word " * 1000},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "again"},
+    ]}
+    llm4 = FakeLLM(max_kv=600)
+    srv4 = serve(llm4, max_output=512)
+    h2 = m.Handler.__new__(m.Handler)
+    h2.backend, h2.max_output = llm4, 512
+    out4, mt4, trimmed4 = h2._prepare(over, 512)
+    check("normal request over budget still trims",
+          trimmed4 and len(out4) < 3 and mt4 == 512, (trimmed4, len(out4), mt4))
+    for s in (srv, srv2, srv3, srv4):
+        s.shutdown()
+
+
 for fn in (test_count_skipped_when_bound_fits, test_upper_bound_is_an_upper_bound,
+           test_trim_does_not_double_count_max_tokens,
            test_stream_keepalive_while_queued, test_models_and_sampling_defaults,
-           test_video_limits_configurable):
+           test_compact_output_cap, test_video_limits_configurable):
     fn()
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

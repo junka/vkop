@@ -522,6 +522,25 @@ def _text_of(content):
     return "".join(p[1] for p in _content_parts(content, allow_images=False))
 
 
+# Claude Code's /compact is client-initiated: a normal /v1/messages whose last
+# user turn asks for a summary of the whole conversation. Only that turn is
+# inspected, and only for these exact instruction phrases, so an ordinary
+# request whose history quotes them is not mistaken for a compact.
+_COMPACT_MARKERS = (
+    "detailed summary of the conversation",
+    "CRITICAL: Respond with TEXT ONLY",
+)
+
+
+def _is_compact_request(req):
+    """True when the request is Claude Code's /compact summarisation."""
+    for msg in reversed(req.get("messages") or []):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            text = _text_of(msg.get("content"))
+            return any(p in text for p in _COMPACT_MARKERS)
+    return False
+
+
 def _tool_result_text(block):
     inner = block.get("content")
     if inner is None:
@@ -1800,6 +1819,8 @@ class Handler(BaseHTTPRequestHandler):
         allow_images = bool(getattr(self.backend, "images", False))
         msgs = to_backend_messages(req, allow_images=allow_images)
         has_images = any(_msg_has_image(m) for m in msgs)
+        if _is_compact_request(req):
+            return self._prepare_compact(msgs, has_images, max_tokens)
         # A client's max_tokens is a ceiling, not a target. Claude Code asks
         # for 32000 and treats a truncated reply as an error ("exceeded the
         # 32000 output token maximum"), so the safe shape is: honour a small
@@ -1807,7 +1828,10 @@ class Handler(BaseHTTPRequestHandler):
         # --max-output, which is what this hardware can actually finish.
         if max_tokens > self.max_output:
             max_tokens = self.max_output
-        budget = self.backend.max_kv - max_tokens
+        # trim_to_window itself compares `prompt + max_tokens <= budget`, so
+        # the budget is the whole KV window (--max-kv), not window - max_tokens
+        # (which double-counted the output reserve and dropped a round early).
+        budget = self.backend.max_kv
         trimmed = False
         if budget > 0:
             # The heuristic pass first: cheap, and it removes the obviously
@@ -1830,6 +1854,53 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 sys.stderr.write(f"[serve] exact recount failed ({e}); "
                                  "using the character estimate\n")
+        return msgs, max_tokens, trimmed
+
+    def _prepare_compact(self, msgs, has_images, max_tokens):
+        """/compact: keep the whole history and let the output reserve give way.
+
+        The request asks for a summary of the entire conversation, so trimming
+        the oldest turns here would discard exactly what is being summarized.
+        The summary can legitimately exceed --max-output, so max_tokens is
+        honoured up to the room the prompt leaves: the engine needs
+        max_kv - 1 - prompt > 0 rows of headroom (llm_engine.hpp generate()).
+        Only when the prompt alone fills the window are old turns dropped.
+        """
+        budget = self.backend.max_kv
+        if budget <= 0:
+            return msgs, max_tokens, False
+        # The byte upper bound cannot see how many vision tokens an image
+        # expands to, so an image history always goes through COUNT.
+        if not has_images and token_upper_bound(msgs) + max_tokens < budget:
+            sys.stderr.write(
+                f"[serve] compact request: output cap raised to {max_tokens}\n")
+            return msgs, max_tokens, False
+        try:
+            prompt = self.backend.count(msgs)
+        except Exception as e:
+            sys.stderr.write(f"[serve] compact prompt count failed ({e}); "
+                             "using the character estimate\n")
+            prompt = None
+        if prompt is not None and budget - prompt - 1 > 0:
+            max_tokens = min(max_tokens, budget - prompt - 1)
+            sys.stderr.write(
+                f"[serve] compact request: output cap raised to {max_tokens}\n")
+            return msgs, max_tokens, False
+        # The prompt alone fills the window (or its size is unknown): keep a
+        # small generation reserve and trim the oldest rounds as a last resort.
+        max_tokens = max(1, min(max_tokens, 256))
+        msgs, trimmed = trim_to_window(msgs, max_tokens, budget)
+        try:
+            if self.backend.count(msgs) + max_tokens > budget:
+                msgs, trimmed2 = trim_to_window(
+                    msgs, max_tokens, budget,
+                    count=lambda m: self.backend.count(m))
+                trimmed = trimmed or trimmed2
+        except Exception as e:
+            sys.stderr.write(f"[serve] compact recount failed ({e}); "
+                             "using the character estimate\n")
+        sys.stderr.write("[serve] compact prompt fills the KV window; "
+                         "history trimmed\n")
         return msgs, max_tokens, trimmed
 
     def _count_tokens(self, req):

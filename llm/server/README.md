@@ -405,6 +405,11 @@ chunk 是一轮，decode 每步一轮），`VKOP_SUBMITPROF_TOPN=N` 控制最慢
     text，模型直接看到路径和内容；文件夹选择会递归带上其中的文件（相对路径保留在
     `webkitRelativePath` 里）。
   - 顶栏显示 `视觉 N 图 / M tok`。
+- 上下文窗口（滑动窗口）：工具栏显示「输入上限 = max_kv − max_output」。单条消息超限时
+  发送前就用 `POST /v1/messages/count_tokens` 精确计数并拦下（保留输入框内容）；多轮
+  历史放不下时，前端按「user + assistant 成对」从最旧的轮次开始裁，对应的气泡从面板
+  移除，并显示一行裁掉了几条消息的提示。服务端 `_prepare` 仍有同样的兜底裁剪（例如
+  Claude Code 发来的请求）。
 - 当服务端启用了 `--image` 或 `--video` 时，对话区顶部多一个「生成」标签页（否则隐藏）：
   - 图片生成：提示词、尺寸、步数、张数、种子、`enhance` 复选；`POST /v1/images/generations`，
     结果图按张显示（带 seed 标注），并显示每步耗时与提示词缓存命中。
