@@ -1585,6 +1585,12 @@ struct Fallback {
     void *h3f8_qvtile = nullptr;
     void *h3f8_attn = nullptr;
     bool h3f8_cubin = false;
+    // fp8 x fp8 bf16 row-quant entries, loaded from the GEMM module `module`
+    // above (gemm_f16_swz.cu): the row quantizer and the bf16-output GEMM
+    // (plain and SwiGLU). Optional: an older blob leaves them null.
+    void *f8r_qrows = nullptr;
+    void *f8r_gemm = nullptr;
+    void *f8r_gemm_sw = nullptr;
 
     // ---- async handoff state (see gemm_tcgen05) -------------------------
     // A dedicated non-blocking CUDA stream, plus a bridge-owned exportable
@@ -1659,11 +1665,83 @@ void reclaim_pending(Fallback &f, CudaShim &s) {
 // activation buffers. Blocking the host on the oldest completion event costs
 // nothing on the Vulkan timeline: the segments this launch must wait on were
 // already submitted by the foreign-queue hook before encode() runs.
+//
+// H3 1080p (75904 rows, bf16 activations up to 2.2 GiB): a record pins the
+// MatMul's [M,N] output and [M,K] input beside the row-quant scratch, so on
+// the 20.5 GiB Ada card 3 in flight already grew the activation pool to
+// ~19.4 GiB used and 4 failed to allocate the next 2.2 GiB output. The launch
+// count alone cannot tell a decode step (tiny operands) from a 75k-row
+// prefill, so after the count cap a pinned-byte budget bounds the in-flight
+// set instead: a record's bytes are the unique (root allocation, offset)
+// buffers it retains. Small launches keep the 8-deep pipeline; H3 prefill
+// settles at one or two in flight. VKOP_CUDA_PENDING_MAX (count) and
+// VKOP_CUDA_PENDING_MB (MiB budget) override the defaults.
 constexpr size_t kMaxPendingLaunches = 8;
+// 4 GiB measured on b3: the fp8-row 1080p body holds ~16.3 GiB steady and
+// completes the step (6 GiB and count-only cap 4 both OOM on the next 2.2 GiB
+// swiglu output; 4 GiB costs ~0.05 s against the 2-deep count cap).
+constexpr size_t kMaxPendingPinnedBytes = size_t(4) << 30;
+size_t max_pending_launches() {
+    static const size_t v = [] {
+        const char *e = std::getenv("VKOP_CUDA_PENDING_MAX");
+        const int n = e ? std::atoi(e) : 0;
+        return n > 0 ? static_cast<size_t>(n) : kMaxPendingLaunches;
+    }();
+    return v;
+}
+size_t max_pending_pinned_bytes() {
+    static const size_t v = [] {
+        const char *e = std::getenv("VKOP_CUDA_PENDING_MB");
+        const long long n = e ? std::atoll(e) : 0;
+        return n > 0 ? static_cast<size_t>(n) << 20 : kMaxPendingPinnedBytes;
+    }();
+    return v;
+}
+// Device bytes a pending record pins: unique (root buffer, byte offset)
+// windows, counted once (a view and its root, or two aliases of one window,
+// pin the same bytes).
+size_t pending_pinned_bytes(const Fallback::Pending &p) {
+    const void *roots[12];
+    VkDeviceSize offs[12], sizes[12];
+    int n = 0;
+    size_t total = 0;
+    for (const auto &b : p.bufs) {
+        if (!b) continue;
+        auto root = b;
+        while (root->parent()) root = root->parent();
+        const void *rp = root.get();
+        const VkDeviceSize off = b->abs_offset();
+        const VkDeviceSize sz = b->getSize();
+        int hit = -1;
+        for (int i = 0; i < n; ++i)
+            if (roots[i] == rp && offs[i] == off) {
+                hit = i;
+                break;
+            }
+        if (hit >= 0) {
+            if (sz > sizes[hit]) {
+                total += static_cast<size_t>(sz - sizes[hit]);
+                sizes[hit] = sz;
+            }
+            continue;
+        }
+        roots[n] = rp;
+        offs[n] = off;
+        sizes[n] = sz;
+        ++n;
+        total += static_cast<size_t>(sz);
+    }
+    return total;
+}
 void bound_pending(Fallback &f, CudaShim &s) {
     if (!s.event_synchronize)
         return;
-    while (f.pending.size() >= kMaxPendingLaunches) {
+    const size_t cap = max_pending_launches();
+    const size_t budget = max_pending_pinned_bytes();
+    size_t pinned = 0;
+    for (const auto &p : f.pending) pinned += pending_pinned_bytes(p);
+    while (!f.pending.empty() &&
+           (f.pending.size() >= cap || pinned > budget)) {
         void *ev = f.pending.front().event;
         if (s.event_synchronize(ev) != 0)
             break;
@@ -1671,6 +1749,8 @@ void bound_pending(Fallback &f, CudaShim &s) {
         // Guard against an event that queries complete but was not reclaimed.
         if (!f.pending.empty() && f.pending.front().event == ev)
             break;
+        pinned = 0;
+        for (const auto &p : f.pending) pinned += pending_pinned_bytes(p);
     }
 }
 
@@ -2347,6 +2427,16 @@ Fallback *fallback_for(VulkanDevice *dev) {
     // bf16 sibling is optional (a build could omit it); leave null on failure.
     if (s.module_get_function(&f.fn_bf16, f.module, "vkop_gemm_bf16_swz") != 0)
         f.fn_bf16 = nullptr;
+    // fp8 x fp8 bf16 row-quant entries (optional, same GEMM module).
+    if (s.module_get_function(&f.f8r_qrows, f.module,
+                              "vkop_gemm_f8_quant_rows") != 0)
+        f.f8r_qrows = nullptr;
+    if (s.module_get_function(&f.f8r_gemm, f.module,
+                              "vkop_gemm_e4m3x8_bf16_swz") != 0)
+        f.f8r_gemm = nullptr;
+    if (s.module_get_function(&f.f8r_gemm_sw, f.module,
+                              "vkop_gemm_e4m3x8_bf16_swiglu_swz") != 0)
+        f.f8r_gemm_sw = nullptr;
     // tcgen05 module: OPTIONAL and independent of the cp.async one above. It is
     // a CUBIN (the PTX JIT rejects tcgen05), so it only exists in a build whose
     // CUDA arch step targeted sm_100a/sm_101a, and it only loads on hardware
@@ -3066,7 +3156,229 @@ bool attn_h3f8_fallback(VulkanDevice *dev, const AttnH3F8 &a,
     return done;
 }
 
-// ---- tcgen05 (Blackwell UMMA) route --------------------------------------
+// ---- fp8 x fp8 bf16 row-quant GEMM (--matmul-quant fp8row448) ------------
+namespace {
+constexpr int kF8QuantThreads = 256;
+} // namespace
+
+bool gemm_f8x8_bf16_available(VulkanDevice *dev) {
+    if (!fallback_available(dev)) return false;
+    Fallback *f = fallback_for(dev);
+    return f && f->f8r_qrows && f->f8r_gemm && f->f8r_gemm_sw;
+}
+
+bool gemm_f8x8_bf16_fallback(VulkanDevice *dev, const GemmF16 &g,
+                             VkCommandBuffer) {
+    static const bool diag = std::getenv("VKOP_CUDA_DIAG") != nullptr;
+    if (!g.fp8_row) return false;
+    if (!fallback_available(dev)) return false;
+    if (g.M <= 0 || g.N <= 0 || g.K <= 0 || g.ks < 1 || g.ks > 4) return false;
+    if (g.N % kTileNf8 != 0 || g.K % 32 != 0 || g.trans_b) return false;
+    if (!g.a_buf || !g.b_buf || !g.c_buf || !g.scale_buf || !g.a_fp8_buf ||
+        !g.row_scale_buf)
+        return false;
+    if (g.ks > 1 && !g.ws) return false;
+    Fallback *f = fallback_for(dev);
+    if (!f || !f->f8r_qrows || !f->f8r_gemm || !f->f8r_gemm_sw) return false;
+    void *fn = g.swiglu ? f->f8r_gemm_sw : f->f8r_gemm;
+    const int smem = g.K % 64 == 0 ? kSmemBytesF8x8 : kSmemBytesF8x8Bk32;
+    // KTP floor: the kernel's splitk_range adds one tile to the first
+    // (K/bk) % KS splits. The BK is 64 when K % 64 == 0, else 32.
+    const int bk = g.K % 64 == 0 ? 64 : 32;
+    const int ktp = (g.K / bk) / g.ks;
+    CudaShim &s = cuda_shim();
+
+    auto run = [&](bool async, VkSemaphore after, uint64_t after_val,
+                   VkSemaphore *out_done, uint64_t *out_val) -> bool {
+        std::lock_guard<std::mutex> lk(f->mu);
+        if (s.ctx_set_current(f->ctx) != 0) return false;
+        reclaim_pending(*f, s);
+        bound_pending(*f, s);
+        auto ti0 = std::chrono::steady_clock::now();
+        // Buffers: 0 A(bf16), 1 B(fp8), 2 C(bf16), 3 scale(N), 4 ws,
+        // 5 a_fp8 scratch, 6 row_scale scratch.
+        const std::shared_ptr<VulkanBuffer> bufs[7] = {
+            g.a_buf, g.b_buf, g.c_buf, g.scale_buf, g.ws_buf,
+            g.a_fp8_buf, g.row_scale_buf};
+        Imported imp[7];
+        unsigned long long p[7] = {0};
+        bool present[7] = {false};
+        bool ok = true;
+        for (int i = 0; i < 7; ++i) {
+            if (!import_attn_buf(bufs[i], &p[i], &imp[i], s, &present[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (int i = 0; i < 7; ++i) cuda_release(imp[i], s);
+            if (diag) fprintf(stderr, "[cuda] f8row decline: dmabuf import\n");
+            return false;
+        }
+        auto release_all = [&]() {
+            for (int i = 0; i < 7; ++i) cuda_release(imp[i], s);
+        };
+        void *ev = nullptr;
+        void *after_ext = nullptr;
+        bool enqueued = false;
+        auto cleanup = [&]() {
+            if (async && enqueued && s.stream_synchronize)
+                s.stream_synchronize(f->stream);
+            if (ev && s.event_destroy) {
+                s.event_destroy(ev);
+                ev = nullptr;
+            }
+            if (after_ext && s.destroy_external_semaphore) {
+                s.destroy_external_semaphore(after_ext);
+                after_ext = nullptr;
+            }
+            release_all();
+        };
+        if (async) {
+            if (!s.event_create || s.event_create(&ev, 2) != 0 || !ev) {
+                cleanup();
+                return false;
+            }
+            if (after != VK_NULL_HANDLE && after_val != 0) {
+                const int afd =
+                    export_semaphore_fd(dev->getLogicalDevice(), after);
+                if (afd < 0 || !cuda_import_sem_fd(afd, s, &after_ext)) {
+                    if (afd >= 0) close(afd);
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+        void *stream = async ? f->stream : nullptr;
+        if (async && after_ext) {
+            enqueued = true;
+            if (!cuda_wait_sem(after_ext, after_val, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+        }
+        // ---- 1. row-wise E4M3 quantize of the bf16 activation ----
+        {
+            uint64_t psrc = p[0], pdst = p[5], psc = p[6];
+            int32_t pM = g.M, pK = g.K;
+            void *params[] = {&psrc, &pdst, &psc, &pM, &pK};
+            int lr = s.launch(f->f8r_qrows, (uint32_t)g.M, 1, 1,
+                              kF8QuantThreads, 1, 1, 0, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] f8row quant launch %d\n", lr);
+                return false;
+            }
+        }
+        // ---- 2. fp8 x fp8 GEMM (bf16 output, optional swiglu) ----
+        {
+            uint64_t pa = p[5], pb = p[1], pws = p[4], pc = p[2];
+            uint64_t psc = p[3], prs = p[6];
+            int32_t pM = g.M, pN = g.N, pK = g.K, pKTP = ktp,
+                    pKS = g.ks, pL2 = g.l2swiz;
+            void *params[] = {&pa,  &pb,  &pws, &pc,   &psc, &prs,
+                              &pM,  &pN,  &pK,  &pKTP, &pKS, &pL2};
+            const unsigned gx = (unsigned)(g.N / kTileNf8);
+            const unsigned gy = (unsigned)((g.M + kTileM - 1) / kTileM);
+            int lr = s.launch(fn, gx, gy, (unsigned)g.ks, kThreadsF8x8, 1, 1,
+                              smem, stream, params, 0);
+            if (lr != 0) {
+                cleanup();
+                if (diag) fprintf(stderr, "[cuda] f8row gemm launch %d\n", lr);
+                return false;
+            }
+        }
+        if (async) {
+            enqueued = true;
+            const uint64_t next = f->done_val + 1;
+            if (!cuda_signal_sem(f->done_ext, next, f->stream, s)) {
+                cleanup();
+                return false;
+            }
+            f->done_val = next;
+            if (s.event_record(ev, f->stream) != 0) {
+                cleanup();
+                return false;
+            }
+            Fallback::Pending pend;
+            pend.event = ev;
+            for (int i = 0; i < 7; ++i) {
+                pend.imp[i] = imp[i];
+                pend.bufs[i] = bufs[i];
+            }
+            pend.after_ext = after_ext;
+            f->pending.push_back(std::move(pend));
+            if (out_done) *out_done = f->done_sem->getSemaphore();
+            if (out_val) *out_val = next;
+            if (diag) {
+                const double imp_ms = std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - ti0)
+                                          .count();
+                fprintf(stderr,
+                        "[cuda] f8row M=%d N=%d K=%d sw=%d ks=%d: async "
+                        "enqueue import %.3f ms\n",
+                        g.M, g.N, g.K, (int)g.swiglu, g.ks, imp_ms);
+            }
+            return true;
+        }
+        s.ctx_synchronize();
+        if (diag) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - ti0)
+                                  .count();
+            fprintf(stderr,
+                    "[cuda] f8row M=%d N=%d K=%d sw=%d ks=%d: %.3f ms\n", g.M,
+                    g.N, g.K, (int)g.swiglu, g.ks, ms);
+        }
+        release_all();
+        return true;
+    };
+
+    bool done = false;
+    if (VulkanCommandBuffer::foreign_queue_hook) {
+        bool async = false;
+        {
+            std::lock_guard<std::mutex> lk(f->mu);
+            if (s.ctx_set_current(f->ctx) == 0) async = ensure_async(*f, dev, s);
+        }
+        VulkanCommandBuffer::foreign_queue_hook(
+            [&](VkSemaphore after, uint64_t after_val, VkSemaphore *done_sem,
+                uint64_t *done_val) {
+                *done_sem = VK_NULL_HANDLE;
+                *done_val = 0;
+                if (async) {
+                    VkSemaphore ds = VK_NULL_HANDLE;
+                    uint64_t dv = 0;
+                    if (run(true, after, after_val, &ds, &dv)) {
+                        *done_sem = ds;
+                        *done_val = dv;
+                        done = true;
+                        return;
+                    }
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+                    done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+                    return;
+                }
+                if (after != VK_NULL_HANDLE && after_val != 0) {
+                    VkSemaphoreWaitInfo wi{};
+                    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                    wi.semaphoreCount = 1;
+                    wi.pSemaphores = &after;
+                    wi.pValues = &after_val;
+                    vkWaitSemaphores(dev->getLogicalDevice(), &wi, UINT64_MAX);
+                }
+                done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+            });
+    } else {
+        done = run(false, VK_NULL_HANDLE, 0, nullptr, nullptr);
+    }
+    return done;
+}
 //
 // Runs on the libcuda fallback context, not in a Vulkan command buffer: the
 // kernel needs 231424 B of dynamic smem (5-stage mainloop ring + a 64 KiB

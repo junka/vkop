@@ -89,10 +89,17 @@ _INT4 = onnx.TensorProto.INT4
 _UINT4 = onnx.TensorProto.UINT4
 _FLOAT4E2M1 = onnx.TensorProto.FLOAT4E2M1
 _FLOAT8E4M3FN = onnx.TensorProto.FLOAT8E4M3FN
+_FLOAT8E5M2 = onnx.TensorProto.FLOAT8E5M2
 # -q formats whose plain weight-only MatMul has a bf16-activation kernel
 # (matmul.comp's _bf16 module decodes the payload to fp32 itself):
 # Bf16ActivationTest.MatMul{Int8,Int4,Uint4,Nf4}WeightMatchesFp32.
 _BF16_QUANT_FORMATS = {"int8": _INT8, "int4": _INT4}
+# The fp8 weight formats admitted into the bf16 domain ONLY when the node
+# carries the --matmul-quant fp8row448 contract (the CUDA fp8 x fp8 bf16-output
+# kernel reads a bf16 activation beside the fp8 weight). A plain fp8 MatMul
+# under --act bf16 stays an island (no verified bf16 decode for it).
+_BF16_FP8_FORMATS = ("fp8e4m3", "fp8e5m2")
+_BF16_FP8_ELEMS = (_FLOAT8E4M3FN, _FLOAT8E5M2)
 # The 4-bit payloads the bf16 domain admits beside an activation: int4 and
 # uint4 (and nf4, declared NF4 as a UINT4 payload with a vkop_dtype tag, or
 # UINT4 storage straight from a streamed entry). Bf16Gate::bf16_int8_weight_slot
@@ -150,6 +157,205 @@ def _int8_folded(node):
     return any(_set(node.attributes.get(a))
                and not (a in ("swiglu", "gelu") and cb)
                for a in _BF16_INT8_UNVERIFIED_ATTRS)
+
+
+def _attr_str(v):
+    """An attribute value as a string, unwrapping the single-element list
+    spelling and decoding bytes (bytes attributes come from the ONNX parser)."""
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else None
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", "replace")
+    return v
+
+
+def _attr_int(v, default=0):
+    """An attribute value as an int, or None when it is not an integer."""
+    v = _attr_str(v)
+    if v in (None, ""):
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _positive_dim(v):
+    """`v` as a positive int dim, or None for a dynamic/unknown/non-positive
+    dim (the parser's -1 sentinel and missing entries included)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, np.integer)):
+        return int(v) if int(v) > 0 else None
+    return None
+
+
+def _positive_last_dim(entry):
+    shape = entry.get("shape") if isinstance(entry, dict) else None
+    if not shape:
+        return None
+    return _positive_dim(shape[-1])
+
+
+def _fp8_row_fmt(fmt, w_elem):
+    """The -q format to gate an fp8 weight by: the recorded format when it is
+    an fp8 one, otherwise inferred from the weight's element type. None for a
+    weight that is not fp8 at all."""
+    if fmt in _BF16_FP8_FORMATS:
+        return fmt
+    if w_elem == _FLOAT8E4M3FN:
+        return "fp8e4m3"
+    if w_elem == _FLOAT8E5M2:
+        return "fp8e5m2"
+    return None
+
+
+def _fp8_row_matmul(node, fmt):
+    """Is this MatMul the --matmul-quant fp8row448 arm under --act bf16?
+
+    Mirrors the runtime's fail-closed contract (ops/Matmul.hpp's
+    matmul_quant_ block): an E4M3 weight, B rank 2, [A bf16, W, fp32 scale]
+    (or the 2-input [A, W] form before the quantizer appends its scale), a
+    bf16 output, N % 64 == 0 and K % 32 == 0, and no
+    col_bias/epi_bias/down_act/gelu/attn_softmax/hadamard epilogue. Swiglu is
+    allowed (the CUDA fp8 x fp8 bf16-output kernel folds silu(g)*u). transB=1
+    is still allowed at this pass time: KnWeightLayout folds it into the
+    weight before the runtime sees the node. The converter stamps
+    `matmul_quant` AFTER the domain pass, so a missing attribute is fine; one
+    that is present must name fp8row448. Every other fp8 MatMul stays an
+    island (no other bf16 kernel decodes an fp8 payload) except the col_bias
+    form, gated by _fp8_col_bias_matmul."""
+    if fmt != "fp8e4m3":
+        return False
+    # col_bias has its own bf16 path (pack pass + fp8 weight decode); handled
+    # by _fp8_col_bias_matmul, not the CUDA fp8row arm.
+    if _set(node.attributes.get("col_bias")):
+        return False
+    if any(_set(node.attributes.get(a))
+           for a in _BF16_4BIT_UNVERIFIED_ATTRS):
+        return False
+    # hadamard=256 runs hadamard256.comp instead of the GEMM.
+    if _set(node.attributes.get("hadamard")):
+        return False
+    if "matmul_quant" in node.attributes:
+        if _attr_str(node.attributes.get("matmul_quant")) != "fp8row448":
+            return False
+    if len(node.inputs) not in (2, 3) or not node.outputs:
+        return False
+    # The runtime contract needs a rank-2 weight.
+    wshape = node.inputs[1].get("shape") or []
+    if len(wshape) != 2:
+        return False
+    trans_b = _attr_int(node.attributes.get("transB", 0), 0)
+    if trans_b is None:
+        return False
+    # transB=1: B is [N, K]; otherwise [K, N].
+    if trans_b == 1:
+        wn, wk = _positive_dim(wshape[0]), _positive_dim(wshape[1])
+    else:
+        wk, wn = _positive_dim(wshape[0]), _positive_dim(wshape[1])
+    n = _positive_last_dim(node.outputs[0])
+    if _set(node.attributes.get("swiglu")):
+        # A swiglu fold halves the OUTPUT width; the runtime's n is still the
+        # weight's full column count (the output shape is the folded n/2).
+        if wn is not None:
+            n = wn
+        elif n is not None:
+            n = 2 * n
+    elif n is None:
+        n = wn
+    k = _positive_last_dim(node.inputs[0])
+    if k is None:
+        k = wk
+    if n is None or k is None:
+        return False
+    return n % 64 == 0 and k % 32 == 0
+
+
+def _fp8_col_bias_matmul(node, fmt, decls=None):
+    """Is this MatMul an fp8-weight col_bias node the bf16 pack pass can run?
+
+    col_bias fp8 nodes are NOT stamped with `matmul_quant` (the CUDA fp8row
+    arm refuses col_bias; ops/Matmul.hpp's matmul_quant_ contract rejects it).
+    They run the ordinary Vulkan bf16 route: matmul.comp's _bf16 module
+    decodes the fp8 weight (unpack_w8), scales in fp32, writes the bf16
+    product into the scratch, and matmul_swiglu_pack adds the fp32 bias (and
+    scales). That path takes [A bf16, W fp8, bias fp32(, scale fp32)] with
+    N % 8 == 0 (four product columns per output word), and no swiglu/gelu/
+    epi_bias/attn_softmax/down_act/hadamard fold (fp8 swiglu has no bf16
+    epilogue, and the other folds have no verified bf16 kernel). The byte
+    kernels require even K (and transB=1 needs K % 4 == 0 for the transB
+    byte decoder; transB is flipped by KnWeightLayout before the runtime)."""
+    if fmt != "fp8e4m3" or decls is None:
+        # decls gates the fp32 bias/scale slots; they must be FLOAT.
+        return False
+    if not _set(node.attributes.get("col_bias")):
+        return False
+    if any(_set(node.attributes.get(a))
+           for a in _BF16_INT8_UNVERIFIED_ATTRS):
+        return False
+    if _set(node.attributes.get("hadamard")):
+        return False
+    # col_bias fp8 nodes are never fp8row448-stamped; a stamped node would
+    # fail the runtime's matmul_quant_ contract (it rejects col_bias).
+    if "matmul_quant" in node.attributes:
+        return False
+    if len(node.inputs) not in (3, 4) or not node.outputs:
+        return False
+    # The bias (2) and the optional trailing per-column scale (3) are fp32
+    # tables read by the pack pass (core/Bf16Gate.cpp bf16_int8_weight_slot).
+    bd = decls.get(node.inputs[2].get("name")) or {}
+    if bd.get("elem") != _FLOAT:
+        return False
+    if len(node.inputs) == 4:
+        sd = decls.get(node.inputs[3].get("name")) or {}
+        if sd.get("elem") != _FLOAT:
+            return False
+    wshape = node.inputs[1].get("shape") or []
+    if len(wshape) != 2:
+        return False
+    trans_b = _attr_int(node.attributes.get("transB", 0), 0)
+    if trans_b not in (0, 1):
+        return False
+    if trans_b == 1:
+        wn, wk = _positive_dim(wshape[0]), _positive_dim(wshape[1])
+    else:
+        wk, wn = _positive_dim(wshape[0]), _positive_dim(wshape[1])
+    n = _positive_last_dim(node.outputs[0])
+    if n is None:
+        n = wn
+    k = _positive_last_dim(node.inputs[0])
+    if k is None:
+        k = wk
+    if n is None or k is None:
+        return False
+    return n % 8 == 0 and k % 2 == 0 and (trans_b == 0 or k % 4 == 0)
+
+
+def _bf16_weight_scale_slot(node, index, decls):
+    """Is input `index` of `node` a weight-only dequant scale the runtime reads
+    at fp32 beside a bf16 activation (core/Bf16Gate.cpp
+    bf16_int8_weight_slot)? That is MatMul's fp32 scale at 2 for a byte/4-bit/fp8
+    weight (int8, int4, uint4, nf4, fp8e4m3/e5m2) and NVFP4's fp32 global
+    scale at 3. The scale must stay fp32: `_bf16_int8_matmul_slots` and
+    `bf16_kind_conflicts` rely on it, and the MatMul kernels cast it with
+    uintBitsToFloat / as_tensor<float>."""
+    if node.op_type != "MatMul" or len(node.inputs) < 2:
+        return False
+    w_elem = (decls.get(node.inputs[1].get("name")) or {}).get("elem")
+    if (index == 2 and len(node.inputs) == 3
+            and w_elem in (tuple(_BF16_QUANT_FORMATS.values())
+                           + _BF16_4BIT_ELEMS + _BF16_FP8_ELEMS)):
+        return True
+    if index == 3 and len(node.inputs) == 4:
+        if w_elem == _FLOAT4E2M1:
+            return True
+        if _set(node.attributes.get("col_bias")):
+            # col_bias with a quantized byte weight: [A, W, bias fp32, scale fp32].
+            return w_elem in (tuple(_BF16_QUANT_FORMATS.values())
+                              + _BF16_4BIT_ELEMS + _BF16_FP8_ELEMS)
+    return False
+
 
 # The ops whose `_bf16` build decodes AND encodes bf16 end to end -- the
 # converter mirror of core/Bf16Gate.cpp's bf16_activation_op, which the
@@ -449,6 +655,43 @@ class GraphFp16:
         fmt = quantized.get(wname) if isinstance(quantized, dict) else None
         wd = decls.get(wname) or {}
         w_elem = wd.get("elem")
+        # fp8 + bf16 activation (--matmul-quant fp8row448): [A bf16, W e4m3,
+        # scale fp32] (or the 2-input [A, W] form before the quantizer appends
+        # the scale), or the col_bias form [A, W e4m3, bias fp32(, scale fp32)]
+        # which runs the Vulkan bf16 byte route + pack pass. The CUDA fp8 x
+        # fp8 bf16-output arm reads the bytes and the fp32 scale; swiglu is its
+        # only allowed fold (the kernel's epilogue applies silu(g)*u) and
+        # _fp8_row_matmul gates the rest of the contract (E4M3 only, N % 64,
+        # K % 32, no epilogue). Without matmul_quant the weight is only marked
+        # by its format here (the attribute is stamped after this pass). An
+        # E5M2 weight is still fp8 (so it is gated here, not by the int8/4-bit
+        # path below) and both gates refuse it: there is no fp8row kernel for
+        # E5M2.
+        if fmt in _BF16_FP8_FORMATS or w_elem in _BF16_FP8_ELEMS:
+            f8 = _fp8_row_fmt(fmt, w_elem)
+            if _set(node.attributes.get("col_bias")):
+                if f8 != "fp8e4m3" or not _fp8_col_bias_matmul(
+                        node, f8, decls):
+                    return ()
+                if len(node.inputs) == 3:
+                    sd = decls.get(node.inputs[2].get("name")) or {}
+                    if sd.get("elem") == _FLOAT:
+                        return (1, 2)
+                elif len(node.inputs) == 4:
+                    bd = decls.get(node.inputs[2].get("name")) or {}
+                    td = decls.get(node.inputs[3].get("name")) or {}
+                    if bd.get("elem") == _FLOAT and td.get("elem") == _FLOAT:
+                        return (1, 2, 3)
+                return ()
+            if not _fp8_row_matmul(node, f8):
+                return ()
+            if len(node.inputs) == 2:
+                return (1,)
+            if len(node.inputs) == 3:
+                sd = decls.get(node.inputs[2].get("name")) or {}
+                if sd.get("elem") == _FLOAT:
+                    return (1, 2)
+            return ()
         # A 4-bit weight (int4/uint4/nf4): the plain product and the swiglu
         # fold stay in the bf16 domain ([A, W, scale]; the swiglu=1 MatMuls
         # carry no col_bias). The col_bias form ([A, W, bias fp32, scale])
@@ -519,23 +762,41 @@ class GraphFp16:
                 fmt = quantized.get(wname) if isinstance(quantized, dict) \
                     else None
                 wd = decls.get(wname) or {}
-                # A 4-bit weight (int4/nf4/uint4): the plain product and the
-                # swiglu fold have a bf16 kernel (matmul.comp's _bf16 module
-                # and the CUDA bridge's bf16 nibble arm;
-                # Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}{,SwiGLU}MatchesFp32).
-                # Other epilogues stay islands.
-                four_bit = (fmt in ("int4", "nf4")
-                            or wd.get("elem") in _BF16_4BIT_ELEMS)
-                if four_bit:
-                    if any(_set(node.attributes.get(a))
-                           for a in _BF16_4BIT_UNVERIFIED_ATTRS):
+                # fp8 weight (--matmul-quant fp8row448): the CUDA fp8 x fp8
+                # bf16-output kernel reads bf16 A beside the fp8 bytes; swiglu
+                # is its only allowed fold. _fp8_row_matmul gates the rest
+                # (E4M3 only, N % 64, K % 32, no epilogue). The col_bias form
+                # takes the Vulkan bf16 byte route + pack pass instead
+                # (_fp8_col_bias_matmul).
+                if (fmt in _BF16_FP8_FORMATS
+                        or wd.get("elem") in _BF16_FP8_ELEMS):
+                    f8 = _fp8_row_fmt(fmt, wd.get("elem"))
+                    if _set(node.attributes.get("col_bias")):
+                        ok = (f8 == "fp8e4m3"
+                              and _fp8_col_bias_matmul(node, f8, decls))
+                    else:
+                        ok = _fp8_row_matmul(node, f8)
+                    if not ok:
                         return ("MatMul: a quantized weight has no bf16-"
                                 "activation kernel")
                 else:
-                    folded = _int8_folded(node)
-                    if fmt not in _BF16_QUANT_FORMATS or folded:
-                        return ("MatMul: a quantized weight has no bf16-"
-                                "activation kernel")
+                    # A 4-bit weight (int4/nf4/uint4): the plain product and the
+                    # swiglu fold have a bf16 kernel (matmul.comp's _bf16 module
+                    # and the CUDA bridge's bf16 nibble arm;
+                    # Bf16ActivationTest.MatMul{Int4,Uint4,Nf4}{,SwiGLU}MatchesFp32).
+                    # Other epilogues stay islands.
+                    four_bit = (fmt in ("int4", "nf4")
+                                or wd.get("elem") in _BF16_4BIT_ELEMS)
+                    if four_bit:
+                        if any(_set(node.attributes.get(a))
+                               for a in _BF16_4BIT_UNVERIFIED_ATTRS):
+                            return ("MatMul: a quantized weight has no bf16-"
+                                    "activation kernel")
+                    else:
+                        folded = _int8_folded(node)
+                        if fmt not in _BF16_QUANT_FORMATS or folded:
+                            return ("MatMul: a quantized weight has no bf16-"
+                                    "activation kernel")
         int8_slots = GraphFp16._bf16_int8_matmul_slots(node, decls, quantized)
         for i, entry in enumerate(list(node.inputs) + list(node.outputs)):
             if i in int8_slots:
@@ -1545,6 +1806,18 @@ class GraphFp16:
                     # col_bias's fp32 bias and scale (core/Bf16Gate.cpp)
                     init_any.add(name)
                     continue
+                if (kind == "bf16" and node.op_type == "MatMul"
+                        and _bf16_weight_scale_slot(node, i, decls)):
+                    # A weight-only MatMul's fp32 dequant scale: the kernels
+                    # read it as float32 whatever the activation width
+                    # (core/Bf16Gate.cpp bf16_int8_weight_slot), so it keeps
+                    # its fp32 payload and declaration.
+                    if name in inits and orig(name) == _FLOAT:
+                        init_any.add(name)
+                        continue
+                    if name not in inits and width[name] != _FLOAT:
+                        casts.setdefault((name, _FLOAT), []).append((node, i))
+                        continue
                 if rule is not None:
                     # A slot that reads its operand at its own format
                     # (_BF16_OTHER_FLOAT_SLOTS): "any" takes every width,
@@ -1622,7 +1895,7 @@ class GraphFp16:
                       else None)
             int8_w = (len(node.inputs) == 3
                       and w_elem in tuple(_BF16_QUANT_FORMATS.values())
-                      + _BF16_4BIT_ELEMS)
+                      + _BF16_4BIT_ELEMS + _BF16_FP8_ELEMS)
             # `col_bias` marks a MatMul whose bias (input 2, plus the optional
             # per-column scale at input 3) the kernel adds in its epilogue, and
             # core/Bf16Gate.cpp always reads those two at fp32 -- the exemption

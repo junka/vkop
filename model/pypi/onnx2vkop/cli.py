@@ -460,6 +460,18 @@ Examples:
              "outliers of the last H3 blocks over all 128 dims). Writes "
              "attn_rot=wht128; requires --attn-quant.")
     parser.add_argument(
+        "--matmul-quant", choices=("fp8row448",), default=None,
+        help="MatMul quantization contract. fp8row448: the bf16 activation is "
+             "row-quantized on the fly to E4M3 (one fp32 scale per row) and "
+             "multiplied against an fp8 E4M3 weight with a per-column fp32 "
+             "scale by the fp8x8 CUDA kernel (bf16 output); requires -q "
+             "fp8e4m3 --act bf16 and the buffer backend. Swiglu=1 is "
+             "allowed. Every plain fp8-weight MatMul must satisfy the contract "
+             "(3 inputs [A bf16, W e4m3, scale fp32], N%64==0, K%32==0); "
+             "nodes with col_bias/other unsupported epilogues are skipped and "
+             "stay on the ordinary fp8 route. Fail-closed: "
+             "matmul_quant=fp8row448 is stamped on every eligible node only.")
+    parser.add_argument(
         "--keep-bf16", action="store_true",
         help="Keep a bfloat16 source weight as bfloat16 instead of "
              "normalizing it to float16, where the runtime reads bf16: a "
@@ -1020,7 +1032,7 @@ def main():
                          keep_bf16, emit_ort_onnx, ort_keep_dtype,
                          act="fp16", target_backend="auto",
                          awq_calib_percentile=None, attn_quant=None,
-                         attn_rot=None):
+                         attn_rot=None, matmul_quant=None):
                 self.quant = quant
                 self.unify = unify
                 self.rgba = rgba
@@ -1046,6 +1058,7 @@ def main():
                 self.target_backend = target_backend
                 self.attn_quant = attn_quant
                 self.attn_rot = attn_rot
+                self.matmul_quant = matmul_quant
 
         converter.apply_optimizations(
             dag_model, Args(args.quant, args.unify, args.rgba, args.group_size,
@@ -1058,7 +1071,8 @@ def main():
                             args.act,
                             getattr(args, "target_backend", "auto"),
                             args.awq_stats_percentile,
-                            args.attn_quant, args.attn_rot))
+                            args.attn_quant, args.attn_rot,
+                            args.matmul_quant))
 
         # Post-hoc RegisterPostProcess ops are not graph nodes, so fusion can
         # neither create nor remove them: the extra census is set after the

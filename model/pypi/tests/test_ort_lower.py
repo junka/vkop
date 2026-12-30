@@ -573,6 +573,18 @@ def test_matmul_int8_weight_scale(trans_b):
     close(run_lowered(dag, {"x": x})["y"], ref, 1e-4)
 
 
+def test_matmul_exec_only_quant_attr_is_stripped():
+    """--matmul-quant stamps matmul_quant='fp8row448' on MatMul nodes; it only
+    selects the runtime route and must not change the ORT reference math."""
+    K, N = 8, 6
+    a, w = rnd(3, K), rnd(K, N)
+    dag = make_dag([Node("MatMul", "mm", {"matmul_quant": "fp8row448"},
+                         [td("a", a.shape), td("w", w.shape)],
+                         [td("y", [3, N])])],
+                   [td("a", a.shape)], [td("y", [3, N])], {"w": w})
+    close(run_lowered(dag, {"a": a})["y"], a @ w, 1e-5)
+
+
 def test_matmul_epilogue_scale_bias_softmax():
     a, b, bias = rnd(1, 2, 3, 4), rnd(1, 2, 4, 6), rnd(1, 1, 3, 6)
     dag = make_dag([Node("MatMul", "mm",

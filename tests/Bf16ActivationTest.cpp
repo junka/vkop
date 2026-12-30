@@ -246,6 +246,33 @@ TEST(Bf16ActivationTest, QuantizedWeightSlotsAcceptedBesideBf16) {
                      std::runtime_error)
             << vkop::core::elem_name(k);
     }
+    // fp8: [A, W, scale fp32] (--matmul-quant fp8row448) and the col_bias
+    // form [A, W, bias fp32, scale fp32] (Vulkan bf16 byte route + pack pass).
+    for (ElemKind k : {ElemKind::kFloat8E4M3FN, ElemKind::kFloat8E5M2}) {
+        auto w = std::make_shared<Tensor<int8_t>>(std::vector<int>{64, 8});
+        w->set_elem_kind(k);
+        auto s = std::make_shared<Tensor<float>>(std::vector<int>{8});
+        auto b = std::make_shared<Tensor<float>>(std::vector<int>{8});
+        EXPECT_TRUE(vkop::core::check_bf16_activation(
+            OpType::MATMUL, "MatMul", "mm", {a, w, s}, {y}, true))
+            << vkop::core::elem_name(k);
+        EXPECT_TRUE(vkop::core::check_bf16_activation(
+            OpType::MATMUL, "MatMul", "mm", {a, w, b, s}, {y}, true))
+            << vkop::core::elem_name(k);
+        // A half-float bias or scale is still a mix.
+        auto hb = std::make_shared<Tensor<uint16_t>>(std::vector<int>{8});
+        hb->set_elem_kind(ElemKind::kFloat16);
+        EXPECT_THROW(vkop::core::check_bf16_activation(
+                         OpType::MATMUL, "MatMul", "mm", {a, w, hb, s}, {y},
+                         true),
+                     std::runtime_error)
+            << vkop::core::elem_name(k);
+        EXPECT_THROW(vkop::core::check_bf16_activation(
+                         OpType::MATMUL, "MatMul", "mm", {a, w, b, hb}, {y},
+                         true),
+                     std::runtime_error)
+            << vkop::core::elem_name(k);
+    }
 }
 
 // ------------------------------------------------------ single-op refusals

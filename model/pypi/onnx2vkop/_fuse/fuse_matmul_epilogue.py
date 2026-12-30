@@ -23,6 +23,34 @@ except ImportError:  # flat-module layout
 # spell shared helpers as `FusionOptimizer.<helper>`, which is a global lookup
 # here, so that binding is all they need.
 
+# Quantized weight formats the MatMul epilogue folds accept. A deferred entry
+# names its format under `quant`; an in-memory payload is recognized by its
+# initializer's ONNX element type (int8, fp8, 4-bit).
+_QUANT_FORMATS = frozenset({"int8", "int4", "fp8e4m3", "fp8e5m2"})
+_QUANT_PAYLOAD_TYPES = frozenset({
+    TensorProto.INT8,
+    TensorProto.INT4,
+    TensorProto.UINT4,
+    TensorProto.FLOAT8E4M3FN,
+    TensorProto.FLOAT8E5M2,
+    TensorProto.FLOAT4E2M1,
+})
+
+
+def _quantized_weight(dag_model, wname):
+    """True when weight `wname` is a quantized byte/4-bit payload.
+
+    A deferred weight keeps its source (often FLOAT) type in the proto, so its
+    `quant` entry is the only signal; an in-memory weight carries no deferred
+    entry and is recognized by its initializer's payload type.
+    """
+    entry = (getattr(dag_model, "deferred_weights", {}) or {}).get(wname)
+    if entry is not None and entry.get("quant") in _QUANT_FORMATS:
+        return True
+    init = dag_model.initializers.get(wname)
+    return (init is not None and
+            getattr(init, "data_type", None) in _QUANT_PAYLOAD_TYPES)
+
 
 class MatMulEpilogueFusionPasses:
     @staticmethod
@@ -409,7 +437,7 @@ class MatMulEpilogueFusionPasses:
             r1 = only(mm.outputs[0]["name"])
             # A biased linear (Gemm lowered to MatMul + Add): the bias rides
             # into the fused MatMul as col_bias=1, [A, B, bias(, scale)].
-            # Only a weight streamed as int8/int4 takes it -- those are the
+            # Only a quantized weight takes it -- int8/fp8/int4 are the
             # formats ops/Matmul.hpp accepts a column bias for.
             bias_add, bias_arr = None, None
             if r1 is not None and r1.op_type == "Add" and len(r1.inputs) == 2:
@@ -421,10 +449,9 @@ class MatMulEpilogueFusionPasses:
                 wp = producer.get(wname)
                 if wp is not None and wp.op_type == "Transpose":
                     wname = wp.inputs[0]["name"]
-                entry = getattr(dag_model, "deferred_weights", {}).get(wname)
                 if (bias_arr is None or bias_arr.shape != (n2,)
-                        or len(mm.inputs) not in (2, 3) or entry is None
-                        or entry.get("quant") not in ("int8", "int4")):
+                        or len(mm.inputs) not in (2, 3)
+                        or not _quantized_weight(dag_model, wname)):
                     continue
                 bias_add = r1
                 r1 = only(r1.outputs[0]["name"])
@@ -486,12 +513,14 @@ class MatMulEpilogueFusionPasses:
 
     @staticmethod
     def match_col_bias(dag_model):
-        """MatMul(A, W) -> Add(bias[N]) with W float or int8/4-bit.
+        """MatMul(A, W) -> Add(bias[N]) with W float or int8/fp8/4-bit.
 
         The folded node keeps the bias as an extra input, and WHICH input
         depends on whether the weight carries a scale table:
 
-          quantized W: [A, W, bias, scale] -- the existing contract.
+          quantized W: [A, W, bias, scale, ...] -- the existing contract;
+                       bias at index 2, every trailing scale input preserved
+                       after it.
           float W:     [A, W, bias] -- the same scratch + pack-pass bias,
                        with no scale table to sit ahead of.
 
@@ -513,7 +542,6 @@ class MatMulEpilogueFusionPasses:
         """
         producer, consumers = FusionOptimizer.get_producer_consumer_from_dag(
             dag_model)
-        deferred = getattr(dag_model, "deferred_weights", {}) or {}
         matches = []
         for mm in dag_model.nodes.values():
             if mm.op_type != "MatMul" or len(mm.inputs) not in (2, 3):
@@ -540,14 +568,13 @@ class MatMulEpilogueFusionPasses:
             wp = producer.get(wname)
             if wp is not None and wp.op_type == "Transpose":
                 wname = wp.inputs[0]["name"]
-            e = deferred.get(wname)
-            quant = (e or {}).get("quant")
-            if e is not None and quant in ("int8", "int4"):
-                # A quantized fold carries a scale table, so the bias sits
-                # ahead of it. Only the rank-2 [A, W, bias, scale] contract
-                # exists; the deferred entry does not record the payload's
-                # rank, so let the runtime refuse one it cannot serve rather
-                # than guess here.
+            if _quantized_weight(dag_model, wname):
+                # A quantized fold carries a scale table (int8/fp8 column
+                # scale, or a 4-bit group table), so the bias sits ahead of
+                # it and every trailing input is preserved after the bias.
+                # Only the rank-2 contract exists; the deferred entry does not
+                # record the payload's rank, so let the runtime refuse one it
+                # cannot serve rather than guess here.
                 matches.append({"mm": mm, "add": add, "bias_arr": arr,
                                 "float_weight": False})
                 continue
@@ -643,7 +670,7 @@ class MatMulEpilogueFusionPasses:
             if wp is not None and wp.op_type == "Transpose":
                 wname = wp.inputs[0]["name"]
             e = deferred.get(wname)
-            if (e is None or e.get("quant") not in ("int8", "int4")
+            if (e is None or e.get("quant") not in _QUANT_FORMATS
                     or e.get("scale") != mm.inputs[sidx]["name"]
                     or e.get("scale") not in dag_model.initializers):
                 continue

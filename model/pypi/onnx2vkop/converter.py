@@ -138,6 +138,43 @@ def _declared_widths_backend(args) -> str:
     """
     backend = getattr(args, "target_backend", "buffer") or "buffer"
     return "image" if backend == "image" else "buffer"
+
+
+def _validate_matmul_quant_args(args) -> None:
+    """Validate the --matmul-quant flag combination before any graph work.
+
+    fp8row448 is a non-generic CUDA arm over [bf16 A, fp8e4m3 W, fp32 scale]
+    -> bf16 on the buffer backend: it needs -q fp8e4m3 for the weight payload,
+    --act bf16 for the activation/output width, and must stay clear of the
+    passes that repack tensors (--w8a8 folds a quantized activation, --rgba /
+    --unify repack weight payloads).
+    """
+    mq = getattr(args, "matmul_quant", None)
+    if not mq:
+        return
+    if mq != "fp8row448":
+        raise ValueError(
+            f"--matmul-quant {mq!r}: expected fp8row448")
+    quant = getattr(args, "quant", None)
+    if quant != "fp8e4m3":
+        raise ValueError(
+            f"--matmul-quant fp8row448 requires -q fp8e4m3 (got -q "
+            f"{quant!r}): the CUDA fp8x8 arm reads an E4M3 weight payload")
+    act = activation_dtype(args)
+    if act != "bf16":
+        raise ValueError(
+            f"--matmul-quant fp8row448 requires --act bf16 (got {act!r}): "
+            f"the arm reads a bf16 activation and writes a bf16 output")
+    backend = _declared_widths_backend(args)
+    if backend != "buffer":
+        raise ValueError(
+            f"--matmul-quant fp8row448 requires the buffer backend (got "
+            f"{backend!r})")
+    for flag, attr in (("--w8a8", "w8a8"), ("--rgba", "rgba"),
+                       ("--unify", "unify")):
+        if getattr(args, attr, False):
+            raise ValueError(
+                f"--matmul-quant fp8row448 cannot be combined with {flag}")
 # The command-line resolution layer (--quant-scheme, -q, --act, --w8a8) lives
 # in quant_scheme.py: it needs no graph, and cli.py wants it without paying for
 # this module's pass pipeline. Re-exported so the long-standing
@@ -1313,6 +1350,7 @@ class ModelConverter:
 
     def apply_optimizations(self, dag_model: DAGBasedModel, args):
         """Apply all optimizations to the model."""
+        _validate_matmul_quant_args(args)
         self.initializer_merger.move_input_tensor_to_attr(dag_model)
         self.initializer_merger.merge_initializers(dag_model)
         self.initializer_merger.convert_flat_to_reshape(dag_model)
@@ -1619,6 +1657,21 @@ class ModelConverter:
             count = apply_h3_attention(dag_model)
             print(f"[h3-attention] fused {count} BF16 attention patterns "
                   "(approximate; validate output before use)")
+
+        # --matmul-quant fp8row448: stamp the fp8 x fp8 bf16-output contract
+        # on every eligible fp8-weight MatMul. Runs AFTER every fusion
+        # (including the H3 attention rewrite above, which may rewrite or drop
+        # MatMuls) and BEFORE Quantizer._validate_folded_weights (which
+        # accepts a folded fp8 SwiGLU MatMul only when this attribute is
+        # present) and BEFORE KnWeightLayout.apply, which flips a transB=1
+        # [N, K] byte weight to [K, N] and removes transB -- the contract
+        # must therefore be checked while transB is still on the node.
+        if getattr(args, "matmul_quant", None):
+            try:
+                from .matmul_quant import apply as apply_matmul_quant
+            except ImportError:  # flat-module layout
+                from matmul_quant import apply as apply_matmul_quant
+            apply_matmul_quant(dag_model, args.matmul_quant)
 
         if act == "bf16" and _declared_widths_backend(args) == "buffer":
             # The runtime refuses a node binding bf16 beside fp16/fp32 (its

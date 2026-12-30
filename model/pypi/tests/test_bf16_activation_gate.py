@@ -360,6 +360,196 @@ def test_matmul_with_a_non_int8_quantized_weight_is_an_island(fmt):
     assert m.nodes["mm"].outputs[0]["dtype"] == F
 
 
+def fp8_matmul(w_shape=(64, 64), x_shape=(4, 64), y_shape=(4, 64),
+               weight_dtype=T.FLOAT8E4M3FN, scale_shape=(64,), attrs=None,
+               scale_dtype=F):
+    """A MatMul [x, w_fp8, w_scale fp32] -> y with explicit shapes, so the
+    fp8row448 shape gate (N % 64, K % 32) can be exercised."""
+    m = build([Node("MatMul", "mm", dict(attrs or {}),
+                    [ref("x", F, x_shape),
+                     ref("w", weight_dtype, w_shape),
+                     ref("w_scale", scale_dtype, scale_shape)],
+                    [ref("y", F, y_shape)])],
+              inputs=["x"], outputs=["y"])
+    m.initializers["w"] = h.make_tensor(
+        "w", weight_dtype, list(w_shape), [0] * int(numpy.prod(w_shape)))
+    m.initializers["w_scale"] = nh.from_array(
+        numpy.ones(scale_shape, dtype=numpy.float32), "w_scale")
+    return m
+
+
+@pytest.mark.parametrize("attrs,w_shape", [
+    ({}, (64, 64)),                        # transB=0: [K, N]
+    ({"transB": 1}, (64, 64)),             # transB=1 folded by KnWeightLayout
+])
+def test_eligible_fp8_e4m3_matmul_goes_bf16(attrs, w_shape):
+    """The --matmul-quant fp8row448 contract: [bf16 A, E4M3 [K,N] B, fp32
+    scale] -> bf16 with N % 64 == 0 and K % 32 == 0 enters the bf16 domain
+    (converter mirror of ops/Matmul.hpp's matmul_quant_ check). The fp32 scale
+    stays fp32: the CUDA arm reads it as float32 (Bf16Gate bf16_int8_weight_slot)."""
+    m = fp8_matmul(w_shape=w_shape, attrs=attrs)
+    s = bf16(m, skip_weights={"w", "w_scale"},
+             quantized={"w": "fp8e4m3"})
+    assert not s["refused"], s["conflicts"]
+    assert "mm" not in s["blockers"], s["blockers"]
+    assert dtype_of(m, "x") == _BFLOAT16
+    assert dtype_of(m, "y") == _BFLOAT16
+    assert m.nodes["mm"].inputs[0]["dtype"] == _BFLOAT16
+    assert m.nodes["mm"].outputs[0]["dtype"] == _BFLOAT16
+    assert m.nodes["mm"].inputs[2]["dtype"] == F
+    assert m.initializers["w_scale"].data_type == F
+    assert GraphFp16.bf16_kind_conflicts(m) == []
+    assert casts(m) == {}
+
+
+@pytest.mark.parametrize("w_shape,x_shape,y_shape", [
+    ((64, 32), (4, 64), (4, 32)),          # N=32 fails N % 64 == 0
+    ((16, 64), (4, 16), (4, 64)),          # K=16 fails K % 32 == 0
+])
+def test_ineligible_fp8_shape_stays_an_island(w_shape, x_shape, y_shape):
+    m = fp8_matmul(w_shape=w_shape, x_shape=x_shape, y_shape=y_shape,
+                   scale_shape=(w_shape[1],))
+    s = bf16(m, skip_weights={"w", "w_scale"},
+             quantized={"w": "fp8e4m3"})
+    assert "mm" in s["blockers"], s["blockers"]
+    assert m.nodes["mm"].outputs[0]["dtype"] == F
+    assert m.initializers["w_scale"].data_type == F
+
+
+def test_fp8_swiglu_matmul_goes_bf16():
+    """Swiglu is the one epilogue the fp8row arm folds (silu(g)*u); the output
+    shape is the folded n/2 while the runtime's n is the weight's 2*n_up
+    (N=128 -> 128 % 64 == 0)."""
+    m = fp8_matmul(w_shape=(64, 128), y_shape=(4, 64),
+                   attrs={"swiglu": 1})
+    s = bf16(m, skip_weights={"w", "w_scale"},
+             quantized={"w": "fp8e4m3"})
+    assert "mm" not in s["blockers"], s["blockers"]
+    assert dtype_of(m, "y") == _BFLOAT16
+
+
+def fp8_col_bias_matmul(w_shape=(64, 64), x_shape=(4, 64), y_shape=(4, 64),
+                        attrs=None, with_scale=True, bias_dtype=F,
+                        scale_dtype=F):
+    """A col_bias MatMul [x, w_fp8, bias_fp32(, scale_fp32)] -> y. The bias
+    (and the optional per-column scale after it) are fp32 tables the pack pass
+    reads; no matmul_quant attribute is ever stamped on col_bias."""
+    ins = [ref("x", F, x_shape), ref("w", T.FLOAT8E4M3FN, w_shape),
+           ref("bias", bias_dtype, (y_shape[-1],))]
+    if with_scale:
+        ins.append(ref("w_scale", scale_dtype, (y_shape[-1],)))
+    a = {"col_bias": 1}
+    a.update(attrs or {})
+    m = build([Node("MatMul", "mm", a, ins,
+                    [ref("y", F, y_shape)])],
+              inputs=["x"], outputs=["y"])
+    m.initializers["w"] = h.make_tensor(
+        "w", T.FLOAT8E4M3FN, list(w_shape), [0] * int(numpy.prod(w_shape)))
+    m.initializers["bias"] = nh.from_array(
+        numpy.ones(y_shape[-1], dtype=numpy.float32), "bias")
+    if with_scale:
+        m.initializers["w_scale"] = nh.from_array(
+            numpy.ones(y_shape[-1], dtype=numpy.float32), "w_scale")
+    return m
+
+
+@pytest.mark.parametrize("attrs", [{}, {"transB": 1}])
+def test_fp8_col_bias_matmul_goes_bf16(attrs):
+    """col_bias fp8 [A bf16, W e4m3, bias fp32, scale fp32] runs the ordinary
+    Vulkan bf16 byte route + matmul_swiglu_pack (matmul.comp decodes fp8 in the
+    _bf16 module; the pack pass adds the fp32 bias); it is never stamped with
+    matmul_quant (the CUDA fp8row arm refuses col_bias). transB=1 is flipped by
+    KnWeightLayout before the runtime."""
+    m = fp8_col_bias_matmul(attrs=attrs)
+    s = bf16(m, skip_weights={"w", "w_scale"}, quantized={"w": "fp8e4m3"})
+    assert not s["refused"], s["conflicts"]
+    assert "mm" not in s["blockers"], s["blockers"]
+    assert dtype_of(m, "x") == _BFLOAT16
+    assert dtype_of(m, "y") == _BFLOAT16
+    assert m.nodes["mm"].inputs[2]["dtype"] == F
+    assert m.nodes["mm"].inputs[3]["dtype"] == F
+    assert m.initializers["bias"].data_type == F
+    assert m.initializers["w_scale"].data_type == F
+    assert GraphFp16.bf16_kind_conflicts(m) == []
+    assert GraphFp16.mixed_half_kinds(m) == []
+
+
+def test_fp8_col_bias_three_input_bias_goes_bf16():
+    """[A bf16, W e4m3, bias fp32] col_bias without a trailing scale (an
+    in-memory quantized weight whose scale the quantizer appends later, or a
+    scale-free fold)."""
+    m = fp8_col_bias_matmul(with_scale=False)
+    s = bf16(m, skip_weights={"w"}, quantized={"w": "fp8e4m3"})
+    assert not s["refused"], s["conflicts"]
+    assert "mm" not in s["blockers"], s["blockers"]
+    assert dtype_of(m, "y") == _BFLOAT16
+    assert m.nodes["mm"].inputs[2]["dtype"] == F
+    assert GraphFp16.mixed_half_kinds(m) == []
+
+
+def test_fp8_col_bias_swiglu_stays_an_island():
+    """No bf16 fp8 swiglu arm exists (the fp8 swiglu epilogue belongs to the
+    CUDA fp8row arm, which refuses col_bias), so this fold stays an island."""
+    m = fp8_col_bias_matmul(attrs={"col_bias": 1, "swiglu": 1})
+    s = bf16(m, skip_weights={"w", "w_scale"}, quantized={"w": "fp8e4m3"})
+    assert "mm" in s["blockers"], s["blockers"]
+    assert m.nodes["mm"].outputs[0]["dtype"] == F
+
+
+def test_fp8_col_bias_bad_shape_stays_an_island():
+    """col_bias needs N % 8 == 0 for the pack pass and even K for the byte
+    decoders; N=60 fails the first."""
+    m = fp8_col_bias_matmul(w_shape=(64, 60), y_shape=(4, 60))
+    s = bf16(m, skip_weights={"w", "w_scale"}, quantized={"w": "fp8e4m3"})
+    assert "mm" in s["blockers"], s["blockers"]
+    assert m.nodes["mm"].outputs[0]["dtype"] == F
+
+
+def test_fp8_prequantized_two_input_matmul_goes_bf16():
+    """[A, W e4m3] with the scale not yet appended (the in-memory quantizer
+    appends it after the domain pass) is accepted: the weight is already an
+    E4M3 payload and the node still has to satisfy the fp8row shape gate."""
+    m = build([Node("MatMul", "mm", {},
+                    [ref("x", F, (4, 64)),
+                     ref("w", T.FLOAT8E4M3FN, (64, 64))],
+                    [ref("y", F, (4, 64))])],
+              inputs=["x"], outputs=["y"])
+    m.initializers["w"] = h.make_tensor(
+        "w", T.FLOAT8E4M3FN, [64, 64], [0] * 4096)
+    s = bf16(m, skip_weights={"w"}, quantized={"w": "fp8e4m3"})
+    assert not s["refused"], s["conflicts"]
+    assert "mm" not in s["blockers"], s["blockers"]
+    assert dtype_of(m, "x") == _BFLOAT16
+    assert dtype_of(m, "y") == _BFLOAT16
+    assert m.nodes["mm"].inputs[0]["dtype"] == _BFLOAT16
+    assert GraphFp16.mixed_half_kinds(m) == []
+
+
+def test_fp8_e5m2_matmul_stays_an_island():
+    """No fp8row kernel exists for E5M2: an E5M2 weight is still gated as fp8
+    (not by the int8/4-bit path) and rejected."""
+    m = fp8_matmul(weight_dtype=T.FLOAT8E5M2)
+    s = bf16(m, skip_weights={"w", "w_scale"},
+             quantized={"w": "fp8e5m2"})
+    assert "mm" in s["blockers"], s["blockers"]
+    assert m.nodes["mm"].outputs[0]["dtype"] == F
+
+
+def test_fp8_matmul_scale_is_not_a_mixed_kind_conflict():
+    """[A bf16, W e4m3, scale fp32] -> bf16 is the bf16_int8_weight_slot
+    contract (core/Bf16Gate.cpp): no mixed_half_kinds conflict, and the scale
+    keeps its fp32 declaration."""
+    m = build([node("MatMul", "mm",
+                    [ref("x", _BFLOAT16), ref("w", T.FLOAT8E4M3FN),
+                     ref("s", F)], [ref("y", _BFLOAT16)])])
+    m.initializers["w"] = h.make_tensor("w", T.FLOAT8E4M3FN, [1], [0])
+    m.initializers["s"] = h.make_tensor("s", F, [1], [1.0])
+    assert GraphFp16.mixed_half_kinds(m) == []
+    m.nodes["add"] = node("Add", "add", [ref("y", _BFLOAT16), ref("s", F)],
+                          [ref("z", _BFLOAT16)])
+    assert GraphFp16.mixed_half_kinds(m)
+
+
 @pytest.mark.parametrize("fmt", ["int8", "int4", "nf4"])
 def test_matmul_with_an_int8_or_int4_weight_goes_bf16(fmt):
     """matmul.comp's _bf16 module decodes a byte B to fp32 and applies the

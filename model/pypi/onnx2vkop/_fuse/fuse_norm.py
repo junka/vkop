@@ -21,6 +21,78 @@ except ImportError:  # flat-module layout
 # spell shared helpers as `FusionOptimizer.<helper>`, which is a global lookup
 # here, so that binding is all they need.
 
+# Element types that store a weight-only quantized payload (see
+# weight_stream._PAYLOAD_DTYPES). A Gemm whose B is one of these carries its
+# dequant scale after the bias slot instead of a plain C.
+_QUANT_WEIGHT_DTYPES = frozenset({
+    TensorProto.INT8, TensorProto.UINT8,
+    TensorProto.INT4, TensorProto.UINT4,
+    TensorProto.FLOAT8E4M3FN, TensorProto.FLOAT8E5M2,
+    TensorProto.FLOAT4E2M1,
+})
+
+# The `quant` spellings a deferred weight entry records. The kq formats have
+# vkop-private dtype codes (not ONNX element types), so a dtype check alone
+# cannot see them.
+_QUANT_WEIGHT_FORMATS = frozenset({
+    "int8", "int4", "fp8e4m3", "fp8e5m2", "nf4", "nvfp4",
+    "kq2", "kq3", "kq4",
+})
+
+
+# View ops a weight may sit behind. A deferred weight's bytes stay in its file,
+# so a producer like Transpose cannot fold away; quant_payload.finalize still
+# appends the scale to the terminal Gemm, whose input 1 is the view's output.
+_WEIGHT_VIEW_OPS = frozenset({"Transpose", "Reshape", "Squeeze", "Unsqueeze"})
+_WEIGHT_VIEW_HOPS = 8
+
+
+def _gemm_weight_quantized(dag_model, name) -> bool:
+    """True when Gemm's B operand `name` is a quantized weight payload.
+
+    An in-memory quantizer rewrites the initializer's element type, while a
+    deferred (streamed) weight's payload dtype can live only on its
+    `deferred_weights` entry (the proto tensor may still say FLOAT). Check
+    both: the input COUNT cannot tell `[A, B, scale]` from `[A, B, C]`, so
+    the bias slot decision below has to know the weight's format first.
+
+    The operand may be a view of the initializer (an unfolded Transpose in
+    front of a streamed weight), so follow single-input view producers before
+    giving up.
+    """
+    if not name:
+        return False
+    deferred = getattr(dag_model, "deferred_weights", {}) or {}
+    producers = None
+    cur = name
+    for _ in range(_WEIGHT_VIEW_HOPS):
+        if cur in dag_model.initializers or cur in deferred:
+            break
+        if producers is None:
+            producers = {}
+            for n in dag_model.nodes.values():
+                if n.op_type in _WEIGHT_VIEW_OPS and len(n.inputs) == 1 \
+                        and len(n.outputs) == 1:
+                    producers[n.outputs[0]["name"]] = n
+        pn = producers.get(cur)
+        if pn is None:
+            return False
+        nxt = pn.inputs[0].get("name")
+        if not nxt or nxt == cur:
+            return False
+        cur = nxt
+    init = dag_model.initializers.get(cur)
+    if init is not None and getattr(init, "data_type", None) in \
+            _QUANT_WEIGHT_DTYPES:
+        return True
+    entry = deferred.get(cur)
+    if isinstance(entry, dict):
+        if entry.get("data_type") in _QUANT_WEIGHT_DTYPES:
+            return True
+        if entry.get("quant") in _QUANT_WEIGHT_FORMATS:
+            return True
+    return False
+
 
 class NormFusionPasses:
     @staticmethod
@@ -61,13 +133,8 @@ class NormFusionPasses:
             # MatMul + Add(scale).
             weight_quantized = False
             if len(node.inputs) > 1:
-                _w = dag_model.initializers.get(node.inputs[1]["name"])
-                if _w is not None and _w.data_type in (
-                        onnx.TensorProto.INT8, onnx.TensorProto.INT4,
-                        onnx.TensorProto.UINT8, onnx.TensorProto.UINT4,
-                        onnx.TensorProto.FLOAT8E4M3FN,
-                        onnx.TensorProto.FLOAT8E5M2):
-                    weight_quantized = True
+                weight_quantized = _gemm_weight_quantized(
+                    dag_model, node.inputs[1].get("name"))
             if weight_quantized:
                 has_bias = len(node.inputs) >= 4
             else:

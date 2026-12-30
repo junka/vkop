@@ -80,6 +80,7 @@ _EXEC_ONLY_ATTRS = {
     "vkop_host_shape",                           # host_shape (post-fusion)
     "value_dynamic",
     "in_place",                                  # ScatterRowsAdd alias hint
+    "matmul_quant",                              # --matmul-quant fp8row448
 }
 
 # Op names the runtime accepts as aliases of a standard op.

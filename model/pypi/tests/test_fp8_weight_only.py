@@ -635,3 +635,55 @@ def test_conv_and_convtranspose_stay_float_outside_their_layouts():
         assert out.initializers["W"].data_type == TensorProto.FLOAT, label
         assert "W_scale" not in out.initializers, label
         print(f"  PASS ({label} stays float)")
+
+
+def test_swiglu_fp8_fold_requires_matmul_quant_fp8row448():
+    """A folded swiglu [x, W_e4m3, scale fp32] is the one byte-format fold the
+    runtime accepts: the CUDA fp8row448 arm's epilogue applies silu(g)*u
+    (ops/Matmul.hpp `swiglu_fp8`) -- but ONLY when the node carries the
+    matmul_quant="fp8row448" contract. Without the attribute, with an E5M2
+    payload, or with a non-fp32 scale the validator must still refuse it."""
+    def make(attrs, w_dtype=TensorProto.FLOAT8E4M3FN,
+             s_dtype=TensorProto.FLOAT):
+        m = DAGBasedModel()
+        w = TensorProto()
+        w.name = "W"
+        w.data_type = w_dtype
+        w.dims.extend([8, 16])
+        m.initializers["W"] = w
+        m.initializers["S"] = numpy_helper.from_array(
+            numpy.ones(16, dtype=numpy.float32), "S")
+        if s_dtype != TensorProto.FLOAT:
+            m.initializers["S"].data_type = s_dtype
+        m.nodes["mm"] = Node(
+            "MatMul", "mm", dict(attrs),
+            [tref("x"), tref("W"), tref("S")], [tref("mm_out")])
+        return m
+
+    # Accepted: E4M3 weight + fp32 scale + matmul_quant="fp8row448"
+    for attrs in ({"swiglu": [1], "matmul_quant": "fp8row448"},
+                  {"swiglu": [1], "matmul_quant": ["fp8row448"]},
+                  {"swiglu": [1], "matmul_quant": b"fp8row448"}):
+        Quantizer._validate_folded_weights(make(attrs))
+    print("  PASS (fp8 swiglu accepted with matmul_quant=fp8row448)")
+
+    # Refused: missing attribute, wrong scheme, E5M2 payload, fp16 scale.
+    bad = [
+        ("no matmul_quant", make({"swiglu": [1]}), "fp8row448"),
+        ("wrong scheme",
+         make({"swiglu": [1], "matmul_quant": "other"}), "fp8row448"),
+        ("E5M2 weight",
+         make({"swiglu": [1], "matmul_quant": "fp8row448"},
+              w_dtype=TensorProto.FLOAT8E5M2), "FLOAT8E5M2"),
+        ("fp16 scale",
+         make({"swiglu": [1], "matmul_quant": "fp8row448"},
+              s_dtype=TensorProto.FLOAT16), "FLOAT"),
+    ]
+    for label, m, needle in bad:
+        try:
+            Quantizer._validate_folded_weights(m)
+            raise AssertionError(f"{label}: fp8 swiglu was accepted")
+        except ValueError as e:
+            assert needle in str(e), f"{label}: {e}"
+            assert "matmul_quant" in str(e), f"{label}: {e}"
+        print(f"  PASS ({label} refused)")

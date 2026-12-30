@@ -202,6 +202,23 @@ bool bf16_int8_weight_slot(ops::OpType type,
         return inputs.size() == 4 && index == 2 && inputs[2] &&
                inputs[2]->elem_kind() == ElemKind::kFloat32;
     }
+    // fp8 weight: [A bf16, W e4m3/e5m2, scale fp32] for the --matmul-quant
+    // fp8row448 arm, or [A, W, bias fp32, scale fp32] for col_bias=1 (the
+    // Vulkan bf16 byte route + pack pass: matmul.comp decodes the fp8 weight
+    // and the pack pass adds the fp32 bias beside the fp32 column scale). The
+    // CUDA fp8 x fp8 arm reads the weight bytes and the scale table directly;
+    // the bf16 activation only provides the row absmax/quantize input.
+    if (w == ElemKind::kFloat8E4M3FN || w == ElemKind::kFloat8E5M2) {
+        if (inputs.size() == 4) {
+            if (index == 1) return true;
+            return (index == 2 || index == 3) && inputs[index] &&
+                   inputs[index]->elem_kind() == ElemKind::kFloat32;
+        }
+        if (inputs.size() != 3) return false;
+        if (index == 1) return true;
+        return index == 2 && inputs[2] &&
+               inputs[2]->elem_kind() == ElemKind::kFloat32;
+    }
     // The FLOAT-weight form of the column-bias fold: [A, W (a 16-bit float),
     // bias fp32] with col_bias=1 (fuse_col_bias on a dense weight). A float
     // weight is not a quantized payload, so the int8/int4 gate below would

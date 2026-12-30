@@ -2,9 +2,13 @@
 
 Two forms share one pass, decided by whether the weight carries a scale table:
 
-  quantized W -> [A, W, bias, scale]   (unchanged; the runtime's pack pass
-                                        adds the bias after dequantizing)
-  float W     -> [A, W, bias]          (+ col_bias=[1], no scale table)
+  quantized W -> [A, W, bias, scale, ...] (unchanged; the runtime's pack pass
+                                           adds the bias after dequantizing and
+                                           the trailing scale inputs stay)
+  float W     -> [A, W, bias]             (+ col_bias=[1], no scale table)
+
+Quantized covers int8/fp8/4-bit, both deferred (a `deferred_weights` entry)
+and in-memory (a byte/fp8/4-bit initializer).
 
 Both land on the SAME scratch + pack-pass path. That is the point of these
 tests, and it is the correction of a measured mistake: the float form was first
@@ -18,7 +22,7 @@ float form must NOT set epi_bias.
 """
 import numpy as np
 import pytest
-from onnx import TensorProto, numpy_helper
+from onnx import TensorProto, helper, numpy_helper
 
 from onnx2vkop.dag import DAGBasedModel, Node
 from onnx2vkop.optimizer import FusionOptimizer
@@ -148,3 +152,232 @@ def test_a_transposed_weight_matmul_still_folds():
     m, matches = fold(m)
     assert matches
     assert only(m, "MatMul").attributes.get("transB") == [1]
+
+
+# ---------------------------------------------------------------------------
+# fp8 / in-memory quantized weights: the scale input must be preserved
+# ---------------------------------------------------------------------------
+
+def build_quantized(*, deferred_quant=None, in_memory_dtype=None,
+                    w_dtype=TensorProto.FLOAT, with_scale=True):
+    """MatMul(A[5,K], W[K,N](, scale)) -> Add(bias[N]) -> out.
+
+    The weight is either a deferred entry (`deferred_quant`) whose proto
+    initializer keeps its source FLOAT type, or an in-memory payload of
+    `in_memory_dtype`.
+    """
+    m = DAGBasedModel()
+    wdims = [K, N]
+    if in_memory_dtype is not None:
+        # One byte per value for byte payloads, half a byte for 4-bit ones.
+        nbytes = (K * N) // 2 if in_memory_dtype in (
+            TensorProto.INT4, TensorProto.UINT4,
+            TensorProto.FLOAT4E2M1) else K * N
+        raw = bytes([0x38] * nbytes)
+        m.initializers["W"] = helper.make_tensor(
+            "W", in_memory_dtype, wdims, raw, raw=True)
+    else:
+        t = numpy_helper.from_array(np.zeros(wdims, dtype=np.float32), "W")
+        t.data_type = w_dtype
+        m.initializers["W"] = t
+    m.initializers["bias"] = numpy_helper.from_array(
+        BIAS.copy(), "bias")
+    ins = [td("A", [M, K], TensorProto.FLOAT16),
+           {"name": "W", "shape": wdims, "dtype": w_dtype}]
+    if with_scale:
+        m.initializers["W_scale"] = numpy_helper.from_array(
+            np.ones(N, dtype=np.float32), "W_scale")
+        ins.append({"name": "W_scale", "shape": [N],
+                    "dtype": TensorProto.FLOAT})
+    m.nodes["mm"] = Node(
+        "MatMul", "mm", {}, ins,
+        [td("mm_out", [M, N], TensorProto.FLOAT16)])
+    m.nodes["add"] = Node(
+        "Add", "add", {},
+        [td("mm_out", [M, N], TensorProto.FLOAT16),
+         td("bias", [N], TensorProto.FLOAT)],
+        [td("out", [M, N], TensorProto.FLOAT16)])
+    if deferred_quant is not None:
+        m.deferred_weights = {
+            "W": {"name": "W", "quant": deferred_quant,
+                  "scale": "W_scale" if with_scale else None,
+                  "data_type": w_dtype, "dims": wdims, "consumers": 1}}
+    return m
+
+
+def test_deferred_fp8_weight_preserves_its_scale_input():
+    m = build_quantized(deferred_quant="fp8e4m3")
+    assert m.initializers["W"].data_type == TensorProto.FLOAT
+    m, matches = fold(m)
+    assert matches and matches[0]["float_weight"] is False
+    mm = only(m, "MatMul")
+    assert mm.attributes.get("col_bias") == [1]
+    # [A, W, bias, scale] -- the bias rides AHEAD of the scale, and the scale
+    # input the deferred entry appended is not dropped.
+    assert [i["name"] for i in mm.inputs] == [
+        "A", "W", "mm_col_bias", "W_scale"]
+    assert mm.inputs[2]["dtype"] == TensorProto.FLOAT
+    assert "W_scale" in m.initializers
+    assert "add" not in m.nodes
+    assert [o["name"] for o in mm.outputs] == ["out"]
+
+
+def test_deferred_fp8_e5m2_weight_is_quantized_too():
+    m = build_quantized(deferred_quant="fp8e5m2")
+    m, matches = fold(m)
+    assert matches and matches[0]["float_weight"] is False
+    assert [i["name"] for i in only(m, "MatMul").inputs] == [
+        "A", "W", "mm_col_bias", "W_scale"]
+
+
+def test_in_memory_fp8_weight_preserves_its_scale_input():
+    m = build_quantized(in_memory_dtype=TensorProto.FLOAT8E4M3FN)
+    assert m.deferred_weights == {}
+    m, matches = fold(m)
+    assert matches and matches[0]["float_weight"] is False
+    mm = only(m, "MatMul")
+    assert mm.attributes.get("col_bias") == [1]
+    assert [i["name"] for i in mm.inputs] == [
+        "A", "W", "mm_col_bias", "W_scale"]
+    assert mm.inputs[2]["dtype"] == TensorProto.FLOAT
+    assert "W_scale" in m.initializers
+
+
+@pytest.mark.parametrize("dtype", [
+    TensorProto.FLOAT8E5M2, TensorProto.INT8, TensorProto.INT4,
+    TensorProto.UINT4, TensorProto.FLOAT4E2M1,
+], ids=lambda d: TensorProto.DataType.Name(d))
+def test_in_memory_quantized_payloads_are_byte_quantized(dtype):
+    m = build_quantized(in_memory_dtype=dtype)
+    m, matches = fold(m)
+    assert matches and matches[0]["float_weight"] is False
+    assert [i["name"] for i in only(m, "MatMul").inputs] == [
+        "A", "W", "mm_col_bias", "W_scale"]
+
+
+def test_a_quantized_weight_without_scale_keeps_its_inputs():
+    """The quantized branch preserves whatever trails the weight even when the
+    graph carries no scale (2-input MatMul)."""
+    m = build_quantized(deferred_quant="fp8e4m3", with_scale=False)
+    m, matches = fold(m)
+    assert matches and matches[0]["float_weight"] is False
+    assert [i["name"] for i in only(m, "MatMul").inputs] == [
+        "A", "W", "mm_col_bias"]
+
+
+# ---------------------------------------------------------------------------
+# fuse_swiglu_interleaved: biased linear over an fp8 weight
+# ---------------------------------------------------------------------------
+
+F = 32
+N2 = 2 * F
+
+
+def build_biased_swiglu_interleaved(*, deferred_quant=None,
+                                    in_memory_dtype=None):
+    """MatMul(A[M,K], W[K,2F]) -> Add(bias[2F]) -> Reshape[M,F/4,2,4] ->
+    Gather(axis=2, 0|1) -> silu(g)*u -> Reshape[M,F]."""
+    m = DAGBasedModel()
+    wdims = [K, N2]
+    if in_memory_dtype is not None:
+        raw = bytes([0x38] * (K * N2))
+        m.initializers["W"] = helper.make_tensor(
+            "W", in_memory_dtype, wdims, raw, raw=True)
+    else:
+        m.initializers["W"] = numpy_helper.from_array(
+            np.zeros(wdims, dtype=np.float32), "W")
+    if deferred_quant is not None:
+        m.initializers["W_scale"] = numpy_helper.from_array(
+            np.ones(N2, dtype=np.float32), "W_scale")
+    m.initializers["bias"] = numpy_helper.from_array(
+        np.linspace(-1.0, 1.0, N2, dtype=np.float32), "bias")
+    m.initializers["s1"] = numpy_helper.from_array(
+        np.array([-1, F // 4, 2, 4], np.int64), "s1")
+    m.initializers["s2"] = numpy_helper.from_array(
+        np.array([-1, F], np.int64), "s2")
+    m.initializers["i0"] = numpy_helper.from_array(
+        np.array(0, np.int64), "i0")
+    m.initializers["i1"] = numpy_helper.from_array(
+        np.array(1, np.int64), "i1")
+
+    mm_ins = [td("A", [M, K], TensorProto.FLOAT16),
+              {"name": "W", "shape": wdims, "dtype": TensorProto.FLOAT}]
+    if deferred_quant is not None:
+        mm_ins.append({"name": "W_scale", "shape": [N2],
+                       "dtype": TensorProto.FLOAT})
+    m.nodes["mm"] = Node(
+        "MatMul", "mm", {}, mm_ins,
+        [td("h", [M, N2], TensorProto.FLOAT16)])
+    m.nodes["mm"].inputs[0]["dtype"] = TensorProto.FLOAT16
+    m.nodes["add"] = Node(
+        "Add", "add", {},
+        [td("h", [M, N2], TensorProto.FLOAT16),
+         td("bias", [N2], TensorProto.FLOAT)],
+        [td("hb", [M, N2], TensorProto.FLOAT16)])
+    m.nodes["r1"] = Node(
+        "Reshape", "r1", {},
+        [td("hb", [M, N2], TensorProto.FLOAT16),
+         td("s1", [4], TensorProto.INT64)],
+        [td("h4", [M, F // 4, 2, 4], TensorProto.FLOAT16)])
+    m.nodes["gg"] = Node(
+        "Gather", "gg", {"axis": 2},
+        [td("h4", [M, F // 4, 2, 4], TensorProto.FLOAT16),
+         td("i0", [], TensorProto.INT64)],
+        [td("g", [M, F // 4, 4], TensorProto.FLOAT16)])
+    m.nodes["gu"] = Node(
+        "Gather", "gu", {"axis": 2},
+        [td("h4", [M, F // 4, 2, 4], TensorProto.FLOAT16),
+         td("i1", [], TensorProto.INT64)],
+        [td("u", [M, F // 4, 4], TensorProto.FLOAT16)])
+    m.nodes["sig"] = Node(
+        "Sigmoid", "sig", {}, [td("g", [M, F // 4, 4], TensorProto.FLOAT16)],
+        [td("sg", [M, F // 4, 4], TensorProto.FLOAT16)])
+    m.nodes["m1"] = Node(
+        "Mul", "m1", {},
+        [td("g", [M, F // 4, 4], TensorProto.FLOAT16),
+         td("sg", [M, F // 4, 4], TensorProto.FLOAT16)],
+        [td("silu", [M, F // 4, 4], TensorProto.FLOAT16)])
+    m.nodes["m2"] = Node(
+        "Mul", "m2", {},
+        [td("silu", [M, F // 4, 4], TensorProto.FLOAT16),
+         td("u", [M, F // 4, 4], TensorProto.FLOAT16)],
+        [td("y4", [M, F // 4, 4], TensorProto.FLOAT16)])
+    m.nodes["r2"] = Node(
+        "Reshape", "r2", {},
+        [td("y4", [M, F // 4, 4], TensorProto.FLOAT16),
+         td("s2", [2], TensorProto.INT64)],
+        [td("Y", [M, F], TensorProto.FLOAT16)])
+    if deferred_quant is not None:
+        m.deferred_weights = {
+            "W": {"name": "W", "quant": deferred_quant,
+                  "scale": "W_scale", "data_type": TensorProto.FLOAT,
+                  "dims": wdims, "consumers": 1}}
+    return m
+
+
+def test_biased_swiglu_with_deferred_fp8_matches_and_folds():
+    m = build_biased_swiglu_interleaved(deferred_quant="fp8e4m3")
+    matches = FusionOptimizer.match_swiglu_interleaved(m)
+    assert len(matches) == 1
+    mt = matches[0]
+    assert mt["bias_add"] is not None
+    assert mt["bias_arr"].shape == (N2,)
+    assert FusionOptimizer.fold_swiglu_interleaved(m, mt)
+    fused = [n for n in m.nodes.values() if n.attributes.get("swiglu")][0]
+    assert fused.attributes.get("col_bias") == [1]
+    assert [i["name"] for i in fused.inputs] == [
+        "A", "W", "mm_col_bias", "W_scale"]
+    assert fused.inputs[2]["dtype"] == TensorProto.FLOAT
+
+
+def test_biased_swiglu_with_in_memory_fp8_matches():
+    m = build_biased_swiglu_interleaved(
+        in_memory_dtype=TensorProto.FLOAT8E4M3FN)
+    matches = FusionOptimizer.match_swiglu_interleaved(m)
+    assert len(matches) == 1
+    assert matches[0]["bias_add"] is not None
+
+
+def test_biased_swiglu_with_float_weight_is_still_declined():
+    m = build_biased_swiglu_interleaved()
+    assert FusionOptimizer.match_swiglu_interleaved(m) == []

@@ -576,6 +576,15 @@ class MatMulBuffer : public BufferFactory {
     // (the kernel spins on acquire loads). Grow-only across rounds.
     std::shared_ptr<VulkanBuffer> cuda_ws_;
     size_t cuda_ws_bytes_ = 0;
+    // fp8 x fp8 row-quant scratch (--matmul-quant fp8row448): the row-quantized
+    // activation (E4M3 [M][K] bytes) and its per-row fp32 scales ([M]). Both
+    // are produced by the bridge's vkop_gemm_f8_quant_rows kernel inside the
+    // same fallback launch and are only read by the GEMM kernel, so they need
+    // no zeroing; grow-only across rounds.
+    std::shared_ptr<VulkanBuffer> cuda_a_fp8_;
+    size_t cuda_a_fp8_bytes_ = 0;
+    std::shared_ptr<VulkanBuffer> cuda_row_scale_;
+    size_t cuda_row_scale_bytes_ = 0;
     // Tile-split-K's own K range for THIS dispatch, staged into the scratch
     // header (words 1..3) instead of a push constant: four more ints at the PC
     // tail push sizeof past 128 bytes and collapse the push range (see the
@@ -629,6 +638,12 @@ class MatMulBuffer : public BufferFactory {
     // graph whose activation absmax happens to be exactly 1.0 sets a_scale=1,
     // and that node is still an int8 A the fold produced.
     bool has_a_scale_ = false;
+    // Quantization contract of the node (converter --matmul-quant): 0 = none,
+    // 1 = fp8row448 (bf16 activation row-quantized to E4M3, fp8x8 mma with
+    // per-row activation scales and bf16 output; swiglu folds in the epilogue).
+    // When set, the op is fail-closed: a shape/dtype/attribute that does not
+    // meet the contract throws instead of falling to another route.
+    int matmul_quant_ = 0;
     // Plan B: fuse the trailing Softmax into this MatMul (online softmax in the
     // kernel). Set by the converter via the "attn_softmax" attribute.
     bool attn_softmax_ = false;
@@ -1123,6 +1138,26 @@ class MatMulBuffer : public BufferFactory {
         if (cb != attributes.end() && !cb->second.empty()) {
             auto list = parse_attr_list<int>(cb->second);
             col_bias_ = !list.empty() ? list[0] != 0 : std::stol(cb->second) != 0;
+        }
+        // MatMul quantization contract (converter --matmul-quant): only
+        // "fp8row448" selects the fp8 x fp8 CUDA arm, "off"/"0" leaves the
+        // node on the ordinary routes, anything else is rejected here.
+        if (attributes.find("matmul_quant") != attributes.end()) {
+            const std::string &v = attributes.at("matmul_quant");
+            if (v == "fp8row448") {
+                matmul_quant_ = 1;
+            } else if (v == "off" || v == "0") {
+                matmul_quant_ = 0;
+            } else {
+                throw std::runtime_error(
+                    "MatMul: matmul_quant='" + v +
+                    "' is not a known quantization contract (expected "
+                    "fp8row448)");
+            }
+        }
+        if (const char *e = getenv("VKOP_MATMUL_QUANT")) {
+            // A/B escape hatch: 0 forces the ordinary routes off the fp8 one.
+            if (e[0] == '0') matmul_quant_ = 0;
         }
         auto da = attributes.find("down_act");
         if (da != attributes.end() && !da->second.empty()) {
@@ -1760,13 +1795,57 @@ class MatMulBuffer : public BufferFactory {
         const bool swiglu_4bit =
             weight_4bit && inputs.size() == (weight_nvfp4 ? 4u : 3u) + nbias;
         const bool swiglu_int8 = weight_int8 && inputs.size() == 3u + nbias;
+        // fp8 swiglu: only for the --matmul-quant fp8row448 arm (the CUDA
+        // bf16-output fp8x8 kernel folds silu(g)*u in its epilogue). Without
+        // the attribute an fp8 swiglu stays refused below.
+        const bool swiglu_fp8 =
+            weight_fp8 && inputs.size() == 3u + nbias && matmul_quant_ != 0;
+        // The --matmul-quant contract is fail-closed: the converter only
+        // stamps it on nodes whose operands/attributes the CUDA fp8 x fp8
+        // row-quant arm can run, so any deviation is a conversion bug and
+        // must throw instead of falling to another route (which would read
+        // the fp8 weight through a 16-bit loader or skip the row scales).
+        if (matmul_quant_ != 0) {
+            const bool q_ok =
+                bkind == core::ElemKind::kFloat8E4M3FN && rank_b == 2 &&
+                batch >= 1 && !transB_ && !col_bias_ && !epi_bias_ &&
+                !down_act_ && !gelu_ && !attn_softmax_ && hadamard_ != 256 &&
+                inputs.size() == 3u &&
+                inputs[0] && inputs[2] &&
+                inputs[0]->elem_kind() == core::ElemKind::kBFloat16 &&
+                outputs[0] &&
+                outputs[0]->elem_kind() == core::ElemKind::kBFloat16 &&
+                inputs[2]->elem_kind() == core::ElemKind::kFloat32 &&
+                (n % 64) == 0 && (k % 32) == 0;
+            if (!q_ok) {
+                throw std::runtime_error(
+                    "vkop: MatMul " + get_name() +
+                    " violates the --matmul-quant fp8row448 contract (needs "
+                    "[bf16 A, fp8e4m3 [K,N] B, fp32 scale] -> bf16, N%64==0, "
+                    "K%32==0, no col_bias/epi_bias/down_act/gelu/attn_softmax/"
+                    "hadamard/transB; got shape m=" +
+                    std::to_string(m) + " n=" + std::to_string(n) +
+                    " k=" + std::to_string(k) + " b=" +
+                    std::to_string(batch) + " inputs=" +
+                    std::to_string(inputs.size()) + " transB=" +
+                    std::to_string((int)transB_));
+            }
+            if (!cuda::gemm_f8x8_bf16_available(m_dev_.get())) {
+                throw std::runtime_error(
+                    "vkop: MatMul " + get_name() +
+                    " needs the CUDA fp8row448 fallback (VKOP_CUDA_FALLBACK=1 "
+                    "with dmabuf-exportable allocations and a build embedding "
+                    "vkop_gemm_f8_quant_rows / vkop_gemm_e4m3x8_bf16_swz)");
+            }
+        }
         // transB: a float [2*N_up, K] B whose ROWS interleave four at a time
         // (the converter's fold of an --hf-checkpoint [out, in] pair) -- the
         // same output columns, so every epilogue below applies unchanged; the
         // 4-bit payloads are [K, N] only.
         if (swiglu_ && (fp16_ == 0 || (transB_ && !swiglu_float) ||
                         rank_b < 2 || (n % 8) != 0 ||
-                        !(swiglu_float || swiglu_4bit || swiglu_int8))) {
+                        !(swiglu_float || swiglu_4bit || swiglu_int8 ||
+                          swiglu_fp8))) {
             throw std::runtime_error(
                 "vkop: MatMul swiglu needs fp16, a plain [K, 2*N_up] B "
                 "(float, a 4-bit payload with its group scale, or int8 with "
@@ -1945,7 +2024,7 @@ class MatMulBuffer : public BufferFactory {
         // not exist. Bandwidth-bound shapes only; prefill keeps its Vulkan /
         // Metal 4 route. Placed before Metal 4 because the two row ranges are
         // disjoint (Metal 3 <= 8, Metal 4 >= 256).
-        if (try_metal3(inputs, outputs, weight_int8, weight_fp8, scale_index,
+        if (!matmul_quant_ && try_metal3(inputs, outputs, weight_int8, weight_fp8, scale_index,
                        rank_b, rep, batch, m, n, k, a_index)) {
             return;
         }
@@ -1957,7 +2036,8 @@ class MatMulBuffer : public BufferFactory {
         // Vulkan submits through the runtime's foreign_queue_hook (graph mode
         // only). Prefill-sized M only; VKOP_METAL4=0 turns it off and
         // VKOP_METAL4_MIN_ROWS (default 256) sets the row floor.
-        if (total_wide <= static_cast<int64_t>(std::numeric_limits<int>::max()) &&
+        if (!matmul_quant_ &&
+            total_wide <= static_cast<int64_t>(std::numeric_limits<int>::max()) &&
             try_metal4(inputs, outputs, weight_int4, weight_int8, scale_index,
                        rank_b, rep, batch, m, n, k, group_size)) {
             return;
@@ -6439,7 +6519,18 @@ class MatMulBuffer : public BufferFactory {
         cuda::GemmDType dt = cuda::GemmDType::kF16;
         bool dense16 = false, byte = false, nvfp4 = false, nib_grp = false;
         bool s8x8 = false, f8x8 = false;
-        if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
+        // --matmul-quant fp8row448: bf16 activation row-quantized on the fly
+        // to fp8, per-column-scaled fp8 weight, fp8 x fp8 mma, bf16 output.
+        // It reuses the kE4M3xE4M3 dtype tag for route reporting, but takes
+        // its own dedicated launch (vkop_gemm_f8_quant_rows + the bf16-output
+        // row body) instead of the fp16-output fp8 x fp8 arm.
+        const bool fp8_row = matmul_quant_ != 0 && ak == core::ElemKind::kBFloat16 &&
+                             bk == core::ElemKind::kFloat8E4M3FN &&
+                             ck == core::ElemKind::kBFloat16;
+        if (fp8_row) {
+            dt = cuda::GemmDType::kE4M3xE4M3;
+            byte = true;
+        } else if (ak == core::ElemKind::kFloat16 && bk == core::ElemKind::kFloat16 &&
             ck == core::ElemKind::kFloat16) {
             dt = cuda::GemmDType::kF16;
             dense16 = true;
@@ -6500,10 +6591,13 @@ class MatMulBuffer : public BufferFactory {
         // for the dense 16-bit transB=1 arm below, which reads the checkpoint's
         // [N, K] weight in place. Counts are against n_ops, so a --w8a8 node's
         // trailing fp16 A does not read as a fourth operand.
-        const bool byte_ok =
-            byte && !col_bias_ && n_ops == 3 &&
-            scale_index < inputs.size() && inputs[scale_index] != nullptr &&
+        const bool fp8row_scale_ok =
+            fp8_row && scale_index < inputs.size() && inputs[scale_index] != nullptr &&
             inputs[scale_index]->elem_kind() == core::ElemKind::kFloat32;
+        const bool byte_ok =
+            byte && !col_bias_ && n_ops == 3 && fp8row_scale_ok &&
+            (!fp8_row || ((n % 64) == 0 && (k % 32) == 0 &&
+                cuda::gemm_f8x8_bf16_available(m_dev_.get())));
         const bool dense_ok = dense16 && n_ops == 2;
         // A Transpose folded into this MatMul leaves B as the checkpoint's
         // [N, K], which the dense 16-bit kernel also reads -- its shared tile
@@ -6684,16 +6778,19 @@ class MatMulBuffer : public BufferFactory {
             return !(e && std::atoi(e) == 0);
         }();
         const bool swiglu_ok =
-            swiglu_ && swiglu_cuda_enabled && nib_ok &&
-            dt == cuda::GemmDType::kInt4 && act_bf16 && !transB_ &&
-            cuda::gemm_swiglu_available(m_dev_.get(), dt, act_bf16);
+            (swiglu_ && swiglu_cuda_enabled && nib_ok &&
+             dt == cuda::GemmDType::kInt4 && act_bf16 && !transB_ &&
+             cuda::gemm_swiglu_available(m_dev_.get(), dt, act_bf16)) ||
+            (swiglu_ && swiglu_cuda_enabled && fp8_row && byte_ok &&
+             cuda::gemm_f8x8_bf16_available(m_dev_.get()));
         if ((!byte_ok && !dense_ok && !nvfp4_ok && !nib_ok && !s8x8_ok &&
              !f8x8_ok) ||
             (weight_4bit && !nvfp4 && !nib_grp) ||
             (transB_ && !tb_ok && !s8x8_ok && !f8x8_ok) || rank_b != 2 ||
             epi_bias_ || down_act_ || attn_softmax_ || col_bias_ ||
             (swiglu_ && !swiglu_ok) || gelu_ || batch < 1 ||
-            (rows < min_rows && !f8x8_ok && !(dense_wide_entry && dense16)) ||
+            (rows < min_rows && !f8x8_ok && !fp8_row &&
+             !(dense_wide_entry && dense16)) ||
             dense_fp16_floor || transb_fp16_floor || i4_bf16_floor ||
             nf4_bf16_floor || !supported) {
             // VKOP_CUDA_DIAG=1 names the gate that declined -- a decline is
@@ -6755,12 +6852,14 @@ class MatMulBuffer : public BufferFactory {
         // fp8 x fp8 runs the 4-warp 128x64 kernel at 2 CTAs/SM and has its own
         // wave-cost fit (T uses N/64 tiles and both arms' BK=64 K tile);
         // the f16 model is fitted for the 128x128 dense bytes.
-        else if (f8x8_ok)
-            ks = cuda::gemm_f8x8_split_k(rows, n, k, transB_, cuda_sm);
+        else if (f8x8_ok || fp8_row)
+            ks = cuda::gemm_f8x8_split_k(rows, n, k, fp8_row ? false : transB_,
+                                         cuda_sm);
         else if (!s8x8_ok)
             ks = cuda::gemm_f16_split_k(rows, n, k, sk_slots_env, cuda_sm);
         if (!wgmma_ok &&
-            !cuda::gemm_f16_eligible(rows, n, k, ks, f8x8_ok ? 64 : 128))
+            !cuda::gemm_f16_eligible(rows, n, k, ks,
+                                     (f8x8_ok || fp8_row) ? 64 : 128))
             return false;
 
         cuda::GemmF16 g;
@@ -6773,18 +6872,20 @@ class MatMulBuffer : public BufferFactory {
         // build (its A and output are bf16, the weight a code). The dense
         // 16-bit pair already carries the type in `dtype` (kBF16), so the flag
         // is meaningless there and stays false.
-        g.act_bf16 = act_bf16 && !dense16 && !s8x8 && !f8x8;
+        g.act_bf16 = act_bf16 && !dense16 && !s8x8 && !f8x8 && !fp8_row;
         g.swiglu = swiglu_ok;
+        g.fp8_row = fp8_row;
         // B is the checkpoint's [N, K]. The dense 16-bit pair reads it through
         // the kernel's [N][K] staging walk (trans_b); int8 x int8 needs the
         // same layout and always takes it, so its handle is picked by the dtype
         // and trans_b stays false (gemm_handle diverts kS8xS8 first). fp8 x
         // fp8 has both walks and passes transB_ through.
-        g.trans_b = tb_ok || (f8x8_ok && transB_);
+        g.trans_b = fp8_row ? false : (tb_ok || (f8x8_ok && transB_));
         // int8 x int8's and fp8 x fp8's per-tensor activation scale (the
         // fold's a_scale). It rides the launch by value; the other dtypes
         // leave it at 1.0.
         if (s8x8 || f8x8) g.a_scale = a_scale_;
+        // fp8row448: a_scale stays 1.0; the row scales ride in row_scale.
         // The scale table's K group: 16 for NVFP4's e4m3 blocks, the weight's
         // group for int4/uint4/nf4 (the kernel walks [K/group][N]).
         if (nvfp4) g.group = 16;
@@ -6861,6 +6962,7 @@ class MatMulBuffer : public BufferFactory {
             if (!sc) return false;
             g.scale = sc->getDeviceAddress();
             if (!g.scale) return false;
+            if (fp8_row) g.scale_buf = sc;
         } else if (nvfp4) {
             // NVFP4's two scale levels: the [K/16][N] e4m3 block table in the
             // B-scale slot and the one fp32 global factor. Same binds as
@@ -6910,9 +7012,14 @@ class MatMulBuffer : public BufferFactory {
             // (The small-M wgmma split-K keeps its accumulation plane on the
             // CUDA side, so it needs no Vulkan workspace.)
             const bool quantized = !dense16;
+            // fp8row448's kernel is always the 128x64 tile (static_assert in
+            // gemm_f8x8_row_body), so its workspace uses tile_m=128 even on
+            // shapes where the fp16-output fp8 arm picks 64x64.
             const size_t ws_bytes = cuda::gemm_f16_ws_bytes(
-                rows, n, ks, quantized, f8x8_ok ? 64 : 128,
-                f8x8_ok && cuda::gemm_f8x8_use64(rows, n, k) ? 64 : 128);
+                rows, n, ks, quantized, (f8x8_ok || fp8_row) ? 64 : 128,
+                fp8_row ? 128
+                        : (f8x8_ok && cuda::gemm_f8x8_use64(rows, n, k) ? 64
+                                                                        : 128));
             if (!cuda_ws_ || cuda_ws_bytes_ < ws_bytes) {
                 cuda_ws_ = std::make_shared<VulkanBuffer>(
                     m_dev_, ws_bytes, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -6993,7 +7100,71 @@ class MatMulBuffer : public BufferFactory {
             }
         }
         bool via_fallback = false;
-        if (!via_tcgen05 && !via_wgmma && ks == 1 && dense16 &&
+        bool via_fp8row = false;
+        if (!via_tcgen05 && !via_wgmma && fp8_row) {
+            // --matmul-quant fp8row448: row-quantize the bf16 activation to
+            // E4M3 on the bridge stream, then run the fp8 x fp8 bf16-output
+            // kernel (with the swiglu epilogue when folded). Grow-only shared
+            // scratch: every MatMul op runs inside the same foreign-queue
+            // segment ordering, so one pair of buffers covers all of them
+            // (52 blocks x 4 projections would otherwise waste GBs).
+            struct Shared {
+                std::weak_ptr<VulkanBuffer> afp8, rsc;
+                size_t a_cap = 0, r_cap = 0;
+            };
+            static Shared shared;
+            const size_t a_bytes = (size_t)rows * (size_t)k;
+            const size_t r_bytes = (size_t)rows * sizeof(float);
+            auto alloc = [&](size_t n) {
+                return std::make_shared<VulkanBuffer>(
+                    m_dev_, n, STORAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            };
+            if (shared.a_cap < a_bytes || shared.afp8.expired()) {
+                cuda_a_fp8_ = alloc(a_bytes);
+                shared.afp8 = cuda_a_fp8_;
+                shared.a_cap = a_bytes;
+                cuda_a_fp8_bytes_ = a_bytes;
+            } else {
+                cuda_a_fp8_ = shared.afp8.lock();
+            }
+            if (shared.r_cap < r_bytes || shared.rsc.expired()) {
+                cuda_row_scale_ = alloc(r_bytes);
+                shared.rsc = cuda_row_scale_;
+                shared.r_cap = r_bytes;
+                cuda_row_scale_bytes_ = r_bytes;
+            } else {
+                cuda_row_scale_ = shared.rsc.lock();
+            }
+            if (!cuda_a_fp8_ || !cuda_row_scale_) {
+                throw std::runtime_error(
+                    "vkop: MatMul fp8row448 scratch allocation failed");
+            }
+            g.a_fp8 = cuda_a_fp8_->getDeviceAddress();
+            g.row_scale = cuda_row_scale_->getDeviceAddress();
+            if (!g.a_fp8 || !g.row_scale) {
+                throw std::runtime_error(
+                    "vkop: MatMul fp8row448 scratch is not BDA-addressable");
+            }
+            g.a_buf = a;
+            g.b_buf = b;
+            g.c_buf = c;
+            g.a_fp8_buf = cuda_a_fp8_;
+            g.row_scale_buf = cuda_row_scale_;
+            if (ks > 1) g.ws_buf = cuda_ws_;
+            via_fp8row = cuda::gemm_f8x8_bf16_fallback(dev, g, cmd);
+            g.a_buf = g.b_buf = g.c_buf = nullptr;
+            g.scale_buf = nullptr;
+            g.a_fp8_buf = nullptr;
+            g.row_scale_buf = nullptr;
+            g.ws_buf = nullptr;
+            if (!via_fp8row) {
+                throw std::runtime_error(
+                    "vkop: MatMul " + get_name() +
+                    " fp8row448 fallback launch failed");
+            }
+        }
+        if (!via_tcgen05 && !via_wgmma && !fp8_row && ks == 1 && dense16 &&
             cuda::fallback_available(dev)) {
             g.a_buf = a;
             g.b_buf = b;
@@ -7001,7 +7172,7 @@ class MatMulBuffer : public BufferFactory {
             via_fallback = cuda::gemm_f16_fallback(dev, g, cmd, /*stages=*/2);
             g.a_buf = g.b_buf = g.c_buf = nullptr;
         }
-        if (!via_fallback && !via_tcgen05 && !via_wgmma) {
+        if (!via_fallback && !via_tcgen05 && !via_wgmma && !via_fp8row) {
             cuda::gemm_f16(dev, g, cmd);
             // The kernel reads A/B and writes C through raw BDA inside the op's
             // own recording, so the surrounding dispatches see it as one more
@@ -7034,6 +7205,9 @@ class MatMulBuffer : public BufferFactory {
         else if (via_wgmma)
             snprintf(tag, sizeof(tag), wgmma_small_ok ? "%s_wgs" : "%s_wg",
                      base);
+        else if (via_fp8row)
+            snprintf(tag, sizeof(tag), "%s_bf16_sw%s", base,
+                     ks > 1 ? "_sk" : "");
         else if (via_fallback)
             snprintf(tag, sizeof(tag), "%s_fb", base);
         else if (g.swiglu)

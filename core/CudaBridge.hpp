@@ -150,6 +150,16 @@ struct GemmF16 {
     // nibble formats (int4/uint4/nf4) have a swiglu entry; the launch N stays
     // the pre-fold width and the grid walks N/128 tiles.
     bool swiglu = false;
+    // fp8 x fp8 with a bf16 activation/output and per-ROW activation scales
+    // (--matmul-quant fp8row448): A is the bf16 activation (a_buf), quantized
+    // on the fallback stream into `a_fp8` with the row scales in `row_scale`;
+    // B is the per-column-scaled fp8 weight (b_buf, scale); C is the bf16
+    // output (c_buf). dtype is kE4M3xE4M3, act_bf16 is false (the kernel
+    // selects the bf16 entry by name), trans_b is false ([K][N] only).
+    bool fp8_row = false;
+    // Device addresses of the row-quant scratch: a_fp8 (E4M3 bytes [M][K]) and
+    // row_scale (fp32[M]). Unused unless fp8_row.
+    VkDeviceAddress a_fp8 = 0, row_scale = 0;
     // The VulkanBuffer each address came from, for the libcuda fallback: it
     // needs the buffer to export a dmabuf fd (the raw address is enough for
     // the NVX/NV route). Null on that route; set by the caller when it may
@@ -159,6 +169,9 @@ struct GemmF16 {
     // until the CUDA stream's completion event fires (the activation pool may
     // otherwise hand a released buffer to a later level of the same round).
     std::shared_ptr<VulkanBuffer> a_buf, b_buf, c_buf;
+    // The scale and row-quant scratch buffers, kept alive across the async
+    // handoff the same way (fp8_row only).
+    std::shared_ptr<VulkanBuffer> scale_buf, a_fp8_buf, row_scale_buf, ws_buf;
 };
 
 // ---- pure-logic gates ------------------------------------------------------
@@ -983,6 +996,17 @@ bool attn_h3f8_available(VulkanDevice *dev);
 // D = 128. Returns false on unsupported device/env.
 bool attn_h3f8_fallback(VulkanDevice *dev, const AttnH3F8 &a, VkCommandBuffer cmd);
 
+// ---- fp8 x fp8 bf16 row-quant GEMM (--matmul-quant fp8row448) --------------
+// Two ordered launches on the fallback stream: (1) row-wise E4M3 quantize of
+// the bf16 activation A into g.a_fp8 / g.row_scale, (2) the m16n8k32 e4m3 MMA
+// ([K][N] weight, 128x64 tile) writing bf16 C with acc * Sc[n] * RowSc[m]
+// (silu(g)*u folded when g.swiglu). The multi-launch fallback path is the only
+// one that orders two CUDA launches, mirroring attn_h3f8_fallback. Returns
+// false on unsupported device/env.
+bool gemm_f8x8_bf16_available(VulkanDevice *dev);
+bool gemm_f8x8_bf16_fallback(VulkanDevice *dev, const GemmF16 &g,
+                             VkCommandBuffer cmd);
+
 // The libcuda fallback (last resort). When VKOP_CUDA_FALLBACK is set, the
 // GEMM can run on a real libcuda context instead of the NVX/NV in-command-
 // buffer launch: the operands' dmabuf fds are imported into CUDA (zero-copy),
@@ -1055,6 +1079,9 @@ inline bool attn_decode_f16_fallback(VulkanDevice *, const AttnDecodeF16 &,
 inline bool attn_h3f8_available(VulkanDevice *) { return false; }
 inline bool attn_h3f8_fallback(VulkanDevice *, const AttnH3F8 &,
                                VkCommandBuffer) { return false; }
+inline bool gemm_f8x8_bf16_available(VulkanDevice *) { return false; }
+inline bool gemm_f8x8_bf16_fallback(VulkanDevice *, const GemmF16 &,
+                                    VkCommandBuffer) { return false; }
 inline bool gemm_f16_fallback(VulkanDevice *, const GemmF16 &, VkCommandBuffer,
                               int) { return false; }
 inline bool fallback_available(VulkanDevice *) { return false; }

@@ -5817,6 +5817,23 @@ class Quantizer:
                     and payload.data_type == onnx.TensorProto.INT8
                     and len(node.inputs) == 3):
                 continue
+            # fp8 [x, W_e4m3, row_scale fp32]: only the --matmul-quant
+            # fp8row448 CUDA arm has an fp8 swiglu epilogue (silu(g)*u) and
+            # its contract requires E4M3 + fp32 scale + the stamped
+            # matmul_quant attribute (ops/Matmul.hpp's swiglu_fp8 gate).
+            mq = node.attributes.get("matmul_quant")
+            if isinstance(mq, (list, tuple)) and len(mq) == 1:
+                mq = mq[0]
+            if isinstance(mq, bytes):
+                mq = mq.decode("utf-8", "replace")
+            if (payload is not None
+                    and payload.data_type == onnx.TensorProto.FLOAT8E4M3FN
+                    and len(node.inputs) == 3
+                    and mq == "fp8row448"):
+                s_init = dag_model.initializers.get(node.inputs[2]["name"])
+                if (s_init is not None
+                        and s_init.data_type == onnx.TensorProto.FLOAT):
+                    continue
             out_name = node.outputs[0]["name"] if node.outputs else "?"
             got = (_dtype_name(payload.data_type)
                    if payload is not None else "?")
@@ -5834,7 +5851,9 @@ class Quantizer:
                 f"gate). A byte format (int8/fp8) has no dequant scale slot "
                 f"there -- its store applies a per-column scale and no "
                 f"activation -- so a folded gate/up weight must stay float "
-                f"under those formats."
+                f"under those formats (the one exception is an E4M3 weight "
+                f"with a matmul_quant=\"fp8row448\" attribute and an fp32 "
+                f"scale, which the CUDA fp8row448 arm folds)."
             )
 
     # Back-compat alias: callers and tests written before the swiglu arm.
