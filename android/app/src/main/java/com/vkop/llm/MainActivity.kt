@@ -21,6 +21,16 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -62,7 +72,7 @@ class MainActivity : ComponentActivity() {
                             else -> SettingsScreen(state, colors)
                         }
                     }
-                    BottomBar(tab, colors) { tab = it }
+                    BottomTabs(tab, colors) { tab = it }
                 }
             }
         }
@@ -118,20 +128,32 @@ private fun Pill(text: String, colors: VkopColors, maxWidthDp: Int = 0) {
 }
 
 @Composable
-private fun BottomBar(tab: Int, colors: VkopColors, onSelect: (Int) -> Unit) {
-    val labels = listOf("对话", "状态", "设置")
-    Row(Modifier.fillMaxWidth().background(colors.surface1).border(1.dp, colors.border)
-        .systemBarsPadding(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        for ((i, label) in labels.withIndex()) {
-            Column(Modifier.clickable { onSelect(i) }.padding(horizontal = 24.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(label, fontSize = 13.sp,
-                    fontWeight = if (tab == i) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (tab == i) colors.primary else colors.textSecondary)
-                Box(Modifier.padding(top = 3.dp).size(width = 22.dp, height = 2.dp)
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(if (tab == i) colors.primary else Color.Transparent))
-            }
+private fun BottomTabs(tab: Int, colors: VkopColors, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        Triple("对话", Icons.AutoMirrored.Filled.Send, 0),
+        Triple("状态", Icons.Filled.Info, 1),
+        Triple("设置", Icons.Filled.Settings, 2),
+    )
+    NavigationBar(
+        containerColor = colors.surface1,
+        contentColor = colors.textSecondary,
+        tonalElevation = 0.dp,
+    ) {
+        for ((label, icon, index) in items) {
+            NavigationBarItem(
+                selected = tab == index,
+                onClick = { onSelect(index) },
+                icon = { Icon(icon, contentDescription = label) },
+                label = { Text(label, fontSize = 12.sp) },
+                alwaysShowLabel = true,
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = colors.primary,
+                    selectedTextColor = colors.primary,
+                    indicatorColor = colors.userBubble,
+                    unselectedIconColor = colors.textMuted,
+                    unselectedTextColor = colors.textSecondary,
+                ),
+            )
         }
     }
 }

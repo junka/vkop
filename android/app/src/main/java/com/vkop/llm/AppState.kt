@@ -43,6 +43,17 @@ fun withThinkDirective(messages: List<ChatMessage>, level: Int): List<ChatMessag
     return listOf(ChatMessage.text("system", d)) + messages
 }
 
+/** Prepend the chat UI's fixed system prompt plus the thinking directive,
+ *  mirroring llm/server/web_ui.html's SYSTEM_PROMPT + server-side directive. */
+fun withUiPrompt(messages: List<ChatMessage>, level: Int): List<ChatMessage> {
+    val sys = AppState.SYSTEM_PROMPT + "\n\n" + ThinkLevels.directive(level)
+    return listOf(ChatMessage.text("system", sys)) + messages
+}
+
+private fun utf8Len(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+
+private fun hasCjk(s: String): Boolean = s.any { it in '\u4e00'..'\u9fff' }
+
 /** One completed or in-flight request, shown in the dashboard table. */
 data class RequestRow(
     val at: Long,
@@ -72,6 +83,8 @@ data class ChatItem(
     val raw: String = "",
     val done: Boolean = true,
     val error: String? = null,
+    /** A sliding-window trim notice, not a model turn. */
+    val notice: Boolean = false,
 )
 
 data class PendingImage(
@@ -123,10 +136,189 @@ class AppState(private val app: Context) {
     val messages = mutableStateListOf<ChatItem>()
     var generating by mutableStateOf(false)
     var prompt by mutableStateOf("")
-    var maxTokensText by mutableStateOf(prefs.getString("maxTokens", "512")!!)
     var thinkLevel by mutableStateOf(prefs.getInt("thinkLevel", 2))
-    var maxOutputCap by mutableStateOf(1024)
+    // Mirrors the desktop web UI: max_tokens is a read-only readout of the
+    // server-side output cap (--max-output), not a per-message client choice.
+    // It is configured with the other engine parameters in Settings.
+    var maxOutputText by mutableStateOf(prefs.getString("maxOutput", DEFAULT_MAX_OUTPUT.toString())!!)
+    val maxOutputCap: Int
+        get() = (maxOutputText.trim().toIntOrNull() ?: DEFAULT_MAX_OUTPUT).coerceAtLeast(1)
+    /** One user message may use at most max_kv - max_output tokens; the older
+     *  history is trimmed so prompt + output still fits the KV window. */
+    val inputLimit: Int
+        get() = if (maxKv > 0) max(0, maxKv - maxOutputCap) else 0
+    var checkingInput by mutableStateOf(false)
+    var composerError by mutableStateOf<String?>(null)
     val pendingImages = mutableStateListOf<PendingImage>()
+
+    // ---- voice: speech-to-text, text-to-speech and the call loop ----
+    private val speech = SpeechInput(app)
+    private val tts = TtsSpeaker(app)
+    private var voiceBase = ""
+    var voiceListening by mutableStateOf(false)
+    var voicePartial by mutableStateOf("")
+    var voiceError by mutableStateOf<String?>(null)
+    var callMode by mutableStateOf(false)
+    var callStatus by mutableStateOf("")
+    var callTranscript by mutableStateOf("")
+    var callReply by mutableStateOf("")
+    /** Recoverable no-speech errors restart the call's listening loop. */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** One in-flight generation. The engine side runs on `worker`; UI-side
+     *  state is posted back through onUi(). */
+    private inner class Round(
+        private val eng: LlmEngine,
+        val assistantId: Long,
+        val hist: List<ChatMessage>,
+        val params: LlmEngine.Params,
+        val t0: Long,
+        val fromCall: Boolean = false,
+    ) {
+        private var firstAt: Long? = null
+        private var lastAt: Long? = null
+        private val raw = StringBuilder()
+        private val blocks = ArrayList<AnswerBlock>()
+        private val answer = StringBuilder()
+        private val thinking = StringBuilder()
+        private var outputTokens = 0
+        private var reused: Int? = null
+        private var computed: Int? = null
+        private var promptTokens = 0
+        private var stopReason: String? = null
+        private val publishPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        private fun snapshotBlocks(): List<AnswerBlock> {
+            val b = ArrayList<AnswerBlock>()
+            if (thinking.isNotEmpty()) b.add(AnswerBlock.Thinking(thinking.toString()))
+            if (answer.isNotEmpty()) b.add(AnswerBlock.Answer(answer.toString()))
+            for (tb in blocks) b.add(tb)
+            return b
+        }
+
+        private fun metaText(stop: String?): String {
+            val metaParts = ArrayList<String>()
+            if (promptTokens > 0) metaParts.add("输入 $promptTokens tok")
+            if (outputTokens > 0) metaParts.add("输出 $outputTokens tok")
+            val fa = firstAt
+            if (fa != null) metaParts.add("TTFT ${(fa - t0) / 1_000_000} ms")
+            val la = lastAt
+            if (fa != null && la != null && outputTokens > 1) {
+                val spanMs = (la - fa) / 1_000_000.0
+                if (spanMs >= 1.0) {
+                    val tpot = spanMs / (outputTokens - 1)
+                    metaParts.add("TPOT ${String.format(Locale.ROOT, "%.1f", tpot)} ms/tok · " +
+                        String.format(Locale.ROOT, "%.1f", 1000.0 / maxOf(tpot, 0.001)) + " tok/s")
+                }
+            }
+            if (reused != null) metaParts.add("KV 复用 $reused / 新算 $computed")
+            if (stop != null) {
+                metaParts.add("结束 $stop" + if (stop == "max_tokens" || stop == "length") "（达到输出上限）" else "")
+            }
+            return metaParts.joinToString(" · ")
+        }
+
+        private fun publish() {
+            // Token deltas can arrive faster than frames; post at most one
+            // snapshot per frame, reading the latest buffers when it runs.
+            if (!publishPending.compareAndSet(false, true)) return
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            handler.postDelayed({
+                publishPending.set(false)
+                replaceMessage(assistantId) {
+                    it.copy(blocks = snapshotBlocks(), meta = metaText(stopReason),
+                        raw = raw.toString())
+                }
+            }, 16)
+        }
+
+        fun run() {
+            val splitter = StreamSplitter(
+                onEvent = { ev ->
+                    when (ev) {
+                        is StreamSplitter.Event.Thinking -> thinking.append(ev.text)
+                        is StreamSplitter.Event.Text -> answer.append(ev.text)
+                        is StreamSplitter.Event.ToolUse -> {
+                            blocks.add(AnswerBlock.Tool(ev.call.name, ev.call.argumentsJson))
+                        }
+                    }
+                    val now = System.nanoTime()
+                    if (firstAt == null) firstAt = now
+                    lastAt = now
+                    publish()
+                },
+                onOver = { eng.requestStop() },
+            )
+            try {
+                val r = eng.generate(hist, params) { delta ->
+                    raw.append(delta)
+                    splitter.feed(delta)
+                }
+                promptTokens = r.promptTokens
+                reused = r.reused
+                computed = r.computed
+                val sr = splitter.finish(r.stopReason, r.completionTokens)
+                stopReason = if (sr == "tool_use") "tool_use" else r.stopReason
+                val outCount = r.completionTokens
+                outputTokens = outCount
+                val ttftMs = firstAt?.let { (it - t0) / 1_000_000.0 }
+                var tpot: Double? = null
+                if (ttftMs != null && lastAt != null && outCount > 1) {
+                    tpot = ((lastAt!! - firstAt!!) / 1_000_000.0) / (outCount - 1)
+                }
+                // Echo the reply exactly as streamed: the server's splice
+                // comparison is byte-for-byte against what it streamed.
+                val reply = raw.toString()
+                val row = RequestRow(
+                    at = System.currentTimeMillis(),
+                    inputTokens = r.promptTokens, outputTokens = outCount,
+                    ttftMs = ttftMs?.toLong(), tpotMs = tpot,
+                    reused = r.reused, computed = r.computed,
+                    stopReason = stopReason,
+                )
+                val lastStats = eng.stats()
+                val spoken = answer.toString()
+                onUi {
+                    history.add(ChatMessage("assistant", listOf(Part.Text(reply))))
+                    generating = false
+                    recordRequest(row)
+                    replaceMessage(assistantId) {
+                        it.copy(blocks = snapshotBlocks(), meta = metaText(stopReason),
+                            raw = reply, done = true)
+                    }
+                    stats = lastStats ?: stats
+                    if (fromCall && callMode) speakCallReply(spoken)
+                }
+                Log.i(TAG, "round in=${r.promptTokens} out=$outCount ttft=${ttftMs}ms tpot=$tpot stop=$stopReason")
+            } catch (ex: Throwable) {
+                Log.e(TAG, "generate failed", ex)
+                val errorMsg = ex.message ?: "generation failed"
+                val row = RequestRow(
+                    at = System.currentTimeMillis(), inputTokens = 0, outputTokens = 0,
+                    ttftMs = null, tpotMs = null, reused = null, computed = null,
+                    stopReason = "error", error = errorMsg,
+                )
+                answer.append("\n[错误] $errorMsg")
+                val lastStats = eng.stats()
+                val partial = raw.toString()
+                onUi {
+                    // A failed round is not echoed back into history: the
+                    // engine's prefix state for it is untrusted, so the next
+                    // request renders whole.
+                    generating = false
+                    recordRequest(row)
+                    replaceMessage(assistantId) {
+                        it.copy(blocks = snapshotBlocks(), meta = metaText(null),
+                            raw = partial, done = true, error = errorMsg)
+                    }
+                    stats = lastStats ?: stats
+                    if (fromCall && callMode) {
+                        callStatus = "未收到回复：$errorMsg"
+                    }
+                }
+            }
+        }
+    }
 
     // ---- dashboard metrics ----
     val requests = mutableStateListOf<RequestRow>()
@@ -143,6 +335,7 @@ class AppState(private val app: Context) {
     var startedAt by mutableStateOf(System.currentTimeMillis())
 
     private var nextId = 1L
+    private var inputEpoch = 0
     private val history = ArrayList<ChatMessage>()
 
     fun persistence() {
@@ -152,7 +345,8 @@ class AppState(private val app: Context) {
             .putBoolean("useVisual", useVisual)
             .putString("maxKv", maxKvText).putString("kvKind", kvKind)
             .putInt("prefillChunk", prefillChunk)
-            .putString("maxTokens", maxTokensText).putInt("thinkLevel", thinkLevel)
+            .putString("maxOutput", maxOutputText)
+            .putInt("thinkLevel", thinkLevel)
             .apply()
     }
 
@@ -188,6 +382,21 @@ class AppState(private val app: Context) {
                 val kv = eng.maxKv()
                 val img = eng.supportsImages()
                 val st = eng.stats()
+                // A reload invalidates any input-count probe queued for the
+                // previous engine and clears the viewport that was trimmed to it.
+                onUi {
+                    inputEpoch++
+                    checkingInput = false
+                    removeNotices()
+                    if (history.isNotEmpty() && kv > 0) {
+                        val cap = maxOutputCap
+                        val removed = dropOldHistory(max(1, kv - cap - TRIM_RESERVE))
+                        if (removed > 0) {
+                            removeOldBubbles(removed)
+                            showTrimmedNotice(removed)
+                        }
+                    }
+                }
                 engineLive = eng
                 onUi {
                     engine = eng
@@ -211,6 +420,10 @@ class AppState(private val app: Context) {
     }
 
     fun unloadEngine() {
+        inputEpoch++
+        checkingInput = false
+        composerError = null
+        endVoiceCall()
         stopServe()
         val eng = engine
         engineLive = null
@@ -244,7 +457,7 @@ class AppState(private val app: Context) {
         val host = serveHost.trim()
         prefs.edit().putString("host", host).putString("port", port.toString()).apply()
         try {
-            val srv = HttpServer(eng, host, port)
+            val srv = HttpServer(eng, host, port, maxOutputCap)
             srv.start()
             http = srv
             serveRunning = true
@@ -266,11 +479,12 @@ class AppState(private val app: Context) {
     // ---- chat ----
     fun addImageBytes(bytes: ByteArray, mime: String, name: String) {
         if (!imageSupported) {
-            engineStatus = "当前模型/配置未启用视觉塔（在设置里开启 visual.vkopbin）"
+            composerError = "当前未启用视觉（在设置里开启视觉塔并加载模型）"
             return
         }
         if (pendingImages.size >= MAX_IMAGES) return
         if (bytes.size > MAX_IMAGE_BYTES) return
+        composerError = null
         val bmp = try {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
         } catch (_: Exception) { null }
@@ -283,6 +497,9 @@ class AppState(private val app: Context) {
 
     fun clearChat() {
         if (generating) return
+        inputEpoch++
+        checkingInput = false
+        composerError = null
         messages.clear()
         pendingImages.clear()
         history.clear()
@@ -290,22 +507,161 @@ class AppState(private val app: Context) {
         if (eng != null) worker.execute { try { eng.reset() } catch (e: Exception) { Log.w(TAG, "reset: ${e.message}") } }
     }
 
-    fun send() {
+    /** Cheap upper bound on the rendered prompt's token count (1 UTF-8 byte
+     *  >= 1 BPE token), same constants as llm/server/anthropic_server.py
+     *  token_upper_bound(). Includes the fixed chat UI system prompt. */
+    private fun historyUpperBound(msgs: List<ChatMessage>): Int {
+        var n = UPPER_BOUND_FIXED + utf8Len(SYSTEM_PROMPT)
+        for (m in msgs) {
+            n += UPPER_BOUND_PER_TURN + utf8Len(m.text) + UPPER_BOUND_ROLE
+        }
+        return n
+    }
+
+    /** Drop the oldest user+assistant rounds from `history` until the upper
+     *  bound fits `budget`. Returns how many messages were removed. Mirrors
+     *  web_ui.html's dropOldHistory(). */
+    private fun dropOldHistory(budget: Int): Int {
+        if (budget <= 0) return 0
+        var removed = 0
+        while (history.size > 2 && historyUpperBound(history) > budget) {
+            var cut = 1
+            if (history[0].role == "user" && history.size > 1 &&
+                history[1].role == "assistant") {
+                cut = 2
+            }
+            repeat(cut) { history.removeAt(0) }
+            removed += cut
+        }
+        return removed
+    }
+
+    /** Remove the oldest `count` chat bubbles (skipping notices), mirroring
+     *  web_ui.html's removeOldBubbles(). */
+    private fun removeOldBubbles(count: Int) {
+        var removed = 0
+        var i = 0
+        while (i < messages.size && removed < count) {
+            if (messages[i].notice) { i++; continue }
+            messages.removeAt(i)
+            removed++
+        }
+    }
+
+    private fun removeNotices() {
+        for (i in messages.indices.reversed()) {
+            if (messages[i].notice) messages.removeAt(i)
+        }
+    }
+
+    private fun showTrimmedNotice(removed: Int) {
+        removeNotices()
+        messages.add(ChatItem(
+            nextId++, "assistant", emptyList(),
+            blocks = listOf(AnswerBlock.Answer(
+                "已超出上下文窗口，最早的 $removed 条消息已从本次请求中裁掉（仅保留最近对话）。" +
+                    "点「清空对话」可重新开始。")),
+            notice = true,
+        ))
+    }
+
+    fun send() = sendText(prompt.trim(), pendingImages.toList(), fromCall = false)
+
+    private fun sendText(text0: String, imgs0: List<PendingImage>, fromCall: Boolean) {
         val eng = engine ?: return
-        if (generating) return
-        val text = prompt.trim()
-        val imgs = pendingImages.toList()
+        if (generating || checkingInput) return
+        composerError = null
+        val text = text0.trim()
+        val imgs = imgs0
         if (text.isEmpty() && imgs.isEmpty()) return
         if (imgs.isNotEmpty() && !imageSupported) return
+        if (fromCall) callTranscript = text
 
+        // Chinese turns carry the language rule at the very end, like
+        // web_ui.html's ZH_REPLY_SUFFIX.
+        val promptText = if (hasCjk(text)) text + ZH_REPLY_SUFFIX else text
+        val modelParts = ArrayList<Part>()
+        for (im in imgs) modelParts.add(Part.Image(im.data, im.mime, im.name))
+        if (promptText.isNotEmpty()) modelParts.add(Part.Text(promptText))
+        val displayParts = ArrayList<Part>()
+        for (im in imgs) displayParts.add(Part.Image(im.data, im.mime, im.name))
+        if (text.isNotEmpty()) displayParts.add(Part.Text(text))
+
+        val kv = maxKv
+        val cap = maxOutputCap
+        if (kv > 0) {
+            // One message may use at most max_kv - max_output tokens. A byte
+            // upper bound (1 UTF-8 byte >= 1 BPE token, plus the system prompt
+            // and template overhead) that fits already proves the message is
+            // safe and skips the tokenizer; otherwise count exactly before
+            // the composer is consumed, like web_ui.html.
+            val budget = max(0, kv - cap)
+            val upperBound = UPPER_BOUND_FIXED + utf8Len(SYSTEM_PROMPT) +
+                UPPER_BOUND_PER_TURN + utf8Len(promptText) + UPPER_BOUND_ROLE
+            if (budget <= 0 || upperBound > budget || imgs.isNotEmpty()) {
+                val epoch = inputEpoch
+                checkingInput = true
+                val probe = listOf(
+                    ChatMessage.text("system", SYSTEM_PROMPT),
+                    ChatMessage("user", modelParts),
+                )
+                worker.execute {
+                    var n: Int? = null
+                    try {
+                        n = eng.countTokens(probe)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "countTokens: ${e.message}")
+                    }
+                    onUi {
+                        if (epoch != inputEpoch) return@onUi
+                        checkingInput = false
+                        if (n != null && (budget <= 0 || n > budget)) {
+                            composerError = "输入过长：这条消息约 $n tokens，超过单次输入上限 $budget" +
+                                "（上下文 $kv − 输出上限 $cap）。请缩短消息或减少附件。"
+                            return@onUi
+                        }
+                        if (budget <= 0 && n == null) {
+                            composerError = "输入上限为 0（上下文 $kv − 输出上限 $cap）：" +
+                                "请在设置里调小 max_output 或调大 max_kv。"
+                            return@onUi
+                        }
+                        if (generating) return@onUi
+                        startRound(eng, displayParts, modelParts, fromCall)
+                    }
+                }
+                return
+            }
+        }
+        startRound(eng, displayParts, modelParts, fromCall)
+    }
+
+    /** Commit a verified user turn (composer already checked), apply the
+     *  sliding window, and start generation. Runs on the UI thread. */
+    private fun startRound(
+        eng: LlmEngine,
+        displayParts: List<Part>,
+        modelParts: List<Part>,
+        fromCall: Boolean = false,
+    ) {
         prompt = ""
         pendingImages.clear()
-        val parts = ArrayList<Part>()
-        for (im in imgs) parts.add(Part.Image(im.data, im.mime, im.name))
-        if (text.isNotEmpty()) parts.add(Part.Text(text))
-        history.add(ChatMessage("user", parts))
+        history.add(ChatMessage("user", modelParts))
 
-        val userItem = ChatItem(nextId++, "user", parts)
+        // Sliding window: the whole request must fit max_kv - max_output. The
+        // single message already passed its own check, so after dropping the
+        // oldest rounds something always remains. The reserve leaves room for
+        // the thinking directive and template overhead the byte bound misses.
+        val cap = maxOutputCap
+        if (maxKv > 0) {
+            val histBudget = max(1, maxKv - cap - TRIM_RESERVE)
+            val removed = dropOldHistory(histBudget)
+            if (removed > 0) {
+                removeOldBubbles(removed)
+                showTrimmedNotice(removed)
+            }
+        }
+
+        val userItem = ChatItem(nextId++, "user", displayParts)
         messages.add(userItem)
 
         val assistantId = nextId++
@@ -313,147 +669,149 @@ class AppState(private val app: Context) {
             meta = "", done = false))
 
         generating = true
-        val maxTokens = (maxTokensText.trim().toIntOrNull() ?: 512).coerceIn(1, max(1, maxOutputCap))
-        val params = LlmEngine.Params(maxTokens, 0f, 0, 0.95f, 1.0f)
-        val histSnapshot = withThinkDirective(history.toList(), thinkLevel)
-        val t0 = System.nanoTime()
-        var firstAt: Long? = null
-        var lastAt: Long? = null
-        var raw = StringBuilder()
-        var blocks = ArrayList<AnswerBlock>()
-        var answer = StringBuilder()
-        var thinking = StringBuilder()
-        var outputTokens = 0
-        var reused: Int? = null
-        var computed: Int? = null
-        var promptTokens = 0
-        var stopReason: String? = null
+        val params = LlmEngine.Params(cap, 0f, 0, 0.95f, 1.0f)
+        val histSnapshot = withUiPrompt(history.toList(), thinkLevel)
+        val round = Round(eng, assistantId, histSnapshot, params, System.nanoTime(), fromCall)
+        worker.execute { round.run() }
+    }
 
-        fun snapshotBlocks(): List<AnswerBlock> {
-            val b = ArrayList<AnswerBlock>()
-            if (thinking.isNotEmpty()) b.add(AnswerBlock.Thinking(thinking.toString()))
-            if (answer.isNotEmpty()) b.add(AnswerBlock.Answer(answer.toString()))
-            for (tb in blocks) b.add(tb)
-            return b
-        }
+    // ---- voice input / voice call ----
+    val speechAvailable: Boolean
+        get() = speech.available
 
-        fun metaText(stop: String?): String {
-            val metaParts = ArrayList<String>()
-            if (promptTokens > 0) metaParts.add("输入 $promptTokens tok")
-            if (outputTokens > 0) metaParts.add("输出 $outputTokens tok")
-            val fa = firstAt
-            if (fa != null) metaParts.add("TTFT ${(fa - t0) / 1_000_000} ms")
-            val la = lastAt
-            if (fa != null && la != null && outputTokens > 1) {
-                val spanMs = (la - fa) / 1_000_000.0
-                if (spanMs >= 1.0) {
-                    val tpot = spanMs / (outputTokens - 1)
-                    metaParts.add("TPOT ${String.format(Locale.ROOT, "%.1f", tpot)} ms/tok · " +
-                        String.format(Locale.ROOT, "%.1f", 1000.0 / maxOf(tpot, 0.001)) + " tok/s")
-                }
-            }
-            if (reused != null) metaParts.add("KV 复用 $reused / 新算 $computed")
-            if (stop != null) {
-                metaParts.add("结束 $stop" + if (stop == "max_tokens" || stop == "length") "（达到输出上限）" else "")
-            }
-            return metaParts.joinToString(" · ")
+    /** Start speech-to-text into the composer. Caller must hold RECORD_AUDIO. */
+    fun startVoiceInput() {
+        if (callMode || voiceListening) return
+        if (!speech.available) { voiceError = "系统语音识别不可用"; return }
+        voiceError = null
+        voiceBase = prompt
+        val started = speech.start(
+            onPartial = { t ->
+                voicePartial = t
+                prompt = (voiceBase + t).trim()
+            },
+            onFinal = { t ->
+                voiceListening = false
+                voicePartial = ""
+                if (t.isNotBlank()) prompt = (voiceBase + t).trim()
+                voiceBase = ""
+            },
+            onError = { _, msg ->
+                voiceListening = false
+                voicePartial = ""
+                voiceError = msg
+                voiceBase = ""
+            },
+        )
+        if (started) {
+            voiceListening = true
+            voicePartial = ""
         }
+    }
 
-        val publishPending = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun publish() {
-            // Token deltas can arrive faster than frames; post at most one
-            // snapshot per frame, reading the latest buffers when it runs.
-            if (!publishPending.compareAndSet(false, true)) return
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            handler.postDelayed({
-                publishPending.set(false)
-                replaceMessage(assistantId) {
-                    it.copy(blocks = snapshotBlocks(), meta = metaText(stopReason),
-                        raw = raw.toString())
-                }
-            }, 16)
-        }
+    /** Finish listening and deliver the final recognized text. */
+    fun stopVoiceInput() {
+        if (voiceListening) speech.stop()
+    }
 
-        worker.execute {
-            val splitter = StreamSplitter(
-                onEvent = { ev ->
-                    when (ev) {
-                        is StreamSplitter.Event.Thinking -> {
-                            thinking.append(ev.text)
-                        }
-                        is StreamSplitter.Event.Text -> {
-                            answer.append(ev.text)
-                        }
-                        is StreamSplitter.Event.ToolUse -> {
-                            blocks.add(AnswerBlock.Tool(ev.call.name, ev.call.argumentsJson))
-                        }
-                    }
-                    val now = System.nanoTime()
-                    if (firstAt == null) firstAt = now
-                    lastAt = now
-                    publish()
-                },
-                onOver = { eng.requestStop() },
-            )
-            try {
-                val r = eng.generate(histSnapshot, params) { delta ->
-                    raw.append(delta)
-                    splitter.feed(delta)
-                }
-                promptTokens = r.promptTokens
-                reused = r.reused
-                computed = r.computed
-                val sr = splitter.finish(r.stopReason, r.completionTokens)
-                stopReason = if (sr == "tool_use") "tool_use" else r.stopReason
-                val outCount = r.completionTokens
-                outputTokens = outCount
-                val ttftMs = firstAt?.let { (it - t0) / 1_000_000.0 }
-                var tpot: Double? = null
-                if (ttftMs != null && lastAt != null && outCount > 1) {
-                    tpot = ((lastAt!! - firstAt!!) / 1_000_000.0) / (outCount - 1)
-                }
-                // Echo the reply exactly as streamed: the server's splice
-                // comparison is byte-for-byte against what it streamed.
-                history.add(ChatMessage("assistant", listOf(Part.Text(raw.toString()))))
-                val row = RequestRow(
-                    at = System.currentTimeMillis(),
-                    inputTokens = r.promptTokens, outputTokens = outCount,
-                    ttftMs = ttftMs?.toLong(), tpotMs = tpot,
-                    reused = r.reused, computed = r.computed,
-                    stopReason = stopReason,
-                )
-                val lastStats = eng.stats()
-                onUi {
-                    generating = false
-                    recordRequest(row)
-                    replaceMessage(assistantId) {
-                        it.copy(blocks = snapshotBlocks(), meta = metaText(stopReason),
-                            raw = raw.toString(), done = true)
-                    }
-                    stats = lastStats ?: stats
-                }
-                Log.i(TAG, "round in=${r.promptTokens} out=$outCount ttft=${ttftMs}ms tpot=$tpot stop=$stopReason")
-            } catch (ex: Throwable) {
-                Log.e(TAG, "generate failed", ex)
-                val errorMsg = ex.message ?: "generation failed"
-                val row = RequestRow(
-                    at = System.currentTimeMillis(), inputTokens = 0, outputTokens = 0,
-                    ttftMs = null, tpotMs = null, reused = null, computed = null,
-                    stopReason = "error", error = errorMsg,
-                )
-                answer.append("\n[错误] $errorMsg")
-                val lastStats = eng.stats()
-                onUi {
-                    generating = false
-                    recordRequest(row)
-                    replaceMessage(assistantId) {
-                        it.copy(blocks = snapshotBlocks(), meta = metaText(null),
-                            raw = raw.toString(), done = true, error = errorMsg)
-                    }
-                    stats = lastStats ?: stats
-                }
-            }
+    fun cancelVoiceInput() {
+        speech.cancel()
+        voiceListening = false
+        voicePartial = ""
+        voiceBase = ""
+    }
+
+    /** Enter the hands-free call loop: listen -> send -> speak -> listen. */
+    fun startVoiceCall() {
+        if (callMode) return
+        if (engine == null) { voiceError = "先加载模型"; return }
+        if (!speech.available) { voiceError = "系统语音识别不可用"; return }
+        voiceError = null
+        callMode = true
+        callTranscript = ""
+        callReply = ""
+        voicePartial = ""
+        // A click that arrives while the previous round is still unwinding
+        // must not start listening into a busy engine: wait for it.
+        if (generating) {
+            callStatus = "等待当前回复结束…"
+            mainHandler.postDelayed({ if (callMode && !generating) startCallListening() }, 200)
+        } else {
+            startCallListening()
         }
+    }
+
+    private fun startCallListening() {
+        if (!callMode) return
+        if (generating || engine == null) {
+            mainHandler.postDelayed({ if (callMode && !generating) startCallListening() }, 200)
+            return
+        }
+        callStatus = "聆听中…"
+        voicePartial = ""
+        val started = speech.start(
+            onPartial = { t ->
+                if (callMode) voicePartial = t
+            },
+            onFinal = { t ->
+                voicePartial = ""
+                if (!callMode) return@start
+                if (t.isBlank()) {
+                    restartCallListening()
+                    return@start
+                }
+                callTranscript = t
+                callStatus = "思考中…"
+                if (!generating) {
+                    sendText(t, emptyList(), fromCall = true)
+                    if (generating) callStatus = "思考中…" else restartCallListening()
+                } else {
+                    restartCallListening()
+                }
+            },
+            onError = { code, msg ->
+                voicePartial = ""
+                if (!callMode) return@start
+                if (code == SpeechInput.ERROR_NO_MATCH ||
+                    code == SpeechInput.ERROR_SPEECH_TIMEOUT) {
+                    restartCallListening()
+                } else {
+                    callStatus = "语音错误：$msg"
+                }
+            },
+        )
+        if (!started && callMode) callStatus = "语音识别启动失败"
+    }
+
+    private fun restartCallListening() {
+        if (!callMode) return
+        callStatus = "聆听中…"
+        mainHandler.postDelayed({ if (callMode) startCallListening() }, 400)
+    }
+
+    private fun speakCallReply(reply: String) {
+        if (!callMode) return
+        callReply = reply
+        val text = speakable(reply)
+        if (text.isBlank()) {
+            startCallListening()
+            return
+        }
+        callStatus = "播报中…"
+        tts.speak(text) {
+            if (callMode) startCallListening()
+        }
+    }
+
+    /** Hang up the voice call: stop listening, speech and any generation it started. */
+    fun endVoiceCall() {
+        if (!callMode) return
+        callMode = false
+        callStatus = ""
+        voicePartial = ""
+        speech.cancel()
+        tts.stop()
+        if (generating) engine?.requestStop()
     }
 
     private fun recordRequest(row: RequestRow) {
@@ -497,6 +855,8 @@ class AppState(private val app: Context) {
     }
 
     fun close() {
+        speech.destroy()
+        tts.shutdown()
         stopServe()
         val eng = engine
         engineLive = null
@@ -511,6 +871,26 @@ class AppState(private val app: Context) {
         private const val TAG = "vkop"
         const val MAX_IMAGES = 8
         const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+        /** Fixed chat UI system prompt, identical to llm/server/web_ui.html.
+         *  The thinking directive is appended on top by withThinkDirective(). */
+        const val SYSTEM_PROMPT =
+            "你是一个乐于助人的 AI 助手。\n" +
+            "语言规则：用户用中文提问时，最终回复必须全程使用简体中文；" +
+            "只允许代码、命令行、专有名词和变量名保留原文。不要在中途切换语言。"
+
+        /** Appended to Chinese user turns, like web_ui.html's ZH_REPLY_SUFFIX. */
+        const val ZH_REPLY_SUFFIX = "\n\n（请全程用简体中文回答，不要在回答过程中切换语言。）"
+
+        /** Default output ceiling; matches the desktop server's --max-output. */
+        const val DEFAULT_MAX_OUTPUT = 1024
+
+        // Sliding-window byte upper bound: 1 UTF-8 byte >= 1 BPE token, same
+        // constants as llm/server/anthropic_server.py token_upper_bound().
+        const val UPPER_BOUND_FIXED = 128
+        const val UPPER_BOUND_PER_TURN = 16
+        const val UPPER_BOUND_ROLE = 9
+        const val TRIM_RESERVE = 256
     }
 }
 

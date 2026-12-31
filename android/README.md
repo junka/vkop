@@ -67,13 +67,14 @@ adb push llm.vkopbin embed_tokens.bin qwen3_vl.bin \
 
 界面用 Jetpack Compose 重写，能力和操作对齐桌面 `llm/server/web_ui.html`：
 
-- **对话**：流式输出、`<think>` 思考过程折叠、Markdown 渲染（标题/列表/表格/代码块+复制/链接/引用/删除线）、`<tool_call>` 工具调用块、每条回复的输入/输出 token、TTFT、TPOT、KV 复用/新算、结束原因；`max_tokens` 输入框与「思考强度」下拉（关闭/低/中/高/最高，映射成 system prompt 末尾的推理深度指令，与桌面 `web_ui.html` 一致）、发送/停止/清空对话；支持选图（≤8 张 / 32 MB，用 `visual.vkopbin`）。历史按模型原始流回显，保证 KV 前缀逐字节复用。
+- **对话**：流式输出、`<think>` 思考过程折叠、Markdown 渲染（标题/列表/表格/代码块+复制/链接/引用/删除线）、`<tool_call>` 工具调用块、每条回复的输入/输出 token、TTFT、TPOT、KV 复用/新算、结束原因；固定 system prompt（与桌面 `web_ui.html` 相同的中文语言规则）、送模型的中文消息末尾追加语言后缀、「思考强度」下拉（关闭/低/中/高/最高，映射成 system prompt 末尾的推理深度指令，与桌面一致）；`max_tokens` 与「输入上限」（= `max_kv - max_output`）为只读读数，不再由对话页每次编辑；单条消息超过 `max_kv - max_output` 时用引擎 tokenizer 精确计数并在发送前拦下（消息留在输入框），历史超出窗口时从最旧的 user+assistant 轮次裁剪并显示提示（同桌面 `web_ui.html` 的滑动窗口）；发送/停止/清空对话；支持选图（≤8 张 / 32 MB，用 `visual.vkopbin`）。历史按模型原始流回显，保证 KV 前缀逐字节复用。
+- **语音**：输入区采用微信式布局（左侧附加按钮、圆角输入框、右侧麦克风/发送/停止按钮）。点麦克风调用系统 `SpeechRecognizer` 做语音转文字，识别中实时把结果写回输入框（需授予 `RECORD_AUDIO`，纯系统识别、不依赖模型制品）；「语音通话」按钮进入免手持循环：聆听 → 发送给本地模型 → 用系统 `TextToSpeech` 播报回复（Markdown 已剥离）→ 继续聆听，面板内可随时挂断。识别不到语音时自动重新聆听。
 - **状态**：引擎统计每 2 秒刷新（`kv_rows / max_kv` 占用条、设备堆/预算或显存、系统内存、KV 前缀命中率、解码速度、token 总计）、TTFT / TPOT 柱状图、模型状态与最近请求表。
-- **设置**：三个制品路径 + 视觉塔开关与路径、`max_kv` / `kv_kind` / `prefill_chunk`、加载/卸载模型，以及本地 HTTP 服务的 host/port 启停。
+- **设置**：默认只显示模型与制品（三个制品路径 + 视觉塔开关与路径、加载/卸载模型、引擎状态与模型目录）。`max_kv` / `kv_kind` / `prefill_chunk` / `max_output`（对应桌面 `--max-output`，默认 1024，下一轮对话生效）以及本地 HTTP 服务的 host/port 启停都是调试用的，收在折叠的「高级设置（调试）」里，默认不展示。本地 OpenAI 兼容服务与桌面一样把请求的 `max_tokens` 截到 `max_output`，并在 `/v1/models` 暴露 `max_input_tokens` / `max_tokens`、`/health` 暴露 `max_kv` / `max_output`。
 
 1. 先在 **设置** 里确认制品路径（默认在 `/storage/emulated/0/Android/data/com.vkop.llm/files/models/`），点 **加载模型**（首次加载会编译 Vulkan pipeline，需要一段时间；可设 `VK_PIPELINE_CACHE=1` 走 `<model>.pcache`）。
 2. 回到 **对话** 输入消息（**停止** 中断本轮，**清空对话** 清空历史与 KV 前缀）。
-3. 需要从局域网调用 HTTP 服务时：在设置里把 host 改成 `0.0.0.0`（默认 `127.0.0.1`，仅本机），点 **启动服务**。之后：
+3. 需要从局域网调用 HTTP 服务时（调试用，默认折叠）：在设置的「高级设置（调试）」里把 host 改成 `0.0.0.0`（默认 `127.0.0.1`，仅本机），点 **启动服务**。之后：
 
 ```sh
 curl http://<手机IP>:8080/v1/chat/completions \

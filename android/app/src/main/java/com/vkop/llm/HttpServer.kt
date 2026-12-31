@@ -22,7 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
  * and /health. It binds a ServerSocket and handles one connection at a time
  * because the engine itself is single-threaded.
  */
-class HttpServer(private val engine: LlmEngine, private val host: String, private val port: Int) {
+class HttpServer(
+    private val engine: LlmEngine,
+    private val host: String,
+    private val port: Int,
+    private val maxOutputCap: Int = 1024,
+) {
     private val ids = AtomicLong()
 
     @Volatile
@@ -108,6 +113,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
                 o.put("status", "ok")
                 o.put("device", engine.deviceName())
                 o.put("max_kv", engine.maxKv())
+                o.put("max_output", maxOutputCap)
                 o.put("model", "vkop-local")
             } catch (_: JSONException) {
             }
@@ -120,6 +126,8 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
                 model.put("id", "vkop-local")
                 model.put("object", "model")
                 model.put("owned_by", "vkop")
+                model.put("max_input_tokens", engine.maxKv())
+                model.put("max_tokens", maxOutputCap)
                 val data = JSONArray()
                 data.put(model)
                 val o = JSONObject()
@@ -149,7 +157,9 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
 
     @Throws(IOException::class)
     private fun handleChatCompletion(out: OutputStream, body: String) {
-        var maxNew = 512
+        // The server's output cap (Settings max_output), mirroring the desktop
+        // --max-output: a request may ask for less; a larger request is clamped.
+        var maxNew = maxOutputCap
         var temperature = 0.7f
         var topK = 0
         var topP = 1.0f
@@ -184,6 +194,7 @@ class HttpServer(private val engine: LlmEngine, private val host: String, privat
             return
         }
         if (maxNew <= 0) maxNew = 1
+        if (maxNew > maxOutputCap) maxNew = maxOutputCap
 
         val id = "chatcmpl-${ids.incrementAndGet()}"
         val created = System.currentTimeMillis() / 1000
