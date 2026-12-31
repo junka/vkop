@@ -80,6 +80,12 @@ void Operator::resolve_primary_spv() {
     }
     const auto *archive = effective_archive(shader_archive_);
     if (archive) {
+        // Prefer the largest shared-memory tier variant the device budget
+        // supports (<key>_sm64 etc.); a missing tier keeps the base key.
+        if (m_dev_) {
+            key = core::shared_budget_variant_key(
+                *archive, m_dev_->sharedMemoryBudget(), key);
+        }
         // The norm/softmax/attention modules ship a -DSUBGROUP build under
         // <key>_sg (workgroup reduce via subgroupAdd/Max instead of the
         // 256-slot tree). Runtime swaps the key in for models it loads; this is

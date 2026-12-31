@@ -20,6 +20,14 @@ class VulkanPipeline : public VulkanBasePipeline {
     size_t push_constant_size() const { return m_pushconstant_size_; }
     bool is_indirect_bindable() const { return m_indirect_bindable_; }
 
+    // Shared-memory budget ABI (see vulkan/SpirvInfo.hpp). VulkanDevice
+    // registers the device's effective workgroup shared-memory budget (reported
+    // maxComputeSharedMemorySize, raised by the empirical probe when the driver
+    // under-reports). Any module declaring specialization constant 255 gets it
+    // appended to VkSpecializationInfo automatically at pipeline creation.
+    static void set_device_shared_budget(VkDevice device, uint32_t bytes);
+    static uint32_t device_shared_budget(VkDevice device);
+
   private:
     size_t m_pushconstant_size_;
     uint32_t required_subgroup_size_;
@@ -34,7 +42,10 @@ class VulkanPipeline : public VulkanBasePipeline {
 
     void createComputePipeline(VkPipelineLayout pipelineLayout,
                                VkShaderModule shaderModule,
-                               VkPipelineCache cache, int spv_size = 0);
+                               VkPipelineCache cache, int spv_size = 0,
+                               const VkSpecializationInfo *spec = nullptr,
+                               uint32_t static_shared_bytes = 0,
+                               uint32_t smem_budget = 0);
 };
 } // namespace vkop
 

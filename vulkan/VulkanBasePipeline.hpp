@@ -11,6 +11,24 @@ namespace vkop {
 class VulkanBuffer;
 class DescriptorBufferPool;
 
+// The immutable objects that pipelines with identical creation parameters can
+// share. Adreno (and some other drivers) charge tens of MB of device memory per
+// compute pipeline even when the SPIR-V is identical, so a graph with hundreds
+// of instances of the same shader exhausts device memory. Instances created with
+// the same key hold the same core via shared_ptr; the last owner destroys the
+// handles. Descriptor pools and sets stay per instance (see VulkanPipeline).
+struct PipelineCore {
+    VkDevice device = VK_NULL_HANDLE;
+    VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    // Whether the shared layout was created with UPDATE_AFTER_BIND bindings;
+    // createDescriptorPool() needs it and is per instance.
+    bool any_uab_binding = false;
+
+    ~PipelineCore();
+};
+
 class VulkanBasePipeline {
   public:
     virtual ~VulkanBasePipeline();
@@ -93,6 +111,18 @@ class VulkanBasePipeline {
     // Set when createDescriptorSetLayout saw at least one binding that can
     // carry UPDATE_AFTER_BIND; controls the pool flag.
     bool any_uab_binding_ = false;
+
+    // Non-null when this instance borrows its layout/pipeline from a shared
+    // PipelineCore instead of owning them. The destructor then only releases
+    // this instance's descriptor pool / descriptor-buffer region.
+    std::shared_ptr<PipelineCore> shared_core_;
+    // False once the handles above were handed to a shared core.
+    bool owns_shared_objects_ = true;
+
+    // Allocate this instance's region inside the device-wide descriptor buffer
+    // for the (possibly shared) descriptor set layout. Called by
+    // createDescriptorSetLayout() and by the shared-core path.
+    void setupDescriptorBufferRegion();
 
     VkDeviceSize descriptorBufferSlotOffset(VkDescriptorSet token) const;
     void writeDescriptorBuffer(const VkWriteDescriptorSet &write);

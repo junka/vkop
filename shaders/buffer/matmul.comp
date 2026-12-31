@@ -219,12 +219,18 @@ layout(set = 0, binding = 6) readonly buffer EpiBias {
 // contraction, because silu is not linear and cannot be folded per k. What the
 // down kernel saves either way is the M*N_up activation tensor -- its write,
 // its read-out and its allocation -- plus the two standalone up dispatches.
+#ifdef DOWN_ACT
+// Bindings 7/8 exist only for the legacy -DDOWN_ACT build of this file. The
+// live down-projection kernel is shaders/buffer/matmul_down_act.comp (compiled
+// as buffer_matmul_down_act_fp16), so a normal FP16 build must not declare
+// them: the host MatMulBuffer layout has 7 bindings.
 layout(set = 0, binding = 7) readonly buffer InB2 {
     uint data[];
 } uInputB2;
 layout(set = 0, binding = 8) readonly buffer InAct {
     uint data[];
 } uInputAct;
+#endif  // DOWN_ACT
 #endif
 
 layout(push_constant) uniform PC {
@@ -3702,8 +3708,13 @@ void matmul16_odd_n() {
 
 #endif  // !DOWN_ACT
 
+#ifdef DOWN_ACT
 // ---------------------------------------------------------------------------
 // SwiGLU down-projection fusion (-DDOWN_ACT module).
+// Legacy in-file build; CMake now compiles shaders/buffer/matmul_down_act.comp
+// instead. Keep this behind -DDOWN_ACT so it never leaks da_h (32 KiB of
+// static shared memory) into the normal FP16 modules, which pushed them to
+// 81,216 B and failed vkCreateComputePipelines on 32-64 KiB devices (Adreno).
 //
 // One MatMul carries two GEMMs and the elementwise glue between them:
 //
@@ -3930,8 +3941,9 @@ void matmul16_ksplit_fold_down_act() {
     uOutput.data[out_i >> 1] = ENC2(vec2(a0, a1));
     uOutput.data[(out_i + 2) >> 1] = ENC2(vec2(a2, a3));
 }
+#endif  // DOWN_ACT
 
-#endif
+#endif  // FP16
 
 #ifndef FP16
 float load_a(int idx) {

@@ -1,0 +1,24 @@
+#version 450 core
+// Shared-memory budget probe (vkop shared-memory ABI, see
+// vulkan/SpirvInfo.hpp). The host creates a pipeline from this module at
+// ascending sizes of specialization constant 255 (SC_SMEM_BYTES, in bytes) to
+// learn the driver's real per-workgroup shared-memory ceiling. The reported
+// maxComputeSharedMemorySize can be pessimistic: Adreno 650 reports 32 KiB
+// while accepting 48 KiB+. The module is tiny and never dispatched.
+layout(local_size_x = 1) in;
+
+layout(constant_id = 255) const int SC_SMEM_BYTES = 4096;
+
+layout(set = 0, binding = 0) writeonly buffer Out { uint data[]; } uOut;
+
+// Sized by the specialization constant; glslc turns the division into
+// OpSpecConstantOp and the driver resolves it at pipeline creation.
+shared uint probe_buf[SC_SMEM_BYTES / 4];
+
+void main() {
+    uint idx = gl_LocalInvocationID.x;
+    probe_buf[idx] = uint(gl_WorkGroupID.x);
+    memoryBarrierShared();
+    barrier();
+    uOut.data[0] = probe_buf[0];
+}

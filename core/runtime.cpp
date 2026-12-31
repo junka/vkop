@@ -662,6 +662,18 @@ void Runtime::LoadModel() {
     std::unordered_map<std::string, int> consumers;
 
     auto dev = m_cmdpool_->getVulkanDevice();
+    // Probe the driver's real workgroup shared-memory ceiling once per device
+    // if the model carries the probe module. The reported limit can be
+    // pessimistic (Adreno 650 reports 32 KiB but accepts 48 KiB+), and the
+    // effective budget sizes specialization constant 255 in modules that ask
+    // for it and selects shared-memory tier variants (_sm32/_sm64/...).
+    if (dev && shader_archive_) {
+        auto [probe_spv, probe_len] =
+            shader_archive_->lookup("buffer_smem_probe");
+        if (probe_spv && probe_len) {
+            dev->probeSharedMemoryLimit(probe_spv, probe_len);
+        }
+    }
 
     // The image backend packs every >=3-D initializer/input as an RGBA
     // image2DArray and the converter's kernel plans name image shaders, so a
@@ -2258,6 +2270,8 @@ void Runtime::LoadModel() {
                 const vkop::core::KernelPlan *plan = nullptr;
                 auto key = kernel_key_for_node(n, type, op_fp16, &plan);
                 if (!key.empty()) {
+                    key = shared_budget_variant_key(
+                        *shader_archive_, dev->sharedMemoryBudget(), key);
                     key = subgroup_variant_key(*shader_archive_, *dev, key);
                     auto [spv, len] = shader_archive_->lookup(key);
                     if (spv) {
@@ -6337,6 +6351,8 @@ void Runtime::RegisterPostProcess(
         op->set_shader_archive(shader_archive_.get());
         auto key = shader_key_for(ops, use_buffer, pp_precision);
         if (!key.empty()) {
+            key = shared_budget_variant_key(
+                *shader_archive_, dev->sharedMemoryBudget(), key);
             key = subgroup_variant_key(*shader_archive_, *dev, key);
             auto [spv, len] = shader_archive_->lookup(key);
             if (spv) {

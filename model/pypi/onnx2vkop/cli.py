@@ -71,6 +71,13 @@ def build_shader_subset(dag_model, master_path, backend="auto"):
                 set(getattr(dag_model, "extra_shader_ops", None) or []))
     keys = shader_map.shader_keys_for_model(op_types, backend=backend)
     master = filter_shaders.read_master(master_path)
+    # The shared-memory probe module travels with every model when the master
+    # carries it. It is not a KernelPlan key (no op dispatches it): Runtime
+    # looks it up by name once at load to measure the device's real workgroup
+    # shared-memory ceiling. Master archives built before the probe key existed
+    # simply omit it and the runtime keeps the reported limit.
+    if "buffer_smem_probe" in master:
+        keys.add("buffer_smem_probe")
     subset = {k: master[k] for k in keys if k in master}
     # The fp8 hardware-decode group is present in the master only when it was
     # built by a glslc that understands GL_EXT_float_e4m3 (see

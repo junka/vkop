@@ -1,8 +1,10 @@
 // Copyright 2025 @junka
 #include "vulkan/VulkanDevice.hpp"
 #include "vulkan/DescriptorBufferPool.hpp"
+#include "vulkan/SpirvInfo.hpp"
 #include "vulkan/VulkanDebug.hpp"
 #include "vulkan/VulkanLib.hpp"
+#include "vulkan/VulkanPipeline.hpp"
 #include "vulkan/vulkan_cm2_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -29,6 +31,23 @@
 #endif
 
 namespace vkop {
+namespace {
+// VKOP_SHARED_MEMORY_BYTES: explicit effective shared-memory budget override
+// (used to emulate a smaller device on desktop and to cap the budget when a
+// driver's real limit is not wanted). 0 means "no override".
+uint32_t shared_memory_env_override() {
+    const char *e = std::getenv("VKOP_SHARED_MEMORY_BYTES");
+    if (e == nullptr || e[0] == '\0') {
+        return 0;
+    }
+    char *end = nullptr;
+    unsigned long v = std::strtoul(e, &end, 0);
+    if (end == e || v < 1024 || v > 64ul * 1024 * 1024) {
+        return 0;
+    }
+    return static_cast<uint32_t>(v);
+}
+} // namespace
 
 // Every Vulkan feature struct the device is asked about, in one pNext chain
 // for vkGetPhysicalDeviceFeatures2, and then -- for the ones whose `pick`
@@ -349,6 +368,16 @@ VulkanDevice::VulkanDevice(VkPhysicalDevice physicalDevice)
         LOG_ERROR("Failed to create logical device!");
         return;
     }
+    // Effective shared-memory budget starts at the reported physical-device
+    // limit (or an explicit override); Runtime may raise it via
+    // probeSharedMemoryLimit() once a probe shader module is available.
+    shared_memory_budget_ = shared_memory_env_override();
+    if (shared_memory_budget_ == 0) {
+        shared_memory_budget_ =
+            max_compute_shared_memory_ ? max_compute_shared_memory_ : 4096;
+    }
+    VulkanPipeline::set_device_shared_budget(getLogicalDevice(),
+                                             shared_memory_budget_);
     // Everything the table-driven selector keys on is final now: the coopmat
     // feature bool comes from createLogicalDevice()'s feature chain, and the
     // property list / UMA probe are already cached. One query per device.
@@ -620,6 +649,7 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
     timestampPeriod_ = limits.timestampPeriod;
     maxImageArrayLayers_ = limits.maxImageArrayLayers;
     maxImageDimension2D_ = limits.maxImageDimension2D;
+    max_compute_shared_memory_ = limits.maxComputeSharedMemorySize;
     min_sb_offset_align_ =
         std::max<VkDeviceSize>(1, limits.minStorageBufferOffsetAlignment);
     non_coherent_atom_size_ =
@@ -636,6 +666,7 @@ VkPhysicalDeviceProperties VulkanDevice::getProperties() {
              properties2.properties.vendorID);
     LOG_INFO("Max image array layers %d", maxImageArrayLayers_);
     LOG_INFO("Max image dimension 2D %d", maxImageDimension2D_);
+    LOG_INFO("Max compute shared memory %u", max_compute_shared_memory_);
     LOG_INFO("Min TexelBuffer Alignment %llu",
              limits.minTexelBufferOffsetAlignment);
 #ifdef VK_EXT_subgroup_size_control
@@ -2106,6 +2137,11 @@ void VulkanDevice::dumpShaderCapabilities() const {
                  "[devcaps] %-30s max_wg=%u reserved_shared=%u B\n",
                  "cm2_facts", m_cm2_workgroup_scope_max_wg_,
                  m_cm2_workgroup_scope_reserved_smem_);
+    std::fprintf(stderr,
+                 "[devcaps] %-30s reported=%u budget=%u probed=%s\n",
+                 "shared_memory", max_compute_shared_memory_,
+                 shared_memory_budget_,
+                 yes_no(shared_memory_probed_ && shared_memory_probe_ok_));
     // The geometry the cm2 kernel may be specialized to, as the traits the
     // selector gates on -- printed next to the facts so "why did the route
     // refuse" is answerable without a debugger.
@@ -3257,6 +3293,140 @@ void VulkanDevice::wait_transfer_signal(const TransferSignal &signal) {
 #else
     (void)signal;
 #endif
+}
+
+bool VulkanDevice::probeSharedMemoryLimit(const uint32_t *spirv,
+                                          size_t spirv_bytes) {
+    if (shared_memory_probed_) {
+        return shared_memory_probe_ok_;
+    }
+    shared_memory_probed_ = true;
+    const VkDevice dev = getLogicalDevice();
+    const uint32_t reported =
+        max_compute_shared_memory_ ? max_compute_shared_memory_ : 4096;
+    // An explicit override is authoritative; do not second-guess it.
+    if (shared_memory_env_override() != 0 || spirv == nullptr ||
+        spirv_bytes < 20 || dev == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (const char *e = std::getenv("VKOP_NO_SMEM_PROBE");
+        e != nullptr && e[0] == '1') {
+        return false;
+    }
+    // The probe module's workgroup array is sized by specialization constant
+    // kSharedBudgetSpecId (bytes); each trial creates a pipeline at one size
+    // and destroys it immediately.
+    VkShaderModuleCreateInfo smci{};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = spirv_bytes;
+    smci.pCode = spirv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &smci, nullptr, &module) != VK_SUCCESS ||
+        module == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 1;
+    dslci.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl) != VK_SUCCESS) {
+        vkDestroyShaderModule(dev, module, nullptr);
+        return false;
+    }
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(dev, &plci, nullptr, &layout) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        vkDestroyShaderModule(dev, module, nullptr);
+        return false;
+    }
+
+    auto try_budget = [&](uint32_t bytes) -> bool {
+        uint32_t value = bytes;
+        VkSpecializationMapEntry entry{};
+        entry.constantID = kSharedBudgetSpecId;
+        entry.offset = 0;
+        entry.size = sizeof(uint32_t);
+        VkSpecializationInfo si{};
+        si.mapEntryCount = 1;
+        si.pMapEntries = &entry;
+        si.dataSize = sizeof(uint32_t);
+        si.pData = &value;
+        VkPipelineShaderStageCreateInfo stage{};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = module;
+        stage.pName = "main";
+        stage.pSpecializationInfo = &si;
+        VkComputePipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        ci.stage = stage;
+        ci.layout = layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        const VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci,
+                                                    nullptr, &pipe);
+        if (r == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
+            vkDestroyPipeline(dev, pipe, nullptr);
+            return true;
+        }
+        return false;
+    };
+
+    bool raised = false;
+    if (try_budget(reported)) {
+        uint32_t best = reported;
+        // Ascending hardware tiers; the first failure ends the walk because
+        // the shared-memory ceiling is monotonic.
+        static const uint32_t kTiers[] = {
+            32768, 40960, 45056, 48128, 48384, 49152, 57344,
+            65536, 81920, 98304, 114688, 131072, 163840, 196608,
+            229376, 262144};
+        for (uint32_t tier : kTiers) {
+            if (tier <= best) {
+                continue;
+            }
+            if (try_budget(tier)) {
+                best = tier;
+            } else {
+                break;
+            }
+        }
+        if (best > reported) {
+            shared_memory_budget_ = best;
+            shared_memory_probe_ok_ = true;
+            device_traits_.max_shared_memory = best;
+            VulkanPipeline::set_device_shared_budget(dev, best);
+            raised = true;
+            LOG_INFO("Shared memory probe: reported %u B, usable %u B", reported,
+                     best);
+            std::fprintf(stderr, "[smem] reported=%u probed=%u bytes\n",
+                         reported, best);
+        } else {
+            LOG_INFO("Shared memory probe: reported %u B accepted, no larger "
+                     "tier",
+                     reported);
+        }
+    } else {
+        LOG_INFO("Shared memory probe: pipeline creation at reported %u B "
+                 "failed",
+                 reported);
+        std::fprintf(stderr,
+                     "[smem] reported=%u probe-failed (keeping reported)\n",
+                     reported);
+    }
+    vkDestroyPipelineLayout(dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    vkDestroyShaderModule(dev, module, nullptr);
+    return raised;
 }
 
 } // namespace vkop

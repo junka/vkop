@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -476,6 +477,25 @@ class VulkanDevice {
     float getTimestampPeriod() const { return timestampPeriod_; }
     uint32_t getMaxImageArrayLayers() const { return maxImageArrayLayers_; }
     uint32_t getMaxImageDimension2D() const { return maxImageDimension2D_; }
+
+    // Workgroup shared-memory limit (VkPhysicalDeviceLimits::
+    // maxComputeSharedMemorySize). `maxComputeSharedMemorySize()` is the raw
+    // reported limit; `sharedMemoryBudget()` is the EFFECTIVE budget -- the
+    // reported value (or VKOP_SHARED_MEMORY_BYTES when set) possibly raised by
+    // probeSharedMemoryLimit(). Shaders that adapt their shared arrays via
+    // specialization constant 255 receive the effective budget.
+    uint32_t maxComputeSharedMemorySize() const {
+        return max_compute_shared_memory_;
+    }
+    uint32_t sharedMemoryBudget() const { return shared_memory_budget_; }
+    bool sharedMemoryProbed() const { return shared_memory_probed_; }
+    // Empirically discover the driver's real workgroup shared-memory ceiling by
+    // creating pipelines from shaders/buffer/smem_probe.comp (whose workgroup
+    // array is sized by specialization constant 255) at ascending byte sizes.
+    // Some drivers under-report maxComputeSharedMemorySize (Adreno 650 reports
+    // 32 KiB yet accepted the old 48,384 B matmul module). Returns true when
+    // the effective budget was raised above the reported limit. Idempotent.
+    bool probeSharedMemoryLimit(const uint32_t *spirv, size_t spirv_bytes);
 
     bool checkHostImageCopyDstLayoutSupport(VkImageLayout layout) {
         return std::any_of(copyDstLayout_.begin(), copyDstLayout_.end(),
@@ -1333,6 +1353,12 @@ class VulkanDevice {
     // Packed NCHW images address along width, so a tensor whose W*C4 exceeds
     // this cannot be represented as one image at all.
     uint32_t maxImageDimension2D_ = 0;
+    // Raw VkPhysicalDeviceLimits::maxComputeSharedMemorySize, the effective
+    // budget (reported, env override, or empirically probed), and probe state.
+    uint32_t max_compute_shared_memory_ = 0;
+    uint32_t shared_memory_budget_ = 0;
+    bool shared_memory_probed_ = false;
+    bool shared_memory_probe_ok_ = false;
 
     std::vector<VkImageLayout> copySrcLayout_;
     std::vector<VkImageLayout> copyDstLayout_;

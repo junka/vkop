@@ -2,11 +2,17 @@
 #include "VulkanLib.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
 #include "vulkan/PipelineCreateProf.hpp"
+#include "vulkan/SpirvInfo.hpp"
 #include "vulkan/VulkanBuffer.hpp"
 #include "vulkan/VulkanPipeline.hpp"
 #include "vulkan/VulkanShader.hpp"
@@ -17,7 +23,93 @@ namespace {
 // the constructor, which records both it and the whole-construction time.
 // Atomic so a concurrent second create cannot overwrite the other's delta.
 std::atomic<uint64_t> s_last_create_ns_{0};
+
+// Per-VkDevice shared-memory budget registered by VulkanDevice. Keyed by the
+// logical device handle so several devices in one process stay independent.
+std::mutex g_shared_budget_mutex;
+std::map<VkDevice, uint32_t> g_shared_budgets;
+
+// Registry for shared pipeline cores. Holds weak references: the cores are
+// owned by the pipeline instances, so they are destroyed with the last
+// instance (before its device) instead of at static destruction.
+std::mutex g_core_mutex;
+std::map<std::vector<uint8_t>, std::weak_ptr<PipelineCore>> g_cores;
+
+void append_bytes(std::vector<uint8_t> &key, const void *data, size_t size) {
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    key.insert(key.end(), bytes, bytes + size);
+}
+
+template <typename T> void append_value(std::vector<uint8_t> &key, T value) {
+    append_bytes(key, &value, sizeof(value));
+}
+
+// Builds the identity of everything that ends up baked into the immutable
+// objects of a pipeline: device, descriptor bindings, push constants, the
+// layout/pipeline creation flags, specialization constants and the SPIR-V
+// module itself. SPIR-V is hashed by content, not by pointer, because the same
+// shader is uploaded into different buffers.
+std::vector<uint8_t>
+make_core_key(VkDevice device, const std::vector<VkDescriptorType> &types,
+              size_t pushconstant_size, bool update_after_bind,
+              uint32_t required_subgroup_size, bool indirect_bindable,
+              bool descriptor_buffer, const VkSpecializationInfo *spec,
+              uint32_t smem_budget, const uint32_t *spirv, int codesize) {
+    std::vector<uint8_t> key;
+    append_value(key,
+                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)));
+    append_value(key, static_cast<uint32_t>(types.size()));
+    for (VkDescriptorType type : types) {
+        append_value(key, static_cast<uint32_t>(type));
+    }
+    append_value(key, static_cast<uint64_t>(pushconstant_size));
+    append_value(key, static_cast<uint8_t>(update_after_bind ? 1 : 0));
+    append_value(key, required_subgroup_size);
+    append_value(key, static_cast<uint8_t>(indirect_bindable ? 1 : 0));
+    append_value(key, static_cast<uint8_t>(descriptor_buffer ? 1 : 0));
+    append_value(key, smem_budget);
+    uint64_t spv_hash = 1469598103934665603ull;
+    const auto *spv_bytes = reinterpret_cast<const uint8_t *>(spirv);
+    const int spv_size = codesize > 0 ? codesize : 0;
+    for (int i = 0; i < spv_size; ++i) {
+        spv_hash ^= spv_bytes[i];
+        spv_hash *= 1099511628211ull;
+    }
+    append_value(key, spv_hash);
+    append_value(key, static_cast<int32_t>(spv_size));
+    const uint32_t entry_count = spec != nullptr ? spec->mapEntryCount : 0;
+    append_value(key, entry_count);
+    if (spec != nullptr) {
+        for (uint32_t i = 0; i < entry_count; ++i) {
+            append_value(key, spec->pMapEntries[i].constantID);
+            append_value(key, spec->pMapEntries[i].offset);
+            append_value(key, spec->pMapEntries[i].size);
+        }
+        append_value(key, static_cast<uint64_t>(spec->dataSize));
+        if (spec->dataSize > 0 && spec->pData != nullptr) {
+            append_bytes(key, spec->pData, spec->dataSize);
+        }
+    }
+    return key;
+}
 } // namespace
+
+void VulkanPipeline::set_device_shared_budget(VkDevice device, uint32_t bytes) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_shared_budget_mutex);
+    g_shared_budgets[device] = bytes;
+}
+
+uint32_t VulkanPipeline::device_shared_budget(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_shared_budget_mutex);
+    auto it = g_shared_budgets.find(device);
+    return it == g_shared_budgets.end() ? 0 : it->second;
+}
 
 VulkanPipeline::VulkanPipeline(VkDevice device,
                                std::vector<VkDescriptorType> types,
@@ -32,27 +124,157 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
       required_subgroup_size_(required_subgroup_size), spec_(spec),
       m_indirect_bindable_(indirect_bindable) {
     const uint64_t t_ctor0 = pipeline_prof_now();
-    VulkanShader shader(device, spirv, codesize);
     // Optional VK_EXT_descriptor_buffer backend. This only changes host-side
     // plumbing (no pool/set, no vkUpdateDescriptorSets); the SPIR-V declares
-    // the same set/bindings either way. Must run before the layout is built.
+    // the same set/bindings either way. Must run before the layout is built,
+    // and before the share key is built (it changes the layout flags).
     enable_descriptor_buffer();
+    const bool descriptor_buffer_mode = descriptor_buffer_ != nullptr;
+
+    // Shared-memory budget ABI (vulkan/SpirvInfo.hpp): a module that declares
+    // specialization constant 255 (SC_SMEM_BYTES) gets the device's effective
+    // workgroup shared-memory budget appended to VkSpecializationInfo. Existing
+    // explicit specs (coop strides, FusedElemwise) are merged, not replaced; an
+    // explicit constant 255 still wins.
+    const SpirvSharedInfo smem_info = analyze_spirv_shared(
+        spirv, codesize > 0 ? static_cast<size_t>(codesize) : 0);
+    const uint32_t smem_budget = device_shared_budget(device);
+    std::vector<VkSpecializationMapEntry> merged_entries;
+    std::vector<uint8_t> merged_data;
+    VkSpecializationInfo merged_spec{};
+    const VkSpecializationInfo *eff_spec = spec_;
+    if (smem_info.uses_budget_spec && smem_budget > 0) {
+        bool caller_has_budget = false;
+        if (spec_ != nullptr) {
+            for (uint32_t k = 0; k < spec_->mapEntryCount; ++k) {
+                if (spec_->pMapEntries[k].constantID == kSharedBudgetSpecId) {
+                    caller_has_budget = true;
+                    break;
+                }
+            }
+        }
+        if (!caller_has_budget) {
+            const uint32_t base_entries =
+                spec_ != nullptr ? spec_->mapEntryCount : 0;
+            const size_t base_size = spec_ != nullptr ? spec_->dataSize : 0;
+            // Keep the appended uint32 aligned inside the data blob.
+            const size_t budget_off =
+                (base_size + 3u) & ~static_cast<size_t>(3u);
+            merged_entries.resize(base_entries + 1);
+            if (base_entries > 0) {
+                std::memcpy(merged_entries.data(), spec_->pMapEntries,
+                            base_entries * sizeof(VkSpecializationMapEntry));
+            }
+            VkSpecializationMapEntry budget_entry{};
+            budget_entry.constantID = kSharedBudgetSpecId;
+            budget_entry.offset = budget_off;
+            budget_entry.size = sizeof(uint32_t);
+            merged_entries[base_entries] = budget_entry;
+            merged_data.assign(budget_off + sizeof(uint32_t), 0);
+            if (base_size > 0 && spec_->pData != nullptr) {
+                std::memcpy(merged_data.data(), spec_->pData, base_size);
+            }
+            const uint32_t v = smem_budget;
+            std::memcpy(merged_data.data() + budget_off, &v, sizeof(v));
+            merged_spec.mapEntryCount = base_entries + 1;
+            merged_spec.pMapEntries = merged_entries.data();
+            merged_spec.dataSize = merged_data.size();
+            merged_spec.pData = merged_data.data();
+            eff_spec = &merged_spec;
+        }
+    }
+
+    // Pipeline sharing. A driver charges device memory per compute pipeline
+    // even for byte-identical SPIR-V (Adreno 650 measured ~33MB each), so a
+    // graph with hundreds of instances of the same shader runs out of device
+    // memory. Instances with identical parameters share one immutable
+    // PipelineCore; only the descriptor pool stays per instance.
+    const bool allow_share = std::getenv("VKOP_NO_PIPELINE_SHARE") == nullptr;
+    std::vector<uint8_t> core_key;
+    std::shared_ptr<PipelineCore> core;
+    if (allow_share) {
+        core_key = make_core_key(device, m_types_, pushconstant_size,
+                                 update_after_bind, required_subgroup_size,
+                                 indirect_bindable, descriptor_buffer_mode,
+                                 eff_spec, smem_budget, spirv, codesize);
+        std::lock_guard<std::mutex> lock(g_core_mutex);
+        auto it = g_cores.find(core_key);
+        if (it != g_cores.end()) {
+            core = it->second.lock();
+            if (!core) {
+                g_cores.erase(it);
+            }
+        }
+    }
+
+    if (core) {
+        // Borrow the shared objects. Recorded dispatches still get their own
+        // descriptor set from the per-instance pool below, so two threads
+        // recording concurrently never write into the same descriptors.
+        m_descriptorSetLayout_ = core->descriptorSetLayout;
+        m_pipelineLayout_ = core->pipelineLayout;
+        m_pipeline_ = core->pipeline;
+        any_uab_binding_ = core->any_uab_binding;
+        owns_shared_objects_ = false;
+        shared_core_ = std::move(core);
+        if (descriptor_buffer_) {
+            setupDescriptorBufferRegion();
+        }
+        createDescriptorPool(update_after_bind);
+        if (std::getenv("VKOP_PIPELINE_SHARE_DEBUG")) {
+            std::fprintf(stderr,
+                         "[share] reuse pipeline core %p (bindings=%zu)\n",
+                         static_cast<const void *>(shared_core_->pipeline),
+                         m_types_.size());
+        }
+        pipeline_prof_record(0, pipeline_prof_now() - t_ctor0,
+                             static_cast<uint32_t>(codesize),
+                             required_subgroup_size);
+        return;
+    }
+
+    VulkanShader shader(device, spirv, codesize);
     createDescriptorSetLayout(VK_SHADER_STAGE_COMPUTE_BIT, update_after_bind);
     createPipelineLayout(VK_SHADER_STAGE_COMPUTE_BIT, pushconstant_size);
     createDescriptorPool(update_after_bind);
-
     createComputePipeline(m_pipelineLayout_, shader.getShaderModule(), cache,
-                          codesize);
+                          codesize, eff_spec, smem_info.static_bytes,
+                          smem_budget);
     pipeline_prof_record(
         s_last_create_ns_.exchange(0), pipeline_prof_now() - t_ctor0,
         static_cast<uint32_t>(codesize), required_subgroup_size);
     // could destroy shader here
+
+    // Publish only when creation kept the parameters the key was built from:
+    // the descriptor-buffer path can fall back to descriptor sets, in which
+    // case the layout flags no longer match the key.
+    if (allow_share &&
+        descriptor_buffer_mode == (descriptor_buffer_ != nullptr)) {
+        auto published = std::make_shared<PipelineCore>();
+        published->device = m_device_;
+        published->descriptorSetLayout = m_descriptorSetLayout_;
+        published->pipelineLayout = m_pipelineLayout_;
+        published->pipeline = m_pipeline_;
+        published->any_uab_binding = any_uab_binding_;
+        {
+            std::lock_guard<std::mutex> lock(g_core_mutex);
+            g_cores[core_key] = published;
+        }
+        shared_core_ = std::move(published);
+        owns_shared_objects_ = false;
+        if (std::getenv("VKOP_PIPELINE_SHARE_DEBUG")) {
+            std::fprintf(stderr,
+                         "[share] created pipeline core %p (bindings=%zu)\n",
+                         static_cast<const void *>(shared_core_->pipeline),
+                         m_types_.size());
+        }
+    }
 }
 
-void VulkanPipeline::createComputePipeline(VkPipelineLayout pipelineLayout,
-                                           VkShaderModule shaderModule,
-                                           VkPipelineCache cache,
-                                           int spv_size) {
+void VulkanPipeline::createComputePipeline(
+    VkPipelineLayout pipelineLayout, VkShaderModule shaderModule,
+    VkPipelineCache cache, int spv_size, const VkSpecializationInfo *spec,
+    uint32_t static_shared_bytes, uint32_t smem_budget) {
     VkPipelineShaderStageCreateInfo shader_stage_create_info = {};
     shader_stage_create_info.sType =
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -61,7 +283,7 @@ void VulkanPipeline::createComputePipeline(VkPipelineLayout pipelineLayout,
     shader_stage_create_info.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     shader_stage_create_info.module = shaderModule;
     shader_stage_create_info.pName = "main";
-    shader_stage_create_info.pSpecializationInfo = spec_;
+    shader_stage_create_info.pSpecializationInfo = spec;
 
     // Pin the compute shader's subgroup size when requested. Some shaders
     // (e.g. softmax.comp) hard-code numSubgroups = workgroup/subgroupSize and
@@ -126,7 +348,9 @@ void VulkanPipeline::createComputePipeline(VkPipelineLayout pipelineLayout,
         throw std::runtime_error(
             "Failed to create compute pipeline!" + std::to_string(ret) +
             " spv_bytes=" + std::to_string(spv_size) +
-            " req_subgroup=" + std::to_string(required_subgroup_size_));
+            " req_subgroup=" + std::to_string(required_subgroup_size_) +
+            " static_shared=" + std::to_string(static_shared_bytes) +
+            " smem_budget=" + std::to_string(smem_budget));
     }
 }
 

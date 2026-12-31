@@ -25,6 +25,21 @@ VkDeviceSize align_up(VkDeviceSize value, VkDeviceSize alignment) {
 }
 } // namespace
 
+PipelineCore::~PipelineCore() {
+    if (pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, pipeline, nullptr);
+        pipeline = VK_NULL_HANDLE;
+    }
+    if (pipelineLayout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+        pipelineLayout = VK_NULL_HANDLE;
+    }
+    if (descriptorSetLayout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+        descriptorSetLayout = VK_NULL_HANDLE;
+    }
+}
+
 VulkanBasePipeline::VulkanBasePipeline(VkDevice device,
                                        std::vector<VkDescriptorType> types)
     : m_device_(device), m_types_(std::move(types)) {
@@ -42,6 +57,24 @@ VulkanBasePipeline::~VulkanBasePipeline() {
                                       descriptor_buffer_region_size_);
         descriptor_buffer_pool_.reset();
     }
+
+    // The pool is per instance even when the layout is shared.
+    if (m_descriptorPool_ != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(m_device_, m_descriptorPool_, nullptr);
+        m_descriptorPool_ = VK_NULL_HANDLE;
+    }
+
+    if (!owns_shared_objects_) {
+        // Layout, pipeline layout and pipeline belong to PipelineCore; drop the
+        // borrowed handles and let the core (last owner) destroy them.
+        m_pipeline_ = VK_NULL_HANDLE;
+        m_descriptorSetLayout_ = VK_NULL_HANDLE;
+        m_pipelineLayout_ = VK_NULL_HANDLE;
+        shared_core_.reset();
+        return;
+    }
+    shared_core_.reset();
+
     if (m_pipeline_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(m_device_, m_pipeline_, nullptr);
         m_pipeline_ = VK_NULL_HANDLE;
@@ -57,11 +90,6 @@ VulkanBasePipeline::~VulkanBasePipeline() {
 
         vkDestroyPipelineLayout(m_device_, m_pipelineLayout_, nullptr);
         m_pipelineLayout_ = VK_NULL_HANDLE;
-    }
-
-    if (m_descriptorPool_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(m_device_, m_descriptorPool_, nullptr);
-        m_descriptorPool_ = VK_NULL_HANDLE;
     }
 }
 
@@ -183,37 +211,7 @@ void VulkanBasePipeline::createDescriptorSetLayout(VkShaderStageFlags flags,
 #ifdef VK_EXT_descriptor_buffer
     if (descriptor_buffer_) {
         try {
-            VkDeviceSize layout_size = 0;
-            descriptor_buffer_->getLayoutSize(m_device_, m_descriptorSetLayout_,
-                                              &layout_size);
-            descriptor_buffer_binding_offsets_.resize(m_types_.size());
-            for (uint32_t i = 0; i < m_types_.size(); ++i) {
-                descriptor_buffer_->getBindingOffset(
-                    m_device_, m_descriptorSetLayout_, i,
-                    &descriptor_buffer_binding_offsets_[i]);
-            }
-            descriptor_buffer_stride_ =
-                align_up(layout_size, descriptor_buffer_->offsetAlignment);
-            if (descriptor_buffer_stride_ == 0) {
-                throw std::runtime_error("empty descriptor set layout");
-            }
-            const VkDeviceSize region_size =
-                descriptor_buffer_stride_ * kDescriptorBufferSlots;
-            if (!descriptor_buffer_pool_->alloc(
-                    region_size, descriptor_buffer_->offsetAlignment,
-                    descriptor_buffer_region_)) {
-                throw std::runtime_error("descriptor buffer pool exhausted");
-            }
-            // Only mark the region as owned after a successful allocation, so
-            // the fallback path never frees a block it did not get.
-            descriptor_buffer_region_size_ = region_size;
-            descriptor_buffer_map_ =
-                static_cast<uint8_t *>(descriptor_buffer_pool_->map()) +
-                descriptor_buffer_region_;
-            if (!descriptor_buffer_map_) {
-                throw std::runtime_error("descriptor buffer is not mappable");
-            }
-            descriptor_buffer_slot_used_.assign(kDescriptorBufferSlots, 0);
+            setupDescriptorBufferRegion();
         } catch (const std::exception &e) {
             // The layout above was created with
             // VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, so it
@@ -244,6 +242,45 @@ void VulkanBasePipeline::createDescriptorSetLayout(VkShaderStageFlags flags,
             createDescriptorSetLayout(flags, update_after_bind);
         }
     }
+#endif
+}
+
+void VulkanBasePipeline::setupDescriptorBufferRegion() {
+#ifdef VK_EXT_descriptor_buffer
+    if (!descriptor_buffer_) {
+        return;
+    }
+    VkDeviceSize layout_size = 0;
+    descriptor_buffer_->getLayoutSize(m_device_, m_descriptorSetLayout_,
+                                      &layout_size);
+    descriptor_buffer_binding_offsets_.resize(m_types_.size());
+    for (uint32_t i = 0; i < m_types_.size(); ++i) {
+        descriptor_buffer_->getBindingOffset(
+            m_device_, m_descriptorSetLayout_, i,
+            &descriptor_buffer_binding_offsets_[i]);
+    }
+    descriptor_buffer_stride_ =
+        align_up(layout_size, descriptor_buffer_->offsetAlignment);
+    if (descriptor_buffer_stride_ == 0) {
+        throw std::runtime_error("empty descriptor set layout");
+    }
+    const VkDeviceSize region_size =
+        descriptor_buffer_stride_ * kDescriptorBufferSlots;
+    if (!descriptor_buffer_pool_->alloc(region_size,
+                                        descriptor_buffer_->offsetAlignment,
+                                        descriptor_buffer_region_)) {
+        throw std::runtime_error("descriptor buffer pool exhausted");
+    }
+    // Only mark the region as owned after a successful allocation, so the
+    // fallback path never frees a block it did not get.
+    descriptor_buffer_region_size_ = region_size;
+    descriptor_buffer_map_ =
+        static_cast<uint8_t *>(descriptor_buffer_pool_->map()) +
+        descriptor_buffer_region_;
+    if (!descriptor_buffer_map_) {
+        throw std::runtime_error("descriptor buffer is not mappable");
+    }
+    descriptor_buffer_slot_used_.assign(kDescriptorBufferSlots, 0);
 #endif
 }
 

@@ -2538,6 +2538,7 @@ DeviceTraits device_traits_from(VulkanDevice &dev) {
     t.subgroup_arithmetic = dev.supportsSubgroupArithmetic();
     t.subgroup_size = subgroup.subgroupSize;
     t.max_storage_buffer_range = props.properties.limits.maxStorageBufferRange;
+    t.max_shared_memory = dev.sharedMemoryBudget();
     // Enabled-on-the-device view of the shader-level probes; see DeviceTraits.
     const ShaderCapabilities &sc = dev.shader_caps();
     t.f32_global_atomic_add = sc.f32_global_atomic_add.enabled;

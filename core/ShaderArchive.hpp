@@ -96,6 +96,34 @@ class ShaderArchive {
     std::unordered_map<std::string, Entry> index_;
 };
 
+// Shared-memory tier variants: a shader source that wants to spend more shared
+// memory for speed on larger devices is compiled into several archive keys
+// suffixed `_sm32`, `_sm48`, `_sm64`, `_sm96`, `_sm128`, ... (the tier in KiB).
+// This picks the largest tier the device's effective shared-memory budget
+// covers; when none exists it returns `key` unchanged, so variants are purely
+// an optimization and an older archive cannot fail a load. The base key must
+// fit the smallest supported device. Combine with `_sg` by listing the tier
+// and subgroup suffixes together (`key_sm64_sg`) when a source ships both.
+inline std::string shared_budget_variant_key(const ShaderArchive &archive,
+                                             uint32_t budget_bytes,
+                                             const std::string &key) {
+    if (key.empty() || budget_bytes == 0) {
+        return key;
+    }
+    static constexpr uint32_t kTiersKb[] = {256, 224, 192, 160,
+                                            128, 96,  64,  48,  32};
+    for (uint32_t kb : kTiersKb) {
+        if (budget_bytes < kb * 1024u) {
+            continue;
+        }
+        std::string cand = key + "_sm" + std::to_string(kb);
+        if (archive.lookup(cand).first != nullptr) {
+            return cand;
+        }
+    }
+    return key;
+}
+
 } // namespace core
 } // namespace vkop
 

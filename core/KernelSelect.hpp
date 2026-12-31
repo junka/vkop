@@ -101,6 +101,13 @@ struct DeviceTraits {
     bool subgroup_arithmetic = false;
     uint32_t subgroup_size = 32;
     uint64_t max_storage_buffer_range = 0;
+    // Effective workgroup shared-memory budget in bytes: the reported
+    // maxComputeSharedMemorySize, possibly raised by VulkanDevice's empirical
+    // probe (Adreno 650 reports 32 KiB but accepts 48+ KiB) or overridden by
+    // VKOP_SHARED_MEMORY_BYTES. Shaders that declare specialization constant
+    // 255 (SC_SMEM_BYTES) receive this value; tier-suffixed variants
+    // (_sm32/_sm48/_sm64/...) are selected against it.
+    uint32_t max_shared_memory = 0;
     // Shader-level features that are live on the logical device (enabled, not
     // merely advertised): fp32 atomic add on a storage buffer / in shared
     // memory (VK_EXT_shader_atomic_float), half2 atomic add
