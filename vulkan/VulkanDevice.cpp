@@ -2583,6 +2583,30 @@ bool VulkanDevice::probeHostImageCopy() {
     vkGetImageMemoryRequirements2(logicalDevice_, &req_info, &req);
     bool usable = req.memoryRequirements.memoryTypeBits != 0;
 
+    // Bind a real allocation first. An image may only be touched once its
+    // memory is bound completely and contiguously
+    // (VUID-VkHostImageLayoutTransitionInfoEXT-image-01932), and the transition
+    // below is the very call that would fault on a driver strict enough to
+    // enforce it -- which is also why the probe must bind: skipping it would
+    // turn "can this device transition?" into "does this driver tolerate an
+    // unbound image?", and a device that answers the latter with
+    // VK_ERROR_DEVICE_LOST fails the whole run instead of this probe.
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    const int32_t mem_type =
+        usable ? findMemoryType(req.memoryRequirements.memoryTypeBits, 0) : -1;
+    if (usable && mem_type >= 0) {
+        VkMemoryAllocateInfo alloc = {};
+        alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc.allocationSize = req.memoryRequirements.size;
+        alloc.memoryTypeIndex = static_cast<uint32_t>(mem_type);
+        if (vkAllocateMemory(logicalDevice_, &alloc, nullptr, &mem) !=
+            VK_SUCCESS) {
+            mem = VK_NULL_HANDLE;
+        }
+    }
+    usable = usable && mem != VK_NULL_HANDLE &&
+             vkBindImageMemory(logicalDevice_, image, mem, 0) == VK_SUCCESS;
+
 #ifdef VK_EXT_host_image_copy
     if (usable) {
         auto instance = VulkanInstance::getVulkanInstance().getInstance();
@@ -2605,6 +2629,9 @@ bool VulkanDevice::probeHostImageCopy() {
     }
 #endif
     vkDestroyImage(logicalDevice_, image, nullptr);
+    if (mem != VK_NULL_HANDLE) {
+        vkFreeMemory(logicalDevice_, mem, nullptr);
+    }
     return usable;
 }
 
@@ -3309,8 +3336,15 @@ bool VulkanDevice::probeSharedMemoryLimit(const uint32_t *spirv,
         spirv_bytes < 20 || dev == VK_NULL_HANDLE) {
         return false;
     }
-    if (const char *e = std::getenv("VKOP_NO_SMEM_PROBE");
-        e != nullptr && e[0] == '1') {
+    if (const char *e = std::getenv("VKOP_SMEM_PROBE");
+        e == nullptr || e[0] != '1') {
+        // Opt-in only. The probe just creates pipelines, and a driver that
+        // compiles lazily (Adreno) accepts a workgroup array larger than the
+        // hardware allows: on Adreno 650 it reported 32768 B, "accepted"
+        // 262144 B, and the first dispatch of a 256 KiB variant lost the
+        // device. Creation therefore proves nothing, and dispatching a probe
+        // that is over the real limit would lose the device too, so there is
+        // no safe way to measure the ceiling here.
         return false;
     }
     // The probe module's workgroup array is sized by specialization constant

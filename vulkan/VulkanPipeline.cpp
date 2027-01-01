@@ -11,6 +11,11 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+#include "include/logger.hpp"
 #include "vulkan/PipelineCreateProf.hpp"
 #include "vulkan/SpirvInfo.hpp"
 #include "vulkan/VulkanBuffer.hpp"
@@ -28,6 +33,24 @@ std::atomic<uint64_t> s_last_create_ns_{0};
 // logical device handle so several devices in one process stay independent.
 std::mutex g_shared_budget_mutex;
 std::map<VkDevice, uint32_t> g_shared_budgets;
+
+// Reads a runtime switch from the environment, falling back to an Android
+// system property (adb shell setprop) because an app process cannot be handed
+// a new environment variable after it started.
+bool option_enabled(const char *env_name, const char *android_prop) {
+    if (const char *e = std::getenv(env_name)) {
+        return e[0] == '1';
+    }
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(android_prop, value) > 0) {
+        return value[0] == '1';
+    }
+#else
+    (void)android_prop;
+#endif
+    return false;
+}
 
 // Registry for shared pipeline cores. Holds weak references: the cores are
 // owned by the pipeline instances, so they are destroyed with the last
@@ -184,12 +207,40 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
         }
     }
 
+    // Refuse a module whose workgroup shared memory exceeds the device limit.
+    // A driver that compiles lazily (Adreno) accepts the pipeline anyway and
+    // only faults on the first dispatch, which surfaces as
+    // VK_ERROR_DEVICE_LOST and loses the whole device; measured on Adreno 650
+    // (limit 32768 B) with buffer_matmul_w8_wide_fp16, which declared 37184 B
+    // of which 16 KB was all the entry could reach (fixed at the source, see
+    // UNUSED_SMEM in shaders/buffer/matmul.comp; the general
+    // buffer_matmul_fp16 module still declares 48448 B). Every first-use build
+    // in the selector catches this and treats the route as unavailable,
+    // falling back to a kernel that fits. Modules that size their arrays from
+    // kSharedBudgetSpecId are skipped: their default-value size says nothing
+    // about what they actually allocate.
+    const uint32_t hw_shared_bytes =
+        vdev_ != nullptr ? vdev_->maxComputeSharedMemorySize() : 0;
+    if (hw_shared_bytes > 0 && !smem_info.uses_budget_spec &&
+        smem_info.static_bytes > hw_shared_bytes) {
+        throw std::runtime_error(
+            "shader declares " + std::to_string(smem_info.static_bytes) +
+            " bytes of workgroup shared memory, device limit is " +
+            std::to_string(hw_shared_bytes));
+    }
+
     // Pipeline sharing. A driver charges device memory per compute pipeline
     // even for byte-identical SPIR-V (Adreno 650 measured ~33MB each), so a
     // graph with hundreds of instances of the same shader runs out of device
     // memory. Instances with identical parameters share one immutable
     // PipelineCore; only the descriptor pool stays per instance.
-    const bool allow_share = std::getenv("VKOP_NO_PIPELINE_SHARE") == nullptr;
+    // On Android an app cannot be given environment variables, so the same
+    // switches are also read from system properties (adb shell setprop).
+    const bool allow_share =
+        !option_enabled("VKOP_NO_PIPELINE_SHARE",
+                        "debug.vkop.no_pipeline_share");
+    const bool share_debug = option_enabled("VKOP_PIPELINE_SHARE_DEBUG",
+                                            "debug.vkop.pipeline_share");
     std::vector<uint8_t> core_key;
     std::shared_ptr<PipelineCore> core;
     if (allow_share) {
@@ -221,11 +272,11 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
             setupDescriptorBufferRegion();
         }
         createDescriptorPool(update_after_bind);
-        if (std::getenv("VKOP_PIPELINE_SHARE_DEBUG")) {
-            std::fprintf(stderr,
-                         "[share] reuse pipeline core %p (bindings=%zu)\n",
-                         static_cast<const void *>(shared_core_->pipeline),
-                         m_types_.size());
+        if (share_debug) {
+            LOG_INFO("[pipeline-share] reuse %p bindings=%zu spv=%d pc=%zu",
+                     static_cast<const void *>(shared_core_->pipeline),
+                     m_types_.size(), codesize,
+                     static_cast<size_t>(pushconstant_size));
         }
         pipeline_prof_record(0, pipeline_prof_now() - t_ctor0,
                              static_cast<uint32_t>(codesize),
@@ -262,12 +313,12 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
         }
         shared_core_ = std::move(published);
         owns_shared_objects_ = false;
-        if (std::getenv("VKOP_PIPELINE_SHARE_DEBUG")) {
-            std::fprintf(stderr,
-                         "[share] created pipeline core %p (bindings=%zu)\n",
-                         static_cast<const void *>(shared_core_->pipeline),
-                         m_types_.size());
-        }
+        // Always logged: one line per distinct pipeline in the process, which
+        // is the number that matters for device memory on mobile drivers.
+        LOG_INFO("[pipeline-share] create %p bindings=%zu spv=%d pc=%zu",
+                 static_cast<const void *>(shared_core_->pipeline),
+                 m_types_.size(), codesize,
+                 static_cast<size_t>(pushconstant_size));
     }
 }
 

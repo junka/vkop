@@ -3554,7 +3554,10 @@ if (ENABLE_LLM_CHAT)
     endif()
     # MSVC 下 tokenizer 目标已经把 utf8proc.lib 的绝对路径 PUBLIC 传下来，再链一次
     # 裸名字只会在链接期报 LNK1181（Windows 没有系统 utf8proc 搜索路径）。
-    if(NOT MSVC)
+    # A build that fell back to the vendored C sources (the Android NDK has no
+    # pkg-config and no libutf8proc) links utf8proc_vendored through the
+    # tokenizer target instead, and the bare name below would not resolve.
+    if(NOT MSVC AND NOT TARGET utf8proc_vendored)
         target_link_libraries(llm_chat PRIVATE utf8proc)
     endif()
 
