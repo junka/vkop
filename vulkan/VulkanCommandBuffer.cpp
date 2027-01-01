@@ -299,10 +299,23 @@ VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue) {
         // Without timeline semaphores the fence is the only completion signal:
         // buildSubmitInfo() signals no semaphore there (addWait() drops the
         // waits, so nothing would consume it) and the host cannot poll a
-        // binary semaphore. Wait for this submission before returning, which is
-        // what the previous vkDeviceWaitIdle fallback in wait() bought, but
-        // scoped to this recording instead of draining the whole device.
+        // binary semaphore. The submission is asynchronous and wait() reaps
+        // this recording's fence, so a caller can keep several levels or
+        // segments in flight (see the fence ring in runtime.cpp).
         VkDevice vdev = m_cmdpool_->getVulkanDevice()->getLogicalDevice();
+        // A previous submission still parked on this recording has to be reaped
+        // before its fence can be reset, so the caller is allowed to keep
+        // several recordings in flight but not to recycle one early.
+        if (m_fence_pending_) {
+            VkResult pre =
+                vkWaitForFences(vdev, 1, &m_fence_, VK_TRUE, UINT64_MAX);
+            if (pre != VK_SUCCESS) {
+                fprintf(stderr, "fence ret %d\n", pre);
+                throw std::runtime_error("Failed to wait for submit fence! " +
+                                         vk_result_label(pre));
+            }
+            m_fence_pending_ = false;
+        }
         vkResetFences(vdev, 1, &m_fence_);
         auto ret =
             vkQueueSubmit(queue->getQueue(), 1, &submit_info, m_fence_);
@@ -311,13 +324,7 @@ VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue) {
             throw std::runtime_error("Failed to submit sem command buffer! " +
                                      vk_result_label(ret));
         }
-        VkResult wres = vkWaitForFences(vdev, 1, &m_fence_, VK_TRUE,
-                                        UINT64_MAX);
-        if (wres != VK_SUCCESS) {
-            fprintf(stderr, "fence ret %d\n", wres);
-            throw std::runtime_error("Failed to wait for submit fence! " +
-                                     vk_result_label(wres));
-        }
+        m_fence_pending_ = true;
         queue->bumpSubmitCount();
         clearWaits();
         return 0;
@@ -333,6 +340,20 @@ VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue) {
     queue->bumpSubmitCount();
     clearWaits();
     return m_signalValue_;
+}
+
+void VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue,
+                                 std::vector<VkSubmitInfo> &submit_infos,
+                                 VkFence fence) {
+    auto ret = vkQueueSubmit(queue->getQueue(),
+                             static_cast<uint32_t>(submit_infos.size()),
+                             submit_infos.data(), fence);
+    if (ret != VK_SUCCESS) {
+        fprintf(stderr, "ret %d\n", ret);
+        throw std::runtime_error("Failed to submit sem command buffer! " +
+                                 vk_result_label(ret));
+    }
+    queue->bumpSubmitCount();
 }
 
 void VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue,
@@ -398,15 +419,28 @@ int VulkanCommandBuffer::wait() {
     std::shared_ptr<VulkanDevice> device = m_cmdpool_->getVulkanDevice();
 
     // A binary semaphore cannot be waited on from the host (vkWaitSemaphores
-    // takes timeline semaphores only, and pValues = nullptr was invalid).
-    // submit() already waited on this recording's fence in that mode, because
-    // there is no pipelining to be had without a sync object the host can
-    // poll, so there is nothing left to wait for here.
+    // takes timeline semaphores only, and pValues = nullptr was invalid), so
+    // the submit fence is this recording's completion signal. Waiting a fence
+    // that already signalled is free, which is what lets the caller wait
+    // lazily: submit() does not block, and whoever needs the recording (a
+    // recycle, a readback, the end of the round) waits here.
     //
     // This used to pop one entry off m_waitsems_ first, leaving it shorter
     // than m_waitvalues_/m_waitstages_; callers clearWaits() after waiting,
     // so the pop did nothing useful and could only desync the three lists.
     if (!m_support_timeline_) {
+        if (!m_fence_pending_) {
+            return 0;
+        }
+        VkResult fres = vkWaitForFences(device->getLogicalDevice(), 1, &m_fence_,
+                                        VK_TRUE, UINT64_MAX);
+        m_fence_pending_ = false;
+        if (fres != VK_SUCCESS) {
+            std::fprintf(stderr, "[fence-wait] res=%d this=%p\n",
+                         static_cast<int>(fres), static_cast<void *>(this));
+            throw std::runtime_error("Failed to wait for submit fence! " +
+                                     vk_result_label(fres));
+        }
         return 0;
     }
 

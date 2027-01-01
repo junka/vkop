@@ -4692,6 +4692,91 @@ double Runtime::Run() {
     std::vector<std::shared_ptr<VulkanCommandBuffer>> seg_batch_cmds;
     seg_batch_sis.reserve(static_cast<size_t>(seg_batch));
     seg_batch_cmds.reserve(static_cast<size_t>(seg_batch));
+    // --- Bounded in-flight submissions ---------------------------------------
+    // How many submissions the GPU may have queued ahead of the host. With
+    // timeline semaphores the cap is enforced on each segment's signal value
+    // (see flush_seg_batch). A device without them has no host-visible value to
+    // wait on, so the same cap is enforced by a ring of submit fences: every
+    // submission takes the next slot, and a slot whose fence is still pending
+    // from an earlier submission is waited before reuse. That bounds the queue
+    // depth, and it is also what makes a recycled recording legal to re-record,
+    // because its previous submission has provably finished.
+    //
+    // Default 4 (VKOP_GRAPH_MAX_INFLIGHT overrides, 0 disables here): deep
+    // enough that the queue is never the bottleneck, shallow enough to bound
+    // the memory one queued segment holds.
+    const bool has_timeline = dev->is_support_timeline_semaphore();
+    int inflight_cap = 0;
+    if (const char *ic_env = std::getenv("VKOP_GRAPH_MAX_INFLIGHT")) {
+        inflight_cap = std::max(0, std::atoi(ic_env));
+    } else if (!has_timeline) {
+        inflight_cap = 4;
+    }
+    std::vector<VkFence> fence_slots;
+    std::vector<char> fence_live;
+    size_t fence_next = 0;
+    std::vector<std::shared_ptr<VulkanCommandBuffer>> cmds_inflight;
+    if (!has_timeline && inflight_cap > 0) {
+        fence_slots.assign(static_cast<size_t>(inflight_cap), VK_NULL_HANDLE);
+        fence_live.assign(static_cast<size_t>(inflight_cap), 0);
+        for (auto &f : fence_slots) {
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            if (vkCreateFence(dev->getLogicalDevice(), &fci, nullptr, &f) !=
+                VK_SUCCESS) {
+                throw std::runtime_error("Failed to create submit fence!");
+            }
+        }
+        cmds_inflight.reserve(static_cast<size_t>(inflight_cap));
+    }
+    // Destroyed on every way out of Run(), including a mid-round throw.
+    struct FenceSlotGuard {
+        std::shared_ptr<VulkanDevice> dev;
+        std::vector<VkFence> &slots;
+        ~FenceSlotGuard() {
+            for (auto f : slots) {
+                if (f != VK_NULL_HANDLE)
+                    vkDestroyFence(dev->getLogicalDevice(), f, nullptr);
+            }
+        }
+    } fence_guard{dev, fence_slots};
+    // Next ring slot, waited first when it still holds an earlier submission.
+    // VK_NULL_HANDLE means "no fence" (timeline device, or the cap is off) and
+    // the caller then submits exactly as before.
+    auto next_submit_fence = [&]() -> VkFence {
+        if (fence_slots.empty()) return VK_NULL_HANDLE;
+        const size_t slot = fence_next;
+        VkFence f = fence_slots[slot];
+        if (fence_live[slot]) {
+            VkResult wres = vkWaitForFences(dev->getLogicalDevice(), 1, &f,
+                                            VK_TRUE, UINT64_MAX);
+            if (wres != VK_SUCCESS) {
+                std::fprintf(stderr, "fence ret %d\n",
+                             static_cast<int>(wres));
+                throw std::runtime_error("Failed to wait for submit fence!");
+            }
+            fence_live[slot] = 0;
+        }
+        if (vkResetFences(dev->getLogicalDevice(), 1, &f) != VK_SUCCESS) {
+            throw std::runtime_error("Failed to reset submit fence!");
+        }
+        fence_live[slot] = 1;
+        fence_next = (fence_next + 1) % fence_slots.size();
+        return f;
+    };
+    // Track a single-recording submission (the sec_cmd path submits one primary
+    // per chunk) so the same cap bounds those too.
+    auto note_cmd_inflight =
+        [&](const std::shared_ptr<VulkanCommandBuffer> &c) {
+            if (inflight_cap <= 0 || has_timeline) return;
+            cmds_inflight.push_back(c);
+            while (static_cast<int>(cmds_inflight.size()) > inflight_cap) {
+                cmds_inflight.front()->wait();
+                cmds_inflight.erase(cmds_inflight.begin());
+            }
+        };
+
     // --- VKOP_SEC_CMD state --------------------------------------------------
     // Secondaries closed this round but not yet attached to a primary, and the
     // primaries recorded+submitted so far this round (one per readback
@@ -4751,6 +4836,10 @@ double Runtime::Run() {
                     std::make_shared<VulkanCommandBuffer>(m_cmdpool_, 0));
             }
             auto prim = graph_prims_[prims_this_round.size()];
+            // A recording recycled from an earlier round can still be pending on
+            // the GPU there: the implicit reset in begin() would rewrite a
+            // command buffer the driver is still executing.
+            if (prim->fencePending()) prim->wait();
             prim->set_replayable(true);  // implicit reset + SIMULTANEOUS_USE
             prim->clearWaits();
             prim->begin();
@@ -4761,6 +4850,7 @@ double Runtime::Run() {
             auto cp_t0 = run_profile ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
             prim->submit(queue0);
+            note_cmd_inflight(prim);
             if (run_profile) {
                 auto cp_t1 = std::chrono::steady_clock::now();
                 prof_submit_ms += std::chrono::duration<double, std::milli>(
@@ -4783,9 +4873,10 @@ double Runtime::Run() {
         return e ? std::max(0, std::atoi(e)) : 0;
     }();
     // The cap throttles on each segment's host-visible signal value, which only
-    // a timeline semaphore provides; on a device without one the wait below
-    // would be vkWaitSemaphores over a binary semaphore (invalid, and it
-    // crashed the round when tried). Ignore the request there instead.
+    // a timeline semaphore provides. A device without one enforces the same
+    // VKOP_GRAPH_MAX_INFLIGHT through the submit-fence ring above instead (the
+    // wait below would be vkWaitSemaphores over a binary semaphore, invalid,
+    // and it crashed the round when tried), so this copy stays 0 there.
     if (max_inflight > 0 && !dev->is_support_timeline_semaphore()) {
         static bool inflight_gate_noted = false;
         if (!inflight_gate_noted) {
@@ -4806,7 +4897,12 @@ double Runtime::Run() {
             for (auto &c : seg_batch_cmds)
                 inflight.emplace_back(c->getSignalSemaphore(), c->getSignalValue());
         }
-        VulkanCommandBuffer::submit(queue0, seg_batch_sis);
+        VkFence batch_fence = next_submit_fence();
+        if (batch_fence == VK_NULL_HANDLE) {
+            VulkanCommandBuffer::submit(queue0, seg_batch_sis);
+        } else {
+            VulkanCommandBuffer::submit(queue0, seg_batch_sis, batch_fence);
+        }
         while (max_inflight > 0 &&
                static_cast<int>(inflight.size()) > max_inflight) {
             VkSemaphoreWaitInfo wi{};
@@ -6068,6 +6164,22 @@ double Runtime::Run() {
             last_commands[ci]->wait();
         }
     }
+    // A device without timeline semaphores has no per-segment signal value, so
+    // the batch ring fences are the only proof that this round's submissions
+    // finished. Every pending slot has to be reaped before any recording is
+    // reset or re-recorded next round.
+    for (size_t slot = 0; slot < fence_slots.size(); ++slot) {
+        if (!fence_live[slot]) continue;
+        VkResult wres = vkWaitForFences(dev->getLogicalDevice(), 1,
+                                        &fence_slots[slot], VK_TRUE, UINT64_MAX);
+        fence_live[slot] = 0;
+        if (wres != VK_SUCCESS) {
+            std::fprintf(stderr, "fence ret %d\n", static_cast<int>(wres));
+            throw std::runtime_error("Failed to wait for submit fence!");
+        }
+    }
+    for (auto &c : cmds_inflight) c->wait();
+    cmds_inflight.clear();
     if (graph_mode) {
         // 只 wait + clearWaits, **不 reset**: 让 segment buffer 保持
         // Executable 状态, 下轮 replay hit 时可以直接 submit. miss 段的

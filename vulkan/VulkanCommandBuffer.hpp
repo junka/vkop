@@ -82,6 +82,13 @@ class VulkanCommandBuffer {
     uint64_t submit(const std::shared_ptr<VulkanQueue> &queue);
     static void submit(const std::shared_ptr<VulkanQueue> &queue,
                        std::vector<VkSubmitInfo> &submit_infos);
+    // Same, but reports completion through a caller-owned fence. This is how a
+    // batch of segments is tracked on a device without timeline semaphores:
+    // the batch has no per-recording signal to wait on, so one fence per
+    // submission is the only handle the host can hold (see the fence ring in
+    // runtime.cpp).
+    static void submit(const std::shared_ptr<VulkanQueue> &queue,
+                       std::vector<VkSubmitInfo> &submit_infos, VkFence fence);
 
     VkSubmitInfo buildSubmitInfo();
 
@@ -132,6 +139,12 @@ class VulkanCommandBuffer {
     }
 
     int wait();
+
+    // True while this recording's submission has not been reaped by wait().
+    // Only meaningful on a device without timeline semaphores, where the fence
+    // is the completion signal; a caller that wants to keep N recordings in
+    // flight (or recycle one) asks this before resetting and re-recording.
+    bool fencePending() const { return m_fence_pending_; }
 
     // Get the Vulkan command buffer handle
     VkCommandBuffer get() const { return m_commandBuffer_; }
@@ -252,6 +265,9 @@ class VulkanCommandBuffer {
     // answered by a fence. VK_NULL_HANDLE on devices that do support timeline
     // semaphores, where the signal value is the sync object instead.
     VkFence m_fence_ = VK_NULL_HANDLE;
+    // Set by submit() and cleared by wait() in that mode; a fence cannot be
+    // reset while the submission it belongs to is still pending.
+    bool m_fence_pending_ = false;
     std::vector<VkSemaphore> m_waitsems_;
     std::vector<VkSemaphore> m_sigsems_;
     std::vector<uint64_t> m_waitvalues_;
