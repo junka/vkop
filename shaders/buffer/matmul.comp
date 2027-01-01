@@ -935,9 +935,13 @@ void matmul16_w4_quad() {
 // read are unchanged; what changes is that 16x more lanes are in flight per
 // column at any instant, which is what the load has to have to stream.
 #define KS 16
-// One vec4 per (K slice, column quad) = 4 KB of shared, next to the tiled
-// path's staging arrays.
-shared vec4 ks_part[UNUSED_SMEM(KS)][16];
+// One vec4 per (K slice, column quad), the 16x16 split-K GEMV's partials. It
+// SHARES its storage with the flat form below (ks_flat): the two GEMV
+// families are separate entry points of this module and a dispatch runs one of
+// them, so a second 4 KB array bought nothing. On an Adreno 650 the whole
+// module has 32768 B and the two arrays alone were 8192 of them.
+#define KS_SCRATCH_SLOTS (KS * 16 > KS_LANES ? KS * 16 : KS_LANES)
+shared vec4 ks_scratch[UNUSED_SMEM(KS_SCRATCH_SLOTS)];
 
 // Both variants need K even: it makes a_off = row*K even (so two consecutive A
 // elements are one word) and, with the slice length rounded up to an even
@@ -947,11 +951,11 @@ int ks_chunk() { return ((uPC.K + KS - 1) / KS + 1) & ~1; }
 void ks_store(vec4 s, int row, int ja) {
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
-    ks_part[ly][lx] = s;
+    ks_scratch[ly * 16 + lx] = s;
     barrier();
     if (ly != 0) return;
-    vec4 v = ks_part[0][lx];
-    for (int t = 1; t < KS; ++t) v += ks_part[t][lx];
+    vec4 v = ks_scratch[lx];
+    for (int t = 1; t < KS; ++t) v += ks_scratch[t * 16 + lx];
     if (ja >= uPC.N) return;
     int out_idx = row * uPC.N + ja;
     if (uPC.weight_int8 != 0) {
@@ -989,7 +993,8 @@ void ks_store(vec4 s, int row, int ja) {
 // n_slice, quad = lane / n_slice -- so that consecutive lanes walk K instead of
 // columns. That is a property of the DEPOSIT's lane math, not of the fold; it
 // enters through ks_store_flat_at below, which takes the pair explicitly.
-shared vec4 ks_flat[UNUSED_SMEM(KS_LANES)];
+// Same storage as the 16x16 form above (ks_scratch): slot = slice * q + quad.
+#define ks_flat ks_scratch
 
 // Parallel pre-fold of the split-K partials. The slot layout is
 // slot = slice * q + quad with n_slice = KS_LANES / q slices per quad; a lone
