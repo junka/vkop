@@ -4436,17 +4436,17 @@ double Runtime::Run() {
         }
     }
     // A device without timeline semaphores has no per-submit host sync object:
-    // VulkanCommandBuffer::wait() falls back to vkDeviceWaitIdle, so the only
-    // separation between two submits is "the first one finished". Packing many
-    // levels into one command buffer used to rely on the per-level timeline
-    // waits for the activation-reuse path's alias safety (a recycled activation
-    // buffer being overwritten while an earlier level still reads it), and
-    // without them Adreno 650 returned garbage tokens (measured on the
+    // VulkanCommandBuffer::submit() waits that submit's fence before returning,
+    // so the only separation between two submits is "the first one finished".
+    // Packing many levels into one command buffer used to rely on the per-level
+    // timeline waits for the activation-reuse path's alias safety (a recycled
+    // activation buffer being overwritten while an earlier level still reads
+    // it), and without them Adreno 650 returned garbage tokens (measured on the
     // Qwen3-VL w4 model: levels packed by 64 -> wrong ids, one level per
     // segment -> the host's exact ids). Keep the per-level submit shape there;
-    // decode cost is unchanged and only the prefill loses the packing.
+    // VKOP_GRAPH_SEGMENT still overrides it for measurement.
     if (activation_reuse && !dev->is_support_timeline_semaphore() &&
-        graph_segment > 1) {
+        graph_segment > 1 && std::getenv("VKOP_GRAPH_SEGMENT") == nullptr) {
         static bool seg_gate_noted = false;
         graph_segment = 1;
         if (!seg_gate_noted) {
@@ -4778,10 +4778,24 @@ double Runtime::Run() {
     // queue of long segments trips the GPU watchdog
     // (kIOGPUCommandBufferCallbackErrorTimeout -> VK_ERROR_DEVICE_LOST) even
     // when each segment's own work is short (MiniMax-H3 at 1080p). 0: no cap.
-    const int max_inflight = [] {
+    int max_inflight = [] {
         const char *e = std::getenv("VKOP_GRAPH_MAX_INFLIGHT");
         return e ? std::max(0, std::atoi(e)) : 0;
     }();
+    // The cap throttles on each segment's host-visible signal value, which only
+    // a timeline semaphore provides; on a device without one the wait below
+    // would be vkWaitSemaphores over a binary semaphore (invalid, and it
+    // crashed the round when tried). Ignore the request there instead.
+    if (max_inflight > 0 && !dev->is_support_timeline_semaphore()) {
+        static bool inflight_gate_noted = false;
+        if (!inflight_gate_noted) {
+            inflight_gate_noted = true;
+            std::fprintf(stderr,
+                         "[graph] VKOP_GRAPH_MAX_INFLIGHT ignored: no timeline "
+                         "semaphore\n");
+        }
+        max_inflight = 0;
+    }
     std::deque<std::pair<VkSemaphore, uint64_t>> inflight;
     // A batched vkQueueSubmit puts every segment of the batch in flight at
     // once, so the cap has to bound the batch too.
@@ -6027,7 +6041,12 @@ double Runtime::Run() {
     // Wait for the final level, then reset all command buffers.
     if (seg_trace && graph_mode) {
         auto dev = m_cmdpool_->getVulkanDevice();
-        for (int poll = 0; poll < 10; ++poll) {
+        // vkGetSemaphoreCounterValue is a timeline entry point; a driver
+        // without timeline semaphores may not implement it at all and the call
+        // faults inside the driver (Adreno 650, symbolised to this loop). The
+        // per-segment frontier cannot be polled there, so skip the trace.
+        const bool trace_sem = dev->is_support_timeline_semaphore();
+        for (int poll = 0; poll < 10 && trace_sem; ++poll) {
             std::string line = "[frontier] poll" + std::to_string(poll) + ":";
             for (size_t si = 0; si < graph_next_seg; ++si) {
                 auto &c = graph_cmds_[si];

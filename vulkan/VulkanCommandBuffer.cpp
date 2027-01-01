@@ -120,6 +120,23 @@ VulkanCommandBuffer::VulkanCommandBuffer(
     m_signalsem_ = std::make_unique<VulkanSemaphore>(
         device->getLogicalDevice(), device->is_support_timeline_semaphore(), 0,
         export_sem);
+
+    // Fallback sync object for a device with no timeline semaphores: there the
+    // binary semaphore above has no value to compare and cannot be waited on
+    // from the host, so every submit carries this fence instead (see submit()
+    // and wait()). Created signalled so a wait() before the first submit is a
+    // no-op rather than a hang.
+    if (!m_support_timeline_) {
+        VkFenceCreateInfo fence_info{};
+        fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VkResult fres = vkCreateFence(device->getLogicalDevice(), &fence_info,
+                                      nullptr, &m_fence_);
+        if (fres != VK_SUCCESS) {
+            throw std::runtime_error("Failed to create submit fence! " +
+                                     vk_result_label(fres));
+        }
+    }
 }
 
 void VulkanCommandBuffer::bind(VulkanPipeline &pipeline,
@@ -202,6 +219,10 @@ VulkanCommandBuffer::~VulkanCommandBuffer() {
                              m_cmdpool_->getCommandPool(id_), 1,
                              &m_primaryBuffer_);
     }
+    if (m_fence_ != VK_NULL_HANDLE) {
+        vkDestroyFence(device->getLogicalDevice(), m_fence_, nullptr);
+        m_fence_ = VK_NULL_HANDLE;
+    }
 }
 
 void VulkanCommandBuffer::allocate() {
@@ -274,6 +295,34 @@ VulkanCommandBuffer::submit(const std::shared_ptr<VulkanQueue> &queue) {
 
     auto submit_info = buildSubmitInfo();
 
+    if (!m_support_timeline_) {
+        // Without timeline semaphores the fence is the only completion signal:
+        // buildSubmitInfo() signals no semaphore there (addWait() drops the
+        // waits, so nothing would consume it) and the host cannot poll a
+        // binary semaphore. Wait for this submission before returning, which is
+        // what the previous vkDeviceWaitIdle fallback in wait() bought, but
+        // scoped to this recording instead of draining the whole device.
+        VkDevice vdev = m_cmdpool_->getVulkanDevice()->getLogicalDevice();
+        vkResetFences(vdev, 1, &m_fence_);
+        auto ret =
+            vkQueueSubmit(queue->getQueue(), 1, &submit_info, m_fence_);
+        if (ret != VK_SUCCESS) {
+            fprintf(stderr, "ret %d\n", ret);
+            throw std::runtime_error("Failed to submit sem command buffer! " +
+                                     vk_result_label(ret));
+        }
+        VkResult wres = vkWaitForFences(vdev, 1, &m_fence_, VK_TRUE,
+                                        UINT64_MAX);
+        if (wres != VK_SUCCESS) {
+            fprintf(stderr, "fence ret %d\n", wres);
+            throw std::runtime_error("Failed to wait for submit fence! " +
+                                     vk_result_label(wres));
+        }
+        queue->bumpSubmitCount();
+        clearWaits();
+        return 0;
+    }
+
     auto ret =
         vkQueueSubmit(queue->getQueue(), 1, &submit_info, VK_NULL_HANDLE);
     if (ret != VK_SUCCESS) {
@@ -303,10 +352,17 @@ VkSubmitInfo VulkanCommandBuffer::buildSubmitInfo() {
     VkSubmitInfo submit_info{};
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 
-    auto *signalsem_value = m_signalsem_->getSemaphore();
-    m_sigsems_.push_back(signalsem_value);
-    submit_info.signalSemaphoreCount = static_cast<uint32_t>(m_sigsems_.size());
-    submit_info.pSignalSemaphores = m_sigsems_.data();
+    // The per-recording semaphore exists to hand a timeline value to whoever
+    // wants to wait for this recording. A device without timeline semaphores
+    // has no such value and no legal consumer for a binary semaphore that gets
+    // signalled once per round, so it is left off that submission and the
+    // fence in submit() reports completion instead.
+    if (m_support_timeline_) {
+        m_sigsems_.push_back(m_signalsem_->getSemaphore());
+        submit_info.signalSemaphoreCount =
+            static_cast<uint32_t>(m_sigsems_.size());
+        submit_info.pSignalSemaphores = m_sigsems_.data();
+    }
 
     submit_info.commandBufferCount = 1;
     submit_info.pCommandBuffers = &m_commandBuffer_;
@@ -343,18 +399,14 @@ int VulkanCommandBuffer::wait() {
 
     // A binary semaphore cannot be waited on from the host (vkWaitSemaphores
     // takes timeline semaphores only, and pValues = nullptr was invalid).
-    // Without timeline support there is no per-submit host sync object, so
-    // wait for the whole device instead: heavier, but correct.
+    // submit() already waited on this recording's fence in that mode, because
+    // there is no pipelining to be had without a sync object the host can
+    // poll, so there is nothing left to wait for here.
     //
     // This used to pop one entry off m_waitsems_ first, leaving it shorter
     // than m_waitvalues_/m_waitstages_; callers clearWaits() after waiting,
     // so the pop did nothing useful and could only desync the three lists.
     if (!m_support_timeline_) {
-        VkResult wres = vkDeviceWaitIdle(device->getLogicalDevice());
-        if (wres != VK_SUCCESS) {
-            throw std::runtime_error("Failed to wait for device idle! " +
-                                     vk_result_label(wres));
-        }
         return 0;
     }
 

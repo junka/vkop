@@ -98,6 +98,17 @@ class VulkanCommandBuffer {
     void
     addWait(VkSemaphore sem, uint64_t value,
             VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+        // On a device without timeline semaphores the producer cannot express
+        // this dependency either: its binary semaphore has no value to compare
+        // and can be consumed by exactly ONE queue submission, while a
+        // fan-out consumer set waits on it from several. submit() therefore
+        // waits the submit fence before returning there, so submission order
+        // already carries the ordering this wait asks for, and recording the
+        // wait would only add an imbalance (a semaphore nobody signals any
+        // more, since buildSubmitInfo() stops signalling it in that mode).
+        if (!m_support_timeline_) {
+            return;
+        }
         m_waitsems_.emplace_back(sem);
         if (m_support_timeline_) {
             m_waitvalues_.emplace_back(value);
@@ -108,6 +119,10 @@ class VulkanCommandBuffer {
     void
     addWait(VkSemaphore sem, uint64_t value, VkSemaphore sigsem,
             VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {
+        // Same reason as the overload above.
+        if (!m_support_timeline_) {
+            return;
+        }
         m_waitsems_.emplace_back(sem);
         m_sigsems_.emplace_back(sigsem);
         if (m_support_timeline_) {
@@ -231,6 +246,12 @@ class VulkanCommandBuffer {
     VkCommandBuffer m_commandBuffer_ = VK_NULL_HANDLE;
 
     std::unique_ptr<VulkanSemaphore> m_signalsem_ = nullptr;
+    // Per-submit host sync object for devices without timeline semaphores: a
+    // binary semaphore cannot be waited on from the host (vkWaitSemaphores
+    // takes timeline semaphores only), so "has this recording finished?" is
+    // answered by a fence. VK_NULL_HANDLE on devices that do support timeline
+    // semaphores, where the signal value is the sync object instead.
+    VkFence m_fence_ = VK_NULL_HANDLE;
     std::vector<VkSemaphore> m_waitsems_;
     std::vector<VkSemaphore> m_sigsems_;
     std::vector<uint64_t> m_waitvalues_;

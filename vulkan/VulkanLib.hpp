@@ -101,6 +101,9 @@ namespace vkop {
     PFN(vkCmdPushConstants)                                                    \
     PFN(vkWaitSemaphores)                                                      \
     PFN(vkResetFences)                                                         \
+    PFN(vkCreateFence)                                                         \
+    PFN(vkDestroyFence)                                                        \
+    PFN(vkWaitForFences)                                                       \
     PFN(vkCmdExecuteCommands)                                                  \
     PFN(vkGetPhysicalDeviceImageFormatProperties)                              \
     PFN(vkGetPhysicalDeviceSurfaceFormatsKHR)                                  \
