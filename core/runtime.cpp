@@ -4435,27 +4435,6 @@ double Runtime::Run() {
             }
         }
     }
-    // A device without timeline semaphores has no per-submit host sync object:
-    // VulkanCommandBuffer::submit() waits that submit's fence before returning,
-    // so the only separation between two submits is "the first one finished".
-    // Packing many levels into one command buffer used to rely on the per-level
-    // timeline waits for the activation-reuse path's alias safety (a recycled
-    // activation buffer being overwritten while an earlier level still reads
-    // it), and without them Adreno 650 returned garbage tokens (measured on the
-    // Qwen3-VL w4 model: levels packed by 64 -> wrong ids, one level per
-    // segment -> the host's exact ids). Keep the per-level submit shape there;
-    // VKOP_GRAPH_SEGMENT still overrides it for measurement.
-    if (activation_reuse && !dev->is_support_timeline_semaphore() &&
-        graph_segment > 1 && std::getenv("VKOP_GRAPH_SEGMENT") == nullptr) {
-        static bool seg_gate_noted = false;
-        graph_segment = 1;
-        if (!seg_gate_noted) {
-            seg_gate_noted = true;
-            std::fprintf(stderr,
-                         "[graph] no timeline semaphore: one level per segment "
-                         "for activation reuse\n");
-        }
-    }
     // Skip all intra-segment vkCmdPipelineBarrier calls. On MoltenVK / Apple
     // GPUs, dispatches within one compute encoder are strictly ordered by
     // command order — no explicit memory barrier is needed for write→read
@@ -5606,8 +5585,20 @@ double Runtime::Run() {
             } else if (!graph_seg) {
                 graph_open(level_idx);
             } else if (boundary && !seg_hit) {
-                if (!graph_no_barrier)
-                    graph_seg->pipelineBarrier(activation_reuse);
+                if (!graph_no_barrier) {
+                    // A reused activation buffer is written at this level by an
+                    // op that may be a NODE MOVED HERE by the ALAP schedule, so
+                    // the pair the barrier has to separate can be any earlier
+                    // access, on any stage: use the full barrier rather than
+                    // the narrow compute/transfer one (measured: with ALAP on,
+                    // packing two levels into one command buffer was enough to
+                    // corrupt the tokens with the narrow barrier).
+                    if (activation_reuse) {
+                        graph_seg->fullMemoryBarrier();
+                    } else {
+                        graph_seg->pipelineBarrier();
+                    }
+                }
             }
             // replay hit 段: 跳过 per-level 所有 op 的 record, 等段尾 graph_submit
             // 自动用 skip_record=true re-submit 上轮 buffer.
