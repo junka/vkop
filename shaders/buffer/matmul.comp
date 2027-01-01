@@ -101,6 +101,24 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define KS_LANES 256
 #endif
 
+// Size of a global Workgroup array that this build's entry cannot reach.
+//
+// glslang emits EVERY global `shared` array into the module whether or not the
+// entry point reaches the kernel that uses it, so the -DW8_WIDE module (its
+// only entries are the two split-K WIDE GEMVs, see the end of this file) also
+// carried the tiled GEMM's, the softmax kernel's and the even-N path's staging:
+// 37184 B of dead shared memory besides the 16 KB weight fold the GEMV itself
+// uses. Adreno 650's maxComputeSharedMemorySize is 32768, and its driver
+// accepts such a pipeline anyway and then faults the FIRST dispatch with
+// VK_ERROR_DEVICE_LOST -- the app loaded, then every inference died on this
+// MatMul. These arrays are unreachable in that one build, so sizing them down
+// to a single element costs nothing that runs; every other module is unchanged.
+#ifdef W8_WIDE
+#define UNUSED_SMEM(n) 1
+#else
+#define UNUSED_SMEM(n) (n)
+#endif
+
 // Scratch header: [0] debug flag, [1] ks_n, [2] k0, [3] kstop, [4 .. 4+2*ks_n)
 // the K-slice table (lo, hi pairs tiling [0, K)), then the tile-split-K
 // partials. See the deposit/fold pair below.
@@ -919,7 +937,7 @@ void matmul16_w4_quad() {
 #define KS 16
 // One vec4 per (K slice, column quad) = 4 KB of shared, next to the tiled
 // path's staging arrays.
-shared vec4 ks_part[KS][16];
+shared vec4 ks_part[UNUSED_SMEM(KS)][16];
 
 // Both variants need K even: it makes a_off = row*K even (so two consecutive A
 // elements are one word) and, with the slice length rounded up to an even
@@ -971,7 +989,7 @@ void ks_store(vec4 s, int row, int ja) {
 // n_slice, quad = lane / n_slice -- so that consecutive lanes walk K instead of
 // columns. That is a property of the DEPOSIT's lane math, not of the fold; it
 // enters through ks_store_flat_at below, which takes the pair explicitly.
-shared vec4 ks_flat[KS_LANES];
+shared vec4 ks_flat[UNUSED_SMEM(KS_LANES)];
 
 // Parallel pre-fold of the split-K partials. The slot layout is
 // slot = slice * q + quad with n_slice = KS_LANES / q slices per quad; a lone
@@ -1988,7 +2006,15 @@ void matmul16_ksplit_wide() {
 // The host picks this only when N % 16 == 0 and dispatches UP_DIV(n/16, q)
 // blocks. ks_store_wide_w8 applies the per-column int8 scale before packing.
 #ifndef W8_WIDE  // declared next to ks_w in that build
-shared vec4 ks_w_w8[4 * KS_LANES];
+// Nothing in this module's entry reaches ks_store_wide_w8 -- the int8/fp8
+// sixteen-column WIDE GEMV it serves is dispatched only through the -DW8_WIDE
+// module (see the entry at the end of this file), which declares the array
+// beside ks_w at real size. The declaration stays so the function compiles,
+// but one element is enough: glslang emits a global Workgroup array whether or
+// not any entry can reach it, and 16 KB of never-touched shared memory is
+// 16 KB of this module's budget on a device that has 32 KB of it in total
+// (Adreno 650; see UNUSED_SMEM above for the other dead arrays).
+shared vec4 ks_w_w8[1];
 #endif
 
 void ks_store_wide_w8(vec4 s0, vec4 s1, vec4 s2, vec4 s3, int row, int c) {
@@ -2312,8 +2338,8 @@ void matmul16_even_n() {
 // unfused path). Decode M is small so batch*M workgroups is a reasonable grid.
 #define SOFTMAX_WG 256
 #define SOFTMAX_COLS 2   // columns per lane per trip (half2)
-shared float sA_row[1024];        // A row staging (K <= 1024; head_dim is 128)
-shared float s_red[SOFTMAX_WG];   // reduction scratch
+shared float sA_row[UNUSED_SMEM(1024)];  // A row staging (K <= 1024; head_dim is 128)
+shared float s_red[UNUSED_SMEM(SOFTMAX_WG)];  // reduction scratch
 void matmul16_softmax() {
     int yi = int(gl_WorkGroupID.x);   // row index (n*M + i)
     // The pipeline's workgroup is 16x16 = 256 lanes (2D, set at the top of this
@@ -2463,12 +2489,12 @@ void matmul16_softmax() {
 
 // glslang only accepts `shared` at global scope; the tiled path is the sole
 // user, and the naive paths never touch these.
-shared uint sA[TILE_M * SROW];
+shared uint sA[UNUSED_SMEM(TILE_M * SROW)];
 // Sized for the wider of the stagings: transB keeps [col][k-pair] (9 words per
 // row, 64 rows), [batch,K,N] keeps [k][col-pair] (32 words per row, 64 k-rows),
 // and the 4-bit loader's fp32 [k][column] needs 16 * 65 = 1040. 2048 words
 // covers all three.
-shared uint sB[TILE_N * SBROW];
+shared uint sB[UNUSED_SMEM(TILE_N * SBROW)];
 
 int tile_tid() {
     return int(gl_LocalInvocationID.x) + int(gl_LocalInvocationID.y) * 16;
@@ -2661,6 +2687,64 @@ void tile_load_b_w8_t(int b, int col0, int kk) {
 // decode or layout defect. Reading the width from the FMA nest's [k][column]
 // words means this loader no longer shares tile_fma_n's packing, so it has its
 // own SBROW_F32 row stride and the nest that consumes it is tile_fma_n_w4.
+// Table-free twins of nf4_code / e2m1_val, for the tiled 4-bit loader only.
+// Adreno (measured: 650, Vulkan 1.1 driver) loses the whole device on this
+// dispatch as soon as the entry carries a runtime-indexed `const float cb[16]`:
+// glslang lowers the table to a private-storage array, and the driver's
+// per-thread scratch for this 256-thread / 32 KB-shared entry is then mis-sized
+// and the dispatch faults (VK_ERROR_DEVICE_LOST). The same module's WIDE entry,
+// which does keep the table, runs fine -- so the ban is on this loader.
+// A select tree folds to ALU selects, and the loader is amortized over TILE_N
+// outputs, so the ops the table was bought to save do not show up here.
+float w4_nf4_sel(uint q) {
+    bool b0 = (q & 1u) != 0u;
+    bool b1 = (q & 2u) != 0u;
+    bool b2 = (q & 4u) != 0u;
+    bool b3 = (q & 8u) != 0u;
+    float a = b0 ? -0.6961928009986877 : -1.0;
+    float b = b0 ? -0.39491748809814453 : -0.5250730514526367;
+    float c = b0 ? -0.18477343022823334 : -0.28444138169288635;
+    float d = b0 ? 0.0 : -0.09105003625154495;
+    float e = b0 ? 0.16093020141124725 : 0.07958029955625534;
+    float f = b0 ? 0.33791524171829224 : 0.24611230194568634;
+    float g = b0 ? 0.7229568362236023 : 0.5626170039176941;
+    float h = b0 ? 1.0 : 0.44070982933044434;
+    float p0 = b1 ? b : a;
+    float p1 = b1 ? d : c;
+    float p2 = b1 ? f : e;
+    float p3 = b1 ? h : g;
+    return b3 ? (b2 ? p3 : p2) : (b2 ? p1 : p0);
+}
+
+float w4_e2m1_sel(uint code) {
+    uint m = code & 7u;
+    bool odd = (m & 1u) != 0u;
+    float a0 = odd ? 0.5 : 0.0;
+    float a1 = odd ? 1.5 : 1.0;
+    float a2 = odd ? 3.0 : 2.0;
+    float a3 = odd ? 6.0 : 4.0;
+    uint k = m >> 1;
+    float v = (k == 0u) ? a0 : ((k == 1u) ? a1 : ((k == 2u) ? a2 : a3));
+    return ((code & 8u) != 0u) ? -v : v;
+}
+
+// unpack_w4 with the codebooks as select trees. Same (word, e) shape so
+// W4_QUAD can take any decoder; only tile_load_b_w4 calls this.
+float w4_nf4_tree(uint word, int e) {
+    return w4_nf4_sel((word >> uint(e * 4)) & 15u);
+}
+
+float w4_e2m1_tree(uint word, int e) {
+    return w4_e2m1_sel((word >> uint(e * 4)) & 15u);
+}
+
+vec4 unpack_w4_tiled(uint word, int base) {
+    if (w4_plain()) return W4_QUAD(w4_val, word, base);
+    if (uPC.nf4 != 0) return W4_QUAD(w4_nf4_tree, word, base);
+    if (uPC.uint4 != 0) return W4_QUAD(w4u_val, word, base);
+    return W4_QUAD(w4_e2m1_tree, word, base);
+}
+
 void tile_load_b_w4(int b, int col0, int kk) {
     int l = tile_tid();
     int kr = l >> 4;
@@ -2672,7 +2756,7 @@ void tile_load_b_w4(int b, int col0, int kk) {
     // 4-aligned column owns half a word at a fixed nibble.
     if (col < uPC.N) {
         int idx = (b * uPC.K + k) * uPC.N + col;
-        w = unpack_w4(uInputB.data[idx >> 3], idx & 7) *
+        w = unpack_w4_tiled(uInputB.data[idx >> 3], idx & 7) *
             scale4((k / uPC.group) * uPC.N + col);
     }
     int row = kr * SBROW_F32;
