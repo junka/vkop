@@ -3494,20 +3494,29 @@ double Runtime::run_level_stat(
         for (auto node_idx : level_nodes) {
             apply_recorded_input_views(node_idx);
             eval_host_target_shape(node_idx);
+            std::fprintf(stderr, "[lstat-op] lvl=%zu node=%zu %s\n", level_idx,
+                         node_idx, node_ops_[node_idx]->get_name().c_str());
             node_ops_[node_idx]->set_input_value_dynamic(
                 node_input_value_dynamic_[node_idx]);
             node_ops_[node_idx]->onExecute(node_input_tensors_[node_idx],
                                            node_output_tensors_[node_idx],
                                            id);
             auto cmd = node_ops_[node_idx]->get_record();
-            for (auto &dep : node_dependency_indices_[node_idx]) {
-                cmd->addWait(
-                    node_ops_[dep]->get_record()->getSignalSemaphore(),
-                    node_ops_[dep]->get_record()->getSignalValue());
-            }
-            for (const auto &pc : prev_cmds) {
-                cmd->addWait(pc->getSignalSemaphore(),
-                             pc->getSignalValue());
+            // Every level below is CPU-waited to idle before the next one is
+            // submitted, so the dependency semaphores add nothing here. They
+            // are also unusable on a driver without timeline semaphores (every
+            // consumer would wait on one binary semaphore), which is exactly
+            // the kind of device this debug path gets pointed at.
+            if (dev->is_support_timeline_semaphore()) {
+                for (auto &dep : node_dependency_indices_[node_idx]) {
+                    cmd->addWait(
+                        node_ops_[dep]->get_record()->getSignalSemaphore(),
+                        node_ops_[dep]->get_record()->getSignalValue());
+                }
+                for (const auto &pc : prev_cmds) {
+                    cmd->addWait(pc->getSignalSemaphore(),
+                                 pc->getSignalValue());
+                }
             }
             sis.push_back(cmd->buildSubmitInfo());
             cur_cmds.push_back(cmd);
@@ -3519,6 +3528,10 @@ double Runtime::run_level_stat(
         }
         for (auto &c : cur_cmds)
             c->wait();
+        // stderr, so the last completed level survives a driver that kills the
+        // process mid-round (this path is how such a round gets localized).
+        std::fprintf(stderr, "[lstat] level %zu/%zu done\n", level_idx,
+                     level_node_indices_.size());
         bool in_range = (level_idx >= lstat_lo && level_idx < lstat_hi);
         // Helper: compute (min,max,mean,nan,inf,zero) for an fp tensor.
         auto fp_stats = [&](const std::shared_ptr<ITensor> &tt, float &mn,
@@ -3957,8 +3970,13 @@ double Runtime::Run() {
     // activation slots against earlier levels' dispatches. Nothing about the
     // pool depends on a level having no side effects -- only the hook itself
     // must not touch activation buffers.
+    // VKOP_NO_ACT_REUSE is a kill switch, not an opt-in: a driver sets reuse in
+    // code (LLM engine), and reuse forces the whole-graph path, which hides the
+    // per-level waits a device-lost hunt needs (a loss is then only reported at
+    // some later submit and looks like whichever node that submit carried).
     const bool activation_reuse =
-        enabled("VKOP_ACTIVATION_REUSE") || act_reuse_requested_;
+        !enabled("VKOP_NO_ACT_REUSE") &&
+        (enabled("VKOP_ACTIVATION_REUSE") || act_reuse_requested_);
     const char *reuse_level_stat = std::getenv("VKOP_LEVEL_STAT");
     const bool reuse_compatible =
         backend_buffer_ && !replay_mode_ && !enabled("VKOP_REPLAY") &&
@@ -4415,6 +4433,27 @@ double Runtime::Run() {
                         std::atoi(gse));
                 gs_warned = true;
             }
+        }
+    }
+    // A device without timeline semaphores has no per-submit host sync object:
+    // VulkanCommandBuffer::wait() falls back to vkDeviceWaitIdle, so the only
+    // separation between two submits is "the first one finished". Packing many
+    // levels into one command buffer used to rely on the per-level timeline
+    // waits for the activation-reuse path's alias safety (a recycled activation
+    // buffer being overwritten while an earlier level still reads it), and
+    // without them Adreno 650 returned garbage tokens (measured on the
+    // Qwen3-VL w4 model: levels packed by 64 -> wrong ids, one level per
+    // segment -> the host's exact ids). Keep the per-level submit shape there;
+    // decode cost is unchanged and only the prefill loses the packing.
+    if (activation_reuse && !dev->is_support_timeline_semaphore() &&
+        graph_segment > 1) {
+        static bool seg_gate_noted = false;
+        graph_segment = 1;
+        if (!seg_gate_noted) {
+            seg_gate_noted = true;
+            std::fprintf(stderr,
+                         "[graph] no timeline semaphore: one level per segment "
+                         "for activation reuse\n");
         }
     }
     // Skip all intra-segment vkCmdPipelineBarrier calls. On MoltenVK / Apple
@@ -5908,6 +5947,16 @@ double Runtime::Run() {
         // and needs the producer already visible), or when the batch reaches
         // batch_levels. Setting batch_levels=0 flushes every level (old
         // behavior, equivalent to per-level submit).
+        // VKOP_SEG_TRACE on the per-level path: name the level's nodes, so a
+        // hang located by VKOP_LEVEL_SYNC reads straight off the last
+        // [lvl-wait] line (the graph path has its own [seg-ops] trace).
+        if (seg_trace && !graph_mode) {
+            std::string names;
+            for (auto oi : level_nodes)
+                names += node_ops_[oi]->get_name() + " ";
+            std::fprintf(stderr, "[lvl-ops] lvl=%zu n=%zu %s\n", level_idx,
+                         level_nodes.size(), names.c_str());
+        }
         int nlanes = single_queue ? 1 : vkop::kInflight;
         if (level_had_readback) {
             n_readback_levels++;
