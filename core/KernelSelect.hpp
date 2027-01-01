@@ -300,6 +300,7 @@ enum class DeviceClass {
     kMoltenVkApple,   // Apple GPU behind MoltenVK (M-series, unified memory)
     kNativeL20,       // native discrete, no usable coopmat, 92 SMs (L20 class)
     kNativeH20,       // native discrete, legacy NV coopmat not auto-used, 78 SMs
+    kNativeAdreno,    // native Android GPU, no coopmat (Qualcomm Adreno)
     kCount
 };
 
@@ -336,7 +337,9 @@ struct DeviceProfile {
     // Same, for the 4-bit WIDE GEMV (matmul16_w4_ksplit_wide). 0 = use
     // wide_threshold_fp16. Its own knob because below the fp16 threshold the
     // 4-bit alternative is matmul16_w4_ksplit, which splits K by whole scale
-    // groups over only 16 lanes -- a different trade than fp16's.
+    // groups over only 16 lanes -- a different, and on a UMA GPU far worse,
+    // trade, so the value belongs to the device row: "native-adreno" and
+    // "native-h20" both set it.
     int wide_threshold_w4 = 0;
     // Weight bytes (K * row bytes) that still fit the cache the GEMV re-reads
     // through. Above this the tile's single weight pass wins earlier.

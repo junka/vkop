@@ -484,6 +484,21 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
          p.cuda_min_rows = 9;
          return p;
      }()},
+    // Qualcomm Adreno -- the Android class. Keyed on the vendor rather than on
+    // unified_memory: checkDeviceUnifiedMemoryAccess() calls a device UMA only
+    // when it exposes a single heap, and Adreno reports more than one, so the
+    // UMA flag is false here and a unified-memory row never matches.
+    // Every number is the generic row's except the 4-bit WIDE floor, which is
+    // measured: below wide_threshold_w4 the 4-bit GEMV is matmul16_w4_ksplit,
+    // splitting K by whole scale groups over only 16 lanes. On a Redmi K40
+    // (Adreno 650) that kernel runs an int4 N=1024 K=2048 m=1 GEMM at 74 ms
+    // for a 1 MB weight (14 MB/s) where matmul16_w4_ksplit_wide takes a few
+    // ms, and 4.08 s of a 4.36 s Qwen3-VL decode token sat in the 56
+    // k_proj/v_proj levels that the fp16 default (2048) left below the line.
+    // The same conclusion is what puts 512 on the native-h20 row.
+    {{DriverKind::kOther, 0x5143},
+     make_profile(DeviceClass::kNativeAdreno, "native-adreno", 2, 3, 0, 2, 3, 128,
+                  8, 1024)},
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
      [] {
          DeviceProfile p = make_profile(DeviceClass::kNativeDiscrete,
@@ -743,6 +758,15 @@ Ctx make_ctx(const DeviceTraits &dev, const DeviceProfile &prof,
 
     c.wide_disabled = kn.wide_force < 0;
     c.wide_forced = kn.wide_force > 0;
+    // Diagnostic override for A/B runs: VKOP_WIDE_FORCE=1 forces the WIDE
+    // route on every shape the predicate allows (-1 forces it off). It exists
+    // because the profile's narrow band (byte_ksplit512_max_n) plus the
+    // N threshold can leave a whole class of shapes on the non-WIDE kernel
+    // with no way to measure what the WIDE one would have cost.
+    if (const char *wf = std::getenv("VKOP_WIDE_FORCE")) {
+        c.wide_forced = wf[0] == '1';
+        c.wide_disabled = wf[0] == '-';
+    }
     c.wide_thr_fp16 = kn.wide_threshold_fp16 > 0 ? kn.wide_threshold_fp16
                                                  : prof.wide_threshold_fp16;
     c.wide_thr_byte = kn.wide_threshold_byte > 0 ? kn.wide_threshold_byte
@@ -2387,6 +2411,8 @@ const char *device_class_name(DeviceClass cls) {
         return "moltenvk-amd";
     case DeviceClass::kMoltenVkIntel:
         return "moltenvk-intel";
+    case DeviceClass::kNativeAdreno:
+        return "native-adreno";
     case DeviceClass::kNativeDiscrete:
         return "native-discrete";
     case DeviceClass::kNativeMma16:

@@ -4665,6 +4665,15 @@ double Runtime::Run() {
     if (const char *sbo = std::getenv("VKOP_SEG_BATCH_OPS")) {
         seg_batch_ops_cap = std::max(0, std::atoi(sbo));
     }
+    // VKOP_SEG_TIME=1: CPU-wait every submission right after recording it and
+    // print that submission's own GPU time. This serializes the round (each
+    // flush waits for its own work), so the end-to-end number it prints is much
+    // worse than a normal round -- but each [segt] line is the real GPU time of
+    // the levels that submission carries, which is exactly what the record /
+    // submit / drain split cannot attribute (there submit-blocking and the tail
+    // wait are just where the CPU happens to sit while the GPU works).
+    // Combine with VKOP_GRAPH_SEGMENT=1 to get one line per level.
+    const bool seg_time_probe = std::getenv("VKOP_SEG_TIME") != nullptr;
     int graph_seg_ops = 0;  // ops recorded into the open segment
     int seg_batch_ops = 0;  // ops held by the unflushed batch
     std::vector<VkSubmitInfo> seg_batch_sis;
@@ -4881,6 +4890,40 @@ double Runtime::Run() {
             VulkanCommandBuffer::submit(queue0, seg_batch_sis);
         } else {
             VulkanCommandBuffer::submit(queue0, seg_batch_sis, batch_fence);
+        }
+        if (seg_time_probe) {
+            auto st0 = std::chrono::steady_clock::now();
+            if (batch_fence != VK_NULL_HANDLE) {
+                vkWaitForFences(dev->getLogicalDevice(), 1, &batch_fence,
+                                VK_TRUE, UINT64_MAX);
+                vkResetFences(dev->getLogicalDevice(), 1, &batch_fence);
+                for (size_t k = 0; k < fence_slots.size(); ++k) {
+                    if (fence_slots[k] == batch_fence) fence_live[k] = 0;
+                }
+            } else {
+                for (auto &c : seg_batch_cmds) c->wait();
+            }
+            auto st1 = std::chrono::steady_clock::now();
+            const size_t nsegs = seg_batch_cmds.size();
+            std::fprintf(stderr,
+                         "[segt] ord=%zu..%zu segs=%zu ops=%d lvl<=%zu ms=%.2f\n",
+                         graph_next_seg - nsegs, graph_next_seg - 1, nsegs,
+                         seg_batch_ops, graph_cur_level,
+                         std::chrono::duration<double, std::milli>(st1 - st0)
+                             .count());
+            // A fine batch (one or two ops) is only recorded to name the op that
+            // ate the time, so print what it contains instead of making the
+            // reader map ordinals back onto the graph by hand.
+            if (seg_batch_ops <= 4) {
+                std::string names;
+                for (size_t l = graph_next_seg - nsegs;
+                     l <= graph_cur_level && l < level_node_indices_.size() &&
+                     names.size() < 200;
+                     ++l)
+                    for (int oi : level_node_indices_[l])
+                        names += node_ops_[oi]->get_name() + " ";
+                std::fprintf(stderr, "[segt-ops] %s\n", names.c_str());
+            }
         }
         while (max_inflight > 0 &&
                static_cast<int>(inflight.size()) > max_inflight) {
