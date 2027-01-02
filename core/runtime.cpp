@@ -244,6 +244,59 @@ bool g_pcache_file_present = false;
 size_t g_pcache_initial_bytes = 0;
 } // namespace
 
+namespace {
+// Completion handle for a submission that carries several recordings and is
+// waited on immediately -- the per-level submit of the diagnostic paths
+// (run_nan_scan, run_level_stat). None of those recordings owns a fence, so
+// without this their wait() would fall back to vkDeviceWaitIdle, which stalls
+// every queue on the device instead of the submission that was just made. Only
+// created on a device without timeline semaphores: with them the recordings
+// signal their own values and nothing here is needed.
+struct ScratchFence {
+    VkDevice device = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    ~ScratchFence() {
+        if (fence != VK_NULL_HANDLE) {
+            vkDestroyFence(device, fence, nullptr);
+        }
+    }
+    ScratchFence() = default;
+    ScratchFence(const ScratchFence &) = delete;
+    ScratchFence &operator=(const ScratchFence &) = delete;
+
+    // The fence for the next submit, or VK_NULL_HANDLE when this device needs
+    // none. Waits the previous submission first: a fence may not be reset while
+    // the submission it belongs to is pending.
+    VkFence next() {
+        if (device == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+        if (fence == VK_NULL_HANDLE) {
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            if (vkCreateFence(device, &fci, nullptr, &fence) != VK_SUCCESS) {
+                throw std::runtime_error("Failed to create scratch fence!");
+            }
+            return fence;
+        }
+        if (vkResetFences(device, 1, &fence) != VK_SUCCESS) {
+            throw std::runtime_error("Failed to reset scratch fence!");
+        }
+        return fence;
+    }
+
+    bool armed() const { return fence != VK_NULL_HANDLE; }
+
+    void wait() {
+        if (fence == VK_NULL_HANDLE) return;
+        VkResult res = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (res != VK_SUCCESS) {
+            std::fprintf(stderr, "[scratch-fence] ret %d\n",
+                         static_cast<int>(res));
+            throw std::runtime_error("Failed to wait for scratch fence!");
+        }
+    }
+};
+} // namespace
+
 void Runtime::LoadPipelineCache() {
     const char *env = std::getenv("VK_PIPELINE_CACHE");
     if (!env || env[0] != '1') {
@@ -3213,6 +3266,13 @@ double Runtime::run_nan_scan(
     const std::chrono::steady_clock::time_point &start,
     const std::function<void(size_t)> &apply_recorded_input_views) {
     auto dev = m_cmdpool_->getVulkanDevice();
+    // Each level is submitted as one batch and read back immediately: the batch
+    // fence is what its recordings wait, so the readback holds that submission
+    // instead of the whole device.
+    ScratchFence level_fence;
+    level_fence.device = dev->is_support_timeline_semaphore()
+                             ? VK_NULL_HANDLE
+                             : dev->getLogicalDevice();
     size_t last_level_index = level_node_indices_.size() - 1;
     for (size_t level_idx = 0; level_idx < level_node_indices_.size();
          level_idx++) {
@@ -3248,10 +3308,15 @@ double Runtime::run_nan_scan(
         for (auto &c : cmds)
             sis.push_back(c->buildSubmitInfo());
         if (!sis.empty()) {
-            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
+            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis,
+                                        level_fence.next());
         }
-        for (auto &c : cmds)
-            c->wait();
+        if (level_fence.armed()) {
+            level_fence.wait();
+        } else {
+            for (auto &c : cmds)
+                c->wait();
+        }
         for (auto &c : cmds) {
             c->clearWaits();
             c->reset();
@@ -3484,6 +3549,11 @@ double Runtime::run_level_stat(
     const std::function<void(size_t)> &apply_recorded_input_views,
     size_t lstat_lo, size_t lstat_hi) {
     auto dev = m_cmdpool_->getVulkanDevice();
+    // See run_nan_scan: one fence per level instead of a device-wide wait.
+    ScratchFence level_fence;
+    level_fence.device = dev->is_support_timeline_semaphore()
+                             ? VK_NULL_HANDLE
+                             : dev->getLogicalDevice();
     std::vector<std::shared_ptr<VulkanCommandBuffer>> prev_cmds;
     for (size_t level_idx = 0; level_idx < level_node_indices_.size();
          level_idx++) {
@@ -3524,10 +3594,15 @@ double Runtime::run_level_stat(
             id %= vkop::kInflight;
         }
         if (!sis.empty()) {
-            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis);
+            VulkanCommandBuffer::submit(dev->getComputeQueue(0), sis,
+                                        level_fence.next());
         }
-        for (auto &c : cur_cmds)
-            c->wait();
+        if (level_fence.armed()) {
+            level_fence.wait();
+        } else {
+            for (auto &c : cur_cmds)
+                c->wait();
+        }
         // stderr, so the last completed level survives a driver that kills the
         // process mid-round (this path is how such a round gets localized).
         std::fprintf(stderr, "[lstat] level %zu/%zu done\n", level_idx,
@@ -4343,15 +4418,6 @@ double Runtime::Run() {
         if (batch_levels < 0)
             batch_levels = 0;
     }
-    auto flush_batched = [&](std::vector<std::vector<VkSubmitInfo>> &bsis,
-                             int nlanes) {
-        for (int ci = 0; ci < nlanes; ci++) {
-            if (!bsis[ci].empty()) {
-                VulkanCommandBuffer::submit(dev->getComputeQueue(ci), bsis[ci]);
-                bsis[ci].clear();
-            }
-        }
-    };
     std::vector<std::vector<VkSubmitInfo>> batched_sis(vkop::kInflight);
     int levels_since_flush = 0;
     // -------------------------------------------------------------------
@@ -4811,6 +4877,39 @@ double Runtime::Run() {
             }
         };
 
+    // Submit the per-op path's accumulated batch. All lanes of one flush share a
+    // single ring fence (a fence signals once every submission referencing it
+    // has completed), and every recording in that flush is handed that fence, so
+    // the per-level wait -- and the round-end recycle -- wait the work that was
+    // actually submitted instead of the whole device. Defined here, after the
+    // ring, because it is the ring slot that gives the batch its completion
+    // signal; VK_NULL_HANDLE (timeline device, or cap 0) submits as before.
+    auto flush_batched = [&](std::vector<std::vector<VkSubmitInfo>> &bsis,
+                             int nlanes,
+                             const std::vector<std::shared_ptr<VulkanCommandBuffer>>
+                                 &cmds) {
+        bool any = false;
+        for (int ci = 0; ci < nlanes; ci++) {
+            any = any || !bsis[ci].empty();
+        }
+        if (!any) return;
+        VkFence batch_fence = next_submit_fence();
+        for (int ci = 0; ci < nlanes; ci++) {
+            if (bsis[ci].empty()) continue;
+            if (batch_fence == VK_NULL_HANDLE) {
+                VulkanCommandBuffer::submit(dev->getComputeQueue(ci), bsis[ci]);
+            } else {
+                VulkanCommandBuffer::submit(dev->getComputeQueue(ci), bsis[ci],
+                                            batch_fence);
+            }
+            bsis[ci].clear();
+        }
+        if (batch_fence != VK_NULL_HANDLE) {
+            arm_submit_fence(batch_fence);
+            for (auto &c : cmds) c->setSubmitFence(batch_fence);
+        }
+    };
+
     // --- VKOP_SEC_CMD state --------------------------------------------------
     // Secondaries closed this round but not yet attached to a primary, and the
     // primaries recorded+submitted so far this round (one per readback
@@ -4937,6 +5036,13 @@ double Runtime::Run() {
         } else {
             VulkanCommandBuffer::submit(queue0, seg_batch_sis, batch_fence);
             arm_submit_fence(batch_fence);
+            // The segments in this batch now hold a completion signal of their
+            // own: the round-end recycle waits that fence instead of the whole
+            // device. Not done under the probe below, which waits and resets the
+            // fence itself (a recording holding a reset fence would hang).
+            if (!seg_time_probe) {
+                for (auto &c : seg_batch_cmds) c->setSubmitFence(batch_fence);
+            }
         }
         if (seg_time_probe) {
             auto st0 = std::chrono::steady_clock::now();
@@ -5512,7 +5618,10 @@ double Runtime::Run() {
                     // first. With the default batch_levels==0 this is a no-op
                     // (every level already flushed when it ended), so it costs
                     // nothing in the configuration that does not need it.
-                    flush_batched(batched_sis, single_queue ? 1 : vkop::kInflight);
+                    // The fence is not handed to the recordings: the
+                    // wait_all_done() below settles the whole device anyway.
+                    flush_batched(batched_sis, single_queue ? 1 : vkop::kInflight,
+                                  {});
                     levels_since_flush = 0;
                 }
                 // Both branches have now put everything recorded so far on the
@@ -6172,7 +6281,7 @@ double Runtime::Run() {
             (batch_levels > 0 && levels_since_flush >= batch_levels) ||
             (batch_levels == 0);
         if (must_flush) {
-            flush_batched(batched_sis, nlanes);
+            flush_batched(batched_sis, nlanes, cur_level_cmds);
             levels_since_flush = 0;
         }
         if (run_profile) {
@@ -6216,7 +6325,8 @@ double Runtime::Run() {
     } else {
         // Flush the tail: any remaining levels that didn't trigger a forced
         // flush above (the last batch, or the tail of a non-readback run).
-        flush_batched(batched_sis, single_queue ? 1 : vkop::kInflight);
+        flush_batched(batched_sis, single_queue ? 1 : vkop::kInflight,
+                      prev_level_cmds);
     }
 
     // Wait for the final level, then reset all command buffers.

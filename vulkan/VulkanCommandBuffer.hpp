@@ -146,6 +146,12 @@ class VulkanCommandBuffer {
     // flight (or recycle one) asks this before resetting and re-recording.
     bool fencePending() const { return m_fence_pending_; }
 
+    // Hand this recording the fence that its batched submission signals (the
+    // fence ring in runtime.cpp), so wait() holds that submission instead of
+    // stalling the whole device. VK_NULL_HANDLE (timeline device, or a batch
+    // submitted without a fence) leaves wait() exactly as it was.
+    void setSubmitFence(VkFence fence) { m_submit_fence_ = fence; }
+
     // Get the Vulkan command buffer handle
     VkCommandBuffer get() const { return m_commandBuffer_; }
 
@@ -268,6 +274,10 @@ class VulkanCommandBuffer {
     // Set by submit() and cleared by wait() in that mode; a fence cannot be
     // reset while the submission it belongs to is still pending.
     bool m_fence_pending_ = false;
+    // Fence of the batch this recording was submitted in, owned by the caller
+    // (see setSubmitFence). Consumed (and cleared) by the first wait(), and
+    // dropped by reset() so a re-recorded buffer never inherits it.
+    VkFence m_submit_fence_ = VK_NULL_HANDLE;
     std::vector<VkSemaphore> m_waitsems_;
     std::vector<VkSemaphore> m_sigsems_;
     std::vector<uint64_t> m_waitvalues_;

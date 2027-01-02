@@ -443,6 +443,24 @@ int VulkanCommandBuffer::wait() {
             }
             return 0;
         }
+        // The submission this recording went into may still be carrying a fence
+        // of its own (the batch paths arm one through setSubmitFence): waiting
+        // that submission is all wait() has ever meant here, and it keeps the
+        // caller from stalling every other queue as well.
+        VkFence shared = m_submit_fence_;
+        m_submit_fence_ = VK_NULL_HANDLE;
+        if (shared != VK_NULL_HANDLE) {
+            VkResult sres =
+                vkWaitForFences(device->getLogicalDevice(), 1, &shared,
+                                VK_TRUE, UINT64_MAX);
+            if (sres != VK_SUCCESS) {
+                std::fprintf(stderr, "[fence-wait] shared res=%d this=%p\n",
+                             static_cast<int>(sres), static_cast<void *>(this));
+                throw std::runtime_error("Failed to wait for submit fence! " +
+                                         vk_result_label(sres));
+            }
+            return 0;
+        }
         // No fence of ours is pending, but that does NOT mean this recording
         // has finished: only submit(queue) (the per-recording form) installs
         // the fence. A recording batched through the static
@@ -450,10 +468,9 @@ int VulkanCommandBuffer::wait() {
         // fence ring, run_nan_scan, run_level_stat -- has no object of its
         // own anywhere. wait() is the only completion contract those callers
         // have ("read back after waiting"), so it has to fall back to the
-        // device-wide wait this path used before the fence existed. The fence
-        // ring still bounds how deep the queue runs; this only decides what
-        // wait() means, and at the end of a round the device is being waited
-        // for anyway.
+        // device-wide wait this path used before the fence existed. Every such
+        // submit now hands its fence over through setSubmitFence(), so this is
+        // reached only when a batch was submitted without one.
         VkResult wres = vkDeviceWaitIdle(device->getLogicalDevice());
         if (wres != VK_SUCCESS) {
             throw std::runtime_error("Failed to wait for device idle! " +
@@ -502,6 +519,10 @@ void VulkanCommandBuffer::reset() {
     }
     m_descriptor_buffer_bound_ = VK_NULL_HANDLE;
     m_bound_pipeline_ = VK_NULL_HANDLE;
+    // A recycled recording must not wait the fence of the batch it used to be
+    // part of: that submission has been reaped by now, and the slot may already
+    // carry a newer one.
+    m_submit_fence_ = VK_NULL_HANDLE;
     barrier_track_reset(m_commandBuffer_);
 }
 
