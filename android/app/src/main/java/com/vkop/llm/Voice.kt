@@ -192,6 +192,9 @@ class TtsSpeaker(private val app: Context) {
     private var pendingDone: (() -> Unit)? = null
     private var doneCb: (() -> Unit)? = null
     private var utteranceSeq = 0
+    /** The utterance [doneCb] belongs to; a callback for any other id is a
+     *  flushed predecessor finishing late. */
+    private var currentUtterance = ""
 
     /** Speaks [text], replacing any current utterance, then calls [onDone]. */
     fun speak(text: String, onDone: (() -> Unit)?) {
@@ -247,17 +250,21 @@ class TtsSpeaker(private val app: Context) {
                 }
                 t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
+                    // The id matters: QUEUE_FLUSH cancels the previous
+                    // utterance, whose onDone/onError arrives late and would
+                    // otherwise finish the NEW one early (start listening while
+                    // TTS is still speaking) and swallow its real completion.
                     override fun onDone(utteranceId: String?) {
-                        main.post { finishUtterance() }
+                        main.post { finishUtterance(utteranceId) }
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        main.post { finishUtterance() }
+                        main.post { finishUtterance(utteranceId) }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        main.post { finishUtterance() }
+                        main.post { finishUtterance(utteranceId) }
                     }
                 })
                 ready = true
@@ -278,11 +285,17 @@ class TtsSpeaker(private val app: Context) {
         }
         doneCb = onDone
         val id = "vkop-tts-${++utteranceSeq}"
+        currentUtterance = id
         val res = t.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
-        if (res != TextToSpeech.SUCCESS) finishUtterance()
+        if (res != TextToSpeech.SUCCESS) finishUtterance(id)
     }
 
-    private fun finishUtterance() {
+    /** [utteranceId] null = "the utterance we just started failed to start";
+     *  a non-null id that is not the current one is a flushed predecessor's
+     *  late callback and is ignored. */
+    private fun finishUtterance(utteranceId: String? = null) {
+        if (utteranceId != null && utteranceId != currentUtterance) return
+        currentUtterance = ""
         val cb = doneCb
         doneCb = null
         cb?.invoke()
@@ -291,6 +304,7 @@ class TtsSpeaker(private val app: Context) {
     fun stop() {
         onMain {
             doneCb = null
+            currentUtterance = ""
             pendingText = null
             pendingDone = null
             try {
@@ -303,6 +317,7 @@ class TtsSpeaker(private val app: Context) {
     fun shutdown() {
         onMain {
             doneCb = null
+            currentUtterance = ""
             pendingText = null
             pendingDone = null
             ready = false

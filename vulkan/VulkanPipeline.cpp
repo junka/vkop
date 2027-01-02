@@ -1,6 +1,7 @@
 // Copyright 2025 @junka
 #include "VulkanLib.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -214,19 +215,34 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
     // (limit 32768 B) with buffer_matmul_w8_wide_fp16, which declared 37184 B
     // of which 16 KB was all the entry could reach (fixed at the source, see
     // UNUSED_SMEM in shaders/buffer/matmul.comp; the general
-    // buffer_matmul_fp16 module still declares 48448 B). Every first-use build
-    // in the selector catches this and treats the route as unavailable,
-    // falling back to a kernel that fits. Modules that size their arrays from
-    // kSharedBudgetSpecId are skipped: their default-value size says nothing
-    // about what they actually allocate.
-    const uint32_t hw_shared_bytes =
+    // buffer_matmul_fp16 module is 27984 B after the split-K scratch merge).
+    // Every first-use build in the selector catches this and treats the route
+    // as unavailable, falling back to a kernel that fits. Modules that size
+    // their arrays from kSharedBudgetSpecId are skipped: their default-value
+    // size says nothing about what they actually allocate.
+    //
+    // The ceiling is the EFFECTIVE budget, not the reported limit: that is
+    // what VKOP_SHARED_MEMORY_BYTES sets out to emulate (a smaller device than
+    // the driver reports), and the probe can only raise the budget, never
+    // lower it below the reported value.
+    const uint32_t reported_shared_bytes =
         vdev_ != nullptr ? vdev_->maxComputeSharedMemorySize() : 0;
+    const uint32_t hw_shared_bytes =
+        reported_shared_bytes > 0 && smem_budget > 0
+            ? std::min(reported_shared_bytes, smem_budget)
+            : reported_shared_bytes;
     if (hw_shared_bytes > 0 && !smem_info.uses_budget_spec &&
         smem_info.static_bytes > hw_shared_bytes) {
-        throw std::runtime_error(
-            "shader declares " + std::to_string(smem_info.static_bytes) +
-            " bytes of workgroup shared memory, device limit is " +
-            std::to_string(hw_shared_bytes));
+        if (std::getenv("VKOP_SMEM_ALLOW_OVER") == nullptr) {
+            throw std::runtime_error(
+                "shader declares " + std::to_string(smem_info.static_bytes) +
+                " bytes of workgroup shared memory, device limit is " +
+                std::to_string(hw_shared_bytes));
+        }
+        std::fprintf(stderr,
+                     "[smem] ALLOW OVER: %u > %u, spv=%d, letting the driver "
+                     "decide\n",
+                     smem_info.static_bytes, hw_shared_bytes, codesize);
     }
 
     // Pipeline sharing. A driver charges device memory per compute pipeline

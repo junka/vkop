@@ -222,8 +222,7 @@ class AppState(private val app: Context) {
             // Token deltas can arrive faster than frames; post at most one
             // snapshot per frame, reading the latest buffers when it runs.
             if (!publishPending.compareAndSet(false, true)) return
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            handler.postDelayed({
+            mainHandler.postDelayed({
                 publishPending.set(false)
                 replaceMessage(assistantId) {
                     it.copy(blocks = snapshotBlocks(), meta = metaText(stopReason),
@@ -733,9 +732,12 @@ class AppState(private val app: Context) {
         voicePartial = ""
         // A click that arrives while the previous round is still unwinding
         // must not start listening into a busy engine: wait for it.
+        // startCallListening() re-arms the timer itself while the engine is
+        // busy, so this callback must not drop the retry when `generating` is
+        // still true 200 ms later (it always is -- a reply takes seconds).
         if (generating) {
             callStatus = "等待当前回复结束…"
-            mainHandler.postDelayed({ if (callMode && !generating) startCallListening() }, 200)
+            mainHandler.postDelayed({ if (callMode) startCallListening() }, 200)
         } else {
             startCallListening()
         }
@@ -744,7 +746,8 @@ class AppState(private val app: Context) {
     private fun startCallListening() {
         if (!callMode) return
         if (generating || engine == null) {
-            mainHandler.postDelayed({ if (callMode && !generating) startCallListening() }, 200)
+            // Still busy: re-arm unconditionally (this call re-checks).
+            mainHandler.postDelayed({ if (callMode) startCallListening() }, 200)
             return
         }
         callStatus = "聆听中…"
@@ -873,7 +876,8 @@ class AppState(private val app: Context) {
         const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
         /** Fixed chat UI system prompt, identical to llm/server/web_ui.html.
-         *  The thinking directive is appended on top by withThinkDirective(). */
+         *  withUiPrompt() appends the thinking directive on top of it for the
+         *  chat screen; the HTTP server keeps using withThinkDirective(). */
         const val SYSTEM_PROMPT =
             "你是一个乐于助人的 AI 助手。\n" +
             "语言规则：用户用中文提问时，最终回复必须全程使用简体中文；" +

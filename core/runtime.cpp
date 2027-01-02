@@ -4692,11 +4692,17 @@ double Runtime::Run() {
     //
     // Default 4 (VKOP_GRAPH_MAX_INFLIGHT overrides, 0 disables here): deep
     // enough that the queue is never the bottleneck, shallow enough to bound
-    // the memory one queued segment holds.
+    // the memory one queued segment holds. On a device without timeline
+    // semaphores the ring is also the only thing tracking this round's
+    // submissions, so 0 (no cap) is clamped to 1 there rather than leaving the
+    // queue unbounded and the watchdog free to fire.
     const bool has_timeline = dev->is_support_timeline_semaphore();
     int inflight_cap = 0;
     if (const char *ic_env = std::getenv("VKOP_GRAPH_MAX_INFLIGHT")) {
         inflight_cap = std::max(0, std::atoi(ic_env));
+        if (!has_timeline && inflight_cap == 0) {
+            inflight_cap = 1;
+        }
     } else if (!has_timeline) {
         inflight_cap = 4;
     }
@@ -4722,16 +4728,31 @@ double Runtime::Run() {
     struct FenceSlotGuard {
         std::shared_ptr<VulkanDevice> dev;
         std::vector<VkFence> &slots;
+        std::vector<char> &live;
         ~FenceSlotGuard() {
-            for (auto f : slots) {
-                if (f != VK_NULL_HANDLE)
-                    vkDestroyFence(dev->getLogicalDevice(), f, nullptr);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (slots[i] == VK_NULL_HANDLE) continue;
+                // A fence may only be destroyed once the submission it belongs
+                // to has finished (VUID-vkDestroyFence-fence-01120). On the
+                // normal path every slot was reaped already; a throw can leave
+                // one in flight, so give it a bounded chance to land rather
+                // than destroying a live fence (a lost device returns here
+                // immediately).
+                if (live[i]) {
+                    vkWaitForFences(dev->getLogicalDevice(), 1, &slots[i],
+                                    VK_TRUE, 1000ull * 1000ull * 1000ull);
+                }
+                vkDestroyFence(dev->getLogicalDevice(), slots[i], nullptr);
             }
         }
-    } fence_guard{dev, fence_slots};
+    } fence_guard{dev, fence_slots, fence_live};
     // Next ring slot, waited first when it still holds an earlier submission.
     // VK_NULL_HANDLE means "no fence" (timeline device, or the cap is off) and
-    // the caller then submits exactly as before.
+    // the caller then submits exactly as before. The slot is only marked live
+    // by arm_submit_fence() after vkQueueSubmit returns, so a submit that
+    // throws cannot leave the round-end reap waiting on a fence that will
+    // never signal.
+    size_t fence_arm_slot = 0;
     auto next_submit_fence = [&]() -> VkFence {
         if (fence_slots.empty()) return VK_NULL_HANDLE;
         const size_t slot = fence_next;
@@ -4749,9 +4770,14 @@ double Runtime::Run() {
         if (vkResetFences(dev->getLogicalDevice(), 1, &f) != VK_SUCCESS) {
             throw std::runtime_error("Failed to reset submit fence!");
         }
-        fence_live[slot] = 1;
+        fence_arm_slot = slot;
         fence_next = (fence_next + 1) % fence_slots.size();
         return f;
+    };
+    auto arm_submit_fence = [&](VkFence f) {
+        if (f != VK_NULL_HANDLE && fence_arm_slot < fence_live.size()) {
+            fence_live[fence_arm_slot] = 1;
+        }
     };
     // Track a single-recording submission (the sec_cmd path submits one primary
     // per chunk) so the same cap bounds those too.
@@ -4890,6 +4916,7 @@ double Runtime::Run() {
             VulkanCommandBuffer::submit(queue0, seg_batch_sis);
         } else {
             VulkanCommandBuffer::submit(queue0, seg_batch_sis, batch_fence);
+            arm_submit_fence(batch_fence);
         }
         if (seg_time_probe) {
             auto st0 = std::chrono::steady_clock::now();

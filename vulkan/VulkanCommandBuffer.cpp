@@ -420,26 +420,44 @@ int VulkanCommandBuffer::wait() {
 
     // A binary semaphore cannot be waited on from the host (vkWaitSemaphores
     // takes timeline semaphores only, and pValues = nullptr was invalid), so
-    // the submit fence is this recording's completion signal. Waiting a fence
-    // that already signalled is free, which is what lets the caller wait
-    // lazily: submit() does not block, and whoever needs the recording (a
-    // recycle, a readback, the end of the round) waits here.
+    // the submit fence is this recording's completion signal when it was
+    // submitted on its own. Waiting a fence that already signalled is free,
+    // which is what lets the caller wait lazily: submit() does not block, and
+    // whoever needs the recording (a recycle, a readback, the end of the
+    // round) waits here. A recording submitted as part of a batch has no
+    // fence, and the fallback below is what keeps wait() honest for it.
     //
     // This used to pop one entry off m_waitsems_ first, leaving it shorter
     // than m_waitvalues_/m_waitstages_; callers clearWaits() after waiting,
     // so the pop did nothing useful and could only desync the three lists.
     if (!m_support_timeline_) {
-        if (!m_fence_pending_) {
+        if (m_fence_pending_) {
+            VkResult fres = vkWaitForFences(device->getLogicalDevice(), 1,
+                                            &m_fence_, VK_TRUE, UINT64_MAX);
+            m_fence_pending_ = false;
+            if (fres != VK_SUCCESS) {
+                std::fprintf(stderr, "[fence-wait] res=%d this=%p\n",
+                             static_cast<int>(fres), static_cast<void *>(this));
+                throw std::runtime_error("Failed to wait for submit fence! " +
+                                         vk_result_label(fres));
+            }
             return 0;
         }
-        VkResult fres = vkWaitForFences(device->getLogicalDevice(), 1, &m_fence_,
-                                        VK_TRUE, UINT64_MAX);
-        m_fence_pending_ = false;
-        if (fres != VK_SUCCESS) {
-            std::fprintf(stderr, "[fence-wait] res=%d this=%p\n",
-                         static_cast<int>(fres), static_cast<void *>(this));
-            throw std::runtime_error("Failed to wait for submit fence! " +
-                                     vk_result_label(fres));
+        // No fence of ours is pending, but that does NOT mean this recording
+        // has finished: only submit(queue) (the per-recording form) installs
+        // the fence. A recording batched through the static
+        // submit(queue, submit_infos) -- the per-op level flush, the segment
+        // fence ring, run_nan_scan, run_level_stat -- has no object of its
+        // own anywhere. wait() is the only completion contract those callers
+        // have ("read back after waiting"), so it has to fall back to the
+        // device-wide wait this path used before the fence existed. The fence
+        // ring still bounds how deep the queue runs; this only decides what
+        // wait() means, and at the end of a round the device is being waited
+        // for anyway.
+        VkResult wres = vkDeviceWaitIdle(device->getLogicalDevice());
+        if (wres != VK_SUCCESS) {
+            throw std::runtime_error("Failed to wait for device idle! " +
+                                     vk_result_label(wres));
         }
         return 0;
     }
