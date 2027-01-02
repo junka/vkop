@@ -69,6 +69,40 @@ fun SettingsScreen(state: AppState, colors: VkopColors) {
         Text("模型目录: ${state.modelsDir.absolutePath}", fontSize = 11.sp, color = colors.textMuted)
 
         Spacer(Modifier.height(6.dp))
+        // User-facing intent controls. The raw numbers (max_kv minus
+        // max_output, KV bytes, memory headroom) are coupled and impossible to
+        // fill in blind, so the user picks a window size and a reply cap and
+        // the readout below shows what the engine actually allocated.
+        Text("上下文与回复", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
+        PresetRow(
+            label = "上下文长度",
+            options = listOf("自动" to "0", "4K" to "4096", "8K" to "8192", "16K" to "16384"),
+            current = state.maxKvText.trim(),
+            colors = colors,
+        ) { state.maxKvText = it; state.persistence() }
+        PresetRow(
+            label = "最大回复长度",
+            options = listOf("512" to "512", "1024" to "1024", "2048" to "2048"),
+            current = state.maxOutputText.trim(),
+            colors = colors,
+        ) { state.maxOutputText = it; state.persistence() }
+        run {
+            val st = state.stats
+            val parts = ArrayList<String>()
+            parts += if (state.maxKv > 0)
+                "当前窗口 ${state.maxKv} tok · 可用输入 ${state.inputLimit} tok"
+            else "尚未加载（自动在加载时按显存计算）"
+            parts += "KV " + (st?.kvKind?.takeIf { it.isNotEmpty() } ?: "未知")
+            val kvBytes = st?.kvTotalBytes ?: 0L
+            if (kvBytes > 0) parts += "占用 " + fmtBytes(kvBytes)
+            if (st != null && st.hasBudget && st.deviceBudgetBytes > st.deviceUsageBytes)
+                parts += "设备余量 " + fmtBytes(st.deviceBudgetBytes - st.deviceUsageBytes)
+            Text(parts.joinToString(" · "), fontSize = 11.5.sp, color = colors.textMuted)
+        }
+        Text("自动 = 按显存余量分配 KV（fp8 KV / int4 权重会换到更大的窗口）；" +
+            "改动上下文长度需重新加载模型生效。", fontSize = 11.sp, color = colors.textMuted)
+
+        Spacer(Modifier.height(6.dp))
         // Engine tuning and the local HTTP endpoint are developer/debug knobs:
         // the app's own UI talks to the engine directly, so keep them folded
         // away unless someone explicitly opens the advanced section.
@@ -87,8 +121,12 @@ fun SettingsScreen(state: AppState, colors: VkopColors) {
             SmallField(state.maxKvText, { state.maxKvText = it; state.persistence() },
                 Modifier.width(110.dp), colors, placeholder = "auto")
             Text("kv_kind", fontSize = 12.sp, color = colors.textSecondary)
-            SmallField(state.kvKind, { state.kvKind = it; state.persistence() },
-                Modifier.width(90.dp), colors)
+            // Read-only: KV precision is a property of the exported artifact
+            // (--kv-kind only validates it against the artifact, it cannot
+            // switch fp16 to fp8), so show what the engine actually loaded.
+            Text(state.stats?.kvKind?.takeIf { it.isNotEmpty() } ?: "由制品决定",
+                fontSize = 12.sp, color = colors.textMuted,
+                modifier = Modifier.padding(horizontal = 4.dp))
             Text("prefill_chunk", fontSize = 12.sp, color = colors.textSecondary)
             SmallField(state.prefillChunk.toString(),
                 { state.prefillChunk = it.toIntOrNull() ?: state.prefillChunk; state.persistence() },
@@ -103,7 +141,7 @@ fun SettingsScreen(state: AppState, colors: VkopColors) {
                 },
                 Modifier.width(90.dp), colors, placeholder = "1024")
         }
-        Text("max_kv / kv_kind / prefill_chunk 修改后需重新加载模型生效；" +
+        Text("max_kv / prefill_chunk 修改后需重新加载模型生效（kv_kind 由制品决定，只读）；" +
             "max_output（同桌面 --max-output）下一轮对话生效，本地 HTTP 服务需重启，" +
             "对话页只读显示。", fontSize = 11.5.sp, color = colors.textMuted)
         if (state.maxKv > 0 && state.maxOutputCap >= state.maxKv) {
@@ -173,3 +211,44 @@ private fun fieldColors(colors: VkopColors) = androidx.compose.material3.Outline
     focusedContainerColor = colors.surface2, unfocusedContainerColor = colors.surface2,
     cursorColor = colors.primary,
 )
+
+/** A label plus mutually exclusive preset chips. Each chip writes the raw
+ *  option text the engine takes ("0" means auto), so the presets and the
+ *  advanced fields edit the same state. */
+@Composable
+private fun PresetRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    current: String,
+    colors: VkopColors,
+    onPick: (String) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 12.5.sp, color = colors.textSecondary,
+            modifier = Modifier.width(84.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for ((text, value) in options) {
+                val selected = current == value
+                Text(
+                    text, fontSize = 12.sp,
+                    color = if (selected) colors.primary else colors.textSecondary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) colors.surface2 else colors.surface0)
+                        .border(1.dp,
+                            if (selected) colors.primary else colors.border,
+                            RoundedCornerShape(8.dp))
+                        .clickable { onPick(value) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun fmtBytes(b: Long): String {
+    if (b <= 0) return "0"
+    val mib = b / 1048576.0
+    return if (mib >= 1024) String.format(java.util.Locale.US, "%.2f GiB", mib / 1024)
+    else String.format(java.util.Locale.US, "%.0f MiB", mib)
+}

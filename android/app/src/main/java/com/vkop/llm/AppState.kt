@@ -362,11 +362,13 @@ class AppState(private val app: Context) {
         val m = modelPath; val e = embedPath; val t = tokPath
         val v = if (useVisual) visualPath else ""
         val maxKvArg = maxKvText.trim().toIntOrNull() ?: 0
-        // "auto" on Android: the native 30%-of-heap rule picks ~20k rows
-        // (~2.35 GB of fp16 KV) on an 8 GB phone, which OOMs together with
-        // the 1.6 GB weights + 594 MB embed table. Cap the auto budget so a
-        // 4096-row window (~470 MB) is chosen unless overridden explicitly.
-        val kvBudget = if (maxKvArg <= 0) 512.0 else 0.0
+        // "auto" (max_kv <= 0) is decided by the engine, not here: it keeps 25%
+        // of the device's remaining VK_EXT_memory_budget for KV (or 30% of the
+        // heap when the extension is missing), divides by this artifact's KV
+        // row size and rounds down to 1024. Letting the engine choose means an
+        // fp8 KV artifact, or the smaller int4 weight artifact, buys a larger
+        // window instead of the fixed 4096 rows the old 512 MB cap implied.
+        val kvBudget = 0.0
         val chunk = prefillChunk
         val kind = kvKind
         worker.execute {
