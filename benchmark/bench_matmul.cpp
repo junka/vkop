@@ -193,6 +193,11 @@ void fill_random_bf16(const std::shared_ptr<core::Tensor<uint16_t>> &t) {
 int main(int argc, char **argv) {
     Logger::getInstance().setLevel(LOG_ERROR);
     vkop::dev::seed_shader_archive_from_build_tree();
+    // The baked path is this build tree's, which a binary pushed to a phone
+    // does not have; let VKOP_DEV_SHADER_ARCHIVE name the archive there (see
+    // llm/exporter/driver/matmul_m_sweep.cpp for the same override).
+    if (const char *arch = std::getenv("VKOP_DEV_SHADER_ARCHIVE"))
+        core::ShaderArchive::set_process_default(arch);
     const auto &phydevs =
         VulkanInstance::getVulkanInstance().getPhysicalDevices();
     if (phydevs.empty()) {
