@@ -4706,6 +4706,26 @@ double Runtime::Run() {
     } else if (!has_timeline) {
         inflight_cap = 4;
     }
+    // A device without timeline semaphores hands a level's completion to no
+    // signal value at all, so the per-op path's per-level submits chain only
+    // through the queue itself -- and the driver the note above describes
+    // executes such a chain wrongly (all-zero outputs). Waiting each level
+    // before the host records the next is then not a debug option but the only
+    // correct form of that path; it is the same wait VKOP_LEVEL_SYNC=1 makes by
+    // hand. Measured on a Redmi K40 (Adreno 650): the unwaited per-op path
+    // answers token 18137 where the graph path and the waited per-op path both
+    // answer 108386 for the same prompt. The graph path needs nothing: its
+    // segment submits are covered by the fence ring above.
+    if (!has_timeline && !graph_mode && !per_level_wait) {
+        per_level_wait = true;
+        static bool level_wait_noted = false;
+        if (!level_wait_noted) {
+            level_wait_noted = true;
+            std::fprintf(stderr,
+                         "[level] per-level CPU wait forced: no timeline "
+                         "semaphore on the per-op path\n");
+        }
+    }
     std::vector<VkFence> fence_slots;
     std::vector<char> fence_live;
     size_t fence_next = 0;
@@ -6143,8 +6163,12 @@ double Runtime::Run() {
         for (auto &lane : sis) // contents were copied into batched_sis
             lane.clear();
         levels_since_flush++;
+        // A level that is about to be CPU-waited has to be submitted first,
+        // whatever VKOP_BATCH_LEVELS asks for: the wait below would otherwise
+        // hold no submit of its own, and the level would be reset while its
+        // submit infos still sit in the batch.
         bool must_flush =
-            level_had_readback ||
+            level_had_readback || per_level_wait ||
             (batch_levels > 0 && levels_since_flush >= batch_levels) ||
             (batch_levels == 0);
         if (must_flush) {
