@@ -82,3 +82,53 @@ immutable `PipelineCore` (pipeline, layouts) between instances with identical
 creation parameters (`VKOP_NO_PIPELINE_SHARE=1` disables sharing;
 `VKOP_PIPELINE_SHARE_DEBUG=1` logs hits/misses); descriptor pools stay per
 instance.
+
+## 5. The tiled GEMM's second stage is opt-in (`VKOP_SMEM_STAGE2`)
+
+`shaders/buffer/matmul.comp` sizes its 64x64 tile's `sA`/`sB` staging from
+constant 255:
+
+```glsl
+layout(constant_id = 255) const int SC_SMEM_BYTES = 32768;
+#define TILE_STAGES (SC_SMEM_BYTES >= 32768 ? 2 : 1)
+```
+
+One stage is 6464 B (sA 2304 + the 4-bit loader's 4160), so the second stage
+costs 2432 B and the general fp16 module grows 27,984 -> 30,416 B, inside
+Adreno 650's 32,768 and MoltenVK's. With two stages the 4-bit route loads tile
+`t+1` into the other stage while the FMA nest of tile `t` runs, i.e. one barrier
+per tile instead of two. Only the general fp16 modules declare the constant;
+`-DW8_WIDE`, `-DDOWN_ACT`, `-DDP4A`, `-DBF16` and `-DKSPLIT512` lay these arrays
+out for other kernels or already sit at the limit (ksplit512 fp16 declares
+40,272 B), and the host exempts a module that declares constant 255 from the
+static-size refusal in section 4.
+
+**It is off by default because Adreno mis-executes the overlap.**
+`VulkanPipeline` caps the injected budget at 16 KiB unless
+`VKOP_SMEM_STAGE2=1` (Android property `debug.vkop.smem_stage2`), so devices
+that report >= 32 KiB still take the historical load/barrier/FMA/barrier loop
+and only pay the single-stage footprint (28,112 B).
+
+Measured on the K40 (Adreno 650) with `bench_matmul` w4/nf4, M=128 K=2048
+N=6144, checking its pattern probe (`O[0]` must be `K * code(0) = -2048`):
+
+| build | probe | verdict |
+| --- | --- | --- |
+| single stage (budget capped / `VKOP_SHARED_MEMORY_BYTES=16384`) | -2048 | correct |
+| two stages, historical two-barrier loop | -2048 | correct |
+| two stages, overlap loop | -65504 | wrong output |
+
+The two-stage arrays are therefore fine -- offsets, spec injection and the
+32,768 B fit all check out -- and only the overlap ordering breaks:
+`memoryBarrierShared()` before the barrier, constant stage offsets (loop
+unrolled by two), removing the `if (t + 1 < n)` guard and a second barrier per
+tile all still produced -65504, while the same SPIR-V is correct on Intel ARL
+and llvmpipe. The emitted barrier is
+`OpControlBarrier %uint_2 %uint_2 %uint_264` (Workgroup scope,
+AcquireRelease | WorkgroupMemory), so this is the driver reordering the nest's
+shared loads across the barrier, not a missing fence.
+
+The Adreno-safe way to hide the same latency is the register-staged idiom the
+byte-transB and row-major nests already use (`fetch -> FMA -> barrier -> store
+-> barrier`); it needs no second stage and no budget.
+

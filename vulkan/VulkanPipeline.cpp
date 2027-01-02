@@ -169,11 +169,28 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
     const SpirvSharedInfo smem_info = analyze_spirv_shared(
         spirv, codesize > 0 ? static_cast<size_t>(codesize) : 0);
     const uint32_t smem_budget = device_shared_budget(device);
+    // The tiled GEMM's second shared stage is opt-in. Overlapping the next
+    // tile's loads with the FMA nest is correct on desktop drivers, but
+    // Adreno 650 reorders that nest's shared loads across the barrier and reads
+    // uninitialised staging: the K40 probe in bench_matmul read -2048 with the
+    // historical load/barrier/compute/barrier loop and -65504 for every shape
+    // that took the overlap loop, with the same arrays, barrier semantics
+    // (AcquireRelease | WorkgroupMemory) and stage offsets. A module sizes its
+    // stage count from the injected budget, so the switch caps what this
+    // process hands over: off (the default) keeps the mobile kernel on its
+    // single-stage loop and single-stage footprint, and
+    // VKOP_SMEM_STAGE2=1 hands the device budget over unchanged. See
+    // docs/shared-memory-budget.md.
+    constexpr uint32_t kStage2OffCap = 16384;
+    const uint32_t spec_budget =
+        option_enabled("VKOP_SMEM_STAGE2", "debug.vkop.smem_stage2")
+            ? smem_budget
+            : std::min(smem_budget, kStage2OffCap);
     std::vector<VkSpecializationMapEntry> merged_entries;
     std::vector<uint8_t> merged_data;
     VkSpecializationInfo merged_spec{};
     const VkSpecializationInfo *eff_spec = spec_;
-    if (smem_info.uses_budget_spec && smem_budget > 0) {
+    if (smem_info.uses_budget_spec && spec_budget > 0) {
         bool caller_has_budget = false;
         if (spec_ != nullptr) {
             for (uint32_t k = 0; k < spec_->mapEntryCount; ++k) {
@@ -204,7 +221,7 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
             if (base_size > 0 && spec_->pData != nullptr) {
                 std::memcpy(merged_data.data(), spec_->pData, base_size);
             }
-            const uint32_t v = smem_budget;
+            const uint32_t v = spec_budget;
             std::memcpy(merged_data.data() + budget_off, &v, sizeof(v));
             merged_spec.mapEntryCount = base_entries + 1;
             merged_spec.pMapEntries = merged_entries.data();
@@ -271,7 +288,7 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
         core_key = make_core_key(device, m_types_, pushconstant_size,
                                  update_after_bind, required_subgroup_size,
                                  indirect_bindable, descriptor_buffer_mode,
-                                 eff_spec, smem_budget, spirv, codesize);
+                                 eff_spec, spec_budget, spirv, codesize);
         std::lock_guard<std::mutex> lock(g_core_mutex);
         auto it = g_cores.find(core_key);
         if (it != g_cores.end()) {

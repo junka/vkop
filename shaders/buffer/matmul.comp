@@ -2492,14 +2492,54 @@ void matmul16_softmax() {
 // point runs per dispatch, so they are never live at the same time.
 #define SBROW_F32 (TILE_N + 1)
 
+// Word offsets of one staging buffer in each array. sA holds the A tile only
+// (64 rows x 9 words); sB's widest use is the 4-bit loader's fp32 [k][column]
+// form (16 x 65 = 1040 words), which is what a stage has to hold.
+#define SA_STAGE_WORDS (TILE_M * SROW)          // 576 words = 2304 B
+#define SB_STAGE_WORDS (TILE_K * SBROW_F32)     // 1040 words = 4160 B
+
+// Workgroup shared-memory budget ABI (vulkan/SpirvInfo.hpp). The host injects
+// the device's effective budget into specialization constant 255 at pipeline
+// creation, so the 64x64 tile keeps a SECOND stage of A and B only where the
+// device has room for it -- one module, no _smNN tier.
+//
+// A stage is 6464 B (2304 + 4160), so the second one costs 2432 B on top of
+// what sA/sB already declare: the general fp16 module goes from 27984 B to
+// 30416 B, inside Adreno 650's 32768 B limit and inside MoltenVK's. Below 32 KiB
+// the loops fall back to the single-stage form, i.e. the kernel of today.
+//
+// The switch is host side and off by default: Adreno 650 mis-executes the
+// overlap loop (docs/shared-memory-budget.md section 5), so VulkanPipeline caps
+// the injected budget at 16 KiB unless VKOP_SMEM_STAGE2=1, which keeps every
+// mobile device on one stage.
+//
+// Only the general fp16 module opts in. -DW8_WIDE, -DDOWN_ACT, -DDP4A, -DBF16
+// and -DKSPLIT512 lay these arrays out for other kernels or already sit at the
+// limit (ksplit512 fp16 declares 40272 B), and the host exempts a module that
+// declares constant 255 from its static-size refusal (its default-value size is
+// not what it allocates) -- so those builds keep today's footprint and today's
+// guard by not declaring the constant at all.
+#if defined(FP16) && !defined(BF16) && !defined(W8_WIDE) && !defined(DP4A) && \
+    !defined(DOWN_ACT) && !defined(KSPLIT512)
+layout(constant_id = 255) const int SC_SMEM_BYTES = 32768;
+#define TILE_STAGES (SC_SMEM_BYTES >= 32768 ? 2 : 1)
+// 1040 words per stage, so both 4-bit stages need 32 words past the 2048 the
+// other layouts already claim.
+#define SB_WORDS (SB_STAGE_WORDS * 2)
+#else
+#define TILE_STAGES 1
+#define SB_WORDS (TILE_N * SBROW)
+#endif
+
 // glslang only accepts `shared` at global scope; the tiled path is the sole
 // user, and the naive paths never touch these.
-shared uint sA[UNUSED_SMEM(TILE_M * SROW)];
+shared uint sA[UNUSED_SMEM(SA_STAGE_WORDS * TILE_STAGES)];
 // Sized for the wider of the stagings: transB keeps [col][k-pair] (9 words per
 // row, 64 rows), [batch,K,N] keeps [k][col-pair] (32 words per row, 64 k-rows),
 // and the 4-bit loader's fp32 [k][column] needs 16 * 65 = 1040. 2048 words
-// covers all three.
-shared uint sB[UNUSED_SMEM(TILE_N * SBROW)];
+// covers all three (and is what the 128x128 kernel's own two windows use); a
+// second 4-bit stage adds the 32 words past that.
+shared uint sB[UNUSED_SMEM(SB_WORDS)];
 
 int tile_tid() {
     return int(gl_LocalInvocationID.x) + int(gl_LocalInvocationID.y) * 16;
@@ -2514,16 +2554,18 @@ int tile_tid() {
 // tid-derived index is not, because the compiler cannot prove the guard is
 // false for half the threads and the two-iteration form is exactly what let
 // this read as a 512-thread loop next to a 256-thread module.
-void tile_load_a(int b, int row0, int kw, int halfK) {
+// `sa` is the word offset of the staging buffer these words go to (0, or
+// SA_STAGE_WORDS for the second one, see TILE_STAGES).
+void tile_load_a(int b, int row0, int kw, int halfK, int sa) {
     int l = tile_tid();
     int row = l >> 3;
     int kt = l & 7;
-    sA[row * SROW + kt] = (row0 + row < uPC.M)
+    sA[sa + row * SROW + kt] = (row0 + row < uPC.M)
                               ? uInputA.data[(b * uPC.M + row0 + row) *
                                                  halfK + kw + kt]
                               : 0u;
     int row2 = row + 32;
-    sA[row2 * SROW + kt] = (row0 + row2 < uPC.M)
+    sA[sa + row2 * SROW + kt] = (row0 + row2 < uPC.M)
                                ? uInputA.data[(b * uPC.M + row0 + row2) *
                                                   halfK + kw + kt]
                                : 0u;
@@ -2750,7 +2792,7 @@ vec4 unpack_w4_tiled(uint word, int base) {
     return W4_QUAD(w4_e2m1_tree, word, base);
 }
 
-void tile_load_b_w4(int b, int col0, int kk) {
+void tile_load_b_w4(int b, int col0, int kk, int sb) {
     int l = tile_tid();
     int kr = l >> 4;
     int quad = l & 15;
@@ -2764,7 +2806,7 @@ void tile_load_b_w4(int b, int col0, int kk) {
         w = unpack_w4_tiled(uInputB.data[idx >> 3], idx & 7) *
             scale4((k / uPC.group) * uPC.N + col);
     }
-    int row = kr * SBROW_F32;
+    int row = sb + kr * SBROW_F32;
     sB[row + quad * 4 + 0] = (col + 0 < uPC.N) ? floatBitsToUint(w.x) : 0u;
     sB[row + quad * 4 + 1] = (col + 1 < uPC.N) ? floatBitsToUint(w.y) : 0u;
     sB[row + quad * 4 + 2] = (col + 2 < uPC.N) ? floatBitsToUint(w.z) : 0u;
@@ -2775,21 +2817,21 @@ void tile_load_b_w4(int b, int col0, int kk) {
 // tile_fma_n, but the staged words are fp32 rather than packed half2, so each
 // tap loads four words and unpacks nothing. Kept separate from tile_fma_n
 // because the two read different layouts out of the same sB.
-void tile_fma_n_w4(inout float acc[4][4], int lr, int lc) {
+void tile_fma_n_w4(inout float acc[4][4], int lr, int lc, int sa, int sb) {
 #pragma unroll
     for (int kt = 0; kt < TILE_K; ++kt) {
         // sA holds two k per word; take the half this kt selects.
         int aw = kt >> 1;
-        vec2 a0 = TILE_UA2(sA[(lr + 0) * SROW + aw]);
-        vec2 a1 = TILE_UA2(sA[(lr + 1) * SROW + aw]);
-        vec2 a2 = TILE_UA2(sA[(lr + 2) * SROW + aw]);
-        vec2 a3 = TILE_UA2(sA[(lr + 3) * SROW + aw]);
+        vec2 a0 = TILE_UA2(sA[sa + (lr + 0) * SROW + aw]);
+        vec2 a1 = TILE_UA2(sA[sa + (lr + 1) * SROW + aw]);
+        vec2 a2 = TILE_UA2(sA[sa + (lr + 2) * SROW + aw]);
+        vec2 a3 = TILE_UA2(sA[sa + (lr + 3) * SROW + aw]);
         bool hi = (kt & 1) != 0;
         float av0 = hi ? a0.y : a0.x;
         float av1 = hi ? a1.y : a1.x;
         float av2 = hi ? a2.y : a2.x;
         float av3 = hi ? a3.y : a3.x;
-        int w0 = kt * SBROW_F32 + lc;
+        int w0 = sb + kt * SBROW_F32 + lc;
         vec4 b = vec4(uintBitsToFloat(sB[w0 + 0]),
                       uintBitsToFloat(sB[w0 + 1]),
                       uintBitsToFloat(sB[w0 + 2]),
@@ -3271,7 +3313,7 @@ void matmul16_tiled() {
         // Byte transB: the staged tile is already in the [column][k-pair]
         // packing tile_fma_t reads, so this nest only swaps the loader.
         for (int kk = k0; kk < kstop; kk += TILE_K) {
-            tile_load_a(b, row0, kk >> 1, halfK);
+            tile_load_a(b, row0, kk >> 1, halfK, 0);
             tile_load_b_w8_t(bb, col0, kk);
             barrier();
             tile_fma_t(acc, lr, lc);
@@ -3308,16 +3350,54 @@ void matmul16_tiled() {
             barrier();
         }
     } else if (uPC.w4 != 0) {
-        for (int kk = k0; kk < kstop; kk += TILE_K) {
-            tile_load_a(b, row0, kk >> 1, halfK);
-            tile_load_b_w4(bb, col0, kk);
+        // Two-deep staging when the device budget holds a second buffer
+        // (TILE_STAGES): the tile of iteration t+1 is loaded into the other
+        // stage while this thread's FMA nest reads tile t, so ONE barrier per
+        // tile both retires tile t's readers and publishes tile t+1. The 4-bit
+        // loader is the heavy one here -- it also decodes the nibbles and folds
+        // the group scale -- so that is what the extra shared memory buys.
+        //
+        // Opt-in, host side: Adreno 650 reorders the FMA nest's shared loads
+        // across that barrier and reads uninitialised staging, so the host caps
+        // the injected budget below TILE_STAGES's threshold unless
+        // VKOP_SMEM_STAGE2 is set (docs/shared-memory-budget.md). With a single
+        // stage the loop is the historical load/compute pair.
+        const int ntile_w4 = (kstop - k0) / TILE_K;
+        if (TILE_STAGES > 1 && ntile_w4 > 0) {
+            int cur_a = 0;
+            int cur_b = 0;
+            int nxt_a = SA_STAGE_WORDS;
+            int nxt_b = SB_STAGE_WORDS;
+            tile_load_a(b, row0, k0 >> 1, halfK, cur_a);
+            tile_load_b_w4(bb, col0, k0, cur_b);
             barrier();
-            tile_fma_n_w4(acc, lr, lc);
-            barrier();
+            for (int t = 0; t < ntile_w4; ++t) {
+                if (t + 1 < ntile_w4) {
+                    tile_load_a(b, row0, (k0 + (t + 1) * TILE_K) >> 1, halfK,
+                                nxt_a);
+                    tile_load_b_w4(bb, col0, k0 + (t + 1) * TILE_K, nxt_b);
+                }
+                tile_fma_n_w4(acc, lr, lc, cur_a, cur_b);
+                barrier();
+                int t_a = cur_a;
+                cur_a = nxt_a;
+                nxt_a = t_a;
+                int t_b = cur_b;
+                cur_b = nxt_b;
+                nxt_b = t_b;
+            }
+        } else {
+            for (int kk = k0; kk < kstop; kk += TILE_K) {
+                tile_load_a(b, row0, kk >> 1, halfK, 0);
+                tile_load_b_w4(bb, col0, kk, 0);
+                barrier();
+                tile_fma_n_w4(acc, lr, lc, 0, 0);
+                barrier();
+            }
         }
     } else if (uPC.weight_int8 != 0) {
         for (int kk = k0; kk < kstop; kk += TILE_K) {
-            tile_load_a(b, row0, kk >> 1, halfK);
+            tile_load_a(b, row0, kk >> 1, halfK, 0);
             tile_load_b_w8(bb, col0, kk);
             barrier();
             tile_fma_n(acc, lr, lc);
