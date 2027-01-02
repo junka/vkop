@@ -47,7 +47,17 @@ std::vector<uint64_t> VulkanQueryPool::getResults() {
     return ret;
 }
 void VulkanQueryPool::reset() {
-    vkResetQueryPool(m_device_, m_queryPool_, 0, m_queryCount_);
+    // Intentional no-op. The host-side vkResetQueryPool is core 1.2 (or
+    // VK_EXT_host_query_reset on older devices), and testing the loaded pointer
+    // for null does NOT detect that: on Android the loader exports a trampoline
+    // for every core entry point regardless of the driver's version, so the
+    // pointer is non-null on a 1.1 device and the call lands on the driver's
+    // null dispatch slot (measured: Adreno 650, bench_matmul timing loop, pc=0
+    // SIGSEGV). Reset in the command stream instead, where it is core 1.0 and
+    // therefore always available: begin() emits vkCmdResetQueryPool before its
+    // pair, and writeTimestampBegin() (the set_prof_query path) does the same.
+    // A caller that re-submits a recorded buffer thus still gets that replay's
+    // own span. Callers keep calling reset() for readability; nothing to do.
 }
 
 void VulkanQueryPool::begin(VkCommandBuffer cmd) {

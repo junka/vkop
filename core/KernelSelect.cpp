@@ -496,9 +496,21 @@ const DeviceProfileRow kBuiltinDeviceRows[] = {
     // ms, and 4.08 s of a 4.36 s Qwen3-VL decode token sat in the 56
     // k_proj/v_proj levels that the fp16 default (2048) left below the line.
     // The same conclusion is what puts 512 on the native-h20 row.
+    //
+    // The floor is 8 -- i.e. the WIDE route is taken for every 4-bit shape the
+    // predicate allows (n%8==0, k%group==0). The non-WIDE matmul16_w4_ksplit
+    // never wins: it stays at ~14 MB/s all the way down, while the wide build
+    // is 0.09-0.57 ms across N=8..896 (nf4 K=2048 M=1: N=8 0.088, N=128 0.122,
+    // N=256 0.222, N=512 0.343, N=896 0.573, N=1792 1.13 ms; the non-wide
+    // fallback at N=128..896 is 26-85 ms, ~100-300x slower, and N=896 M=3
+    // 261 ms -> 1.59 ms). The earlier 1024 and 512 floors left the 512..1024
+    // band (GLM-Edge k/v N=512) and everything below it on that path for
+    // nothing. The predicate still requires n%8==0 and k%group==0, so a shape
+    // with N not a multiple of 8 still falls back -- that is the kernel's
+    // limit, not the floor's.
     {{DriverKind::kOther, 0x5143},
      make_profile(DeviceClass::kNativeAdreno, "native-adreno", 2, 3, 0, 2, 3, 128,
-                  8, 1024)},
+                  8, 8)},
     {{DriverKind::kOther, kAnyId, kAnyId, /*unified_memory=*/0},
      [] {
          DeviceProfile p = make_profile(DeviceClass::kNativeDiscrete,

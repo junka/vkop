@@ -4225,14 +4225,14 @@ double Runtime::Run() {
             fprintf(stderr, "[submitprof] query pool creation FAILED\n");
         }
     }
-    // Reset the query pool at the start of each profiled Run(). We record the
-    // reset into a fresh one-time cmd buffer and submit it (host-queued before
-    // any op recording this round, so the reset precedes all query writes in
-    // queue submission order on the single FIFO queue).
-    if (submit_prof_ && submit_prof_pool_ != VK_NULL_HANDLE) {
-        vkResetQueryPool(dev->getLogicalDevice(), submit_prof_pool_, 0,
-                         static_cast<uint32_t>(node_ops_.size()) * 2);
-    }
+    // No host-side pool reset here. vkResetQueryPool is core 1.2 /
+    // VK_EXT_host_query_reset, and a null test on the loaded pointer does not
+    // guard it on Android: the loader exports a trampoline for every core entry
+    // point even on a 1.1 driver, so the pointer is non-null and the call lands
+    // on the driver's null dispatch slot (measured: Adreno 650, pc=0). Each op
+    // resets its own pair in-stream at record time (writeTimestampBegin emits
+    // vkCmdResetQueryPool, core 1.0), and a CACHED replay carries that reset, so
+    // the per-op spans still describe THIS round.
 
     // Apply node_idx's recorded logical view to each of its input tensors
     // right before it records. reshape_view is a pure metadata reset (guards

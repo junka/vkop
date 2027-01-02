@@ -83,7 +83,6 @@ namespace vkop {
     PFN(vkCmdCopyImage)                                                        \
     PFN(vkFreeDescriptorSets)                                                  \
     PFN(vkCreateDescriptorUpdateTemplate)                                      \
-    PFN(vkResetQueryPool)                                                      \
     PFN(vkGetImageMemoryRequirements2)                                         \
     PFN(vkGetBufferMemoryRequirements2)                                        \
     PFN(vkGetImageSparseMemoryRequirements2)                                   \

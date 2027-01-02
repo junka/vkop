@@ -234,7 +234,16 @@ class VulkanCommandBuffer {
     // reads results via vkGetQueryPoolResults after the round's final wait.
     // Used by VKOP_SUBMIT_PROF to attribute the ~515ms submit floor per op-type
     // (opprof only measures CPU record time, not GPU execution).
+    //
+    // The pair is reset in-stream here (core 1.0 vkCmdResetQueryPool), not on
+    // the host: vkResetQueryPool is core 1.2, and on Android the loader exports
+    // a trampoline for it on a 1.1 driver, so the loaded pointer is non-null
+    // and calling it jumps to the driver's null dispatch slot (measured: Adreno
+    // 650, pc=0). Resetting in the recorded stream is portable to 1.0, and a
+    // CACHED replay carries the reset with it, so every re-submission reports
+    // that replay's own span instead of a stale one.
     void writeTimestampBegin(VkQueryPool pool, uint32_t query) {
+        vkCmdResetQueryPool(m_commandBuffer_, pool, query, 2);
         vkCmdWriteTimestamp(m_commandBuffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             pool, query);
     }
