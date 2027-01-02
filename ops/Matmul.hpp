@@ -9,11 +9,13 @@
 #include "core/Metal3Bridge.hpp"
 #include "core/MetalBridge.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -507,6 +509,92 @@ class MatMulImage : public Operator {
 
     matmul::GpuMatMulParam para_;
 };
+
+// ---------------------------------------------------------------------------
+// VKOP_MMPROF=1: split the HOST time of one MatMul execute() into named
+// segments, one line per call plus a per-segment total at process exit.
+//
+// Why: VKOP_OPPROF puts ~3.0 s of the first prefill's record phase inside
+// MatMul::execute (169 calls, ~18 ms each) while the same graph re-records in
+// 15 ms total at decode. That is a per-op-instance, shape-dependent cost, and
+// nothing above says which step pays it: the output/A/B tensor bind (resize,
+// allocation, upload), the Metal/CUDA bridge probes, KernelSelect plus
+// secondary-pipeline resolution, the push-constant/scratch setup, or the
+// dispatch ladder itself. Marks sit only at those boundaries, so with the flag
+// off each one is a single predictable branch on an already-cold path.
+//
+// A mark charges the time SINCE THE PREVIOUS MARK to its segment, so the first
+// mark of a call absorbs everything before it. Routes that return early leave
+// the remaining segments at zero and dump their tail into the mark the caller
+// makes on return (kDispatch), which is why the per-call total is the number to
+// compare against opprof, not any single segment.
+namespace mmprof {
+
+enum Seg {
+    kBind = 0, // output resize + as_storage_buffer for output/A/B (alloc+upload)
+    kBridge,   // Metal3 / Metal4 / CUDA bridge probes
+    kSelect,   // KernelSelect plan + secondary-pipeline resolution
+    kPrep,     // push constants, scratch sizing, SwiGLU/epilogue setup
+    kDispatch, // route ladder: descriptor writes, bind, push, dispatch
+    kSegCount
+};
+
+inline const char *seg_name(int s) {
+    static const char *names[kSegCount] = {"bind", "bridge", "select", "prep",
+                                          "disp"};
+    return names[s];
+}
+
+inline bool enabled() {
+    static const bool on = std::getenv("VKOP_MMPROF") != nullptr;
+    return on;
+}
+
+// Accumulated across calls, so the exit line answers "which segment owns the
+// 3 s" without summing 169 lines by hand.
+inline double *totals() {
+    static double t[kSegCount] = {0};
+    return t;
+}
+inline long &calls() {
+    static long c = 0;
+    return c;
+}
+
+struct Timer {
+    double seg[kSegCount] = {0};
+    std::chrono::steady_clock::time_point last =
+        std::chrono::steady_clock::now();
+
+    void mark(int s) {
+        const auto now = std::chrono::steady_clock::now();
+        seg[s] += std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+    }
+    double total() const {
+        double t = 0;
+        for (int i = 0; i < kSegCount; ++i)
+            t += seg[i];
+        return t;
+    }
+};
+
+struct Report {
+    ~Report() {
+        if (!enabled() || calls() == 0)
+            return;
+        fprintf(stderr, "[mmprof] TOTAL calls=%ld", calls());
+        for (int i = 0; i < kSegCount; ++i)
+            fprintf(stderr, " %s=%.1f", seg_name(i), totals()[i]);
+        fprintf(stderr, " ms\n");
+    }
+};
+inline void report() {
+    static Report r;
+    (void)r;
+}
+
+} // namespace mmprof
 
 // Buffer (SSBO, compact row-major) implementation. fp32: one thread per
 // output element. fp16 with even N: single pass — one thread per output
@@ -1239,11 +1327,51 @@ class MatMulBuffer : public BufferFactory {
     };
     static_assert(sizeof(MatMulPackBdaPC) == 32, "MatMulPackBdaPC drift");
 
+    // VKOP_MMPROF state. Null unless the flag is on, so every mark below is one
+    // branch on a path that already touches m_cmd_/pipeline state.
+    mmprof::Timer *mmprof_ = nullptr;
+    int mmprof_shape_[3] = {0, 0, 0}; // m, n, k of the call being timed
+    std::string mmprof_route_;
+
     void execute(
         const std::vector<std::shared_ptr<core::ITensor>> &inputs,
         const std::vector<std::shared_ptr<core::ITensor>> &outputs) override {
+        // Constructed only when the flag is on: Timer's first act is a
+        // steady_clock::now(), and this is the per-MatMul hot path -- with the
+        // flag off it must stay one predictable branch on a null member.
+        std::optional<mmprof::Timer> mmprof;
+        if (mmprof::enabled()) {
+            mmprof.emplace();
+            mmprof_ = &*mmprof;
+            mmprof_route_.clear();
+            mmprof::report();
+        }
+        // Charges the route ladder (and any segment an early-returning route
+        // skipped over) to kDispatch, then reports. Shared by the hadamard
+        // short-circuit and the normal exit so neither route vanishes from the
+        // totals.
+        auto finish_prof = [&]() {
+            if (!mmprof_) return;
+            mmprof_->mark(mmprof::kDispatch);
+            double *tot = mmprof::totals();
+            for (int i = 0; i < mmprof::kSegCount; ++i)
+                tot[i] += mmprof_->seg[i];
+            mmprof::calls()++;
+            fprintf(stderr,
+                    "[mmprof] %-24s %-18s m=%-4d n=%-5d k=%-5d bind=%6.2f "
+                    "bridge=%5.2f select=%6.2f prep=%6.2f disp=%6.2f "
+                    "total=%6.2f ms\n",
+                    get_name().c_str(), mmprof_route_.c_str(), mmprof_shape_[0],
+                    mmprof_shape_[1], mmprof_shape_[2],
+                    mmprof_->seg[mmprof::kBind], mmprof_->seg[mmprof::kBridge],
+                    mmprof_->seg[mmprof::kSelect], mmprof_->seg[mmprof::kPrep],
+                    mmprof_->seg[mmprof::kDispatch], mmprof_->total());
+            mmprof_ = nullptr;
+        };
         swiglu_pack_ = false;
         if (hadamard_ == 256 && try_hadamard(inputs, outputs)) {
+            if (mmprof_) mmprof_route_ = "hadamard";
+            finish_prof();
             return;
         }
         execute_core(inputs, outputs);
@@ -1253,6 +1381,7 @@ class MatMulBuffer : public BufferFactory {
             objs_[0] = swiglu_out_;
             submit_swiglu_pack();
         }
+        finish_prof();
     }
 
     void execute_core(
@@ -2018,6 +2147,14 @@ class MatMulBuffer : public BufferFactory {
             using T = decltype(dummy);
             bind_ssbo<T>(inputs[1], /*is_output=*/false);
         });
+        // VKOP_MMPROF: everything so far was tensor binding -- the output
+        // resize/allocation and the three as_storage_buffer calls.
+        if (mmprof_) {
+            mmprof_shape_[0] = m;
+            mmprof_shape_[1] = n;
+            mmprof_shape_[2] = k;
+            mmprof_->mark(mmprof::kBind);
+        }
 
         // Metal 3 SIMT GEMV (core/Metal3Bridge): decode-sized M (<= 8) on any
         // Metal 3 device, including Intel/AMD Macs where Metal 4 tensor ops do
@@ -2052,6 +2189,10 @@ class MatMulBuffer : public BufferFactory {
                      a_index)) {
             return;
         }
+        // VKOP_MMPROF: the Metal/CUDA bridge probes above (each one may build a
+        // foreign-queue pipeline or copy a tensor).
+        if (mmprof_)
+            mmprof_->mark(mmprof::kBridge);
 
         // Every Vulkan route below addresses its output through an int
         // push-constant / index. Refuse an output the CUDA bridge (the one
@@ -2564,6 +2705,12 @@ class MatMulBuffer : public BufferFactory {
                 break;
             }
             plan = select_with_cache(sel_shape, sel_feat, sel_av, sel_knobs);
+        }
+        // VKOP_MMPROF: the plan walk plus every secondary-pipeline resolution
+        // the attempt loop above performed (a cold module build lands here).
+        if (mmprof_) {
+            mmprof_route_ = plan.tag;
+            mmprof_->mark(mmprof::kSelect);
         }
         // An fp8 A has exactly one route (kCoopmatFp8). If selection did not
         // pick it -- the device lacks the fp8 MMA, N is not a multiple of 8, the
@@ -3082,6 +3229,11 @@ class MatMulBuffer : public BufferFactory {
         // bounds); this only publishes the flag the shader tests.
         para_.attn_softmax =
             plan.route == core::MatmulRoute::kAttnSoftmax ? 1 : 0;
+
+        // VKOP_MMPROF: push constants, scratch sizing and the SwiGLU/epilogue
+        // setup are all behind us; what follows is the dispatch ladder.
+        if (mmprof_)
+            mmprof_->mark(mmprof::kPrep);
 
         // Plan B: fused QK^T+scale+bias+Softmax. One workgroup per output row
         // (batch*M rows); the kernel does the K-dot, applies the epilogue, and

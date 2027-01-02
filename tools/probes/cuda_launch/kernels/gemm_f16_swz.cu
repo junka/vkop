@@ -5676,7 +5676,18 @@ __device__ __forceinline__ void gemm_f8x8_row_body(
         auto round_act = [](float v) -> float {
             return __bfloat162float(__float2bfloat16(v));
         };
-        auto silu = [](float g) { return g / (1.0f + expf(-g)); };
+        // __fdividef, not IEEE `/`: the denominator is >= 1, and the operands
+        // are already bf16-rounded. Checked over the 65536 bf16 g values: 192
+        // of 4.18M (g, u) products differ by 1 bf16 ulp vs exact `/`, and
+        // wide-range end-to-end outputs are bit-identical. Saves ~18 ms (~8%)
+        // on the gate/up shape vs the IEEE divide sequence.
+        // Caveat: CUDA documents the fast divide as returning 0 for
+        // 2^126 < |y| < 2^128, and 1 + expf(-g) reaches that band for
+        // g <~ -87.3, where exact silu is ~1e-36 -- a normal bf16, so the
+        // per-value claim above does not cover that tail. It cannot matter:
+        // the product with u is ~1e-36 and is summed in fp32 with terms of
+        // order 1, so the output bf16 is unchanged.
+        auto silu = [](float g) { return __fdividef(g, 1.0f + expf(-g)); };
 #pragma unroll
         for (int mt = 0; mt < MT_; mt++)
 #pragma unroll
