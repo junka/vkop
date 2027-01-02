@@ -4756,21 +4756,42 @@ double Runtime::Run() {
     // depth, and it is also what makes a recycled recording legal to re-record,
     // because its previous submission has provably finished.
     //
-    // Default 4 (VKOP_GRAPH_MAX_INFLIGHT overrides, 0 disables here): deep
+    // Default 4 (VKOP_GRAPH_MAX_INFLIGHT overrides, 0 means "no cap"): deep
     // enough that the queue is never the bottleneck, shallow enough to bound
-    // the memory one queued segment holds. On a device without timeline
-    // semaphores the ring is also the only thing tracking this round's
-    // submissions, so 0 (no cap) is clamped to 1 there rather than leaving the
-    // queue unbounded and the watchdog free to fire.
+    // the memory one queued segment holds.
+    //
+    // On a device without timeline semaphores 0 cannot be honoured. There the
+    // ring is not just a throttle: it is what makes this round's submissions
+    // individually waitable. Every submission arms a slot and hands its fence to
+    // the recordings it carries (setSubmitFence); the round-end tail then waits
+    // the live slots, and a recycled recording is re-recorded only after its
+    // slot signalled. Without a ring a graph segment is submitted with no fence
+    // at all, so the tail wait degrades to vkDeviceWaitIdle -- every queue, not
+    // this round -- and the queue depth goes back to unbounded, which is exactly
+    // the hazard the ring was introduced for (a deep queue of long segments
+    // trips a GPU watchdog). So 0 falls back to the depth an unset variable gets
+    // on such a device and says so once: silently clamping would turn a mistyped
+    // knob into an unexplained queue depth, and honouring it would give back
+    // both the bound and the per-round wait.
     const bool has_timeline = dev->is_support_timeline_semaphore();
+    constexpr int kNoTimelineRingDepth = 4;
     int inflight_cap = 0;
     if (const char *ic_env = std::getenv("VKOP_GRAPH_MAX_INFLIGHT")) {
         inflight_cap = std::max(0, std::atoi(ic_env));
         if (!has_timeline && inflight_cap == 0) {
-            inflight_cap = 1;
+            inflight_cap = kNoTimelineRingDepth;
+            static bool inflight_zero_noted = false;
+            if (!inflight_zero_noted) {
+                inflight_zero_noted = true;
+                std::fprintf(
+                    stderr,
+                    "[graph] VKOP_GRAPH_MAX_INFLIGHT=0 cannot disable the "
+                    "submit-fence ring without timeline semaphores; using %d\n",
+                    kNoTimelineRingDepth);
+            }
         }
     } else if (!has_timeline) {
-        inflight_cap = 4;
+        inflight_cap = kNoTimelineRingDepth;
     }
     // A device without timeline semaphores hands a level's completion to no
     // signal value at all, so the per-op path's per-level submits chain only
