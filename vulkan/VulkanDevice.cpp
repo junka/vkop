@@ -3437,7 +3437,6 @@ bool VulkanDevice::probeSharedMemoryLimit(const uint32_t *spirv,
         if (best > reported) {
             shared_memory_budget_ = best;
             shared_memory_probe_ok_ = true;
-            device_traits_.max_shared_memory = best;
             VulkanPipeline::set_device_shared_budget(dev, best);
             raised = true;
             LOG_INFO("Shared memory probe: reported %u B, usable %u B", reported,

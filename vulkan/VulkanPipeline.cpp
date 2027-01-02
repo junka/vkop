@@ -17,6 +17,7 @@
 #endif
 
 #include "include/logger.hpp"
+#include "vulkan/DescriptorBufferPool.hpp"
 #include "vulkan/PipelineCreateProf.hpp"
 #include "vulkan/SpirvInfo.hpp"
 #include "vulkan/VulkanBuffer.hpp"
@@ -37,15 +38,20 @@ std::map<VkDevice, uint32_t> g_shared_budgets;
 
 // Reads a runtime switch from the environment, falling back to an Android
 // system property (adb shell setprop) because an app process cannot be handed
-// a new environment variable after it started.
+// a new environment variable after it started. An explicit "0" is OFF, like
+// every other VKOP_* switch: leaving `VKOP_PIPELINE_SHARE_DEBUG=0` in a script
+// must not turn the debug line on.
 bool option_enabled(const char *env_name, const char *android_prop) {
+    const auto on = [](const char *v) {
+        return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+    };
     if (const char *e = std::getenv(env_name)) {
-        return e[0] == '1';
+        return on(e);
     }
 #ifdef __ANDROID__
     char value[PROP_VALUE_MAX] = {0};
     if (__system_property_get(android_prop, value) > 0) {
-        return value[0] == '1';
+        return on(value);
     }
 #else
     (void)android_prop;
@@ -215,11 +221,18 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
     // (limit 32768 B) with buffer_matmul_w8_wide_fp16, which declared 37184 B
     // of which 16 KB was all the entry could reach (fixed at the source, see
     // UNUSED_SMEM in shaders/buffer/matmul.comp; the general
-    // buffer_matmul_fp16 module is 27984 B after the split-K scratch merge).
+    // buffer_matmul_fp16 module is 27984 B after the split-K scratch merge and
+    // the W8_WIDE build is 16480 B).
     // Every first-use build in the selector catches this and treats the route
     // as unavailable, falling back to a kernel that fits. Modules that size
     // their arrays from kSharedBudgetSpecId are skipped: their default-value
     // size says nothing about what they actually allocate.
+    //
+    // There is deliberately no override: the check is the only thing standing
+    // between an over-declaring module and a lost device, and a process-wide
+    // switch would silently disarm it for the modules that are NOT under
+    // investigation. To exercise such a module, build a variant whose declared
+    // size fits (UNUSED_SMEM / the spec-constant budget above) instead.
     //
     // The ceiling is the EFFECTIVE budget, not the reported limit: that is
     // what VKOP_SHARED_MEMORY_BYTES sets out to emulate (a smaller device than
@@ -233,16 +246,11 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
             : reported_shared_bytes;
     if (hw_shared_bytes > 0 && !smem_info.uses_budget_spec &&
         smem_info.static_bytes > hw_shared_bytes) {
-        if (std::getenv("VKOP_SMEM_ALLOW_OVER") == nullptr) {
-            throw std::runtime_error(
-                "shader declares " + std::to_string(smem_info.static_bytes) +
-                " bytes of workgroup shared memory, device limit is " +
-                std::to_string(hw_shared_bytes));
-        }
-        std::fprintf(stderr,
-                     "[smem] ALLOW OVER: %u > %u, spv=%d, letting the driver "
-                     "decide\n",
-                     smem_info.static_bytes, hw_shared_bytes, codesize);
+        throw std::runtime_error(
+            "shader declares " + std::to_string(smem_info.static_bytes) +
+            " bytes of workgroup shared memory, device limit is " +
+            std::to_string(hw_shared_bytes) + " (spv_bytes=" +
+            std::to_string(codesize) + ")");
     }
 
     // Pipeline sharing. A driver charges device memory per compute pipeline
@@ -284,20 +292,60 @@ VulkanPipeline::VulkanPipeline(VkDevice device,
         any_uab_binding_ = core->any_uab_binding;
         owns_shared_objects_ = false;
         shared_core_ = std::move(core);
+        bool borrow_ok = true;
         if (descriptor_buffer_) {
-            setupDescriptorBufferRegion();
+            try {
+                setupDescriptorBufferRegion();
+            } catch (const std::exception &e) {
+                // Same recovery the from-scratch path takes inside
+                // createDescriptorSetLayout (descriptor-buffer pool exhausted
+                // or not mappable): give the region back and build this
+                // pipeline on its own as a descriptor-set pipeline. The
+                // borrowed layout carries VK_DESCRIPTOR_SET_LAYOUT_CREATE_
+                // DESCRIPTOR_BUFFER_BIT_EXT and cannot be used with
+                // vkAllocateDescriptorSets, but it belongs to the core and
+                // stays there (still shared, still destroyed with it); this
+                // instance builds its own layout below instead.
+                LOG_WARN("descriptor buffer for a shared pipeline failed: %s; "
+                         "building this pipeline without sharing",
+                         e.what());
+                if (descriptor_buffer_pool_ &&
+                    descriptor_buffer_region_size_ != 0) {
+                    descriptor_buffer_pool_->free(descriptor_buffer_region_,
+                                                  descriptor_buffer_region_size_);
+                }
+                descriptor_buffer_pool_.reset();
+                descriptor_buffer_region_ = 0;
+                descriptor_buffer_region_size_ = 0;
+                descriptor_buffer_map_ = nullptr;
+                descriptor_buffer_stride_ = 0;
+                descriptor_buffer_binding_offsets_.clear();
+                descriptor_buffer_slot_used_.clear();
+                descriptor_buffer_ = nullptr;
+                shared_core_.reset();
+                // The handles above are the core's; drop them without
+                // destroying and take ownership of whatever is built next.
+                m_descriptorSetLayout_ = VK_NULL_HANDLE;
+                m_pipelineLayout_ = VK_NULL_HANDLE;
+                m_pipeline_ = VK_NULL_HANDLE;
+                any_uab_binding_ = false;
+                owns_shared_objects_ = true;
+                borrow_ok = false;
+            }
         }
-        createDescriptorPool(update_after_bind);
-        if (share_debug) {
-            LOG_INFO("[pipeline-share] reuse %p bindings=%zu spv=%d pc=%zu",
-                     static_cast<const void *>(shared_core_->pipeline),
-                     m_types_.size(), codesize,
-                     static_cast<size_t>(pushconstant_size));
+        if (borrow_ok) {
+            createDescriptorPool(update_after_bind);
+            if (share_debug) {
+                LOG_INFO("[pipeline-share] reuse %p bindings=%zu spv=%d pc=%zu",
+                         static_cast<const void *>(shared_core_->pipeline),
+                         m_types_.size(), codesize,
+                         static_cast<size_t>(pushconstant_size));
+            }
+            pipeline_prof_record(0, pipeline_prof_now() - t_ctor0,
+                                 static_cast<uint32_t>(codesize),
+                                 required_subgroup_size);
+            return;
         }
-        pipeline_prof_record(0, pipeline_prof_now() - t_ctor0,
-                             static_cast<uint32_t>(codesize),
-                             required_subgroup_size);
-        return;
     }
 
     VulkanShader shader(device, spirv, codesize);

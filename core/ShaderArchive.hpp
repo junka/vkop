@@ -97,13 +97,16 @@ class ShaderArchive {
 };
 
 // Shared-memory tier variants: a shader source that wants to spend more shared
-// memory for speed on larger devices is compiled into several archive keys
+// memory for speed on larger devices can be compiled into several archive keys
 // suffixed `_sm32`, `_sm48`, `_sm64`, `_sm96`, `_sm128`, ... (the tier in KiB).
 // This picks the largest tier the device's effective shared-memory budget
 // covers; when none exists it returns `key` unchanged, so variants are purely
 // an optimization and an older archive cannot fail a load. The base key must
 // fit the smallest supported device. Combine with `_sg` by listing the tier
 // and subgroup suffixes together (`key_sm64_sg`) when a source ships both.
+//
+// No source ships a tier variant today, so every key resolves to the base one
+// and this is a no-op until a shader is actually compiled at several tiers.
 inline std::string shared_budget_variant_key(const ShaderArchive &archive,
                                              uint32_t budget_bytes,
                                              const std::string &key) {
