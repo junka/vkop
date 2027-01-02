@@ -546,7 +546,15 @@ inline const char *seg_name(int s) {
 }
 
 inline bool enabled() {
-    static const bool on = std::getenv("VKOP_MMPROF") != nullptr;
+    // Read once, and read the same way as every other VKOP_* switch: an
+    // explicit 0 is off. With "non-empty means on", a VKOP_MMPROF=0 left in a
+    // benchmark script would keep the per-call steady_clock::now() it was meant
+    // to remove.
+    static const bool on = [] {
+        const char *e = std::getenv("VKOP_MMPROF");
+        return e != nullptr && e[0] != '\0' &&
+               !(e[0] == '0' && e[1] == '\0');
+    }();
     return on;
 }
 

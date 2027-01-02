@@ -719,7 +719,9 @@ void Runtime::LoadModel() {
     // if the model carries the probe module. The reported limit can be
     // pessimistic (Adreno 650 reports 32 KiB but accepts 48 KiB+), and the
     // effective budget sizes specialization constant 255 in modules that ask
-    // for it and selects shared-memory tier variants (_sm32/_sm64/...).
+    // for it and is compared against shared-memory tier variants
+    // (_sm32/_sm64/...); no tier variants ship today, so that lookup always
+    // lands on the base key.
     if (dev && shader_archive_) {
         auto [probe_spv, probe_len] =
             shader_archive_->lookup("buffer_smem_probe");
@@ -4738,8 +4740,12 @@ double Runtime::Run() {
     // the levels that submission carries, which is exactly what the record /
     // submit / drain split cannot attribute (there submit-blocking and the tail
     // wait are just where the CPU happens to sit while the GPU works).
-    // Combine with VKOP_GRAPH_SEGMENT=1 to get one line per level.
-    const bool seg_time_probe = std::getenv("VKOP_SEG_TIME") != nullptr;
+    // Combine with VKOP_GRAPH_SEGMENT=1 to get one line per level. An explicit
+    // VKOP_SEG_TIME=0 is OFF, matching every other VKOP_* switch.
+    const char *seg_time_env = std::getenv("VKOP_SEG_TIME");
+    const bool seg_time_probe =
+        seg_time_env != nullptr && seg_time_env[0] != '\0' &&
+        !(seg_time_env[0] == '0' && seg_time_env[1] == '\0');
     int graph_seg_ops = 0;  // ops recorded into the open segment
     int seg_batch_ops = 0;  // ops held by the unflushed batch
     std::vector<VkSubmitInfo> seg_batch_sis;
